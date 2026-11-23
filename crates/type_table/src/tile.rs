@@ -1,6 +1,7 @@
-//! What a gallery tile shows of a file (spec 035): its kind, size and shape from its first
-//! bytes, and a preview made off the main thread at most [`THUMB_EDGE`] pixels on its long side.
-//! Pure but for the decoded image, which the gallery holds and frees; no reads.
+//! What a card's cover shows of a file (spec 048, first spec 035's gallery tile): its kind and
+//! size from its first bytes, and a preview made off the main thread at most [`THUMB_EDGE`]
+//! pixels on its long side. Pure but for the decoded image, which the Cards tab holds and frees;
+//! no reads.
 
 use std::io::Cursor;
 
@@ -8,196 +9,19 @@ use gpui::{ImageFormat, SvgRenderer};
 
 use crate::blob::{IMAGE_MAX, KIND_PREFIX, ShownImage, ValueKind, text_prefix, value_kind};
 
-/// How much of a file a tile reads first: its kind, an image's header and a text's first lines
+/// How much of a file a cover reads first: its kind, an image's header and a text's first lines
 /// are in it, and most icons, diagrams and short texts are whole in it.
 pub const FIRST_READ: u64 = 64 * 1024;
-/// The long side of a tile's preview in pixels: twice the large tile, so it is sharp on a 2x
-/// display at every tile size and a size change needs no read.
-pub const THUMB_EDGE: u32 = (studio_ui::ds::size::TILE_LARGE * 2.) as u32;
-/// The most pixels an image may have to be decoded for a tile: past it, decoding would hold
-/// hundreds of megabytes for a moment, and the tile shows its kind and size.
+/// The long side of a cover's preview in pixels (spec 048, Reading): one preview serves every
+/// card size, so a size change needs no read. A small or medium card's cover is drawn from it
+/// at a 2x display's own pixels or more; a large card's is scaled up by about a third there.
+pub const THUMB_EDGE: u32 = 480;
+/// The most pixels an image may have to be decoded for a cover: past it, decoding would hold
+/// hundreds of megabytes for a moment, and the cover shows its kind's icon.
 pub const MAX_PIXELS: u64 = 40_000_000;
-/// The most pixels the gallery decodes at once (about 7 bytes each at the peak: the decoded
-/// image, its copy as RGBA, and the thumbnail): one 40-megapixel image and a 24-megapixel one,
-/// some 450 MB, however many tiles are read. A tile waits its turn, in order.
-pub const DECODE_PIXELS_AT_ONCE: u64 = 64_000_000;
-/// How much of a text a tile shows.
+/// How much of a text a cover shows.
 const TEXT_SHOWN: usize = 600;
 const TEXT_LINES: usize = 12;
-
-/// The shapes a tile takes, as height over width, where its file's first bytes say none
-/// (spec 035): each kind one shape, so the tile is placed as soon as its kind is known.
-pub mod shape {
-    /// A tile that is a typed label, not a picture (a [`super::Class::File`], or a row without
-    /// a file shown on request): a short band, so it takes little room among pictures.
-    pub const COMPACT: f32 = 0.5;
-    /// A PDF's first page where it is drawn: a letter page upright.
-    pub const DOCUMENT_PAGE: f32 = 11. / 8.5;
-    /// An image or SVG whose size is not in its first bytes.
-    pub const PICTURE: f32 = 1.;
-}
-
-/// Whether a PDF's first page is drawn, so that a PDF is a picture (`pdf::render`): on macOS.
-pub const PAGES_DRAWN: bool = cfg!(target_os = "macos");
-
-/// What an entity's cell is to the gallery: the one rule for what it has to show.
-///
-/// A [`Class::Picture`] is drawn at its own shape; a [`Class::File`] is a compact typed tile
-/// (icon, kind, name) and never a broken image; a [`Class::Absent`] cell has nothing to show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Class {
-    /// A raster image or drawing, and a PDF where its first page is drawn.
-    Picture,
-    /// Any other file, an external reference, or a cell that could not be read.
-    File,
-    /// Null, or an empty value.
-    Absent,
-}
-
-/// Which entities the gallery places; the rest stay reachable by switching scope, never as
-/// empty tiles among the rest. Rows keep the set's order in every scope.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Scope {
-    /// Every entity with something to show: a picture or a file.
-    #[default]
-    WithFile,
-    /// Every entity, those with nothing to show as a short band.
-    All,
-}
-
-impl Scope {
-    /// Whether a tile of `class` is placed in this scope.
-    pub fn shows(self, class: Class) -> bool {
-        match (self, class) {
-            (Scope::All, _) => true,
-            (Scope::WithFile, Class::Absent) => false,
-            (Scope::WithFile, _) => true,
-        }
-    }
-
-    pub fn other(self) -> Self {
-        match self {
-            Scope::WithFile => Scope::All,
-            Scope::All => Scope::WithFile,
-        }
-    }
-}
-
-/// A budget of pixels being decoded at once, shared by every tile read of a gallery: a tile
-/// `take`s what its image needs before it decodes and holds it until it is done. Waiting tiles
-/// are let in first come, first served, whenever what is held drops, so a big image is not
-/// starved by small ones. Single-threaded (the foreground's tasks), no locks.
-#[derive(Clone)]
-pub struct PixelBudget(std::rc::Rc<std::cell::RefCell<BudgetState>>);
-
-struct BudgetState {
-    limit: u64,
-    used: u64,
-    peak: u64,
-    waiting: std::collections::VecDeque<Waiting>,
-}
-
-struct Waiting {
-    pixels: u64,
-    granted: std::rc::Rc<std::cell::Cell<bool>>,
-    sender: futures::channel::oneshot::Sender<()>,
-}
-
-/// What a tile holds of the budget while it decodes; letting go of it (the decode done, or the
-/// tile's read dropped, even while it waited) gives it back and lets the next waiting tile in.
-pub struct Held {
-    budget: PixelBudget,
-    pixels: u64,
-    granted: std::rc::Rc<std::cell::Cell<bool>>,
-}
-
-impl Default for PixelBudget {
-    fn default() -> Self {
-        Self::with_limit(DECODE_PIXELS_AT_ONCE)
-    }
-}
-
-impl PixelBudget {
-    pub fn with_limit(limit: u64) -> Self {
-        Self(std::rc::Rc::new(std::cell::RefCell::new(BudgetState {
-            limit,
-            used: 0,
-            peak: 0,
-            waiting: Default::default(),
-        })))
-    }
-
-    /// Waits until `pixels` fit beside what is held, then holds them. Nothing held lets any one
-    /// image in, whatever its size.
-    pub async fn take(&self, pixels: u64) -> Held {
-        let granted = std::rc::Rc::new(std::cell::Cell::new(false));
-        let wait = {
-            let mut state = self.0.borrow_mut();
-            if state.used == 0 || (state.waiting.is_empty() && state.used + pixels <= state.limit) {
-                state.used += pixels;
-                state.peak = state.peak.max(state.used);
-                granted.set(true);
-                None
-            } else {
-                let (sender, receiver) = futures::channel::oneshot::channel();
-                state.waiting.push_back(Waiting {
-                    pixels,
-                    granted: granted.clone(),
-                    sender,
-                });
-                Some(receiver)
-            }
-        };
-        // Made before the wait: dropped while waiting, it takes the waiter out or gives back
-        // what it was let in with.
-        let held = Held {
-            budget: self.clone(),
-            pixels,
-            granted,
-        };
-        if let Some(receiver) = wait {
-            receiver.await.ok();
-        }
-        held
-    }
-
-    /// The most pixels held at once so far.
-    pub fn peak(&self) -> u64 {
-        self.0.borrow().peak
-    }
-
-    fn release(&self, pixels: u64) {
-        let mut state = self.0.borrow_mut();
-        state.used = state.used.saturating_sub(pixels);
-        self.admit(&mut state);
-    }
-
-    /// Lets waiting tiles in, in order, while they fit; a tile whose read was dropped is passed.
-    fn admit(&self, state: &mut BudgetState) {
-        while let Some(next) = state.waiting.front() {
-            if next.sender.is_canceled() {
-                state.waiting.pop_front();
-                continue;
-            }
-            if state.used != 0 && state.used + next.pixels > state.limit {
-                break;
-            }
-            let next = state.waiting.pop_front().expect("a waiting tile");
-            state.used += next.pixels;
-            state.peak = state.peak.max(state.used);
-            next.granted.set(true);
-            next.sender.send(()).ok();
-        }
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        if self.granted.get() {
-            self.budget.release(self.pixels);
-        }
-    }
-}
 
 /// What a file's first bytes say of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -228,42 +52,7 @@ impl Facts {
         }
     }
 
-    /// The tile's shape, height over width: an image's or a drawing's own, else its kind's
-    /// ([`shape`]).
-    pub fn shape(&self) -> f32 {
-        let own = match (self.pixels, self.drawing) {
-            (Some((w, h)), _) if w > 0 && h > 0 => Some(h as f32 / w as f32),
-            (_, Some((w, h))) if w > 0. && h > 0. => Some(h / w),
-            _ => None,
-        };
-        match self.class() {
-            Class::Picture => own.unwrap_or(match self.kind {
-                ValueKind::Pdf => shape::DOCUMENT_PAGE,
-                _ => shape::PICTURE,
-            }),
-            Class::File | Class::Absent => shape::COMPACT,
-        }
-    }
-
-    /// The pixels decoding this file takes: an image's own, a drawing or a page at the size a
-    /// thumbnail is made.
-    pub fn decode_pixels(&self) -> u64 {
-        match (self.pixels, self.drawing) {
-            (Some((w, h)), _) => u64::from(w) * u64::from(h),
-            _ => u64::from(THUMB_EDGE) * u64::from(THUMB_EDGE),
-        }
-    }
-
-    /// What the file is to the gallery ([`Class`]).
-    pub fn class(&self) -> Class {
-        match self.kind {
-            ValueKind::Image(_) | ValueKind::Svg => Class::Picture,
-            ValueKind::Pdf if PAGES_DRAWN => Class::Picture,
-            ValueKind::Pdf | ValueKind::Text | ValueKind::Binary => Class::File,
-        }
-    }
-
-    /// The kind in a word, as a tile's meta line starts.
+    /// The kind in a word, as a cover's line in its card's tooltip starts.
     pub fn kind_word(&self) -> &'static str {
         kind_word(self.kind)
     }
@@ -361,7 +150,7 @@ pub fn draws_whole(facts: &Facts, size: u64) -> bool {
     drawn && size <= IMAGE_MAX && pixels_fit
 }
 
-/// A tile's preview, made from what was read of its file.
+/// A cover's preview, made from what was read of its file.
 #[derive(Debug, Clone)]
 pub enum Look {
     /// Drawn: decoded and scaled, held until freed. `bytes` is what it holds.
@@ -378,7 +167,7 @@ pub enum Look {
 }
 
 impl Look {
-    /// The bytes the look holds, against the gallery's cap.
+    /// The bytes the look holds, against the Cards tab's cap.
     pub fn held(&self) -> usize {
         match self {
             Look::Image { bytes, .. } => *bytes,
@@ -450,7 +239,7 @@ fn thumbnail(format: ImageFormat, bytes: &[u8]) -> Option<(ShownImage, usize)> {
     ShownImage::from_rgba(width, height, rgba).map(|image| (image, held))
 }
 
-/// A text's first lines, as a tile shows them: at most [`TEXT_LINES`] lines and
+/// A text's first lines, as a cover shows them: at most [`TEXT_LINES`] lines and
 /// [`TEXT_SHOWN`] bytes, cut on a character's edge.
 fn first_lines(text: &str) -> String {
     let end = text.floor_char_boundary(TEXT_SHOWN);
@@ -461,8 +250,8 @@ fn first_lines(text: &str) -> String {
         .join("\n")
 }
 
-/// A tile's meta line for a managed file: its kind, an image's pixel size and its size
-/// ("PNG · 640 × 400 · 2.6 KB"); past what a tile draws, "open to see it".
+/// What a managed file is, in a line: its kind, an image's pixel size and its size
+/// ("PNG · 640 × 400 · 2.6 KB"); past what a cover draws, "open to see it".
 pub fn meta_line(facts: Option<&Facts>, size: u64) -> String {
     let size_text = studio_ui::format_bytes(size);
     // An empty value has no kind: its preview says it is empty.
@@ -503,7 +292,7 @@ mod tests {
     }
 
     /// An image's size is read from its first bytes, before it is decoded, and an image is
-    /// held at most [`THUMB_EDGE`] on its long side: a large picture costs a tile under a
+    /// held at most [`THUMB_EDGE`] on its long side: a large picture costs a cover under a
     /// megabyte, a small one its own pixels.
     #[test]
     fn an_image_is_judged_by_its_header_and_held_small() {
@@ -527,7 +316,7 @@ mod tests {
     /// Only the first bytes of a drawn kind show its icon, not a broken image; text shows its
     /// first lines; bytes and an empty value say what they are.
     #[test]
-    fn a_tile_shows_what_was_read_for_its_kind() {
+    fn a_cover_shows_what_was_read_for_its_kind() {
         let picture = png(300, 300);
         let size = picture.len() as u64;
         assert!(matches!(
@@ -580,10 +369,11 @@ mod tests {
         assert_eq!(meta_line(Some(&Facts::of(b"")), 0), "0 B");
     }
 
-    /// A tile's shape is its picture's own, read from a header in the first bytes (a JPEG's
-    /// past its metadata too), or a drawing's from its root element; other kinds take theirs.
+    /// A picture's size is read from a header in the first bytes (a JPEG's past its metadata
+    /// too), and a drawing's from its root element: what a cover fits inside its box, and what
+    /// says an image is too large to decode. Other kinds have none.
     #[test]
-    fn a_tiles_shape_comes_from_the_first_bytes_or_its_kind() {
+    fn a_pictures_size_comes_from_its_first_bytes() {
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
             .encode_image(&image::RgbImage::from_pixel(
@@ -602,95 +392,19 @@ mod tests {
         // Its first bytes only, the frame header past 20 KB of metadata.
         let facts = Facts::of(&with_metadata[..comment.len() + 1_000]);
         assert_eq!(facts.pixels, Some((300, 450)));
-        assert_eq!(facts.shape(), 1.5);
         let png = png(400, 100);
-        assert_eq!(Facts::of(&png[..32]).shape(), 0.25);
+        assert_eq!(Facts::of(&png[..32]).pixels, Some((400, 100)));
 
         let drawing = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 960 600"><rect/></svg>"#;
         assert_eq!(Facts::of(drawing).drawing, Some((960., 600.)));
-        assert_eq!(Facts::of(drawing).shape(), 0.625);
         let sized = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40px" height='80'></svg>"#;
-        assert_eq!(Facts::of(sized).shape(), 2.);
+        assert_eq!(Facts::of(sized).drawing, Some((40., 80.)));
         let no_size = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100%"></svg>"#;
-        assert_eq!(Facts::of(no_size).shape(), shape::PICTURE);
+        assert_eq!(Facts::of(no_size).drawing, None);
 
-        // A file that is not a picture is a compact typed tile, whatever its kind.
-        assert_eq!(Facts::of(b"some text").shape(), shape::COMPACT);
-        assert_eq!(Facts::of(&[0, 1, 2, 255]).shape(), shape::COMPACT);
-    }
-
-    /// The pixel budget lets tiles decode in order within its limit, gives back what a dropped
-    /// tile held or was waiting with, and lets one image in whatever its size.
-    #[test]
-    fn the_pixel_budget_admits_in_order_within_its_limit() {
-        use futures::FutureExt as _;
-        let budget = PixelBudget::with_limit(10);
-        let a = budget.take(6).now_or_never().expect("fits");
-        let mut b = Box::pin(budget.take(6));
-        assert!(
-            b.as_mut().now_or_never().is_none(),
-            "6 and 6 do not fit in 10"
-        );
-        // A small one waits behind the big one: first come, first served.
-        let mut c = Box::pin(budget.take(1));
-        assert!(c.as_mut().now_or_never().is_none());
-        drop(a);
-        // Admission is done when the budget lets go; the futures only observe it.
-        let b = b.now_or_never().expect("b let in");
-        let c = c
-            .now_or_never()
-            .expect("c let in after b, together with it (7 of 10)");
-        assert_eq!(budget.peak(), 7);
-        // Dropped while waiting: it takes nothing and holds nobody up.
-        let mut d = Box::pin(budget.take(9));
-        assert!(d.as_mut().now_or_never().is_none());
-        drop(d);
-        drop(b);
-        drop(c);
-        let big = budget
-            .take(50)
-            .now_or_never()
-            .expect("one image is let in whatever its size");
-        let mut next = Box::pin(budget.take(1));
-        assert!(
-            next.as_mut().now_or_never().is_none(),
-            "nothing else beside it"
-        );
-        drop(big);
-        assert!(next.now_or_never().is_some());
-    }
-
-    /// One rule says what a cell has to show, and the scope says which are placed: pictures
-    /// and files by default, a cell with nothing only on request. A PDF is a picture only where
-    /// its page is drawn.
-    #[test]
-    fn a_cell_is_a_picture_a_file_or_nothing_and_the_scope_places_it() {
-        let class = |bytes: &[u8]| Facts::of(bytes).class();
-        assert_eq!(class(&png(4, 4)), Class::Picture);
-        assert_eq!(
-            class(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
-            Class::Picture
-        );
-        assert_eq!(class(b"some text"), Class::File);
-        assert_eq!(class(&[0, 1, 2, 255]), Class::File);
-        assert_eq!(
-            class(b"%PDF-1.4\n"),
-            if PAGES_DRAWN {
-                Class::Picture
-            } else {
-                Class::File
-            }
-        );
-        assert_eq!(
-            Facts::of(b"%PDF-1.4\n").shape() == shape::COMPACT,
-            !PAGES_DRAWN
-        );
-        for class in [Class::Picture, Class::File] {
-            assert!(Scope::WithFile.shows(class));
-            assert!(Scope::All.shows(class));
+        for other in [&b"%PDF-1.4\n"[..], b"some text", &[0, 1, 2, 255]] {
+            let facts = Facts::of(other);
+            assert_eq!((facts.pixels, facts.drawing), (None, None));
         }
-        assert!(!Scope::WithFile.shows(Class::Absent));
-        assert!(Scope::All.shows(Class::Absent));
-        assert_eq!(Scope::WithFile.other().other(), Scope::WithFile);
     }
 }
