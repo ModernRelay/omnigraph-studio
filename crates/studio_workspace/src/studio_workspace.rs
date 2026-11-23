@@ -1912,6 +1912,17 @@ impl Workspace {
             .map(|item| item.as_ref())
     }
 
+    /// Keeps a tab that is its pane's preview, wherever it is: the person did work in it that
+    /// the tab cannot say with its dirty state (a Cards tab whose filters, order or format
+    /// changed, spec 048).
+    pub fn keep_tab(&mut self, id: EntityId) {
+        if let Some((pane, _)) = self.find_item(id)
+            && let Some(pane) = self.pane_mut(pane)
+        {
+            pane.keep(id);
+        }
+    }
+
     /// Keeps the active tab if it is the pane's preview: a view opened from it must not take its
     /// place (spec 020).
     pub fn keep_active_tab(&mut self, _cx: &mut Context<Self>) {
