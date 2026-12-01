@@ -5255,7 +5255,12 @@ impl QueryEditor {
                                     .meta("Click to see its changes"),
                             )
                             .on_click(move |event, window, cx| {
-                                open_write_commit(id.clone(), event.click_count() < 2, window, cx)
+                                open_write_commit(
+                                    id.clone(),
+                                    !studio_ui::ds::keeps_tab(event, cx),
+                                    window,
+                                    cx,
+                                )
                             })
                             .into_any_element(),
                     );

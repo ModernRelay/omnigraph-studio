@@ -61,7 +61,7 @@ pub use item::{
     register_node_inspector,
 };
 pub use open_failure::open_failure;
-use pane::{Member, Pane, PaneId, SplitAxis, SplitDirection, Step, Tab};
+use pane::{Member, Pane, PaneId, Place, SplitAxis, SplitDirection, Step, Tab};
 pub use panels::PanelPosition;
 use panels::{Dock, PanelEntry};
 pub use persistence::{
@@ -2072,17 +2072,34 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let left = self
+            .pane(pane_id)
+            .and_then(|pane| pane.active_item())
+            .map(|item| item.item_id());
         let Some(step) = self.pane_mut(pane_id).and_then(|pane| pane.step(back)) else {
             return;
         };
         match step {
             Step::Show(index) => self.activate_in(pane_id, index, false, window, cx),
-            Step::Reopen { saved, state } => self.reopen(pane_id, saved, state, window, cx),
+            Step::Reopen { saved, state } => {
+                let place = Place::Reopen {
+                    saved: saved.clone(),
+                    state: state.clone(),
+                };
+                if !self.reopen(pane_id, saved, state, window, cx)
+                    && let Some(pane) = self.pane_mut(pane_id)
+                {
+                    pane.undo_step(back, place, left);
+                }
+            }
         }
     }
 
     /// Opens a preview that was replaced, as its kind reopens it, in the preview slot, and puts
-    /// the person back where they were in it.
+    /// the person back where they were in it. The place goes only to a tab this made: when the
+    /// kind opened a tab that was open already (the same table, kept in a tab of its own), that
+    /// tab is shown as it is; when it opened nothing (the type left the schema), the person
+    /// stays where they are and `false` says the place was not reached.
     fn reopen(
         &mut self,
         pane_id: PaneId,
@@ -2090,19 +2107,35 @@ impl Workspace {
         state: Option<serde_json::Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(open) = ItemKinds::opener(cx, &saved.kind) else {
-            return;
+            return false;
         };
+        let before: Vec<EntityId> = self.all_items().map(|item| item.item_id()).collect();
+        let shown = self.active_item().map(|item| item.item_id());
         self.active_pane = pane_id;
         self.reopening = true;
         open(&saved.data, self, window, cx);
         self.reopening = false;
-        if let Some(state) = state
-            && let Some(item) = self.active_item()
-        {
-            item.restore_place(&state, window, cx);
+        let made = self
+            .all_items()
+            .find(|item| !before.contains(&item.item_id()));
+        if let Some(made) = made {
+            if let Some(state) = state {
+                made.restore_place(&state, window, cx);
+            }
+            return true;
         }
+        let now = self.active_item().map(|item| item.item_id());
+        if now == shown {
+            self.show_toast(
+                ToastKind::Info,
+                "That place is gone, so Back stays here.",
+                cx,
+            );
+            return false;
+        }
+        true
     }
 
     /// Closes a tab of the active pane; one with unsaved work or a write in flight asks first.
@@ -8931,6 +8964,99 @@ mod tests {
                 Some(kept.entity_id()),
                 "back to the tab that stayed"
             );
+        });
+    }
+
+    static PLACE_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn register_placed_that_can_be_gone(cx: &mut App) {
+        register_item_kind(cx, "placed", |data, workspace, window, cx| {
+            if !PLACE_GONE.load(std::sync::atomic::Ordering::SeqCst) {
+                open_placed(
+                    workspace,
+                    data.as_str().unwrap_or_default(),
+                    false,
+                    window,
+                    cx,
+                );
+            }
+        });
+    }
+
+    /// A restored place goes only to the tab the reopen made. A kind that opens nothing (its
+    /// type left the schema) leaves the person where they are and the place on the trail; one
+    /// that shows a tab already open leaves that tab's own place alone.
+    #[gpui::test]
+    fn a_place_back_cannot_reach_stays_on_the_trail(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+            register_placed_that_can_be_gone(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane;
+            let a = open_placed(workspace, "a", true, window, cx).unwrap();
+            a.update(cx, |a, _| a.row = 7);
+            open_placed(workspace, "b", true, window, cx);
+            let (back, forward) = {
+                let p = workspace.pane(pane).unwrap();
+                (p.back.len(), p.forward.len())
+            };
+
+            PLACE_GONE.store(true, std::sync::atomic::Ordering::SeqCst);
+            workspace.navigate(pane, true, window, cx);
+            PLACE_GONE.store(false, std::sync::atomic::Ordering::SeqCst);
+            let p = workspace.pane(pane).unwrap();
+            assert_eq!(
+                workspace
+                    .active_item()
+                    .map(|item| item.tab_title(cx).to_string()),
+                Some("b".into()),
+                "it stays on b"
+            );
+            assert_eq!(
+                (p.back.len(), p.forward.len()),
+                (back, forward),
+                "the trail is as it was"
+            );
+
+            workspace.navigate(pane, true, window, cx);
+            let row = workspace
+                .active_item()
+                .and_then(|item| item.to_any().downcast::<Placed>().ok())
+                .map(|a| a.read(cx).row);
+            assert_eq!(row, Some(7), "once it opens, Back reaches it");
+        });
+    }
+
+    #[gpui::test]
+    fn back_leaves_the_place_of_a_tab_that_is_open_already(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+            register_placed_that_can_be_gone(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane;
+            let old = open_placed(workspace, "a", true, window, cx).unwrap();
+            old.update(cx, |a, _| a.row = 7);
+            open_placed(workspace, "b", true, window, cx);
+            // The same thing, kept in a tab of its own, on another row.
+            let live = open_placed(workspace, "a", false, window, cx).unwrap();
+            live.update(cx, |a, _| a.row = 3);
+            open_placed(workspace, "c", true, window, cx);
+            for _ in 0..4 {
+                workspace.navigate(pane, true, window, cx);
+            }
+            assert_eq!(live.read(cx).row, 3, "the open tab keeps its row");
+            let rows: Vec<u64> = workspace
+                .all_items()
+                .filter_map(|item| item.to_any().downcast::<Placed>().ok())
+                .map(|a| a.read(cx).row)
+                .collect();
+            assert!(!rows.contains(&7), "the old row went to no tab: {rows:?}");
         });
     }
 

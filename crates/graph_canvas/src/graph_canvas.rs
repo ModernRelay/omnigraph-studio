@@ -129,8 +129,6 @@ pub fn init(cx: &mut App) {
             open_ontology(workspace, action.preview, window, cx);
         });
         workspace.register_action(|workspace, action: &ShowNodeOnCanvas, window, cx| {
-            // The tab it was opened from stays (spec 020).
-            workspace.keep_active_tab(cx);
             let node = NodeRef::new(action.type_name.clone(), action.id.clone());
             open_canvas(
                 workspace,

@@ -132,6 +132,22 @@ impl<T: Tab> Pane<T> {
         }
     }
 
+    /// Takes back a [`Self::step`] that went nowhere (the place could not be opened): `place` is
+    /// on the trail it came from again, and the tab left, `active` then, is off the other.
+    pub fn undo_step(&mut self, back: bool, place: Place, active: Option<EntityId>) {
+        let (from, to) = if back {
+            (&mut self.forward, &mut self.back)
+        } else {
+            (&mut self.back, &mut self.forward)
+        };
+        if let Some(active) = active
+            && from.last() == Some(&Place::Tab(active))
+        {
+            from.pop();
+        }
+        to.push(place);
+    }
+
     /// A tab that will not come back as it is (a preview replaced in place): its places become
     /// the way to open it again, or go when it cannot be saved.
     pub fn retire(&mut self, id: EntityId, saved: Option<(SavedItem, Option<Value>)>) {

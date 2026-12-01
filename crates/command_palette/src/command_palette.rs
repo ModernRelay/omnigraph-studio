@@ -18,6 +18,7 @@ mod matching;
 mod recent;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use editor::{Editor, EditorEvent};
@@ -33,7 +34,7 @@ use graph_store::scope::ReadScope;
 use graph_store::{EntityKind, GraphSession, Loadable, SessionEvent};
 use serde_json::Value;
 use studio_actions::agent::Ask;
-use studio_actions::graph::{OpenNode, OpenQueryFile, OpenSavedView, OpenStoredQuery, OpenType};
+use studio_actions::graph::{OpenQueryFile, OpenSavedView, OpenStoredQuery, OpenType};
 use studio_actions::palette::{AskAgent, ShowScope};
 use studio_actions::workspace::{GoTo, ShowKeyBindings, SwitchBranch, ToggleCommandPalette};
 use studio_ui::ds::Tipped;
@@ -274,12 +275,12 @@ enum Row {
         description: Option<&'static str>,
     },
     Type {
-        action: Box<dyn Action>,
+        action: Opens,
         kind: &'static str,
         count: Option<i64>,
     },
     Node {
-        action: Box<dyn Action>,
+        action: Opens,
         type_name: String,
         /// The property the text matched, with its text, when not the id or the name.
         matched: Option<(String, String)>,
@@ -295,18 +296,18 @@ enum Row {
     },
     /// A saved view of this graph, and the type it shows.
     View {
-        action: Box<dyn Action>,
+        action: Opens,
         type_name: String,
         /// The stored query a query view runs (spec 024); `None` for a type view.
         query: Option<String>,
     },
     /// A saved query file of this graph.
     Saved {
-        action: Box<dyn Action>,
+        action: Opens,
     },
     /// A stored query the server serves for this graph.
     Stored {
-        action: Box<dyn Action>,
+        action: Opens,
         mutation: bool,
         description: Option<String>,
     },
@@ -321,20 +322,25 @@ enum Row {
     },
 }
 
-impl Row {
-    /// Whether the row goes to a thing: Enter opens it in the pane's preview slot, and ⌘ Enter
-    /// keeps its tab (navigation.md, R1), as a click and a double click do on a sidebar row.
-    fn goes_to_thing(&self) -> bool {
-        matches!(
-            self,
-            Row::Type { .. }
-                | Row::Node { .. }
-                | Row::View { .. }
-                | Row::Saved { .. }
-                | Row::Stored { .. }
-        )
+/// How a row that goes to a thing opens it: in the pane's preview slot, or with `keep` in a tab
+/// of its own (navigation.md, R1), as a click and a double click do on a sidebar row. A row that
+/// goes to a thing holds one of these and no finished action, so a kind of row added later has
+/// its `keep` by construction.
+#[derive(Clone)]
+struct Opens(Rc<dyn Fn(bool) -> Box<dyn Action>>);
+
+impl Opens {
+    fn new(open: impl Fn(bool) -> Box<dyn Action> + 'static) -> Self {
+        Self(Rc::new(open))
     }
 
+    /// The action that opens it, previewed unless `keep`.
+    fn open(&self, keep: bool) -> Box<dyn Action> {
+        (self.0)(keep)
+    }
+}
+
+impl Row {
     /// Whether the row is a way on (more of a type, Retry) rather than a result.
     fn is_way_on(&self) -> bool {
         matches!(self, Row::MoreIn { .. } | Row::Retry { .. })
@@ -342,14 +348,15 @@ impl Row {
 }
 
 impl Row {
-    fn action(&self) -> Option<&dyn Action> {
+    /// What running the row does; a row that goes to a thing keeps its tab when `keep`.
+    fn action(&self, keep: bool) -> Option<Box<dyn Action>> {
         match self {
-            Row::Action { action, .. }
-            | Row::Type { action, .. }
+            Row::Action { action, .. } => Some(action.boxed_clone()),
+            Row::Type { action, .. }
             | Row::Node { action, .. }
             | Row::Saved { action }
             | Row::View { action, .. }
-            | Row::Stored { action, .. } => Some(action.as_ref()),
+            | Row::Stored { action, .. } => Some(action.open(keep)),
             Row::Branch { .. } | Row::Tab { .. } | Row::MoreIn { .. } | Row::Retry { .. } => None,
         }
     }
@@ -667,10 +674,14 @@ impl CommandPalette {
                     key: format!("query-file:{path}"),
                     group: Group::Query,
                 };
+                let opens = path.clone();
                 let row = Row::Saved {
-                    action: Box::new(OpenQueryFile {
-                        path: Some(path),
-                        ..Default::default()
+                    action: Opens::new(move |keep| {
+                        Box::new(OpenQueryFile {
+                            path: Some(opens.clone()),
+                            preview: !keep,
+                            ..Default::default()
+                        })
                     }),
                 };
                 (row, candidate)
@@ -899,10 +910,13 @@ impl CommandPalette {
                 group: Group::Node,
             });
             self.rows.push(Row::Node {
-                action: Box::new(OpenNode {
-                    type_name: type_name.clone(),
-                    id: hit.id.clone(),
-                }),
+                action: {
+                    let thing = studio_actions::Thing::Node {
+                        type_name: type_name.clone(),
+                        id: hit.id.clone(),
+                    };
+                    Opens::new(move |keep| thing.go_to(None, None, keep))
+                },
                 type_name: type_name.clone(),
                 matched: hit.matched.clone(),
             });
@@ -1230,11 +1244,7 @@ impl CommandPalette {
             }
             _ => {}
         }
-        let action = row.action().map(|action| action.boxed_clone());
-        let action = match action {
-            Some(action) if row.goes_to_thing() => Some(go_to_as(action, keep)),
-            action => action,
-        };
+        let action = row.action(keep);
         let branch = match row {
             Row::Branch { name, .. } => Some(name.clone()),
             _ => None,
@@ -1530,45 +1540,6 @@ fn add_branch_rows(
     }
 }
 
-/// The action of a row that goes to a thing, as the palette runs it: in the pane's preview slot,
-/// or with `keep` in a tab of its own. An open tab is activated either way.
-fn go_to_as(action: Box<dyn Action>, keep: bool) -> Box<dyn Action> {
-    let preview = !keep;
-    let any = action.as_any();
-    if let Some(open) = any.downcast_ref::<OpenType>() {
-        return Box::new(OpenType {
-            preview,
-            ..open.clone()
-        });
-    }
-    if let Some(open) = any.downcast_ref::<OpenSavedView>() {
-        return Box::new(OpenSavedView {
-            preview,
-            ..open.clone()
-        });
-    }
-    if let Some(open) = any.downcast_ref::<OpenStoredQuery>() {
-        return Box::new(OpenStoredQuery {
-            preview,
-            ..open.clone()
-        });
-    }
-    if let Some(open) = any.downcast_ref::<OpenQueryFile>() {
-        return Box::new(OpenQueryFile {
-            preview,
-            ..open.clone()
-        });
-    }
-    if let Some(open) = any.downcast_ref::<OpenNode>() {
-        return studio_actions::Thing::Node {
-            type_name: open.type_name.clone(),
-            id: open.id.clone(),
-        }
-        .go_to(None, None, keep);
-    }
-    action
-}
-
 /// Rows for the graph's stored queries, when opening one is available where the person is.
 fn add_stored_rows(
     session: &Entity<GraphSession>,
@@ -1596,7 +1567,15 @@ fn add_stored_rows(
             group: Group::Query,
         });
         rows.push(Row::Stored {
-            action: Box::new(open(&query.name)),
+            action: {
+                let open = open(&query.name);
+                Opens::new(move |keep| {
+                    Box::new(OpenStoredQuery {
+                        preview: !keep,
+                        ..open.clone()
+                    })
+                })
+            },
             mutation: query.mutation,
             description: query.description.clone(),
         });
@@ -1648,7 +1627,15 @@ fn add_view_rows(
             group: Group::View,
         });
         rows.push(Row::View {
-            action: Box::new(open(view.key())),
+            action: {
+                let open = open(view.key());
+                Opens::new(move |keep| {
+                    Box::new(OpenSavedView {
+                        preview: !keep,
+                        ..open.clone()
+                    })
+                })
+            },
             type_name: view.type_name.clone(),
             query: view.query.as_ref().map(|query| query.label()),
         });
@@ -1698,7 +1685,12 @@ fn add_type_rows(
         });
         rows.push(Row::Type {
             count: session.count_of(entity, &name),
-            action: Box::new(action),
+            action: Opens::new(move |keep| {
+                Box::new(OpenType {
+                    preview: !keep,
+                    ..action.clone()
+                })
+            }),
             kind,
         });
     }
@@ -2532,7 +2524,7 @@ mod tests {
             };
             assert_eq!(type_name, "Person");
             assert_eq!(
-                action.as_any().downcast_ref::<OpenSavedView>(),
+                action.open(true).as_any().downcast_ref::<OpenSavedView>(),
                 Some(&OpenSavedView {
                     id: "v1".into(),
                     preview: false,
@@ -2565,7 +2557,7 @@ mod tests {
                 panic!("a stored query's row");
             };
             assert_eq!(
-                action.as_any().downcast_ref::<OpenStoredQuery>(),
+                action.open(true).as_any().downcast_ref::<OpenStoredQuery>(),
                 Some(&OpenStoredQuery {
                     name: "people_titled".into(),
                     view: None,

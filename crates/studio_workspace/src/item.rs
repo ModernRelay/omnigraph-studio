@@ -229,11 +229,11 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
     /// tab that can be named can be linked (navigation.md, R6); `None` is a tab that shows no
     /// thing (settings, a conversation), which links to the graph.
     fn link(&self, cx: &App) -> Option<studio_actions::Link> {
-        Some(studio_actions::Link::Thing {
-            thing: self.thing(cx)?,
-            view: self.view_kind(cx),
-            at_commit: self.held_at(cx),
-        })
+        Some(studio_actions::Link::thing(
+            self.thing(cx)?,
+            self.view_kind(cx),
+            self.held_at(cx),
+        ))
     }
 
     /// Where the person is in the tab (the selected row, the scroll), for the Trail: kept with a

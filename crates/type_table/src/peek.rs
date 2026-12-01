@@ -5295,8 +5295,10 @@ impl NodePeek {
                         let row = if on_page {
                             // A click goes to the related node: its tab if it is open, else the
                             // pane's preview slot, which a walk of many hops reuses. The page
-                            // keeps the node as its selection, so Back returns to it there. A
-                            // double click or ⌘-click keeps the tab (navigation.md, R1).
+                            // keeps the node as its selection, so Back returns to it there. The
+                            // click replaces the page under the pointer, so a double click would
+                            // land its second click on the node's page: only ⌘-click (Ctrl)
+                            // keeps the tab (navigation.md, R1).
                             let (ty, id) = (other.clone(), neighbour.id.clone());
                             let selected = self
                                 .selected
@@ -5309,13 +5311,14 @@ impl NodePeek {
                             let held = open.at_commit.clone();
                             row.selected(selected)
                                 .tip(studio_ui::ds::tooltip(format!(
-                                    "Open {} · double-click keeps the tab",
-                                    neighbour.id
+                                    "Open {} · {}-click keeps the tab",
+                                    neighbour.id,
+                                    studio_ui::ds::KEEP_TAB_KEY
                                 )))
                                 .on_click(cx.listener(
                                     move |this, event: &gpui::ClickEvent, window, cx| {
                                         this.select_related(&ty, &id, cx);
-                                        let keep = studio_ui::ds::keeps_tab(event, cx);
+                                        let keep = studio_ui::ds::keeps_tab_by_modifier(event, cx);
                                         window.dispatch_action(
                                             thing.go_to(None, held.as_deref(), keep),
                                             cx,
@@ -5331,7 +5334,7 @@ impl NodePeek {
                             )))
                             .on_click(move |event, window, cx| {
                                 let mut open = open.clone();
-                                open.preview = event.click_count() < 2;
+                                open.preview = !studio_ui::ds::keeps_tab(event, cx);
                                 window.dispatch_action(Box::new(open), cx);
                             })
                         };
@@ -5385,7 +5388,7 @@ impl NodePeek {
                             )))
                             .on_click(move |event, window, cx| {
                                 let mut open = open.clone();
-                                open.preview = event.click_count() < 2;
+                                open.preview = !studio_ui::ds::keeps_tab(event, cx);
                                 window.dispatch_action(Box::new(open), cx);
                             }),
                         ),
@@ -5408,7 +5411,7 @@ impl NodePeek {
 }
 
 /// Opening a related node's page, at the commit the view holds or the head: as a preview, which
-/// a second click keeps.
+/// a double click or ⌘-click keeps ([`studio_ui::ds::keeps_tab`]).
 fn open_node(type_name: &str, id: &str, at_commit: Option<String>) -> OpenNodePage {
     OpenNodePage {
         type_name: type_name.to_owned(),
