@@ -1,8 +1,21 @@
 $ cargo test -p type_table --lib -- a_restored_place a_table_with_no_cursor
+test table::tests::a_table_with_no_cursor_keeps_its_scroll_place ... ok
+test table::tests::a_restored_place_ends_at_the_first_thing_the_person_does ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 312 filtered out; finished in 0.12s
 
 $ cargo test -p studio_workspace --lib -- a_place_back back_leaves back_reopens
+test pane::tests::back_reopens_a_replaced_preview ... ok
+test tests::back_reopens_a_replaced_preview_where_the_person_was ... ok
+test tests::a_place_back_cannot_reach_stays_on_the_trail ... ok
+test tests::back_leaves_the_place_of_a_tab_that_is_open_already ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 84 filtered out; finished in 0.03s
 
 $ cargo test -p studio_actions --lib -- going_to every_view
+test tests::every_view_kind_is_listed_and_parses ... ok
+test tests::going_to_a_thing_previews_unless_kept ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
 
 $ cargo test -p studio_ui --lib -- command_key_alone
+test ds::tests::a_row_that_replaces_the_view_keeps_its_tab_by_the_command_key_alone ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 64 filtered out; finished in 0.00s
 
