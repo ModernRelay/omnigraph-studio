@@ -50,6 +50,8 @@ pub struct Masonry {
     by_column: Vec<Vec<usize>>,
     /// Where each column's next tile goes.
     bottoms: Vec<f32>,
+    /// How many rows were skipped since the last one placed.
+    skip_run: usize,
 }
 
 impl Masonry {
@@ -65,6 +67,7 @@ impl Masonry {
             places: Vec::new(),
             by_column: vec![Vec::new(); columns],
             bottoms: vec![0.; columns],
+            skip_run: 0,
         }
     }
 
@@ -131,12 +134,30 @@ impl Masonry {
         self.bottoms[column] = place.bottom() + self.gap;
         self.by_column[column].push(self.places.len());
         self.places.push(Some(place));
+        self.skip_run = 0;
         place
     }
 
     /// Decides the next row to have no place.
     pub fn skip(&mut self) {
         self.places.push(None);
+        self.skip_run += 1;
+    }
+
+    /// How many rows in a row, ending at the last one decided, were skipped.
+    pub fn skip_run(&self) -> usize {
+        self.skip_run
+    }
+
+    /// The nearest row after `row` that has a place, and the nearest before it.
+    pub fn next_shown(&self, row: usize) -> Option<usize> {
+        (row + 1..self.places.len()).find(|&r| self.places[r].is_some())
+    }
+
+    pub fn prev_shown(&self, row: usize) -> Option<usize> {
+        (0..row.min(self.places.len()))
+            .rev()
+            .find(|&r| self.places[r].is_some())
     }
 
     fn at(&self, row: usize) -> &Place {
@@ -308,6 +329,15 @@ mod tests {
         assert_eq!((m.first(), m.last()), (Some(1), Some(4)));
         assert_eq!(m.vertical(0, 1), None);
         assert_eq!(m.meeting(0.0..10.), [1, 3, 4]);
+        assert_eq!((m.next_shown(1), m.next_shown(4)), (Some(3), None));
+        assert_eq!((m.prev_shown(3), m.prev_shown(1)), (Some(1), None));
+        // The run counts back from the last row decided, and a placed tile ends it.
+        assert_eq!(m.skip_run(), 0);
+        m.skip();
+        m.skip();
+        assert_eq!(m.skip_run(), 2);
+        m.place(1.);
+        assert_eq!(m.skip_run(), 0);
     }
 
     /// A tile is shown while it meets the span, whatever its column.

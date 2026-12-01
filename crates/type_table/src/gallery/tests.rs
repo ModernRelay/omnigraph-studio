@@ -93,7 +93,7 @@ fn open(
     opening: ShowSetInGallery,
     cx: &mut TestAppContext,
 ) -> (Entity<TypeGallery>, &mut VisualTestContext) {
-    open_reaching(session, opening, Reach::default(), cx)
+    open_scoped(session, opening, Scope::default(), cx)
 }
 
 /// As [`open`], placing every row from the first read: for the tests of paging and reading,
@@ -103,13 +103,13 @@ fn open_all(
     opening: ShowSetInGallery,
     cx: &mut TestAppContext,
 ) -> (Entity<TypeGallery>, &mut VisualTestContext) {
-    open_reaching(session, opening, Reach::All, cx)
+    open_scoped(session, opening, Scope::All, cx)
 }
 
-fn open_reaching(
+fn open_scoped(
     session: Entity<GraphSession>,
     opening: ShowSetInGallery,
-    reach: Reach,
+    scope: Scope,
     cx: &mut TestAppContext,
 ) -> (Entity<TypeGallery>, &mut VisualTestContext) {
     cx.run_until_parked();
@@ -123,7 +123,7 @@ fn open_reaching(
             cx,
         );
         // Before any read lands.
-        gallery.reach = reach;
+        gallery.shows = scope;
         gallery
     });
     gallery.update_in(cx, |gallery, window, cx| {
@@ -245,7 +245,7 @@ async fn a_tile_is_as_tall_as_its_files_shape(cx: &mut TestAppContext) {
         assert!(m.place_of(3).is_none(), "no file, no tile");
         assert_eq!((gallery.without_file, m.skipped()), (1, 1));
     });
-    gallery.update(cx, |gallery, cx| gallery.toggle_reach(cx));
+    gallery.update(cx, |gallery, cx| gallery.toggle_scope(cx));
     settle(cx);
     gallery.read_with(cx, |gallery, _| {
         let width = gallery.masonry.width();
@@ -297,7 +297,7 @@ async fn rows_without_a_file_do_not_lead_the_gallery(cx: &mut TestAppContext) {
         gallery.move_to_end(cx);
         assert_eq!(gallery.cursor, Some(13));
     });
-    gallery.update(cx, |gallery, cx| gallery.toggle_reach(cx));
+    gallery.update(cx, |gallery, cx| gallery.toggle_scope(cx));
     settle(cx);
     gallery.read_with(cx, |gallery, _| {
         let m = &gallery.masonry;
@@ -437,10 +437,7 @@ async fn a_placed_tile_keeps_its_place_when_later_shapes_arrive(cx: &mut TestApp
     gallery.read_with(cx, |gallery, _| {
         let key = |i: usize| (format!("n{i:03}"), "attachment".to_owned());
         assert!(
-            gallery
-                .tiles
-                .get(&key(5))
-                .is_some_and(|t| t.shape.is_some()),
+            gallery.tiles.get(&key(5)).is_some_and(|t| t.fit.is_some()),
             "a later shape landed and waits"
         );
         assert!(gallery.masonry.placed() < gallery.rows.len());
@@ -605,7 +602,7 @@ async fn a_gallery_of_listed_rows_holds_them_in_their_order(cx: &mut TestAppCont
         select: Some("n002".into()),
         ..opening("Note")
     };
-    let (gallery, cx) = open(session, listed, cx);
+    let (gallery, cx) = open_all(session, listed, cx);
     gallery.read_with(cx, |gallery, _| {
         let ids: Vec<&str> = gallery.rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["n007", "n002", "n015"]);
@@ -646,7 +643,7 @@ async fn previews_past_the_cap_are_let_go_farthest_first(cx: &mut TestAppContext
         gallery.let_go_past_cap(cx);
         assert!(tile(gallery, near) > 0, "a tile shown keeps its preview");
         assert_eq!(tile(gallery, far), 0);
-        assert!(gallery.tiles[&key(far)].shape.is_some(), "its shape stays");
+        assert!(gallery.tiles[&key(far)].fit.is_some(), "its shape stays");
     });
 }
 
@@ -670,7 +667,7 @@ async fn a_branch_marks_its_tiles_and_places_removed_rows_first(cx: &mut TestApp
     blobs.set("Note/n900/attachment", b"what it held");
     cx.run_until_parked();
     session.update(cx, |session, cx| session.set_branch("fix".into(), cx));
-    let (gallery, cx) = open(session, opening("Note"), cx);
+    let (gallery, cx) = open_all(session, opening("Note"), cx);
     gallery.read_with(cx, |gallery, _| {
         let ids: Vec<&str> = gallery.rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["n900", "n000", "n001", "n002"]);
@@ -775,7 +772,7 @@ async fn an_empty_page_that_is_not_the_last_reads_on(cx: &mut TestAppContext) {
         sort: Some(json!({ "property": "written", "descending": false })),
         ..opening("Note")
     };
-    let (gallery, cx) = open(session, sorted, cx);
+    let (gallery, cx) = open_all(session, sorted, cx);
     gallery.read_with(cx, |gallery, _| {
         assert_eq!(gallery.rows.len(), 10, "the rows without a date were read");
         assert_eq!(gallery.cursor, Some(0));
@@ -959,7 +956,7 @@ async fn the_cursor_opens_on_a_removed_row_once_it_is_placed(cx: &mut TestAppCon
         select: Some("n900".into()),
         ..opening("Note")
     };
-    let (gallery, cx) = open(session, at, cx);
+    let (gallery, cx) = open_all(session, at, cx);
     gallery.read_with(cx, |gallery, _| {
         assert_eq!(gallery.cursor, Some(0));
         assert_eq!(gallery.rows[0].id, "n900");
@@ -1109,4 +1106,139 @@ async fn retry_with_no_row_shown_reads_the_page_again_at_the_pin(cx: &mut TestAp
         "the failed page asked again: {last:?}"
     );
     assert_eq!(last.1, json!("c0"), "at the pin: {asked:?}");
+}
+
+/// The cursor is always on a tile: a gallery that opens on rows without a file puts it on the
+/// first tile, so the inspector, Enter and ⌘↵ act on what is on screen, and a switch of scope
+/// that hides the cursor's row moves it (and drops picks of hidden rows) rather than leaving it
+/// on a row with no tile.
+#[gpui::test]
+async fn the_cursor_and_picks_are_always_on_tiles(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(14), None, cx);
+    for i in [8, 9, 11, 13] {
+        blobs.set(&format!("Note/n{i:03}/attachment"), &png(100, 150, false));
+    }
+    let (gallery, cx) = open(session, opening("Note"), cx);
+    let on_a_tile = |gallery: &TypeGallery| {
+        let row = gallery.cursor.expect("a cursor");
+        assert!(
+            gallery.masonry.place_of(row).is_some(),
+            "cursor on row {row}, no tile"
+        );
+        assert_eq!(
+            gallery.selected_row_id(),
+            Some(gallery.rows[row].id.as_str())
+        );
+    };
+    gallery.read_with(cx, |gallery, _| {
+        assert_eq!(gallery.cursor, Some(8), "the first tile, not row 0");
+        on_a_tile(gallery);
+    });
+    // Scope All: the cursor stays; pick row 3 (now a tile), then back to rows with a file.
+    gallery.update(cx, |gallery, cx| gallery.toggle_scope(cx));
+    settle(cx);
+    gallery.update(cx, |gallery, cx| {
+        gallery.set_cursor(3, cx);
+        gallery.pick(3, false, cx);
+        gallery.pick(9, false, cx);
+        assert_eq!(gallery.picks.len(), 2);
+        gallery.toggle_scope(cx);
+    });
+    settle(cx);
+    gallery.read_with(cx, |gallery, _| {
+        assert_eq!(
+            gallery.cursor,
+            Some(8),
+            "the next tile after the hidden row"
+        );
+        on_a_tile(gallery);
+        let picked: Vec<&str> = gallery.picks.iter().map(String::as_str).collect();
+        assert_eq!(picked, ["n009"], "a pick of a hidden row is dropped");
+    });
+}
+
+/// Opened at a table row that has no file, the gallery's cursor goes to the nearest tile after
+/// it (else before it).
+#[gpui::test]
+async fn opened_at_a_row_without_a_file_the_cursor_goes_to_the_nearest_tile(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(14), None, cx);
+    for i in [2, 12] {
+        blobs.set(&format!("Note/n{i:03}/attachment"), &png(100, 150, false));
+    }
+    let at = |row: &str| ShowSetInGallery {
+        select: Some(row.into()),
+        ..opening("Note")
+    };
+    let (gallery, cx) = open(session.clone(), at("n005"), cx);
+    gallery.read_with(cx, |gallery, _| assert_eq!(gallery.cursor, Some(12)));
+    let (gallery, cx) = open(session, at("n013"), cx);
+    gallery.read_with(cx, |gallery, _| assert_eq!(gallery.cursor, Some(12)));
+}
+
+/// The default scope reads a bounded run of rows with no file and then stops with an exit
+/// (constitution IX): one `HEAD` per row for a whole type of 3,000 rows without a file was
+/// read before. "Read on" asks for one more run; the other exit shows every row.
+#[gpui::test]
+async fn a_long_run_of_rows_without_a_file_is_read_to_a_cap_with_an_exit(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(3_000), None, cx);
+    let heads = |blobs: &crate::test_support::Blobs| {
+        blobs
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|read| read.starts_with("HEAD "))
+            .count()
+    };
+    let (gallery, cx) = open(session, opening("Note"), cx);
+    for _ in 0..40 {
+        settle(cx);
+    }
+    let first = heads(&blobs);
+    gallery.read_with(cx, |gallery, _| {
+        assert!(gallery.stalled(), "stopped, with an exit");
+        let looked = gallery.masonry.placed();
+        assert!(
+            (LOOK_RUN..LOOK_RUN + 2 * READS_AT_ONCE * 8).contains(&looked),
+            "read a run of rows, not the type: {looked}"
+        );
+        assert!(
+            gallery.rows.len() < 1_000,
+            "{} rows read",
+            gallery.rows.len()
+        );
+    });
+    assert!(first < 1_000, "{first} HEADs");
+    cx.draw(
+        gpui::point(px(0.), px(0.)),
+        gpui::size(px(1200.), px(800.)),
+        |_, _| gallery.clone().into_any_element(),
+    );
+    assert!(
+        cx.debug_bounds("gallery-stalled").is_some(),
+        "the exit is drawn"
+    );
+    // Read on: one more run, then it stops again.
+    gallery.update(cx, |gallery, cx| gallery.look_on(cx));
+    for _ in 0..40 {
+        settle(cx);
+    }
+    let second = heads(&blobs);
+    gallery.read_with(cx, |gallery, _| {
+        assert!(gallery.stalled());
+        assert!(gallery.masonry.placed() >= 2 * LOOK_RUN);
+    });
+    assert!(
+        second > first && second < first + 2 * LOOK_RUN,
+        "{first} then {second}"
+    );
+    // The other exit: every row is a tile, and nothing is stalled.
+    gallery.update(cx, |gallery, cx| gallery.toggle_scope(cx));
+    settle(cx);
+    gallery.read_with(cx, |gallery, _| assert!(!gallery.stalled()));
 }
