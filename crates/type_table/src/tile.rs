@@ -24,17 +24,59 @@ const TEXT_LINES: usize = 12;
 /// The shapes a tile takes, as height over width, where its file's first bytes say none
 /// (spec 035): each kind one shape, so the tile is placed as soon as its kind is known.
 pub mod shape {
-    /// A row without a file, an empty value, an external reference or a cell that could not be
-    /// read: a short band, so it takes little room among pictures.
-    pub const NO_FILE: f32 = 0.5;
-    /// A PDF: a letter page upright.
-    pub const DOCUMENT: f32 = 11. / 8.5;
-    /// Text: a square, room for its first lines.
-    pub const TEXT: f32 = 1.;
-    /// Other bytes: a landscape card for its icon.
-    pub const BYTES: f32 = 0.75;
+    /// A tile that is a typed label, not a picture (a [`super::Class::File`], or a row without
+    /// a file shown on request): a short band, so it takes little room among pictures.
+    pub const COMPACT: f32 = 0.5;
+    /// A PDF's first page where it is drawn: a letter page upright.
+    pub const DOCUMENT_PAGE: f32 = 11. / 8.5;
     /// An image or SVG whose size is not in its first bytes.
     pub const PICTURE: f32 = 1.;
+}
+
+/// Whether a PDF's first page is drawn, so that a PDF is a picture (`pdf::render`): on macOS.
+pub const PAGES_DRAWN: bool = cfg!(target_os = "macos");
+
+/// What an entity's cell is to the gallery: the one rule for what it has to show.
+///
+/// A [`Class::Picture`] is drawn at its own shape; a [`Class::File`] is a compact typed tile
+/// (icon, kind, name) and never a broken image; a [`Class::Absent`] cell has nothing to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// A raster image or drawing, and a PDF where its first page is drawn.
+    Picture,
+    /// Any other file, an external reference, or a cell that could not be read.
+    File,
+    /// Null, or an empty value.
+    Absent,
+}
+
+/// Which entities the gallery places; the rest stay reachable by switching scope, never as
+/// empty tiles among the rest. Rows keep the set's order in every scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// Every entity with something to show: a picture or a file.
+    #[default]
+    WithFile,
+    /// Every entity, those with nothing to show as a short band.
+    All,
+}
+
+impl Scope {
+    /// Whether a tile of `class` is placed in this scope.
+    pub fn shows(self, class: Class) -> bool {
+        match (self, class) {
+            (Scope::All, _) => true,
+            (Scope::WithFile, Class::Absent) => false,
+            (Scope::WithFile, _) => true,
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Scope::WithFile => Scope::All,
+            Scope::All => Scope::WithFile,
+        }
+    }
 }
 
 /// What a file's first bytes say of it.
@@ -74,12 +116,22 @@ impl Facts {
             (_, Some((w, h))) if w > 0. && h > 0. => Some(h / w),
             _ => None,
         };
-        own.unwrap_or(match self.kind {
-            ValueKind::Image(_) | ValueKind::Svg => shape::PICTURE,
-            ValueKind::Pdf => shape::DOCUMENT,
-            ValueKind::Text => shape::TEXT,
-            ValueKind::Binary => shape::BYTES,
-        })
+        match self.class() {
+            Class::Picture => own.unwrap_or(match self.kind {
+                ValueKind::Pdf => shape::DOCUMENT_PAGE,
+                _ => shape::PICTURE,
+            }),
+            Class::File | Class::Absent => shape::COMPACT,
+        }
+    }
+
+    /// What the file is to the gallery ([`Class`]).
+    pub fn class(&self) -> Class {
+        match self.kind {
+            ValueKind::Image(_) | ValueKind::Svg => Class::Picture,
+            ValueKind::Pdf if PAGES_DRAWN => Class::Picture,
+            ValueKind::Pdf | ValueKind::Text | ValueKind::Binary => Class::File,
+        }
     }
 
     /// The kind in a word, as a tile's meta line starts.
@@ -433,8 +485,42 @@ mod tests {
         let no_size = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100%"></svg>"#;
         assert_eq!(Facts::of(no_size).shape(), shape::PICTURE);
 
-        assert_eq!(Facts::of(b"%PDF-1.4\n").shape(), shape::DOCUMENT);
-        assert_eq!(Facts::of(b"some text").shape(), shape::TEXT);
-        assert_eq!(Facts::of(&[0, 1, 2, 255]).shape(), shape::BYTES);
+        // A file that is not a picture is a compact typed tile, whatever its kind.
+        assert_eq!(Facts::of(b"some text").shape(), shape::COMPACT);
+        assert_eq!(Facts::of(&[0, 1, 2, 255]).shape(), shape::COMPACT);
+    }
+
+    /// One rule says what a cell has to show, and the scope says which are placed: pictures
+    /// and files by default, a cell with nothing only on request. A PDF is a picture only where
+    /// its page is drawn.
+    #[test]
+    fn a_cell_is_a_picture_a_file_or_nothing_and_the_scope_places_it() {
+        let class = |bytes: &[u8]| Facts::of(bytes).class();
+        assert_eq!(class(&png(4, 4)), Class::Picture);
+        assert_eq!(
+            class(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            Class::Picture
+        );
+        assert_eq!(class(b"some text"), Class::File);
+        assert_eq!(class(&[0, 1, 2, 255]), Class::File);
+        assert_eq!(
+            class(b"%PDF-1.4\n"),
+            if PAGES_DRAWN {
+                Class::Picture
+            } else {
+                Class::File
+            }
+        );
+        assert_eq!(
+            Facts::of(b"%PDF-1.4\n").shape() == shape::COMPACT,
+            !PAGES_DRAWN
+        );
+        for class in [Class::Picture, Class::File] {
+            assert!(Scope::WithFile.shows(class));
+            assert!(Scope::All.shows(class));
+        }
+        assert!(!Scope::WithFile.shows(Class::Absent));
+        assert!(Scope::All.shows(Class::Absent));
+        assert_eq!(Scope::WithFile.other().other(), Scope::WithFile);
     }
 }

@@ -247,6 +247,7 @@
       "escape": "studio_gallery::ClearPicks",
       "cmd-c": "studio_gallery::CopyIds",
       "f": "studio_gallery::ShowNextFile",
+      "w": "studio_gallery::ToggleRowsWithoutFile",
       "=": "studio_gallery::LargerTiles",
       "-": "studio_gallery::SmallerTiles",
       "cmd-r": "studio_gallery::Refresh"

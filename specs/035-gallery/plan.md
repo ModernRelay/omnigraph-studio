@@ -200,10 +200,10 @@ first of equal ones), `space::LG` apart (`masonry::Masonry`).
 | SVG up to 8 MiB | the drawing, as GPUI draws an SVG | "SVG · 1.1 KB" |
 | PDF up to 8 MiB | its first page on macOS; elsewhere the document icon | "PDF · 766 B" |
 | A larger image or PDF | the kind's icon | "JPEG · 14 MB · open to see it" |
-| Text | its first lines, in the code face | "Text · 122 B" |
-| Other bytes | the file icon and "Bytes" | "Bytes · 1 KB" |
-| An empty value | "Empty" | "0 B" |
-| Null | a dash in the disabled colour | "No attachment" in the disabled colour |
+| Text | a compact tile with its first lines, in the code face | "Text · 122 B" |
+| Other bytes | a compact tile with the file icon | "Bytes · 1 KB" |
+| An empty value | not placed by default; a compact tile, "Empty", in scope All | "0 B" |
+| Null | not placed by default; a compact tile, a dash in the disabled colour, in scope All | "No attachment" in the disabled colour |
 | An external reference | the link icon and its host; the URI in the tooltip, never fetched | "External · s3 host" |
 | A read that failed | the warning icon | "Could not read"; the reason in the tooltip |
 
@@ -338,6 +338,9 @@ table's hundreds of cells.
 | Decision | Rejected alternatives | Why |
 |---|---|---|
 | A masonry: columns of one width, tiles as tall as their files' shapes, placed in row order into the shortest column (since 2026-11-19) | A uniform grid of square tiles (built first, 2026-11-18); justified rows | Ragnor, 2026-11-19: "more Pinterest style". The grid was chosen because placing by shape seemed to need a read per row before layout and to move tiles as shapes landed. Neither holds: the shape is in the first 64 KiB that every tile reads anyway, so measuring adds no request, only reads it a screen early; and placing strictly in row order, each tile only once every row before it is placed, never moves a placed tile (constitution V; `a_placed_tile_keeps_its_place_when_later_shapes_arrive`). Kinds without a shape take one each, so nothing waits on them. Justified rows would make a late shape move the tiles beside it, or hold a whole line back for its slowest file |
+| Scope (2026-12-01): a tile is placed only for a row with something to show (a picture or a file); the rows without are a count in the toolbar ("28 without a file", key `W`) that switches them into the columns as compact tiles | Leading with the pictures (reorders the set, so paging and the table's sort disagree); the whole set with empty tiles first (built until 2026-12-01: a type whose first rows have no file opened on a wall of dashes) | Rows keep the set's order in both scopes, so paging, the cursor's row and the sort mean the same as in the table. One rule says what a cell has to show (`tile::Class`: Picture, File, Absent) and one table says which classes a scope places (`tile::Scope::shows`) |
+| A file that is not a picture is a compact tile, one short shape for every kind (`shape::COMPACT`) | A letter page for a PDF, a square for text, 4 : 3 for bytes (as built before) | A page-high icon among pictures made a wall of grey; a typed band keeps the pictures leading. A PDF stays a page where its first page is drawn (macOS) |
+| Two columns as the least, once two small tiles fit | One column as wide as the window | A masonry of one column is a list of enormous tiles at narrow widths |
 | Left and right go to the next column's tile whose middle is nearest | The next tile in row order; the tile at the same top | In columns of different heights a row's neighbour in order is anywhere on screen; the same top rarely exists. The nearest middle is where the eye goes |
 | Rows waiting show as a band at the columns' end | A placeholder tile at a guessed shape | A guess resizes when the shape lands, which moves everything under it |
 | A tab of its own, opened from the view strip | A toggle that swaps the table's grid for tiles | Constitution XIII: it has reads (every tile's file) and a selection of its own. The table's 19,600 lines stay untouched |
@@ -350,10 +353,9 @@ table's hundreds of cells.
 
 ## Open questions
 
-1. Should rows without a file be hidden? They are short bands now. Without E56 a gallery of a
-   large type where few rows have a file pages through them; leaving them out of the columns
-   is possible (their `HEAD` is read before they are placed anyway) but makes the set's count
-   and the gallery's disagree.
+1. ~~Should rows without a file be hidden?~~ Decided 2026-12-01: yes, by default, in the set's
+   order (Decisions, "Scope"). What stays open is the cost of walking a long run of rows
+   without a file: each is one `HEAD` (E56 would answer it in the page).
 2. Which properties should a caption show beyond the name? An enum such as `kind` or `outcome`
    as a tag would help the cookbooks' types; a Caption menu, or the table's first visible
    columns?
@@ -389,6 +391,7 @@ table's hundreds of cells.
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
+| 2026-12-01 | Rows without a file do not lead; the scope switches them in, in the set's order; keys and picks pass over rows left out | `masonry::tests::a_skipped_row_takes_no_room_and_keeps_the_order`, `tile::tests::a_cell_is_a_picture_a_file_or_nothing_and_the_scope_places_it`, `gallery::tests` `rows_without_a_file_do_not_lead_the_gallery` (8 empty rows lead 14: the first tile is row 8, Home and End, ⌘A picks 6 of 14, the cursor with no tile goes to the first), `a_tile_is_as_tall_as_its_files_shape`, `a_set_with_no_file_says_so`; offscreen snapshots at 1440 × 900 and 480 × 900 of a 300-note graph whose first ten rows hold no file, before and after | Pass; the first screen was ten empty tiles, now a picture, compact files and pictures of their own shapes |
 | 2026-11-19 | Cursor Bugbot's and Devin Review's findings on #144 | Each checked against the code; a test for each real one, run against the code before the fix (with only `retry_page` stubbed as the old Retry and `absent` empty) and after: `an_empty_page_that_is_not_the_last_reads_on`, `a_listed_batch_of_rows_gone_reads_the_next`, `retry_reads_the_listed_batch_that_failed`, `a_commit_before_a_property_was_added_reads_the_rest`, `the_cursor_opens_on_its_row_past_the_first_page`, `the_cursor_opens_on_a_removed_row_once_it_is_placed`, `a_resize_reads_the_tiles_it_brings_into_view`, `a_listed_gallery_on_a_branch_marks_its_rows` | All eight failed before and pass after. A decoded preview dropped with its cancelled read is no leak: never drawn, it holds no texture and no asset (`a_preview_never_drawn_holds_nothing_of_gpuis`, GPUI `Image::is_asset_cached`) |
 | 2026-11-19 | A placed tile never moves, and the columns are placed in row order into the shortest | `masonry::tests` `a_placed_tile_keeps_its_place_when_later_shapes_arrive` (row 3's shape unknown: three placed, none after; once known, the first three where they were, the same as placing all at once), `rows_go_into_the_shortest_column_in_their_order`, `the_tiles_meeting_a_span_are_found_in_each_column`; `gallery::tests` `a_placed_tile_keeps_its_place_when_later_shapes_arrive` (the fake server holding n003's bytes: three placed while later shapes land and wait, a band under the columns; let go, all eight placed and the first three unmoved) | Pass |
 | 2026-11-19 | Shapes come from the first bytes, and every kind has one | `tile::tests` `a_tiles_shape_comes_from_the_first_bytes_or_its_kind` (a 300 × 450 JPEG past 20 KB of metadata, from its first 21 KB; a PNG from 32 bytes; an SVG's `viewBox`, its `width` and `height` with `px`, and a `100%` one; a PDF, text, bytes); `gallery::tests` `a_tile_is_as_tall_as_its_files_shape` (200 × 400 and 400 × 100 PNGs, a PDF, no file) | Pass. The `png` decoder's `into_dimensions` refused 32 bytes (it reads to the first image data), so a PNG's and a GIF's sizes are read from their headers directly |

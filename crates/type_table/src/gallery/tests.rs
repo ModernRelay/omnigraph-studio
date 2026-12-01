@@ -86,22 +86,45 @@ fn opening(type_name: &str) -> ShowSetInGallery {
     }
 }
 
-/// A gallery of `opening` in a window, its schema read first, focused, settled.
+/// A gallery of `opening` in a window, its schema read first, focused, settled; it places the
+/// rows with a file, as it opens.
 fn open(
     session: Entity<GraphSession>,
     opening: ShowSetInGallery,
     cx: &mut TestAppContext,
 ) -> (Entity<TypeGallery>, &mut VisualTestContext) {
+    open_reaching(session, opening, Reach::default(), cx)
+}
+
+/// As [`open`], placing every row from the first read: for the tests of paging and reading,
+/// whose rows hold no file and would otherwise be left out.
+fn open_all(
+    session: Entity<GraphSession>,
+    opening: ShowSetInGallery,
+    cx: &mut TestAppContext,
+) -> (Entity<TypeGallery>, &mut VisualTestContext) {
+    open_reaching(session, opening, Reach::All, cx)
+}
+
+fn open_reaching(
+    session: Entity<GraphSession>,
+    opening: ShowSetInGallery,
+    reach: Reach,
+    cx: &mut TestAppContext,
+) -> (Entity<TypeGallery>, &mut VisualTestContext) {
     cx.run_until_parked();
     let (gallery, cx) = cx.add_window_view(|window, cx| {
-        TypeGallery::new(
+        let mut gallery = TypeGallery::new(
             WeakEntity::new_invalid(),
             session,
             opening,
             TileSize::Medium,
             window,
             cx,
-        )
+        );
+        // Before any read lands.
+        gallery.reach = reach;
+        gallery
     });
     gallery.update_in(cx, |gallery, window, cx| {
         window.focus(&gallery.focus_handle, cx)
@@ -174,12 +197,21 @@ fn the_columns_fill_the_width() {
     let (columns, width) = column_layout(100., edge);
     assert_eq!(columns, 1);
     assert_eq!(width, edge);
+    // Room for two small tiles but not two medium: two narrower columns, never one picture as
+    // wide as the window.
+    let (columns, width) = column_layout(2. * studio_ui::ds::size::TILE_SMALL + 80., edge);
+    assert_eq!(columns, 2);
+    assert!(
+        width >= studio_ui::ds::size::TILE_SMALL && width < edge,
+        "{width}"
+    );
     assert!(column_layout(1200., studio_ui::ds::size::TILE_LARGE).0 < 6);
     assert!(column_layout(1200., studio_ui::ds::size::TILE_SMALL).0 > 6);
 }
 
-/// Tiles are as tall as their files' shapes, from the pictures' headers, and the kinds'
-/// shapes where a file has none: a row without a file is a short band.
+/// Tiles are as tall as their files' shapes, from the pictures' headers; a file that is not a
+/// picture is a compact typed tile; a row without a file has no tile until asked for, and
+/// then a short band.
 #[gpui::test]
 async fn a_tile_is_as_tall_as_its_files_shape(cx: &mut TestAppContext) {
     init(cx);
@@ -189,25 +221,108 @@ async fn a_tile_is_as_tall_as_its_files_shape(cx: &mut TestAppContext) {
     blobs.set("Note/n002/attachment", b"%PDF-1.4\n%a page\n");
     // n003 holds none.
     let (gallery, cx) = open(session, opening("Note"), cx);
+    let preview = |gallery: &TypeGallery, row: usize| {
+        gallery.masonry.place_of(row).unwrap().height - tile_chrome()
+    };
     gallery.read_with(cx, |gallery, _| {
         let m = &gallery.masonry;
         assert_eq!(m.placed(), 4);
-        let preview = |row: usize| m.place_of(row).unwrap().height - tile_chrome();
         let width = m.width();
-        assert!((preview(0) - width * 2.).abs() < 0.01, "a tall picture");
         assert!(
-            (preview(1) - width * 0.4).abs() < 0.01,
+            (preview(gallery, 0) - width * 2.).abs() < 0.01,
+            "a tall picture"
+        );
+        assert!(
+            (preview(gallery, 1) - width * 0.4).abs() < 0.01,
             "a wide one, held to the bound"
         );
+        let page = if tile::PAGES_DRAWN {
+            tile::shape::DOCUMENT_PAGE
+        } else {
+            tile::shape::COMPACT
+        };
+        assert!((preview(gallery, 2) - width * page).abs() < 0.01, "a PDF");
+        assert!(m.place_of(3).is_none(), "no file, no tile");
+        assert_eq!((gallery.without_file, m.skipped()), (1, 1));
+    });
+    gallery.update(cx, |gallery, cx| gallery.toggle_reach(cx));
+    settle(cx);
+    gallery.read_with(cx, |gallery, _| {
+        let width = gallery.masonry.width();
         assert!(
-            (preview(2) - width * tile::shape::DOCUMENT).abs() < 0.01,
-            "a page"
-        );
-        assert!(
-            (preview(3) - width * tile::shape::NO_FILE).abs() < 0.01,
-            "no file"
+            (preview(gallery, 3) - width * tile::shape::COMPACT).abs() < 0.01,
+            "no file, on request"
         );
     });
+}
+
+/// The set leads with eight rows that hold no file: the gallery leads with the first picture,
+/// in the set's order, with no empty tile before it; every key and pick passes over the rows
+/// left out; the count says how many there are; and the same order returns with them shown.
+#[gpui::test]
+async fn rows_without_a_file_do_not_lead_the_gallery(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(14), None, cx);
+    for i in [8, 9, 11, 13] {
+        blobs.set(
+            &format!("Note/n{i:03}/attachment"),
+            &png(100, 150 + i as u32, false),
+        );
+    }
+    blobs.set("Note/n010/attachment", &[0, 1, 2, 3]);
+    blobs.set("Note/n012/attachment", b"plain text");
+    let (gallery, cx) = open(session, opening("Note"), cx);
+    gallery.read_with(cx, |gallery, _| {
+        let m = &gallery.masonry;
+        assert_eq!((m.placed(), m.skipped()), (14, 8));
+        assert_eq!((m.first(), m.last()), (Some(8), Some(13)));
+        assert_eq!(gallery.without_file, 8);
+        // Files that are no picture are in, compact, in their place in the order.
+        let shown: Vec<usize> = (0..14).filter(|&r| m.place_of(r).is_some()).collect();
+        assert_eq!(shown, [8, 9, 10, 11, 12, 13]);
+    });
+    gallery.update(cx, |gallery, cx| {
+        gallery.move_cursor(1, false, cx);
+        assert_eq!(
+            gallery.cursor,
+            Some(8),
+            "a cursor with no tile goes to the first one"
+        );
+        gallery.pick(2, false, cx);
+        assert!(gallery.picks.is_empty(), "a row left out cannot be picked");
+        gallery.pick_all(cx);
+        assert_eq!(gallery.picks.len(), 6);
+        gallery.move_to_start(cx);
+        assert_eq!(gallery.cursor, Some(8));
+        gallery.move_to_end(cx);
+        assert_eq!(gallery.cursor, Some(13));
+    });
+    gallery.update(cx, |gallery, cx| gallery.toggle_reach(cx));
+    settle(cx);
+    gallery.read_with(cx, |gallery, _| {
+        let m = &gallery.masonry;
+        assert_eq!((m.placed(), m.skipped()), (14, 0));
+        assert_eq!((m.first(), m.last()), (Some(0), Some(13)));
+        assert_eq!(gallery.without_file, 8, "counted once, not again");
+    });
+}
+
+/// A set in which no row has a file says so, with the way to see the rows, not a blank view.
+#[gpui::test]
+async fn a_set_with_no_file_says_so(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _blobs) = session_with_files(NOTES, notes_answering(3), None, cx);
+    let (gallery, cx) = open(session, opening("Note"), cx);
+    gallery.read_with(cx, |gallery, _| {
+        assert_eq!(gallery.masonry.first(), None);
+        assert_eq!(gallery.masonry.placed(), gallery.rows.len());
+    });
+    cx.draw(
+        gpui::point(px(0.), px(0.)),
+        gpui::size(px(1200.), px(800.)),
+        |_, _| gallery.clone().into_any_element(),
+    );
+    assert!(cx.debug_bounds("gallery-show-all").is_some());
 }
 
 /// Up and down stay in a column; left and right go to the next column's tile whose middle is
@@ -349,7 +464,7 @@ async fn the_tiles_shown_are_drawn_and_the_rows_below_measured(cx: &mut TestAppC
     for i in 0..80 {
         blobs.set(&format!("Note/n{i:03}/attachment"), &big);
     }
-    let (gallery, cx) = open(session, opening("Note"), cx);
+    let (gallery, cx) = open_all(session, opening("Note"), cx);
     let reads = blobs.reads.lock().unwrap().clone();
     let (shown, placed) = gallery.read_with(cx, |gallery, _| {
         (
@@ -439,7 +554,7 @@ async fn the_tiles_shown_are_drawn_and_the_rows_below_measured(cx: &mut TestAppC
 async fn pages_are_read_as_the_columns_near_the_end(cx: &mut TestAppContext) {
     init(cx);
     let (session, _) = session_with_files(NOTES, notes_answering(5_000), None, cx);
-    let (gallery, cx) = open(session, opening("Note"), cx);
+    let (gallery, cx) = open_all(session, opening("Note"), cx);
     let opened = gallery.read_with(cx, |gallery, _| {
         assert!(
             gallery.rows.len() >= 200,
@@ -507,7 +622,7 @@ async fn a_gallery_of_listed_rows_holds_them_in_their_order(cx: &mut TestAppCont
 async fn previews_past_the_cap_are_let_go_farthest_first(cx: &mut TestAppContext) {
     init(cx);
     let (session, _) = session_with_files(NOTES, notes_answering(2_000), None, cx);
-    let (gallery, cx) = open(session, opening("Note"), cx);
+    let (gallery, cx) = open_all(session, opening("Note"), cx);
     gallery.update(cx, |gallery, cx| {
         assert!(gallery.masonry.placed() + 1 < gallery.rows.len());
         let shown = gallery.masonry.meeting(gallery.span.clone());
@@ -813,7 +928,7 @@ async fn the_cursor_opens_on_its_row_past_the_first_page(cx: &mut TestAppContext
         select: Some("n350".into()),
         ..opening("Note")
     };
-    let (gallery, cx) = open(session, at, cx);
+    let (gallery, cx) = open_all(session, at, cx);
     gallery.read_with(cx, |gallery, _| {
         let cursor = gallery.cursor.expect("a cursor");
         assert_eq!(gallery.rows[cursor].id, "n350");

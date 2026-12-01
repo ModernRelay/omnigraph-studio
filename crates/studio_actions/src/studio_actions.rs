@@ -821,6 +821,8 @@ pub mod gallery {
             LargerTiles,
             /// Make the tiles smaller.
             SmallerTiles,
+            /// Show or hide the rows that have no file in the gallery.
+            ToggleRowsWithoutFile,
             /// Read the gallery again: from the branch head, or at the commit it is held at.
             Refresh,
         ]
