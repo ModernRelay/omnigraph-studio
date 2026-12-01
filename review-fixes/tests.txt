@@ -1,0 +1,8 @@
+$ cargo test -p type_table --lib -- a_restored_place a_table_with_no_cursor
+
+$ cargo test -p studio_workspace --lib -- a_place_back back_leaves back_reopens
+
+$ cargo test -p studio_actions --lib -- going_to every_view
+
+$ cargo test -p studio_ui --lib -- command_key_alone
+
