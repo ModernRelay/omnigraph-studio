@@ -6125,17 +6125,31 @@ impl TypeTable {
 
     /// The picked rows' count and first names, for the summary.
     fn picks_named(&self, cx: &App) -> (usize, Vec<SharedString>) {
-        let names = self
+        // One pass over the rows for the few names listed, not one pass for each.
+        let listed: Vec<&String> = self
             .selection
             .iter()
             .take(selection_summary::LISTED)
+            .collect();
+        let mut labels: std::collections::HashMap<&str, SharedString> = Default::default();
+        for row in &self.rows {
+            if labels.len() == listed.len() {
+                break;
+            }
+            if listed.iter().any(|id| **id == row.id)
+                && !labels.contains_key(row.id.as_str())
+                && let Some(label) = self.row_label(row, cx)
+            {
+                labels.insert(row.id.as_str(), label.into());
+            }
+        }
+        let names = listed
+            .iter()
             .map(|id| {
-                self.rows
-                    .iter()
-                    .find(|row| row.id == *id)
-                    .and_then(|row| self.row_label(row, cx))
-                    .unwrap_or_else(|| id.clone())
-                    .into()
+                labels
+                    .get(id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| (*id).clone().into())
             })
             .collect();
         (self.selection.len(), names)
@@ -6143,11 +6157,19 @@ impl TypeTable {
 
     fn tell_summary(&mut self, cx: &mut Context<Self>) {
         let (count, names) = self.picks_named(cx);
+        // The bar's own test: it changes the picked rows only on a node table at the head, for
+        // a credential that may write.
+        let can_change = self.kind != TableKind::Edge
+            && self.at_commit.is_none()
+            && self.change_refusal(cx).is_none();
         match &self.summary {
-            Some(summary) => summary.update(cx, |summary, cx| summary.set(count, names, cx)),
+            Some(summary) => {
+                summary.update(cx, |summary, cx| summary.set(count, names, can_change, cx))
+            }
             None => {
                 let type_name = self.type_name.clone();
-                self.summary = Some(cx.new(|_| SelectionSummary::new(type_name, count, names)));
+                self.summary =
+                    Some(cx.new(|_| SelectionSummary::new(type_name, count, names, can_change)));
             }
         }
     }
@@ -6342,6 +6364,28 @@ impl TypeTable {
         peek.update(cx, |peek, cx| peek.table_wrote(wrote, cx));
     }
 
+    /// The rows the table shows, in the order it shows them, but those the branch removed, and
+    /// whether it holds rows it has not read. The one place that says so, for every way the
+    /// table reads its rows: a page's list is this, never the table's storage, which holds a
+    /// row once per section of a grouping by a relationship.
+    fn listed_nodes(&self) -> (Vec<studio_actions::graph::ResultNode>, bool) {
+        let (shown, more) = match &self.grouping {
+            Some(grouping) => (grouping.shown_rows(), grouping.has_unread()),
+            None => ((0..self.rows.len()).collect(), !self.paging.exhausted),
+        };
+        let nodes = shown
+            .into_iter()
+            .filter_map(|ix| self.rows.get(ix))
+            .filter(|row| !self.is_removed(&row.id))
+            .map(|row| studio_actions::graph::ResultNode {
+                type_name: self.type_name.clone(),
+                id: row.id.clone(),
+                label: None,
+            })
+            .collect();
+        (nodes, more)
+    }
+
     /// Opens a node row's page, at the commit the table holds or the branch head.
     fn open_row_page(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.kind != TableKind::Node {
@@ -6350,31 +6394,18 @@ impl TypeTable {
         let Some(row) = self.rows.get(row) else {
             return;
         };
-        // The page steps through the rows read now, in the table's order, but those the branch
-        // removed.
-        let nodes: Vec<studio_actions::graph::ResultNode> = self
-            .rows
-            .iter()
-            .filter(|row| !self.is_removed(&row.id))
-            .map(|row| studio_actions::graph::ResultNode {
-                type_name: self.type_name.clone(),
-                id: row.id.clone(),
-                label: None,
-            })
-            .collect();
-        let list = studio_actions::graph::PageList {
-            nodes: nodes.into(),
-            more: !self.paging.exhausted,
-            stepped: false,
-        };
+        let (nodes, more) = self.listed_nodes();
+        let list = studio_actions::graph::PageList::new(nodes, more);
         window.dispatch_action(
-            Box::new(studio_actions::graph::OpenNodePage {
-                type_name: self.type_name.clone(),
-                id: row.id.clone(),
-                at_commit: self.at_commit.clone(),
-                preview: false,
-                list: Some(list),
-            }),
+            Box::new(
+                studio_actions::graph::OpenNodePage::new(
+                    self.type_name.clone(),
+                    row.id.clone(),
+                    self.at_commit.clone(),
+                    false,
+                )
+                .from_list(list),
+            ),
             cx,
         );
     }
@@ -14192,6 +14223,131 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(picked(cx), ["p1", "p2"]);
         assert!(table.read_with(cx, |table, _| table.inspects_picks()));
+    }
+
+    /// The list a page steps through is what the table shows, each node once, and says there is
+    /// more only when the table holds rows it has not read: for a table whose storage holds a
+    /// row twice (a grouping by a relationship), and for one whose sections have rows unread.
+    #[gpui::test]
+    async fn a_page_list_is_what_the_table_shows_each_node_once(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let pages: Rc<RefCell<Vec<studio_actions::graph::OpenNodePage>>> = Rc::default();
+        cx.update(|cx| {
+            let heard = pages.clone();
+            cx.on_action(move |action: &studio_actions::graph::OpenNodePage, _| {
+                heard.borrow_mut().push(action.clone())
+            });
+        });
+        let session = session(PEOPLE, cx);
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session,
+                "Person".into(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let listed = |table: &TypeTable| {
+            let (nodes, more) = table.listed_nodes();
+            let list = studio_actions::graph::PageList::new(nodes, more);
+            (
+                list.nodes()
+                    .iter()
+                    .map(|n| n.id.clone())
+                    .collect::<Vec<_>>(),
+                list.more(),
+            )
+        };
+        // Ungrouped: the rows read, and the pager says whether there are more.
+        table.update(cx, |table, _| {
+            assert_eq!(
+                listed(table),
+                (
+                    vec!["p1".to_owned(), "p2".to_owned()],
+                    !table.paging.exhausted
+                )
+            );
+        });
+
+        // Grouped by a relationship: p1 is in both sections, stored twice, listed once; the
+        // grouping's own state says whether rows are unread, not the table's pager.
+        table.update_in(cx, |table, window, cx| {
+            let copy = table.rows[0].clone();
+            table.rows.push(copy);
+            let mut grouping = Grouping::new("name");
+            grouping.restart();
+            let counts: ReadOutput = serde_json::from_value(serde_json::json!({
+                "query_name": "studio_value_counts",
+                "target": {"branch": "main"},
+                "row_count": 2,
+                "columns": ["value", "n"],
+                "rows": [{"value": "Ada", "n": 2}, {"value": "Grace", "n": 1}],
+            }))
+            .unwrap();
+            grouping.accept_counts(&counts, GROUP_LIMIT);
+            for (index, range) in [0..2, 2..3].into_iter().enumerate() {
+                let section = grouping.section_mut(index).unwrap();
+                section.range = range;
+                section.expanded = true;
+            }
+            table.grouping = Some(grouping);
+            table.paging.exhausted = false; // a grouped table never advances this
+            assert_eq!(
+                listed(table),
+                (vec!["p1".to_owned(), "p2".to_owned()], false),
+                "each node once, and every section read"
+            );
+            table
+                .grouping
+                .as_mut()
+                .unwrap()
+                .section_mut(1)
+                .unwrap()
+                .count = 5;
+            assert!(listed(table).1, "a section with rows unread");
+            table.open_row_page(1, window, cx);
+        });
+        let pages = pages.borrow();
+        let list = pages[0].list.as_ref().unwrap();
+        assert_eq!(list.nodes().len(), 2);
+        assert!(list.more());
+    }
+
+    /// The pick summary names the bar's controls only when the bar can change the rows: not on
+    /// a table held at a commit.
+    #[gpui::test]
+    async fn the_pick_summary_does_not_promise_a_bar_that_cannot_change_rows(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let session = session(PEOPLE, cx);
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session,
+                "Person".into(),
+                Some("c1".into()),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        table.update(cx, |table, cx| {
+            table.pick_all_rows(cx);
+            // The inspector asks for the view, which the table makes then.
+            assert!(Item::inspected(table, cx).is_some());
+            let summary = table.summary.as_ref().expect("two rows picked");
+            assert!(!summary.read(cx).can_change);
+        });
     }
 
     /// A click puts the cursor on its cell and opens nothing, in every column: the table says

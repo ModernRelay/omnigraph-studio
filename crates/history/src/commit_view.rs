@@ -961,13 +961,7 @@ impl CommitView {
         };
         self.select_group(Some(ix), cx);
         window.dispatch_action(
-            Box::new(OpenNodePage {
-                type_name,
-                id,
-                at_commit: Some(commit),
-                preview: false,
-                list: None,
-            }),
+            Box::new(OpenNodePage::new(type_name, id, Some(commit), false)),
             cx,
         );
     }

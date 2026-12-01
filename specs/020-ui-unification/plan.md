@@ -493,13 +493,20 @@ rows that table had read, in its order, and shows `3 / 200 ↑ ↓` in its toolb
 and `j` (next) in `NodePage && !Editor`: the keys the table, the review and menus already use for
 the same moves, free on a page. When the table had more rows than it had read, the count reads
 `3 / 200+` and Next stops at the last row read, saying why. The list is a snapshot taken at
-opening: it does not move under the page (constitution V). A page opened from a link, a search, a
+opening: it does not move under the page (constitution V). It is what the table shows, in the order
+it shows it, each node once: `PageList::new` drops a repeat by construction, so a table grouped by
+a relationship, which stores a row once per section, lists it at its first place. "More" is the
+table's own account of rows it has not read: the pager's for a table, the sections' (a section with
+rows to read, or values it does not list) for a grouped one (`TypeTable::listed_nodes`). A page opened from a link, a search, a
 relationship or a restored tab has no list and shows nothing. The list is not saved with the tab.
 
 *Where the study and the constitution part.* Linear steps inside one issue page. Constitution XIII
 says a tab is one view of one thing, so a step opens the next node's page in the preview slot
 (replacing a preview, leaving a kept page as it is) rather than swapping the node inside its tab.
-Back and the tab title then stay true. The cost is a new tab when the page stepped from was kept.
+Back and the tab title then stay true. The cost is a new tab when the page stepped from was kept. A step says
+so with `OpenNodePage::replace_source`, a flag of the open (like `preview`), not data of the list.
+The inspector's pick summary names the bar's controls only when the bar can change the rows (a node
+table at the head, for a credential that may write).
 
 ### What Item gains
 

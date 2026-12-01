@@ -625,13 +625,12 @@ impl Item for GraphCanvas {
                     Some(SceneId::Node(node)) => node.clone(),
                     _ => root.clone(),
                 };
-                Some(Box::new(OpenNodePage {
-                    type_name: node.type_name,
-                    id: node.id,
-                    at_commit: at_commit.clone(),
-                    preview: false,
-                    list: None,
-                }))
+                Some(Box::new(OpenNodePage::new(
+                    node.type_name,
+                    node.id,
+                    at_commit.clone(),
+                    false,
+                )))
             }
             ViewKind::Tree => Some(Box::new(ShowNodeInTree {
                 type_name: root.type_name.clone(),
@@ -1807,13 +1806,12 @@ impl GraphCanvas {
                 }
                 None => {
                     window.dispatch_action(
-                        Box::new(OpenNodePage {
-                            type_name: graph_node.type_name,
-                            id: graph_node.id,
-                            at_commit: self.held_at(),
-                            preview: false,
-                            list: None,
-                        }),
+                        Box::new(OpenNodePage::new(
+                            graph_node.type_name,
+                            graph_node.id,
+                            self.held_at(),
+                            false,
+                        )),
                         cx,
                     );
                 }
@@ -2274,13 +2272,12 @@ impl GraphCanvas {
             return;
         }
         window.dispatch_action(
-            Box::new(OpenNodePage {
-                type_name: node.type_name.clone(),
-                id: node.id.clone(),
-                at_commit: self.held_at(),
-                preview: false,
-                list: None,
-            }),
+            Box::new(OpenNodePage::new(
+                node.type_name.clone(),
+                node.id.clone(),
+                self.held_at(),
+                false,
+            )),
             cx,
         );
     }
@@ -2513,13 +2510,12 @@ impl GraphCanvas {
                         .entry(
                             "Open",
                             Some(Box::new(OpenSelectedPage)),
-                            open_action(OpenNodePage {
-                                type_name: type_name.clone(),
-                                id: key.clone(),
-                                at_commit: at_commit.clone(),
-                                preview: false,
-                                list: None,
-                            }),
+                            open_action(OpenNodePage::new(
+                                type_name.clone(),
+                                key.clone(),
+                                at_commit.clone(),
+                                false,
+                            )),
                         )
                         .when(node.path.is_some(), |menu| {
                             if *expanded {

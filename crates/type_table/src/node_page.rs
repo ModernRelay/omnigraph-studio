@@ -33,7 +33,7 @@ pub struct NodePage {
     selected: Option<InspectedNode>,
     /// The list the page was opened from, which previous and next step through. Not saved: a
     /// restored page, a link or a search hit is opened from no list.
-    list: Option<PageList>,
+    list: Option<(PageList, usize)>,
     _subscription: Subscription,
 }
 
@@ -100,44 +100,40 @@ impl NodePage {
         &self.view
     }
 
-    /// Opened from `list`: the page steps through it.
+    /// Opened from `list`: the page steps through it. A list that does not hold this node is
+    /// none: there is no place to step from. The place is found once, here.
     pub(crate) fn set_list(&mut self, list: PageList, cx: &mut Context<Self>) {
-        self.list = Some(list);
+        self.list = list
+            .position(&self.type_name, &self.id)
+            .map(|at| (list, at));
         cx.notify();
     }
 
-    /// Where the page is in its list, and the list's size: none when it was opened from no list
-    /// or the list does not hold it.
+    /// Where the page is in its list, and the list's size: none when it was opened from no list.
     fn place(&self) -> Option<(usize, usize)> {
-        let list = self.list.as_ref()?;
-        let at = list.position(&self.type_name, &self.id)?;
-        Some((at, list.nodes.len()))
+        let (list, at) = self.list.as_ref()?;
+        Some((*at, list.nodes().len()))
     }
 
     /// Opens the page of the node `by` places away in the list, in the preview slot, with the
     /// same list. Past either end it does nothing.
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some((at, len)), Some(list)) = (self.place(), self.list.as_ref()) else {
+        let (Some((at, len)), Some((list, _))) = (self.place(), self.list.as_ref()) else {
             return;
         };
         let Some(to) = at.checked_add_signed(by).filter(|to| *to < len) else {
             return;
         };
-        let node = &list.nodes[to];
-        let list = PageList {
-            stepped: true,
-            ..list.clone()
-        };
-        window.dispatch_action(
-            Box::new(OpenNodePage {
-                type_name: node.type_name.clone(),
-                id: node.id.clone(),
-                at_commit: self.at_commit.clone(),
-                preview: true,
-                list: Some(list),
-            }),
-            cx,
-        );
+        let node = &list.nodes()[to];
+        let action = OpenNodePage::new(
+            node.type_name.clone(),
+            node.id.clone(),
+            self.at_commit.clone(),
+            true,
+        )
+        .from_list(list.clone())
+        .replacing_source();
+        window.dispatch_action(Box::new(action), cx);
     }
 
     /// What names the tab: the node's label once the page reads it, else the one the tab was
@@ -306,7 +302,7 @@ impl NodePage {
     fn render_steps(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         use studio_ui::ds;
         let (at, len) = self.place()?;
-        let more = self.list.as_ref().is_some_and(|list| list.more);
+        let more = self.list.as_ref().is_some_and(|(list, _)| list.more());
         let focus = self.view.read(cx).focus_handle(cx);
         let count = if more {
             format!("{} / {}+", ds_count(at + 1), ds_count(len))
@@ -444,23 +440,9 @@ mod tests {
         });
         assert!(opened.borrow().is_empty(), "and nothing to step to");
 
-        let nodes: Vec<studio_actions::graph::ResultNode> = ["p1", "p2", "p3"]
-            .into_iter()
-            .map(|id| studio_actions::graph::ResultNode {
-                type_name: "Person".into(),
-                id: id.into(),
-                label: None,
-            })
-            .collect();
+        let list = page_list(&["p1", "p2", "p3"], false);
         page.update_in(cx, |page, window, cx| {
-            page.set_list(
-                PageList {
-                    nodes: nodes.into(),
-                    more: false,
-                    stepped: false,
-                },
-                cx,
-            );
+            page.set_list(list, cx);
             assert_eq!(page.place(), Some((1, 3)));
             page.step(1, window, cx);
             page.step(-1, window, cx);
@@ -468,11 +450,45 @@ mod tests {
         let opened = opened.borrow();
         assert_eq!(opened.len(), 2);
         assert_eq!((opened[0].id.as_str(), opened[1].id.as_str()), ("p3", "p1"));
-        assert!(opened.iter().all(|a| a.preview));
-        assert!(
-            opened
-                .iter()
-                .all(|a| a.list.as_ref().is_some_and(|l| l.stepped))
-        );
+        assert!(opened.iter().all(|a| a.preview && a.replace_source));
+        assert!(opened.iter().all(|a| a.list.is_some()));
+    }
+
+    fn page_list(ids: &[&str], more: bool) -> PageList {
+        PageList::new(
+            ids.iter().map(|id| studio_actions::graph::ResultNode {
+                type_name: "Person".into(),
+                id: (*id).into(),
+                label: None,
+            }),
+            more,
+        )
+    }
+
+    /// A list that names a node twice, as a table grouped by a relationship does, holds it once:
+    /// next walks every node and ends, and the page's place and the count are the node's own.
+    #[gpui::test]
+    async fn next_walks_a_list_that_named_a_node_twice_to_its_end(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let schema = "node Person {\n  slug: String @key\n  name: String\n}\n";
+        let session = crate::test_support::session_reading(schema, json!([]), cx);
+        let (page, cx) = cx.add_window_view(move |_, cx| {
+            NodePage::new(session, "Person".into(), "p2".into(), None, None, cx)
+        });
+        let list = page_list(&["p1", "p2", "p1", "p3"], false);
+        assert_eq!(list.nodes().len(), 3);
+        page.update(cx, |page, cx| {
+            page.set_list(list.clone(), cx);
+            assert_eq!(page.place(), Some((1, 3)));
+        });
+        // A page that is not in its list has no place to step from.
+        let other = page_list(&["p7"], false);
+        page.update(cx, |page, cx| {
+            page.set_list(other, cx);
+            assert_eq!(page.place(), None);
+        });
     }
 }

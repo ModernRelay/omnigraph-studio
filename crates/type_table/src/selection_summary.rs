@@ -15,6 +15,9 @@ pub(crate) struct SelectionSummary {
     count: usize,
     /// The first [`LISTED`] picked rows' names, in the order picked: a row's label, else its id.
     names: Vec<SharedString>,
+    /// The bar above the rows can change the picked rows: it does not on an edge table, at a
+    /// commit, or for a credential that may not write.
+    pub(crate) can_change: bool,
 }
 
 impl SelectionSummary {
@@ -22,19 +25,28 @@ impl SelectionSummary {
         type_name: impl Into<SharedString>,
         count: usize,
         names: Vec<SharedString>,
+        can_change: bool,
     ) -> Self {
         Self {
             type_name: type_name.into(),
             count,
             names,
+            can_change,
         }
     }
 
     /// Tells the view of the rows now picked; it draws again only when they are others.
-    pub(crate) fn set(&mut self, count: usize, names: Vec<SharedString>, cx: &mut Context<Self>) {
-        if self.count != count || self.names != names {
+    pub(crate) fn set(
+        &mut self,
+        count: usize,
+        names: Vec<SharedString>,
+        can_change: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.count != count || self.names != names || self.can_change != can_change {
             self.count = count;
             self.names = names;
+            self.can_change = can_change;
             cx.notify();
         }
     }
@@ -68,8 +80,10 @@ impl Render for SelectionSummary {
                         )))
                     }),
             )
-            .child(ds::text::meta(
-                "The bar above the rows sets a property or deletes them. Esc clears the pick.",
-            ))
+            .child(ds::text::meta(if self.can_change {
+                "The bar above the rows sets a property or deletes them. Esc clears the pick."
+            } else {
+                "Esc clears the pick."
+            }))
     }
 }

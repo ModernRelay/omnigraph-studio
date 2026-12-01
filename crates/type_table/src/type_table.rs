@@ -67,13 +67,7 @@ pub fn init(cx: &mut App) {
     studio_workspace::register_item_kind(cx, "node", |data, workspace, window, cx| {
         let text = |key: &str| data.get(key).and_then(|v| v.as_str()).map(str::to_owned);
         if let (Some(type_name), Some(id)) = (text("type_name"), text("id")) {
-            let action = OpenNodePage {
-                type_name,
-                id,
-                at_commit: text("at_commit"),
-                preview: false,
-                list: None,
-            };
+            let action = OpenNodePage::new(type_name, id, text("at_commit"), false);
             // Named as it was until it is shown: a page behind another tab reads nothing.
             open_node_page(workspace, &action, text("label"), window, cx);
         }
@@ -198,13 +192,7 @@ pub fn init(cx: &mut App) {
         // A node opens in the center, as its page (spec 020); the inspector shows what a
         // tab has selected, and is asked for nothing.
         workspace.register_action(|workspace, action: &OpenNode, window, cx| {
-            let page = OpenNodePage {
-                type_name: action.type_name.clone(),
-                id: action.id.clone(),
-                at_commit: None,
-                preview: false,
-                list: None,
-            };
+            let page = OpenNodePage::new(action.type_name.clone(), action.id.clone(), None, false);
             open_node_page(workspace, &page, None, window, cx);
         });
         workspace.register_action(|workspace, action: &OpenNodePage, window, cx| {
@@ -212,7 +200,7 @@ pub fn init(cx: &mut App) {
             // node in the inspector): that tab stays, as a view's source does, so Back returns
             // to it with its selection (spec 020).
             // A step along a list leaves the page it steps from as it is: a preview is replaced.
-            if !action.list.as_ref().is_some_and(|list| list.stepped) {
+            if !action.replace_source {
                 workspace.keep_active_tab(cx);
             }
             open_node_page(workspace, action, None, window, cx);

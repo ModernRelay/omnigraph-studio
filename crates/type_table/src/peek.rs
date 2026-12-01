@@ -864,13 +864,12 @@ impl NodePeek {
         let PeekSubject::Node { type_name, id } = &self.subject else {
             return None;
         };
-        Some(OpenNodePage {
-            type_name: type_name.clone(),
-            id: id.clone(),
-            at_commit: self.held_commit(),
-            preview: true,
-            list: None,
-        })
+        Some(OpenNodePage::new(
+            type_name.clone(),
+            id.clone(),
+            self.held_commit(),
+            true,
+        ))
     }
 
     /// The related node selected on a page, which the inspector shows: read at the commit the
@@ -5381,13 +5380,7 @@ impl NodePeek {
 /// Opening a related node's page, at the commit the view holds or the head: as a preview, which
 /// a second click keeps.
 fn open_node(type_name: &str, id: &str, at_commit: Option<String>) -> OpenNodePage {
-    OpenNodePage {
-        type_name: type_name.to_owned(),
-        id: id.to_owned(),
-        at_commit,
-        preview: true,
-        list: None,
-    }
+    OpenNodePage::new(type_name.to_owned(), id.to_owned(), at_commit, true)
 }
 
 /// Where a relationship group's row sits (`NodePeek::place`); `active` when the person is

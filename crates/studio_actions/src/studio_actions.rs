@@ -598,24 +598,80 @@ pub mod graph {
         #[serde(skip)]
         #[schemars(skip)]
         pub list: Option<PageList>,
+        /// The tab this opens from is not a source to keep: a preview it leaves is replaced, as
+        /// one sidebar row replaces another. A step along a list is one. Not part of the
+        /// action's JSON.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub replace_source: bool,
+    }
+
+    impl OpenNodePage {
+        /// A page of one node, from no list, keeping the tab it is opened from.
+        pub fn new(
+            type_name: impl Into<String>,
+            id: impl Into<String>,
+            at_commit: Option<String>,
+            preview: bool,
+        ) -> Self {
+            Self {
+                type_name: type_name.into(),
+                id: id.into(),
+                at_commit,
+                preview,
+                list: None,
+                replace_source: false,
+            }
+        }
+
+        /// Opened from `list`, which the page steps through.
+        pub fn from_list(mut self, list: PageList) -> Self {
+            self.list = Some(list);
+            self
+        }
+
+        /// Replaces the tab it is opened from when that is a preview, rather than keeping it.
+        pub fn replacing_source(mut self) -> Self {
+            self.replace_source = true;
+            self
+        }
     }
 
     /// The nodes of a list as they were when a page was opened from it, in their order: what
     /// the page's previous and next step through. The list does not move under the page
     /// (constitution V); it is the rows the source had read, so `more` says the source had
-    /// others it had not.
+    /// others it had not. A node is in it once, by construction, so a node's place in it is
+    /// one place whichever source made it.
     #[derive(Clone, Debug, PartialEq)]
     pub struct PageList {
-        pub nodes: std::sync::Arc<[ResultNode]>,
-        /// The source holds more rows than it had read, so the last one is not the end.
-        pub more: bool,
-        /// The open is a step along the list, from a page of it: the page it leaves is not a
-        /// source to keep, so a preview is replaced by the next, as one sidebar row replaces
-        /// another.
-        pub stepped: bool,
+        nodes: std::sync::Arc<[ResultNode]>,
+        more: bool,
     }
 
     impl PageList {
+        /// The nodes in the order given, each `(type, id)` at its first place. `more` is true
+        /// only when the source holds rows it had not read.
+        pub fn new(nodes: impl IntoIterator<Item = ResultNode>, more: bool) -> Self {
+            let mut seen = std::collections::HashSet::new();
+            let nodes: Vec<ResultNode> = nodes
+                .into_iter()
+                .filter(|n| seen.insert((n.type_name.clone(), n.id.clone())))
+                .collect();
+            Self {
+                nodes: nodes.into(),
+                more,
+            }
+        }
+
+        pub fn nodes(&self) -> &[ResultNode] {
+            &self.nodes
+        }
+
+        /// The source holds more rows than it had read, so the last one is not the end.
+        pub fn more(&self) -> bool {
+            self.more
+        }
+
         /// Where the node is in the list, or none when it is not there.
         pub fn position(&self, type_name: &str, id: &str) -> Option<usize> {
             self.nodes
@@ -1342,8 +1398,46 @@ pub mod offered {
 
 #[cfg(test)]
 mod tests {
+    use super::graph::{PageList, ResultNode};
     use super::offered;
     use super::update::{CheckForUpdates, RestartToUpdate};
+
+    /// A page list names a node once, at its first place, whatever the source held, so a node's
+    /// place in it is one place.
+    #[test]
+    fn a_page_list_holds_each_node_once_in_the_order_given() {
+        let node = |type_name: &str, id: &str| ResultNode {
+            type_name: type_name.into(),
+            id: id.into(),
+            label: None,
+        };
+        let list = PageList::new(
+            [
+                node("Person", "p1"),
+                node("Person", "p2"),
+                node("Person", "p1"),
+                node("Team", "p1"),
+                node("Person", "p3"),
+            ],
+            true,
+        );
+        let ids: Vec<_> = list
+            .nodes()
+            .iter()
+            .map(|n| (&*n.type_name, &*n.id))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("Person", "p1"),
+                ("Person", "p2"),
+                ("Team", "p1"),
+                ("Person", "p3")
+            ]
+        );
+        assert_eq!(list.position("Person", "p3"), Some(3));
+        assert!(list.more());
+    }
 
     #[gpui::test]
     fn an_action_is_offered_unless_it_says_when(cx: &mut gpui::TestAppContext) {
