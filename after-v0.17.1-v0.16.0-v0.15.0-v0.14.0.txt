@@ -1,0 +1,40 @@
+$ OMNIGRAPH_BIN=omnigraph-v0.17.1 OMNIGRAPH_SERVER_BIN=omnigraph-server-v0.17.1 script/dev-server --reset
+Loaded dev/seed.jsonl into knowledge and dev/notes-seed.jsonl into notes.
+OMNIGRAPH_LISTEN_ADDR=127.0.0.1:8787
+Serving http://127.0.0.1:8787 · graphs knowledge, notes · token dev-token (actor act-dev)
+$ curl /healthz
+HTTP/1.1 200 OK
+omnigraph-http-api: 0.14
+$ curl <dev-token> /graphs/knowledge/export -> HTTP 200, 1231 JSONL lines
+$ curl <dev-token> /graphs/notes/export -> HTTP 200, 33 JSONL lines
+
+$ OMNIGRAPH_BIN=omnigraph-v0.16.0 OMNIGRAPH_SERVER_BIN=omnigraph-server-v0.16.0 script/dev-server --reset
+Loaded dev/seed.jsonl into knowledge and dev/notes-seed.jsonl into notes.
+OMNIGRAPH_LISTEN_ADDR=127.0.0.1:8787
+Serving http://127.0.0.1:8787 · graphs knowledge, notes · token dev-token (actor act-dev)
+$ curl /healthz
+HTTP/1.1 200 OK
+omnigraph-http-api: 0.14
+$ curl <dev-token> /graphs/knowledge/export -> HTTP 200, 1231 JSONL lines
+$ curl <dev-token> /graphs/notes/export -> HTTP 200, 33 JSONL lines
+
+$ OMNIGRAPH_BIN=omnigraph-v0.15.0 OMNIGRAPH_SERVER_BIN=omnigraph-server-v0.15.0 script/dev-server --reset
+Loaded dev/seed.jsonl into knowledge and dev/notes-seed.jsonl into notes.
+OMNIGRAPH_LISTEN_ADDR=127.0.0.1:8787
+Serving http://127.0.0.1:8787 · graphs knowledge, notes · token dev-token (actor act-dev)
+$ curl /healthz
+HTTP/1.1 200 OK
+omnigraph-http-api: 0.14
+$ curl <dev-token> /graphs/knowledge/export -> HTTP 200, 1231 JSONL lines
+$ curl <dev-token> /graphs/notes/export -> HTTP 200, 33 JSONL lines
+
+$ OMNIGRAPH_BIN=omnigraph-v0.14.0 OMNIGRAPH_SERVER_BIN=omnigraph-server-v0.14.0 script/dev-server --reset
+Loaded dev/seed.jsonl into knowledge and dev/notes-seed.jsonl into notes.
+OMNIGRAPH_LISTEN_ADDR=127.0.0.1:8787
+Serving http://127.0.0.1:8787 · graphs knowledge, notes · token dev-token (actor act-dev)
+$ curl /healthz
+HTTP/1.1 200 OK
+omnigraph-http-api: 0.14
+$ curl <dev-token> /graphs/knowledge/export -> HTTP 200, 1231 JSONL lines
+$ curl <dev-token> /graphs/notes/export -> HTTP 200, 33 JSONL lines
+

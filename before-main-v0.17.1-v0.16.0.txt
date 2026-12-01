@@ -1,0 +1,15 @@
+$ git checkout origin/main   # unfixed script
+$ OMNIGRAPH_BIN=omnigraph-v0.17.1 OMNIGRAPH_SERVER_BIN=omnigraph-server-v0.17.1 script/dev-server --reset
+target dev (explicit): direct root /tmp/d-v0.17.1; requested=/tmp/d-v0.17.1; provider=Local; graph=knowledge; branch=main; config=/tmp/tmp.Bh4rddZaQH/config.yaml
+cluster admission retained: root=file:///tmp/d-v0.17.1 lock_id=01M8QJ5PNH766B4TS74EFXPWDT. After stopping the owner and establishing graph/control I/O quiescence, use exact-ID cluster force-unlock; co
+policy denied action 'change': a policy is installed and the request names no actor
+disposition: {"effects":"none","action":"refresh"}
+dev-server: omnigraph load --target dev --graph knowledge --data /src/omnigraph-studio/dev/seed.jsonl --mode overwrite failed; its output is above
+
+$ OMNIGRAPH_BIN=omnigraph-v0.16.0 OMNIGRAPH_SERVER_BIN=omnigraph-server-v0.16.0 script/dev-server --reset
+target dev (explicit): direct root /tmp/d-v0.16.0; requested=/tmp/d-v0.16.0; provider=Local; graph=knowledge; branch=main; config=/tmp/tmp.oxUdDs0hwh/config.yaml
+cluster admission retained: root=file:///tmp/d-v0.16.0 lock_id=01M8QJ5QNQMCDTP3E946M0YJD3. After stopping the owner and establishing graph/control I/O quiescence, use exact-ID cluster force-unlock; co
+policy denied action 'change': a policy is installed and the request names no actor
+disposition: {"effects":"none","action":"refresh"}
+dev-server: omnigraph load --target dev --graph knowledge --data /src/omnigraph-studio/dev/seed.jsonl --mode overwrite failed; its output is above
+
