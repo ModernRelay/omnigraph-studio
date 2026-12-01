@@ -359,14 +359,10 @@ impl NeighbourFilters {
             })
         };
         let value = field("Value".to_owned(), window, cx);
-        // Without an OpenRouter key the sentence cannot be asked: the field says so before
-        // one is typed (spec 019).
+        // Without an OpenRouter key the field still says what it is for; its tooltip says what
+        // is missing (spec 019).
         let sentence = field(
-            if Models::needs_key(cx) {
-                models::WORDS_NEED_KEY.to_owned()
-            } else {
-                format!("Describe the {} to show", group.other_type)
-            },
+            format!("Describe the {} to show", group.other_type),
             window,
             cx,
         );

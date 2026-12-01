@@ -362,6 +362,9 @@ pub mod opacity {
     pub const DIMMED: f32 = 0.5;
     /// A wash in a mark's own color behind it: the halo around a commit's dot.
     pub const FAINT: f32 = 0.18;
+    /// A type hint beside a column's name ("String?", "String · key"): one step under the
+    /// muted text it already is, so the name leads (quiet chrome, spec 050).
+    pub const HINT: f32 = 0.7;
 }
 
 /// Whether the window is drawn in the glass style (setting `studio.window_style`).
@@ -418,10 +421,18 @@ pub mod surface {
     pub fn rule(cx: &App) -> Hsla {
         if is_glass(cx) {
             ink_in(RULE_INK, cx)
+        } else if cx.theme().appearance.is_light() {
+            gpui::black().opacity(RULE_FLAT_LIGHT)
         } else {
-            divider(cx)
+            gpui::white().opacity(RULE_FLAT_DARK)
         }
     }
+
+    /// The flat rule's ink, a step under the [`divider`]'s 23/255 and 20/255: a rule only
+    /// separates, so it is felt more than seen (quiet chrome, spec 050). A checkbox's or a
+    /// chip's edge keeps the divider, since a control's edge must show.
+    pub(crate) const RULE_FLAT_LIGHT: f32 = 15. / 255.;
+    pub(crate) const RULE_FLAT_DARK: f32 = 14. / 255.;
 
     /// The hairline around a surface (a button, a card, a field, a menu), drawn as its 1 px
     /// border: interfaces.dev's `--shadow-border` ring, `#0000000f` in a light theme and
@@ -648,6 +659,19 @@ pub mod surface {
     pub fn chrome(cx: &App) -> Hsla {
         cx.theme().colors().panel_background
     }
+
+    /// The sidebar's fill when flat: the [`chrome`] a few notches dimmer than the document it
+    /// lists things for, so the list steps back and the work leads (quiet chrome, spec 050).
+    pub fn sidebar(cx: &App) -> Hsla {
+        if cx.theme().appearance.is_light() {
+            chrome(cx).blend(gpui::black().opacity(SIDEBAR_DIM_LIGHT))
+        } else {
+            chrome(cx).blend(gpui::black().opacity(SIDEBAR_DIM_DARK))
+        }
+    }
+
+    pub(crate) const SIDEBAR_DIM_LIGHT: f32 = 6. / 255.;
+    pub(crate) const SIDEBAR_DIM_DARK: f32 = 0.12;
 
     /// The status bar's fill.
     pub fn status_bar(cx: &App) -> Hsla {
@@ -2251,17 +2275,26 @@ impl RenderOnce for ControlChip {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         // The button fills the chip, so its label is as far in as a button's and its hover
         // fill is the chip's own shape.
-        pill_frame(self.id, cx).child(self.button).when_some(
-            self.clear,
-            |chip, (tooltip, on_clear)| {
+        // A control at rest has no ring: it is a word or an icon that shows its edge under the
+        // pointer, and a set control keeps it, so what is set stands out (quiet chrome,
+        // spec 050).
+        let ring = elevation::custom(cx);
+        let hover_ring = ring.clone();
+        let set = self.clear.is_some();
+        pill_frame(self.id, cx)
+            .when(!set, |frame| frame.shadow(Vec::new()))
+            .when(!set, move |frame| {
+                frame.hover(move |style| style.shadow(hover_ring.clone()))
+            })
+            .child(self.button)
+            .when_some(self.clear, |chip, (tooltip, on_clear)| {
                 chip.child(pill_rule(cx)).child(pill_end(
                     pill_button("clear", IconName::Close, Color::Muted, cx)
                         .debug_selector(|| "chip-clear".into())
                         .tip(crate::ds::tooltip(tooltip))
                         .on_click(move |event, window, cx| on_clear(event, window, cx)),
                 ))
-            },
-        )
+            })
     }
 }
 

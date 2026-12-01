@@ -113,6 +113,41 @@ pub fn side_widths(left: f32, right: f32, width: f32) -> (f32, f32) {
     (left * scale, right * scale)
 }
 
+/// Below this window width the inspector no longer shares the row with the document: a window
+/// narrower than this has no room for a table beside a panel (navigation, rule R8).
+pub const INSPECTOR_YIELDS_BELOW: f32 = 960.;
+/// Below this width the sidebar leaves the row too: it is drawn over the document while it is
+/// open, under a scrim, as Linear's does under 768 px (navigation, rule R8).
+pub const SIDEBAR_YIELDS_BELOW: f32 = 720.;
+/// How wide the inspector's rail is: its button and the room around it.
+pub const RAIL_WIDTH: f32 = 32.;
+
+/// Which side docks have given up their place in the row for a window `width` wide. A dock
+/// that yielded is still open or closed as the person left it; it is drawn over the document
+/// only while they ask for it ([`Yielded::over`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Yielded {
+    pub left: bool,
+    pub right: bool,
+}
+
+impl Yielded {
+    pub fn of(width: f32) -> Self {
+        Self {
+            left: width < SIDEBAR_YIELDS_BELOW,
+            right: width < INSPECTOR_YIELDS_BELOW,
+        }
+    }
+
+    pub fn has(self, position: PanelPosition) -> bool {
+        match position {
+            PanelPosition::Left => self.left,
+            PanelPosition::Right => self.right,
+            PanelPosition::Bottom => false,
+        }
+    }
+}
+
 /// The height the bottom dock is drawn at in a window `height` tall, from its size: at most its
 /// share of the window, leaving the document [`DOCUMENT_MIN_HEIGHT`].
 pub fn bottom_height(size: f32, height: f32) -> f32 {
@@ -272,6 +307,17 @@ mod tests {
             "the document keeps its height"
         );
         assert_eq!(bottom_height(300., 100.), 0.);
+    }
+
+    #[test]
+    fn docks_yield_in_steps_as_the_window_narrows() {
+        assert_eq!(Yielded::of(1440.), Yielded::default());
+        assert_eq!(Yielded::of(960.), Yielded::default(), "960 keeps both");
+        let narrow = Yielded::of(900.);
+        assert!(narrow.right && !narrow.left, "the inspector goes first");
+        let narrower = Yielded::of(480.);
+        assert!(narrower.right && narrower.left);
+        assert!(!narrower.has(PanelPosition::Bottom));
     }
 
     #[test]

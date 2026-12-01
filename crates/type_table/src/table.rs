@@ -549,15 +549,10 @@ const COMPACT_TOOLBAR_BELOW: f32 = 1000.;
 /// The least the toolbar's sentence field is squeezed to before the chips after it are cut.
 const WORDS_FIELD_MIN: f32 = 140.;
 
-/// What the sentence field shows while it is empty: its name, or, while no OpenRouter key is
-/// stored, that it needs one, so nobody types a sentence to learn it (spec 019).
-fn words_placeholder(needs_key: bool) -> &'static str {
-    if needs_key {
-        models::WORDS_NEED_KEY
-    } else {
-        "Filter in words…"
-    }
-}
+/// What the sentence field shows while it is empty: what it is, never that it cannot run. A
+/// field without a key says what is missing in its tooltip, and when a sentence is sent
+/// (spec 019; first impressions, spec 050).
+const WORDS_PLACEHOLDER: &str = "Filter in words…";
 
 use studio_workspace::property_icon;
 
@@ -1257,7 +1252,7 @@ impl TypeTable {
         let needs_key = Models::needs_key(cx);
         let words_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text(words_placeholder(needs_key), window, cx);
+            editor.set_placeholder_text(WORDS_PLACEHOLDER, window, cx);
             editor.set_text_style_refinement(studio_ui::ds::field_text(cx));
             editor
         });
@@ -8504,15 +8499,12 @@ impl TypeTable {
 
     /// A key was stored or removed, or the keychain answered: the sentence field says whether
     /// it can be used, and the table draws again only when that changed.
-    fn key_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn key_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let needs_key = Models::needs_key(cx);
         if needs_key == self.needs_key {
             return;
         }
         self.needs_key = needs_key;
-        self.words_editor.update(cx, |editor, cx| {
-            editor.set_placeholder_text(words_placeholder(needs_key), window, cx)
-        });
         cx.notify();
     }
 
@@ -9026,15 +9018,19 @@ impl TypeTable {
                             }),
                         )
                         .child(
-                            div().min_w_0().flex_shrink(1000.).child(
-                                studio_ui::ds::text::meta(match self.absent.get(&column.key) {
-                                    Some(then) => crate::peek::absence_text(then, false),
-                                    None => column.detail.clone(),
-                                })
-                                .color(Color::Disabled)
-                                .single_line()
-                                .truncate(),
-                            ),
+                            div()
+                                .min_w_0()
+                                .flex_shrink(1000.)
+                                .opacity(studio_ui::ds::opacity::HINT)
+                                .child(
+                                    studio_ui::ds::text::meta(match self.absent.get(&column.key) {
+                                        Some(then) => crate::peek::absence_text(then, false),
+                                        None => column.detail.clone(),
+                                    })
+                                    .color(Color::Disabled)
+                                    .single_line()
+                                    .truncate(),
+                                ),
                         )
                         .children(sorted.map(|sort| {
                             studio_ui::ds::icon::meta(if sort.descending {
@@ -12119,10 +12115,10 @@ mod tests {
         });
     }
 
-    /// Without an OpenRouter key the sentence field says so before a sentence is typed: in the
-    /// empty field and in its tooltip. It follows the key when one is stored or removed.
-    /// Before, it read "Filter in words…" and named what a sentence sends, and said it needed
-    /// a key only once a sentence had been typed and sent.
+    /// Without an OpenRouter key the sentence field names what it is for, as with one, and its
+    /// tooltip says what is missing; it follows the key when one is stored or removed. Before,
+    /// the empty field read "OpenRouter key needed · Filter in words": a disabled feature's
+    /// message as the toolbar's first control.
     #[gpui::test]
     async fn the_sentence_field_says_it_needs_a_key_before_a_sentence_is_typed(
         cx: &mut TestAppContext,
@@ -12159,7 +12155,7 @@ mod tests {
             })
         };
         let needs = (
-            "OpenRouter key needed · Filter in words".to_owned(),
+            "Filter in words…".to_owned(),
             "Filter in words needs an OpenRouter key. Add one in Settings, under Models."
                 .to_owned(),
         );

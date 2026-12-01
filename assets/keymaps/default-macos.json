@@ -44,6 +44,8 @@
       "cmd-shift-1": ["studio::ActivatePanel", { "id": "types" }],
       "cmd-shift-2": ["studio::ActivatePanel", { "id": "queries" }],
       "cmd-shift-3": ["studio::ActivatePanel", { "id": "branches" }],
+      "cmd-shift-4": ["studio::ActivatePanel", { "id": "commits" }],
+      "cmd-shift-5": ["studio::ActivatePanel", { "id": "agent-conversations" }],
       "cmd-alt-1": ["studio::OpenViewAt", { "index": 0 }],
       "cmd-alt-shift-1": ["studio::OpenViewAt", { "index": 0, "beside": true }],
       "cmd-alt-2": ["studio::OpenViewAt", { "index": 1 }],

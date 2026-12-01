@@ -20,12 +20,6 @@ pub struct Probe {
     pub ok: bool,
 }
 
-/// What a sentence field shows, empty, while no key is stored: it cannot work, and says so
-/// before a sentence is typed (constitution VI). What is needed comes first, since a table's
-/// field is cut short in a narrow tab: it shows about 37 characters in a window of the default
-/// size and about 16 at its narrowest.
-pub const WORDS_NEED_KEY: &str = "OpenRouter key needed · Filter in words";
-
 /// What a control that asks a model says in its tooltip while no key is stored, in place of
 /// what its task sends: `what` names the control, as "Filter in words".
 pub fn needs_key_tip(what: &str) -> String {

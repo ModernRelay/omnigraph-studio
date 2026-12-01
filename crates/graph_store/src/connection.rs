@@ -54,6 +54,23 @@ impl ServerEntry {
     pub fn saved_key(&self) -> String {
         format!("{}@{}", self.name, self.url)
     }
+
+    /// What the server is called where a person reads it. A server from the environment has no
+    /// name of its own, and "environment" says where Studio found it, not what it is: it reads
+    /// as "Local server" on this machine, else as its address without the scheme.
+    pub fn display_name(&self) -> String {
+        if self.source != ServerSource::Environment {
+            return self.name.clone();
+        }
+        if graph_client::is_loopback(&self.url) {
+            return "Local server".to_owned();
+        }
+        let bare = self
+            .url
+            .split_once("://")
+            .map_or(self.url.as_str(), |(_, rest)| rest);
+        bare.trim_end_matches('/').to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2475,6 +2492,32 @@ async fn list_graphs(client: &GraphClient) -> Result<GraphListing, Failed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server from the environment has no name worth showing: it reads as "Local server" on
+    /// this machine and as its address elsewhere; a named target keeps its name. Before, the
+    /// top bar read "environment".
+    #[test]
+    fn a_server_from_the_environment_reads_as_what_it_is() {
+        let entry = |name: &str, url: &str, source| ServerEntry {
+            name: name.into(),
+            url: url.into(),
+            source,
+            known_graphs: Vec::new(),
+        };
+        let env = ServerSource::Environment;
+        assert_eq!(
+            entry("environment", "http://127.0.0.1:8787", env).display_name(),
+            "Local server"
+        );
+        assert_eq!(
+            entry("environment", "https://graph.example.com/", env).display_name(),
+            "graph.example.com"
+        );
+        assert_eq!(
+            entry("acme", "http://127.0.0.1:8787", ServerSource::Cli).display_name(),
+            "acme"
+        );
+    }
     use futures::FutureExt as _;
     use futures::future::BoxFuture;
     use gpui::{AppContext as _, Entity, TestAppContext};

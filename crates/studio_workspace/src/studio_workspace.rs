@@ -407,6 +407,10 @@ pub struct Workspace {
     /// The active tab's selection changed, or another tab came to the front, while the
     /// inspector was hidden: it is read when the inspector shows ([`Self::read_selection`]).
     selection_owed: bool,
+    /// Which side docks the window is too narrow to hold in its row, as of the last frame.
+    yielded: panels::Yielded,
+    /// The side dock drawn over the document while the window is narrow ([`panels::Yielded`]).
+    overlaid: Option<PanelPosition>,
     /// The tab what follows the active tab last followed.
     followed_item: Option<EntityId>,
     /// The next new tab goes in a pane to the right ([`Self::open_view`]).
@@ -620,12 +624,63 @@ struct TabInspector {
     node: Option<InspectedNode>,
 }
 
-/// The inspector while the active tab has nothing selected.
+/// What a graph holds, from its counts: the start of an empty centre (first impressions).
+#[derive(Debug, PartialEq, Eq)]
+struct GraphSummary {
+    /// The node type with the most rows, and its rows: the one table worth opening first.
+    largest: (String, i64),
+    node_types: usize,
+    edge_types: usize,
+    nodes: i64,
+}
+
+impl GraphSummary {
+    /// `None` until the counts are read, and for a graph with no node type: ties go to the
+    /// name that sorts first, so the choice does not change between reads.
+    fn of(counts: &HashMap<(graph_store::EntityKind, String), i64>) -> Option<Self> {
+        use graph_store::EntityKind::{Edge, Node};
+        let mut nodes: Vec<(&String, i64)> = counts
+            .iter()
+            .filter(|((kind, _), _)| *kind == Node)
+            .map(|((_, name), n)| (name, *n))
+            .collect();
+        nodes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let (name, rows) = nodes.first().map(|(name, rows)| ((*name).clone(), *rows))?;
+        Some(Self {
+            largest: (name, rows),
+            node_types: nodes.len(),
+            edge_types: counts.keys().filter(|(kind, _)| *kind == Edge).count(),
+            nodes: nodes.iter().map(|(_, n)| n).sum(),
+        })
+    }
+
+    /// "265 nodes · 3 node types · 4 edge types".
+    fn line(&self) -> String {
+        format!(
+            "{} · {} · {}",
+            studio_ui::plural(self.nodes as usize, "node", "nodes"),
+            studio_ui::plural(self.node_types, "node type", "node types"),
+            studio_ui::plural(self.edge_types, "edge type", "edge types"),
+        )
+    }
+}
+
+/// The inspector while the active tab has nothing selected: what it is for, and the key that
+/// puts a selection in it.
 struct NothingSelected;
 
 impl Render for NothingSelected {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        studio_ui::ds::sidebar_note("Nothing selected")
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(studio_ui::ds::space::SM))
+            .p(px(studio_ui::ds::space::PAGE))
+            .child(studio_ui::ds::text::state("Select a row to see its fields"))
+            .child(studio_ui::ds::text::meta(
+                "The inspector describes what is selected, in any view",
+            ))
     }
 }
 
@@ -748,7 +803,9 @@ impl Workspace {
             next_pane: 1,
             dedupe_across_panes: true,
             left: Dock::new(PanelPosition::Left, true),
-            right: Dock::new(PanelPosition::Right, true),
+            // The inspector starts as a rail: it takes room once it is asked for (V: a selection
+            // never opens it).
+            right: Dock::new(PanelPosition::Right, false),
             bottom: Dock::new(PanelPosition::Bottom, false),
             zoomed: None,
             focus_mode: None,
@@ -761,6 +818,8 @@ impl Workspace {
             inspectors: HashMap::new(),
             nothing_selected: cx.new(|_| NothingSelected).into(),
             selection_owed: false,
+            yielded: panels::Yielded::default(),
+            overlaid: None,
             followed_item: None,
             open_beside: false,
             _follow_subscription: cx.observe_self(|this, cx| {
@@ -2522,10 +2581,24 @@ impl Workspace {
     pub fn activate_panel(&mut self, id: &str, cx: &mut Context<Self>) {
         for dock in [&mut self.left, &mut self.right, &mut self.bottom] {
             if dock.activate(id) {
+                if self.yielded.has(dock.position) {
+                    self.overlaid = Some(dock.position);
+                }
                 break;
             }
         }
         cx.notify();
+    }
+
+    /// Whether a dock is open and has its place: in the row, or over the document while the
+    /// window is too narrow for the row ([`panels::Yielded`]).
+    fn dock_in_use(&self, position: PanelPosition) -> bool {
+        let dock = match position {
+            PanelPosition::Left => &self.left,
+            PanelPosition::Right => &self.right,
+            PanelPosition::Bottom => &self.bottom,
+        };
+        dock.open && (!self.yielded.has(position) || self.overlaid == Some(position))
     }
 
     /// The panels shown now: each open dock's panel in front.
@@ -2596,7 +2669,7 @@ impl Workspace {
                 PanelPosition::Right => &self.right,
                 PanelPosition::Bottom => &self.bottom,
             };
-            dock.open && dock.active_id().as_deref() == Some(INSPECTOR_PANEL)
+            self.dock_in_use(position) && dock.active_id().as_deref() == Some(INSPECTOR_PANEL)
         })
     }
 
@@ -2709,6 +2782,11 @@ impl Workspace {
             return;
         }
         self.followed_item = active;
+        // A tab picked from the sidebar over a narrow window is what the sidebar was opened
+        // for: it gives the window back.
+        if self.overlaid == Some(PanelPosition::Left) {
+            self.overlaid = None;
+        }
         let open: HashSet<EntityId> = self
             .panes
             .iter()
@@ -2968,11 +3046,28 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let notices = registry.read(cx).notices().to_vec();
-        for notice in &notices {
-            // A server Studio could not take from the CLI's configuration stops no work: it is
-            // said once and goes by itself, where a refused connection says so in place.
-            if !self.server_notices.contains(notice) {
-                self.show_toast(ToastKind::Info, notice.clone(), cx);
+        let fresh: Vec<&String> = notices
+            .iter()
+            .filter(|notice| !self.server_notices.contains(*notice))
+            .collect();
+        // A server Studio could not take from the CLI's configuration stops no work: it is
+        // said once and goes by itself, where a refused connection says so in place. Several
+        // at a start are one toast, not a stack of them: each one's words, with its paths, go
+        // to the log, which the toast's button shows (first impressions, spec 050).
+        match fresh.as_slice() {
+            [] => {}
+            [only] => self.show_toast(ToastKind::Info, (*only).clone(), cx),
+            many => {
+                for notice in many {
+                    log::warn!("{notice}");
+                }
+                self.show_toast_with_action(
+                    ToastKind::Info,
+                    format!("{} servers could not be used", many.len()),
+                    "Show log",
+                    Box::new(studio_actions::workspace::RevealLog),
+                    cx,
+                );
             }
         }
         self.server_notices = notices;
@@ -3365,11 +3460,20 @@ impl Workspace {
 
     /// The sidebar, drawn `width` wide ([`panels::side_widths`]).
     fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = studio_ui::ds::surface::chrome(cx);
+        let panel = studio_ui::ds::surface::sidebar(cx);
         let hairline = studio_ui::ds::surface::rule(cx);
         // The column's header is its panel's own, as a Zed panel draws its header: the panel's
         // title and its buttons. Panels are switched, and the sidebar shown and hidden, from
         // the status bar.
+        let switcher = h_flex()
+            .id("sidebar-switcher")
+            .flex_none()
+            .w_full()
+            .min_h(px(HEADER_HEIGHT))
+            .px(px(studio_ui::ds::space::SM))
+            .py(px(studio_ui::ds::space::XS))
+            .items_center()
+            .child(self.render_panel_buttons(PanelPosition::Left, true, cx));
         let header = self
             .strip("sidebar-header", HEADER_HEIGHT, cx)
             .pl(px(studio_ui::ds::space::EDGE))
@@ -3378,22 +3482,33 @@ impl Workspace {
             .when(!studio_ui::ds::is_glass(cx), |d| {
                 d.border_b_1().border_color(hairline)
             })
-            .children(self.left.active_panel().map(dock_title))
+            // The panel's name is lit in the switcher above; this line finds anything, and
+            // leaves the panel's own buttons (new query, ...) at its end.
             .child(
-                IconButton::new("search", IconName::MagnifyingGlass)
-                    .tip_fn(|_, cx| {
-                        studio_ui::ds::tooltip_for_action_view(
-                            "Search types, queries and commands",
-                            &studio_actions::workspace::ToggleCommandPalette,
-                            cx,
-                        )
-                    })
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(
-                            Box::new(studio_actions::workspace::ToggleCommandPalette),
-                            cx,
-                        )
-                    }),
+                div().flex_1().min_w_0().child(
+                    studio_ui::ds::button("search", "Find a type, node or query")
+                        .full_width()
+                        .style(ButtonStyle::Subtle)
+                        .start_icon(Icon::new(IconName::MagnifyingGlass))
+                        .tip_fn(|_, cx| {
+                            studio_ui::ds::tooltip_for_action_view(
+                                "Search types, queries and commands",
+                                &studio_actions::workspace::ToggleCommandPalette,
+                                cx,
+                            )
+                        })
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(studio_actions::workspace::ToggleCommandPalette),
+                                cx,
+                            )
+                        }),
+                ),
+            )
+            .children(
+                self.left
+                    .active_panel()
+                    .and_then(|panel| panel.actions.clone()),
             );
         // The content scrolls in its cached host.
         let body = v_flex().id("sidebar-panel").flex_1().min_h_0().children(
@@ -3415,6 +3530,7 @@ impl Workspace {
             .w(px(width))
             .h_full()
             .flex_none()
+            .child(switcher)
             .child(header)
             .child(body)
             .child(resize_handle(PanelPosition::Left))
@@ -3469,7 +3585,7 @@ impl Workspace {
             .children(environment.map(|environment| self.render_environment(environment, cx)))
             .child(div().flex_1())
             .when(shown, |bar| {
-                bar.child(self.render_panel_buttons(PanelPosition::Bottom, cx))
+                bar.child(self.render_panel_buttons(PanelPosition::Bottom, false, cx))
                     .child(
                         IconButton::new("toggle-inspector", IconName::Info)
                             .toggle_state(inspector_lit)
@@ -3566,7 +3682,7 @@ impl Workspace {
     /// The status bar's first button, as Zed's sidebar toggle: shows or hides the sidebar, its
     /// icon drawn as the sidebar is.
     fn render_sidebar_toggle(&self) -> impl IntoElement {
-        let open = self.left.open;
+        let open = self.dock_in_use(PanelPosition::Left);
         IconButton::new(
             "toggle-sidebar",
             if open {
@@ -3591,6 +3707,7 @@ impl Workspace {
     fn render_panel_buttons(
         &self,
         position: PanelPosition,
+        labelled: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let dock = match position {
@@ -3606,10 +3723,12 @@ impl Workspace {
         let workspace = cx.entity().downgrade();
         h_flex()
             .gap(px(studio_ui::ds::space::XS))
+            .when(labelled, |row| row.flex_wrap())
             .children(dock.panels.iter().enumerate().map(|(index, panel)| {
-                let lit = dock.open && index == dock.active;
+                let lit = self.dock_in_use(position) && index == dock.active;
                 let id = panel.id.clone();
                 let title = panel.title.clone();
+                let label = panel.title.clone();
                 let icon = panel.icon;
                 let tooltip_id = id.clone();
                 let workspace = workspace.clone();
@@ -3633,36 +3752,47 @@ impl Workspace {
                         let tooltip_id = tooltip_id.clone();
                         let id = button_id.clone();
                         let this = this.clone();
-                        IconButton::new(
-                            SharedString::from(format!("panel-button-{id}-{}", lit as u8)),
-                            icon,
-                        )
-                        .toggle_state(lit)
-                        .when(!menu_open, |button| {
-                            button.tip_fn(move |_, cx| {
-                                if lit {
-                                    studio_ui::ds::tooltip_for_action_view(
-                                        hide_label,
-                                        toggle_action(position).as_ref(),
-                                        cx,
-                                    )
-                                } else {
-                                    studio_ui::ds::tooltip_for_action_view(
-                                        title.clone(),
-                                        &studio_actions::workspace::ActivatePanel {
-                                            id: tooltip_id.to_string(),
-                                        },
-                                        cx,
-                                    )
-                                }
-                            })
-                        })
-                        .on_click(move |_, window, cx| {
+                        let button_id =
+                            SharedString::from(format!("panel-button-{id}-{}", lit as u8));
+                        let tip = move |_: &mut Window, cx: &mut App| {
+                            if lit {
+                                studio_ui::ds::tooltip_for_action_view(
+                                    hide_label,
+                                    toggle_action(position).as_ref(),
+                                    cx,
+                                )
+                            } else {
+                                studio_ui::ds::tooltip_for_action_view(
+                                    title.clone(),
+                                    &studio_actions::workspace::ActivatePanel {
+                                        id: tooltip_id.to_string(),
+                                    },
+                                    cx,
+                                )
+                            }
+                        };
+                        let press = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                             this.update(cx, |w, cx| {
                                 w.press_panel_button(position, &id, window, cx)
                             })
                             .ok();
-                        })
+                        };
+                        if labelled {
+                            // The switcher at the top of the sidebar: the panel's name, lit
+                            // while it is the one shown (navigation, rule R9).
+                            studio_ui::ds::bar_button(button_id, label.clone())
+                                .style(ButtonStyle::Subtle)
+                                .toggle_state(lit)
+                                .when(!menu_open, |button| button.tip_fn(tip))
+                                .on_click(press)
+                                .into_any_element()
+                        } else {
+                            IconButton::new(button_id, icon)
+                                .toggle_state(lit)
+                                .when(!menu_open, |button| button.tip_fn(tip))
+                                .on_click(press)
+                                .into_any_element()
+                        }
                     })
                     .menu(move |window, cx| {
                         let workspace = workspace.clone();
@@ -3703,8 +3833,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let in_use = self.dock_in_use(position);
         let dock = self.dock_mut(position);
-        if dock.open && dock.active_id().as_deref() == Some(id) {
+        if in_use && dock.active_id().as_deref() == Some(id) {
             self.set_dock_open(position, false, window, cx);
         } else {
             self.show_panel(id, window, cx);
@@ -3722,7 +3853,16 @@ impl Workspace {
         if !open && self.dock_has_focus(position, window, cx) {
             self.focus_active_tab(window, cx);
         }
-        self.dock_mut(position).open = open;
+        // A dock that yielded to the window's width is drawn over the document while it is
+        // asked for, and its own state stays what the person left it.
+        if self.yielded.has(position) {
+            self.overlaid = open.then_some(position);
+            if open {
+                self.dock_mut(position).open = true;
+            }
+        } else {
+            self.dock_mut(position).open = open;
+        }
         if !open && self.zoomed == Some(Zoomed::Dock(position)) {
             self.zoomed = None;
         }
@@ -3995,7 +4135,7 @@ impl Workspace {
                 };
                 (
                     connection_color(&connection.state),
-                    connection.server.name.clone(),
+                    connection.server.display_name(),
                     connection.server.url.clone(),
                     state,
                     ready,
@@ -4022,7 +4162,7 @@ impl Workspace {
             .iter()
             .map(|(session, shown)| {
                 let s = session.read(cx);
-                let server = s.connection.read(cx).server.name.clone();
+                let server = s.connection.read(cx).server.display_name();
                 (
                     session.entity_id(),
                     format!("{server} / {}", s.graph_id),
@@ -4776,9 +4916,9 @@ impl Workspace {
             .items_center()
             .overflow_hidden()
             .when(shown && !self.left.panels.is_empty(), |bar| {
+                // The sidebar's panels are switched by the labelled switcher at its top, not
+                // from here (navigation, rule R9).
                 bar.child(self.render_sidebar_toggle())
-                    .child(studio_ui::ds::divider_v(cx))
-                    .child(self.render_panel_buttons(PanelPosition::Left, cx))
                     .when(has_start, |bar| bar.child(studio_ui::ds::divider_v(cx)))
             })
             .children(status.start);
@@ -5221,42 +5361,140 @@ impl Workspace {
                 )
                 .into_any_element();
         }
-        studio_ui::ds::empty_state(IconName::Sparkle, "No tab open")
+        // What the graph is, how much of it there is, and the one table to open first: the
+        // largest node type's. Before the counts are read, or in a graph with none, the
+        // centre offers Search, which finds anything.
+        let summary = self.session.as_ref().and_then(|session| {
+            let session = session.read(cx);
+            GraphSummary::of(session.counts.loaded()?)
+                .map(|summary| (session.graph_id.clone(), session.branch.clone(), summary))
+        });
+        let (title, detail, action) = match summary {
+            Some((graph, branch, summary)) => {
+                let (name, rows) = summary.largest.clone();
+                let label = format!(
+                    "Open {name} · {}",
+                    studio_ui::plural(rows as usize, "row", "rows")
+                );
+                let open = Box::new(studio_actions::graph::OpenType {
+                    type_name: name,
+                    at_commit: None,
+                    filter_id: None,
+                    via: None,
+                    preview: false,
+                    filters: None,
+                    separate: false,
+                });
+                (
+                    format!("{graph} · {branch}"),
+                    summary.line(),
+                    (label, open as Box<dyn Action>),
+                )
+            }
+            None => (
+                "Nothing open yet".to_owned(),
+                "Search types, nodes and queries".to_owned(),
+                (
+                    "Search".to_owned(),
+                    Box::new(studio_actions::workspace::ToggleCommandPalette) as Box<dyn Action>,
+                ),
+            ),
+        };
+        let (label, action) = action;
+        let binding = ui::KeyBinding::for_action_in(action.as_ref(), &focus, cx);
+        studio_ui::ds::empty_state(IconName::Sparkle, title)
+            .child(studio_ui::ds::text::meta(detail))
             .child(
-                v_flex()
-                    .w(px(studio_ui::ds::size::STATE_ACTIONS))
-                    .gap(px(studio_ui::ds::space::XS))
-                    .child(action_button(
-                        "search",
-                        "Search",
-                        IconName::MagnifyingGlass,
-                        Box::new(studio_actions::workspace::ToggleCommandPalette),
-                        cx,
-                    ))
-                    .child(action_button(
-                        "new-query",
-                        "New query",
-                        IconName::Code,
-                        Box::new(studio_actions::graph::NewQuery),
-                        cx,
-                    ))
-                    .child(action_button(
-                        "history",
-                        "History",
-                        IconName::GitBranch,
-                        Box::new(studio_actions::graph::OpenHistory),
-                        cx,
-                    ))
-                    .child(action_button(
-                        "agent",
-                        "Agent",
-                        IconName::ZedAssistant,
-                        Box::new(studio_actions::agent::OpenAgent),
-                        cx,
-                    )),
+                div().w(px(studio_ui::ds::size::STATE_ACTIONS)).child(
+                    studio_ui::ds::button("open-first", label)
+                        .full_width()
+                        .style(ButtonStyle::Filled)
+                        .key_binding(binding)
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(action.boxed_clone(), cx)
+                        }),
+                ),
             )
             .into_any_element()
     }
+    /// The inspector's rail: [`panels::RAIL_WIDTH`] wide, a rule at its edge and the
+    /// inspector's button, shown where the inspector is not drawn.
+    fn render_inspector_rail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let hairline = studio_ui::ds::surface::rule(cx);
+        v_flex()
+            .id("inspector-rail")
+            .flex_none()
+            .w(px(panels::RAIL_WIDTH))
+            .h_full()
+            .items_center()
+            .pt(px(studio_ui::ds::space::XS))
+            .bg(studio_ui::ds::surface::document(cx))
+            .border_l_1()
+            .border_color(hairline)
+            .child(
+                IconButton::new("open-inspector", IconName::Info)
+                    .tip_fn(|_, cx| {
+                        studio_ui::ds::tooltip_for_action_view(
+                            "Show inspector",
+                            &ToggleInspector,
+                            cx,
+                        )
+                    })
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleInspector), cx)
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// A side dock drawn over the document, under a scrim that puts it away: the sidebar below
+    /// 720 px, the inspector below 960.
+    fn render_dock_overlay(
+        &self,
+        position: PanelPosition,
+        window_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let width = match position {
+            PanelPosition::Left => self.left.size,
+            _ => self.right.size,
+        }
+        .min(window_width * OVERLAY_SHARE);
+        let dock = match position {
+            PanelPosition::Left => self.render_sidebar(width, cx).into_any_element(),
+            _ => self
+                .render_right_dock(width, cx)
+                .map(IntoElement::into_any_element)
+                .unwrap_or_else(|| div().into_any_element()),
+        };
+        let this = cx.entity().downgrade();
+        div()
+            .id("dock-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(studio_ui::ds::surface::backdrop(cx))
+            .on_click(move |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.set_dock_open(position, false, window, cx)
+                })
+                .ok();
+            })
+            .child(
+                div()
+                    .id("dock-overlay-panel")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .when(position == PanelPosition::Left, |d| d.left_0())
+                    .when(position != PanelPosition::Left, |d| d.right_0())
+                    .occlude()
+                    .shadow(studio_ui::ds::elevation::float(cx))
+                    .child(dock),
+            )
+            .into_any_element()
+    }
+
     /// The right dock: its panel's header, then the panel, drawn `width` wide
     /// ([`panels::side_widths`]).
     fn render_right_dock(&self, width: f32, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -5710,7 +5948,12 @@ impl Render for Workspace {
             })
             .on_drag_move(cx.listener(Self::resize_dock))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                this.set_dock_open(PanelPosition::Left, !this.left.open, window, cx)
+                this.set_dock_open(
+                    PanelPosition::Left,
+                    !this.dock_in_use(PanelPosition::Left),
+                    window,
+                    cx,
+                )
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
                 this.toggle_inspector(window, cx)
@@ -5876,21 +6119,48 @@ impl Render for Workspace {
             .map(|settings| settings.studio.bottom_dock_layout)
             .unwrap_or_default();
         let contained = layout == BottomDockLayout::Contained;
-        // The docks give way to a window made smaller than they are, the sizes held kept.
+        // The docks give way to a window made smaller than they are, the sizes held kept; below
+        // 960 px the inspector leaves the row for a rail, and below 720 the sidebar leaves it
+        // for an overlay (navigation, rule R8).
         let viewport = window.viewport_size();
-        let right_shown =
+        let yielded = panels::Yielded::of(f32::from(viewport.width));
+        self.yielded = yielded;
+        if self.overlaid.is_some_and(|position| !yielded.has(position)) {
+            self.overlaid = None;
+        }
+        let right_visible =
             self.right.visible() && self.zoomed != Some(Zoomed::Dock(PanelPosition::Right));
+        let right_shown = right_visible && !yielded.right;
+        let sidebar_in_row = sidebar_shown && !yielded.left;
         let (left_width, right_width) = panels::side_widths(
-            if sidebar_shown { self.left.size } else { 0. },
+            if sidebar_in_row { self.left.size } else { 0. },
             if right_shown { self.right.size } else { 0. },
             f32::from(viewport.width),
         );
         let bottom_height = panels::bottom_height(self.bottom.size, f32::from(viewport.height));
         let bottom = self.render_bottom_dock(!contained, bottom_height, cx);
-        let sidebar = sidebar_shown.then(|| self.render_sidebar(left_width, cx).into_any_element());
-        let right = self
-            .render_right_dock(right_width, cx)
+        let sidebar =
+            sidebar_in_row.then(|| self.render_sidebar(left_width, cx).into_any_element());
+        let right = right_shown
+            .then(|| self.render_right_dock(right_width, cx))
+            .flatten()
             .map(IntoElement::into_any_element);
+        // The inspector hidden, or yielded, is a rail: a thin strip with its button, so the
+        // inspector is always one press away and takes no room until asked for.
+        let rail_shown = self.session.is_some()
+            && !right_shown
+            && self.overlaid != Some(PanelPosition::Right)
+            && self.zoomed.is_none()
+            && self.focus_mode.is_none();
+        let right = right.or_else(|| rail_shown.then(|| self.render_inspector_rail(cx)));
+        let overlay = self
+            .overlaid
+            .filter(|position| match position {
+                PanelPosition::Left => sidebar_shown,
+                PanelPosition::Right => right_visible,
+                PanelPosition::Bottom => false,
+            })
+            .map(|position| self.render_dock_overlay(position, f32::from(viewport.width), cx));
         let row = || {
             h_flex()
                 .flex_1()
@@ -5943,6 +6213,7 @@ impl Render for Workspace {
                     .relative()
                     .when(glass, |d| d.p(gap).pb_0())
                     .child(docks)
+                    .children(overlay)
                     .children(self.render_zoomed(cx)),
             )
             .child(self.render_status_bar(status, cx))
@@ -6041,6 +6312,9 @@ fn first_tab_in_sheet_corner(
 ) -> bool {
     glass && top_left_pane && sidebar_shown && graph_open
 }
+
+/// The most of a narrow window an overlaid dock takes: the scrim stays to click.
+const OVERLAY_SHARE: f32 = 0.85;
 
 /// How often the status bar's memory and CPU are read.
 const PERFORMANCE_INTERVAL: Duration = Duration::from_secs(2);
@@ -6458,6 +6732,27 @@ pub fn workspace_for(window: &Window) -> Option<Entity<Workspace>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The empty centre opens the largest node type first, and says what the graph holds.
+    #[test]
+    fn the_empty_centre_names_the_largest_node_type_and_counts() {
+        use graph_store::EntityKind::{Edge, Node};
+        let mut counts = HashMap::new();
+        assert_eq!(GraphSummary::of(&counts), None, "nothing read yet");
+        counts.insert((Node, "Company".to_owned()), 25);
+        counts.insert((Node, "Person".to_owned()), 200);
+        counts.insert((Node, "Project".to_owned()), 40);
+        counts.insert((Edge, "Knows".to_owned()), 412);
+        let summary = GraphSummary::of(&counts).unwrap();
+        assert_eq!(summary.largest, ("Person".to_owned(), 200));
+        assert_eq!(summary.line(), "265 nodes · 3 node types · 1 edge type");
+        counts.insert((Node, "Alpha".to_owned()), 200);
+        assert_eq!(
+            GraphSummary::of(&counts).unwrap().largest.0,
+            "Alpha",
+            "a tie goes to the first name"
+        );
+    }
 
     /// A modal standing in for a dialog whose write may be running.
     struct Busy {
@@ -7368,7 +7663,12 @@ mod tests {
             workspace.dock_hosts.contains_key(&view.entity_id())
         };
         let tab = workspace.update_in(cx, |workspace, window, cx| {
-            assert!(workspace.right.visible(), "a new window shows it");
+            assert!(
+                !workspace.inspector_shown(),
+                "a new window shows a rail, not the inspector"
+            );
+            workspace.toggle_inspector(window, cx);
+            assert!(workspace.right.visible(), "its switch shows it");
             assert!(workspace.inspector_shown());
             assert!(
                 inspector_view(workspace).is_some(),
@@ -7749,6 +8049,9 @@ mod tests {
             cx.set_global(StudioSettings::default());
         });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_inspector(window, cx)
+        });
         let changes = Rc::new(std::cell::Cell::new(0));
         let heard = changes.clone();
         let _hearing = cx.update(|_, cx| {
@@ -7860,6 +8163,9 @@ mod tests {
         });
         let session = idle_session("http://studio.test", "notes", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_inspector(window, cx)
+        });
         let tab = workspace.update_in(cx, |workspace, window, cx| {
             workspace.set_session(session.clone(), window, cx);
             workspace.add_item(window, cx, |_, cx| Names {
@@ -7895,6 +8201,9 @@ mod tests {
             cx.set_global(StudioSettings::default());
         });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_inspector(window, cx)
+        });
         let tab = workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_item(window, cx, |_, cx| Selects::new(cx))
         });

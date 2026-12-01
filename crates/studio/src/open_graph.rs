@@ -1241,7 +1241,7 @@ impl OpenGraphModal {
                 let c = connection.read(cx);
                 let source = source_label(&c.server.source, c.login_profile().as_deref());
                 let tip = format!("{} · {source}", c.server.url);
-                ds::SidebarRow::new(("server", index), c.server.name.clone())
+                ds::SidebarRow::new(("server", index), c.server.display_name())
                     .start(ds::dot(connection_color(&c.state)))
                     .selected(server_shown && self.selected.as_ref() == Some(&connection))
                     .tip(ds::tooltip(tip))
@@ -1503,7 +1503,7 @@ impl OpenGraphModal {
             let c = connection.read(cx);
             let source = source_label(&c.server.source, c.login_profile().as_deref());
             (
-                c.server.name.clone(),
+                c.server.display_name(),
                 format!("{} · {source}", c.server.url),
             )
         };
