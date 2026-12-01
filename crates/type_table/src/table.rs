@@ -36,8 +36,8 @@ use studio_actions::blob::{ChooseFile, ClearValue};
 use studio_actions::table::{
     AddFilter, Cancel, ClearFilters, ConfirmEdit, CopyAsStoredQuery, CopyCell, DeleteRow, EditCell,
     ExpandCell, FillColumn, FilterBySelection, FilterInWords, InsertRow, MoveDown, MoveLeft,
-    MoveRight, MoveUp, OpenRowPage, RefreshTable, RevertView, SaveDrafts, SaveView, SaveViewAsNew,
-    ShowRowOnCanvas, StageEdit,
+    MoveRight, MoveUp, OpenRowPage, PickAllRows, PickRow, PickRowsToHere, RefreshTable, RevertView,
+    SaveDrafts, SaveView, SaveViewAsNew, ShowRowOnCanvas, StageEdit,
 };
 use studio_actions::workspace::ToggleInspector;
 use studio_actions::{ViewKind, ViewLink};
@@ -78,6 +78,7 @@ use crate::model::{
 use crate::peek::{
     KnownRelation, NEIGHBOUR_LIMIT, Neighbour, NodePeek, PeekSubject, TableBlobs, TableWrote,
 };
+use crate::selection_summary::{self, SelectionSummary};
 use crate::suggest;
 use crate::words;
 use crate::write::{self, Bound};
@@ -895,6 +896,10 @@ pub struct TypeTable {
     peek: Option<(String, Entity<NodePeek>)>,
     /// The row under the cursor as the workspace was last told of it ([`ItemEvent::Selected`]).
     inspected_row: Option<String>,
+    /// Whether the inspector was last told of the picked rows, not of the cursor's row.
+    inspected_picks: bool,
+    /// The inspector's view of the picked rows, made when several are picked.
+    summary: Option<Entity<SelectionSummary>>,
     newer: bool,
     /// Writes out for this table: its own saves and the dialogs' inserts and deletes. Each moves
     /// the pin itself when it lands, so a head the session sees meanwhile waits for them.
@@ -1072,6 +1077,15 @@ impl Item for TypeTable {
 
     /// The row under the cursor, with the values the table holds of it.
     fn inspected(&mut self, cx: &mut Context<Self>) -> Option<Inspected> {
+        // Several rows picked: the inspector describes the pick, as the bar above the rows does.
+        if self.inspects_picks() {
+            self.peek = None;
+            self.tell_summary(cx);
+            return self.summary.clone().map(|view| Inspected::View {
+                view: view.into(),
+                scrolls_itself: false,
+            });
+        }
         let peek = self.inspect_selected(cx)?;
         Some(Inspected::View {
             view: peek.into(),
@@ -1394,6 +1408,8 @@ impl TypeTable {
             cell_text: RefCell::new(HashMap::new()),
             peek: None,
             inspected_row: None,
+            inspected_picks: false,
+            summary: None,
             newer: false,
             saves_in_flight: 0,
             head_moved_while_saving: false,
@@ -6078,10 +6094,61 @@ impl TypeTable {
     /// whenever the table notifies, so every way the cursor and the rows change is seen. The
     /// inspector then asks for the row ([`Item::inspected`]) if it is shown.
     fn report_selection(&mut self, cx: &mut Context<Self>) {
-        let selected = self.selected_row_id();
-        if selected != self.inspected_row.as_deref() {
-            self.inspected_row = selected.map(str::to_owned);
+        let picks = self.inspects_picks();
+        let selected = if picks {
+            None
+        } else {
+            self.selected_row_id().map(str::to_owned)
+        };
+        // The summary draws the picks itself as they change; the inspector is told only when it
+        // is to show another thing: the picks, or a row.
+        if picks {
+            self.tell_summary(cx);
+        }
+        if picks != self.inspected_picks || selected != self.inspected_row {
+            self.inspected_picks = picks;
+            self.inspected_row = selected;
             cx.emit(ItemEvent::Selected);
+        }
+    }
+
+    /// Whether the inspector describes the picked rows rather than the row under the cursor:
+    /// when several are picked, and when one is and no cell holds the cursor. One picked row
+    /// under the cursor is that row, which the inspector shows in full.
+    fn inspects_picks(&self) -> bool {
+        match self.selection.len() {
+            0 => false,
+            1 => self.selected_row_id().is_none(),
+            _ => true,
+        }
+    }
+
+    /// The picked rows' count and first names, for the summary.
+    fn picks_named(&self, cx: &App) -> (usize, Vec<SharedString>) {
+        let names = self
+            .selection
+            .iter()
+            .take(selection_summary::LISTED)
+            .map(|id| {
+                self.rows
+                    .iter()
+                    .find(|row| row.id == *id)
+                    .and_then(|row| self.row_label(row, cx))
+                    .unwrap_or_else(|| id.clone())
+                    .into()
+            })
+            .collect();
+        (self.selection.len(), names)
+    }
+
+    fn tell_summary(&mut self, cx: &mut Context<Self>) {
+        let (count, names) = self.picks_named(cx);
+        match &self.summary {
+            Some(summary) => summary.update(cx, |summary, cx| summary.set(count, names, cx)),
+            None => {
+                let type_name = self.type_name.clone();
+                self.summary = Some(cx.new(|_| SelectionSummary::new(type_name, count, names)));
+            }
         }
     }
 
@@ -6283,15 +6350,53 @@ impl TypeTable {
         let Some(row) = self.rows.get(row) else {
             return;
         };
+        // The page steps through the rows read now, in the table's order, but those the branch
+        // removed.
+        let nodes: Vec<studio_actions::graph::ResultNode> = self
+            .rows
+            .iter()
+            .filter(|row| !self.is_removed(&row.id))
+            .map(|row| studio_actions::graph::ResultNode {
+                type_name: self.type_name.clone(),
+                id: row.id.clone(),
+                label: None,
+            })
+            .collect();
+        let list = studio_actions::graph::PageList {
+            nodes: nodes.into(),
+            more: !self.paging.exhausted,
+            stepped: false,
+        };
         window.dispatch_action(
             Box::new(studio_actions::graph::OpenNodePage {
                 type_name: self.type_name.clone(),
                 id: row.id.clone(),
                 at_commit: self.at_commit.clone(),
                 preview: false,
+                list: Some(list),
             }),
             cx,
         );
+    }
+
+    /// X and ⇧X: pick the row under the cursor, or every row from the last one picked to it.
+    fn pick_cursor_row(&mut self, range: bool, cx: &mut Context<Self>) {
+        if let Some(cursor) = self.cursor {
+            self.pick_rows(cursor.row, range, cx);
+        }
+    }
+
+    /// ⌘A: pick every row read, but those the branch removed.
+    fn pick_all_rows(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|row| !self.is_removed(&row.id))
+            .map(|row| row.id.clone())
+            .collect();
+        self.selection.extend(ids);
+        self.bulk.notice = None;
+        cx.notify();
     }
 
     fn on_open_row_page(&mut self, _: &OpenRowPage, window: &mut Window, cx: &mut Context<Self>) {
@@ -11052,6 +11157,7 @@ impl TypeTable {
                     key("Edit", &EditCell),
                     key("Inspector", &ToggleInspector),
                     key("Open page", &OpenRowPage),
+                    key("Pick", &PickRow),
                     key("Canvas", &ShowRowOnCanvas),
                     key("Copy", &CopyCell),
                     key("Filter by this value", &FilterBySelection),
@@ -11071,6 +11177,7 @@ impl TypeTable {
             }
             (false, TableKind::Edge) => vec![
                 key("Inspector", &ToggleInspector),
+                key("Pick", &PickRow),
                 key("Copy", &CopyCell),
                 key("New row", &InsertRow),
                 key("Delete row", &DeleteRow),
@@ -11194,6 +11301,11 @@ impl Render for TypeTable {
             )
             .on_action(cx.listener(Self::on_cancel))
             .on_action(cx.listener(Self::on_open_row_page))
+            .on_action(cx.listener(|this, _: &PickRow, _, cx| this.pick_cursor_row(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &PickRowsToHere, _, cx| this.pick_cursor_row(true, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PickAllRows, _, cx| this.pick_all_rows(cx)))
             .on_action(cx.listener(Self::on_explore))
             .on_action(cx.listener(|this, _: &RefreshTable, window, cx| this.refresh(window, cx)))
             .on_action(cx.listener(Self::on_copy))
@@ -13998,6 +14110,88 @@ mod tests {
             table.remove_rows(&["p2".to_owned()], cx);
             assert!(table.selection.is_empty() && table.selection_anchor.is_none());
         });
+    }
+
+    /// X picks the row under the cursor and again takes it out, ⇧X picks from the last row
+    /// picked, ⌘A every row. Two rows picked make the inspector describe the pick; one row picked
+    /// under the cursor stays that row's page of values.
+    #[gpui::test]
+    async fn x_picks_rows_and_the_inspector_describes_the_pick(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let session = session(PEOPLE, cx);
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session,
+                "Person".into(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let told = Rc::new(std::cell::Cell::new(0));
+        let heard = told.clone();
+        let _hearing = cx.update(|_, cx| {
+            cx.subscribe(&table, move |_, event: &ItemEvent, _| {
+                if matches!(event, ItemEvent::Selected) {
+                    heard.set(heard.get() + 1);
+                }
+            })
+        });
+        let picked = |cx: &mut VisualTestContext| {
+            table.read_with(cx, |table, _| {
+                table.selection.iter().cloned().collect::<Vec<String>>()
+            })
+        };
+        // No cursor: nothing to pick.
+        table.update(cx, |table, cx| table.pick_cursor_row(false, cx));
+        assert!(picked(cx).is_empty());
+
+        table.update(cx, |table, cx| {
+            table.set_cursor(Cursor { row: 0, col: 0 }, cx);
+            table.pick_cursor_row(false, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(picked(cx), ["p1"]);
+        assert!(
+            table.read_with(cx, |table, _| !table.inspects_picks()),
+            "one row under the cursor is shown in full"
+        );
+
+        // ⇧X from there picks through the row under the cursor.
+        table.update(cx, |table, cx| {
+            table.set_cursor(Cursor { row: 1, col: 0 }, cx);
+            table.pick_cursor_row(true, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(picked(cx), ["p1", "p2"]);
+        let before = told.get();
+        let summary = table.update(cx, |table, cx| match Item::inspected(table, cx) {
+            Some(Inspected::View { view, .. }) => view.entity_id(),
+            _ => panic!("two rows picked are described by a view"),
+        });
+        let again = table.update(cx, |table, cx| match Item::inspected(table, cx) {
+            Some(Inspected::View { view, .. }) => view.entity_id(),
+            _ => panic!("still the pick"),
+        });
+        assert_eq!(summary, again, "the same view while the pick is");
+        assert!(before > 0, "the inspector was told of the change");
+
+        // X takes the row out: one row picked, and the cursor on the other, so the pick is
+        // one row away from being described.
+        table.update(cx, |table, cx| table.pick_cursor_row(false, cx));
+        cx.run_until_parked();
+        assert_eq!(picked(cx), ["p1"]);
+        assert!(table.read_with(cx, |table, _| !table.inspects_picks()));
+
+        table.update(cx, |table, cx| table.pick_all_rows(cx));
+        cx.run_until_parked();
+        assert_eq!(picked(cx), ["p1", "p2"]);
+        assert!(table.read_with(cx, |table, _| table.inspects_picks()));
     }
 
     /// A click puts the cursor on its cell and opens nothing, in every column: the table says
@@ -16914,6 +17108,7 @@ mod tests {
             [
                 "Inspector",
                 "Open page",
+                "Pick",
                 "Canvas",
                 "Copy",
                 "Filter by this value",

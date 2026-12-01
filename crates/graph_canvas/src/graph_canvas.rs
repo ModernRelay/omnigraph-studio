@@ -630,6 +630,7 @@ impl Item for GraphCanvas {
                     id: node.id,
                     at_commit: at_commit.clone(),
                     preview: false,
+                    list: None,
                 }))
             }
             ViewKind::Tree => Some(Box::new(ShowNodeInTree {
@@ -1811,6 +1812,7 @@ impl GraphCanvas {
                             id: graph_node.id,
                             at_commit: self.held_at(),
                             preview: false,
+                            list: None,
                         }),
                         cx,
                     );
@@ -2277,6 +2279,7 @@ impl GraphCanvas {
                 id: node.id.clone(),
                 at_commit: self.held_at(),
                 preview: false,
+                list: None,
             }),
             cx,
         );
@@ -2515,6 +2518,7 @@ impl GraphCanvas {
                                 id: key.clone(),
                                 at_commit: at_commit.clone(),
                                 preview: false,
+                                list: None,
                             }),
                         )
                         .when(node.path.is_some(), |menu| {

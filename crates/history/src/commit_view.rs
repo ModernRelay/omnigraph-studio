@@ -966,6 +966,7 @@ impl CommitView {
                 id,
                 at_commit: Some(commit),
                 preview: false,
+                list: None,
             }),
             cx,
         );

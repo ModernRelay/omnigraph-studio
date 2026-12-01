@@ -592,6 +592,36 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
+        /// The list the node was opened from, which the page steps through. A link, a search
+        /// or a restored tab opens from no list. Not part of the action's JSON: a tool names a
+        /// node, and a window's own views name the list they hold.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub list: Option<PageList>,
+    }
+
+    /// The nodes of a list as they were when a page was opened from it, in their order: what
+    /// the page's previous and next step through. The list does not move under the page
+    /// (constitution V); it is the rows the source had read, so `more` says the source had
+    /// others it had not.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PageList {
+        pub nodes: std::sync::Arc<[ResultNode]>,
+        /// The source holds more rows than it had read, so the last one is not the end.
+        pub more: bool,
+        /// The open is a step along the list, from a page of it: the page it leaves is not a
+        /// source to keep, so a preview is replaced by the next, as one sidebar row replaces
+        /// another.
+        pub stepped: bool,
+    }
+
+    impl PageList {
+        /// Where the node is in the list, or none when it is not there.
+        pub fn position(&self, type_name: &str, id: &str) -> Option<usize> {
+            self.nodes
+                .iter()
+                .position(|n| n.type_name == type_name && n.id == id)
+        }
     }
 
     /// Open a new query tab with this text. It is not run.
@@ -753,6 +783,12 @@ pub mod table {
             Cancel,
             /// Open the selected row's node as a page.
             OpenRowPage,
+            /// Pick the row under the cursor for a bulk change, or take it out of the picks.
+            PickRow,
+            /// Pick every row from the last one picked to the row under the cursor.
+            PickRowsToHere,
+            /// Pick every row read.
+            PickAllRows,
             /// Read the table again: from the branch head, or at the commit it is held at.
             RefreshTable,
             /// Add a row.
@@ -860,6 +896,10 @@ pub mod node {
             SaveNodeDrafts,
             /// Edit the name of the node whose page is shown, which its title shows.
             EditNodeName,
+            /// Open the page of the node before this one in the list it was opened from.
+            PreviousInList,
+            /// Open the page of the node after this one in the list it was opened from.
+            NextInList,
         ]
     );
 }

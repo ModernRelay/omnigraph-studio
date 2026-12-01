@@ -425,6 +425,7 @@ impl Item for RelationshipTree {
                     id: node.id,
                     at_commit,
                     preview: false,
+                    list: None,
                 }))
             }
             (Subject::Node(root), ViewKind::Canvas) => Some(Box::new(ShowNodeOnCanvas {
@@ -897,6 +898,7 @@ impl RelationshipTree {
                 id: node.id.clone(),
                 at_commit: self.at_commit.clone(),
                 preview: false,
+                list: None,
             }),
             cx,
         );
@@ -989,6 +991,7 @@ impl RelationshipTree {
                         id: node.id.clone(),
                         at_commit: self.at_commit.clone(),
                         preview: false,
+                        list: None,
                     }),
                     cx,
                 );

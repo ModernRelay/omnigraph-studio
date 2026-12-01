@@ -1582,6 +1582,7 @@ impl TypeGallery {
                 id,
                 at_commit: self.at_commit.clone(),
                 preview: false,
+                list: None,
             }),
             cx,
         );

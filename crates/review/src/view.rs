@@ -2278,6 +2278,7 @@ impl ReviewView {
                 id: node.id,
                 at_commit: node.at_commit,
                 preview: false,
+                list: None,
             }),
             cx,
         );

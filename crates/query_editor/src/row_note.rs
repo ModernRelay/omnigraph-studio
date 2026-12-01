@@ -194,6 +194,7 @@ impl Render for RowNote {
                                     id: id.clone(),
                                     at_commit: at_commit.clone(),
                                     preview: event.click_count() < 2,
+                                    list: None,
                                 }),
                                 cx,
                             )

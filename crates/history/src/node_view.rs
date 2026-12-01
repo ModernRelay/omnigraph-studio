@@ -200,6 +200,7 @@ impl Item for NodeHistoryView {
                 id,
                 at_commit: None,
                 preview: true,
+                list: None,
             })),
             ViewKind::Tree => Some(Box::new(ShowNodeInTree {
                 type_name,

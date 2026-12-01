@@ -869,6 +869,7 @@ impl NodePeek {
             id: id.clone(),
             at_commit: self.held_commit(),
             preview: true,
+            list: None,
         })
     }
 
@@ -5385,6 +5386,7 @@ fn open_node(type_name: &str, id: &str, at_commit: Option<String>) -> OpenNodePa
         id: id.to_owned(),
         at_commit,
         preview: true,
+        list: None,
     }
 }
 
