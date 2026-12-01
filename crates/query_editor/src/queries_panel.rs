@@ -303,7 +303,7 @@ impl QueriesPanel {
                     cx.notify();
                 })
                 .ok();
-            let preview = event.click_count() < 2;
+            let preview = !studio_ui::ds::keeps_tab(event, cx);
             if let Some(open) = row.as_ref().and_then(|row| row.open(preview)) {
                 window.dispatch_action(open, cx);
             }

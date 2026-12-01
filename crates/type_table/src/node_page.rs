@@ -137,6 +137,20 @@ impl Item for NodePage {
         self.selected.clone().map(Inspected::Node)
     }
 
+    fn place_state(&self, cx: &App) -> Option<serde_json::Value> {
+        self.view.read(cx).place_state()
+    }
+
+    fn restore_place(
+        &mut self,
+        state: &serde_json::Value,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view
+            .update(cx, |view, cx| view.restore_place(state, cx));
+    }
+
     fn views(&self, _cx: &App) -> Vec<ViewLink> {
         vec![
             ViewLink::current(ViewKind::Page),

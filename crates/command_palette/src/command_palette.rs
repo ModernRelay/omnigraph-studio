@@ -322,6 +322,19 @@ enum Row {
 }
 
 impl Row {
+    /// Whether the row goes to a thing: Enter opens it in the pane's preview slot, and ⌘ Enter
+    /// keeps its tab (navigation.md, R1), as a click and a double click do on a sidebar row.
+    fn goes_to_thing(&self) -> bool {
+        matches!(
+            self,
+            Row::Type { .. }
+                | Row::Node { .. }
+                | Row::View { .. }
+                | Row::Saved { .. }
+                | Row::Stored { .. }
+        )
+    }
+
     /// Whether the row is a way on (more of a type, Retry) rather than a result.
     fn is_way_on(&self) -> bool {
         matches!(self, Row::MoreIn { .. } | Row::Retry { .. })
@@ -1183,12 +1196,22 @@ impl CommandPalette {
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_selected(window, cx);
+        self.run_selected(false, window, cx);
+    }
+
+    /// ⌘ Enter: as Enter, and a thing's tab is kept rather than the preview.
+    fn secondary_confirm(
+        &mut self,
+        _: &menu::SecondaryConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_selected(true, window, cx);
     }
 
     /// Dismisses the palette, gives focus back to where the person was, then runs the row's
     /// action there.
-    fn run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_selected(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ranked) = self.matches.get(self.selected) else {
             cx.emit(DismissEvent);
             return;
@@ -1208,6 +1231,10 @@ impl CommandPalette {
             _ => {}
         }
         let action = row.action().map(|action| action.boxed_clone());
+        let action = match action {
+            Some(action) if row.goes_to_thing() => Some(go_to_as(action, keep)),
+            action => action,
+        };
         let branch = match row {
             Row::Branch { name, .. } => Some(name.clone()),
             _ => None,
@@ -1361,7 +1388,7 @@ impl CommandPalette {
                                 .position(|ranked| this.candidates[ranked.index].key == key);
                             if let Some(at) = at {
                                 this.selected = at;
-                                this.run_selected(window, cx);
+                                this.run_selected(false, window, cx);
                             }
                         })),
                 )
@@ -1501,6 +1528,45 @@ fn add_branch_rows(
             name: name.clone(),
         });
     }
+}
+
+/// The action of a row that goes to a thing, as the palette runs it: in the pane's preview slot,
+/// or with `keep` in a tab of its own. An open tab is activated either way.
+fn go_to_as(action: Box<dyn Action>, keep: bool) -> Box<dyn Action> {
+    let preview = !keep;
+    let any = action.as_any();
+    if let Some(open) = any.downcast_ref::<OpenType>() {
+        return Box::new(OpenType {
+            preview,
+            ..open.clone()
+        });
+    }
+    if let Some(open) = any.downcast_ref::<OpenSavedView>() {
+        return Box::new(OpenSavedView {
+            preview,
+            ..open.clone()
+        });
+    }
+    if let Some(open) = any.downcast_ref::<OpenStoredQuery>() {
+        return Box::new(OpenStoredQuery {
+            preview,
+            ..open.clone()
+        });
+    }
+    if let Some(open) = any.downcast_ref::<OpenQueryFile>() {
+        return Box::new(OpenQueryFile {
+            preview,
+            ..open.clone()
+        });
+    }
+    if let Some(open) = any.downcast_ref::<OpenNode>() {
+        return studio_actions::Thing::Node {
+            type_name: open.type_name.clone(),
+            id: open.id.clone(),
+        }
+        .go_to(None, None, keep);
+    }
+    action
 }
 
 /// Rows for the graph's stored queries, when opening one is available where the person is.
@@ -1728,6 +1794,7 @@ impl Render for CommandPalette {
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_last))
             .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::secondary_confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::show_scope))
             .on_action(cx.listener(Self::go_to))
@@ -2267,7 +2334,7 @@ mod tests {
                 .position(|ranked| palette.candidates[ranked.index].key == more)
                 .unwrap();
             palette.select(at, cx);
-            palette.run_selected(window, cx);
+            palette.run_selected(false, window, cx);
         });
         cx.run_until_parked();
         assert!(!dismissed.get(), "the palette stays open");
@@ -2318,7 +2385,7 @@ mod tests {
                 .position(|ranked| palette.candidates[ranked.index].key == more)
                 .unwrap();
             palette.select(at, cx);
-            palette.run_selected(window, cx);
+            palette.run_selected(false, window, cx);
         });
         cx.run_until_parked();
         assert_eq!(results(cx), NODES_SHOWN + NODES_EXPANDED - NODES_PER_TYPE);
@@ -2369,7 +2436,9 @@ mod tests {
 
         fail.store(false, Ordering::SeqCst);
         let sent = searches.sent.load(Ordering::SeqCst);
-        palette.update_in(cx, |palette, window, cx| palette.run_selected(window, cx));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_selected(false, window, cx)
+        });
         cx.run_until_parked();
         assert_eq!(searches.sent.load(Ordering::SeqCst), sent + 1, "read again");
         assert_eq!(listed(&palette, cx), ["node:Company:bluequill.example"]);
@@ -2608,7 +2677,9 @@ mod tests {
         cx.executor().advance_clock(NODE_SEARCH_DELAY);
         cx.run_until_parked();
         assert_eq!(listed(&palette, cx), ["node:Person:ada"]);
-        palette.update_in(cx, |palette, window, cx| palette.run_selected(window, cx));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_selected(false, window, cx)
+        });
         cx.run_until_parked();
         assert!(cx.update(|_, cx| recent::keys(cx)).is_empty());
 
@@ -2620,7 +2691,9 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(listed(&palette, cx), ["type:Person"]);
-        palette.update_in(cx, |palette, window, cx| palette.run_selected(window, cx));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_selected(false, window, cx)
+        });
         cx.run_until_parked();
         assert_eq!(cx.update(|_, cx| recent::keys(cx)), ["type:Person"]);
     }

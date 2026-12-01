@@ -2344,6 +2344,13 @@ pub fn float_bar(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
 /// The widest a [`tag`] grows before its label truncates.
 pub const TAG_MAX_WIDTH: f32 = 160.;
 
+/// Whether a click on a row that goes to a thing keeps the tab it opens: a double click, or a
+/// click with the platform's command key. A plain click opens it in the pane's preview slot
+/// (navigation.md, R1).
+pub fn keeps_tab(event: &gpui::ClickEvent, cx: &App) -> bool {
+    event.click_count() >= 2 || event.modifiers().secondary(cx)
+}
+
 /// A tag: a name in a quiet pill, as a table shows a row's neighbours. The UI font, unlike
 /// `ui::Chip`, which is for code-like values such as enum members.
 pub fn tag(label: impl Into<SharedString>, cx: &App) -> Div {

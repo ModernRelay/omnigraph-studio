@@ -8,11 +8,40 @@
 
 use gpui::EntityId;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::persistence::SavedItem;
 
 pub type PaneId = usize;
 
 /// How many tabs a pane's back trail remembers.
 const HISTORY: usize = 100;
+
+/// One step of a pane's Trail (navigation.md, R3): a place the pane showed. Back and Forward walk
+/// places, not tabs. A place whose tab is open is that tab, which keeps its own selection and
+/// scroll. One whose tab was a preview replaced since is what reopens it: the tab as it saves
+/// itself, and where the person was in it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    Tab(EntityId),
+    Reopen {
+        saved: SavedItem,
+        /// The selection and scroll the tab said when it left, as it reads them back.
+        state: Option<Value>,
+    },
+}
+
+/// Where Back or Forward goes.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    /// A tab of this pane, by index.
+    Show(usize),
+    /// A tab replaced since: open it again, as the pane's preview, and put the person back.
+    Reopen {
+        saved: SavedItem,
+        state: Option<Value>,
+    },
+}
 
 /// What a pane needs from a tab.
 pub trait Tab {
@@ -27,10 +56,10 @@ pub struct Pane<T> {
     pub pinned: usize,
     /// The preview tab, replaced by the next preview opened in this pane.
     pub preview: Option<EntityId>,
-    /// Tabs this pane showed before its active one, most recent last (Back), and those
+    /// Places this pane showed before its active one, most recent last (Back), and those
     /// stepped back from (Forward). A tab closed since is skipped when stepping.
-    pub back: Vec<EntityId>,
-    pub forward: Vec<EntityId>,
+    pub back: Vec<Place>,
+    pub forward: Vec<Place>,
 }
 
 impl<T: Tab> Pane<T> {
@@ -49,26 +78,35 @@ impl<T: Tab> Pane<T> {
     /// Notes that the pane leaves the tab `left` for another: Back returns to it, and the
     /// Forward trail is forgotten.
     pub fn record(&mut self, left: EntityId) {
-        self.back.retain(|visited| *visited != left);
-        self.back.push(left);
+        self.back.retain(|visited| *visited != Place::Tab(left));
+        self.back.push(Place::Tab(left));
         if self.back.len() > HISTORY {
             self.back.remove(0);
         }
         self.forward.clear();
     }
 
-    /// Whether Back (or Forward) has a tab of this pane to go to.
-    pub fn can_step(&self, back: bool) -> bool {
-        let active = self.active_item().map(Tab::tab_id);
-        let trail = if back { &self.back } else { &self.forward };
-        trail
-            .iter()
-            .any(|id| Some(*id) != active && self.position(*id).is_some())
+    /// Whether a place can be shown now: its tab is open and is not the active one, or it
+    /// reopens a tab.
+    fn reachable(&self, place: &Place) -> bool {
+        match place {
+            Place::Tab(id) => {
+                Some(*id) != self.active_item().map(Tab::tab_id) && self.position(*id).is_some()
+            }
+            Place::Reopen { .. } => true,
+        }
     }
 
-    /// Steps back (or forward): the index of the tab to show, with the active tab moved to the
-    /// other trail; tabs closed since are dropped. `None` when there is nowhere to go.
-    pub fn step(&mut self, back: bool) -> Option<usize> {
+    /// Whether Back (or Forward) has a place to go to.
+    pub fn can_step(&self, back: bool) -> bool {
+        let trail = if back { &self.back } else { &self.forward };
+        trail.iter().any(|place| self.reachable(place))
+    }
+
+    /// Steps back (or forward) to the nearest place that can be shown, with the active tab
+    /// moved to the other trail; tabs closed since are dropped. `None` when there is nowhere to
+    /// go.
+    pub fn step(&mut self, back: bool) -> Option<Step> {
         let active = self.active_item().map(Tab::tab_id);
         loop {
             let next = if back {
@@ -76,27 +114,58 @@ impl<T: Tab> Pane<T> {
             } else {
                 self.forward.pop()
             }?;
-            let Some(index) = self.position(next) else {
-                continue;
-            };
-            if Some(next) == active {
+            if !self.reachable(&next) {
                 continue;
             }
             if let Some(active) = active {
+                let place = Place::Tab(active);
                 if back {
-                    self.forward.push(active);
+                    self.forward.push(place);
                 } else {
-                    self.back.push(active);
+                    self.back.push(place);
                 }
             }
-            return Some(index);
+            return Some(match next {
+                Place::Tab(id) => Step::Show(self.position(id)?),
+                Place::Reopen { saved, state } => Step::Reopen { saved, state },
+            });
         }
     }
 
-    /// Forgets a tab that will not come back (a preview replaced in place).
+    /// A tab that will not come back as it is (a preview replaced in place): its places become
+    /// the way to open it again, or go when it cannot be saved.
+    pub fn retire(&mut self, id: EntityId, saved: Option<(SavedItem, Option<Value>)>) {
+        for trail in [&mut self.back, &mut self.forward] {
+            let mut next = Vec::with_capacity(trail.len());
+            for place in trail.drain(..) {
+                match (&place, &saved) {
+                    (Place::Tab(tab), Some((saved, state))) if *tab == id => {
+                        next.push(Place::Reopen {
+                            saved: saved.clone(),
+                            state: state.clone(),
+                        });
+                    }
+                    (Place::Tab(tab), None) if *tab == id => {}
+                    _ => next.push(place),
+                }
+            }
+            // A place held twice is held where it was last.
+            let mut kept: Vec<Place> = Vec::with_capacity(next.len());
+            for place in next.into_iter().rev() {
+                let again = matches!(&place, Place::Reopen { saved, .. }
+                    if kept.iter().any(|k| matches!(k, Place::Reopen { saved: s, .. } if s == saved)));
+                if !again {
+                    kept.push(place);
+                }
+            }
+            kept.reverse();
+            *trail = kept;
+        }
+    }
+
+    /// Forgets a tab that will not come back.
     pub fn forget(&mut self, id: EntityId) {
-        self.back.retain(|visited| *visited != id);
-        self.forward.retain(|visited| *visited != id);
+        self.retire(id, None);
     }
 
     pub fn position(&self, id: EntityId) -> Option<usize> {
@@ -510,15 +579,21 @@ mod tests {
         pane.active = 2;
         assert!(pane.can_step(true) && !pane.can_step(false));
 
-        let to = pane.step(true).unwrap();
+        let Step::Show(to) = pane.step(true).unwrap() else {
+            panic!("a tab")
+        };
         assert_eq!(to, 1, "back to 2");
         pane.active = to;
-        let to = pane.step(true).unwrap();
+        let Step::Show(to) = pane.step(true).unwrap() else {
+            panic!("a tab")
+        };
         assert_eq!(to, 0, "back to 1");
         pane.active = to;
         assert!(!pane.can_step(true), "nothing before 1");
         assert_eq!(pane.step(true), None);
-        let to = pane.step(false).unwrap();
+        let Step::Show(to) = pane.step(false).unwrap() else {
+            panic!("a tab")
+        };
         assert_eq!(to, 1, "forward to 2");
         pane.active = to;
 
@@ -529,8 +604,54 @@ mod tests {
 
         // A tab closed since is skipped.
         pane.remove(1);
-        let to = pane.step(true).unwrap();
+        let Step::Show(to) = pane.step(true).unwrap() else {
+            panic!("a tab")
+        };
         assert_eq!(pane.items[to], T(1), "2 is gone, so back goes to 1");
+    }
+
+    /// A preview replaced by the next one is a place of the trail, not a tab lost: Back reopens
+    /// it, Forward reopens the one it replaced, and neither adds a place of its own.
+    #[test]
+    fn back_reopens_a_replaced_preview() {
+        let saved = |n: u64| SavedItem {
+            kind: "t".into(),
+            data: serde_json::json!(n),
+        };
+        let id = |n: u64| EntityId::from(n);
+        let mut pane = Pane::new(0);
+        pane.add(T(1), true);
+        pane.active = 0;
+        // The person leaves preview 1 for preview 2, which takes its place.
+        pane.record(id(1));
+        let (index, replaced) = pane.add(T(2), true);
+        assert_eq!((index, replaced), (0, Some(T(1))));
+        pane.retire(
+            id(1),
+            Some((saved(1), Some(serde_json::json!({ "row": 4 })))),
+        );
+        assert!(pane.can_step(true));
+
+        let Some(Step::Reopen { saved: back, state }) = pane.step(true) else {
+            panic!("preview 1 reopens");
+        };
+        assert_eq!(
+            (back, state),
+            (saved(1), Some(serde_json::json!({ "row": 4 })))
+        );
+        // 1 reopens in the preview slot, replacing 2, which Forward then reopens.
+        pane.add(T(1), true);
+        pane.retire(id(2), Some((saved(2), None)));
+        assert!(!pane.can_step(true));
+        let Some(Step::Reopen { saved: forward, .. }) = pane.step(false) else {
+            panic!("preview 2 reopens");
+        };
+        assert_eq!(forward, saved(2));
+
+        // A tab that cannot save itself leaves the trail.
+        pane.record(id(1));
+        pane.retire(id(1), None);
+        assert!(!pane.can_step(true));
     }
 
     fn ids(pane: &Pane<T>) -> Vec<u64> {

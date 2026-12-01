@@ -639,7 +639,11 @@ impl Item for ReviewView {
     }
 
     fn tab_title(&self, _cx: &App) -> SharedString {
-        format!("Review {} → {}", self.branch, self.target).into()
+        "Review".into()
+    }
+
+    fn branch(&self, _cx: &App) -> Option<String> {
+        Some(self.branch.clone())
     }
 
     fn tab_icon(&self, _cx: &App) -> Option<IconName> {

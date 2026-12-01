@@ -831,6 +831,9 @@ pub struct TypeTable {
     bulk_editor: Entity<Editor>,
     drafts: DraftsBar,
     cursor: Option<Cursor>,
+    /// Where Back put the person (the row and column under the cursor, the first line in view)
+    /// before the rows were read: applied when the page that holds the row arrives.
+    pending_place: Option<Value>,
     editing: Option<Editing>,
     /// The open edit's editor, made for it ([`Self::fresh_cell_editor`]), and its events.
     cell_editor: Entity<Editor>,
@@ -1040,6 +1043,23 @@ impl FilterHost for TypeTable {
 }
 
 impl Item for TypeTable {
+    /// The row under the cursor, by id, and the first line in view: what Back puts back when it
+    /// reopens this table after another preview replaced it (navigation.md, R3).
+    fn place_state(&self, cx: &App) -> Option<Value> {
+        let cursor = self.cursor?;
+        let id = self.selected_row_id()?;
+        Some(serde_json::json!({
+            "row": id,
+            "col": cursor.col,
+            "top": self.first_line_in_view_index(cx),
+        }))
+    }
+
+    fn restore_place(&mut self, state: &Value, _window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_place = Some(state.clone());
+        self.apply_pending_place(cx);
+    }
+
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
         Some(studio_actions::Thing::Type(self.type_name.clone()))
     }
@@ -1368,6 +1388,7 @@ impl TypeTable {
             drafts: DraftsBar::default(),
             bulk_editor,
             cursor: None,
+            pending_place: None,
             editing: None,
             cell_editor,
             _cell_editor_events: cell_editor_events,
@@ -4395,6 +4416,40 @@ impl TypeTable {
         cx.notify();
     }
 
+    /// The first line in view, as the list last drew it.
+    fn first_line_in_view_index(&self, cx: &App) -> usize {
+        let height = self.line_height(cx);
+        let state = self.table_state.read(cx).scroll_handle.0.borrow();
+        (-state.base_handle.offset().y / height).floor().max(0.) as usize
+    }
+
+    /// Puts the cursor and the scroll back where [`Item::place_state`] said, once the row is
+    /// among those read. A row not read yet waits for the next page; one the table will not
+    /// read (the rows ended, or it was deleted) is let go.
+    fn apply_pending_place(&mut self, cx: &mut Context<Self>) {
+        let Some(place) = self.pending_place.clone() else {
+            return;
+        };
+        let id = place.get("row").and_then(Value::as_str);
+        let found = id.and_then(|id| self.rows.iter().position(|row| row.id == id));
+        let Some(row) = found else {
+            if self.paging.exhausted {
+                self.pending_place = None;
+            }
+            return;
+        };
+        self.pending_place = None;
+        let col = place.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
+        self.set_cursor(Cursor { row, col }, cx);
+        if let Some(top) = place.get("top").and_then(Value::as_u64) {
+            let top = (top as usize).min(self.rows.len().saturating_sub(1));
+            self.table_state
+                .read(cx)
+                .scroll_handle
+                .scroll_to_item(top, ScrollStrategy::Top);
+        }
+    }
+
     /// The first line in view, grouped: what it shows, and how many lines there are.
     fn first_line_in_view(&self, cx: &App) -> Option<(Line, usize)> {
         let grouping = self.grouping.as_ref()?;
@@ -4657,6 +4712,7 @@ impl TypeTable {
                 let ids: Vec<String> = page.iter().map(|row| row.id.clone()).collect();
                 let added = !page.is_empty();
                 self.rows.extend(page);
+                self.apply_pending_place(cx);
                 self.load_relations(ids, cx);
                 match first {
                     Some(counted) => {

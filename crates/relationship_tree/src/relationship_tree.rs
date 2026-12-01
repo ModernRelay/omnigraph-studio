@@ -338,8 +338,8 @@ impl Item for RelationshipTree {
             Subject::Set(set) => set.title.clone(),
         };
         match &self.at_commit {
-            Some(commit) => format!("Tree: {name} @ {}", studio_ui::short_commit_id(commit)).into(),
-            None => format!("Tree: {name}").into(),
+            Some(commit) => format!("{name} @ {}", studio_ui::short_commit_id(commit)).into(),
+            None => name.into(),
         }
     }
 

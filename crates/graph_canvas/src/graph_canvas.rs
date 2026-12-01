@@ -597,10 +597,8 @@ impl Item for GraphCanvas {
         let state = self.exploration.read(cx).state();
         let name = state.label(root).unwrap_or(&root.id);
         match at_commit {
-            Some(commit) => {
-                format!("Canvas: {name} @ {}", studio_ui::short_commit_id(commit)).into()
-            }
-            None => format!("Canvas: {name}").into(),
+            Some(commit) => format!("{name} @ {}", studio_ui::short_commit_id(commit)).into(),
+            None => name.to_owned().into(),
         }
     }
 

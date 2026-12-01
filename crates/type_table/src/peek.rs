@@ -884,6 +884,33 @@ impl NodePeek {
         })
     }
 
+    /// Where a page is: the related node selected and how far its list is scrolled, as Back puts
+    /// them back (navigation.md, R3).
+    pub(crate) fn place_state(&self) -> Option<Value> {
+        let top = self.list.logical_scroll_top();
+        Some(serde_json::json!({
+            "selected": self.selected,
+            "item": top.item_ix,
+            "offset": f32::from(top.offset_in_item),
+        }))
+    }
+
+    pub(crate) fn restore_place(&mut self, state: &Value, cx: &mut Context<Self>) {
+        if let Some(selected) = state
+            .get("selected")
+            .and_then(|v| serde_json::from_value::<(String, String)>(v.clone()).ok())
+        {
+            self.select_related(&selected.0, &selected.1, cx);
+        }
+        let item = state.get("item").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let offset = state.get("offset").and_then(Value::as_f64).unwrap_or(0.) as f32;
+        self.list.scroll_to(ListOffset {
+            item_ix: item,
+            offset_in_item: px(offset),
+        });
+        cx.notify();
+    }
+
     /// Selects a related node on a page; its row shows it, and the page's tab tells the
     /// inspector ([`crate::node_page::NodePage`]).
     fn select_related(&mut self, type_name: &str, id: &str, cx: &mut Context<Self>) {
@@ -5266,30 +5293,33 @@ impl NodePeek {
                             cx,
                         ));
                         let row = if on_page {
-                            // A page holds a selection, as a table and a tree do: a click
-                            // selects the related node, which the inspector shows, and a second
-                            // click opens its page.
+                            // A click goes to the related node: its tab if it is open, else the
+                            // pane's preview slot, which a walk of many hops reuses. The page
+                            // keeps the node as its selection, so Back returns to it there. A
+                            // double click or ⌘-click keeps the tab (navigation.md, R1).
                             let (ty, id) = (other.clone(), neighbour.id.clone());
                             let selected = self
                                 .selected
                                 .as_ref()
                                 .is_some_and(|(shown, at)| *shown == ty && *at == id);
+                            let thing = studio_actions::Thing::Node {
+                                type_name: ty.clone(),
+                                id: id.clone(),
+                            };
+                            let held = open.at_commit.clone();
                             row.selected(selected)
                                 .tip(studio_ui::ds::tooltip(format!(
-                                    "{} · double-click to open",
+                                    "Open {} · double-click keeps the tab",
                                     neighbour.id
                                 )))
                                 .on_click(cx.listener(
                                     move |this, event: &gpui::ClickEvent, window, cx| {
-                                        if event.click_count() >= 2
-                                            || event.modifiers().secondary(cx)
-                                        {
-                                            let mut open = open.clone();
-                                            open.preview = false;
-                                            window.dispatch_action(Box::new(open), cx);
-                                        } else {
-                                            this.select_related(&ty, &id, cx);
-                                        }
+                                        this.select_related(&ty, &id, cx);
+                                        let keep = studio_ui::ds::keeps_tab(event, cx);
+                                        window.dispatch_action(
+                                            thing.go_to(None, held.as_deref(), keep),
+                                            cx,
+                                        );
                                     },
                                 ))
                         } else {

@@ -74,7 +74,7 @@ fn commit_link(name: &'static str, id: &str, tooltip: &'static str, cx: &gpui::A
             window.dispatch_action(
                 Box::new(OpenCommit {
                     commit_id: id.clone(),
-                    preview: event.click_count() < 2,
+                    preview: !studio_ui::ds::keeps_tab(event, cx),
                 }),
                 cx,
             )
