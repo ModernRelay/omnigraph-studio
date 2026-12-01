@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Serve Studio's development graphs on http://127.0.0.1:8787 (`knowledge`, and a small `notes`
 # graph for trying more than one graph in a window).
-# Token `dev-token` resolves to actor `act-dev`, which the dev policy allows to do everything.
+# Token `dev-token` resolves to actor `act-dev` (ACTOR below), which the dev policy allows to do everything.
 # Studio reaches it as its environment server (OMNIGRAPH_STUDIO_SERVER, OMNIGRAPH_STUDIO_TOKEN).
 #
 #   script/dev-server            # first run applies the cluster and loads dev/seed.jsonl
@@ -18,6 +18,10 @@ DATA=${STUDIO_DEV_DATA:-$ROOT/dev/.data}
 BIND=${STUDIO_DEV_BIND:-127.0.0.1:8787}
 CLI=${OMNIGRAPH_BIN:-omnigraph}
 SERVER=${OMNIGRAPH_SERVER_BIN:-omnigraph-server}
+# The one actor the dev policy (dev/cluster/graph.policy.yaml) grants everything, and the token the
+# server resolves to it. Every direct write below acts as it: Omnigraph 0.16 judges a direct write
+# to a cluster graph by that policy and denies one that names no actor (0.14 and 0.15 never asked).
+ACTOR=act-dev
 TOKEN=dev-token
 NEEDS_CLI="dev-server needs an Omnigraph CLI of v0.14.0 or later, as Studio does"
 
@@ -77,6 +81,8 @@ uri=$(python3 -c 'import json, pathlib, sys; print(json.dumps(pathlib.Path(sys.a
 printf 'version: 1\ntargets:\n  dev: {kind: direct, scope: root, uri: %s}\n' "$uri" > "$home/config.yaml"
 og() { OMNIGRAPH_HOME=$home "$CLI" "$@"; }
 
+# The direct writes that act as ACTOR (`apply`, `load`) take `--as` from v0.14.0 on. `cluster
+# force-unlock` does not: v0.17 refuses it ("cluster does not accept --as"), so it names none.
 # Runs the CLI with its output kept, shown only when it fails: the target line it prints, and its
 # advice on the lock it keeps, are this script's to act on.
 quietly() {
@@ -113,22 +119,22 @@ if [[ ! -d "$DATA/__cluster" ]]; then
   mkdir -p "$DATA"
   touch "$pending"
   cp "$ROOT"/dev/cluster/*.yaml "$ROOT"/dev/cluster/*.pg "$DATA"/
-  quietly cluster apply --config "$DATA" --target dev
+  quietly cluster apply --config "$DATA" --target dev --as "$ACTOR"
   release_exited_lock quiet
 fi
 release_exited_lock
 
 if [[ -f "$pending" ]]; then
   [[ -f "$ROOT/dev/seed.jsonl" ]] || python3 "$ROOT/script/dev-seed.py" > "$ROOT/dev/seed.jsonl"
-  quietly load --target dev --graph knowledge --data "$ROOT/dev/seed.jsonl" --mode overwrite
+  quietly load --target dev --graph knowledge --data "$ROOT/dev/seed.jsonl" --mode overwrite --as "$ACTOR"
   release_exited_lock quiet
-  quietly load --target dev --graph notes --data "$ROOT/dev/notes-seed.jsonl" --mode overwrite
+  quietly load --target dev --graph notes --data "$ROOT/dev/notes-seed.jsonl" --mode overwrite --as "$ACTOR"
   release_exited_lock quiet
   rm -f "$pending"
   echo "Loaded dev/seed.jsonl into knowledge and dev/notes-seed.jsonl into notes."
 fi
 
-OMNIGRAPH_SERVER_BEARER_TOKENS_JSON="{\"act-dev\":\"$TOKEN\"}" \
+OMNIGRAPH_SERVER_BEARER_TOKENS_JSON="{\"$ACTOR\":\"$TOKEN\"}" \
   "$SERVER" --cluster "$DATA" --bind "$BIND" &
 server=$!
 # Only EXIT: bash runs it when a signal ends the script too, and a trapped INT or TERM would let the
@@ -167,5 +173,5 @@ if [[ "$served" != 0.14 ]]; then
   exit 1
 fi
 
-echo "Serving http://$BIND · graphs knowledge, notes · token $TOKEN (actor act-dev)"
+echo "Serving http://$BIND · graphs knowledge, notes · token $TOKEN (actor $ACTOR)"
 wait $server
