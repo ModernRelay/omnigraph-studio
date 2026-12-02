@@ -28,6 +28,7 @@ use serde_json::Value;
 use studio_actions::gallery::{
     ClearPicks, CopyIds, LargerTiles, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast,
     MoveUp, OpenFile, OpenRowPage, PickAll, Refresh, ShowNextFile, SmallerTiles, TogglePick,
+    ToggleRowsWithoutFile,
 };
 use studio_actions::graph::{
     OpenBlob, OpenNodePage, OpenType, ResultNode, ShowNodeOnCanvas, ShowSetInGallery, ShowSetInTree,
@@ -42,19 +43,27 @@ use ui::PopoverMenu;
 use ui::prelude::*;
 
 use crate::branch_diff::{BranchDiff, TARGET};
-use crate::masonry::{Masonry, Place};
+use crate::masonry::{Fit, Masonry, Place};
 use crate::model::{Paging, Row, field_rows, node_rows};
 use crate::peek::{NodePeek, PeekSubject};
-use crate::tile::{self, FIRST_READ, Facts, Look};
+use crate::tile::{self, FIRST_READ, Facts, Look, Scope};
 
 /// How long scrolling rests before the tiles drawn are read, as the table's Blob cells wait.
 const READ_AFTER: Duration = Duration::from_millis(120);
-/// How many tiles' files are read at once: half the connection's slots
-/// (`graph_client::READ_CONCURRENCY`), so pages, counts and the inspector never wait behind them.
-pub(crate) const READS_AT_ONCE: usize = 4;
+/// How many tiles' files are read at once: three quarters of the connection's slots
+/// (`graph_client::READ_CONCURRENCY`, so six of eight), which leaves two for pages, counts and
+/// the inspector. A tile takes two or three round trips (its `HEAD`, its first bytes, the rest),
+/// so on a slow link the number at once is what sets how fast the screen fills: measured at
+/// 700 ms a request, 4 filled the first screen in 4.4 s.
+pub(crate) const READS_AT_ONCE: usize = graph_client::READ_CONCURRENCY * 3 / 4;
 /// The most the previews held may take; past it the tiles farthest from the lines drawn let
 /// theirs go, and read it again if they come back.
 pub(crate) const PREVIEWS_HELD: usize = 64 * 1024 * 1024;
+/// How many rows in a row without a tile (no file, in the default scope) the gallery measures
+/// before it stops and offers to read on (constitution IX): a type whose rows hold few files
+/// would otherwise be read to its end, one `HEAD` a row, to fill a screen. One page of the
+/// table's size.
+pub(crate) const LOOK_RUN: usize = 200;
 /// How long after a tile's read lands the grid draws it, taking every other landing meanwhile
 /// in the same draw (the command palette's landing delay): tiles land in bursts as a screen is
 /// read, and one draw each would draw the grid dozens of times.
@@ -108,9 +117,18 @@ impl TileSize {
 /// the gallery's edges keep [`space::EDGE`], and columns and tiles are [`space::LG`] apart.
 pub(crate) fn column_layout(width: f32, edge: f32) -> (usize, f32) {
     let inner = (width - 2. * space::EDGE).max(edge);
-    let columns = ((inner + space::LG) / (edge + space::LG)).floor().max(1.) as usize;
+    let mut columns = ((inner + space::LG) / (edge + space::LG)).floor().max(1.) as usize;
+    // A masonry is never one column while two of the smallest tiles fit: a narrow window gets
+    // two narrower columns, not one picture as wide as the window.
+    let small = studio_ui::ds::size::TILE_SMALL;
+    let floor = if columns == 1 && inner >= 2. * small + space::LG {
+        columns = 2;
+        small
+    } else {
+        edge.min(inner)
+    };
     let tile = (inner - space::LG * (columns as f32 - 1.)) / columns as f32;
-    (columns, tile.max(edge.min(inner)))
+    (columns, tile.max(floor))
 }
 
 /// What a tile adds to its preview's height: the ring and inset around the preview, and the
@@ -124,19 +142,30 @@ fn tile_inset() -> f32 {
     studio_ui::ds::size::ACCENT_LINE + space::XS
 }
 
+/// A tile's shape (height over width) and what its cell is: known together, or not at all.
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    shape: f32,
+    class: tile::Class,
+}
+
 /// What is known of one tile's file.
 #[derive(Debug)]
 struct Tile {
     meta: Loadable<BlobMeta>,
     /// What its first bytes said.
     facts: Option<Facts>,
-    /// Its shape, height over width, once known: kept for the gallery's life, so the columns
-    /// are laid out again without a read.
-    shape: Option<f32>,
+    /// What the cell is to the gallery and its shape, once known: kept for the gallery's life,
+    /// so the columns are laid out again without a read, and one value so a tile is never
+    /// half measured.
+    fit: Option<Measured>,
     /// The first bytes of a file measured ahead of the view, kept for its preview's read to go
     /// on from.
     head: Option<Vec<u8>>,
     look: Loadable<Look>,
+    /// The last frame (`TypeGallery::frame`) that drew it among the tiles in view; 0 when none
+    /// has: what eviction orders by.
+    drawn: u64,
 }
 
 impl Default for Tile {
@@ -144,9 +173,10 @@ impl Default for Tile {
         Self {
             meta: Loadable::NotLoaded,
             facts: None,
-            shape: None,
+            fit: None,
             head: None,
             look: Loadable::NotLoaded,
+            drawn: 0,
         }
     }
 }
@@ -168,6 +198,36 @@ enum Want {
     Shape,
     Preview,
 }
+
+/// What the gallery holds and has done, published as a global each time its columns are drawn,
+/// for `script/measure-gallery` (the snapshot tool's `gallery:` step). Counters and sizes only,
+/// kept up to date as they change, so publishing costs a copy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GalleryStats {
+    pub rows: usize,
+    pub placed: usize,
+    pub tiles: usize,
+    /// Bytes of previews and first bytes held, against the cap.
+    pub held: usize,
+    pub peak_held: usize,
+    pub reads_in_flight: usize,
+    pub peak_reads_in_flight: usize,
+    /// Reads started, and those dropped before they landed because their tile scrolled away.
+    pub reads_started: u64,
+    pub reads_dropped: u64,
+    pub stalled: bool,
+    pub columns: usize,
+    pub content_height: f32,
+    /// Where the shortest column ends, and the height of the view: the first screen is filled
+    /// once the first is past the second.
+    pub shortest: f32,
+    pub screen: f32,
+    pub exhausted: bool,
+    /// The most pixels decoding at once so far.
+    pub peak_decode_pixels: u64,
+}
+
+impl gpui::Global for GalleryStats {}
 
 /// A tile and the property it shows, by row id.
 type TileKey = (String, String);
@@ -215,7 +275,25 @@ pub struct TypeGallery {
     picks: IndexSet<String>,
     pick_anchor: Option<usize>,
     size: TileSize,
+    /// Which rows are placed: those with a file, or all of them (`tile::Scope`).
+    shows: Scope,
+    /// How many of the rows read have nothing to show, whatever the scope.
+    without_file: usize,
+    /// How many more rows without a tile have been allowed past [`LOOK_RUN`], by Read on.
+    look_more: usize,
+    /// What it has done, for [`GalleryStats`].
+    peak_reads: usize,
+    peak_held: usize,
+    reads_started: u64,
+    reads_dropped: u64,
     tiles: HashMap<TileKey, Tile>,
+    /// The tiles that hold bytes (a preview or first bytes), which is all eviction looks at: its
+    /// cost is what is held (at most the cap, a few hundred tiles), never what was read.
+    holders: HashSet<TileKey>,
+    /// The pixels decoding at once, bounded ([`tile::DECODE_PIXELS_AT_ONCE`]).
+    budget: tile::PixelBudget,
+    /// Counts the frames the columns drew, to stamp the tiles in view.
+    frame: u64,
     tile_tasks: HashMap<TileKey, (Want, Task<()>)>,
     tile_queue: VecDeque<(TileKey, Want)>,
     /// What the previews and first bytes held take, against [`PREVIEWS_HELD`].
@@ -330,7 +408,17 @@ impl TypeGallery {
             picks: IndexSet::default(),
             pick_anchor: None,
             size,
+            shows: Scope::default(),
+            without_file: 0,
+            look_more: 0,
+            peak_reads: 0,
+            peak_held: 0,
+            reads_started: 0,
+            reads_dropped: 0,
             tiles: HashMap::new(),
+            holders: HashSet::new(),
+            budget: tile::PixelBudget::default(),
+            frame: 0,
             tile_tasks: HashMap::new(),
             tile_queue: VecDeque::new(),
             held: 0,
@@ -605,11 +693,17 @@ impl TypeGallery {
                 );
             }
         }
-        // A row the branch removed is shown first already; it is not read twice.
-        let shown: HashSet<String> = self.rows.iter().map(|row| row.id.clone()).collect();
+        // A row the branch removed is shown first already; it is not read twice. Only such a
+        // row can be: the check costs what the branch removed, never the rows read (it was a
+        // set of every row, built for every page).
         let before = self.rows.len();
-        self.rows
-            .extend(page.into_iter().filter(|row| !shown.contains(&row.id)));
+        let fresh: Vec<Row> = page
+            .into_iter()
+            .filter(|row| {
+                !(self.is_removed(&row.id) && self.rows.iter().any(|shown| shown.id == row.id))
+            })
+            .collect();
+        self.rows.extend(fresh);
         let added = self.rows.len() > before;
         if first {
             self.first_page = Loadable::Loaded(());
@@ -654,10 +748,9 @@ impl TypeGallery {
     /// cursor's before a read again) once that row is read; meanwhile there is none, and pages
     /// are read on to find it. Once the set is read whole without it, the first tile.
     fn find_cursor_row(&mut self) {
+        // With no row to open at, the cursor is the first tile, once there is one
+        // (`settle_cursor`): never a row that may have none.
         let Some(id) = self.select_on_load.clone() else {
-            if self.cursor.is_none() && !self.rows.is_empty() {
-                self.cursor = Some(0);
-            }
             return;
         };
         if let Some(row) = self.rows.iter().position(|row| row.id == id) {
@@ -666,7 +759,6 @@ impl TypeGallery {
             self.scroll_owed = true;
         } else if self.paging.exhausted && !self.diff_pending {
             self.select_on_load = None;
-            self.cursor = (!self.rows.is_empty()).then_some(0);
         }
     }
 
@@ -713,6 +805,9 @@ impl TypeGallery {
     /// of the last row read.
     fn want_more(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.first_page, Loadable::Loaded(())) || self.more_error.is_some() {
+            return;
+        }
+        if self.stalled() && self.select_on_load.is_none() {
             return;
         }
         let wanted = self.masonry.placed() + self.ahead_rows();
@@ -948,6 +1043,22 @@ impl TypeGallery {
         column_layout(width, self.size.edge())
     }
 
+    /// Whether the gallery stopped measuring rows: [`LOOK_RUN`] rows in a row (and what Read on
+    /// added) left no tile, and more rows remain. The band at the columns' end says so and
+    /// offers the exits.
+    fn stalled(&self) -> bool {
+        self.masonry.skip_run() >= LOOK_RUN + self.look_more
+            && (self.masonry.placed() < self.rows.len() || !self.paging.exhausted)
+    }
+
+    /// Reads on past the cap: one more run of rows without a tile.
+    pub(crate) fn look_on(&mut self, cx: &mut Context<Self>) {
+        self.look_more += LOOK_RUN;
+        self.want_more(cx);
+        self.read_tiles(cx);
+        cx.notify();
+    }
+
     /// Lays the columns out again for the width and tile size, from the shapes kept: no read.
     /// `always` empties them even when they fit (a read from the start, another file shown).
     fn relayout(&mut self, always: bool) {
@@ -956,18 +1067,36 @@ impl TypeGallery {
             return;
         }
         self.masonry = Masonry::new(columns, width, space::LG, tile_chrome());
+        self.without_file = 0;
+        if always {
+            self.look_more = 0;
+        }
         self.place_known();
         // Other tiles meet the same span now: they are asked for at the next draw.
         self.span_read = None;
     }
 
-    /// The shape of row `row`'s tile, once known.
-    fn shape_of(&self, row: usize) -> Option<f32> {
+    /// What row `row` takes in the columns, once its cell is known: its tile's shape, or no
+    /// place when the scope leaves its class out.
+    fn fit_of(&self, row: usize) -> Option<Fit> {
         let property = self.property.as_ref()?;
         let id = &self.rows.get(row)?.id;
-        self.tiles
-            .get(&(id.clone(), property.clone()))
-            .and_then(|tile| tile.shape)
+        let tile = self.tiles.get(&(id.clone(), property.clone()))?;
+        let Measured { shape, class } = tile.fit?;
+        Some(if self.shows.shows(class) {
+            Fit::Shape(shape)
+        } else {
+            Fit::Skip
+        })
+    }
+
+    /// Whether row `row` has nothing to show.
+    fn is_without_file(&self, row: usize) -> bool {
+        let class = self.property.as_ref().and_then(|property| {
+            let id = &self.rows.get(row)?.id;
+            Some(self.tiles.get(&(id.clone(), property.clone()))?.fit?.class)
+        });
+        class == Some(tile::Class::Absent)
     }
 
     /// Places the rows whose shapes are known, in row order, up to the first that is not;
@@ -977,12 +1106,17 @@ impl TypeGallery {
             return 0;
         }
         let from = self.masonry.placed();
-        let shapes: Vec<Option<f32>> = (from..self.rows.len())
-            .map(|row| self.shape_of(row))
+        let fits: Vec<Option<Fit>> = (from..self.rows.len())
+            .map(|row| self.fit_of(row))
             .collect();
         let placed = self.masonry.place_known(self.rows.len(), |row| {
-            shapes.get(row - from).copied().flatten()
+            fits.get(row - from).copied().flatten()
         });
+        self.without_file += (from..from + placed)
+            .filter(|&row| self.is_without_file(row))
+            .count();
+        self.settle_cursor();
+        self.drop_hidden_picks(from, from + placed);
         // The row the gallery opened at, once placed, is scrolled to.
         if self.scroll_owed
             && let Some(cursor) = self.cursor.filter(|&row| row < self.masonry.placed())
@@ -991,6 +1125,67 @@ impl TypeGallery {
             self.scroll_to_tile(cursor);
         }
         placed
+    }
+
+    /// The one owner of "the cursor is on a tile". Run whenever rows are placed, so every key,
+    /// the inspector and Enter act on what the gallery shows: a cursor with no row goes to the
+    /// first tile; one on a row the scope left out goes to the nearest tile after it, else
+    /// before it; one on a row not decided yet waits. Not while the row to open at is still
+    /// being looked for.
+    fn settle_cursor(&mut self) {
+        if self.select_on_load.is_some() {
+            return;
+        }
+        let next = match self.cursor {
+            Some(row) if row >= self.masonry.placed() || self.is_shown(row) => return,
+            Some(row) => match self.masonry.next_shown(row) {
+                Some(next) => Some(next),
+                // Rows after it are still being measured: the nearest tile after may be one.
+                None if self.stalled() || self.is_decided_to_the_end() => {
+                    self.masonry.prev_shown(row)
+                }
+                None => return,
+            },
+            // The first tile a row can be read from: rows the branch removed come first and
+            // have no inspector.
+            None => (0..self.masonry.placed())
+                .find(|&row| self.is_shown(row) && !self.is_removed(&self.rows[row].id))
+                .or_else(|| self.masonry.first()),
+        };
+        if next != self.cursor {
+            self.cursor = next;
+            if let Some(row) = next {
+                self.scroll_to_tile(row);
+            }
+        }
+    }
+
+    /// Whether every row of the set is read and decided.
+    fn is_decided_to_the_end(&self) -> bool {
+        self.paging.exhausted && self.masonry.placed() >= self.rows.len()
+    }
+
+    /// Takes a pick out when its row, decided now (`rows`), has no tile (the scope left it
+    /// out): a pick is of what is shown. Only the rows just decided are looked at, so a long
+    /// gallery costs what a landing placed, not what is placed.
+    fn drop_hidden_picks(&mut self, from: usize, to: usize) {
+        if self.picks.is_empty() || from >= to {
+            return;
+        }
+        let hidden: Vec<&str> = (from..to.min(self.rows.len()))
+            .filter(|&ix| !self.is_shown(ix))
+            .map(|ix| self.rows[ix].id.as_str())
+            .collect();
+        if hidden.is_empty() {
+            return;
+        }
+        self.picks.retain(|id| !hidden.contains(&id.as_str()));
+        if self
+            .pick_anchor
+            .is_some_and(|ix| (from..to).contains(&ix) && !self.is_shown(ix))
+        {
+            self.pick_anchor = None;
+        }
     }
 
     /// Places what is ready; when a tile was placed, the rows after it are measured on.
@@ -1004,6 +1199,9 @@ impl TypeGallery {
     /// tiles and a line more, while the shortest column ends within a screen of the view's
     /// bottom.
     fn ahead_rows(&self) -> usize {
+        if self.stalled() {
+            return 0;
+        }
         let screen = self.screen_height();
         if self.masonry.placed() > 0 && self.masonry.shortest() > self.span.end + screen {
             return 0;
@@ -1036,6 +1234,36 @@ impl TypeGallery {
     /// near the end of those read, and the tiles' files once scrolling rests.
     fn saw(&mut self, span: Range<f32>, cx: &mut Context<Self>) {
         self.span = span.clone();
+        self.frame += 1;
+        if !self.holders.is_empty()
+            && let Some(property) = self.property.clone()
+        {
+            for row in self.masonry.meeting(span.clone()) {
+                let key = (self.rows[row].id.clone(), property.clone());
+                if let Some(tile) = self.tiles.get_mut(&key) {
+                    tile.drawn = self.frame;
+                }
+            }
+        }
+        self.peak_held = self.peak_held.max(self.held);
+        cx.set_global(GalleryStats {
+            rows: self.rows.len(),
+            placed: self.masonry.placed(),
+            tiles: self.tiles.len(),
+            held: self.held,
+            peak_held: self.peak_held,
+            reads_in_flight: self.tile_tasks.len(),
+            peak_reads_in_flight: self.peak_reads,
+            reads_started: self.reads_started,
+            reads_dropped: self.reads_dropped,
+            stalled: self.stalled(),
+            columns: self.masonry.columns(),
+            content_height: self.masonry.height(),
+            shortest: self.masonry.shortest(),
+            screen: self.screen_height(),
+            exhausted: self.paging.exhausted,
+            peak_decode_pixels: self.budget.peak(),
+        });
         self.want_more(cx);
         let key = (span.start.round() as i32, span.end.round() as i32);
         if self.span_read == Some(key) || self.property.is_none() {
@@ -1081,7 +1309,7 @@ impl TypeGallery {
             None => true,
             Some(tile) if matches!(tile.meta, Loadable::Failed(_)) => false,
             Some(tile) => match want {
-                Want::Shape => tile.shape.is_none(),
+                Want::Shape => tile.fit.is_none(),
                 Want::Preview => !matches!(tile.look, Loadable::Loaded(_) | Loadable::Failed(_)),
             },
         }
@@ -1106,6 +1334,7 @@ impl TypeGallery {
             .map(|(key, _)| key.clone())
             .collect();
         for key in gone {
+            self.reads_dropped += 1;
             self.tile_tasks.remove(&key);
             if let Some(tile) = self.tiles.get_mut(&key) {
                 if matches!(tile.meta, Loadable::Loading) {
@@ -1134,6 +1363,8 @@ impl TypeGallery {
             }
             let task = self.read_tile(key.clone(), want, cx);
             self.tile_tasks.insert(key, (want, task));
+            self.reads_started += 1;
+            self.peak_reads = self.peak_reads.max(self.tile_tasks.len());
         }
     }
 
@@ -1161,6 +1392,7 @@ impl TypeGallery {
         }
         let session = self.session.downgrade();
         let generation = self.generation;
+        let budget = self.budget.clone();
         cx.spawn(async move |this, cx| {
             let meta = match known {
                 Some(meta) => Ok(meta),
@@ -1190,7 +1422,13 @@ impl TypeGallery {
                         Ok(meta) => {
                             if size.is_none() {
                                 // No file, an empty one or a reference: a short band, at once.
-                                tile.shape = Some(tile::shape::NO_FILE);
+                                tile.fit = Some(Measured {
+                                    shape: tile::shape::COMPACT,
+                                    class: match meta {
+                                        BlobMeta::External { .. } => tile::Class::File,
+                                        _ => tile::Class::Absent,
+                                    },
+                                });
                                 tile.look = Loadable::Loaded(match meta {
                                     BlobMeta::Managed { .. } => Look::Empty,
                                     _ => Look::Icon,
@@ -1199,7 +1437,10 @@ impl TypeGallery {
                             tile.meta = Loadable::Loaded(meta);
                         }
                         Err(error) => {
-                            tile.shape = Some(tile::shape::NO_FILE);
+                            tile.fit = Some(Measured {
+                                shape: tile::shape::COMPACT,
+                                class: tile::Class::File,
+                            });
                             tile.meta = Loadable::Failed(error.clone());
                             tile.look = Loadable::Failed(error);
                         }
@@ -1225,7 +1466,10 @@ impl TypeGallery {
                 Err(error) => {
                     this.update(cx, |this, cx| {
                         if let Some(tile) = this.tiles.get_mut(&key) {
-                            tile.shape.get_or_insert(tile::shape::NO_FILE);
+                            tile.fit.get_or_insert(Measured {
+                                shape: tile::shape::COMPACT,
+                                class: tile::Class::File,
+                            });
                             tile.look = Loadable::Failed(error);
                         }
                         this.tile_landed(&key, cx);
@@ -1245,13 +1489,17 @@ impl TypeGallery {
                     }
                     let tile = this.tiles.entry(key.clone()).or_default();
                     tile.facts = Some(facts);
-                    tile.shape = Some(facts.shape());
+                    tile.fit = Some(Measured {
+                        shape: facts.shape(),
+                        class: facts.class(),
+                    });
                     if measured_only {
                         tile.head = Some(first.clone());
                         if matches!(tile.look, Loadable::Loading) {
                             tile.look = Loadable::NotLoaded;
                         }
                         this.held += first.len();
+                        this.holders.insert(key.clone());
                         this.tile_landed(&key, cx);
                     }
                     measured_only
@@ -1271,6 +1519,12 @@ impl TypeGallery {
                     })
             } else {
                 Ok(first)
+            };
+            // A picture decodes when its pixels fit the budget beside those already decoding:
+            // kept, dropped with the read if the tile scrolls away while it waits.
+            let _decoding = match (&bytes, tile::draws_whole(&facts, size)) {
+                (Ok(_), true) => Some(budget.take(facts.decode_pixels()).await),
+                _ => None,
             };
             let look = match bytes {
                 Ok(bytes) => {
@@ -1292,6 +1546,7 @@ impl TypeGallery {
                     tile.look = match look {
                         Ok(look) => {
                             this.held += look.held();
+                            this.holders.insert(key.clone());
                             Loadable::Loaded(look)
                         }
                         Err(error) => Loadable::Failed(error),
@@ -1337,36 +1592,18 @@ impl TypeGallery {
         if self.held <= PREVIEWS_HELD {
             return;
         }
-        let shown: HashSet<usize> = self
-            .masonry
-            .meeting(self.span.clone())
-            .into_iter()
-            .collect();
-        let middle = (self.span.start + self.span.end) / 2.;
-        let place: HashMap<&str, usize> = self
-            .rows
+        // Those not drawn by the last frame, the longest undrawn first (never drawn, 0, before
+        // all): a tile's preview is let go once it has scrolled far enough that others were
+        // drawn since.
+        let mut held: Vec<(u64, TileKey)> = self
+            .holders
             .iter()
-            .enumerate()
-            .map(|(ix, row)| (row.id.as_str(), ix))
-            .collect();
-        let mut held: Vec<(f32, TileKey)> = self
-            .tiles
-            .iter()
-            .filter(|(_, tile)| tile.held() > 0)
-            .filter_map(|(key, _)| {
-                let row = place.get(key.0.as_str()).copied()?;
-                if shown.contains(&row) {
-                    return None;
-                }
-                // A row not placed yet is below every placed one.
-                let distance = self
-                    .masonry
-                    .place_of(row)
-                    .map_or(f32::MAX, |place| (place.middle() - middle).abs());
-                Some((distance, key.clone()))
+            .filter_map(|key| {
+                let tile = self.tiles.get(key)?;
+                (tile.held() > 0 && tile.drawn != self.frame).then(|| (tile.drawn, key.clone()))
             })
             .collect();
-        held.sort_by(|a, b| b.0.total_cmp(&a.0));
+        held.sort_by_key(|(drawn, _)| *drawn);
         for (_, key) in held {
             if self.held <= PREVIEWS_HELD {
                 break;
@@ -1384,6 +1621,9 @@ impl TypeGallery {
                 }
             }
         }
+        let tiles = &self.tiles;
+        self.holders
+            .retain(|key| tiles.get(key).is_some_and(|tile| tile.held() > 0));
     }
 
     /// Frees every preview and drops every read: a read from the start, or the tab closed.
@@ -1397,6 +1637,7 @@ impl TypeGallery {
         self.tile_tasks.clear();
         self.tile_queue.clear();
         self.held = 0;
+        self.holders.clear();
     }
 
     // ---- the cursor and picks ----
@@ -1445,8 +1686,11 @@ impl TypeGallery {
         if self.masonry.placed() == 0 {
             return;
         }
-        let next = match self.cursor.filter(|&row| row < self.masonry.placed()) {
-            None => Some(0),
+        let next = match self
+            .cursor
+            .filter(|&row| self.masonry.place_of(row).is_some())
+        {
+            None => self.masonry.first(),
             Some(row) if across => self.masonry.across(row, by),
             Some(row) => self.masonry.vertical(row, by),
         };
@@ -1464,10 +1708,31 @@ impl TypeGallery {
         cx.notify();
     }
 
+    fn move_to_start(&mut self, cx: &mut Context<Self>) {
+        if let Some(first) = self.masonry.first() {
+            self.set_cursor(first, cx);
+        }
+    }
+
     fn move_to_end(&mut self, cx: &mut Context<Self>) {
-        if let Some(last) = self.masonry.placed().checked_sub(1) {
+        if let Some(last) = self.masonry.last() {
             self.set_cursor(last, cx);
         }
+    }
+
+    /// Whether row `ix` has a tile in the columns: skipped rows are neither moved to nor picked.
+    fn is_shown(&self, ix: usize) -> bool {
+        self.masonry.place_of(ix).is_some()
+    }
+
+    /// Switches between the rows with a file and all rows: the columns are placed again from
+    /// the first row, from the shapes kept (no read, for rows already measured).
+    fn toggle_scope(&mut self, cx: &mut Context<Self>) {
+        self.shows = self.shows.other();
+        // The cursor and the picks follow the columns, in `place_known`.
+        self.relayout(true);
+        self.read_tiles(cx);
+        cx.notify();
     }
 
     /// Picks the tile at `ix`, or takes it out; with `range`, picks from the last tile picked.
@@ -1475,14 +1740,14 @@ impl TypeGallery {
         let Some(id) = self.rows.get(ix).map(|row| row.id.clone()) else {
             return;
         };
-        if self.is_removed(&id) {
+        if self.is_removed(&id) || !self.is_shown(ix) {
             return;
         }
         match self.pick_anchor.filter(|_| range) {
             Some(anchor) => {
                 for ix in anchor.min(ix)..=anchor.max(ix).min(self.rows.len() - 1) {
                     let id = self.rows[ix].id.clone();
-                    if !self.is_removed(&id) {
+                    if !self.is_removed(&id) && self.is_shown(ix) {
                         self.picks.insert(id);
                     }
                 }
@@ -1501,8 +1766,9 @@ impl TypeGallery {
         let ids: Vec<String> = self
             .rows
             .iter()
-            .filter(|row| !self.is_removed(&row.id))
-            .map(|row| row.id.clone())
+            .enumerate()
+            .filter(|(ix, row)| self.is_shown(*ix) && !self.is_removed(&row.id))
+            .map(|(_, row)| row.id.clone())
             .collect();
         self.picks.extend(ids);
         cx.notify();
@@ -1577,12 +1843,12 @@ impl TypeGallery {
             workspace.update(cx, |workspace, cx| workspace.keep_active_tab(cx));
         }
         window.dispatch_action(
-            Box::new(OpenNodePage {
-                type_name: self.type_name.clone(),
+            Box::new(OpenNodePage::new(
+                self.type_name.clone(),
                 id,
-                at_commit: self.at_commit.clone(),
-                preview: false,
-            }),
+                self.at_commit.clone(),
+                false,
+            )),
             cx,
         );
     }
@@ -1692,6 +1958,7 @@ impl TypeGallery {
             ))
             .child(studio_ui::ds::text::title(self.type_name.clone()))
             .child(studio_ui::ds::text::muted(self.count_text()))
+            .children(self.render_scope(cx))
             .children(self.render_diff_counts())
             .when_some(self.at_commit.as_ref(), |bar, commit| {
                 bar.child(studio_ui::ds::meta_code(
@@ -1718,6 +1985,35 @@ impl TypeGallery {
                     .child(self.render_file_menu(cx))
                     .child(self.render_sizes(cx)),
             )
+    }
+
+    /// The rows with nothing to show, as a count that switches them in or out of the columns:
+    /// a count of those read so far, never a leading run of empty tiles.
+    fn render_scope(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.without_file == 0 {
+            return None;
+        }
+        let rows = plural(self.without_file, "row", "rows");
+        let (label, tip) = match self.shows {
+            Scope::WithFile => (
+                format!("{} without a file", self.without_file),
+                format!("Show the {rows} read that have no file, as short tiles"),
+            ),
+            Scope::All => (
+                format!("Hide {} without a file", self.without_file),
+                format!("Show only rows with a file; {rows} read have none"),
+            ),
+        };
+        Some(
+            studio_ui::ds::button("gallery-scope", label)
+                .style(ButtonStyle::Subtle)
+                .tip(studio_ui::ds::tooltip_for_action(
+                    tip,
+                    &ToggleRowsWithoutFile,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_scope(cx)))
+                .into_any_element(),
+        )
     }
 
     fn render_diff_counts(&self) -> Option<AnyElement> {
@@ -1855,6 +2151,30 @@ impl TypeGallery {
             };
             return studio_ui::ds::empty_state(IconName::Image, title).into_any_element();
         }
+        // Every row read has nothing to show: said, with the way to see them, not a blank view.
+        if self.paging.exhausted
+            && !self.diff_pending
+            && self.masonry.placed() == self.rows.len()
+            && self.masonry.first().is_none()
+        {
+            return studio_ui::ds::empty_state(
+                IconName::Image,
+                format!("No {} has a file", self.type_name),
+            )
+            .child(
+                div().debug_selector(|| "gallery-show-all".into()).child(
+                    studio_ui::ds::state_action(
+                        "gallery-show-all",
+                        "Show rows without a file",
+                        &ToggleRowsWithoutFile,
+                        &focus,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_scope(cx))),
+                ),
+            )
+            .into_any_element();
+        }
         let width = self.width.clone();
         let gallery = cx.entity_id();
         let measure = gpui::canvas(
@@ -1902,7 +2222,13 @@ impl TypeGallery {
             .into_iter()
             .filter_map(|row| self.render_tile(row, cx))
             .collect();
-        let bands = waiting.then(|| self.render_bands(cx));
+        let bands = waiting.then(|| {
+            if self.stalled() {
+                vec![self.render_stall(cx)]
+            } else {
+                self.render_bands(cx)
+            }
+        });
         div()
             .relative()
             .size_full()
@@ -1921,6 +2247,37 @@ impl TypeGallery {
                             .children(tiles)
                             .children(bands.into_iter().flatten()),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// The exit when the gallery stopped measuring ([`LOOK_RUN`] rows in a row without a tile):
+    /// one band across the columns' end that says so and offers to read on or to show the rows.
+    fn render_stall(&self, cx: &mut Context<Self>) -> AnyElement {
+        let radius = studio_ui::ds::radii(cx).md;
+        h_flex()
+            .debug_selector(|| "gallery-stalled".into())
+            .absolute()
+            .left(px(space::EDGE))
+            .right(px(space::EDGE))
+            .top(px(space::EDGE + self.masonry.height() + space::LG))
+            .h(px(studio_ui::ds::size::TILE_BAND))
+            .px(px(space::LG))
+            .gap(px(space::LG))
+            .rounded(px(radius))
+            .bg(studio_ui::ds::surface::highlight(cx))
+            .items_center()
+            .child(studio_ui::ds::text::meta(format!(
+                "No file in the last {} rows",
+                self.masonry.skip_run()
+            )))
+            .child(
+                studio_ui::ds::row_button("gallery-look-on", "Read on")
+                    .on_click(cx.listener(|this, _, _, cx| this.look_on(cx))),
+            )
+            .child(
+                studio_ui::ds::row_button("gallery-show-all-rows", "Show rows without a file")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_scope(cx))),
             )
             .into_any_element()
     }
@@ -1957,6 +2314,13 @@ impl TypeGallery {
                                     .on_click(cx.listener(|this, _, _, cx| this.retry_page(cx))),
                             )
                             .into_any_element(),
+                        // A run of rows with no file is being measured one `HEAD` a row: say so,
+                        // so a slow link shows progress (the cap is `LOOK_RUN`).
+                        None if self.masonry.skip_run() > 0 => studio_ui::ds::text::meta(format!(
+                            "Reading… {} rows without a file so far",
+                            self.masonry.skip_run()
+                        ))
+                        .into_any_element(),
                         None => studio_ui::ds::text::meta("Reading…").into_any_element(),
                     });
                 div()
@@ -2005,6 +2369,7 @@ impl TypeGallery {
         } else {
             None
         };
+        let hover = studio_ui::ds::surface::hover(cx);
         let preview = self.render_preview(tile, inner, preview_height, well_radius, cx);
         let kind = change.map(|net| match net {
             NetChange::Added => ChangeKind::Added,
@@ -2030,6 +2395,9 @@ impl TypeGallery {
                     gpui::transparent_black()
                 })
                 .when_some(fill, |tile, fill| tile.bg(fill))
+                .when(fill.is_none(), |tile| {
+                    tile.hover(move |style| style.bg(hover))
+                })
                 .when(removed, |tile| tile.opacity(studio_ui::ds::opacity::DIMMED))
                 .cursor_pointer()
                 .tip(studio_ui::ds::tooltip(tip))
@@ -2523,7 +2891,7 @@ impl Render for TypeGallery {
             .on_action(cx.listener(|this, _: &MoveRight, _, cx| this.move_cursor(1, true, cx)))
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_cursor(-1, false, cx)))
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_cursor(1, false, cx)))
-            .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| this.set_cursor(0, cx)))
+            .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| this.move_to_start(cx)))
             .on_action(cx.listener(|this, _: &MoveToLast, _, cx| this.move_to_end(cx)))
             .on_action(cx.listener(|this, _: &OpenFile, window, cx| this.open_file(window, cx)))
             .on_action(
@@ -2549,6 +2917,7 @@ impl Render for TypeGallery {
                 let size = this.size.smaller();
                 this.set_size(size, cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleRowsWithoutFile, _, cx| this.toggle_scope(cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .child(self.render_toolbar(cx))
             .child(

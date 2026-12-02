@@ -1,0 +1,64 @@
+// Gallery stress graph (script/gallery-graph.py writes its rows, script/gallery-server serves it
+// as `gallery`): one node type per case the gallery has to survive. Every type has a `slug` key,
+// a `title` and Blob properties; what is in the Blobs is the case.
+
+// Many rows, a mix of pictures, PDFs, text, bytes and no file.
+node Photo {
+  slug: String @key
+  title: String
+  attachment: Blob?
+}
+
+// Three Blob properties on every row.
+node Multi {
+  slug: String @key
+  title: String
+  cover: Blob?
+  scan: Blob?
+  attachment: Blob?
+}
+
+// A long run of rows with no file, then pictures.
+node Sparse {
+  slug: String @key
+  title: String
+  attachment: Blob?
+}
+
+// Every file is a PDF.
+node Docs {
+  slug: String @key
+  title: String
+  attachment: Blob?
+}
+
+// Truncated and corrupt images, one kind of file named as another, a PNG header that claims
+// 60,000 x 60,000 pixels, empty values.
+node Broken {
+  slug: String @key
+  title: String
+  attachment: Blob?
+}
+
+// Extreme aspect ratios, from 1 x 4000 to 4000 x 1.
+node Extreme {
+  slug: String @key
+  title: String
+  attachment: Blob?
+}
+
+// Large files: many-megapixel JPEG, PNG and WebP, AVIF, HEIC, an animated GIF, large PDFs and
+// raw bytes.
+node Big {
+  slug: String @key
+  title: String
+  attachment: Blob?
+}
+
+// Many-megapixel pictures that are small files (smooth, so they compress): 30 to 39 megapixels,
+// the most Studio decodes for a tile (40). Decoding is the cost, not the transfer.
+node Huge {
+  slug: String @key
+  title: String
+  attachment: Blob?
+}

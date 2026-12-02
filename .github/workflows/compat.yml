@@ -1,0 +1,125 @@
+name: Compatibility
+
+# Studio's server-facing code against real Omnigraph servers (spec 052): `script/dev-server`
+# started with each release's `omnigraph` and `omnigraph-server`, then `graph_client` and
+# `graph_store::ServerFeatures` driven over HTTP (`crates/graph_store/tests/live_compat.rs`).
+#
+# REPORTING, NOT GATING. Every row runs with `continue-on-error`, so a red row never blocks a
+# pull request; the job's summary and the nightly run say which releases fail. The plan to gate
+# is in specs/052-server-compatibility/plan.md ("Gating").
+on:
+  pull_request:
+    paths:
+      - crates/graph_client/**
+      - crates/graph_store/**
+      - crates/gq_language/**
+      - crates/agent_panel/**
+      - script/dev-server
+      - script/fetch-omnigraph
+      - Cargo.lock
+      - .github/workflows/compat.yml
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The managed cluster's server release. The control plane pins it in
+  # `conformance/upstream.yaml`; that repository is private, so this is the last value read from
+  # it, checked by the `managed-pin` job when the token below is set.
+  MANAGED_PIN: v0.17.1
+
+jobs:
+  # Compiles the test binaries once and saves the build, so the rows start from it.
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev libssl-dev pkg-config cmake
+      - run: rustup show
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: compat-${{ hashFiles('Cargo.lock') }}
+          restore-keys: compat-
+      - run: cargo test -p graph_store --test live_compat --no-run
+      - run: cargo test -p agent_panel --lib --no-run
+
+  release:
+    name: ${{ matrix.tag }}
+    needs: build
+    runs-on: ubuntu-24.04
+    # Reporting: see the header.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The floor, every release since, and the managed pin (v0.17.1 also).
+          - { tag: v0.14.0, agent_cli: false }
+          - { tag: v0.15.0, agent_cli: true }
+          - { tag: v0.16.0, agent_cli: true }
+          - { tag: v0.17.0, agent_cli: true }
+          - { tag: v0.17.1, agent_cli: true }
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev libssl-dev pkg-config cmake
+      - run: rustup show
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: compat-${{ hashFiles('Cargo.lock') }}
+          restore-keys: compat-
+      - name: Omnigraph ${{ matrix.tag }}
+        run: script/fetch-omnigraph ${{ matrix.tag }} "$RUNNER_TEMP/omnigraph"
+      - name: Studio against the server (reads, writes, dev-server's CLI use)
+        env:
+          OMNIGRAPH_BIN: ${{ runner.temp }}/omnigraph/omnigraph
+          OMNIGRAPH_SERVER_BIN: ${{ runner.temp }}/omnigraph/omnigraph-server
+        run: |
+          STUDIO_COMPAT_EXPECT=${{ matrix.tag }}
+          STUDIO_COMPAT_EXPECT=${STUDIO_COMPAT_EXPECT#v} \
+            cargo test -p graph_store --test live_compat -- --ignored --nocapture
+      # v0.14.0's CLI does not read the version-1 operator configuration Studio writes for the
+      # agent's CLI (found by this job, 2026-12-02), so the agent panel needs 0.15.0 or later.
+      - name: The agent panel's gateway with this release's CLI
+        if: matrix.agent_cli
+        env:
+          OMNIGRAPH_STUDIO_LIVE_CLI: ${{ runner.temp }}/omnigraph/omnigraph
+        run: cargo test -p agent_panel --lib a_live_cli -- --ignored
+
+  # A release the rows do not list yet is a finding, and so is a managed pin that has no row.
+  newest:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          latest=$(gh release view -R ModernRelay/omnigraph --json tagName -q .tagName)
+          echo "newest Omnigraph release: $latest; managed pin (recorded): $MANAGED_PIN"
+          for tag in "$latest" "$MANAGED_PIN"; do
+            grep -q "tag: $tag," .github/workflows/compat.yml \
+              || { echo "::warning::Omnigraph $tag is not a compatibility row"; missing=1; }
+          done
+          exit "${missing:-0}"

@@ -17,6 +17,10 @@ pub const THUMB_EDGE: u32 = (studio_ui::ds::size::TILE_LARGE * 2.) as u32;
 /// The most pixels an image may have to be decoded for a tile: past it, decoding would hold
 /// hundreds of megabytes for a moment, and the tile shows its kind and size.
 pub const MAX_PIXELS: u64 = 40_000_000;
+/// The most pixels the gallery decodes at once (about 7 bytes each at the peak: the decoded
+/// image, its copy as RGBA, and the thumbnail): one 40-megapixel image and a 24-megapixel one,
+/// some 450 MB, however many tiles are read. A tile waits its turn, in order.
+pub const DECODE_PIXELS_AT_ONCE: u64 = 64_000_000;
 /// How much of a text a tile shows.
 const TEXT_SHOWN: usize = 600;
 const TEXT_LINES: usize = 12;
@@ -24,17 +28,175 @@ const TEXT_LINES: usize = 12;
 /// The shapes a tile takes, as height over width, where its file's first bytes say none
 /// (spec 035): each kind one shape, so the tile is placed as soon as its kind is known.
 pub mod shape {
-    /// A row without a file, an empty value, an external reference or a cell that could not be
-    /// read: a short band, so it takes little room among pictures.
-    pub const NO_FILE: f32 = 0.5;
-    /// A PDF: a letter page upright.
-    pub const DOCUMENT: f32 = 11. / 8.5;
-    /// Text: a square, room for its first lines.
-    pub const TEXT: f32 = 1.;
-    /// Other bytes: a landscape card for its icon.
-    pub const BYTES: f32 = 0.75;
+    /// A tile that is a typed label, not a picture (a [`super::Class::File`], or a row without
+    /// a file shown on request): a short band, so it takes little room among pictures.
+    pub const COMPACT: f32 = 0.5;
+    /// A PDF's first page where it is drawn: a letter page upright.
+    pub const DOCUMENT_PAGE: f32 = 11. / 8.5;
     /// An image or SVG whose size is not in its first bytes.
     pub const PICTURE: f32 = 1.;
+}
+
+/// Whether a PDF's first page is drawn, so that a PDF is a picture (`pdf::render`): on macOS.
+pub const PAGES_DRAWN: bool = cfg!(target_os = "macos");
+
+/// What an entity's cell is to the gallery: the one rule for what it has to show.
+///
+/// A [`Class::Picture`] is drawn at its own shape; a [`Class::File`] is a compact typed tile
+/// (icon, kind, name) and never a broken image; a [`Class::Absent`] cell has nothing to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// A raster image or drawing, and a PDF where its first page is drawn.
+    Picture,
+    /// Any other file, an external reference, or a cell that could not be read.
+    File,
+    /// Null, or an empty value.
+    Absent,
+}
+
+/// Which entities the gallery places; the rest stay reachable by switching scope, never as
+/// empty tiles among the rest. Rows keep the set's order in every scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// Every entity with something to show: a picture or a file.
+    #[default]
+    WithFile,
+    /// Every entity, those with nothing to show as a short band.
+    All,
+}
+
+impl Scope {
+    /// Whether a tile of `class` is placed in this scope.
+    pub fn shows(self, class: Class) -> bool {
+        match (self, class) {
+            (Scope::All, _) => true,
+            (Scope::WithFile, Class::Absent) => false,
+            (Scope::WithFile, _) => true,
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Scope::WithFile => Scope::All,
+            Scope::All => Scope::WithFile,
+        }
+    }
+}
+
+/// A budget of pixels being decoded at once, shared by every tile read of a gallery: a tile
+/// `take`s what its image needs before it decodes and holds it until it is done. Waiting tiles
+/// are let in first come, first served, whenever what is held drops, so a big image is not
+/// starved by small ones. Single-threaded (the foreground's tasks), no locks.
+#[derive(Clone)]
+pub struct PixelBudget(std::rc::Rc<std::cell::RefCell<BudgetState>>);
+
+struct BudgetState {
+    limit: u64,
+    used: u64,
+    peak: u64,
+    waiting: std::collections::VecDeque<Waiting>,
+}
+
+struct Waiting {
+    pixels: u64,
+    granted: std::rc::Rc<std::cell::Cell<bool>>,
+    sender: futures::channel::oneshot::Sender<()>,
+}
+
+/// What a tile holds of the budget while it decodes; letting go of it (the decode done, or the
+/// tile's read dropped, even while it waited) gives it back and lets the next waiting tile in.
+pub struct Held {
+    budget: PixelBudget,
+    pixels: u64,
+    granted: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Default for PixelBudget {
+    fn default() -> Self {
+        Self::with_limit(DECODE_PIXELS_AT_ONCE)
+    }
+}
+
+impl PixelBudget {
+    pub fn with_limit(limit: u64) -> Self {
+        Self(std::rc::Rc::new(std::cell::RefCell::new(BudgetState {
+            limit,
+            used: 0,
+            peak: 0,
+            waiting: Default::default(),
+        })))
+    }
+
+    /// Waits until `pixels` fit beside what is held, then holds them. Nothing held lets any one
+    /// image in, whatever its size.
+    pub async fn take(&self, pixels: u64) -> Held {
+        let granted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let wait = {
+            let mut state = self.0.borrow_mut();
+            if state.used == 0 || (state.waiting.is_empty() && state.used + pixels <= state.limit) {
+                state.used += pixels;
+                state.peak = state.peak.max(state.used);
+                granted.set(true);
+                None
+            } else {
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                state.waiting.push_back(Waiting {
+                    pixels,
+                    granted: granted.clone(),
+                    sender,
+                });
+                Some(receiver)
+            }
+        };
+        // Made before the wait: dropped while waiting, it takes the waiter out or gives back
+        // what it was let in with.
+        let held = Held {
+            budget: self.clone(),
+            pixels,
+            granted,
+        };
+        if let Some(receiver) = wait {
+            receiver.await.ok();
+        }
+        held
+    }
+
+    /// The most pixels held at once so far.
+    pub fn peak(&self) -> u64 {
+        self.0.borrow().peak
+    }
+
+    fn release(&self, pixels: u64) {
+        let mut state = self.0.borrow_mut();
+        state.used = state.used.saturating_sub(pixels);
+        self.admit(&mut state);
+    }
+
+    /// Lets waiting tiles in, in order, while they fit; a tile whose read was dropped is passed.
+    fn admit(&self, state: &mut BudgetState) {
+        while let Some(next) = state.waiting.front() {
+            if next.sender.is_canceled() {
+                state.waiting.pop_front();
+                continue;
+            }
+            if state.used != 0 && state.used + next.pixels > state.limit {
+                break;
+            }
+            let next = state.waiting.pop_front().expect("a waiting tile");
+            state.used += next.pixels;
+            state.peak = state.peak.max(state.used);
+            next.granted.set(true);
+            next.sender.send(()).ok();
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.granted.get() {
+            self.budget.release(self.pixels);
+        }
+    }
 }
 
 /// What a file's first bytes say of it.
@@ -74,12 +236,31 @@ impl Facts {
             (_, Some((w, h))) if w > 0. && h > 0. => Some(h / w),
             _ => None,
         };
-        own.unwrap_or(match self.kind {
-            ValueKind::Image(_) | ValueKind::Svg => shape::PICTURE,
-            ValueKind::Pdf => shape::DOCUMENT,
-            ValueKind::Text => shape::TEXT,
-            ValueKind::Binary => shape::BYTES,
-        })
+        match self.class() {
+            Class::Picture => own.unwrap_or(match self.kind {
+                ValueKind::Pdf => shape::DOCUMENT_PAGE,
+                _ => shape::PICTURE,
+            }),
+            Class::File | Class::Absent => shape::COMPACT,
+        }
+    }
+
+    /// The pixels decoding this file takes: an image's own, a drawing or a page at the size a
+    /// thumbnail is made.
+    pub fn decode_pixels(&self) -> u64 {
+        match (self.pixels, self.drawing) {
+            (Some((w, h)), _) => u64::from(w) * u64::from(h),
+            _ => u64::from(THUMB_EDGE) * u64::from(THUMB_EDGE),
+        }
+    }
+
+    /// What the file is to the gallery ([`Class`]).
+    pub fn class(&self) -> Class {
+        match self.kind {
+            ValueKind::Image(_) | ValueKind::Svg => Class::Picture,
+            ValueKind::Pdf if PAGES_DRAWN => Class::Picture,
+            ValueKind::Pdf | ValueKind::Text | ValueKind::Binary => Class::File,
+        }
     }
 
     /// The kind in a word, as a tile's meta line starts.
@@ -433,8 +614,83 @@ mod tests {
         let no_size = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100%"></svg>"#;
         assert_eq!(Facts::of(no_size).shape(), shape::PICTURE);
 
-        assert_eq!(Facts::of(b"%PDF-1.4\n").shape(), shape::DOCUMENT);
-        assert_eq!(Facts::of(b"some text").shape(), shape::TEXT);
-        assert_eq!(Facts::of(&[0, 1, 2, 255]).shape(), shape::BYTES);
+        // A file that is not a picture is a compact typed tile, whatever its kind.
+        assert_eq!(Facts::of(b"some text").shape(), shape::COMPACT);
+        assert_eq!(Facts::of(&[0, 1, 2, 255]).shape(), shape::COMPACT);
+    }
+
+    /// The pixel budget lets tiles decode in order within its limit, gives back what a dropped
+    /// tile held or was waiting with, and lets one image in whatever its size.
+    #[test]
+    fn the_pixel_budget_admits_in_order_within_its_limit() {
+        use futures::FutureExt as _;
+        let budget = PixelBudget::with_limit(10);
+        let a = budget.take(6).now_or_never().expect("fits");
+        let mut b = Box::pin(budget.take(6));
+        assert!(
+            b.as_mut().now_or_never().is_none(),
+            "6 and 6 do not fit in 10"
+        );
+        // A small one waits behind the big one: first come, first served.
+        let mut c = Box::pin(budget.take(1));
+        assert!(c.as_mut().now_or_never().is_none());
+        drop(a);
+        // Admission is done when the budget lets go; the futures only observe it.
+        let b = b.now_or_never().expect("b let in");
+        let c = c
+            .now_or_never()
+            .expect("c let in after b, together with it (7 of 10)");
+        assert_eq!(budget.peak(), 7);
+        // Dropped while waiting: it takes nothing and holds nobody up.
+        let mut d = Box::pin(budget.take(9));
+        assert!(d.as_mut().now_or_never().is_none());
+        drop(d);
+        drop(b);
+        drop(c);
+        let big = budget
+            .take(50)
+            .now_or_never()
+            .expect("one image is let in whatever its size");
+        let mut next = Box::pin(budget.take(1));
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "nothing else beside it"
+        );
+        drop(big);
+        assert!(next.now_or_never().is_some());
+    }
+
+    /// One rule says what a cell has to show, and the scope says which are placed: pictures
+    /// and files by default, a cell with nothing only on request. A PDF is a picture only where
+    /// its page is drawn.
+    #[test]
+    fn a_cell_is_a_picture_a_file_or_nothing_and_the_scope_places_it() {
+        let class = |bytes: &[u8]| Facts::of(bytes).class();
+        assert_eq!(class(&png(4, 4)), Class::Picture);
+        assert_eq!(
+            class(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            Class::Picture
+        );
+        assert_eq!(class(b"some text"), Class::File);
+        assert_eq!(class(&[0, 1, 2, 255]), Class::File);
+        assert_eq!(
+            class(b"%PDF-1.4\n"),
+            if PAGES_DRAWN {
+                Class::Picture
+            } else {
+                Class::File
+            }
+        );
+        assert_eq!(
+            Facts::of(b"%PDF-1.4\n").shape() == shape::COMPACT,
+            !PAGES_DRAWN
+        );
+        for class in [Class::Picture, Class::File] {
+            assert!(Scope::WithFile.shows(class));
+            assert!(Scope::All.shows(class));
+        }
+        assert!(!Scope::WithFile.shows(Class::Absent));
+        assert!(Scope::All.shows(Class::Absent));
+        assert_eq!(Scope::WithFile.other().other(), Scope::WithFile);
     }
 }

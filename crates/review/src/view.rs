@@ -2277,12 +2277,12 @@ impl ReviewView {
             return;
         };
         window.dispatch_action(
-            Box::new(OpenNodePage {
-                type_name: node.type_name,
-                id: node.id,
-                at_commit: node.at_commit,
-                preview: false,
-            }),
+            Box::new(OpenNodePage::new(
+                node.type_name,
+                node.id,
+                node.at_commit,
+                false,
+            )),
             cx,
         );
     }
