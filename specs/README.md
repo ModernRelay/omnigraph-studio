@@ -69,6 +69,7 @@ Add tasks, contracts or data-model files only for large features.
 | 046 | [A node's history](046-node-history/plan.md) | step 1 built 2026-11-20 |
 | 047 | [Studio without Omnigraph Cloud, and the Cloud waitlist](047-cloud-onboarding/plan.md) | built 2026-11-21 |
 | 049 | [Column edges, widths and wrapped text](049-grid-columns/plan.md) | in progress |
+| 052 | [Server compatibility](052-server-compatibility/plan.md) | in progress |
 
 Each plan's first line holds its full status. 012 is not scheduled: it records every Omnigraph change Studio would use, what Studio does
 without it, and which plan waits on it. Each feature plan's Deferred section names its IDs.
