@@ -41,6 +41,8 @@ trap 'rm -rf "$home"' EXIT
 mkdir -p "$DATA"
 uri=$(python3 -c 'import json, pathlib, sys; print(json.dumps(pathlib.Path(sys.argv[1]).resolve().as_uri()))' "$DATA")
 printf 'version: 1\ntargets:\n  dense: {kind: direct, scope: root, uri: %s}\n' "$uri" > "$home/config.yaml"
+# The direct apply and load act as `act-dev`, as gallery-server's do: Omnigraph 0.16 judges a
+# direct write to a cluster graph by its policy and denies one that names no actor.
 og() { OMNIGRAPH_HOME=$home "$CLI" "$@"; }
 quietly() {
   local out
@@ -50,8 +52,6 @@ quietly() {
     exit 1
   fi
 }
-# The direct apply and load act as `act-dev`, as gallery-server's do: Omnigraph 0.16 judges a
-# direct write to a cluster graph by its policy and denies one that names no actor.
 # A direct apply or load keeps the cluster lock; nothing else uses this directory, so a lock
 # whose process is gone is released.
 release_exited_lock() {
