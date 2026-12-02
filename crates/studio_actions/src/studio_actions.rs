@@ -106,12 +106,7 @@ impl Thing {
                         id,
                         preview,
                     }),
-                    _ => Box::new(graph::OpenNodePage {
-                        type_name,
-                        id,
-                        at_commit,
-                        preview,
-                    }),
+                    _ => Box::new(graph::OpenNodePage::new(type_name, id, at_commit, preview)),
                 }
             }
             (Thing::Branch(branch), ViewKind::History) => Box::new(graph::OpenBranchHistory {
@@ -753,6 +748,79 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
+        /// The list the node was opened from, which the page steps through. A link, a search
+        /// or a restored tab opens from no list. Not part of the action's JSON: a tool names a
+        /// node, and a window's own views name the list they hold.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub list: Option<PageList>,
+    }
+
+    impl OpenNodePage {
+        /// A page of one node, from no list, keeping the tab it is opened from.
+        pub fn new(
+            type_name: impl Into<String>,
+            id: impl Into<String>,
+            at_commit: Option<String>,
+            preview: bool,
+        ) -> Self {
+            Self {
+                type_name: type_name.into(),
+                id: id.into(),
+                at_commit,
+                preview,
+                list: None,
+            }
+        }
+
+        /// Opened from `list`, which the page steps through.
+        pub fn from_list(mut self, list: PageList) -> Self {
+            self.list = Some(list);
+            self
+        }
+    }
+
+    /// The nodes of a list as they were when a page was opened from it, in their order: what
+    /// the page's previous and next step through. The list does not move under the page
+    /// (constitution V); it is the rows the source had read, so `more` says the source had
+    /// others it had not. A node is in it once, by construction, so a node's place in it is
+    /// one place whichever source made it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PageList {
+        nodes: std::sync::Arc<[ResultNode]>,
+        more: bool,
+    }
+
+    impl PageList {
+        /// The nodes in the order given, each `(type, id)` at its first place. `more` is true
+        /// only when the source holds rows it had not read.
+        pub fn new(nodes: impl IntoIterator<Item = ResultNode>, more: bool) -> Self {
+            let mut seen = std::collections::HashSet::new();
+            let nodes: Vec<ResultNode> = nodes
+                .into_iter()
+                .filter(|n| seen.insert((n.type_name.clone(), n.id.clone())))
+                .collect();
+            Self {
+                nodes: nodes.into(),
+                more,
+            }
+        }
+
+        pub fn nodes(&self) -> &[ResultNode] {
+            &self.nodes
+        }
+
+        /// The source holds more rows than it had read, so the last one is not the end.
+        pub fn more(&self) -> bool {
+            self.more
+        }
+
+        /// Where the node is in the list, or none when it is not there.
+        pub fn position(&self, type_name: &str, id: &str) -> Option<usize> {
+            self.nodes
+                .iter()
+                .position(|n| n.type_name == type_name && n.id == id)
+        }
     }
 
     /// Open a new query tab with this text. It is not run.
@@ -914,6 +982,12 @@ pub mod table {
             Cancel,
             /// Open the selected row's node as a page.
             OpenRowPage,
+            /// Pick the row under the cursor for a bulk change, or take it out of the picks.
+            PickRow,
+            /// Pick every row from the last one picked to the row under the cursor.
+            PickRowsToHere,
+            /// Pick every row read.
+            PickAllRows,
             /// Read the table again: from the branch head, or at the commit it is held at.
             RefreshTable,
             /// Add a row.
@@ -1021,6 +1095,10 @@ pub mod node {
             SaveNodeDrafts,
             /// Edit the name of the node whose page is shown, which its title shows.
             EditNodeName,
+            /// Open the page of the node before this one in the list it was opened from.
+            PreviousInList,
+            /// Open the page of the node after this one in the list it was opened from.
+            NextInList,
         ]
     );
 }
@@ -1463,8 +1541,46 @@ pub mod offered {
 
 #[cfg(test)]
 mod tests {
+    use super::graph::{PageList, ResultNode};
     use super::offered;
     use super::update::{CheckForUpdates, RestartToUpdate};
+
+    /// A page list names a node once, at its first place, whatever the source held, so a node's
+    /// place in it is one place.
+    #[test]
+    fn a_page_list_holds_each_node_once_in_the_order_given() {
+        let node = |type_name: &str, id: &str| ResultNode {
+            type_name: type_name.into(),
+            id: id.into(),
+            label: None,
+        };
+        let list = PageList::new(
+            [
+                node("Person", "p1"),
+                node("Person", "p2"),
+                node("Person", "p1"),
+                node("Team", "p1"),
+                node("Person", "p3"),
+            ],
+            true,
+        );
+        let ids: Vec<_> = list
+            .nodes()
+            .iter()
+            .map(|n| (&*n.type_name, &*n.id))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("Person", "p1"),
+                ("Person", "p2"),
+                ("Team", "p1"),
+                ("Person", "p3")
+            ]
+        );
+        assert_eq!(list.position("Person", "p3"), Some(3));
+        assert!(list.more());
+    }
 
     #[gpui::test]
     fn an_action_is_offered_unless_it_says_when(cx: &mut gpui::TestAppContext) {
@@ -1492,12 +1608,7 @@ mod tests {
         let page = node.go_to(None, Some("c1"), false);
         assert_eq!(
             page.as_any().downcast_ref::<OpenNodePage>(),
-            Some(&OpenNodePage {
-                type_name: "Person".into(),
-                id: "p1".into(),
-                at_commit: Some("c1".into()),
-                preview: true,
-            })
+            Some(&OpenNodePage::new("Person", "p1", Some("c1".into()), true))
         );
         let canvas = node.go_to(Some(ViewKind::Canvas), None, true);
         assert!(

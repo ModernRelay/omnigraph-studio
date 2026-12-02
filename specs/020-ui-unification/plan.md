@@ -474,6 +474,43 @@ about 840 px wide, less than the toolbar's labels need. The toolbar's sentence f
 first, down to 140 px. In a tab under 1,000 px its chips are their icons, what each is set to still
 shows, and their tooltips name them.
 
+### Picks and steps (2026-12-01)
+
+From the Linear study (`report.md` items 5 and 6; `navigation.md`), taking its behaviours and none
+of its look.
+
+**Picks in a table.** The table binds what the Gallery binds, in `TypeTable && !editing`:
+`x` picks the row under the cursor or takes it out (`studio_table::PickRow`), `⇧x` picks from the
+last row picked to the cursor (`PickRowsToHere`, as ⇧-click does) and `⌘A`/`Ctrl-A` every row read
+(`PickAllRows`). Esc and the bulk bar's Clear already drop the pick. Rule 2 above gains a case:
+with two rows picked, or one picked and no cell holding the cursor, the inspector describes the
+pick (its count, the type, the first ten names, "and N more") and does not read "Nothing selected"
+or follow the cursor; one row picked under the cursor shows in full, as a row does. One row
+picked is not a summary: a summary of one repeats what the inspector already shows.
+
+**Steps on a page.** A page opened from a table (⌘↵, ↵ on the key column, a double click) holds the
+rows that table had read, in its order, and shows `3 / 200 ↑ ↓` in its toolbar, with `k` (previous)
+and `j` (next) in `NodePage && !Editor`: the keys the table, the review and menus already use for
+the same moves, free on a page. When the table had more rows than it had read, the count reads
+`3 / 200+` and Next stops at the last row read, saying why. The list is a snapshot taken at
+opening: it does not move under the page (constitution V). It is what the table shows, in the order
+it shows it, each node once: `PageList::new` drops a repeat by construction, so a table grouped by
+a relationship, which stores a row once per section, lists it at its first place. "More" is the
+table's own account of rows it has not read: the pager's for a table, the sections' (a section with
+rows to read, or values it does not list) for a grouped one (`TypeTable::listed_nodes`). A page opened from a link, a search, a
+relationship or a restored tab has no list and shows nothing. The list is not saved with the tab, only in the Trail's place for it.
+
+*Where the study and the constitution part.* Linear steps inside one issue page. Constitution XIII
+says a tab is one view of one thing, so a step opens the next node's page in the preview slot
+(replacing a preview, leaving a kept page as it is) rather than swapping the node inside its tab.
+Back and the tab title then stay true. The cost is a new tab when the page stepped from was kept.
+Since the Trail (navigation.md, R3) no open keeps the tab it comes from: a step from a preview
+replaces it, and Back reopens it with its place. The page's place carries the list it stepped
+through (`NodePage::place_state`, with the selection and scroll), so `j` goes on after Back; the
+page's position in it is the node's own, found when the list is set. A page the Trail never had a
+list for has none. The inspector's pick summary names the bar's controls only when the bar can
+change the rows (a node table at the head, for a credential that may write).
+
 ### What Item gains
 
 ```rust

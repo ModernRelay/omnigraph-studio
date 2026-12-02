@@ -19,6 +19,7 @@ mod node_page;
 mod offers;
 mod pdf;
 mod peek;
+mod selection_summary;
 mod suggest;
 mod table;
 #[cfg(test)]
@@ -66,12 +67,7 @@ pub fn init(cx: &mut App) {
     studio_workspace::register_item_kind(cx, "node", |data, workspace, window, cx| {
         let text = |key: &str| data.get(key).and_then(|v| v.as_str()).map(str::to_owned);
         if let (Some(type_name), Some(id)) = (text("type_name"), text("id")) {
-            let action = OpenNodePage {
-                type_name,
-                id,
-                at_commit: text("at_commit"),
-                preview: false,
-            };
+            let action = OpenNodePage::new(type_name, id, text("at_commit"), false);
             // Named as it was until it is shown: a page behind another tab reads nothing.
             open_node_page(workspace, &action, text("label"), window, cx);
         }
@@ -196,12 +192,7 @@ pub fn init(cx: &mut App) {
         // A node opens in the center, as its page (spec 020); the inspector shows what a
         // tab has selected, and is asked for nothing.
         workspace.register_action(|workspace, action: &OpenNode, window, cx| {
-            let page = OpenNodePage {
-                type_name: action.type_name.clone(),
-                id: action.id.clone(),
-                at_commit: None,
-                preview: false,
-            };
+            let page = OpenNodePage::new(action.type_name.clone(), action.id.clone(), None, false);
             open_node_page(workspace, &page, None, window, cx);
         });
         workspace.register_action(|workspace, action: &OpenNodePage, window, cx| {
@@ -725,9 +716,17 @@ fn open_node_page(
         action.id.clone(),
         action.at_commit.clone(),
     );
-    workspace.open_item_with::<NodePage>(key, action.preview, window, cx, move |_window, cx| {
-        NodePage::new(session, type_name, id, at_commit, saved_label, cx)
-    });
+    let page = workspace.open_item_with::<NodePage>(
+        key,
+        action.preview,
+        window,
+        cx,
+        move |_window, cx| NodePage::new(session, type_name, id, at_commit, saved_label, cx),
+    );
+    // Opened from a list, the page steps through it, also when the node's page was open already.
+    if let (Some(page), Some(list)) = (page, &action.list) {
+        page.update(cx, |page, cx| page.set_list(list.clone(), cx));
+    }
 }
 
 /// A Blob tab as saved ([`BlobView`]'s `serialize`): the value it opens, and the branch it

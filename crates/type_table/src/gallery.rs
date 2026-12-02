@@ -1577,12 +1577,12 @@ impl TypeGallery {
             workspace.update(cx, |workspace, cx| workspace.keep_active_tab(cx));
         }
         window.dispatch_action(
-            Box::new(OpenNodePage {
-                type_name: self.type_name.clone(),
+            Box::new(OpenNodePage::new(
+                self.type_name.clone(),
                 id,
-                at_commit: self.at_commit.clone(),
-                preview: false,
-            }),
+                self.at_commit.clone(),
+                false,
+            )),
             cx,
         );
     }

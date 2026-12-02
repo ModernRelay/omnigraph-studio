@@ -416,12 +416,12 @@ impl Item for RelationshipTree {
         match (&self.subject, kind) {
             (Subject::Node(root), ViewKind::Page) => {
                 let node = self.selected_node().unwrap_or_else(|| root.clone());
-                Some(Box::new(studio_actions::graph::OpenNodePage {
-                    type_name: node.type_name,
-                    id: node.id,
+                Some(Box::new(studio_actions::graph::OpenNodePage::new(
+                    node.type_name,
+                    node.id,
                     at_commit,
-                    preview: false,
-                }))
+                    false,
+                )))
             }
             (Subject::Node(root), ViewKind::Canvas) => Some(Box::new(ShowNodeOnCanvas {
                 type_name: root.type_name.clone(),
@@ -888,12 +888,12 @@ impl RelationshipTree {
     /// A node's page, at the commit this tree is held at.
     fn open_node(&self, node: &NodeRef, window: &mut Window, cx: &mut App) {
         window.dispatch_action(
-            Box::new(studio_actions::graph::OpenNodePage {
-                type_name: node.type_name.clone(),
-                id: node.id.clone(),
-                at_commit: self.at_commit.clone(),
-                preview: false,
-            }),
+            Box::new(studio_actions::graph::OpenNodePage::new(
+                node.type_name.clone(),
+                node.id.clone(),
+                self.at_commit.clone(),
+                false,
+            )),
             cx,
         );
     }
@@ -980,12 +980,12 @@ impl RelationshipTree {
         match self.selected_entry().map(|entry| &entry.kind) {
             Some(EntryKind::Node { node, .. } | EntryKind::Cycle { node, .. }) => {
                 window.dispatch_action(
-                    Box::new(studio_actions::graph::OpenNodePage {
-                        type_name: node.type_name.clone(),
-                        id: node.id.clone(),
-                        at_commit: self.at_commit.clone(),
-                        preview: false,
-                    }),
+                    Box::new(studio_actions::graph::OpenNodePage::new(
+                        node.type_name.clone(),
+                        node.id.clone(),
+                        self.at_commit.clone(),
+                        false,
+                    )),
                     cx,
                 );
             }

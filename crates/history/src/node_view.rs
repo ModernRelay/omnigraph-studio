@@ -195,12 +195,7 @@ impl Item for NodeHistoryView {
     fn view_action(&self, kind: ViewKind, _cx: &App) -> Option<Box<dyn gpui::Action>> {
         let (type_name, id) = (self.type_name.clone(), self.id.clone());
         match kind {
-            ViewKind::Page => Some(Box::new(OpenNodePage {
-                type_name,
-                id,
-                at_commit: None,
-                preview: true,
-            })),
+            ViewKind::Page => Some(Box::new(OpenNodePage::new(type_name, id, None, true))),
             ViewKind::Tree => Some(Box::new(ShowNodeInTree {
                 type_name,
                 id,

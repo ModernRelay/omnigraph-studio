@@ -222,6 +222,9 @@
       "enter": "studio_table::EditCell",
       "space": "studio::ToggleInspector",
       "cmd-enter": "studio_table::OpenRowPage",
+      "x": "studio_table::PickRow",
+      "shift-x": "studio_table::PickRowsToHere",
+      "cmd-a": "studio_table::PickAllRows",
       "g": "studio_table::ShowRowOnCanvas",
       "cmd-c": "studio_table::CopyCell",
       "cmd-backspace": "studio_table::DeleteRow",
@@ -346,7 +349,9 @@
   {
     "context": "NodePage && !Editor",
     "bindings": {
-      "space": "studio::ToggleInspector"
+      "space": "studio::ToggleInspector",
+      "j": "studio_node::NextInList",
+      "k": "studio_node::PreviousInList"
     }
   },
   {
