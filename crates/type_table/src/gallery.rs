@@ -50,9 +50,12 @@ use crate::tile::{self, FIRST_READ, Facts, Look, Scope};
 
 /// How long scrolling rests before the tiles drawn are read, as the table's Blob cells wait.
 const READ_AFTER: Duration = Duration::from_millis(120);
-/// How many tiles' files are read at once: half the connection's slots
-/// (`graph_client::READ_CONCURRENCY`), so pages, counts and the inspector never wait behind them.
-pub(crate) const READS_AT_ONCE: usize = 4;
+/// How many tiles' files are read at once: three quarters of the connection's slots
+/// (`graph_client::READ_CONCURRENCY`, so six of eight), which leaves two for pages, counts and
+/// the inspector. A tile takes two or three round trips (its `HEAD`, its first bytes, the rest),
+/// so on a slow link the number at once is what sets how fast the screen fills: measured at
+/// 700 ms a request, 4 filled the first screen in 4.4 s.
+pub(crate) const READS_AT_ONCE: usize = graph_client::READ_CONCURRENCY * 3 / 4;
 /// The most the previews held may take; past it the tiles farthest from the lines drawn let
 /// theirs go, and read it again if they come back.
 pub(crate) const PREVIEWS_HELD: usize = 64 * 1024 * 1024;
@@ -160,6 +163,9 @@ struct Tile {
     /// on from.
     head: Option<Vec<u8>>,
     look: Loadable<Look>,
+    /// The last frame (`TypeGallery::frame`) that drew it among the tiles in view; 0 when none
+    /// has: what eviction orders by.
+    drawn: u64,
 }
 
 impl Default for Tile {
@@ -170,6 +176,7 @@ impl Default for Tile {
             fit: None,
             head: None,
             look: Loadable::NotLoaded,
+            drawn: 0,
         }
     }
 }
@@ -191,6 +198,36 @@ enum Want {
     Shape,
     Preview,
 }
+
+/// What the gallery holds and has done, published as a global each time its columns are drawn,
+/// for `script/measure-gallery` (the snapshot tool's `gallery:` step). Counters and sizes only,
+/// kept up to date as they change, so publishing costs a copy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GalleryStats {
+    pub rows: usize,
+    pub placed: usize,
+    pub tiles: usize,
+    /// Bytes of previews and first bytes held, against the cap.
+    pub held: usize,
+    pub peak_held: usize,
+    pub reads_in_flight: usize,
+    pub peak_reads_in_flight: usize,
+    /// Reads started, and those dropped before they landed because their tile scrolled away.
+    pub reads_started: u64,
+    pub reads_dropped: u64,
+    pub stalled: bool,
+    pub columns: usize,
+    pub content_height: f32,
+    /// Where the shortest column ends, and the height of the view: the first screen is filled
+    /// once the first is past the second.
+    pub shortest: f32,
+    pub screen: f32,
+    pub exhausted: bool,
+    /// The most pixels decoding at once so far.
+    pub peak_decode_pixels: u64,
+}
+
+impl gpui::Global for GalleryStats {}
 
 /// A tile and the property it shows, by row id.
 type TileKey = (String, String);
@@ -244,7 +281,19 @@ pub struct TypeGallery {
     without_file: usize,
     /// How many more rows without a tile have been allowed past [`LOOK_RUN`], by Read on.
     look_more: usize,
+    /// What it has done, for [`GalleryStats`].
+    peak_reads: usize,
+    peak_held: usize,
+    reads_started: u64,
+    reads_dropped: u64,
     tiles: HashMap<TileKey, Tile>,
+    /// The tiles that hold bytes (a preview or first bytes), which is all eviction looks at: its
+    /// cost is what is held (at most the cap, a few hundred tiles), never what was read.
+    holders: HashSet<TileKey>,
+    /// The pixels decoding at once, bounded ([`tile::DECODE_PIXELS_AT_ONCE`]).
+    budget: tile::PixelBudget,
+    /// Counts the frames the columns drew, to stamp the tiles in view.
+    frame: u64,
     tile_tasks: HashMap<TileKey, (Want, Task<()>)>,
     tile_queue: VecDeque<(TileKey, Want)>,
     /// What the previews and first bytes held take, against [`PREVIEWS_HELD`].
@@ -362,7 +411,14 @@ impl TypeGallery {
             shows: Scope::default(),
             without_file: 0,
             look_more: 0,
+            peak_reads: 0,
+            peak_held: 0,
+            reads_started: 0,
+            reads_dropped: 0,
             tiles: HashMap::new(),
+            holders: HashSet::new(),
+            budget: tile::PixelBudget::default(),
+            frame: 0,
             tile_tasks: HashMap::new(),
             tile_queue: VecDeque::new(),
             held: 0,
@@ -637,11 +693,17 @@ impl TypeGallery {
                 );
             }
         }
-        // A row the branch removed is shown first already; it is not read twice.
-        let shown: HashSet<String> = self.rows.iter().map(|row| row.id.clone()).collect();
+        // A row the branch removed is shown first already; it is not read twice. Only such a
+        // row can be: the check costs what the branch removed, never the rows read (it was a
+        // set of every row, built for every page).
         let before = self.rows.len();
-        self.rows
-            .extend(page.into_iter().filter(|row| !shown.contains(&row.id)));
+        let fresh: Vec<Row> = page
+            .into_iter()
+            .filter(|row| {
+                !(self.is_removed(&row.id) && self.rows.iter().any(|shown| shown.id == row.id))
+            })
+            .collect();
+        self.rows.extend(fresh);
         let added = self.rows.len() > before;
         if first {
             self.first_page = Loadable::Loaded(());
@@ -1054,7 +1116,7 @@ impl TypeGallery {
             .filter(|&row| self.is_without_file(row))
             .count();
         self.settle_cursor();
-        self.drop_hidden_picks();
+        self.drop_hidden_picks(from, from + placed);
         // The row the gallery opened at, once placed, is scrolled to.
         if self.scroll_owed
             && let Some(cursor) = self.cursor.filter(|&row| row < self.masonry.placed())
@@ -1103,26 +1165,24 @@ impl TypeGallery {
         self.paging.exhausted && self.masonry.placed() >= self.rows.len()
     }
 
-    /// Takes a pick out when its row is decided and has no tile (the scope left it out): a pick
-    /// is of what is shown.
-    fn drop_hidden_picks(&mut self) {
-        if self.picks.is_empty() {
+    /// Takes a pick out when its row, decided now (`rows`), has no tile (the scope left it
+    /// out): a pick is of what is shown. Only the rows just decided are looked at, so a long
+    /// gallery costs what a landing placed, not what is placed.
+    fn drop_hidden_picks(&mut self, from: usize, to: usize) {
+        if self.picks.is_empty() || from >= to {
             return;
         }
-        let placed = self.masonry.placed();
-        let hidden: HashSet<&str> = self.rows[..placed.min(self.rows.len())]
-            .iter()
-            .enumerate()
-            .filter(|(ix, _)| !self.is_shown(*ix))
-            .map(|(_, row)| row.id.as_str())
+        let hidden: Vec<&str> = (from..to.min(self.rows.len()))
+            .filter(|&ix| !self.is_shown(ix))
+            .map(|ix| self.rows[ix].id.as_str())
             .collect();
         if hidden.is_empty() {
             return;
         }
-        self.picks.retain(|id| !hidden.contains(id.as_str()));
+        self.picks.retain(|id| !hidden.contains(&id.as_str()));
         if self
             .pick_anchor
-            .is_some_and(|ix| placed > ix && !self.is_shown(ix))
+            .is_some_and(|ix| (from..to).contains(&ix) && !self.is_shown(ix))
         {
             self.pick_anchor = None;
         }
@@ -1174,6 +1234,36 @@ impl TypeGallery {
     /// near the end of those read, and the tiles' files once scrolling rests.
     fn saw(&mut self, span: Range<f32>, cx: &mut Context<Self>) {
         self.span = span.clone();
+        self.frame += 1;
+        if !self.holders.is_empty()
+            && let Some(property) = self.property.clone()
+        {
+            for row in self.masonry.meeting(span.clone()) {
+                let key = (self.rows[row].id.clone(), property.clone());
+                if let Some(tile) = self.tiles.get_mut(&key) {
+                    tile.drawn = self.frame;
+                }
+            }
+        }
+        self.peak_held = self.peak_held.max(self.held);
+        cx.set_global(GalleryStats {
+            rows: self.rows.len(),
+            placed: self.masonry.placed(),
+            tiles: self.tiles.len(),
+            held: self.held,
+            peak_held: self.peak_held,
+            reads_in_flight: self.tile_tasks.len(),
+            peak_reads_in_flight: self.peak_reads,
+            reads_started: self.reads_started,
+            reads_dropped: self.reads_dropped,
+            stalled: self.stalled(),
+            columns: self.masonry.columns(),
+            content_height: self.masonry.height(),
+            shortest: self.masonry.shortest(),
+            screen: self.screen_height(),
+            exhausted: self.paging.exhausted,
+            peak_decode_pixels: self.budget.peak(),
+        });
         self.want_more(cx);
         let key = (span.start.round() as i32, span.end.round() as i32);
         if self.span_read == Some(key) || self.property.is_none() {
@@ -1244,6 +1334,7 @@ impl TypeGallery {
             .map(|(key, _)| key.clone())
             .collect();
         for key in gone {
+            self.reads_dropped += 1;
             self.tile_tasks.remove(&key);
             if let Some(tile) = self.tiles.get_mut(&key) {
                 if matches!(tile.meta, Loadable::Loading) {
@@ -1272,6 +1363,8 @@ impl TypeGallery {
             }
             let task = self.read_tile(key.clone(), want, cx);
             self.tile_tasks.insert(key, (want, task));
+            self.reads_started += 1;
+            self.peak_reads = self.peak_reads.max(self.tile_tasks.len());
         }
     }
 
@@ -1299,6 +1392,7 @@ impl TypeGallery {
         }
         let session = self.session.downgrade();
         let generation = self.generation;
+        let budget = self.budget.clone();
         cx.spawn(async move |this, cx| {
             let meta = match known {
                 Some(meta) => Ok(meta),
@@ -1405,6 +1499,7 @@ impl TypeGallery {
                             tile.look = Loadable::NotLoaded;
                         }
                         this.held += first.len();
+                        this.holders.insert(key.clone());
                         this.tile_landed(&key, cx);
                     }
                     measured_only
@@ -1424,6 +1519,12 @@ impl TypeGallery {
                     })
             } else {
                 Ok(first)
+            };
+            // A picture decodes when its pixels fit the budget beside those already decoding:
+            // kept, dropped with the read if the tile scrolls away while it waits.
+            let _decoding = match (&bytes, tile::draws_whole(&facts, size)) {
+                (Ok(_), true) => Some(budget.take(facts.decode_pixels()).await),
+                _ => None,
             };
             let look = match bytes {
                 Ok(bytes) => {
@@ -1445,6 +1546,7 @@ impl TypeGallery {
                     tile.look = match look {
                         Ok(look) => {
                             this.held += look.held();
+                            this.holders.insert(key.clone());
                             Loadable::Loaded(look)
                         }
                         Err(error) => Loadable::Failed(error),
@@ -1490,36 +1592,18 @@ impl TypeGallery {
         if self.held <= PREVIEWS_HELD {
             return;
         }
-        let shown: HashSet<usize> = self
-            .masonry
-            .meeting(self.span.clone())
-            .into_iter()
-            .collect();
-        let middle = (self.span.start + self.span.end) / 2.;
-        let place: HashMap<&str, usize> = self
-            .rows
+        // Those not drawn by the last frame, the longest undrawn first (never drawn, 0, before
+        // all): a tile's preview is let go once it has scrolled far enough that others were
+        // drawn since.
+        let mut held: Vec<(u64, TileKey)> = self
+            .holders
             .iter()
-            .enumerate()
-            .map(|(ix, row)| (row.id.as_str(), ix))
-            .collect();
-        let mut held: Vec<(f32, TileKey)> = self
-            .tiles
-            .iter()
-            .filter(|(_, tile)| tile.held() > 0)
-            .filter_map(|(key, _)| {
-                let row = place.get(key.0.as_str()).copied()?;
-                if shown.contains(&row) {
-                    return None;
-                }
-                // A row not placed yet is below every placed one.
-                let distance = self
-                    .masonry
-                    .place_of(row)
-                    .map_or(f32::MAX, |place| (place.middle() - middle).abs());
-                Some((distance, key.clone()))
+            .filter_map(|key| {
+                let tile = self.tiles.get(key)?;
+                (tile.held() > 0 && tile.drawn != self.frame).then(|| (tile.drawn, key.clone()))
             })
             .collect();
-        held.sort_by(|a, b| b.0.total_cmp(&a.0));
+        held.sort_by_key(|(drawn, _)| *drawn);
         for (_, key) in held {
             if self.held <= PREVIEWS_HELD {
                 break;
@@ -1537,6 +1621,9 @@ impl TypeGallery {
                 }
             }
         }
+        let tiles = &self.tiles;
+        self.holders
+            .retain(|key| tiles.get(key).is_some_and(|tile| tile.held() > 0));
     }
 
     /// Frees every preview and drops every read: a read from the start, or the tab closed.
@@ -1550,6 +1637,7 @@ impl TypeGallery {
         self.tile_tasks.clear();
         self.tile_queue.clear();
         self.held = 0;
+        self.holders.clear();
     }
 
     // ---- the cursor and picks ----
@@ -2226,6 +2314,13 @@ impl TypeGallery {
                                     .on_click(cx.listener(|this, _, _, cx| this.retry_page(cx))),
                             )
                             .into_any_element(),
+                        // A run of rows with no file is being measured one `HEAD` a row: say so,
+                        // so a slow link shows progress (the cap is `LOOK_RUN`).
+                        None if self.masonry.skip_run() > 0 => studio_ui::ds::text::meta(format!(
+                            "Reading… {} rows without a file so far",
+                            self.masonry.skip_run()
+                        ))
+                        .into_any_element(),
                         None => studio_ui::ds::text::meta("Reading…").into_any_element(),
                     });
                 div()

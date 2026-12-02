@@ -517,7 +517,7 @@ async fn the_tiles_shown_are_drawn_and_the_rows_below_measured(cx: &mut TestAppC
         gallery.release_all(cx);
         gallery.span = 0.0..400.;
         gallery.read_tiles(cx);
-        assert_eq!(gallery.tile_tasks.len(), READS_AT_ONCE, "four at once");
+        assert_eq!(gallery.tile_tasks.len(), READS_AT_ONCE, "six at once");
         let bottom = gallery.masonry.height();
         gallery.span = (bottom - 100.)..bottom;
         gallery.read_tiles(cx);
@@ -613,7 +613,8 @@ async fn a_gallery_of_listed_rows_holds_them_in_their_order(cx: &mut TestAppCont
     });
 }
 
-/// Past the cap, the previews and first bytes held farthest from the span shown are let go;
+/// Past the cap, the previews and first bytes of tiles the longest undrawn are let go, those never
+/// drawn (rows measured ahead) first;
 /// those shown stay, even past the cap; every shape stays.
 #[gpui::test]
 async fn previews_past_the_cap_are_let_go_farthest_first(cx: &mut TestAppContext) {
@@ -628,22 +629,34 @@ async fn previews_past_the_cap_are_let_go_farthest_first(cx: &mut TestAppContext
         let unplaced = gallery.masonry.placed() + 1;
         let key = |row: usize| (format!("n{row:03}"), "attachment".to_owned());
         let each = PREVIEWS_HELD / 3;
-        for row in [near, far] {
+        gallery.frame = 10;
+        for (row, drawn) in [(near, 10), (far, 4)] {
             let image = crate::blob::ShownImage::from_rgba(1, 1, vec![0; 4]).unwrap();
             let tile = gallery.tiles.entry(key(row)).or_default();
             tile.look = Loadable::Loaded(Look::Image { image, bytes: each });
+            tile.drawn = drawn;
+            gallery.holders.insert(key(row));
         }
         gallery.tiles.entry(key(unplaced)).or_default().head = Some(vec![0; each]);
+        gallery.holders.insert(key(unplaced));
         gallery.held = 3 * each + each / 2;
         gallery.let_go_past_cap(cx);
         let tile = |gallery: &TypeGallery, row: usize| gallery.tiles[&key(row)].held();
-        assert!(tile(gallery, unplaced) == 0, "an unplaced row is farthest");
+        assert!(
+            tile(gallery, unplaced) == 0,
+            "a tile never drawn goes first"
+        );
         assert!(tile(gallery, near) > 0 && tile(gallery, far) > 0);
         gallery.held = 2 * PREVIEWS_HELD;
         gallery.let_go_past_cap(cx);
         assert!(tile(gallery, near) > 0, "a tile shown keeps its preview");
         assert_eq!(tile(gallery, far), 0);
         assert!(gallery.tiles[&key(far)].fit.is_some(), "its shape stays");
+        assert_eq!(
+            gallery.holders.len(),
+            1,
+            "only the tile that still holds bytes is tracked"
+        );
     });
 }
 
@@ -1241,4 +1254,48 @@ async fn a_long_run_of_rows_without_a_file_is_read_to_a_cap_with_an_exit(cx: &mu
     gallery.update(cx, |gallery, cx| gallery.toggle_scope(cx));
     settle(cx);
     gallery.read_with(cx, |gallery, _| assert!(!gallery.stalled()));
+}
+
+/// Letting previews go past the cap costs what is held, not what was read: with 100,000 rows
+/// read, 200 passes over 300 tiles that hold bytes finish in a fraction of a second. Before, each
+/// pass built a map of every row (100,000 string keys), which took seconds for these.
+#[gpui::test]
+async fn letting_previews_go_does_not_scale_with_the_rows_read(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _) = session_with_files(NOTES, notes_answering(2_000), None, cx);
+    let (gallery, cx) = open_all(session, opening("Note"), cx);
+    gallery.update(cx, |gallery, cx| {
+        gallery
+            .rows
+            .extend((2_000..100_000).map(|i| crate::model::Row {
+                id: format!("n{i:06}"),
+                values: Default::default(),
+                dimmed: false,
+            }));
+        let key = |row: usize| (gallery.rows[row].id.clone(), "attachment".to_owned());
+        let keys: Vec<TileKey> = (0..300).map(key).collect();
+        gallery.frame = 500;
+        for (ix, key) in keys.iter().enumerate() {
+            let tile = gallery.tiles.entry(key.clone()).or_default();
+            tile.head = Some(vec![0; 64 * 1024]);
+            tile.drawn = ix as u64;
+            gallery.holders.insert(key.clone());
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            // Over the cap by one tile each time: one tile goes, the oldest.
+            gallery.held = PREVIEWS_HELD + 1;
+            gallery.let_go_past_cap(cx);
+        }
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_millis(400),
+            "200 passes took {took:?}"
+        );
+        assert_eq!(
+            gallery.holders.len(),
+            100,
+            "the oldest 200 went, one a pass"
+        );
+    });
 }

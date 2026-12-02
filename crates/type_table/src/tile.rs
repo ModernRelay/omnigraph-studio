@@ -17,6 +17,10 @@ pub const THUMB_EDGE: u32 = (studio_ui::ds::size::TILE_LARGE * 2.) as u32;
 /// The most pixels an image may have to be decoded for a tile: past it, decoding would hold
 /// hundreds of megabytes for a moment, and the tile shows its kind and size.
 pub const MAX_PIXELS: u64 = 40_000_000;
+/// The most pixels the gallery decodes at once (about 7 bytes each at the peak: the decoded
+/// image, its copy as RGBA, and the thumbnail): one 40-megapixel image and a 24-megapixel one,
+/// some 450 MB, however many tiles are read. A tile waits its turn, in order.
+pub const DECODE_PIXELS_AT_ONCE: u64 = 64_000_000;
 /// How much of a text a tile shows.
 const TEXT_SHOWN: usize = 600;
 const TEXT_LINES: usize = 12;
@@ -79,6 +83,122 @@ impl Scope {
     }
 }
 
+/// A budget of pixels being decoded at once, shared by every tile read of a gallery: a tile
+/// `take`s what its image needs before it decodes and holds it until it is done. Waiting tiles
+/// are let in first come, first served, whenever what is held drops, so a big image is not
+/// starved by small ones. Single-threaded (the foreground's tasks), no locks.
+#[derive(Clone)]
+pub struct PixelBudget(std::rc::Rc<std::cell::RefCell<BudgetState>>);
+
+struct BudgetState {
+    limit: u64,
+    used: u64,
+    peak: u64,
+    waiting: std::collections::VecDeque<Waiting>,
+}
+
+struct Waiting {
+    pixels: u64,
+    granted: std::rc::Rc<std::cell::Cell<bool>>,
+    sender: futures::channel::oneshot::Sender<()>,
+}
+
+/// What a tile holds of the budget while it decodes; letting go of it (the decode done, or the
+/// tile's read dropped, even while it waited) gives it back and lets the next waiting tile in.
+pub struct Held {
+    budget: PixelBudget,
+    pixels: u64,
+    granted: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Default for PixelBudget {
+    fn default() -> Self {
+        Self::with_limit(DECODE_PIXELS_AT_ONCE)
+    }
+}
+
+impl PixelBudget {
+    pub fn with_limit(limit: u64) -> Self {
+        Self(std::rc::Rc::new(std::cell::RefCell::new(BudgetState {
+            limit,
+            used: 0,
+            peak: 0,
+            waiting: Default::default(),
+        })))
+    }
+
+    /// Waits until `pixels` fit beside what is held, then holds them. Nothing held lets any one
+    /// image in, whatever its size.
+    pub async fn take(&self, pixels: u64) -> Held {
+        let granted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let wait = {
+            let mut state = self.0.borrow_mut();
+            if state.used == 0 || (state.waiting.is_empty() && state.used + pixels <= state.limit) {
+                state.used += pixels;
+                state.peak = state.peak.max(state.used);
+                granted.set(true);
+                None
+            } else {
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                state.waiting.push_back(Waiting {
+                    pixels,
+                    granted: granted.clone(),
+                    sender,
+                });
+                Some(receiver)
+            }
+        };
+        // Made before the wait: dropped while waiting, it takes the waiter out or gives back
+        // what it was let in with.
+        let held = Held {
+            budget: self.clone(),
+            pixels,
+            granted,
+        };
+        if let Some(receiver) = wait {
+            receiver.await.ok();
+        }
+        held
+    }
+
+    /// The most pixels held at once so far.
+    pub fn peak(&self) -> u64 {
+        self.0.borrow().peak
+    }
+
+    fn release(&self, pixels: u64) {
+        let mut state = self.0.borrow_mut();
+        state.used = state.used.saturating_sub(pixels);
+        self.admit(&mut state);
+    }
+
+    /// Lets waiting tiles in, in order, while they fit; a tile whose read was dropped is passed.
+    fn admit(&self, state: &mut BudgetState) {
+        while let Some(next) = state.waiting.front() {
+            if next.sender.is_canceled() {
+                state.waiting.pop_front();
+                continue;
+            }
+            if state.used != 0 && state.used + next.pixels > state.limit {
+                break;
+            }
+            let next = state.waiting.pop_front().expect("a waiting tile");
+            state.used += next.pixels;
+            state.peak = state.peak.max(state.used);
+            next.granted.set(true);
+            next.sender.send(()).ok();
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.granted.get() {
+            self.budget.release(self.pixels);
+        }
+    }
+}
+
 /// What a file's first bytes say of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facts {
@@ -122,6 +242,15 @@ impl Facts {
                 _ => shape::PICTURE,
             }),
             Class::File | Class::Absent => shape::COMPACT,
+        }
+    }
+
+    /// The pixels decoding this file takes: an image's own, a drawing or a page at the size a
+    /// thumbnail is made.
+    pub fn decode_pixels(&self) -> u64 {
+        match (self.pixels, self.drawing) {
+            (Some((w, h)), _) => u64::from(w) * u64::from(h),
+            _ => u64::from(THUMB_EDGE) * u64::from(THUMB_EDGE),
         }
     }
 
@@ -488,6 +617,47 @@ mod tests {
         // A file that is not a picture is a compact typed tile, whatever its kind.
         assert_eq!(Facts::of(b"some text").shape(), shape::COMPACT);
         assert_eq!(Facts::of(&[0, 1, 2, 255]).shape(), shape::COMPACT);
+    }
+
+    /// The pixel budget lets tiles decode in order within its limit, gives back what a dropped
+    /// tile held or was waiting with, and lets one image in whatever its size.
+    #[test]
+    fn the_pixel_budget_admits_in_order_within_its_limit() {
+        use futures::FutureExt as _;
+        let budget = PixelBudget::with_limit(10);
+        let a = budget.take(6).now_or_never().expect("fits");
+        let mut b = Box::pin(budget.take(6));
+        assert!(
+            b.as_mut().now_or_never().is_none(),
+            "6 and 6 do not fit in 10"
+        );
+        // A small one waits behind the big one: first come, first served.
+        let mut c = Box::pin(budget.take(1));
+        assert!(c.as_mut().now_or_never().is_none());
+        drop(a);
+        // Admission is done when the budget lets go; the futures only observe it.
+        let b = b.now_or_never().expect("b let in");
+        let c = c
+            .now_or_never()
+            .expect("c let in after b, together with it (7 of 10)");
+        assert_eq!(budget.peak(), 7);
+        // Dropped while waiting: it takes nothing and holds nobody up.
+        let mut d = Box::pin(budget.take(9));
+        assert!(d.as_mut().now_or_never().is_none());
+        drop(d);
+        drop(b);
+        drop(c);
+        let big = budget
+            .take(50)
+            .now_or_never()
+            .expect("one image is let in whatever its size");
+        let mut next = Box::pin(budget.take(1));
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "nothing else beside it"
+        );
+        drop(big);
+        assert!(next.now_or_never().is_some());
     }
 
     /// One rule says what a cell has to show, and the scope says which are placed: pictures
