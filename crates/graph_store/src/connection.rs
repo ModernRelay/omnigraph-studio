@@ -70,6 +70,14 @@ pub enum ConnectionState {
     /// is asked nothing without one.
     Unauthorized,
     Unreachable(String),
+    /// The server answered, but an answer Studio needs could not be read: a route's body
+    /// whose shape this build does not know. Not [`Self::Unreachable`]: the server is there, and
+    /// it is Studio and the server that disagree. `route` names the request, `detail` what could
+    /// not be read (the decoder's words: a missing field, a wrong type).
+    Incompatible {
+        route: String,
+        detail: String,
+    },
 }
 
 impl ConnectionState {
@@ -88,6 +96,9 @@ impl ConnectionState {
             },
             ConnectionState::Unauthorized => "Token refused".into(),
             ConnectionState::Unreachable(_) => "Unreachable".into(),
+            ConnectionState::Incompatible { route, .. } => {
+                format!("Studio cannot read {route}")
+            }
         }
     }
 }
@@ -2399,6 +2410,11 @@ fn served(
         }),
         Ok(health) => Ok(health),
         Err(ReadError::Transport(error)) => Err(ConnectionState::Unreachable(error)),
+        // The server answered; its answer is not one this build reads.
+        Err(ReadError::Decode(detail)) => Err(ConnectionState::Incompatible {
+            route: "GET /healthz".into(),
+            detail,
+        }),
         Err(error) => Err(ConnectionState::Unreachable(error.to_string())),
     }
 }
@@ -2536,11 +2552,24 @@ mod tests {
 
     /// The state a connection reaches to a server whose answers carry `contract`.
     fn connect_to(contract: &'static str, cx: &mut TestAppContext) -> ConnectionState {
+        connect_to_health(
+            contract,
+            r#"{"status":"ok","version":"0.14.0","internal_schema_version":16}"#,
+            cx,
+        )
+    }
+
+    /// The state a connection reaches to a server whose `/healthz` answers `health`.
+    fn connect_to_health(
+        contract: &'static str,
+        health: &'static str,
+        cx: &mut TestAppContext,
+    ) -> ConnectionState {
         let http = FakeHttpClient::create(move |request| {
             let path = request.uri().path().to_owned();
             async move {
                 let body = if path.ends_with("/healthz") {
-                    r#"{"status":"ok","version":"0.14.0","internal_schema_version":16}"#
+                    health
                 } else {
                     r#"{"graphs":[]}"#
                 };
@@ -3412,6 +3441,34 @@ mod tests {
         assert_eq!(refused.label(), "Server speaks 0.13; Studio speaks 0.14");
         assert_eq!(
             connect_to(graph_client::CONTRACT, cx),
+            ConnectionState::Ready
+        );
+    }
+
+    /// A health answer Studio cannot read is not an unreachable server: the server answered, and
+    /// the state says which route and what. A storage format that is missing does not matter,
+    /// since Studio reads none.
+    #[gpui::test]
+    async fn a_health_answer_that_cannot_be_read_is_incompatible_not_unreachable(
+        cx: &mut TestAppContext,
+    ) {
+        let state = connect_to_health(
+            graph_client::CONTRACT,
+            r#"{"status":"ok","release":"0.18.0"}"#,
+            cx,
+        );
+        let ConnectionState::Incompatible { route, detail } = &state else {
+            panic!("{state:?}");
+        };
+        assert_eq!(route, "GET /healthz");
+        assert!(detail.contains("version"), "{detail}");
+        assert_eq!(state.label(), "Studio cannot read GET /healthz");
+        assert_eq!(
+            connect_to_health(
+                graph_client::CONTRACT,
+                r#"{"status":"ok","version":"0.18.0"}"#,
+                cx
+            ),
             ConnectionState::Ready
         );
     }

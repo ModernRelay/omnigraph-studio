@@ -96,6 +96,15 @@ pub struct ApiErrorSummary {
     pub unauthorized: Option<Unauthorized>,
 }
 
+/// A refusal's message, naming the code when it is one this build does not know: `slow down
+/// [brand_new_code]`. A code the build knows has its own handling, and is not repeated.
+pub(crate) fn named(message: String, unknown_code: Option<&str>) -> String {
+    match unknown_code {
+        Some(code) => format!("{message} [{code}]"),
+        None => message,
+    }
+}
+
 /// A `WWW-Authenticate` challenge: its scheme and its parameters, as RFC 9110 §11.6.1 writes
 /// them. Omnigraph sends `Bearer`, with `error="invalid_token"` when it refused the token a
 /// request carried, and `resource_metadata="<url>"` when it takes OAuth sign-in (Omnigraph RFC
@@ -2190,10 +2199,10 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
         .flatten()
         .map(Box::new);
     let unauthorized = unauthorized_of(status, &raw.headers, raw.carried.is_some());
-    match serde_json::from_slice::<ErrorOutput>(&raw.body) {
+    match ErrorOutput::from_body(&raw.body) {
         Ok(error) => ApiErrorSummary {
             status: status.as_u16(),
-            message: error.error,
+            message: named(error.error, error.unknown_code.as_deref()),
             code: error.code,
             diagnostic: error.diagnostic,
             change_diff_refusal: error.change_diff_refusal.map(Box::new),
@@ -2248,12 +2257,13 @@ pub fn judge_write<'a>(
         let effects = stated.disposition.map(|disposition| disposition.effects);
         // The rest of the body, as far as this build reads it: a refusal stays one when a detail
         // does not (a conflict of a kind it does not know).
-        let body = serde_json::from_slice::<ErrorOutput>(body).unwrap_or(ErrorOutput {
+        let mut body = ErrorOutput::from_body(body).unwrap_or(ErrorOutput {
             error: stated.error,
             code: stated.code,
             disposition: stated.disposition,
             ..ErrorOutput::default()
         });
+        body.error = named(body.error, body.unknown_code.as_deref());
         return match effects {
             Some(DispositionEffects::None) => Answered::Refused(ApiError {
                 status: status.as_u16(),
@@ -4113,6 +4123,43 @@ mod tests {
             ),
         );
         assert!(matches!(outcome, WriteOutcome::Unknown { .. }));
+    }
+
+    /// A refusal with a code this build does not know names the code in its message, from a read
+    /// and from a write, through the whole client; a known code is not repeated, and the typed
+    /// `code` stays `Other` for the handling that matches on it.
+    #[test]
+    fn a_refusal_with_an_unknown_code_names_it_from_a_read_and_a_write() {
+        let body = |code: &str| {
+            format!(
+                r#"{{"error":"slow down","code":"{code}","disposition":{{"effects":"none","action":"fix"}}}}"#
+            )
+        };
+        let read = |code: &str| {
+            let json_body: &'static str = Box::leak(body(code).into_boxed_str());
+            match block_on(client(respond(409, Some(CONTRACT), json_body)).branches("g")) {
+                Err(ReadError::Refused(summary)) => summary,
+                other => panic!("{other:?}"),
+            }
+        };
+        let unknown = read("brand_new_code");
+        assert_eq!(unknown.message, "slow down [brand_new_code]");
+        assert_eq!(unknown.code, Some(crate::api::ErrorCode::Other));
+        assert_eq!(read("forbidden").message, "slow down");
+
+        let write = |code: &str| {
+            let json_body: &'static str = Box::leak(body(code).into_boxed_str());
+            let client = client(respond(409, Some(CONTRACT), json_body));
+            match block_on(client.mutate("g", &ChangeRequest::default(), None)) {
+                WriteOutcome::Refused(error) => error,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            write("brand_new_code").body.error,
+            "slow down [brand_new_code]"
+        );
+        assert_eq!(write("conflict").body.error, "slow down");
     }
 
     /// The access route asks about the branch, and the target only with it, and its answer

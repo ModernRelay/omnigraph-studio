@@ -18,7 +18,10 @@ use serde_json::Value;
 pub struct HealthOutput {
     pub status: String,
     pub version: String,
-    pub internal_schema_version: i32,
+    /// The highest storage format the server writes. Studio reads nothing from it, so a server
+    /// that stops sending it is still one Studio can use: only what Studio uses is required.
+    #[serde(default)]
+    pub internal_schema_version: Option<i32>,
     #[serde(default)]
     pub source_version: Option<String>,
 }
@@ -804,6 +807,11 @@ pub struct ErrorOutput {
     pub error: String,
     #[serde(default)]
     pub code: Option<ErrorCode>,
+    /// The code as the server wrote it, kept when [`Self::code`] is [`ErrorCode::Other`]: a
+    /// code this build does not know is still named in what the person sees. Set by
+    /// [`Self::from_body`]; plain decoding leaves it empty.
+    #[serde(skip)]
+    pub unknown_code: Option<String>,
     /// What the request did and what to do next; Omnigraph 0.14.0 and later send it on every
     /// error. Without it a write's outcome is unknown ([`crate::judge_write`]).
     #[serde(default)]
@@ -827,6 +835,20 @@ pub struct ErrorOutput {
     pub diagnostic: Option<Value>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, Value>,
+}
+
+impl ErrorOutput {
+    /// An error body read, keeping the code's own text when the code is one this build does not
+    /// know ([`Self::unknown_code`]). Fails as decoding does.
+    pub fn from_body(body: &[u8]) -> Result<Self, serde_json::Error> {
+        let mut error: Self = serde_json::from_slice(body)?;
+        if error.code == Some(ErrorCode::Other) {
+            error.unknown_code = serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|value| value.get("code")?.as_str().map(str::to_owned));
+        }
+        Ok(error)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1414,6 +1436,71 @@ mod contract_tests {
             let ours: BTreeSet<&str> = ours.iter().copied().collect();
             assert_eq!(ours, theirs, "{name}: variants differ from the contract");
         }
+    }
+
+    fn floor_schemas() -> serde_json::Map<String, Value> {
+        let document: Value = serde_json::from_str(&crate::pinned::floor_document()).unwrap();
+        document["components"]["schemas"]
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    /// The oldest supported server (`v0.14.0`) still sends what Studio reads: every field its
+    /// document requires of an object Studio declares is declared (so a type Studio requires of
+    /// it is not missing), and every value of an enum Studio declares is one it names.
+    /// What a later release added is read as optional (the tests above).
+    #[test]
+    fn what_the_floor_release_sends_is_read() {
+        let schemas = floor_schemas();
+        for (name, ours) in OBJECTS {
+            let Some(schema) = schemas.get(*name) else {
+                continue; // added after the floor
+            };
+            let required: BTreeSet<&str> = schema["required"]
+                .as_array()
+                .map(|r| r.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let ours: BTreeSet<&str> = ours.iter().copied().collect();
+            let missing: Vec<_> = required.difference(&ours).collect();
+            assert!(missing.is_empty(), "{name}: the floor requires {missing:?}");
+        }
+        for (name, ours) in ENUMS {
+            let Some(values) = schemas.get(*name).and_then(|s| s["enum"].as_array()) else {
+                continue;
+            };
+            let ours: BTreeSet<&str> = ours.iter().copied().collect();
+            let theirs: BTreeSet<&str> = values.iter().filter_map(Value::as_str).collect();
+            let missing: Vec<_> = theirs.difference(&ours).collect();
+            assert!(missing.is_empty(), "{name}: the floor sends {missing:?}");
+        }
+    }
+
+    /// Only what Studio uses of a health answer is required: a server that stops sending the
+    /// storage format is still read, and one that stops sending its version is not.
+    #[test]
+    fn a_health_answer_needs_only_what_studio_uses() {
+        use super::HealthOutput;
+        let health: HealthOutput =
+            serde_json::from_str(r#"{"status":"ok","version":"0.18.0"}"#).unwrap();
+        assert_eq!(health.internal_schema_version, None);
+        assert!(serde_json::from_str::<HealthOutput>(r#"{"status":"ok"}"#).is_err());
+    }
+
+    /// An unknown error code is named in the refusal's text, from a read and from a write, as
+    /// the server wrote it; a known one is not repeated.
+    #[test]
+    fn an_unknown_error_code_is_named() {
+        use super::{ErrorCode, ErrorOutput};
+        let error =
+            ErrorOutput::from_body(br#"{"error":"slow down","code":"brand_new_code"}"#).unwrap();
+        assert_eq!(error.code, Some(ErrorCode::Other));
+        assert_eq!(error.unknown_code.as_deref(), Some("brand_new_code"));
+        let known = ErrorOutput::from_body(br#"{"error":"no","code":"forbidden"}"#).unwrap();
+        assert_eq!(
+            (known.code, known.unknown_code),
+            (Some(ErrorCode::Forbidden), None)
+        );
     }
 
     /// A value a newer server sends decodes as `Other`, so its answer is still read: an error
