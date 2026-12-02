@@ -928,7 +928,9 @@ impl OpenGraphModal {
                 self.open(first_run::LOCAL_GRAPH.to_owned(), window, cx);
                 true
             }
-            ConnectionState::Unauthorized | ConnectionState::ContractMismatch { .. } => {
+            ConnectionState::Unauthorized
+            | ConnectionState::ContractMismatch { .. }
+            | ConnectionState::Incompatible { .. } => {
                 self.waiting = None;
                 self.select(connection, window, cx);
                 true
@@ -1763,6 +1765,9 @@ fn empty_list_note(state: &ConnectionState) -> &'static str {
         ConnectionState::Unreachable(_) => "Its graphs show once Studio reaches it.",
         ConnectionState::ContractMismatch { .. } => {
             "Studio cannot read this server's graphs: it speaks another contract."
+        }
+        ConnectionState::Incompatible { .. } => {
+            "Studio cannot read this server's answers, so its graphs do not show."
         }
         ConnectionState::Idle | ConnectionState::Connecting => {
             "Its graphs show once Studio connects."
@@ -3093,9 +3098,11 @@ mod tests {
         modal.update_in(cx, |modal, window, cx| {
             modal.select(connection.clone(), window, cx)
         });
-        assert_eq!(
+        // Choosing it asked again: the state moved off the refusal (the fake server answers at
+        // once, so it may already be connected).
+        assert_ne!(
             connection.read_with(cx, |connection, _| connection.state.clone()),
-            ConnectionState::Connecting
+            ConnectionState::Unauthorized
         );
     }
 

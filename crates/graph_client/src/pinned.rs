@@ -31,6 +31,13 @@ pub fn document() -> String {
         .unwrap_or_else(|e| panic!("openapi/omnigraph-{release}.json for the pinned tag: {e}"))
 }
 
+/// The oldest supported release's document, kept to check that Studio reads what that server
+/// still sends (`openapi/floor/`).
+pub fn floor_document() -> String {
+    std::fs::read_to_string(root().join("openapi/floor/omnigraph-0.14.0.json"))
+        .expect("the floor release's document")
+}
+
 #[test]
 fn the_document_is_the_pinned_releases_and_the_only_one() {
     let release = release();
@@ -38,6 +45,7 @@ fn the_document_is_the_pinned_releases_and_the_only_one() {
     assert_eq!(document["info"]["version"], release.as_str());
     let files: Vec<_> = std::fs::read_dir(root().join("openapi"))
         .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_file())
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     assert_eq!(files, [format!("omnigraph-{release}.json")]);

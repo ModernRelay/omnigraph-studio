@@ -96,6 +96,15 @@ pub struct ApiErrorSummary {
     pub unauthorized: Option<Unauthorized>,
 }
 
+/// A refusal's message, naming the code when it is one this build does not know: `slow down
+/// [brand_new_code]`. A code the build knows has its own handling, and is not repeated.
+pub(crate) fn named(message: String, unknown_code: Option<&str>) -> String {
+    match unknown_code {
+        Some(code) => format!("{message} [{code}]"),
+        None => message,
+    }
+}
+
 /// A `WWW-Authenticate` challenge: its scheme and its parameters, as RFC 9110 §11.6.1 writes
 /// them. Omnigraph sends `Bearer`, with `error="invalid_token"` when it refused the token a
 /// request carried, and `resource_metadata="<url>"` when it takes OAuth sign-in (Omnigraph RFC
@@ -2190,10 +2199,10 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
         .flatten()
         .map(Box::new);
     let unauthorized = unauthorized_of(status, &raw.headers, raw.carried.is_some());
-    match serde_json::from_slice::<ErrorOutput>(&raw.body) {
+    match ErrorOutput::from_body(&raw.body) {
         Ok(error) => ApiErrorSummary {
             status: status.as_u16(),
-            message: error.error,
+            message: named(error.error, error.unknown_code.as_deref()),
             code: error.code,
             diagnostic: error.diagnostic,
             change_diff_refusal: error.change_diff_refusal.map(Box::new),
@@ -2248,12 +2257,13 @@ pub fn judge_write<'a>(
         let effects = stated.disposition.map(|disposition| disposition.effects);
         // The rest of the body, as far as this build reads it: a refusal stays one when a detail
         // does not (a conflict of a kind it does not know).
-        let body = serde_json::from_slice::<ErrorOutput>(body).unwrap_or(ErrorOutput {
+        let mut body = ErrorOutput::from_body(body).unwrap_or(ErrorOutput {
             error: stated.error,
             code: stated.code,
             disposition: stated.disposition,
             ..ErrorOutput::default()
         });
+        body.error = named(body.error, body.unknown_code.as_deref());
         return match effects {
             Some(DispositionEffects::None) => Answered::Refused(ApiError {
                 status: status.as_u16(),

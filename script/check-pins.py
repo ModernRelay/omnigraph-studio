@@ -33,7 +33,7 @@ def main() -> int:
         return 1
     tag = found.group(1)
     problems = []
-    docs = sorted(p.name for p in (ROOT / "crates/graph_client/openapi").iterdir())
+    docs = sorted(p.name for p in (ROOT / "crates/graph_client/openapi").iterdir() if p.is_file())
     if docs != [f"omnigraph-{tag}.json"]:
         problems.append(f"crates/graph_client/openapi holds {docs}, expected omnigraph-{tag}.json")
     for path, pattern in STATEMENTS:

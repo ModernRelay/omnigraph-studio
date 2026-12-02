@@ -185,6 +185,15 @@ pub fn followed_session_named(
                     executor.timer(wait).await;
                 }
             }
+            if path.ends_with("/healthz") {
+                return Ok(Response::builder()
+                    .status(200)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(
+                        r#"{"status":"ok","version":"0.14.0","internal_schema_version":16}"#,
+                    ))
+                    .unwrap());
+            }
             let mut served = state.lock().unwrap();
             if path.ends_with("/snapshot") {
                 served.snapshot_reads += 1;

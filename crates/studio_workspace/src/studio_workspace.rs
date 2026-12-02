@@ -6613,7 +6613,9 @@ pub fn connection_color(state: &ConnectionState) -> Color {
     match state {
         ConnectionState::Ready => Color::Success,
         ConnectionState::Connecting | ConnectionState::Idle => Color::Muted,
-        ConnectionState::ContractMismatch { .. } => Color::Warning,
+        ConnectionState::ContractMismatch { .. } | ConnectionState::Incompatible { .. } => {
+            Color::Warning
+        }
         ConnectionState::Unauthorized | ConnectionState::Unreachable(_) => Color::Error,
     }
 }
