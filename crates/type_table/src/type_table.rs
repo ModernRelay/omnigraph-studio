@@ -197,12 +197,9 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, action: &OpenNodePage, window, cx| {
             // A page is opened from what a tab shows or has selected (a row, a chip, a related
-            // node in the inspector): that tab stays, as a view's source does, so Back returns
-            // to it with its selection (spec 020).
-            // A step along a list leaves the page it steps from as it is: a preview is replaced.
-            if !action.replace_source {
-                workspace.keep_active_tab(cx);
-            }
+            // node). The tab it comes from is not kept: if it is the preview, the page takes its
+            // place and Back reopens it with its selection and scroll, so a walk of many hops is
+            // one tab and a trail (navigation.md, R3). Work in it keeps it, as always.
             open_node_page(workspace, action, None, window, cx);
         });
         workspace.register_action(|workspace, action: &OpenTextEditor, window, cx| {

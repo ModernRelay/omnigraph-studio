@@ -137,6 +137,16 @@ impl Analysis {
         self.queries.get(index).and_then(Option::as_ref)
     }
 
+    /// The name of the first query the text declares, which a tab of it is called when it has no
+    /// name of its own.
+    pub fn first_name(&self) -> Option<&str> {
+        self.outline
+            .declarations
+            .iter()
+            .map(|declaration| declaration.name.as_str())
+            .find(|name| !name.is_empty())
+    }
+
     /// What the check says of the declaration named `name`.
     pub fn query_named(&self, name: &str) -> Option<&QueryInfo> {
         let declaration = self.outline.declarations.iter().find(|d| d.name == name)?;

@@ -401,7 +401,7 @@ impl TypesList {
                 })
                 // A click previews the map in the pane's preview tab; a double click keeps it.
                 .on_click(|event, window, cx| {
-                    let preview = event.click_count() < 2;
+                    let preview = !studio_ui::ds::keeps_tab(event, cx);
                     window.dispatch_action(Box::new(OpenMap { preview }), cx)
                 })
                 .into_any_element(),
@@ -484,7 +484,7 @@ impl TypesList {
                     .tip(studio_ui::ds::tooltip(tooltip))
                     .on_click(move |event, window, cx| {
                         let mut action = action.clone();
-                        action.preview = event.click_count() < 2;
+                        action.preview = !studio_ui::ds::keeps_tab(event, cx);
                         window.dispatch_action(Box::new(action), cx)
                     })
                     .into_any_element()
@@ -547,7 +547,7 @@ impl TypesList {
                     .tip(studio_ui::ds::tooltip(tip.clone()))
                     .on_click(move |event, window, cx| {
                         let mut action = open.clone();
-                        action.preview = event.click_count() < 2;
+                        action.preview = !studio_ui::ds::keeps_tab(event, cx);
                         window.dispatch_action(Box::new(action), cx)
                     })
             }

@@ -131,8 +131,7 @@ impl NodePage {
             self.at_commit.clone(),
             true,
         )
-        .from_list(list.clone())
-        .replacing_source();
+        .from_list(list.clone());
         window.dispatch_action(Box::new(action), cx);
     }
 
@@ -177,6 +176,38 @@ impl Item for NodePage {
 
     fn inspected(&mut self, _cx: &mut Context<Self>) -> Option<Inspected> {
         self.selected.clone().map(Inspected::Node)
+    }
+
+    /// The page's view (selection and scroll) and the list it steps through: Back to a page a
+    /// step replaced reopens it with both, so `j` goes on from where it left off (navigation.md,
+    /// R3). The page's place in the list is not saved: it is the node's position in the list.
+    fn place_state(&self, cx: &App) -> Option<serde_json::Value> {
+        let mut state = self.view.read(cx).place_state()?;
+        if let (Some((list, _)), Some(state)) = (&self.list, state.as_object_mut()) {
+            state.insert(
+                "list".into(),
+                serde_json::json!({ "nodes": list.nodes(), "more": list.more() }),
+            );
+        }
+        Some(state)
+    }
+
+    fn restore_place(
+        &mut self,
+        state: &serde_json::Value,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view
+            .update(cx, |view, cx| view.restore_place(state, cx));
+        let list = state.get("list").and_then(|list| {
+            let nodes: Vec<studio_actions::graph::ResultNode> =
+                serde_json::from_value(list.get("nodes")?.clone()).ok()?;
+            Some(PageList::new(nodes, list.get("more")?.as_bool()?))
+        });
+        if let Some(list) = list {
+            self.set_list(list, cx);
+        }
     }
 
     fn views(&self, _cx: &App) -> Vec<ViewLink> {
@@ -450,7 +481,7 @@ mod tests {
         let opened = opened.borrow();
         assert_eq!(opened.len(), 2);
         assert_eq!((opened[0].id.as_str(), opened[1].id.as_str()), ("p3", "p1"));
-        assert!(opened.iter().all(|a| a.preview && a.replace_source));
+        assert!(opened.iter().all(|a| a.preview));
         assert!(opened.iter().all(|a| a.list.is_some()));
     }
 
@@ -463,6 +494,37 @@ mod tests {
             }),
             more,
         )
+    }
+
+    /// Back to a page a step replaced reopens it with the list it stepped through, as its place
+    /// says: the same list, the page's own position in it, and nothing for a page with none.
+    #[gpui::test]
+    async fn a_reopened_page_gets_its_list_back_with_its_place(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let schema = "node Person {\n  slug: String @key\n  name: String\n}\n";
+        let session = crate::test_support::session_reading(schema, json!([]), cx);
+        let make = |session: Entity<GraphSession>| {
+            move |_: &mut Window, cx: &mut Context<NodePage>| {
+                NodePage::new(session, "Person".into(), "p2".into(), None, None, cx)
+            }
+        };
+        let (page, cx) = cx.add_window_view(make(session.clone()));
+        page.update(cx, |page, cx| {
+            let no_list = Item::place_state(page, cx).unwrap();
+            assert!(no_list.get("list").is_none(), "no list, none saved");
+            page.set_list(page_list(&["p1", "p2", "p3"], true), cx);
+        });
+        let state = page.read_with(cx, |page, cx| Item::place_state(page, cx).unwrap());
+        let (again, cx) = cx.add_window_view(make(session));
+        again.update_in(cx, |page, window, cx| {
+            assert_eq!(page.place(), None, "made from no list");
+            Item::restore_place(page, &state, window, cx);
+            assert_eq!(page.place(), Some((1, 3)));
+            assert!(page.list.as_ref().unwrap().0.more());
+        });
     }
 
     /// A list that names a node twice, as a table grouped by a relationship does, holds it once:

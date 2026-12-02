@@ -129,8 +129,6 @@ pub fn init(cx: &mut App) {
             open_ontology(workspace, action.preview, window, cx);
         });
         workspace.register_action(|workspace, action: &ShowNodeOnCanvas, window, cx| {
-            // The tab it was opened from stays (spec 020).
-            workspace.keep_active_tab(cx);
             let node = NodeRef::new(action.type_name.clone(), action.id.clone());
             open_canvas(
                 workspace,
@@ -597,10 +595,8 @@ impl Item for GraphCanvas {
         let state = self.exploration.read(cx).state();
         let name = state.label(root).unwrap_or(&root.id);
         match at_commit {
-            Some(commit) => {
-                format!("Canvas: {name} @ {}", studio_ui::short_commit_id(commit)).into()
-            }
-            None => format!("Canvas: {name}").into(),
+            Some(commit) => format!("{name} @ {}", studio_ui::short_commit_id(commit)).into(),
+            None => name.to_owned().into(),
         }
     }
 

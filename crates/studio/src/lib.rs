@@ -280,7 +280,7 @@ fn open_design_system(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     );
 }
 
-/// Copy Link: the node the active tab shows, or else the window's graph and branch, as a link
+/// Copy Link: what the active tab shows, or else the window's graph and branch, as a link
 /// that opens it again ([`deep_link::link_to`]).
 fn copy_link(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
     let Some(session) = workspace.session() else {
@@ -294,15 +294,9 @@ fn copy_link(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         // graph on its own branch (`show_graph_in`), so it would open somewhere else there.
         branch: Some(session.branch.clone()),
     };
-    let node = match workspace.active_item().and_then(|item| item.thing(cx)) {
-        Some(studio_actions::Thing::Node { type_name, id }) => Some((type_name, id)),
-        _ => None,
-    };
-    let link = deep_link::link_to(
-        &target,
-        node.as_ref()
-            .map(|(type_name, id)| (type_name.as_str(), id.as_str())),
-    );
+    // Every tab says what it is a link to; one that shows no thing links to the graph.
+    let link = workspace.active_item().and_then(|item| item.link(cx));
+    let link = deep_link::link_to(&target, link.as_ref());
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
     // A copy is silent, unless the link reaches no one else: a server on this computer.
     if let Some((message, waitlist)) = copied_link_note(&target.server, cx) {
@@ -1092,9 +1086,13 @@ fn open_parsed(link: DeepLink, cx: &mut App) {
         Err(message) => return tell(cx, ToastKind::Error, message),
     };
     let action: Option<Box<dyn gpui::Action>> = match link {
-        DeepLink::Node { type_name, id, .. } => {
-            Some(Box::new(studio_actions::graph::OpenNode { type_name, id }))
-        }
+        // The one way to go to a thing: its tab if it is open, else the preview slot.
+        DeepLink::Thing {
+            thing,
+            view,
+            at_commit,
+            ..
+        } => Some(thing.go_to(view, at_commit.as_deref(), false)),
         DeepLink::Query { text, .. } => {
             Some(Box::new(studio_actions::graph::NewQueryWithText { text }))
         }

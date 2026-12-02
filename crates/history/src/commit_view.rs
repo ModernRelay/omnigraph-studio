@@ -131,6 +131,10 @@ impl Item for CommitView {
         Some(IconName::GitCommit)
     }
 
+    fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
+        Some(studio_actions::Thing::Commit(self.commit_id.clone()))
+    }
+
     fn dedupe_key(&self, _cx: &App) -> Option<SharedString> {
         Some(commit_key(&self.commit_id).into())
     }
