@@ -251,7 +251,7 @@ pub fn contract_mismatch(served: Option<&str>) -> Mismatch {
                  speaks {ours} (tested with Omnigraph {FLOOR} to {}).",
                 newest_tested()
             ),
-            "Update Studio (Check for updates). If there is no newer Studio yet, this one \
+            "Update Studio (Check for Updates). If there is no newer Studio yet, this one \
              cannot read this server."
                 .to_owned(),
         ),
@@ -290,8 +290,9 @@ pub enum Standing {
 pub fn unreadable_answer(route: &str, detail: &str) -> String {
     format!(
         "Studio could not read the answer of {route} ({detail}). This Studio was built for \
-         Omnigraph {FLOOR} to {}, so the server may be newer. Update Studio (Check for \
-         updates), or ask the server's administrator which release it runs.",
+         Omnigraph {FLOOR} to {}. The server may be a newer release, an older build, or not an \
+         Omnigraph server. Update Studio (Check for Updates), or ask the server's \
+         administrator which release it runs.",
         newest_tested()
     )
 }
