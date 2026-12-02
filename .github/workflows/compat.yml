@@ -110,7 +110,7 @@ jobs:
           latest=$(gh release view -R ModernRelay/omnigraph --json tagName -q .tagName)
           echo "newest Omnigraph release: $latest; managed pin (recorded): $MANAGED_PIN"
           for tag in "$latest" "$MANAGED_PIN"; do
-            grep -q "tag: $tag," .github/workflows/compat.yml \
+            grep -q "tag: $tag }" .github/workflows/compat.yml \
               || { echo "::warning::Omnigraph $tag is not a compatibility row"; missing=1; }
           done
           exit "${missing:-0}"
