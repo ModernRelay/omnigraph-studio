@@ -32,7 +32,7 @@
 //! and for a click, hover or drag its point in window coordinates. `mark:<text>` does nothing
 //! but appear there, for what draws the film (a zoom, a caption). `reads:<path>`, anywhere in
 //! the steps, measures the run's reads (spec 030, `script/measure-frames --reads`): the start,
-//! and then each action, `click:` and `head:` step lasts until the session has no read out and has
+//! and then each action, `click:`, `scroll:` and `head:` step lasts until the session has no read out and has
 //! answered none for a second, and prints the step's reads by answer from the session's ledger,
 //! with the time to its first answer and to its last; the steps' tallies are written to `path`
 //! as JSON. `run:<command>` runs a command and waits for it (another writer's commit);
@@ -1241,11 +1241,24 @@ fn main() {
                 Some(at) => at_point(at),
                 None => point(px(width / 2.), px(height / 2.)),
             };
-            cx.update_window(handle, |_, window, cx| {
-                window.dispatch_event(scroll_event(position, dx, dy), cx);
-            })
-            .expect("scroll");
-            rest(&mut cx, handle, &mut recorder, step_wait);
+            let scroll = |cx: &mut HeadlessAppContext| {
+                cx.update_window(handle, |_, window, cx| {
+                    window.dispatch_event(scroll_event(position, dx, dy), cx);
+                })
+                .expect("scroll");
+            };
+            // A scroll can bring what was not drawn into view, and with it its reads.
+            match reads.as_mut() {
+                Some(reads) if recorder.is_none() => {
+                    let start = Reads::begin(&mut cx, handle);
+                    scroll(&mut cx);
+                    reads.step("scroll", start, &mut cx, handle, READS_CAP, |_| true);
+                }
+                _ => {
+                    scroll(&mut cx);
+                    rest(&mut cx, handle, &mut recorder, step_wait);
+                }
+            }
             continue;
         }
         if let Some(keys) = spec.strip_prefix("key:") {

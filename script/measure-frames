@@ -10,10 +10,12 @@
 #   script/measure-frames      # prints one line per case
 #   script/measure-frames 2    # each case twice
 #
-# `--reads` measures reads instead of frames (spec 030): a Person table, a person's page, a
-# commit by another writer to that person, seen by the head poll (up to 30 s), and the page's
-# Refresh. After each step it prints the step's reads by answer from the session's ledger, the
-# time to the first answer and to settled, and writes them all as JSON. Requests go through
+# `--reads` measures reads instead of frames (spec 030): a Person table, the table scrolled
+# sideways to its relationship columns, a person's page, a commit by another writer to that
+# person, seen by the head poll (up to 30 s), and the page's Refresh. After each step it prints
+# the step's reads by answer from the session's ledger, the time to the first answer and to
+# settled, and writes them all as JSON; it fails when the table, the page, the head or the
+# Refresh read nothing, which measures nothing. Requests go through
 # script/latency-proxy.py, which holds each one STUDIO_READS_LATENCY_MS (default 700, the
 # personal graph's median; 0 sends them straight to the server). It writes to the development
 # graph: a new title for person-000001.
@@ -84,10 +86,27 @@ exec curl -sf -o /dev/null -X POST '$server/graphs/$OMNIGRAPH_STUDIO_GRAPH/mutat
   -H 'Omnigraph-Http-Api: 0.14' --data @'$OUT/write.json'
 EOF
   chmod +x "$OUT/write"
-  # The page's "Newer data · Refresh" is at (523, 210) in the default 1440x900 window.
-  "$SNAPSHOT" "$OUT/frame.png" "reads:$2" "$PERSON" "$PAGE" "run:$OUT/write" head:60000 \
-    click:523,210 2>&1 | grep -v '^snapshot data\|frame\.png$'
-  exit "${PIPESTATUS[0]}"
+  # The table scrolled sideways to its relationship columns, past the grid's edge beside the
+  # inspector. The page's "Newer data · Refresh" is at (644, 186) in the default 1440x900
+  # window, after the type's name, the node's id and the commit it was read at.
+  "$SNAPSHOT" "$OUT/frame.png" "reads:$2" "$PERSON" scroll:-900,0 "$PAGE" "run:$OUT/write" \
+    head:60000 click:644,186 2>&1 | grep -v '^snapshot data\|frame\.png$'
+  status=${PIPESTATUS[0]}
+  if [[ $status -ne 0 ]]; then
+    exit "$status"
+  fi
+  # A step that must read and read nothing measured nothing: a point that missed its control,
+  # an action renamed. The sideways scroll may read nothing, when the table read those columns
+  # as it opened.
+  python3 - "$2" <<'EOF'
+import json, sys
+steps = {step["step"]: step for step in json.load(open(sys.argv[1]))["steps"]}
+silent = [name for name in ("studio_graph::OpenType", "studio_graph::OpenNodePage", "head", "click")
+          if not steps.get(name, {}).get("asked")]
+if silent:
+    sys.exit("measured nothing: " + ", ".join(silent))
+EOF
+  exit 0
 fi
 
 QUERY='query people() { match { $p: Person } return { $p.slug, $p.name, $p.title, $p.email, $p.born, $p.tags } }'
