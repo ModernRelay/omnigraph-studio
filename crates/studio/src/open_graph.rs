@@ -1763,11 +1763,8 @@ fn empty_list_note(state: &ConnectionState) -> &'static str {
         ConnectionState::Ready => "This server lists no graphs. Enter a graph id.",
         ConnectionState::Unauthorized => "Its graphs show once the server accepts a token.",
         ConnectionState::Unreachable(_) => "Its graphs show once Studio reaches it.",
-        ConnectionState::ContractMismatch { .. } => {
-            "Studio cannot read this server's graphs: it speaks another contract."
-        }
-        ConnectionState::Incompatible { .. } => {
-            "Studio cannot read this server's answers, so its graphs do not show."
+        ConnectionState::ContractMismatch { .. } | ConnectionState::Incompatible { .. } => {
+            "Its graphs show once Studio and the server agree; the line above says what to do."
         }
         ConnectionState::Idle | ConnectionState::Connecting => {
             "Its graphs show once Studio connects."
@@ -2061,7 +2058,7 @@ fn state_status(c: &Connection) -> String {
             .unwrap_or(Unauthorized::TokenNeeded)
             .reason()
             .into(),
-        (state, _) => state.label(),
+        (state, _) => state.explain().unwrap_or_else(|| state.label()),
     }
 }
 
@@ -2309,6 +2306,53 @@ mod tests {
             }
         });
         connection
+    }
+
+    /// A server whose contract or answers Studio cannot use says which side is out of date, with
+    /// the versions, and what to do; the Open dialog's line and the status bar's label agree.
+    #[gpui::test]
+    fn a_mismatched_server_says_which_side_to_update(cx: &mut TestAppContext) {
+        let connection = server(&[], cx);
+        let said = |state: ConnectionState, cx: &mut TestAppContext| {
+            connection.update(cx, |c, _| {
+                c.state = state;
+                (state_status(c), c.label())
+            })
+        };
+        let (line, label) = said(
+            ConnectionState::ContractMismatch {
+                served: Some("0.13".into()),
+            },
+            cx,
+        );
+        assert_eq!(label, "Server too old (contract 0.13)");
+        assert!(
+            line.contains("older than Studio supports")
+                && line.contains("upgrade it to Omnigraph 0.14.0"),
+            "{line}"
+        );
+        let (line, label) = said(
+            ConnectionState::ContractMismatch {
+                served: Some("0.15".into()),
+            },
+            cx,
+        );
+        assert_eq!(label, "Server newer than Studio (contract 0.15)");
+        assert!(
+            line.contains("newer than this Studio") && line.contains("Update Studio"),
+            "{line}"
+        );
+        let (line, _) = said(
+            ConnectionState::Incompatible {
+                route: "GET /healthz".into(),
+                detail: "missing field `version`".into(),
+            },
+            cx,
+        );
+        assert!(
+            line.contains("GET /healthz") && line.contains("missing field `version`"),
+            "{line}"
+        );
     }
 
     /// A server that did not answer says what to do next, as the page of a graph that did not
