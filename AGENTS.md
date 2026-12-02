@@ -28,8 +28,8 @@ intelligence. See `README.md`.
 |---|---|---|
 | Zed crates | tag `v1.27.0` (`c84af5b99cbc`) | `Cargo.toml` `[workspace.dependencies]` |
 | Rust | `1.98.1`, Zed's toolchain at that tag | `rust-toolchain.toml` |
-| Omnigraph HTTP contract | `0.14`, as the `v0.15.0` release documents it (`v0.14.0` is the oldest server) | `crates/graph_client/openapi/omnigraph-0.15.0.json` |
-| `omnigraph-compiler` | tag `v0.15.0` | `Cargo.toml` |
+| Omnigraph HTTP contract | `0.14`, as the `v0.17.1` release documents it (`v0.14.0` is the oldest server) | `crates/graph_client/openapi/omnigraph-0.17.1.json` |
+| `omnigraph-compiler` | tag `v0.17.1`, the one source of the release Studio reads (`script/check-pins.py`) | `Cargo.toml` |
 
 Bump Zed only with [the procedure](docs/zed-pin.md). Copy Zed's `[patch.crates-io]` entries
 when you bump: patches do not carry over from a dependency's workspace.
@@ -45,6 +45,7 @@ cargo deny check
 python3 script/check-layers.py   # crate layer rule; keep its table in step with docs/architecture.md
 python3 script/check-design-tokens.py   # colours and sizes as tokens only
 python3 script/check-brand.py    # the name is written Omnigraph
+python3 script/check-pins.py     # the pinned Omnigraph release is stated alike everywhere
 python3 script/test_release_files.py   # a release's version-free copies and latest.json
 python3 script/test_measure_expand_all.py   # script/measure-expand-all runs with BSD tools, as on macOS
 python3 script/test_measure_gallery.py   # script/measure-gallery's parsers and the stress graph's load files

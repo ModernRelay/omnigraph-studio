@@ -1,6 +1,6 @@
 //! Request and response types for the Omnigraph HTTP API, contract 0.14.
 //!
-//! Field names and optionality follow `openapi/omnigraph-0.15.0.json`, Omnigraph `v0.15.0`'s
+//! Field names and optionality follow the pinned release's document in `openapi/` (see `pinned`),
 //! document of contract 0.14; the test at the bottom of this file fails if a type here and the
 //! contract disagree. Add fields only as surfaces need them, and add each new type to the test.
 //! A field a later release added is optional, so an answer from a `v0.14.0` server, the oldest
@@ -522,6 +522,8 @@ pub enum AccessAction {
     CommitPublish,
     CommitDrop,
     InvokeQuery,
+    /// Maintenance (Omnigraph 0.16.0 and later).
+    Maintain,
     /// A value a later build speaking contract 0.14 may send, so an answer still decodes.
     #[serde(other)]
     Other,
@@ -876,6 +878,19 @@ pub enum ErrorCode {
     DeadlineExceeded,
     /// The result is larger than the server returns.
     ResultTooLarge,
+    /// The branch's writer epoch refused the write: another process claimed the branch, or the
+    /// serving process holds no claim on it (409, Omnigraph 0.16.0 and later). Nothing was
+    /// written.
+    WriterFenced,
+    /// `branch create` names a branch that exists, live or above or below it in the `/`
+    /// hierarchy (409, Omnigraph 0.17.0 and later). Nothing was created.
+    BranchExists,
+    /// A read or write of a branch whose delete has begun, or a `branch create` whose source was
+    /// deleted under it (409, Omnigraph 0.17.0 and later). Nothing was written.
+    BranchDeleted,
+    /// The branch's create wrote the branch and no tree: it refuses reads and writes until
+    /// `branch delete` removes it (409, Omnigraph 0.17.0 and later). Nothing was written.
+    BranchNotReady,
     /// A value a later build speaking contract 0.14 may send, so an answer still decodes.
     #[serde(other)]
     Other,
@@ -950,7 +965,10 @@ mod contract_tests {
 
     use serde_json::Value;
 
-    const CONTRACT: &str = include_str!("../openapi/omnigraph-0.15.0.json");
+    /// The pinned release's document ([`crate::pinned`]).
+    fn contract() -> String {
+        crate::pinned::document()
+    }
 
     /// (schema name, the fields our type declares). Fields we declare must exist in the
     /// contract, and every field the contract requires must be declared.
@@ -1276,6 +1294,10 @@ mod contract_tests {
                 "cancelled",
                 "deadline_exceeded",
                 "result_too_large",
+                "writer_fenced",
+                "branch_exists",
+                "branch_deleted",
+                "branch_not_ready",
             ],
         ),
         (
@@ -1312,6 +1334,7 @@ mod contract_tests {
                 "commit_publish",
                 "commit_drop",
                 "invoke_query",
+                "maintain",
             ],
         ),
         ("CommitKind", &["published", "unpublished", "unattached"]),
@@ -1337,7 +1360,7 @@ mod contract_tests {
     ];
 
     fn schemas() -> serde_json::Map<String, Value> {
-        let contract: Value = serde_json::from_str(CONTRACT).expect("contract parses");
+        let contract: Value = serde_json::from_str(&contract()).expect("contract parses");
         contract["components"]["schemas"]
             .as_object()
             .expect("schemas object")

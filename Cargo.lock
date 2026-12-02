@@ -433,7 +433,6 @@ dependencies = [
  "atoi",
  "base64 0.22.1",
  "chrono",
- "comfy-table",
  "half",
  "lexical-core",
  "num-traits",
@@ -1629,16 +1628,6 @@ checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "comfy-table"
-version = "7.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "958c5d6ecf1f214b4c2bbbbf6ab9523a864bd136dcf71a7e8904799acfe1ad47"
-dependencies = [
- "unicode-segmentation",
- "unicode-width 0.2.2",
 ]
 
 [[package]]
@@ -6720,15 +6709,12 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-compiler"
-version = "0.15.0"
-source = "git+https://github.com/ModernRelay/omnigraph?tag=v0.15.0#373834b4c1c4b29cf0ddd64bee9565f98c60cc26"
+version = "0.17.1"
+source = "git+https://github.com/ModernRelay/omnigraph?tag=v0.17.1#5b40a68fc0b29c664b8bc63eae31b2757b0f0f23"
 dependencies = [
- "ahash",
  "arrow-array",
- "arrow-cast",
  "arrow-ipc",
  "arrow-json",
- "arrow-ord",
  "arrow-schema",
  "arrow-select",
  "pest",
