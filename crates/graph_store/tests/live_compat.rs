@@ -157,7 +157,7 @@ fn studio_reads_and_writes_a_real_server() {
         assert!(health.contract_supported());
         assert_eq!(health.health.status, "ok");
         assert_eq!(health.health.version, row.version);
-        assert_eq!(health.health.internal_schema_version, row.storage);
+        assert_eq!(health.health.internal_schema_version, Some(row.storage));
         let features = ServerFeatures::of(Some(&health.health.version));
         assert!(features.version_read());
         for (feature, _) in graph_store::FEATURES {
