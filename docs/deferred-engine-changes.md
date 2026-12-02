@@ -92,16 +92,20 @@ server, and uses what a release adds only where the server serves it: `graph_sto
 works that out from the release `/healthz` reports, at each health answer, from this table. A
 version Studio cannot read is taken to be `v0.14.0`, and an edge build (`0.15.1-edge+…`) serves
 what the release before it does. A feature goes in this table and in `graph_store::compat::FEATURES` together; a test
-(`every_feature_is_named_in_the_docs_with_its_release`) fails when they drift.
+(`every_feature_is_named_in_the_docs_with_its_capability_and_releases`) fails when they drift. The
+capability column is the name Omnigraph's declaration (omnigraph#1629) will give the rule, so
+that table can become the frozen fallback once servers declare: Studio proposes the names until
+the declaration lists them, and a rule a release took back is a row with an end (`until`).
 
-| Feature | First release | What the server does | Studio with it | Studio without it (a 0.14 server) |
-|---|---|---|---|---|
-| `RankedReadOutput` | `0.15.0` | A read ordered by `nearest`, `bm25` or `rrf()` answers `ReadOutput.ranking` (#1130) | The query editor names the search, which way it ranks and its score columns, and warns when the search was not exhaustive | Says nothing of a ranking |
-| `DetailedBranchList` | `0.15.0` | `GET /branches?detailed=true` answers each branch's head, start and times (#1012, E9) | The heads a list of branches asks for come from one request, and the branches list says when each branch was made and from which | One `GET /commits?branch=&limit=1` per branch drawn |
-| `AccessClientId` | `0.15.0` | `AccessOutput.client_id` names the OAuth client a person's token was issued to (#1196) | The connection chip's tooltip names it beside the actor | Names the actor alone |
-| `CardMinimumOnEveryWrite` | `0.15.0` | A `@card` minimum is checked on every write that inserts or updates a source node (#1212) | The new-node dialog asks for each edge the minimum needs and saves them with the node in one mutation | Saves the node alone, which the server takes |
-| `NotAdmittedCode` | `0.15.0` | A valid OIDC token whose subject the server admits no principal for is answered 403 `not_admitted` on every route (#1185), where 0.14 answered 401 | The connection says "Not admitted" at the connect, and a 401 to a sign-in held says its token was refused, which a new sign-in may replace | A 401 to a sign-in held says the account may not be admitted |
-| `UniqueOnScalarsOnly` | `0.15.0` | A schema apply refuses `@unique` on a list or vector property (#1306) | The schema view says the server refuses any apply that keeps one | Says 0.15 will, and that no write can set such a property |
+| Feature | Capability | First release | What the server does | Studio with it | Studio without it (a 0.14 server) |
+|---|---|---|---|---|---|
+| `RankedReadOutput` | `reads.ranking` | `0.15.0` | A read ordered by `nearest`, `bm25` or `rrf()` answers `ReadOutput.ranking` (#1130) | The query editor names the search, which way it ranks and its score columns, and warns when the search was not exhaustive | Says nothing of a ranking |
+| `DetailedBranchList` | `branches.list.detailed` | `0.15.0` | `GET /branches?detailed=true` answers each branch's head, start and times (#1012, E9) | The heads a list of branches asks for come from one request, and the branches list says when each branch was made and from which | One `GET /commits?branch=&limit=1` per branch drawn |
+| `AccessClientId` | `access.client_id` | `0.15.0` | `AccessOutput.client_id` names the OAuth client a person's token was issued to (#1196) | The connection chip's tooltip names it beside the actor | Names the actor alone |
+| `CardMinimumOnEveryWrite` | `writes.card_minimum_on_every_write` | `0.15.0` | A `@card` minimum is checked on every write that inserts or updates a source node (#1212) | The new-node dialog asks for each edge the minimum needs and saves them with the node in one mutation | Saves the node alone, which the server takes |
+| `NotAdmittedCode` | `http.not_admitted_403` | `0.15.0` | A valid OIDC token whose subject the server admits no principal for is answered 403 `not_admitted` on every route (#1185), where 0.14 answered 401 | The connection says "Not admitted" at the connect, and a 401 to a sign-in held says its token was refused, which a new sign-in may replace | A 401 to a sign-in held says the account may not be admitted |
+| `UniqueOnScalarsOnly` | `schema.unique.scalars_only` | `0.15.0` | A schema apply refuses `@unique` on a list or vector property (#1306) | The schema view says the server refuses any apply that keeps one | Says 0.15 will, and that no write can set such a property |
+| `GraphDiscoveryHeldOnly` | `graphs.discovery.permission_filtered` | `0.17.0`, until `0.17.1` | `GET /graphs/discovery` lists only the graphs the caller holds some permission on (#1544); 0.17.1 took it back and lists every graph to an admitted identity again (#1562), as 0.16 did | Nothing changes: Studio reads graph ids only. Recorded so that this rule, which three releases answered three ways under contract 0.14, has one owner, not the six copies Studio #179 wrote | The same |
 
 A 403 `not_admitted` is read from the answer itself whatever the release: the connection says
 "Not admitted", and a graph or a read refused with it mid-session says to ask the server's

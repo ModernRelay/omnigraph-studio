@@ -42,7 +42,7 @@ pub use changes::{
 };
 pub use compat::{
     AGENT_CLI_FIRST_RELEASE, CLI_FIRST_RELEASE, CLI_PROTOCOLS, FEATURES, FLOOR, Served,
-    ServerFeature, ServerFeatures, TESTED,
+    ServerFeature, ServerFeatures, TESTED, legacy_capabilities,
 };
 pub use connection::{
     Connection, ConnectionEvent, ConnectionState, ConnectionWatch, GraphListing, HeldRefusal,

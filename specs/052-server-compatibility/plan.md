@@ -21,11 +21,11 @@ One source of truth per fact; cheap derived views.
 
 | # | Piece | Status |
 |---|---|---|
-| 1 | Live compatibility CI: this plan's "Live CI" | in progress |
-| 2 | Refresh the pinned OpenAPI document and offline compiler; one source for the pins | |
-| 3 | Tolerant decoding with explicit unknown handling | |
-| 4 | One `compat` module: the supported range and the feature table as data | |
-| 5 | A mismatch message that says which side is out of date | |
+| 1 | Live compatibility CI: this plan's "Live CI" | landed 2026-12-02 (#189) |
+| 2 | Refresh the pinned OpenAPI document and offline compiler; one source for the pins | landed 2026-12-02 (#190) |
+| 3 | Tolerant decoding with explicit unknown handling | landed 2026-12-02 (#191) |
+| 4 | One `compat` module: the supported range and the feature table as data, with a capability name per feature (the frozen fallback for omnigraph#1629's declaration) | in review (#192) |
+| 5 | A mismatch message that says which side is out of date | in review (#193) |
 
 ## Live CI
 
