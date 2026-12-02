@@ -93,6 +93,7 @@ python3 script/check-design-tokens.py
 python3 script/check-brand.py
 python3 script/test_release_files.py
 python3 script/test_measure_expand_all.py
+python3 script/test_reads_steps.py
 ```
 
 CI runs these checks on macOS, Linux and Windows for each pull request that changes more than

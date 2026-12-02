@@ -104,6 +104,7 @@ jobs:
       - run: python3 script/test_release_files.py
       - run: python3 script/test_measure_expand_all.py
       - run: python3 script/test_measure_gallery.py
+      - run: python3 script/test_reads_steps.py
 
   deny:
     runs-on: ubuntu-24.04
