@@ -217,6 +217,42 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
         None
     }
 
+    /// The branch the tab is about when it is a branch of its own rather than where the
+    /// window is (a branch's review or history): the tab strip says it in a chip only when it
+    /// differs from the window's, so a title is the thing's own name (navigation.md, R4).
+    fn branch(&self, _cx: &App) -> Option<String> {
+        None
+    }
+
+    /// What Copy Link carries for this tab: the thing, the view and the commit held, or a query's
+    /// text. By default what [`Self::thing`], [`Self::view_kind`] and [`Self::held_at`] say, so a
+    /// tab that can be named can be linked (navigation.md, R6); `None` is a tab that shows no
+    /// thing (settings, a conversation), which links to the graph.
+    fn link(&self, cx: &App) -> Option<studio_actions::Link> {
+        Some(studio_actions::Link::thing(
+            self.thing(cx)?,
+            self.view_kind(cx),
+            self.held_at(cx),
+        ))
+    }
+
+    /// Where the person is in the tab (the selected row, the scroll), for the Trail: kept with a
+    /// preview that the next one replaces, and given back to [`Self::restore_place`] when Back
+    /// reopens it. `None` when the tab has nothing to put back.
+    fn place_state(&self, _cx: &App) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Puts the person back where [`Self::place_state`] said they were. The tab may still be
+    /// reading, so a state it cannot apply yet waits for its rows.
+    fn restore_place(
+        &mut self,
+        _state: &serde_json::Value,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
     /// What the tab has selected, as identifiers only: `None` when nothing is or the tab has no
     /// selection to name. Read without making anything.
     fn selected_ids(&self, _cx: &App) -> Option<SelectedIds> {
@@ -327,6 +363,10 @@ pub trait ItemHandle: 'static {
     fn views(&self, cx: &App) -> Vec<studio_actions::ViewLink>;
     fn view_action(&self, kind: studio_actions::ViewKind, cx: &App) -> Option<Box<dyn Action>>;
     fn held_at(&self, cx: &App) -> Option<String>;
+    fn branch(&self, cx: &App) -> Option<String>;
+    fn link(&self, cx: &App) -> Option<studio_actions::Link>;
+    fn place_state(&self, cx: &App) -> Option<serde_json::Value>;
+    fn restore_place(&self, state: &serde_json::Value, window: &mut Window, cx: &mut App);
     fn selected_ids(&self, cx: &App) -> Option<SelectedIds>;
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind>;
     fn outline(&self, cx: &App) -> Option<ViewOutline>;
@@ -385,6 +425,22 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn held_at(&self, cx: &App) -> Option<String> {
         self.read(cx).held_at(cx)
+    }
+
+    fn branch(&self, cx: &App) -> Option<String> {
+        self.read(cx).branch(cx)
+    }
+
+    fn link(&self, cx: &App) -> Option<studio_actions::Link> {
+        self.read(cx).link(cx)
+    }
+
+    fn place_state(&self, cx: &App) -> Option<serde_json::Value> {
+        self.read(cx).place_state(cx)
+    }
+
+    fn restore_place(&self, state: &serde_json::Value, window: &mut Window, cx: &mut App) {
+        self.update(cx, |item, cx| item.restore_place(state, window, cx));
     }
 
     fn selected_ids(&self, cx: &App) -> Option<SelectedIds> {

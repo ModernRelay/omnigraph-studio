@@ -684,7 +684,7 @@ async fn studio_canvas_reads_the_canvas(cx: &mut TestAppContext) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|tab| tab["title"] == "Canvas: Person 0"),
+            .any(|tab| tab["title"] == "Person 0"),
         "{tabs:?}"
     );
 }

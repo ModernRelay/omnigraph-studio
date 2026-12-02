@@ -1644,6 +1644,7 @@ fn thing_json(thing: &Thing) -> Value {
             json!({ "kind": "node", "type_name": type_name, "id": id })
         }
         Thing::Branch(branch) => json!({ "kind": "branch", "branch": branch }),
+        Thing::Commit(commit_id) => json!({ "kind": "commit", "commit_id": commit_id }),
     }
 }
 

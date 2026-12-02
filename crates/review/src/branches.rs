@@ -280,7 +280,7 @@ impl BranchList {
                             window.dispatch_action(
                                 Box::new(OpenBranch {
                                     branch: name.clone(),
-                                    preview: event.click_count() < 2,
+                                    preview: !studio_ui::ds::keeps_tab(event, cx),
                                 }),
                                 cx,
                             )

@@ -2344,6 +2344,27 @@ pub fn float_bar(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
 /// The widest a [`tag`] grows before its label truncates.
 pub const TAG_MAX_WIDTH: f32 = 160.;
 
+/// Whether a click on a row that goes to a thing keeps the tab it opens: a double click, or a
+/// click with the platform's command key. A plain click opens it in the pane's preview slot
+/// (navigation.md, R1).
+pub fn keeps_tab(event: &gpui::ClickEvent, cx: &App) -> bool {
+    event.click_count() >= 2 || event.modifiers().secondary(cx)
+}
+
+/// [`keeps_tab`] for a row whose click replaces the view under the pointer (a related node on a
+/// page): the second click of a double click lands on what the first opened, and the platform
+/// gives it a count of 2 there, so only the command key keeps the tab.
+pub fn keeps_tab_by_modifier(event: &gpui::ClickEvent, cx: &App) -> bool {
+    event.modifiers().secondary(cx)
+}
+
+/// How a tooltip names the key that keeps a tab on a click ([`keeps_tab_by_modifier`]).
+pub const KEEP_TAB_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl"
+};
+
 /// A tag: a name in a quiet pill, as a table shows a row's neighbours. The UI font, unlike
 /// `ui::Chip`, which is for code-like values such as enum members.
 pub fn tag(label: impl Into<SharedString>, cx: &App) -> Div {
@@ -3947,6 +3968,47 @@ pub fn composer_controls() -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn click_of(count: usize, modifiers: gpui::Modifiers) -> gpui::ClickEvent {
+        let (button, position) = (gpui::MouseButton::Left, gpui::Point::default());
+        gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+            down: gpui::MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count: count,
+                first_mouse: false,
+            },
+            up: gpui::MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count: count,
+            },
+        })
+    }
+
+    /// A row that stays under the pointer keeps its tab on a double click or the command key; a
+    /// row whose click replaces the view takes the platform's count 2 on the new view's row, so
+    /// only the command key keeps there.
+    #[gpui::test]
+    fn a_row_that_replaces_the_view_keeps_its_tab_by_the_command_key_alone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let command = gpui::Modifiers::secondary_key(cx);
+            let plain = gpui::Modifiers::default();
+            assert!(!keeps_tab(&click_of(1, plain), cx));
+            assert!(keeps_tab(&click_of(2, plain), cx));
+            assert!(keeps_tab(&click_of(1, command), cx));
+            assert!(!keeps_tab_by_modifier(&click_of(1, plain), cx));
+            assert!(
+                !keeps_tab_by_modifier(&click_of(2, plain), cx),
+                "a double click is not it"
+            );
+            assert!(keeps_tab_by_modifier(&click_of(1, command), cx));
+        });
+    }
 
     /// A spinner turns, drawing its view again a few times a second, and stands still where
     /// the system asks for reduced motion, drawing it no more: GPUI's animations hold to it, and

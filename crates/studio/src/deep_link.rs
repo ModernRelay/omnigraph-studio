@@ -3,7 +3,15 @@
 //! token. The server it names must already be one Studio knows.
 //!
 //! - `omnigraph-studio://graph?server=<url>&graph=<id>[&branch=<name>]`
-//! - `omnigraph-studio://node?server=<url>&graph=<id>&type=<Type>&id=<key>[&branch=<name>]`
+//! - `omnigraph-studio://node?server=<url>&graph=<id>&type=<Type>&id=<key>[&view=<view>][&at=<commit>][&branch=<name>]`
+//! - `omnigraph-studio://type?server=<url>&graph=<id>&type=<Type>[&at=<commit>][&branch=<name>]`
+//! - `omnigraph-studio://schema?server=<url>&graph=<id>[&view=<view>][&branch=<name>]`
+//! - `omnigraph-studio://review?server=<url>&graph=<id>&name=<branch>[&view=<view>][&branch=<name>]`
+//!   opens a branch's review, or with `view=history` its commits; `branch` stays the one the
+//!   window reads.
+//! - `omnigraph-studio://commit?server=<url>&graph=<id>&id=<commit>[&branch=<name>]`
+//!
+//!   Every thing that can be a tab has such a link ([`link_to`], from [`studio_actions::Link`]).
 //! - `omnigraph-studio://query?server=<url>&graph=<id>&text=<gq>[&branch=<name>]`
 //! - `omnigraph-studio://open?target=<name>&binding=sha256:<hex>&home=sha256:<hex>[&graph=<id>]`
 //!   is what `omnigraph studio --target NAME` sends (Omnigraph 0.15.0, `protocols.studio` 1;
@@ -21,6 +29,7 @@
 //! - `omnigraph-studio://connect?code=<code>` was reserved for that launcher before it existed,
 //!   and is still refused with a note.
 
+use studio_actions::{Link, Thing, ViewKind};
 use url::Url;
 
 pub const SCHEME: &str = "omnigraph-studio";
@@ -82,10 +91,12 @@ const ID_MAX: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLink {
     Graph(Target),
-    Node {
+    /// A thing, in a view and held at a commit or not: what a tab of it shows.
+    Thing {
         target: Target,
-        type_name: String,
-        id: String,
+        thing: studio_actions::Thing,
+        view: Option<studio_actions::ViewKind>,
+        at_commit: Option<String>,
     },
     Query {
         target: Target,
@@ -104,7 +115,7 @@ impl DeepLink {
     pub fn target(&self) -> Option<&Target> {
         match self {
             DeepLink::Graph(target)
-            | DeepLink::Node { target, .. }
+            | DeepLink::Thing { target, .. }
             | DeepLink::Query { target, .. } => Some(target),
             DeepLink::Open(_) | DeepLink::OpenCluster(_) | DeepLink::Connect => None,
         }
@@ -132,19 +143,59 @@ pub fn verify(link: &CliLink, binding: &str, home: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The link that opens `target` again, at the node `node` (its type and key) when there is one:
-/// what Copy Link puts on the clipboard, as [`parse`] reads it. It carries no token, so it opens
-/// only in a Studio that knows the server.
-pub fn link_to(target: &Target, node: Option<(&str, &str)>) -> String {
-    let route = if node.is_some() { "node" } else { "graph" };
+/// The link that opens `target` again, at what `link` names when there is one: what Copy Link
+/// puts on the clipboard, as [`parse`] reads it. It carries no token, so it opens only in a
+/// Studio that knows the server.
+pub fn link_to(target: &Target, link: Option<&Link>) -> String {
+    let route = match link {
+        None => "graph",
+        Some(Link::Query { .. }) => "query",
+        Some(Link::Thing { thing, .. }) => match thing {
+            Thing::Schema => "schema",
+            Thing::Type(_) => "type",
+            Thing::Node { .. } => "node",
+            Thing::Branch(_) => "review",
+            Thing::Commit(_) => "commit",
+        },
+    };
     let mut url = Url::parse(&format!("{SCHEME}://{route}")).expect("a link's own shape parses");
     {
         let mut query = url.query_pairs_mut();
         query
             .append_pair("server", &target.server)
             .append_pair("graph", &target.graph);
-        if let Some((type_name, id)) = node {
-            query.append_pair("type", type_name).append_pair("id", id);
+        match link {
+            None => {}
+            Some(Link::Query { text }) => {
+                query.append_pair("text", text);
+            }
+            Some(Link::Thing {
+                thing,
+                view,
+                at_commit,
+            }) => {
+                match thing {
+                    Thing::Schema => {}
+                    Thing::Type(type_name) => {
+                        query.append_pair("type", type_name);
+                    }
+                    Thing::Node { type_name, id } => {
+                        query.append_pair("type", type_name).append_pair("id", id);
+                    }
+                    Thing::Branch(name) => {
+                        query.append_pair("name", name);
+                    }
+                    Thing::Commit(commit) => {
+                        query.append_pair("id", commit);
+                    }
+                }
+                if let Some(view) = view {
+                    query.append_pair("view", &view.slug());
+                }
+                if let Some(commit) = at_commit {
+                    query.append_pair("at", commit);
+                }
+            }
         }
         if let Some(branch) = &target.branch {
             query.append_pair("branch", branch);
@@ -245,11 +296,27 @@ pub fn parse(link: &str) -> Result<DeepLink, String> {
     };
     match route.as_str() {
         "graph" => Ok(DeepLink::Graph(target()?)),
-        "node" => Ok(DeepLink::Node {
-            target: target()?,
-            type_name: need("type")?,
-            id: need("id")?,
-        }),
+        "node" | "type" | "schema" | "review" | "commit" => {
+            let thing = match route.as_str() {
+                "node" => Thing::Node {
+                    type_name: need("type")?,
+                    id: need("id")?,
+                },
+                "type" => Thing::Type(need("type")?),
+                "schema" => Thing::Schema,
+                "review" => Thing::Branch(need("name")?),
+                _ => Thing::Commit(need("id")?),
+            };
+            // A view this Studio does not know is the thing's first view, not a refusal: a link
+            // made by a later one still opens.
+            let view = get("view").and_then(|view| ViewKind::from_slug(&view));
+            Ok(DeepLink::Thing {
+                target: target()?,
+                thing,
+                view,
+                at_commit: get("at"),
+            })
+        }
         "query" => {
             let text = need("text")?;
             if text.len() > QUERY_TEXT_MAX {
@@ -310,16 +377,96 @@ mod tests {
             branch: Some("review/q4 & more".into()),
         };
         assert_eq!(parse(&link_to(&at, None)), Ok(DeepLink::Graph(at.clone())));
+        let node = Thing::Node {
+            type_name: "Person".into(),
+            id: "ada lovelace?&=".into(),
+        };
         assert_eq!(
-            parse(&link_to(&at, Some(("Person", "ada lovelace?&=")))),
-            Ok(DeepLink::Node {
+            parse(&link_to(
+                &at,
+                Some(&Link::Thing {
+                    thing: node.clone(),
+                    view: None,
+                    at_commit: None
+                })
+            )),
+            Ok(DeepLink::Thing {
                 target: at.clone(),
-                type_name: "Person".into(),
-                id: "ada lovelace?&=".into(),
+                thing: node,
+                view: None,
+                at_commit: None,
             })
         );
         let on_main = Target { branch: None, ..at };
         assert!(!link_to(&on_main, None).contains("branch"));
+    }
+
+    /// Every thing that can be a tab has a link that opens it again, in its view and held at its
+    /// commit; a view this Studio does not know opens the thing's first.
+    #[test]
+    fn every_thing_that_can_be_a_tab_has_a_link() {
+        let at = Target {
+            branch: Some("main".into()),
+            ..target()
+        };
+        let thing = |thing, view, at_commit: Option<&str>| Link::Thing {
+            thing,
+            view,
+            at_commit: at_commit.map(str::to_owned),
+        };
+        for link in [
+            thing(Thing::Schema, Some(ViewKind::Source), None),
+            thing(Thing::Type("Person".into()), None, Some("c0ffee")),
+            thing(
+                Thing::Node {
+                    type_name: "Person".into(),
+                    id: "a b".into(),
+                },
+                Some(ViewKind::Canvas),
+                None,
+            ),
+            thing(
+                Thing::Branch("q4 hires".into()),
+                Some(ViewKind::History),
+                None,
+            ),
+            thing(Thing::Commit("01HABC".into()), None, None),
+        ] {
+            let Link::Thing {
+                thing,
+                view,
+                at_commit,
+            } = link.clone()
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                parse(&link_to(&at, Some(&link))),
+                Ok(DeepLink::Thing {
+                    target: at.clone(),
+                    thing,
+                    view,
+                    at_commit,
+                })
+            );
+        }
+        let query = Link::Query {
+            text: "query q() {}".into(),
+        };
+        assert_eq!(
+            parse(&link_to(&at, Some(&query))),
+            Ok(DeepLink::Query {
+                target: at.clone(),
+                text: "query q() {}".into()
+            })
+        );
+        assert!(matches!(
+            parse(
+                "omnigraph-studio://type?server=http://127.0.0.1:8787&graph=knowledge\
+                 &type=Person&view=hologram"
+            ),
+            Ok(DeepLink::Thing { view: None, .. })
+        ));
     }
 
     #[test]
@@ -333,13 +480,17 @@ mod tests {
                 "omnigraph-studio://node?server=http://127.0.0.1:8787&graph=knowledge\
                  &type=Person&id=person-000001&branch=review"
             ),
-            Ok(DeepLink::Node {
+            Ok(DeepLink::Thing {
                 target: Target {
                     branch: Some("review".into()),
                     ..target()
                 },
-                type_name: "Person".into(),
-                id: "person-000001".into(),
+                thing: Thing::Node {
+                    type_name: "Person".into(),
+                    id: "person-000001".into(),
+                },
+                view: None,
+                at_commit: None,
             })
         );
         assert_eq!(

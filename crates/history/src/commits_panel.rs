@@ -383,7 +383,7 @@ impl CommitsPanel {
                     .selected(selected)
                     .tip(ds::tooltip(tip))
                     .on_click(move |event, window, cx| {
-                        let preview = event.click_count() < 2;
+                        let preview = !studio_ui::ds::keeps_tab(event, cx);
                         panel
                             .update(cx, |panel, cx| {
                                 panel.selected = Some(commit.graph_commit_id.clone());

@@ -217,6 +217,18 @@ struct PendingDelete {
 /// the table offers Refresh instead.
 const LIVE_PAGES: u32 = 4;
 
+/// How many pages a table reads on its own to find the row a restored place names, before it
+/// lets the place go.
+const PLACE_PAGES: u8 = 8;
+
+/// A place Back is putting a table back at, until its row is read ([`TypeTable::apply_pending_place`]).
+struct PendingPlace {
+    state: Value,
+    /// The first line in view when it began; a scroll that moves it is the person's.
+    line_at_start: usize,
+    pages_left: u8,
+}
+
 const BLOB_READ_AFTER: Duration = Duration::from_millis(120);
 /// How many Blob cells a table reads at once: the reads share the connection's few slots with
 /// the table's pages, relationships and counts, and with every other view's reads.
@@ -831,6 +843,9 @@ pub struct TypeTable {
     bulk_editor: Entity<Editor>,
     drafts: DraftsBar,
     cursor: Option<Cursor>,
+    /// Where Back put the person (the row and column under the cursor, the first line in view)
+    /// before the rows were read: applied when the page that holds the row arrives.
+    pending_place: Option<PendingPlace>,
     editing: Option<Editing>,
     /// The open edit's editor, made for it ([`Self::fresh_cell_editor`]), and its events.
     cell_editor: Entity<Editor>,
@@ -1040,6 +1055,29 @@ impl FilterHost for TypeTable {
 }
 
 impl Item for TypeTable {
+    /// The row under the cursor, by id, and the first line in view: what Back puts back when it
+    /// reopens this table after another preview replaced it (navigation.md, R3).
+    fn place_state(&self, cx: &App) -> Option<Value> {
+        // A table with no cursor keeps its scroll alone.
+        let row = self
+            .cursor
+            .and_then(|cursor| Some((self.selected_row_id()?, cursor.col)));
+        Some(serde_json::json!({
+            "row": row.as_ref().map(|(id, _)| id),
+            "col": row.as_ref().map_or(0, |(_, col)| *col),
+            "top": self.first_line_in_view_index(cx),
+        }))
+    }
+
+    fn restore_place(&mut self, state: &Value, _window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_place = Some(PendingPlace {
+            state: state.clone(),
+            line_at_start: self.first_line_in_view_index(cx),
+            pages_left: PLACE_PAGES,
+        });
+        self.apply_pending_place(cx);
+    }
+
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
         Some(studio_actions::Thing::Type(self.type_name.clone()))
     }
@@ -1368,6 +1406,7 @@ impl TypeTable {
             drafts: DraftsBar::default(),
             bulk_editor,
             cursor: None,
+            pending_place: None,
             editing: None,
             cell_editor,
             _cell_editor_events: cell_editor_events,
@@ -3606,6 +3645,7 @@ impl TypeTable {
         if self.schema.is_none() || self.missing {
             return false;
         }
+        self.end_place();
         self.generation += 1;
         if keep_pin {
             self.paging.restart();
@@ -4395,6 +4435,72 @@ impl TypeTable {
         cx.notify();
     }
 
+    /// The first line in view, as the list last drew it.
+    fn first_line_in_view_index(&self, cx: &App) -> usize {
+        let height = self.line_height(cx);
+        let state = self.table_state.read(cx).scroll_handle.0.borrow();
+        (-state.base_handle.offset().y / height).floor().max(0.) as usize
+    }
+
+    /// Puts the cursor and the scroll back where [`Item::place_state`] said, once the row is
+    /// among those read. A row not read yet is read for, a page at a time up to [`PLACE_PAGES`],
+    /// by the table itself, so Back never waits on the person's scroll. The place ends at the
+    /// first thing the person does ([`Self::end_place`]), when the row is found, when the rows
+    /// end, and when the pages allowed are read.
+    fn apply_pending_place(&mut self, cx: &mut Context<Self>) {
+        let Some(line_at_start) = self.pending_place.as_ref().map(|p| p.line_at_start) else {
+            return;
+        };
+        // A scroll the person made since is an action: the place ends there.
+        if self.first_line_in_view_index(cx) != line_at_start {
+            self.pending_place = None;
+            return;
+        }
+        let Some(pending) = self.pending_place.as_mut() else {
+            return;
+        };
+        // A place with no row is the scroll alone, put back once there are rows to scroll.
+        let id = pending.state.get("row").and_then(Value::as_str);
+        let found = match id {
+            Some(id) => self.rows.iter().position(|row| row.id == id).map(Some),
+            None => (!self.rows.is_empty()).then_some(None),
+        };
+        let Some(row) = found else {
+            if self.paging.exhausted || pending.pages_left == 0 {
+                self.pending_place = None;
+            } else if !self.loading_more && matches!(self.first_page, Loadable::Loaded(())) {
+                pending.pages_left -= 1;
+                self.load_more(cx);
+            }
+            return;
+        };
+        let Some(PendingPlace { state: place, .. }) = self.pending_place.take() else {
+            return;
+        };
+        let col = place.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if let Some(row) = row {
+            self.set_cursor(Cursor { row, col }, cx);
+        }
+        if let Some(top) = place.get("top").and_then(Value::as_u64) {
+            let lines = self
+                .grouping
+                .as_ref()
+                .map_or(self.rows.len(), |grouping| grouping.line_map().len());
+            let top = (top as usize).min(lines.saturating_sub(1));
+            self.table_state
+                .read(cx)
+                .scroll_handle
+                .scroll_to_item(top, ScrollStrategy::Top);
+        }
+    }
+
+    /// Ends a place waiting for its row. Whatever the person does in the table ends it: a
+    /// cursor move, a filter, sort or grouping change and a refresh (every one of them reads
+    /// the rows again), and a scroll ([`Self::apply_pending_place`]).
+    fn end_place(&mut self) {
+        self.pending_place = None;
+    }
+
     /// The first line in view, grouped: what it shows, and how many lines there are.
     fn first_line_in_view(&self, cx: &App) -> Option<(Line, usize)> {
         let grouping = self.grouping.as_ref()?;
@@ -4657,6 +4763,7 @@ impl TypeTable {
                 let ids: Vec<String> = page.iter().map(|row| row.id.clone()).collect();
                 let added = !page.is_empty();
                 self.rows.extend(page);
+                self.apply_pending_place(cx);
                 self.load_relations(ids, cx);
                 match first {
                     Some(counted) => {
@@ -5939,6 +6046,7 @@ impl TypeTable {
     }
 
     fn set_cursor(&mut self, cursor: Cursor, cx: &mut Context<Self>) {
+        self.end_place();
         self.cursor = Some(cursor);
         let line = match &self.grouping {
             Some(grouping) => grouping.line_of_row(cursor.row),
@@ -17493,6 +17601,64 @@ mod tests {
             let ids: Vec<&str> = table.rows.iter().map(|row| row.id.as_str()).collect();
             assert_eq!(ids, ["p1", "p2", "p3"]);
             assert_eq!(table.rows[0].value("name"), "Zed");
+        });
+    }
+
+    /// A place Back restores applies once, when the tab reopens, and never after the person acts
+    /// in the tab: a row not among those read yet does not pull the cursor when its page
+    /// arrives after they moved it, changed the rows or scrolled.
+    #[gpui::test]
+    async fn a_restored_place_ends_at_the_first_thing_the_person_does(cx: &mut TestAppContext) {
+        let session = session(PEOPLE, cx);
+        let (table, cx) = people_table(&session, cx);
+        let page = |rows: Value| -> Result<ReadOutput, ReadError> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "query_name": "studio_page",
+                "target": {"branch": "main"},
+                "row_count": 1,
+                "columns": ["n"],
+                "rows": rows,
+                "graph_commit_id": "c2",
+            }))
+            .unwrap())
+        };
+        let next = || serde_json::json!([{"n": {"@id": "p3", "slug": "p3", "name": "Cy"}}]);
+        let place = serde_json::json!({"row": "p3", "col": 0, "top": 0});
+        // The cursor moves: the row arriving later leaves it where it is.
+        table.update_in(cx, |table, window, cx| {
+            table.paging.exhausted = false;
+            table.restore_place(&place, window, cx);
+            assert!(table.pending_place.is_some(), "p3 is not read yet");
+            table.set_cursor(Cursor { row: 0, col: 0 }, cx);
+            assert!(table.pending_place.is_none(), "a cursor move ends it");
+            table.apply_page(page(next()), None, 1, cx);
+            assert_eq!(table.selected_row_id(), Some("p1"));
+        });
+        // The rows are read again (a filter, a sort, grouping or Refresh): no place is left.
+        table.update_in(cx, |table, window, cx| {
+            table.paging.exhausted = false;
+            let unread = serde_json::json!({"row": "p9", "col": 0, "top": 0});
+            table.restore_place(&unread, window, cx);
+            assert!(table.pending_place.is_some());
+            table.reload(true, cx);
+            assert!(table.pending_place.is_none(), "a reload ends it");
+        });
+    }
+
+    /// A table with no cursor keeps its scroll in the place it leaves, and puts it back.
+    #[gpui::test]
+    async fn a_table_with_no_cursor_keeps_its_scroll_place(cx: &mut TestAppContext) {
+        let session = session(PEOPLE, cx);
+        let (table, cx) = people_table(&session, cx);
+        table.update_in(cx, |table, window, cx| {
+            table.cursor = None;
+            let state = table.place_state(cx).expect("the scroll is a place");
+            assert!(state["row"].is_null());
+            table.restore_place(&state, window, cx);
+            assert!(
+                table.pending_place.is_none(),
+                "rows are read: put back at once"
+            );
         });
     }
 

@@ -260,7 +260,7 @@ link's tooltip says what it will open: "Walk from Radia Knuth", "Show the 5 sele
 | ⌥-click | Opens it in a pane to the right; an open tab is activated where it is |
 | ⌘⌥1 to ⌘⌥3 (`ctrl-alt` on Linux and Windows) | The strip's first, second and third view (`OpenViewAt`) |
 | ⌘⌥⇧1 to ⌘⌥⇧3 | The same, in a pane to the right |
-| Back | This pane's previous tab |
+| Back | This pane's previous place: a tab, or a preview that was replaced, reopened (see [Navigation: the Trail](#navigation-the-trail-2026-12-01)) |
 
 **Rules:**
 
@@ -426,7 +426,7 @@ It is a panel as the sidebar's are: a new window shows it, and only the person h
 | Table | The row under the cursor: a node or an edge | Edits a value; opens the node's page from its key |
 | Tree | The selected row's node; a relationship's row shows the node it belongs to | Opens the node's page; opens or closes a group |
 | Canvas | The selected chip's node; a pill or "+K more" shows the node it belongs to | Opens the node's page |
-| Page | The related node clicked on the page | Opens that node's page |
+| Page | The related node clicked on the page | A click goes to that node (see [Navigation](#navigation-the-trail-2026-12-01)); a double click or ⌘-click keeps the tab |
 | Map | The selected type, as the schema describes it | Opens the type between the types it relates to |
 | Query result | The selected cell: the node it holds; a value shows its row, every column in full | Nothing: a result is read-only |
 | History | The selected commit: who wrote it, when, on which branch, its parents, the branches whose head it is, its counts | A click previews the commit's changes in a tab; a second keeps it |
@@ -767,3 +767,72 @@ The first four record changes to the draft before it was built.
 | Tree of a set | Follows the table's filter but not its sort: rows come by `@id`. A cursor row past the first page is not selected until its page arrives |
 | Cuts not in this branch | The agent panel (`refactor/remove-agent-panel`) and AI calls, so Conversations is still a sidebar row |
 | Also still there | `Exploration::reroot` and `back_to` and the breadcrumb state, which no view calls now; panel moving; `window_style` |
+
+## Navigation: the Trail (2026-12-01)
+
+From `linear-study/navigation.md` (rules R1 to R6, R5's list), the tabs-and-Trail part. Where the
+study and the constitution differ, the constitution wins; the differences are listed last.
+
+**One verb, "go to a Thing".** `studio_actions::Thing::go_to(view, at_commit, keep)` is the action
+that activates the Thing's tab where it is open, and otherwise opens it in the pane's preview slot,
+or with `keep` in a tab of its own. A link, a related node on a page, the palette and the sidebar
+all end in it or in the action it builds. A pick is plain (preview) or kept: a double click or
+the platform's command key on a row (`ds::keeps_tab`), ⌘ Enter in the palette
+(`menu::SecondaryConfirm`). `Thing` gains `Commit`, so every kind of tab has one.
+
+**The Trail.** A pane's Back and Forward walk *places* (`pane::Place`). A place is a tab that is
+open, or `Reopen`: what a preview that the next one replaced saved (`Item::serialize`, the same
+data a restart reopens) and where the person was in it (`Item::place_state`: a table's row, column
+and first line in view; a page's related selection and scroll). Back reopens it in the preview
+slot (`Workspace::reopen`, which makes the opener's tab a preview and records no new visit), and
+the tab it replaces becomes a place on the Forward side. A place goes only to the tab the reopen
+made: a kind that shows a tab already open (the same table, kept) leaves that tab's own row and
+scroll alone, and one that opens nothing (its type left the schema) leaves the person where they
+are, the place back on the trail, with a toast (`Pane::undo_step`). A place ends at the first
+thing the person does: a table that has not read the row yet reads on by itself, up to eight
+pages, and drops the place at a cursor move, a scroll, or any reread of its rows (a filter, sort,
+grouping, Refresh); it never applies later. A table with no cursor keeps its scroll. A tab that holds work is never replaced,
+so it stays a tab. A walk of ten hops is one tab and a trail. Not saved across a restart.
+
+**Follows replace the preview.** A page opened from a table row, a chip or a related node no
+longer keeps the tab it comes from: an untouched preview is replaced and Back returns to it.
+Opening a *view* of a thing from the strip still keeps its source (rule 1 of the view strip):
+the strip (`Workspace::open_view`) is the one owner of that rule, not the handlers of the
+actions it dispatches, so `go_to` acts the same for every view. The click on a related node on a
+page replaces the page under the pointer, so a double click cannot keep the tab (its second click
+lands on the node's page): only ⌘ (Ctrl) click keeps there (`ds::keeps_tab_by_modifier`). Rows
+that stay under the pointer (sidebar, palette, the inspector) keep on a double click or ⌘ click
+(`ds::keeps_tab`). The palette's rows that go to a thing hold a builder of the action from `keep`.
+
+**Titles.** A tab is named for its Thing: `Person`, `Radia Knuth`, `people` (a scratch query takes
+the name of the first query it declares, as the file's stem and a stored query's name already
+did). The view is the tab's icon, and the open-tabs list adds it in words. "History" and "Review"
+are named for their view, and say the branch in a chip only when it is not the window's
+(`Item::branch`).
+
+**Links.** `Item::link` (default: `thing`, `view_kind`, `held_at`) is what Copy Link carries, for
+every tab, from its menu and from Copy Link. Routes: `graph`, `node`, `type`, `schema`, `review`
+(a branch; `view=history` for its commits), `commit`, `query`; parameters `view` and `at`. `Thing::views` lists the
+views `go_to` can open for each kind (a type: table and gallery); a link carries only those
+(`Link::thing`), and one with another view, as a later Studio makes, opens the Thing's first
+view. `ViewKind::ALL` lists the kinds for parsing, and a test keeps it whole. Not in links yet:
+filters, sort and group.
+
+**Open tabs.** When a pane's strip scrolls, `⌄ N` opens the list of its tabs.
+
+**Where the study and the constitution differ**
+
+- The study makes one click on a related node open it; spec 020's inspector rules said a click
+  only selects. Nothing in the constitution forbids it, and XIII (a pick opens a thing in the
+  center, the inspector is no destination) agrees, so the spec is changed. The page still keeps
+  the node as its selection, so Back puts it back.
+- Constitution V (nothing moves under you) and the study's R2 pull apart on the keep dot and
+  the replaced title in Back's tooltip; neither is built.
+- Constitution VIII wants every control to be an action with a binding. Open tabs has none yet:
+  `⌃Tab`, `⌥1` to `⌥9` and `⌘P` remain the keys. Recorded as a gap, not a decision.
+
+**Validation.** `type_table` tests (a restored place ends at the first action; a table with no
+cursor keeps its scroll), workspace tests (a place that cannot be reached stays on the trail; the
+place of an open tab is left alone), `ds` (the keep rules), `pane` tests (a replaced preview reopens; places dedupe), a workspace test
+(three hops in one tab, Back and Forward, a kept tab stays), `deep_link` tests (every Thing
+round-trips), `Thing::go_to`, and offscreen snapshots in the pull request.

@@ -19,6 +19,143 @@ pub enum Thing {
     Node { type_name: String, id: String },
     /// A branch, by name.
     Branch(String),
+    /// One commit, by id.
+    Commit(String),
+}
+
+impl Thing {
+    /// The views `go_to` can open for this kind of thing, the first being the one it opens
+    /// when asked for none. A link names a view only among these ([`Link::thing`]), so what
+    /// a tab says it shows is what opening its link shows.
+    pub fn views(&self) -> &'static [ViewKind] {
+        match self {
+            Thing::Schema => &[ViewKind::Map, ViewKind::Source],
+            Thing::Type(_) => &[ViewKind::Table, ViewKind::Gallery],
+            Thing::Node { .. } => &[
+                ViewKind::Page,
+                ViewKind::Tree,
+                ViewKind::Canvas,
+                ViewKind::History,
+            ],
+            Thing::Branch(_) => &[ViewKind::Review, ViewKind::History],
+            Thing::Commit(_) => &[ViewKind::History],
+        }
+    }
+
+    /// The one verb for going to a thing, whoever asks (a sidebar row, a palette hit, a link, a
+    /// relationship): the action that activates its tab where it is open, and otherwise opens
+    /// it in the pane's preview slot, or, with `keep`, in a tab of its own. `view` is the way
+    /// to see it, one of [`Self::views`]; any other opens the first. `at_commit` holds a node
+    /// or type at a commit, read-only. Whether the tab it comes from stays is the caller's
+    /// (the view strip keeps it); a replaced preview is a place on the Trail.
+    pub fn go_to(
+        &self,
+        view: Option<ViewKind>,
+        at_commit: Option<&str>,
+        keep: bool,
+    ) -> Box<dyn gpui::Action> {
+        let preview = !keep;
+        let at_commit = at_commit.map(str::to_owned);
+        let view = view
+            .filter(|view| self.views().contains(view))
+            .unwrap_or(self.views()[0]);
+        match (self, view) {
+            (Thing::Schema, ViewKind::Source) => Box::new(graph::OpenSource {
+                type_name: None,
+                preview,
+            }),
+            (Thing::Schema, _) => Box::new(graph::OpenMap { preview }),
+            (Thing::Type(type_name), ViewKind::Gallery) => Box::new(graph::ShowSetInGallery {
+                title: type_name.clone(),
+                type_name: type_name.clone(),
+                filters: None,
+                sort: None,
+                ids: None,
+                property: None,
+                at_commit,
+                snapshot: None,
+                select: None,
+                preview,
+            }),
+            (Thing::Type(type_name), _) => Box::new(graph::OpenType {
+                type_name: type_name.clone(),
+                at_commit,
+                filter_id: None,
+                via: None,
+                preview,
+                filters: None,
+                separate: false,
+            }),
+            (Thing::Node { type_name, id }, view) => {
+                let (type_name, id) = (type_name.clone(), id.clone());
+                match view {
+                    ViewKind::Tree => Box::new(graph::ShowNodeInTree {
+                        type_name,
+                        id,
+                        at_commit,
+                        preview,
+                    }),
+                    ViewKind::Canvas => Box::new(graph::ShowNodeOnCanvas {
+                        type_name,
+                        id,
+                        at_commit,
+                        preview,
+                    }),
+                    ViewKind::History => Box::new(graph::ShowNodeHistory {
+                        type_name,
+                        id,
+                        preview,
+                    }),
+                    _ => Box::new(graph::OpenNodePage {
+                        type_name,
+                        id,
+                        at_commit,
+                        preview,
+                    }),
+                }
+            }
+            (Thing::Branch(branch), ViewKind::History) => Box::new(graph::OpenBranchHistory {
+                branch: branch.clone(),
+                preview,
+            }),
+            (Thing::Branch(branch), _) => Box::new(graph::OpenBranch {
+                branch: branch.clone(),
+                preview,
+            }),
+            (Thing::Commit(commit_id), _) => Box::new(graph::OpenCommit {
+                commit_id: commit_id.clone(),
+                preview,
+            }),
+        }
+    }
+}
+
+/// What Copy Link carries for a tab, and what a link opens (navigation.md, R6): a thing in a
+/// view, held at a commit or not; or a query by its text, since a scratch query has no name to
+/// find it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Thing {
+        thing: Thing,
+        view: Option<ViewKind>,
+        at_commit: Option<String>,
+    },
+    Query {
+        text: String,
+    },
+}
+
+impl Link {
+    /// A link to a thing in a view, held at a commit or not; a view the thing cannot open
+    /// ([`Thing::views`]) is left out, so the link opens what the tab it came from said.
+    pub fn thing(thing: Thing, view: Option<ViewKind>, at_commit: Option<String>) -> Self {
+        let view = view.filter(|view| thing.views().contains(view));
+        Link::Thing {
+            thing,
+            view,
+            at_commit,
+        }
+    }
 }
 
 /// One way to see a thing (spec 020): the answer to "how?". Each is a tab of its own.
@@ -37,6 +174,30 @@ pub enum ViewKind {
 }
 
 impl ViewKind {
+    /// The name a link gives the view (`view=tree`), as lower case of its label.
+    pub fn slug(self) -> String {
+        self.label().to_lowercase()
+    }
+
+    /// The view a link names; `None` for a name no view has.
+    /// Every kind. A test walks it with an exhaustive `match`, so a kind added without a place
+    /// here fails to compile there, and its links parse ([`Self::from_slug`]).
+    pub const ALL: [ViewKind; 9] = [
+        ViewKind::Table,
+        ViewKind::Page,
+        ViewKind::Tree,
+        ViewKind::Canvas,
+        ViewKind::Map,
+        ViewKind::Source,
+        ViewKind::Review,
+        ViewKind::History,
+        ViewKind::Gallery,
+    ];
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.slug() == slug)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Table => "Table",
@@ -1316,5 +1477,95 @@ mod tests {
                 "another action is untouched"
             );
         });
+    }
+
+    /// Going to a thing is one verb: a plain pick previews, a kept pick does not, and the view
+    /// and the commit a link names carry to the action.
+    #[test]
+    fn going_to_a_thing_previews_unless_kept() {
+        use super::graph::{OpenCommit, OpenNodePage, ShowNodeOnCanvas, ShowSetInGallery};
+        use super::{Link, Thing, ViewKind};
+        let node = Thing::Node {
+            type_name: "Person".into(),
+            id: "p1".into(),
+        };
+        let page = node.go_to(None, Some("c1"), false);
+        assert_eq!(
+            page.as_any().downcast_ref::<OpenNodePage>(),
+            Some(&OpenNodePage {
+                type_name: "Person".into(),
+                id: "p1".into(),
+                at_commit: Some("c1".into()),
+                preview: true,
+            })
+        );
+        let canvas = node.go_to(Some(ViewKind::Canvas), None, true);
+        assert!(
+            canvas
+                .as_any()
+                .downcast_ref::<ShowNodeOnCanvas>()
+                .is_some_and(|open| !open.preview)
+        );
+        let commit = Thing::Commit("c9".into()).go_to(None, None, false);
+        assert!(
+            commit
+                .as_any()
+                .downcast_ref::<OpenCommit>()
+                .is_some_and(|open| open.preview && open.commit_id == "c9")
+        );
+        // The view a link names is the one it opens, for every view a thing can open.
+        let things = [
+            Thing::Schema,
+            Thing::Type("Person".into()),
+            node.clone(),
+            Thing::Branch("dev".into()),
+            Thing::Commit("c9".into()),
+        ];
+        for thing in &things {
+            let opened: Vec<_> = thing
+                .views()
+                .iter()
+                .map(|view| thing.go_to(Some(*view), None, false).as_any().type_id())
+                .collect();
+            for (at, id) in opened.iter().enumerate() {
+                assert!(!opened[..at].contains(id), "{thing:?}: one action per view");
+            }
+        }
+        let gallery = Thing::Type("Note".into()).go_to(Some(ViewKind::Gallery), None, false);
+        assert!(
+            gallery
+                .as_any()
+                .downcast_ref::<ShowSetInGallery>()
+                .is_some()
+        );
+        // A view the thing cannot open is not in its link, and opens its first view.
+        let Link::Thing { view, .. } =
+            Link::thing(Thing::Type("Note".into()), Some(ViewKind::Canvas), None)
+        else {
+            unreachable!()
+        };
+        assert_eq!(view, None);
+    }
+
+    /// Every kind of view is in [`ViewKind::ALL`], so its links parse: the `match` has no
+    /// wildcard, so a kind added without a place there does not compile.
+    #[test]
+    fn every_view_kind_is_listed_and_parses() {
+        use super::ViewKind;
+        for view in ViewKind::ALL {
+            let position = match view {
+                ViewKind::Table => 0,
+                ViewKind::Page => 1,
+                ViewKind::Tree => 2,
+                ViewKind::Canvas => 3,
+                ViewKind::Map => 4,
+                ViewKind::Source => 5,
+                ViewKind::Review => 6,
+                ViewKind::History => 7,
+                ViewKind::Gallery => 8,
+            };
+            assert_eq!(ViewKind::ALL[position], view);
+            assert_eq!(ViewKind::from_slug(&view.slug()), Some(view));
+        }
     }
 }

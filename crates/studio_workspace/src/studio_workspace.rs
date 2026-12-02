@@ -40,9 +40,9 @@ use studio_actions::workspace::OpenViewAt;
 use studio_actions::workspace::{
     ActivateItem, ActivateLastItem, ActivateNextGraph, ActivateNextItem, ActivateNextPane,
     ActivatePreviousGraph, ActivatePreviousItem, ActivatePreviousPane, CloseActiveItem,
-    CloseAllItems, CloseGraph, CloseOtherItems, GoBack, GoForward, KeepPreviewTab, Refresh,
-    SplitDown, SplitLeft, SplitRight, SplitUp, ToggleActivity, ToggleFocusMode, ToggleInspector,
-    TogglePinTab, ToggleSidebar, ToggleZoom,
+    CloseAllItems, CloseGraph, CloseOtherItems, CopyLink, GoBack, GoForward, KeepPreviewTab,
+    Refresh, SplitDown, SplitLeft, SplitRight, SplitUp, ToggleActivity, ToggleFocusMode,
+    ToggleInspector, TogglePinTab, ToggleSidebar, ToggleZoom,
 };
 use studio_actions::{ViewKind, ViewLink};
 use studio_settings::{BottomDockLayout, ServerEnvironment, StudioSettings};
@@ -61,7 +61,7 @@ pub use item::{
     register_node_inspector,
 };
 pub use open_failure::open_failure;
-use pane::{Member, Pane, PaneId, SplitAxis, SplitDirection, Tab};
+use pane::{Member, Pane, PaneId, Place, SplitAxis, SplitDirection, Step, Tab};
 pub use panels::PanelPosition;
 use panels::{Dock, PanelEntry};
 pub use persistence::{
@@ -411,6 +411,9 @@ pub struct Workspace {
     followed_item: Option<EntityId>,
     /// The next new tab goes in a pane to the right ([`Self::open_view`]).
     open_beside: bool,
+    /// Back or Forward is reopening a preview that was replaced: what it opens takes the preview
+    /// slot and is no new visit, so the trail stays as it is.
+    reopening: bool,
     _follow_subscription: Subscription,
     toasts: Vec<Toast>,
     next_toast: usize,
@@ -763,6 +766,7 @@ impl Workspace {
             selection_owed: false,
             followed_item: None,
             open_beside: false,
+            reopening: false,
             _follow_subscription: cx.observe_self(|this, cx| {
                 this.follow_active_item(cx);
                 // The inspector shown again reads what its tab selected while it was hidden.
@@ -1794,6 +1798,7 @@ impl Workspace {
         build: impl FnOnce(&mut Window, &mut Context<T>) -> T,
     ) -> Option<Entity<T>> {
         let key = key.into();
+        let preview = preview || self.reopening;
         if let Some((pane, index)) = self.find_key(&key, cx) {
             let item = &self.pane(pane)?.items[index];
             let (id, view) = (item.item_id(), item.to_any());
@@ -1875,6 +1880,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let pane_id = self.active_pane;
+        let reopening = self.reopening;
         let Some(pane) = self.pane_mut(pane_id) else {
             return;
         };
@@ -1885,10 +1891,22 @@ impl Workspace {
         {
             pane.keep(current);
         }
+        // The preview the person is on, replaced by this one, is a place they leave: Back
+        // returns to it, reopened as it was (navigation.md, R3).
+        if preview
+            && !reopening
+            && let Some(current) = pane.preview
+            && pane.active_item().map(|item| item.item_id()) == Some(current)
+        {
+            pane.record(current);
+        }
         let (index, replaced) = pane.add(item, preview);
         if let Some(replaced) = replaced {
             let id = replaced.item_id();
-            pane.forget(id);
+            let again = replaced
+                .serialize(cx)
+                .map(|saved| (saved, replaced.place_state(cx)));
+            pane.retire(id, again);
             self._item_subscriptions.retain(|(item, _)| *item != id);
         }
         self.activate_in(pane_id, index, true, window, cx);
@@ -2029,8 +2047,10 @@ impl Workspace {
             self.zoomed = None;
         }
         self.active_pane = pane_id;
+        let reopening = self.reopening;
         if let Some(pane) = self.pane_mut(pane_id) {
             if record
+                && !reopening
                 && let Some(current) = pane.active_item().map(|item| item.item_id())
                 && current != next
             {
@@ -2052,10 +2072,70 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.pane_mut(pane_id).and_then(|pane| pane.step(back)) else {
+        let left = self
+            .pane(pane_id)
+            .and_then(|pane| pane.active_item())
+            .map(|item| item.item_id());
+        let Some(step) = self.pane_mut(pane_id).and_then(|pane| pane.step(back)) else {
             return;
         };
-        self.activate_in(pane_id, index, false, window, cx);
+        match step {
+            Step::Show(index) => self.activate_in(pane_id, index, false, window, cx),
+            Step::Reopen { saved, state } => {
+                let place = Place::Reopen {
+                    saved: saved.clone(),
+                    state: state.clone(),
+                };
+                if !self.reopen(pane_id, saved, state, window, cx)
+                    && let Some(pane) = self.pane_mut(pane_id)
+                {
+                    pane.undo_step(back, place, left);
+                }
+            }
+        }
+    }
+
+    /// Opens a preview that was replaced, as its kind reopens it, in the preview slot, and puts
+    /// the person back where they were in it. The place goes only to a tab this made: when the
+    /// kind opened a tab that was open already (the same table, kept in a tab of its own), that
+    /// tab is shown as it is; when it opened nothing (the type left the schema), the person
+    /// stays where they are and `false` says the place was not reached.
+    fn reopen(
+        &mut self,
+        pane_id: PaneId,
+        saved: SavedItem,
+        state: Option<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(open) = ItemKinds::opener(cx, &saved.kind) else {
+            return false;
+        };
+        let before: Vec<EntityId> = self.all_items().map(|item| item.item_id()).collect();
+        let shown = self.active_item().map(|item| item.item_id());
+        self.active_pane = pane_id;
+        self.reopening = true;
+        open(&saved.data, self, window, cx);
+        self.reopening = false;
+        let made = self
+            .all_items()
+            .find(|item| !before.contains(&item.item_id()));
+        if let Some(made) = made {
+            if let Some(state) = state {
+                made.restore_place(&state, window, cx);
+            }
+            return true;
+        }
+        let now = self.active_item().map(|item| item.item_id());
+        if now == shown {
+            self.show_toast(
+                ToastKind::Info,
+                "That place is gone, so Back stays here.",
+                cx,
+            );
+            return false;
+        }
+        true
     }
 
     /// Closes a tab of the active pane; one with unsaved work or a write in flight asks first.
@@ -4294,6 +4374,11 @@ impl Workspace {
                                     .color(if strong { Color::Default } else { Color::Muted })
                                     .when(preview, |label| label.italic())
                                     .single_line(),
+                            )
+                            // The place, only when it is not the window's (navigation.md, R4).
+                            .children(
+                                self.other_branch(item.as_ref(), cx)
+                                    .map(|branch| studio_ui::ds::tag(branch, cx)),
                             ),
                     )
                     .child(
@@ -4380,6 +4465,105 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The branch a tab is about when it is not the one the window reads: its chip, and the part
+    /// of its label in the tab list.
+    fn other_branch(&self, item: &dyn ItemHandle, cx: &App) -> Option<String> {
+        let window_branch = &self.session.as_ref()?.read(cx).branch;
+        item.branch(cx).filter(|branch| branch != window_branch)
+    }
+
+    /// A tab as the open-tabs list names it: its title, and the branch when it is another's.
+    fn tab_label(&self, item: &dyn ItemHandle, cx: &App) -> SharedString {
+        // One thing in several views has one title, so the list says which view each tab is.
+        let mut label = item.tab_title(cx).to_string();
+        if item.views(cx).len() > 1
+            && let Some(view) = item.view_kind(cx)
+        {
+            label = format!("{label} · {}", view.label());
+        }
+        if let Some(branch) = self.other_branch(item, cx) {
+            label = format!("{label} · {branch}");
+        }
+        label.into()
+    }
+
+    /// The list of a pane's open tabs, headed by how many there are, once the strip runs past
+    /// its width and some tabs are scrolled out of sight (navigation.md, R5).
+    fn render_tab_list(&self, pane_id: PaneId, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let pane = self.pane(pane_id)?;
+        let overflows = self
+            .tab_scrolls
+            .borrow()
+            .get(&pane_id)
+            .is_some_and(|scroll| scroll.max_offset().x > px(0.));
+        if !overflows {
+            return None;
+        }
+        let count = pane.items.len();
+        let workspace = cx.entity().downgrade();
+        let hairline = studio_ui::ds::surface::rule(cx);
+        Some(
+            h_flex()
+                .h_full()
+                .flex_none()
+                .px(px(studio_ui::ds::space::XS))
+                .items_center()
+                .border_b_1()
+                .border_l_1()
+                .border_color(hairline)
+                .debug_selector(move || format!("tab-list-{pane_id}"))
+                .child(
+                    PopoverMenu::new(SharedString::from(format!("tab-list-{pane_id}")))
+                        .anchor(gpui::Anchor::TopRight)
+                        .trigger(
+                            ButtonLike::new(SharedString::from(format!(
+                                "tab-list-button-{pane_id}"
+                            )))
+                            .child(
+                                h_flex()
+                                    .gap(px(studio_ui::ds::space::XS))
+                                    .items_center()
+                                    .child(studio_ui::ds::text::meta(count.to_string()))
+                                    .child(studio_ui::ds::icon::meta(IconName::ChevronDown)),
+                            )
+                            .tip(studio_ui::ds::tooltip(format!("{count} open tabs"))),
+                        )
+                        .menu(move |window, cx| {
+                            let workspace = workspace.clone();
+                            Some(ContextMenu::build(window, cx, move |mut menu, _, cx| {
+                                let Some(this) = workspace.upgrade() else {
+                                    return menu;
+                                };
+                                let this = this.read(cx);
+                                let Some(pane) = this.pane(pane_id) else {
+                                    return menu;
+                                };
+                                for (index, item) in pane.items.iter().enumerate() {
+                                    let id = item.item_id();
+                                    let workspace = workspace.clone();
+                                    menu = menu.item(ContextMenuItem::Entry(
+                                        ContextMenuEntry::new(this.tab_label(item.as_ref(), cx))
+                                            .toggleable(
+                                                ui::IconPosition::Start,
+                                                index == pane.active,
+                                            )
+                                            .handler(move |window, cx| {
+                                                workspace
+                                                    .update(cx, |workspace, cx| {
+                                                        workspace
+                                                            .activate_item_by_id(id, window, cx);
+                                                    })
+                                                    .ok();
+                                            }),
+                                    ));
+                                }
+                                menu
+                            }))
+                        }),
+                ),
+        )
+    }
+
     /// A pane's header strip, as Zed's tab bar starts: Back and Forward for this pane, then its
     /// tabs.
     fn render_pane_header(&self, pane_id: PaneId, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4433,6 +4617,7 @@ impl Workspace {
         .bg(header_bg)
         .child(nav)
         .child(self.render_tabs(pane_id, cx))
+        .children(self.render_tab_list(pane_id, cx))
         .children(
             (pane_id == self.active_pane && self.session.is_some())
                 .then(|| self.render_pane_buttons(pane_id, cx)),
@@ -6273,6 +6458,16 @@ impl Workspace {
             },
             Some(Box::new(TogglePinTab)),
             on(|w, pane, index, _, cx| w.toggle_pin(pane, index, cx)),
+        )
+        .separator()
+        .entry(
+            "Copy Link",
+            Some(Box::new(CopyLink)),
+            on(|w, pane, index, window, cx| {
+                // Copy Link links the tab in front, so the tab clicked is shown first.
+                w.activate_in(pane, index, true, window, cx);
+                window.dispatch_action(Box::new(CopyLink), cx);
+            }),
         )
         .separator()
         .entry(
@@ -8623,6 +8818,245 @@ mod tests {
                 .map(|pane| pane.items.len())
                 .collect();
             assert_eq!(tabs, [1, 1]);
+        });
+    }
+
+    /// A tab that saves itself and says where the person is in it (a row), as a table does.
+    struct Placed {
+        key: String,
+        row: u64,
+        focus_handle: FocusHandle,
+    }
+
+    impl EventEmitter<ItemEvent> for Placed {}
+
+    impl Focusable for Placed {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for Placed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    impl Item for Placed {
+        fn tab_title(&self, _: &App) -> SharedString {
+            self.key.clone().into()
+        }
+
+        fn dedupe_key(&self, _: &App) -> Option<SharedString> {
+            Some(self.key.clone().into())
+        }
+
+        fn serialize(&self, _: &App) -> Option<SavedItem> {
+            Some(SavedItem {
+                kind: "placed".into(),
+                data: serde_json::json!(self.key),
+            })
+        }
+
+        fn place_state(&self, _: &App) -> Option<serde_json::Value> {
+            Some(serde_json::json!({ "row": self.row }))
+        }
+
+        fn restore_place(
+            &mut self,
+            state: &serde_json::Value,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+            self.row = state["row"].as_u64().unwrap_or_default();
+        }
+    }
+
+    fn open_placed(
+        workspace: &mut Workspace,
+        key: &str,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<Entity<Placed>> {
+        workspace.open_item_with(key.to_owned(), preview, window, cx, |_, cx| Placed {
+            key: key.to_owned(),
+            row: 0,
+            focus_handle: cx.focus_handle(),
+        })
+    }
+
+    /// Back and Forward walk places, not tabs (navigation.md, R3): a preview that the next one
+    /// replaced comes back, with the row the person was on, and a walk of many hops stays in
+    /// one tab.
+    #[gpui::test]
+    fn back_reopens_a_replaced_preview_where_the_person_was(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+            register_item_kind(cx, "placed", |data, workspace, window, cx| {
+                open_placed(
+                    workspace,
+                    data.as_str().unwrap_or_default(),
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane;
+            let shown = |w: &Workspace, cx: &App| {
+                let pane = w.pane(w.active_pane).unwrap();
+                (
+                    pane.items.len(),
+                    pane.active_item()
+                        .map(|item| item.tab_title(cx).to_string()),
+                )
+            };
+            let a = open_placed(workspace, "a", true, window, cx).unwrap();
+            a.update(cx, |a, _| a.row = 7);
+            open_placed(workspace, "b", true, window, cx);
+            open_placed(workspace, "c", true, window, cx);
+            assert_eq!(
+                shown(workspace, cx),
+                (1, Some("c".into())),
+                "one tab, three hops"
+            );
+
+            workspace.navigate(pane, true, window, cx);
+            assert_eq!(
+                shown(workspace, cx),
+                (1, Some("b".into())),
+                "back reopens b"
+            );
+            workspace.navigate(pane, true, window, cx);
+            assert_eq!(shown(workspace, cx), (1, Some("a".into())));
+            let row = workspace
+                .active_item()
+                .and_then(|item| item.to_any().downcast::<Placed>().ok())
+                .map(|a| a.read(cx).row);
+            assert_eq!(row, Some(7), "on the row it was left on");
+            assert!(
+                !workspace.pane(pane).unwrap().can_step(true),
+                "nothing before a"
+            );
+
+            workspace.navigate(pane, false, window, cx);
+            workspace.navigate(pane, false, window, cx);
+            assert_eq!(shown(workspace, cx), (1, Some("c".into())), "forward to c");
+            assert!(!workspace.pane(pane).unwrap().can_step(false));
+
+            // A kept tab stays a tab: Back goes to it, and a preview opened beside it.
+            workspace.navigate(pane, true, window, cx);
+            let kept = open_placed(workspace, "b", false, window, cx).unwrap();
+            assert_eq!(shown(workspace, cx).1, Some("b".into()));
+            open_placed(workspace, "d", true, window, cx);
+            assert_eq!(
+                shown(workspace, cx),
+                (2, Some("d".into())),
+                "b is kept, d previews"
+            );
+            workspace.navigate(pane, true, window, cx);
+            assert_eq!(
+                workspace.active_item().map(|item| item.item_id()),
+                Some(kept.entity_id()),
+                "back to the tab that stayed"
+            );
+        });
+    }
+
+    static PLACE_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn register_placed_that_can_be_gone(cx: &mut App) {
+        register_item_kind(cx, "placed", |data, workspace, window, cx| {
+            if !PLACE_GONE.load(std::sync::atomic::Ordering::SeqCst) {
+                open_placed(
+                    workspace,
+                    data.as_str().unwrap_or_default(),
+                    false,
+                    window,
+                    cx,
+                );
+            }
+        });
+    }
+
+    /// A restored place goes only to the tab the reopen made. A kind that opens nothing (its
+    /// type left the schema) leaves the person where they are and the place on the trail; one
+    /// that shows a tab already open leaves that tab's own place alone.
+    #[gpui::test]
+    fn a_place_back_cannot_reach_stays_on_the_trail(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+            register_placed_that_can_be_gone(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane;
+            let a = open_placed(workspace, "a", true, window, cx).unwrap();
+            a.update(cx, |a, _| a.row = 7);
+            open_placed(workspace, "b", true, window, cx);
+            let (back, forward) = {
+                let p = workspace.pane(pane).unwrap();
+                (p.back.len(), p.forward.len())
+            };
+
+            PLACE_GONE.store(true, std::sync::atomic::Ordering::SeqCst);
+            workspace.navigate(pane, true, window, cx);
+            PLACE_GONE.store(false, std::sync::atomic::Ordering::SeqCst);
+            let p = workspace.pane(pane).unwrap();
+            assert_eq!(
+                workspace
+                    .active_item()
+                    .map(|item| item.tab_title(cx).to_string()),
+                Some("b".into()),
+                "it stays on b"
+            );
+            assert_eq!(
+                (p.back.len(), p.forward.len()),
+                (back, forward),
+                "the trail is as it was"
+            );
+
+            workspace.navigate(pane, true, window, cx);
+            let row = workspace
+                .active_item()
+                .and_then(|item| item.to_any().downcast::<Placed>().ok())
+                .map(|a| a.read(cx).row);
+            assert_eq!(row, Some(7), "once it opens, Back reaches it");
+        });
+    }
+
+    #[gpui::test]
+    fn back_leaves_the_place_of_a_tab_that_is_open_already(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+            register_placed_that_can_be_gone(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane;
+            let old = open_placed(workspace, "a", true, window, cx).unwrap();
+            old.update(cx, |a, _| a.row = 7);
+            open_placed(workspace, "b", true, window, cx);
+            // The same thing, kept in a tab of its own, on another row.
+            let live = open_placed(workspace, "a", false, window, cx).unwrap();
+            live.update(cx, |a, _| a.row = 3);
+            open_placed(workspace, "c", true, window, cx);
+            for _ in 0..4 {
+                workspace.navigate(pane, true, window, cx);
+            }
+            assert_eq!(live.read(cx).row, 3, "the open tab keeps its row");
+            let rows: Vec<u64> = workspace
+                .all_items()
+                .filter_map(|item| item.to_any().downcast::<Placed>().ok())
+                .map(|a| a.read(cx).row)
+                .collect();
+            assert!(!rows.contains(&7), "the old row went to no tab: {rows:?}");
         });
     }
 

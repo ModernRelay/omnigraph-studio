@@ -164,7 +164,7 @@ pub fn node_history_key(type_name: &str, id: &str) -> String {
 
 impl Item for NodeHistoryView {
     fn tab_title(&self, _cx: &App) -> SharedString {
-        format!("History · {}", self.label.as_deref().unwrap_or(&self.id)).into()
+        self.label.as_deref().unwrap_or(&self.id).to_owned().into()
     }
 
     fn tab_icon(&self, _cx: &App) -> Option<IconName> {
@@ -895,7 +895,7 @@ impl NodeHistoryView {
             window.dispatch_action(
                 Box::new(OpenCommit {
                     commit_id: commit.clone(),
-                    preview: event.click_count() < 2,
+                    preview: !studio_ui::ds::keeps_tab(event, cx),
                 }),
                 cx,
             )
@@ -2284,7 +2284,7 @@ mod tests {
         view.read_with(cx, |view, cx| {
             assert!(matches!(view.state, State::Failed(_)));
             assert_eq!(view.label, None, "the old credential's name is gone");
-            assert_eq!(Item::tab_title(view, cx).as_ref(), "History · ada");
+            assert_eq!(Item::tab_title(view, cx).as_ref(), "ada");
         });
     }
 

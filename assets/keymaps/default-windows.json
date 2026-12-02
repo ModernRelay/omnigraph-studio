@@ -547,6 +547,7 @@
   {
     "context": "CommandPalette > Editor",
     "bindings": {
+      "ctrl-enter": "menu::SecondaryConfirm",
       "tab": "studio_palette::AskAgent"
     }
   }

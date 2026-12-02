@@ -827,7 +827,15 @@ impl Item for QueryEditor {
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or_else(|| format!("Query {}", self.number)),
-                None => format!("Query {}", self.number),
+                // A scratch tab is called after the query it holds (navigation.md, R4).
+                None => match self
+                    .analysis
+                    .as_ref()
+                    .and_then(|analysis| analysis.first_name())
+                {
+                    Some(name) => name.to_owned(),
+                    None => format!("Query {}", self.number),
+                },
             },
         };
         match &self.at_commit {
@@ -847,6 +855,12 @@ impl Item for QueryEditor {
         let branch = &self.session.read(cx).branch;
         matches!(&self.output, Output::Rows(rows)
             if rows.newer && matches!(&rows.read_at, ReadAt::Branch(read) if read == branch))
+    }
+
+    /// A query is linked by its text, which the link only fills in and never runs.
+    fn link(&self, cx: &App) -> Option<studio_actions::Link> {
+        let text = self.editor.read(cx).text(cx);
+        (!text.trim().is_empty()).then_some(studio_actions::Link::Query { text })
     }
 
     fn tab_icon(&self, _cx: &App) -> Option<IconName> {
@@ -2114,7 +2128,16 @@ impl QueryEditor {
         let expected_before = self
             .current_query()
             .map(|(name, info)| (name.to_owned(), info.cloned()));
+        // A tab named for the query it holds is renamed as the text is.
+        let renamed = self
+            .analysis
+            .as_ref()
+            .and_then(|before| before.first_name())
+            != analysis.first_name();
         self.analysis = Some(analysis);
+        if renamed {
+            cx.emit(ItemEvent::UpdateTab);
+        }
         if chosen || !same_problems {
             self.redraw_problems(cx);
         }
@@ -5232,7 +5255,12 @@ impl QueryEditor {
                                     .meta("Click to see its changes"),
                             )
                             .on_click(move |event, window, cx| {
-                                open_write_commit(id.clone(), event.click_count() < 2, window, cx)
+                                open_write_commit(
+                                    id.clone(),
+                                    !studio_ui::ds::keeps_tab(event, cx),
+                                    window,
+                                    cx,
+                                )
                             })
                             .into_any_element(),
                     );

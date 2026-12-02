@@ -419,7 +419,11 @@ impl Item for HistoryView {
     }
 
     fn tab_title(&self, _cx: &App) -> SharedString {
-        format!("History · {}", self.branch).into()
+        "History".into()
+    }
+
+    fn branch(&self, _cx: &App) -> Option<String> {
+        Some(self.branch.clone())
     }
 
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
@@ -1664,7 +1668,7 @@ impl HistoryView {
                             // A click previews the commit's tab, with the commit as listed; a
                             // double click keeps it (spec 020).
                             if let Some(commit) = this.commits.get(ix) {
-                                let preview = event.click_count() < 2;
+                                let preview = !studio_ui::ds::keeps_tab(event, cx);
                                 open_listed(&this.session, commit, preview, window, cx);
                             }
                         }),

@@ -193,7 +193,7 @@ impl Render for RowNote {
                                     type_name: type_name.clone(),
                                     id: id.clone(),
                                     at_commit: at_commit.clone(),
-                                    preview: event.click_count() < 2,
+                                    preview: !studio_ui::ds::keeps_tab(event, cx),
                                 }),
                                 cx,
                             )
