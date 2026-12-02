@@ -44,6 +44,11 @@ Measured against Zed v1.23.2 (`crates/gpui/src/window.rs`, `view.rs`):
   this frame when the list asks for its rows. The other columns picked are empty boxes. Beside
   the sidebar and the inspector a grid is about half the window, and the window's width alone
   drew several columns past its edge in every row.
+- A table reads the relationships of the columns its rows draw, not of every column the
+  window's width picks. Beside the inspector the Person table's relationship columns are past
+  the grid's edge, and their reads, 12 as it opened, held all eight of the client's slots for
+  two round trips (`docs/perf/20261202-report.md`). A relationship column scrolled in from
+  further than one column away shows its counts one read later.
 - The type table and the query results pick their columns with `studio_ui::columns_in_view` and
   `studio_ui::grid_places`.
 - A grid cell's plain value is `studio_ui::CellText`, not a `Label`: the cell's box is fixed by
