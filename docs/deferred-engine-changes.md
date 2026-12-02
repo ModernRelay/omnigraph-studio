@@ -22,7 +22,7 @@ it goes through Omnigraph's own RFC process.
 | E17 | `omnigraph lsp` language server | 007 | `gq_language` calls `omnigraph-compiler` in-process |
 | E18 | Tree-sitter grammars and a Zed extension in the Omnigraph repository | E17 | Grammars in this repository under `grammars/` |
 | E19 | Publish `omnigraph-compiler` to crates.io again (stops at 0.8.0) | 001 | Git dependency on tag `v0.17.1` |
-| E20 | Delegated, branch-scoped credentials for agents, recorded in history beside the actor ([#978](https://github.com/ModernRelay/omnigraph/issues/978)) | 011, 013 | Agent commits are recorded under the person's actor, on a branch named `agent/<stamp>`; Studio's gateway keeps the agent's writes on that branch |
+| E20 | Delegated, branch-scoped credentials for agents, recorded in history beside the actor ([#978](https://github.com/ModernRelay/omnigraph/issues/978)) | 011, 013 | Studio's agent panel waited on it; the panel was removed on 2026-12-02 and nothing waits on it now |
 | E25 | One mutation that both adds and removes (lift rule D2 for one write) | 014 | A relationship replacement saves as two ordered commits, or through a branch and a merge |
 | E26 | Edge update (T16) | 014 | An unkeyed edge's properties save as delete and insert, with a new id |
 | E27 | Annotation-only schema changes (a display hint on an existing property) | 014 | Every String reads as markdown; a hint can go only on a new property or type |
@@ -68,18 +68,18 @@ Every server Studio supports serves these (checked against `v0.14.0`'s OpenAPI d
 | E15 | What the caller's credential may do on a graph and its branches (#1073) | `access` | 002 | Read for the window's branch when a graph opens or the branch changes and after a 403 or a new token, for a branch as its menu opens, and for a review's branch and target. An action it refuses (edits, inserts, deletes, Blob writes and saves on the branch; deleting and merging a branch) is disabled with what the credential lacks and not registered; the status bar's branch reads "read only", and the actor is in the connection chip's tooltip. Branch creation stays offered, judged only with the new name. A 403 is still a denial that keeps the draft |
 | E21 | A branch from a commit: `from_commit`, `from_commit_id`, `branch_start_refusal` (#1016) | `POST /branches` | 008, 009 | History's "New branch here…" opens the new-branch dialog at a published commit; a refusal reads its reason in words; the agent's gateway refuses one started at a commit |
 | E22 | The CLI reports a write refused at authentication, policy or the contract as not started (#981) | CLI | 013 | `AGENTS.md` says a Studio refusal wrote nothing |
-| E23 | `omnigraph version --json` with the HTTP contract (#987) | CLI | 013 | The agent's CLI is chosen by it |
+| E23 | `omnigraph version --json` with the HTTP contract (#987) | CLI | 013 | Studio's CLI is chosen by it |
 | E24 | Unix-socket transport (#988) | CLI | 013 | Not used |
 | R1 | Blob writes | `blobPut`, `blobClear` | 004 | Choose File, a file dropped from Finder, and Clear, each bound to the value read |
-| R2 | Unpublished commits: `as_commit` on writes and merges, publish, drop, `GET /commits?listing=unpublished` | `commitPublish`, `commitDrop` | 004, 008 | A commit a write answers with is a branch's head only when its `kind` is `published`; Studio writes none itself, and the agent's gateway forwards none |
-| — | `Omnigraph-If-Actor`: the actor a request expects its credential to resolve to (#1074) | every graph route | 013 | Studio's own requests do not send it; the agent's gateway passes the CLI's `--as` on |
+| R2 | Unpublished commits: `as_commit` on writes and merges, publish, drop, `GET /commits?listing=unpublished` | `commitPublish`, `commitDrop` | 004, 008 | A commit a write answers with is a branch's head only when its `kind` is `published`; Studio writes none itself |
+| — | `Omnigraph-If-Actor`: the actor a request expects its credential to resolve to (#1074) | every graph route | 013 | Studio's own requests do not send it |
 | — | A full-text call on an unindexed property is `T27`; a missing index part is a 409 `full_text_index_required` (#1066) | `POST /query` | 007, 031 | The query editor's check reports `T27`; the 409 is a generic failure. Node search (031) calls `search` only on properties that declare an index and leaves out one whose call fails |
 | — | Execution reports and explain pipelines: `ChangeOutput.executed`, `explain_version` 7 (#1099) | `POST /mutate`, `explain` | 007 | Explain trees without pipelines |
 
 Also served: unattached snapshots (`as unattached branch`; `CommitOutput.kind`,
 `GET /commits?listing=unattached`) and `ReadOutput.page` for a paged `branch diff` read. The CLI
 selects a backend with `--target` and reads an operator file of `targets` in its version-1 form
-(#1090, #1115, #1126). Studio's agent CLI follows it (spec 013), from `v0.14.0` on.
+(#1090, #1115, #1126). The CLI Studio drives follows it, from `v0.14.0` on.
 Since 2026-10-22 Studio reads no operator file for the
 person's servers: it takes them and their tokens from the CLI's own commands (`target list`,
 `target inspect`, `credentials status`, `credentials export`; spec 003).

@@ -112,7 +112,7 @@ pub struct Scene {
 }
 
 /// `scene` without the nodes hidden (`HideNodes`), nor what hangs off them: the chips
-/// whose chain of parents reaches a hidden node (spec 032, "Hide"). The walk's root is never
+/// whose chain of parents reaches a hidden node . The walk's root is never
 /// hidden.
 pub fn without(scene: Scene, hidden: &HashSet<NodeRef>) -> Scene {
     if hidden.is_empty() {

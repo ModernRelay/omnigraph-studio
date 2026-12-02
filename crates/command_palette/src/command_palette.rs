@@ -3,7 +3,7 @@
 //! or name in every type (spec 031), queries (open tabs, saved files and stored queries) and
 //! branches.
 //! Scope tabs narrow it (All ⌘1, Types ⌘2, Nodes ⌘3, Queries ⌘4, Branches ⌘5, Commands ⌘6);
-//! Tab hands the text to the agent. ⌘K opens All, ⌘P Nodes, ⌘⇧B Branches, and in an open
+//! ⌘K opens All, ⌘P Nodes, ⌘⇧B Branches, and in an open
 //! palette ⌘P and ⌘⇧B change the scope and keep the text; `?` opens the keyboard shortcuts
 //! available where the person is.
 //!
@@ -33,9 +33,8 @@ use graph_store::node_search::{MatchRank, NodeHit, TypeHits, hit_matches};
 use graph_store::scope::ReadScope;
 use graph_store::{EntityKind, GraphSession, Loadable, SessionEvent};
 use serde_json::Value;
-use studio_actions::agent::Ask;
 use studio_actions::graph::{OpenQueryFile, OpenSavedView, OpenStoredQuery, OpenType};
-use studio_actions::palette::{AskAgent, ShowScope};
+use studio_actions::palette::ShowScope;
 use studio_actions::workspace::{GoTo, ShowKeyBindings, SwitchBranch, ToggleCommandPalette};
 use studio_ui::ds::Tipped;
 use studio_ui::ds::{InsetEdge, KeyCaps, MenuRow, elevation, radii, size, space, surface};
@@ -418,7 +417,6 @@ fn command_icon(name: &str) -> IconName {
         "studio_review" => IconName::GitBranch,
         "studio_canvas" => IconName::Crosshair,
         "studio_ontology" => IconName::GitGraph,
-        "studio_agent" => IconName::ZedAssistant,
         "studio_tree" => IconName::ListTree,
         "studio_graph" => IconName::Blocks,
         name if name.starts_with("studio") => IconName::BoltOutlined,
@@ -1033,20 +1031,6 @@ impl CommandPalette {
         }
         cx.emit(DismissEvent);
         window.dispatch_action(action, cx);
-    }
-
-    /// Tab: the text goes to the agent as a question (spec 011's Ask).
-    fn ask_agent(&mut self, _: &AskAgent, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.query.read(cx).text(cx).trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        match &self.previous_focus {
-            Some(focus) => window.focus(focus, cx),
-            None => window.blur(cx),
-        }
-        cx.emit(DismissEvent);
-        window.dispatch_action(Box::new(Ask { text }), cx);
     }
 
     fn update_matches(&mut self, cx: &mut Context<Self>) {
@@ -1738,7 +1722,6 @@ impl Render for CommandPalette {
             .into_any_element()
         };
         let description = self.selected_description();
-        let typed = !self.query.read(cx).is_empty(cx);
         let focus = self.query.focus_handle(cx);
         // The scope tabs, as text tabs; each carries its ⌘ number in the tooltip.
         let tabs = self.mode.scope().map(|current| {
@@ -1767,18 +1750,14 @@ impl Render for CommandPalette {
             }
             h_flex().child(tabs)
         });
-        // The keys that work here, as caps on the tray: the list's, then Tab once there is
-        // text to hand the agent.
+        // The keys that work here, as caps on the tray: the list's,
         let hint = |action: &dyn Action, label: &'static str| {
             studio_ui::ds::key_hint(action, label, &focus, cx).raised()
         };
         let hints = studio_ui::ds::key_hints()
             .child(hint(&menu::SelectPrevious, "Navigate").and(&menu::SelectNext, &focus))
             .child(hint(&menu::Confirm, "Select"))
-            .child(hint(&menu::Cancel, "Close"))
-            .when(typed && self.mode != Mode::Keys, |hints| {
-                hints.child(hint(&AskAgent, "Ask"))
-            });
+            .child(hint(&menu::Cancel, "Close"));
         v_flex()
             .key_context("CommandPalette Picker")
             .on_action(cx.listener(Self::select_next))
@@ -1791,7 +1770,6 @@ impl Render for CommandPalette {
             .on_action(cx.listener(Self::show_scope))
             .on_action(cx.listener(Self::go_to))
             .on_action(cx.listener(Self::switch_branch))
-            .on_action(cx.listener(Self::ask_agent))
             // The reference palette, on Tower's corners: a grey tray holding white inset
             // panels, the search in one and each group of results in its own under its name,
             // the scope tabs between them, and the keys along the foot.

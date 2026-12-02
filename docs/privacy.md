@@ -82,11 +82,6 @@ user agent (`Omnigraph-Studio/<version>`).
 Without a key, no AI feature sends anything and, in versions after 0.4.10, Studio sends
 nothing to OpenRouter at all. Removing the key in Settings stops all of it.
 
-**The agent panel, with an agent you choose.** The agent panel runs the agent program you name
-in Settings, such as Claude Code or Codex, on your computer. What you write to it and what it
-reads from your graph go where that agent sends them: for those two, to the agent's provider,
-under your account with them. Studio runs no agent until you choose one.
-
 ## The builds that sent reports
 
 Three builds of Studio sent reports to us: version 0.4.5, released on 13 November 2026, and two

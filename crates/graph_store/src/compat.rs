@@ -41,11 +41,6 @@ pub const TESTED: &[&str] = &["0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1"];
 /// reports the protocols in [`CLI_PROTOCOLS`]).
 pub const CLI_FIRST_RELEASE: &str = "0.14.0";
 
-/// The first CLI release the agent panel drives: 0.14.0's CLI does not read the version-1
-/// operator configuration Studio writes for the agent's CLI (found by the compatibility job,
-/// 2026-12-02).
-pub const AGENT_CLI_FIRST_RELEASE: &str = "0.15.0";
-
 /// The protocols a CLI's `version --json` reports, with the one number of each Studio drives.
 /// Exact equality today; a set of numbers is stage 2.
 pub const CLI_PROTOCOLS: &[(&str, u64)] = &[("target", 2), ("credential", 2), ("access", 2)];
@@ -621,10 +616,9 @@ mod tests {
         assert!(TESTED.windows(2).all(|w| version(w[0]) < version(w[1])));
     }
 
-    /// The agent's CLI is the same as or newer than the CLI Studio drives for targets.
+    /// The CLI Studio drives for targets is no older than the oldest tested release.
     #[test]
-    fn the_agent_cli_is_no_older_than_the_targets_cli() {
-        assert!(version(AGENT_CLI_FIRST_RELEASE) >= version(CLI_FIRST_RELEASE));
+    fn the_targets_cli_is_no_older_than_the_oldest_release() {
         assert!(version(CLI_FIRST_RELEASE) >= oldest());
     }
 

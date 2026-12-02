@@ -41,9 +41,9 @@ Add tasks, contracts or data-model files only for large features.
 | 008 | [Branches, review and merge](008-branches-review-merge/plan.md) | built on 0.13 |
 | 009 | [History](009-history/plan.md) | built on 0.13 |
 | 010 | [Inspectors](010-inspectors/plan.md) | superseded: removed 2026-10-31 |
-| 011 | [Agent panel](011-agent-panel/plan.md) | implemented |
+| 011 | [Agent panel](011-agent-panel/plan.md) | removed 2026-12-02 |
 | 012 | [Omnigraph engine changes](012-omnigraph-engine-changes/plan.md) | deferred |
-| 013 | [The agent uses the Omnigraph CLI](013-agent-cli/plan.md) | implemented |
+| 013 | [The agent uses the Omnigraph CLI](013-agent-cli/plan.md) | removed 2026-12-02 |
 | 014 | [Node pages, editing in place, and long text](014-node-pages/plan.md) | part 1 built |
 | 015 | [One read model](015-read-model/plan.md) | draft |
 | 016 | [Studio as an OAuth client](016-oauth-client/plan.md) | draft |
@@ -62,7 +62,7 @@ Add tasks, contracts or data-model files only for large features.
 | 029 | [The first run](029-first-run/plan.md) | implemented |
 | 030 | [The read ledger](030-read-ledger/plan.md) | draft |
 | 031 | [Finding a node by what people call it](031-node-search/plan.md) | built 2026-11-16 |
-| 032 | [Agents drive Studio's window](032-ui-tools/plan.md) | steps 1 to 3 built: the window, the canvas and the tree |
+| 032 | [Agents drive Studio's window](032-ui-tools/plan.md) | removed 2026-12-02 |
 | 033 | [One way to show a change](033-diff-ux/plan.md) | built 2026-11-17 |
 | 034 | [Omnigraph 0.15](034-omnigraph-0.15/plan.md) | built 2026-11-18 |
 | 035 | [A gallery of a type's files](035-gallery/plan.md) | draft; step 1 built as a prototype |

@@ -127,13 +127,15 @@ impl OutcomeKind {
     }
 }
 
-/// A write [`GraphSession::external_write`] counts while it runs. It can travel to the task that
-/// sends it, off the main thread.
+/// A write [`GraphSession::external_write`] counts while it runs, to let a test decide when its
+/// outcome arrives.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use = "a write dropped without its outcome is recorded as unknown"]
 pub struct ExternalWrite {
     done: oneshot::Sender<OutcomeKind>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ExternalWrite {
     /// Records how the write ended.
     pub fn finish(self, outcome: OutcomeKind) {
@@ -423,7 +425,7 @@ struct DegreeAt {
 /// How many nodes' counts a session keeps.
 const DEGREE_COUNTS: usize = 16_384;
 
-/// How many writes' outcomes the activity log keeps: an agent can write thousands of times in
+/// How many writes' outcomes the activity log keeps: a script can write thousands of times in
 /// one session.
 const OUTCOMES: usize = 1_000;
 /// The most deleted branches remembered so a late save keeps no draft on them.
@@ -1335,15 +1337,8 @@ impl GraphSession {
         self.connection.read(cx).client().base_url().to_owned()
     }
 
-    /// The client the agent gateway forwards the agent CLI's own requests through, inside the
-    /// sandbox the gateway enforces. The one client a crate outside `graph_store` holds: the
-    /// CLI's reads are its own, not the session's.
-    pub fn gateway_client(&self, cx: &App) -> GraphClient {
-        self.client(cx)
-    }
-
     /// A node's name when the session already holds it, from a node-search index (spec 031),
-    /// without reading: an agent's answer names a tab by it (spec 032).
+    /// without reading: a tab is named by it before the node is read.
     pub fn known_label(&self, type_name: &str, id: &str) -> Option<String> {
         self.node_indexes.known_label(type_name, id)
     }
@@ -2082,7 +2077,7 @@ impl GraphSession {
     /// This graph's one key for what Studio saves of it: its server, by its CLI target's name
     /// and address as the session was made with them ([`crate::ServerEntry::saved_key`]), and
     /// its id, `<target>@<address>/<graph>` ([`studio_settings::overrides_key`]). Its settings
-    /// (spec 002), its tabs and drafts, its saved queries' folder and its agent conversations
+    /// (spec 002), its tabs and drafts, its saved queries' folder
     /// are filed under it. The same for the session's life: a rename meanwhile moves nothing.
     pub fn overrides_key(&self) -> String {
         studio_settings::overrides_key(&self.server_key, &self.graph_id)
@@ -2898,8 +2893,8 @@ impl GraphSession {
         self.read_access(branch, cx);
     }
 
-    /// The server refused the token a request of this graph carried (a read, a write, or the
-    /// agent's through its gateway; [`Unauthorized::TokenRefused`]): it may have lapsed, so the
+    /// The server refused the token a request of this graph carried (a read or a write;
+    /// [`Unauthorized::TokenRefused`]): it may have lapsed, so the
     /// connection asks its source again, once for the token held
     /// ([`Connection::request_refused`]). A 401 that refused no token (one that never arrived, as
     /// a proxy drops it) is not told here: the next token would fare no better.
@@ -4636,13 +4631,12 @@ impl GraphSession {
         )
     }
 
-    /// A write sent on the person's behalf outside this session's own calls, as the agent's
-    /// CLI writes through Studio's gateway (spec 013), from the moment it is sent: it counts
-    /// among the writes in flight until [`ExternalWrite::finish`] records its outcome with
-    /// Studio's own writes, and views of the branch learn of its commit. Dropped without an
-    /// outcome, as when Studio stops the write's task, it is recorded as unknown.
-    /// `moves_branches`, for a write that creates or deletes `branch`, reads the branch list
-    /// again once it went through.
+    /// For tests: a write in flight whose outcome the test chooses. It counts among the writes
+    /// in flight until [`ExternalWrite::finish`] records its outcome with the session's own
+    /// writes, and views of the branch learn of its commit. Dropped without an outcome, it is
+    /// recorded as unknown. `moves_branches`, for a write that creates or deletes `branch`,
+    /// reads the branch list again once it went through.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn external_write(
         &mut self,
         branch: String,
@@ -4709,7 +4703,7 @@ impl GraphSession {
     }
 
     /// What Studio wrote in commit `commit`, in its own words, when it made the commit this
-    /// session: one of its writes, or one it sent for the agent's CLI (spec 046, after #146).
+    /// session: one of its writes (spec 046, after #146).
     /// Omnigraph keeps no operation or message with a commit (E60), so another writer's commit
     /// has none.
     pub fn own_words(&self, commit: &str) -> Option<&str> {
@@ -5093,8 +5087,7 @@ fn outcome_kind<T>(
 }
 
 /// What a write never sent says of itself where its outcome is logged, a refusal in the
-/// constitution's sense (nothing was written): why, and that nothing was sent. The agent's
-/// gateway says the same of the requests it never sends.
+/// constitution's sense (nothing was written): why, and that nothing was sent.
 pub fn nothing_sent(why: &str) -> String {
     format!("{}, so nothing was sent.", studio_ui::clause(why))
 }
@@ -6060,7 +6053,7 @@ mod tests {
         };
         session.update(cx, |session, cx| {
             session
-                .external_write("agent/x".into(), "w".into(), false, cx)
+                .external_write("other/x".into(), "w".into(), false, cx)
                 .finish(committed("c2"));
         });
         cx.run_until_parked();
@@ -9603,7 +9596,7 @@ mod tests {
 
     /// What Studio saves of a graph is filed by its CLI target's name and address: a name the
     /// CLI gives another server is another key, so that server inherits none of the first one's
-    /// settings, tabs, saved queries or conversations. A target renamed while its graph is open
+    /// settings, tabs or saved queries. A target renamed while its graph is open
     /// keeps the open graph's key, settings included, so nothing moves under the session; the
     /// graph opened again under the new name starts with nothing saved. Before, the key was the
     /// target's name alone, read again at each call: a rename moved it all to an empty key in
@@ -9805,7 +9798,7 @@ mod tests {
         served.lock().unwrap().commit("c2", Vec::new());
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "Agent write".into(), false, cx)
+                .external_write("main".into(), "Write".into(), false, cx)
                 .finish(OutcomeKind::Committed {
                     commit: Some("c2".into()),
                 });

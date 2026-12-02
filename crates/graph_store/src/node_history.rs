@@ -318,12 +318,6 @@ impl NodeHistoryEntry {
     pub fn is_merge(&self) -> bool {
         self.merged_parent.is_some()
     }
-
-    /// The commit was made on an agent's branch (`agent/<stamp>`, spec 013): the agent's own
-    /// credential is not recorded yet (E20), so the branch is what says so.
-    pub fn by_agent(&self) -> bool {
-        self.branch.starts_with("agent/")
-    }
 }
 
 /// Where an older window of a node's history goes on.
