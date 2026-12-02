@@ -36,6 +36,7 @@ fn refusal_text(action: AccessAction, scope: &AccessScope) -> String {
         AccessAction::CommitPublish => format!("publish commits on {branch}"),
         AccessAction::CommitDrop => format!("drop commits on {branch}"),
         AccessAction::InvokeQuery => format!("run stored queries on {branch}"),
+        AccessAction::Maintain => "maintain the graph".to_owned(),
         AccessAction::Other => format!("do this on {branch}"),
     };
     format!("Your credential may not {lacks}")
