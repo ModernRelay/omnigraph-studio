@@ -274,9 +274,11 @@ nothing in step 1; ↵ opens a Blob tab, which writes as spec 004 says.
 ### Reading the files
 
 - Reads start once scrolling has paused for 120 ms: first the tiles shown, in row order, then
-  the rows measured ahead; at most four tiles at once (`gallery::READS_AT_ONCE`), which leaves
-  the connection's other four slots to pages, counts and the inspector. A shape landing that
-  places tiles asks for what the view wants next at once.
+  the rows measured ahead; at most six tiles at once (`gallery::READS_AT_ONCE`, three quarters
+  of the connection's eight slots), which leaves two for pages, counts and the inspector. A
+  tile takes two or three round trips, so on a slow link this number sets how fast a screen
+  fills (measured, docs/perf/20261201-gallery-report.md). A shape landing that places tiles
+  asks for what the view wants next at once.
 - Each tile: its `HEAD` at the commit (shared with the table's cells and the peek); then its
   first 64 KiB (`FIRST_READ`), which judges its kind, gives an image's size and holds a text's
   first lines; then, for a tile shown, an image, an SVG or a PDF up to 8 MiB whose header fits
@@ -285,12 +287,21 @@ nothing in step 1; ↵ opens a Blob tab, which writes as spec 004 says.
   at once. Nothing else is read for a tile.
 - The bytes are decoded and scaled off the main thread to at most 480 px on the long side
   (`THUMB_EDGE`, twice the large tile), then dropped: a tile keeps only its preview, and a
-  text's first lines.
+  text's first lines. Decoding is bounded by pixels, not tiles: a tile takes its image's pixels
+  from a budget of 64 million (`tile::DECODE_PIXELS_AT_ONCE`, `PixelBudget`; about 450 MB at the
+  peak, since a decode holds about seven bytes a pixel) before it decodes and gives them back
+  after, waiting its turn, first come first served, when they do not fit; a read dropped while
+  it waits gives up its place. One 40-megapixel image and a 24-megapixel one are the most at
+  once, however many tiles are being read.
 - A read for a tile the view no longer wants (scrolled away) is dropped (its request stops)
   and asked again when it is.
 - The previews and kept first bytes are capped at 64 MiB together (`PREVIEWS_HELD`, about
-  seventy previews at the cap's 480 px); past it, those farthest from the span shown are freed
-  (`ShownImage::release`), rows not placed first, and read again if they come back. The tiles
+  seventy previews at the cap's 480 px); past it, those undrawn the longest are freed
+  (`ShownImage::release`), rows measured ahead and never drawn first, and read again if they
+  come back. Eviction looks only at the tiles that hold bytes (`holders`, each stamped with the
+  last frame that drew it among those in view), so it costs what is held, never what was read:
+  it was a map of every row read, built on each landing past the cap (6.7 s for 200 landings
+  at 100,000 rows, in a debug build). The tiles
   shown keep theirs even past the cap, so a screen that alone holds more is never read again
   and again. Every shape is kept, at a few bytes a row. Closing the tab or reading again frees
   them all.
@@ -405,6 +416,7 @@ table's hundreds of cells.
 | Date | Claim | Check | Result |
 |---|---|---|---|
 | 2026-12-01 | Rows without a file do not lead; the scope switches them in, in the set's order; keys and picks pass over rows left out | `masonry::tests::a_skipped_row_takes_no_room_and_keeps_the_order`, `tile::tests::a_cell_is_a_picture_a_file_or_nothing_and_the_scope_places_it`, `gallery::tests` `rows_without_a_file_do_not_lead_the_gallery` (8 empty rows lead 14: the first tile is row 8, Home and End, ⌘A picks 6 of 14, the cursor with no tile goes to the first), `a_tile_is_as_tall_as_its_files_shape`, `a_set_with_no_file_says_so`; offscreen snapshots at 1440 × 900 and 480 × 900 of a 300-note graph whose first ten rows hold no file, before and after | Pass; the first screen was ten empty tiles, now a picture, compact files and pictures of their own shapes |
+| 2026-12-02 | The gallery at 10,000, 100,000 and 1,000,000 rows, with large, broken and many-megapixel files, a long run of rows without a file, and a 150 and 700 ms link | `script/measure-gallery` against `script/gallery-server`, main and #188 before and after, `release-fast`, through `script/latency-proxy.py --log`; the tables, the machine and the builds' checksums are in docs/perf/20261201-gallery-report.md | Smooth (3 to 7 ms p99 a frame, at most one frame in 2,500 over 16.7 ms), previews held at the 64 MiB cap at every size, memory not growing with rows; found and fixed: eviction and page cost that scaled with the rows read, a decode with no bound, four reads at once (six now); rows without a file cost one `HEAD` each (23 s for the 200-row cap at 700 ms: E56); no Blob over 24 MiB can be stored by this server |
 | 2026-12-01 | Review of #188: the default scope reads to a cap, and the cursor and picks are always on tiles | `gallery::tests` `a_long_run_of_rows_without_a_file_is_read_to_a_cap_with_an_exit` (3,000 notes without a file, 40 settles: 3,000 rows and 3,000 `HEAD`s before the fix, a run of about 200 after; Read on allows one more run; the exit is drawn; scope All is never stalled), `the_cursor_and_picks_are_always_on_tiles`, `opened_at_a_row_without_a_file_the_cursor_goes_to_the_nearest_tile`; `masonry::tests::a_skipped_row_takes_no_room_and_keeps_the_order` (`skip_run`, `next_shown`, `prev_shown`) | Pass; the cursor tests failed before the fix (`cursor=Some(0)` on a row with no tile) |
 | 2026-11-19 | Cursor Bugbot's and Devin Review's findings on #144 | Each checked against the code; a test for each real one, run against the code before the fix (with only `retry_page` stubbed as the old Retry and `absent` empty) and after: `an_empty_page_that_is_not_the_last_reads_on`, `a_listed_batch_of_rows_gone_reads_the_next`, `retry_reads_the_listed_batch_that_failed`, `a_commit_before_a_property_was_added_reads_the_rest`, `the_cursor_opens_on_its_row_past_the_first_page`, `the_cursor_opens_on_a_removed_row_once_it_is_placed`, `a_resize_reads_the_tiles_it_brings_into_view`, `a_listed_gallery_on_a_branch_marks_its_rows` | All eight failed before and pass after. A decoded preview dropped with its cancelled read is no leak: never drawn, it holds no texture and no asset (`a_preview_never_drawn_holds_nothing_of_gpuis`, GPUI `Image::is_asset_cached`) |
 | 2026-11-19 | A placed tile never moves, and the columns are placed in row order into the shortest | `masonry::tests` `a_placed_tile_keeps_its_place_when_later_shapes_arrive` (row 3's shape unknown: three placed, none after; once known, the first three where they were, the same as placing all at once), `rows_go_into_the_shortest_column_in_their_order`, `the_tiles_meeting_a_span_are_found_in_each_column`; `gallery::tests` `a_placed_tile_keeps_its_place_when_later_shapes_arrive` (the fake server holding n003's bytes: three placed while later shapes land and wait, a band under the columns; let go, all eight placed and the first three unmoved) | Pass |
