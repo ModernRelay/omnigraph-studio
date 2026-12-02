@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Measure Studio's gallery against a gallery stress graph (script/gallery-server), one scenario
+a type, through script/latency-proxy.py, which counts what goes over the wire.
+
+    script/gallery-server &                                      # in another shell
+    script/measure-gallery --snapshot target/release-fast/examples/snapshot \\
+        --label branch --out branch.json Photo Sparse Docs Broken Extreme Big
+    script/measure-gallery --compare main.json branch.json       # side by side
+
+Per type it opens the table (so the table's own reads are not the gallery's), marks the proxy's
+log, opens the gallery and times it (`fill:` in the snapshot tool): the first tile placed, the
+first image held, the first screen filled, and settled with no read out. It then measures
+resident memory, an idle second, a fling of `--fling` frames down the columns (every frame a
+scroll, a draw, and what landed meanwhile: the snapshot tool's `measure:...,live,onward`), the
+scope switch (key W) in the middle of it, the way back up, memory and idle CPU again, and a
+resize. From the proxy's log it reports requests, HEADs, range reads, bytes, the most in flight,
+answers written to a client that had gone (reads Studio dropped) and repeats of one range.
+
+Needs a build of the snapshot example, preferably `--profile release-fast`: debug frame times
+say nothing. Compare numbers only between runs made in one session.
+"""
+import argparse, collections, json, os, re, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def start_proxy(upstream, delay, rate, log):
+    cmd = [sys.executable, os.path.join(HERE, "latency-proxy.py"), upstream, "--delay-ms", str(delay), "--log", log]
+    if rate:
+        cmd += ["--rate-mb", str(rate)]
+    proxy = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+    return proxy, proxy.stdout.readline().strip()
+
+
+def steps_for(kind, url, fling, extra):
+    t = kind
+    s = [
+        f'studio_graph::OpenType={{"type_name":"{t}"}}',
+        "wait:1500",
+        f"run:curl -s -o /dev/null {url}/__mark_gallery",
+        "rss:table",
+        "fill:open|studio_graph::OpenAsGallery",
+        "gallery:filled",
+        "rss:filled",
+        "idle:2000",
+    ]
+    s += extra
+    s += [
+        f"measure:{fling},scroll=-400,live,onward",
+        "gallery:flung",
+        "rss:flung",
+        "idle:2000",
+        "key:w",
+        "measure:40,live",
+        "gallery:toggled",
+        "key:w",
+        "measure:40,live",
+        f"measure:{fling},scroll=400,live,onward",
+        "gallery:back",
+        "rss:back",
+        "idle:2000",
+        "resize:700x800",
+        "resize:1440x900",
+        "rss:end",
+    ]
+    return s
+
+
+KV = re.compile(r"(\w+): ([\w.\-]+)")
+
+
+def parse(stderr):
+    out = {"measure": []}
+    for line in stderr.splitlines():
+        if m := re.match(r"fill (\w+): first tile (\S+ ?m?s?|-), first image (.+?), first screen (.+?) \((.*?)\), settled (.+?) \| (\d+) frames, slowest (.+)", line):
+            out["fill"] = {"first_tile": m[2], "first_image": m[3], "first_screen": m[4], "why": m[5], "settled": m[6], "frames": int(m[7]), "slowest": m[8]}
+        elif m := re.match(r"rss (\w+): resident (\d+) kB, peak (\d+) kB", line):
+            out.setdefault("rss", {})[m[1]] = {"resident_mb": int(m[2]) // 1024, "peak_mb": int(m[3]) // 1024}
+        elif m := re.match(r"gallery (\w[\w-]*): GalleryStats \{(.*)\}", line):
+            out.setdefault("gallery", {})[m[1]] = {k: (float(v) if "." in v else (v == "true" if v in ("true", "false") else int(v))) for k, v in KV.findall(m[2])}
+        elif m := re.match(r"idle (\d+) ms: cpu (.+?) = ([\d.]+)% of one core", line):
+            out.setdefault("idle", []).append(float(m[3]))
+        elif m := re.match(r"measure(?: \((\w+)\))?: frames over 16.7 ms: (\d+) of (\d+), over 33 ms: (\d+), over 100 ms: (\d+)", line):
+            out["measure"].append({"kind": m[1] or "", "over16": int(m[2]), "frames": int(m[3]), "over33": int(m[4]), "over100": int(m[5])})
+        elif m := re.match(r"measure(?: \((\w+)\))?: (\d+) frames, median (\S+), p90 (\S+), p95 (\S+), p99 (\S+), max (\S+)", line):
+            if out["measure"]:
+                out["measure"][-1].update({"median": m[3], "p95": m[5], "p99": m[6], "max": m[7]})
+        elif m := re.match(r"resize (\S+): frames (.*)", line):
+            out.setdefault("resize", {})[m[1]] = m[2]
+    return out
+
+
+def wire(log_path):
+    """The gallery's requests: those after the mark."""
+    with open(log_path) as log:
+        rows = [json.loads(line) for line in log if line.strip()]
+    mark = next((i for i, r in enumerate(rows) if r["path"].startswith("/__mark_gallery")), None)
+    rows = rows[mark + 1:] if mark is not None else rows
+    blobs = [r for r in rows if "/blob?" in r["path"]]
+    seen = collections.Counter((r["method"], r["path"], r["range"]) for r in blobs)
+    return {
+        "requests": len(rows),
+        "heads": sum(r["method"] == "HEAD" for r in blobs),
+        "range_reads": sum(r["method"] == "GET" for r in blobs),
+        "bytes_mb": round(sum(r["bytes"] for r in rows) / 1048576, 2),
+        "blob_bytes_mb": round(sum(r["bytes"] for r in blobs) / 1048576, 2),
+        "peak_inflight": max((r["inflight"] for r in rows), default=0),
+        "peak_blob_inflight": max((r["inflight"] for r in blobs), default=0),
+        "dropped_by_client": sum(r["client_gone"] for r in rows),
+        "repeats": sum(n - 1 for n in seen.values() if n > 1),
+        "cells": len({r["path"] for r in blobs}),
+    }
+
+
+def run(args, kind):
+    log = tempfile.mktemp(suffix=".log")
+    proxy, url = start_proxy(args.server, args.delay_ms, args.rate_mb, log)
+    env = dict(os.environ, OMNIGRAPH_STUDIO_SERVER=url, OMNIGRAPH_STUDIO_TOKEN="dev-token",
+               OMNIGRAPH_STUDIO_GRAPH="gallery", OMNIGRAPH_HOME=tempfile.mkdtemp(), SNAPSHOT_WAIT_MS="500",
+               SNAPSHOT_SIZE="1440x900", FILL_CAP_S=str(args.cap))
+    cmd = [args.snapshot, os.path.join(tempfile.mkdtemp(), "out.png")] + steps_for(kind, url, args.fling, args.extra)
+    began = time.time()
+    done = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.timeout)
+    proxy.terminate()
+    result = parse(done.stderr)
+    if done.returncode:
+        result["error"] = done.stderr[-600:]
+    result["wire"] = wire(log) if os.path.exists(log) else {}
+    result["seconds"] = round(time.time() - began, 1)
+    return result
+
+
+def table(label, results):
+    cols = [
+        ("first tile", lambda r: r["fill"]["first_tile"]), ("first screen", lambda r: r["fill"]["first_screen"]),
+        ("settled", lambda r: r["fill"]["settled"]), ("HEAD", lambda r: r["wire"]["heads"]),
+        ("range", lambda r: r["wire"]["range_reads"]), ("MB", lambda r: r["wire"]["bytes_mb"]),
+        ("in flight", lambda r: r["wire"]["peak_blob_inflight"]),
+        ("RSS MB (filled)", lambda r: r["rss"]["filled"]["resident_mb"]),
+        ("peak RSS MB", lambda r: r["rss"]["end"]["peak_mb"]), ("RSS back", lambda r: r["rss"]["back"]["resident_mb"]),
+        ("held MB (peak)", lambda r: round(r["gallery"]["flung"]["peak_held"] / 1048576, 1)),
+        ("fling >16.7ms", lambda r: f'{r["measure"][0]["over16"]}/{r["measure"][0]["frames"]}'),
+        ("fling p99", lambda r: r["measure"][0].get("p99", "?")), ("idle %", lambda r: r["idle"][0]),
+    ]
+    lines = [f"### {label}", "", "| type | " + " | ".join(c[0] for c in cols) + " |", "|---|" + "---|" * len(cols)]
+    for kind, r in results.items():
+        cells = []
+        for _, get in cols:
+            try:
+                cells.append(str(get(r)))
+            except Exception:
+                cells.append("?")
+        lines.append(f"| {kind} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("types", nargs="*", help="node types of the gallery graph")
+    ap.add_argument("--snapshot", help="the snapshot example's binary")
+    ap.add_argument("--server", default="http://127.0.0.1:8790")
+    ap.add_argument("--label", default="run")
+    ap.add_argument("--out", help="write the results as JSON")
+    ap.add_argument("--delay-ms", type=int, default=0, help="latency the proxy adds to each request")
+    ap.add_argument("--rate-mb", type=float, default=0, help="MB/s each answer is limited to")
+    ap.add_argument("--fling", type=int, default=300, help="frames of the fling")
+    ap.add_argument("--cap", type=int, default=90, help="seconds the first screen may take")
+    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--extra", nargs="*", default=[], help="snapshot steps after the first screen")
+    ap.add_argument("--compare", nargs=2, metavar=("A", "B"))
+    args = ap.parse_args()
+    if args.compare:
+        for path in args.compare:
+            data = json.load(open(path))
+            print(table(data["label"], data["results"]), "\n")
+        return
+    if not args.snapshot or not args.types:
+        ap.error("--snapshot and at least one type")
+    results = {}
+    for kind in args.types:
+        results[kind] = run(args, kind)
+        print(f"{kind}: {results[kind]['seconds']} s" + (" ERROR " + results[kind]["error"] if "error" in results[kind] else ""), file=sys.stderr)
+    data = {"label": args.label, "delay_ms": args.delay_ms, "results": results}
+    if args.out:
+        json.dump(data, open(args.out, "w"), indent=1)
+    print(table(args.label, results))
+
+
+if __name__ == "__main__":
+    main()
