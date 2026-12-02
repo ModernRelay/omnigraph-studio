@@ -200,10 +200,10 @@ first of equal ones), `space::LG` apart (`masonry::Masonry`).
 | SVG up to 8 MiB | the drawing, as GPUI draws an SVG | "SVG · 1.1 KB" |
 | PDF up to 8 MiB | its first page on macOS; elsewhere the document icon | "PDF · 766 B" |
 | A larger image or PDF | the kind's icon | "JPEG · 14 MB · open to see it" |
-| Text | its first lines, in the code face | "Text · 122 B" |
-| Other bytes | the file icon and "Bytes" | "Bytes · 1 KB" |
-| An empty value | "Empty" | "0 B" |
-| Null | a dash in the disabled colour | "No attachment" in the disabled colour |
+| Text | a compact tile with its first lines, in the code face | "Text · 122 B" |
+| Other bytes | a compact tile with the file icon | "Bytes · 1 KB" |
+| An empty value | not placed by default; a compact tile, "Empty", in scope All | "0 B" |
+| Null | not placed by default; a compact tile, a dash in the disabled colour, in scope All | "No attachment" in the disabled colour |
 | An external reference | the link icon and its host; the URI in the tooltip, never fetched | "External · s3 host" |
 | A read that failed | the warning icon | "Could not read"; the reason in the tooltip |
 
@@ -230,6 +230,13 @@ Key context `Gallery`; every key is an action in `studio_gallery` unless named:
 | = and − | `LargerTiles`, `SmallerTiles` | the tile size |
 | ⌘R | `Refresh` | reads the set again: from the head, or at the held commit |
 
+The cursor is always on a tile, or on none (`TypeGallery::settle_cursor`, the one owner, run
+whenever rows are placed): it opens on the first tile, never a row that has none; a scope that
+leaves its row out moves it to the nearest tile after it, else before it (the same for a gallery
+opened at a table row that has no file); the picks of rows the scope leaves out are dropped. So
+the inspector, ↵, ⌘↵ and ⌘C act on what the gallery shows. At a width where only two columns fit,
+Medium and Large tiles give the same layout, so `=` changes nothing there.
+
 A click puts the cursor on a tile; a second click opens it, as ↵; ⌘-click picks it; ⇧-click
 picks from the last tile picked to it. The view strip's Tree holds the picked rows, or the set;
 Canvas walks from the cursor's row; Table returns to the table, which stayed.
@@ -252,6 +259,13 @@ nothing in step 1; ↵ opens a Blob tab, which writes as spec 004 says.
   before it is measured and placed, and the columns scroll to it. A listed set on a branch reads
   the branch's diff too, marking its tiles and showing the listed rows the branch removed; read
   whole, it counts the rows it shows.
+- **A cap on rows without a tile.** In the default scope a skipped row takes no room, so the
+  columns would not fill and the gallery would measure (one `HEAD` a row) and page to the end of
+  a type whose rows hold few files. It measures at most one page of rows in a row with no tile
+  (`gallery::LOOK_RUN`, 200), then stops and says so in a band across the columns' end: "No file
+  in the last 200 rows · Read on · Show rows without a file". Read on allows one more run
+  (`TypeGallery::look_on`); the other exit places every row (scope All, which skips none and so
+  never stops). A tile placed ends a run. E56 (a Blob's presence in GQ) would remove the cost.
 - The columns are one scroll area whose content is as tall as the tallest column (and the band);
   each frame lays out only the tiles that meet the view and half a screen either side, found by
   a search in each column (`Masonry::meeting`), so a frame costs what it shows, not what is
@@ -260,9 +274,11 @@ nothing in step 1; ↵ opens a Blob tab, which writes as spec 004 says.
 ### Reading the files
 
 - Reads start once scrolling has paused for 120 ms: first the tiles shown, in row order, then
-  the rows measured ahead; at most four tiles at once (`gallery::READS_AT_ONCE`), which leaves
-  the connection's other four slots to pages, counts and the inspector. A shape landing that
-  places tiles asks for what the view wants next at once.
+  the rows measured ahead; at most six tiles at once (`gallery::READS_AT_ONCE`, three quarters
+  of the connection's eight slots), which leaves two for pages, counts and the inspector. A
+  tile takes two or three round trips, so on a slow link this number sets how fast a screen
+  fills (measured, docs/perf/20261201-gallery-report.md). A shape landing that places tiles
+  asks for what the view wants next at once.
 - Each tile: its `HEAD` at the commit (shared with the table's cells and the peek); then its
   first 64 KiB (`FIRST_READ`), which judges its kind, gives an image's size and holds a text's
   first lines; then, for a tile shown, an image, an SVG or a PDF up to 8 MiB whose header fits
@@ -271,12 +287,21 @@ nothing in step 1; ↵ opens a Blob tab, which writes as spec 004 says.
   at once. Nothing else is read for a tile.
 - The bytes are decoded and scaled off the main thread to at most 480 px on the long side
   (`THUMB_EDGE`, twice the large tile), then dropped: a tile keeps only its preview, and a
-  text's first lines.
+  text's first lines. Decoding is bounded by pixels, not tiles: a tile takes its image's pixels
+  from a budget of 64 million (`tile::DECODE_PIXELS_AT_ONCE`, `PixelBudget`; about 450 MB at the
+  peak, since a decode holds about seven bytes a pixel) before it decodes and gives them back
+  after, waiting its turn, first come first served, when they do not fit; a read dropped while
+  it waits gives up its place. One 40-megapixel image and a 24-megapixel one are the most at
+  once, however many tiles are being read.
 - A read for a tile the view no longer wants (scrolled away) is dropped (its request stops)
   and asked again when it is.
 - The previews and kept first bytes are capped at 64 MiB together (`PREVIEWS_HELD`, about
-  seventy previews at the cap's 480 px); past it, those farthest from the span shown are freed
-  (`ShownImage::release`), rows not placed first, and read again if they come back. The tiles
+  seventy previews at the cap's 480 px); past it, those undrawn the longest are freed
+  (`ShownImage::release`), rows measured ahead and never drawn first, and read again if they
+  come back. Eviction looks only at the tiles that hold bytes (`holders`, each stamped with the
+  last frame that drew it among those in view), so it costs what is held, never what was read:
+  it was a map of every row read, built on each landing past the cap (6.7 s for 200 landings
+  at 100,000 rows, in a debug build). The tiles
   shown keep theirs even past the cap, so a screen that alone holds more is never read again
   and again. Every shape is kept, at a few bytes a row. Closing the tab or reading again frees
   them all.
@@ -338,6 +363,9 @@ table's hundreds of cells.
 | Decision | Rejected alternatives | Why |
 |---|---|---|
 | A masonry: columns of one width, tiles as tall as their files' shapes, placed in row order into the shortest column (since 2026-11-19) | A uniform grid of square tiles (built first, 2026-11-18); justified rows | Ragnor, 2026-11-19: "more Pinterest style". The grid was chosen because placing by shape seemed to need a read per row before layout and to move tiles as shapes landed. Neither holds: the shape is in the first 64 KiB that every tile reads anyway, so measuring adds no request, only reads it a screen early; and placing strictly in row order, each tile only once every row before it is placed, never moves a placed tile (constitution V; `a_placed_tile_keeps_its_place_when_later_shapes_arrive`). Kinds without a shape take one each, so nothing waits on them. Justified rows would make a late shape move the tiles beside it, or hold a whole line back for its slowest file |
+| Scope (2026-12-01): a tile is placed only for a row with something to show (a picture or a file); the rows without are a count in the toolbar ("28 without a file", key `W`) that switches them into the columns as compact tiles | Leading with the pictures (reorders the set, so paging and the table's sort disagree); the whole set with empty tiles first (built until 2026-12-01: a type whose first rows have no file opened on a wall of dashes) | Rows keep the set's order in both scopes, so paging, the cursor's row and the sort mean the same as in the table. One rule says what a cell has to show (`tile::Class`: Picture, File, Absent) and one table says which classes a scope places (`tile::Scope::shows`) |
+| A file that is not a picture is a compact tile, one short shape for every kind (`shape::COMPACT`) | A letter page for a PDF, a square for text, 4 : 3 for bytes (as built before) | A page-high icon among pictures made a wall of grey; a typed band keeps the pictures leading. A PDF stays a page where its first page is drawn (macOS) |
+| Two columns as the least, once two small tiles fit | One column as wide as the window | A masonry of one column is a list of enormous tiles at narrow widths |
 | Left and right go to the next column's tile whose middle is nearest | The next tile in row order; the tile at the same top | In columns of different heights a row's neighbour in order is anywhere on screen; the same top rarely exists. The nearest middle is where the eye goes |
 | Rows waiting show as a band at the columns' end | A placeholder tile at a guessed shape | A guess resizes when the shape lands, which moves everything under it |
 | A tab of its own, opened from the view strip | A toggle that swaps the table's grid for tiles | Constitution XIII: it has reads (every tile's file) and a selection of its own. The table's 19,600 lines stay untouched |
@@ -350,10 +378,8 @@ table's hundreds of cells.
 
 ## Open questions
 
-1. Should rows without a file be hidden? They are short bands now. Without E56 a gallery of a
-   large type where few rows have a file pages through them; leaving them out of the columns
-   is possible (their `HEAD` is read before they are placed anyway) but makes the set's count
-   and the gallery's disagree.
+1. ~~Should rows without a file be hidden?~~ Decided 2026-12-01: yes, by default, in the set's
+   order (Decisions, "Scope"). The cost of a long run of them is capped, not open: see "Paging".
 2. Which properties should a caption show beyond the name? An enum such as `kind` or `outcome`
    as a tag would help the cookbooks' types; a Caption menu, or the table's first visible
    columns?
@@ -389,6 +415,9 @@ table's hundreds of cells.
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
+| 2026-12-01 | Rows without a file do not lead; the scope switches them in, in the set's order; keys and picks pass over rows left out | `masonry::tests::a_skipped_row_takes_no_room_and_keeps_the_order`, `tile::tests::a_cell_is_a_picture_a_file_or_nothing_and_the_scope_places_it`, `gallery::tests` `rows_without_a_file_do_not_lead_the_gallery` (8 empty rows lead 14: the first tile is row 8, Home and End, ⌘A picks 6 of 14, the cursor with no tile goes to the first), `a_tile_is_as_tall_as_its_files_shape`, `a_set_with_no_file_says_so`; offscreen snapshots at 1440 × 900 and 480 × 900 of a 300-note graph whose first ten rows hold no file, before and after | Pass; the first screen was ten empty tiles, now a picture, compact files and pictures of their own shapes |
+| 2026-12-02 | The gallery at 10,000, 100,000 and 1,000,000 rows, with large, broken and many-megapixel files, a long run of rows without a file, and a 150 and 700 ms link | `script/measure-gallery` against `script/gallery-server`, main and #188 before and after, `release-fast`, through `script/latency-proxy.py --log`; the tables, the machine and the builds' checksums are in docs/perf/20261201-gallery-report.md | Smooth (3 to 7 ms p99 a frame, at most one frame in 2,500 over 16.7 ms), previews held at the 64 MiB cap at every size, memory not growing with rows; found and fixed: eviction and page cost that scaled with the rows read, a decode with no bound, four reads at once (six now); rows without a file cost one `HEAD` each (23 s for the 200-row cap at 700 ms: E56); no Blob over 24 MiB can be stored by this server |
+| 2026-12-01 | Review of #188: the default scope reads to a cap, and the cursor and picks are always on tiles | `gallery::tests` `a_long_run_of_rows_without_a_file_is_read_to_a_cap_with_an_exit` (3,000 notes without a file, 40 settles: 3,000 rows and 3,000 `HEAD`s before the fix, a run of about 200 after; Read on allows one more run; the exit is drawn; scope All is never stalled), `the_cursor_and_picks_are_always_on_tiles`, `opened_at_a_row_without_a_file_the_cursor_goes_to_the_nearest_tile`; `masonry::tests::a_skipped_row_takes_no_room_and_keeps_the_order` (`skip_run`, `next_shown`, `prev_shown`) | Pass; the cursor tests failed before the fix (`cursor=Some(0)` on a row with no tile) |
 | 2026-11-19 | Cursor Bugbot's and Devin Review's findings on #144 | Each checked against the code; a test for each real one, run against the code before the fix (with only `retry_page` stubbed as the old Retry and `absent` empty) and after: `an_empty_page_that_is_not_the_last_reads_on`, `a_listed_batch_of_rows_gone_reads_the_next`, `retry_reads_the_listed_batch_that_failed`, `a_commit_before_a_property_was_added_reads_the_rest`, `the_cursor_opens_on_its_row_past_the_first_page`, `the_cursor_opens_on_a_removed_row_once_it_is_placed`, `a_resize_reads_the_tiles_it_brings_into_view`, `a_listed_gallery_on_a_branch_marks_its_rows` | All eight failed before and pass after. A decoded preview dropped with its cancelled read is no leak: never drawn, it holds no texture and no asset (`a_preview_never_drawn_holds_nothing_of_gpuis`, GPUI `Image::is_asset_cached`) |
 | 2026-11-19 | A placed tile never moves, and the columns are placed in row order into the shortest | `masonry::tests` `a_placed_tile_keeps_its_place_when_later_shapes_arrive` (row 3's shape unknown: three placed, none after; once known, the first three where they were, the same as placing all at once), `rows_go_into_the_shortest_column_in_their_order`, `the_tiles_meeting_a_span_are_found_in_each_column`; `gallery::tests` `a_placed_tile_keeps_its_place_when_later_shapes_arrive` (the fake server holding n003's bytes: three placed while later shapes land and wait, a band under the columns; let go, all eight placed and the first three unmoved) | Pass |
 | 2026-11-19 | Shapes come from the first bytes, and every kind has one | `tile::tests` `a_tiles_shape_comes_from_the_first_bytes_or_its_kind` (a 300 × 450 JPEG past 20 KB of metadata, from its first 21 KB; a PNG from 32 bytes; an SVG's `viewBox`, its `width` and `height` with `px`, and a `100%` one; a PDF, text, bytes); `gallery::tests` `a_tile_is_as_tall_as_its_files_shape` (200 × 400 and 400 × 100 PNGs, a PDF, no file) | Pass. The `png` decoder's `into_dimensions` refused 32 bytes (it reads to the first image data), so a PNG's and a GIF's sizes are read from their headers directly |

@@ -12,6 +12,7 @@ mod dialogs;
 mod fill;
 mod filter_bar;
 mod gallery;
+pub use gallery::GalleryStats;
 mod grouping;
 mod masonry;
 mod model;

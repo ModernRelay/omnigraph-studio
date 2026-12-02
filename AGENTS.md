@@ -47,6 +47,7 @@ python3 script/check-design-tokens.py   # colours and sizes as tokens only
 python3 script/check-brand.py    # the name is written Omnigraph
 python3 script/test_release_files.py   # a release's version-free copies and latest.json
 python3 script/test_measure_expand_all.py   # script/measure-expand-all runs with BSD tools, as on macOS
+python3 script/test_measure_gallery.py   # script/measure-gallery's parsers and the stress graph's load files
 ```
 
 - macOS needs the Command Line Tools: the default `runtime-shaders` feature compiles GPUI's Metal
