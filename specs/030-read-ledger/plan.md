@@ -335,17 +335,26 @@ Each is its own plan when it is built.
 
 - **The runner.** `reads:<path>` in the snapshot example (`crates/studio/examples/snapshot.rs`)
   turns on the window session's ledger events (`keep_events`) for the run. The start and then
-  each action, `click:` and `head:` step clears the ledger before it acts and lasts until the
-  session has no read out (`reads_in_flight`) and has answered none for 1 s (at most 120 s).
+  each action, `click:`, `scroll:` and `head:` step clears the ledger before it acts and lasts
+  until the session has no read out (`reads_in_flight`) and has answered none for 1 s (at most
+  120 s).
   Real time passes and GPUI's clock is moved by as much, so the ledger's times are wire times.
   After each step it prints `ReadLedger::table()` and the time to the first answer and to the
   last, and at the end writes every step's tallies as JSON.
 - **New steps.** `run:<command>` runs a command and waits for it (another writer).
   `head:<ms>` waits for the session's branch head to move, as the 30 s head poll sees it.
 - **The scenario.** `script/measure-frames --reads <out.json>` against `script/dev-server`:
-  open Person, open person-000001's page, another writer gives that person a new title, wait
-  for the head to move, and click the page's "Newer data · Refresh". With two files it
-  compares them (`script/compare-reads.py`).
+  open Person, scroll the table sideways to its relationship columns (`scroll:-900,0`, added
+  2026-12-02), open person-000001's page, another writer gives that person a new title, wait
+  for the head to move, and click the page's "Newer data · Refresh" (at (644, 186) since #161
+  moved it). It fails when the table, the page, the head or the Refresh step asked for nothing
+  or reached its cap, or the Refresh read no `studio_node` (a head poll in its window reads
+  too): such a step measured nothing (`script/reads-steps.py check`). The
+  sideways scroll may read nothing, when the table read those columns as it opened. With two
+  files it compares them step by step (`script/reads-steps.py compare`).
+- **Step identity.** A step's key is its name and its occurrence: `click`, then `click #2`.
+  The comparison and the check pair steps by that key, never by position, so a step added to
+  the scenario leaves older files comparable; a step in one file only prints `-` for the other.
 - **Wire time.** `script/latency-proxy.py` (Python standard library only) holds each request
   `STUDIO_READS_LATENCY_MS` before passing it on, 700 ms by default, the personal graph's
   median. Set it to 0 to send requests straight to the server.
@@ -353,7 +362,7 @@ Each is its own plan when it is built.
   - `--target`, a read-only run against a real graph.
   - The audit's mismatches (step 3 is not built).
   - The schema read, which the ledger does not record (step 1, "Not yet").
-  - A step's name is its action's name, `click` or `head`, and never its arguments.
+  - A step's name is its action's name, `click`, `scroll` or `head`, and never its arguments.
 
 ### Baseline (2026-11-12)
 
@@ -442,6 +451,7 @@ The research (2026-11-12) is summarized here; a claim not checked in a primary s
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
+| 2026-12-02 | The scenario measures the page's Refresh again and a table scrolled to its relationship columns; it fails on a step that measured nothing; runs from before and after a new step still compare (#195) | `script/measure-frames --reads` on main `f65198f` and #195 against `script/dev-server`, 700 ms a request; the same with the click set back to (523, 210); `script/test_reads_steps.py` (in CI), whose main-shaped (5 steps) and #195-shaped (6 steps) files the old `compare-reads.py` paired by position | Pass. Refresh: main 0 asked, 0 sent (the click had missed since #161); #195 6 asked, 2 sent, settled 1.45 s. Scroll: 4 reads, settled about 0.8 s. The old click point exits 1, `measured nothing: click`. The old comparison printed `studio_graph::OpenNodePage: no such step after` for every step after the new one; pairing by key prints each step once. Counts in docs/perf/20261202-report.md (#198) |
 | 2026-11-15 | `script/measure-expand-all` runs on macOS as on Linux (review of #111) | `script/test_measure_expand_all.py` (in CI): the script run with shims in front of PATH that refuse what only GNU accepts (`realpath -m`, `date +%N`, `\\|` in a basic grep), a fake `curl` and a fake snapshot binary that runs the `run:` steps and writes the reads file; failing on the script before (`realpath: illegal option -- m`) | Pass. Paths and clocks come from python3, the filter is `grep -E`. The test also found that a run whose output the filter left empty ended with exit 1 under `pipefail`; the filter now allows it |
 | 2026-11-14 | The runner measures a dense graph's Expand all, and finds the main thread, not the server, slow | `script/measure-expand-all` (the snapshot example's `reads:` steps) against `script/dense-server`, main at `5c5c8ad` and this branch; spec 006's validation log | The server answered the 58 `studio_page_degrees` and 10 `studio_neighbours` of 1,763 counts within about 0.6 s, but main showed the first answer at 12.1 to 12.4 s: each count's answer flattened the whole walk. Taken a batch at a time, the first and last answer land at about 0.6 s. Counts were the same in every run |
 | 2026-11-12 | Restoring a table sends 55 requests on the personal graph | A temporary counter in `graph_client::send_now`, Studio debug build, not committed | As in "What exists today" |
