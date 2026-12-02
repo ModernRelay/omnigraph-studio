@@ -28,7 +28,7 @@ intelligence. See `README.md`.
 |---|---|---|
 | Zed crates | tag `v1.27.0` (`c84af5b99cbc`) | `Cargo.toml` `[workspace.dependencies]` |
 | Rust | `1.98.1`, Zed's toolchain at that tag | `rust-toolchain.toml` |
-| Omnigraph HTTP contract | `0.14`, as the `v0.17.1` release documents it (`v0.14.0` is the oldest server) | `crates/graph_client/openapi/omnigraph-0.17.1.json` |
+| Omnigraph HTTP contract | `0.14`, as the `v0.17.1` release documents it (`v0.14.0` is the oldest server, `graph_store::compat::FLOOR`) | `crates/graph_client/openapi/omnigraph-0.17.1.json` |
 | `omnigraph-compiler` | tag `v0.17.1`, the one source of the release Studio reads (`script/check-pins.py`) | `Cargo.toml` |
 
 Bump Zed only with [the procedure](docs/zed-pin.md). Copy Zed's `[patch.crates-io]` entries
@@ -46,6 +46,7 @@ python3 script/check-layers.py   # crate layer rule; keep its table in step with
 python3 script/check-design-tokens.py   # colours and sizes as tokens only
 python3 script/check-brand.py    # the name is written Omnigraph
 python3 script/check-pins.py     # the pinned Omnigraph release is stated alike everywhere
+python3 script/check-compat-docs.py   # the supported range, as compat.rs holds it, is stated alike everywhere
 python3 script/test_release_files.py   # a release's version-free copies and latest.json
 python3 script/test_measure_expand_all.py   # script/measure-expand-all runs with BSD tools, as on macOS
 python3 script/test_measure_gallery.py   # script/measure-gallery's parsers and the stress graph's load files
@@ -95,10 +96,14 @@ python3 script/test_measure_gallery.py   # script/measure-gallery's parsers and 
   paths). Copies of upstream files stay as upstream wrote them.
 - No Omnigraph engine changes from this repo. Add the need to spec 012 with an ID, list it in
   `docs/deferred-engine-changes.md`, and design against today's API.
-- A server feature a later Omnigraph release adds goes in `graph_store::FEATURES` with its first
-  release and in the table in `docs/deferred-engine-changes.md` (a test keeps them together);
-  code asks `features.has(ServerFeature::…)` and keeps working without it. Never an ad hoc
-  version check, and never a guess from a missing field: decoding stays tolerant.
+- What Studio supports of a server and its CLI lives in `graph_store::compat` and nowhere else:
+  the floor, the tested releases, the CLI's first releases and `FEATURES`, each feature with
+  the spans of releases that serve it (a rule a release took back ends its span). A feature a
+  later release adds goes there and in the table in `docs/deferred-engine-changes.md` (a test
+  keeps them together); code asks `features.has(ServerFeature::…)` and keeps working without
+  it. Never an ad hoc version check, never a release number typed as a claim in prose without
+  `script/check-compat-docs.py` checking it, and never a guess from a missing field: decoding
+  stays tolerant.
 - Never add a second copy of GPUI (GPUI Kit, `gpui-pre`, `gpui-ce`, crates.io `gpui`).
 - Never retry a write automatically. Never log tokens, query text or row data.
 - The UI tools stay in `ui_tool_server` (spec 032): only `studio` depends on it, in one module;

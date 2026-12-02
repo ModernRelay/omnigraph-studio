@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use crate::access::{Access, AccessScope, Allowed};
 use crate::carry::{ChangeLog, ChangesSince, FeedFold, Since, TypeRef, answer_unchanged};
+use crate::compat::{ServerFeature, ServerFeatures};
 use crate::connection::{Connection, ConnectionEvent, ConnectionState, ConnectionWatch};
 use crate::degrees::{DEGREE_BATCH, DegreeBatchKey, DegreeBatches, page_counts};
 use crate::ledger::{
@@ -40,7 +41,6 @@ use crate::node_search::{
     TEXT_SEARCHES_HELD, TEXT_SEARCHES_SERVER, TypeHits, merge_full_text, message,
 };
 use crate::scope::{ReadScope, Scope, ScopeSince};
-use crate::server_features::{ServerFeature, ServerFeatures};
 
 /// A value that loads from the server.
 #[derive(Debug, Clone, PartialEq)]

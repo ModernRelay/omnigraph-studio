@@ -22,7 +22,7 @@
 //! Studio looks for the CLI where [`candidates`] says: first the one Studio's settings name
 //! (`omnigraph_cli`, [`configured`]), then on `PATH` and in the install folders. A program is the
 //! CLI Studio runs when what `version --json` reports is Studio's HTTP contract and
-//! [`PROTOCOLS`] at [`PROTOCOL`]; what a program was found
+//! [`CLI_PROTOCOLS`]; what a program was found
 //! to be is remembered across launches until its file changes ([`Probes`], [`probe`]). It runs
 //! off the main thread with a timeout, one sequence of commands at a time ([`TURN`]: the CLI
 //! refuses a second command on a home whose lock another holds; [`run`]), its standard input
@@ -60,17 +60,7 @@ const CLI_NAME: &str = if cfg!(windows) {
 /// ([`is_omnigraph_variable`]).
 pub const VARIABLE_PREFIX: &str = "OMNIGRAPH_";
 
-/// The protocols `version --json` reports, each of which Studio drives at [`PROTOCOL`].
-const PROTOCOLS: &[&str] = &["target", "credential", "access"];
-
-/// The number of each of [`PROTOCOLS`] Studio drives: Omnigraph 0.14.0's, the first that names
-/// the version-1 operator configuration, its commands and their answers exactly
-/// (ModernRelay/omnigraph#1135, #1133). Earlier builds are not supported; a CLI that reports
-/// another number, or none, speaks commands Studio does not know.
-const PROTOCOL: u64 = 2;
-
-/// The first Omnigraph release whose CLI Studio drives.
-pub const FIRST_CLI_RELEASE: &str = "0.14.0";
+use crate::compat::{CLI_FIRST_RELEASE, CLI_PROTOCOLS};
 
 /// How to install the newest Omnigraph release, as its install guide gives it: what the agent's
 /// CLI and the Open dialog show for a missing or old CLI (spec 029).
@@ -338,11 +328,20 @@ struct Probed {
 
 /// What Studio asks of a CLI, in words: a program judged under other ones is judged again, so
 /// a Studio that asks more or less than the one that probed it does not take its verdict.
+/// The protocols Studio drives, with their numbers: `target 2, credential 2, access 2`.
+fn protocols_in_words(separator: &str) -> String {
+    CLI_PROTOCOLS
+        .iter()
+        .map(|(name, number)| format!("{name} {number}"))
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
 fn requirements() -> String {
     format!(
-        "HTTP contract {}, {} protocol {PROTOCOL}",
+        "HTTP contract {}, protocols {}",
         graph_client::CONTRACT,
-        PROTOCOLS.join(", ")
+        protocols_in_words(", ")
     )
 }
 
@@ -462,17 +461,17 @@ pub(crate) async fn found_cli(programs: &[PathBuf], turn: &Held) -> Result<Found
     };
     Err(NoToken {
         why: format!(
-            "Studio found no Omnigraph CLI it can drive (Omnigraph {FIRST_CLI_RELEASE} or \
-             later, speaking HTTP contract {} and reporting target, credential and access \
-             protocol {PROTOCOL}): {looked}",
-            graph_client::CONTRACT
+            "Studio found no Omnigraph CLI it can drive (Omnigraph {CLI_FIRST_RELEASE} or \
+             later, speaking HTTP contract {} and reporting protocols {}): {looked}",
+            graph_client::CONTRACT,
+            protocols_in_words(", ")
         ),
         passing,
     })
 }
 
 /// `program` as the CLI Studio runs: one whose `version --json` reports Studio's HTTP contract
-/// and [`PROTOCOLS`] at [`PROTOCOL`]. Otherwise why not, in words that follow its path ("is
+/// and [`CLI_PROTOCOLS`]. Otherwise why not, in words that follow its path ("is
 /// 0.15.0, whose target protocol 3 Studio does not know"). What it was found to be is
 /// remembered while its file is unchanged ([`Probes`]); otherwise it is probed in the turn held.
 pub async fn probe(program: &Path, turn: &Held) -> Result<FoundCli, String> {
@@ -545,10 +544,10 @@ async fn probe_now(program: &Path, turn: &Held) -> Result<FoundCli, Unfit> {
             )));
         }
     }
-    for protocol in PROTOCOLS {
+    for (protocol, driven) in CLI_PROTOCOLS {
         let reported = json.pointer(&format!("/protocols/{protocol}"));
         match reported.and_then(Value::as_u64) {
-            Some(PROTOCOL) => {}
+            Some(number) if number == *driven => {}
             Some(number) => {
                 return Err(Unfit::lasting(format!(
                     "is {version}, whose {protocol} protocol {number} Studio does not know"

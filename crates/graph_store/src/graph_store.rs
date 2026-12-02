@@ -8,6 +8,7 @@ pub mod carry;
 mod changes;
 pub mod cli_config;
 mod cli_tokens;
+mod compat;
 mod connection;
 pub mod control_plane;
 mod control_token;
@@ -23,7 +24,6 @@ pub mod node_search;
 mod refusal;
 mod registry;
 pub mod scope;
-mod server_features;
 mod session;
 pub mod sign_in;
 #[cfg(any(test, feature = "test-support"))]
@@ -40,6 +40,10 @@ pub use changes::{
     ChangeFold, FoldedChange, FoldedChanges, ForkSearch, NetChange, PropertyDiff,
     REVIEW_CHANGE_CAP, TypeCounts, contains_merge_of, summary_sentence,
 };
+pub use compat::{
+    AGENT_CLI_FIRST_RELEASE, CLI_FIRST_RELEASE, CLI_PROTOCOLS, FEATURES, FLOOR, Served,
+    ServerFeature, ServerFeatures, TESTED, legacy_capabilities,
+};
 pub use connection::{
     Connection, ConnectionEvent, ConnectionState, ConnectionWatch, GraphListing, HeldRefusal,
     PromptAction, ServerEntry, ServerSource, SignInPrompt,
@@ -55,7 +59,6 @@ pub use fixes::{RevertUnavailable, revert_query};
 pub use graph_client::api::{AccessAction, EntityKind};
 pub use refusal::CardViolation;
 pub use registry::ConnectionRegistry;
-pub use server_features::{FEATURES, OLDEST_SUPPORTED, ServerFeature, ServerFeatures};
 
 /// The Omnigraph CLI as Studio finds, checks and runs it, for its own servers and tokens
 /// (spec 003) and for the agent's CLI (spec 013): where Studio looks ([`cli::candidates`]),
@@ -64,9 +67,9 @@ pub use server_features::{FEATURES, OLDEST_SUPPORTED, ServerFeature, ServerFeatu
 /// ([`cli::omnigraph_variables`]).
 pub mod cli {
     pub use crate::cli_tokens::{
-        FIRST_CLI_RELEASE, FoundCli, Held, INSTALL, MAX_ANSWER_BYTES, READ_TIMEOUT, Ran,
-        TargetDigests, Unrun, VARIABLE_PREFIX, candidates, configured, installed,
-        omnigraph_variables, probe, run, take_turn,
+        FoundCli, Held, INSTALL, MAX_ANSWER_BYTES, READ_TIMEOUT, Ran, TargetDigests, Unrun,
+        VARIABLE_PREFIX, candidates, configured, installed, omnigraph_variables, probe, run,
+        take_turn,
     };
 }
 pub use session::{

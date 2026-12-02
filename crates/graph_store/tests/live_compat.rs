@@ -20,53 +20,41 @@ use graph_client::api::{BranchCreateRequest, ChangeRequest, QueryRequest};
 use graph_client::{GraphClient, WriteOutcome};
 use graph_store::{ServerFeature, ServerFeatures};
 
-/// What a release is expected to answer, and the features Studio takes it to serve.
+/// What a release is expected to answer. The features Studio takes it to serve are not repeated
+/// here: they are `graph_store::FEATURES`, the one table, and are proved below only where the
+/// server's own answer shows them (`DetailedBranchList`: `details` present exactly when
+/// served). The rest of the table is Studio's claim, not verified by this test.
 struct Row {
     version: &'static str,
     /// `internal_schema_version` of `/healthz`: the highest storage format the server writes.
     storage: i32,
-    features: &'static [ServerFeature],
 }
 
 use ServerFeature::*;
 
-/// Every feature `FEATURES` lists, as 0.15.0 and later serve them.
-const SINCE_0_15: &[ServerFeature] = &[
-    RankedReadOutput,
-    DetailedBranchList,
-    AccessClientId,
-    CardMinimumOnEveryWrite,
-    NotAdmittedCode,
-    UniqueOnScalarsOnly,
-];
-
 /// The releases Studio is tested against: the floor, every release since, and the version the
-/// managed cluster pins (`conformance/upstream.yaml` of the control plane: 0.17.1).
+/// managed cluster pins (`conformance/upstream.yaml` of the control plane: 0.17.1). They are
+/// `graph_store::TESTED`; `script/check-compat-docs.py` checks it.
 const ROWS: &[Row] = &[
     Row {
         version: "0.14.0",
         storage: 16,
-        features: &[],
     },
     Row {
         version: "0.15.0",
         storage: 16,
-        features: SINCE_0_15,
     },
     Row {
         version: "0.16.0",
         storage: 17,
-        features: SINCE_0_15,
     },
     Row {
         version: "0.17.0",
         storage: 18,
-        features: SINCE_0_15,
     },
     Row {
         version: "0.17.1",
         storage: 18,
-        features: SINCE_0_15,
     },
 ];
 
@@ -160,14 +148,6 @@ fn studio_reads_and_writes_a_real_server() {
         assert_eq!(health.health.internal_schema_version, Some(row.storage));
         let features = ServerFeatures::of(Some(&health.health.version));
         assert!(features.version_read());
-        for (feature, _) in graph_store::FEATURES {
-            assert_eq!(
-                features.has(*feature),
-                row.features.contains(feature),
-                "{feature:?} on {}",
-                row.version
-            );
-        }
 
         // S2, reads: every route Studio's views read, decoded by the real types.
         let graphs = client.graphs().await.expect("GET /graphs");
@@ -210,13 +190,18 @@ fn studio_reads_and_writes_a_real_server() {
         assert!(!access.actions.is_empty());
         let branches = client.branches("knowledge").await.expect("branches");
         assert!(branches.branches.contains(&"main".to_string()));
-        if features.has(DetailedBranchList) {
-            let detailed = client
-                .branches_detailed("knowledge")
-                .await
-                .expect("detailed");
-            assert!(detailed.details.is_some(), "detailed branch list");
-        }
+        // The one feature the server's answer shows both ways: `details` are sent exactly where
+        // the table says the release serves them (a floor server ignores the parameter).
+        let detailed = client
+            .branches_detailed("knowledge")
+            .await
+            .expect("detailed");
+        assert_eq!(
+            detailed.details.is_some(),
+            features.has(DetailedBranchList),
+            "DetailedBranchList on {}",
+            row.version
+        );
         client.stored_queries("knowledge").await.expect("queries");
         client
             .commit_page("knowledge", "main", 5, None)
