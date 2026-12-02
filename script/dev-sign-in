@@ -58,6 +58,9 @@ fi
 
 # The cluster is applied and loaded through a direct target in an operator home of the script's
 # own. A direct apply or load keeps the cluster lock when it ends; each is released after it.
+# The apply and the loads act as `act-dev`, as dev-server's do: Omnigraph 0.16 judges a direct
+# write to a cluster graph by its policy and denies one that names no actor. `cluster
+# force-unlock` takes no `--as`.
 home=$BED/apply-home
 mkdir -p "$home"
 uri="file://$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$DATA")"
@@ -84,11 +87,11 @@ if [[ ! -d "$DATA/__cluster" ]]; then
     "$DATA"/server.policy.yaml "$DATA"/graph.policy.yaml
   rm -f "$DATA"/*.orig
   [[ -f "$ROOT/dev/seed.jsonl" ]] || python3 "$ROOT/script/dev-seed.py" > "$ROOT/dev/seed.jsonl"
-  quietly cluster apply --config "$DATA" --target dev
+  quietly cluster apply --config "$DATA" --target dev --as act-dev
   unlock
-  quietly load --target dev --graph knowledge --data "$ROOT/dev/seed.jsonl" --mode overwrite
+  quietly load --target dev --graph knowledge --data "$ROOT/dev/seed.jsonl" --mode overwrite --as act-dev
   unlock
-  quietly load --target dev --graph notes --data "$ROOT/dev/notes-seed.jsonl" --mode overwrite
+  quietly load --target dev --graph notes --data "$ROOT/dev/notes-seed.jsonl" --mode overwrite --as act-dev
 fi
 unlock
 
