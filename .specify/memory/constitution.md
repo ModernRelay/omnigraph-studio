@@ -88,8 +88,9 @@ server's profile: from the server's own declaration when it makes one (`/healthz
 release took back is absent from it again. A feature that would be better with an engine change
 is designed against today's API and recorded in `docs/deferred-engine-changes.md`. Studio never
 works around a missing route by keeping its own authoritative state. What Studio claims to
-support is the set CI proves (`compat::TESTED`), and every statement of it in the docs is
-checked against `compat` (`script/check-compat-docs.py`).
+support is the set CI runs it against (`compat::TESTED`; those runs report until spec 052's
+gating plan makes them block), and every statement of it in the docs is checked against `compat`
+(`script/check-compat-docs.py`).
 
 ## XI. Zed lineage, GPL boundary
 

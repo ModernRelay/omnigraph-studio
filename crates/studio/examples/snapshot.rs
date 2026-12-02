@@ -143,6 +143,57 @@ fn thread_cpu_time() -> Duration {
     START.get_or_init(Instant::now).elapsed()
 }
 
+/// The process's resident memory and its peak, from `/proc/self/status` (Linux), else a note.
+fn process_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map_or("?".to_owned(), |rest| rest.trim().to_owned())
+    };
+    // gVisor's /proc has no VmHWM; the kernel's peak is the same number.
+    let peak = match field("VmHWM:").as_str() {
+        "?" => format!("{} kB", max_resident_kb()),
+        peak => peak.to_owned(),
+    };
+    format!("resident {}, peak {peak}", field("VmRSS:"))
+}
+
+/// The peak resident set, in kB (`ru_maxrss`).
+#[cfg(unix)]
+fn max_resident_kb() -> i64 {
+    // SAFETY: `usage` is a valid rusage for the call to fill.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage.ru_maxrss as i64
+    }
+}
+
+#[cfg(not(unix))]
+fn max_resident_kb() -> i64 {
+    0
+}
+
+/// The CPU time all the process's threads have used.
+#[cfg(unix)]
+fn process_cpu_time() -> Duration {
+    // SAFETY: `usage` is a valid rusage for the call to fill.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage
+    };
+    let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+#[cfg(not(unix))]
+fn process_cpu_time() -> Duration {
+    Duration::ZERO
+}
+
 /// A left-button drag from `from` to `to`, in ten moves.
 fn drag(
     cx: &mut HeadlessAppContext,
@@ -795,6 +846,157 @@ fn main() {
         if spec.starts_with("mark:") {
             continue;
         }
+        // `fill:<label>|<action>[=json]` dispatches the action, then draws frames as the app
+        // would while reads land, and prints when the gallery had its first tile placed, its
+        // first image, its first screen filled (or stopped, or ended), and was settled with no
+        // read out. The clock starts at the dispatch.
+        if let Some(rest) = spec.strip_prefix("fill:") {
+            let (label, action) = rest.split_once('|').expect("fill:<label>|<action>");
+            let (name, data) = match action.split_once('=') {
+                Some((name, json)) => (
+                    name.to_owned(),
+                    Some(serde_json::from_str(json).expect("action data is JSON")),
+                ),
+                None => (action.to_owned(), None),
+            };
+            let cap = Duration::from_secs(
+                std::env::var("FILL_CAP_S")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(90),
+            );
+            let start = Instant::now();
+            dispatch(&mut cx, handle, &name, data);
+            let (mut tile, mut image, mut filled, mut settled) = (None, None, None, None);
+            let mut why = "";
+            let mut clock = Instant::now();
+            let mut frames = 0;
+            let mut worst = Duration::ZERO;
+            while start.elapsed() < cap {
+                std::thread::sleep(Duration::from_millis(4));
+                let now = Instant::now();
+                cx.advance_clock(now - clock);
+                clock = now;
+                cx.run_until_parked();
+                let frame = Instant::now();
+                cx.update_window(handle, |root, window, cx| {
+                    cx.notify(root.entity_id());
+                    window.draw(cx).clear(cx);
+                })
+                .expect("draw a frame");
+                worst = worst.max(frame.elapsed());
+                frames += 1;
+                let Some(stats) =
+                    cx.update(|cx| cx.try_global::<type_table::GalleryStats>().copied())
+                else {
+                    continue;
+                };
+                let at = start.elapsed();
+                if stats.placed > 0 {
+                    tile.get_or_insert(at);
+                }
+                if stats.held > 0 {
+                    image.get_or_insert(at);
+                }
+                if filled.is_none() {
+                    let reason = if stats.stalled {
+                        "stopped at the cap"
+                    } else if stats.exhausted && stats.placed >= stats.rows {
+                        "set ended"
+                    } else if stats.placed > 0 && stats.shortest > stats.screen {
+                        "screen filled"
+                    } else {
+                        ""
+                    };
+                    if !reason.is_empty() {
+                        filled = Some(at);
+                        why = reason;
+                    }
+                }
+                if filled.is_some() && stats.reads_in_flight == 0 {
+                    settled = Some(at);
+                    break;
+                }
+            }
+            let show =
+                |d: Option<Duration>| d.map_or("-".to_owned(), |d| format!("{} ms", d.as_millis()));
+            eprintln!(
+                "fill {label}: first tile {}, first image {}, first screen {} ({why}), settled {} | {frames} frames, slowest {:.0?}",
+                show(tile),
+                show(image),
+                show(filled),
+                show(settled),
+                worst
+            );
+            continue;
+        }
+        // `resize:<w>x<h>` resizes the window and prints the time of the frames that follow, the
+        // first of which lays the view out again for the new width.
+        if let Some(size_spec) = spec.strip_prefix("resize:") {
+            let (w, h) = size_spec.split_once('x').expect("resize:<w>x<h>");
+            let to = size(
+                px(w.trim().parse().expect("width")),
+                px(h.trim().parse().expect("height")),
+            );
+            let mut times = Vec::new();
+            for frame in 0..6 {
+                let start = Instant::now();
+                cx.update_window(handle, |root, window, cx| {
+                    if frame == 0 {
+                        window.resize(to);
+                    }
+                    cx.notify(root.entity_id());
+                    window.draw(cx).clear(cx);
+                })
+                .expect("draw a frame after the resize");
+                times.push(start.elapsed());
+                settle(&mut cx, Duration::from_millis(50));
+            }
+            eprintln!(
+                "resize {size_spec}: frames {}",
+                times
+                    .iter()
+                    .map(|t| format!("{:.1?}", t))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            continue;
+        }
+        // `rss:<label>` prints the process's resident memory and its peak (Linux).
+        if let Some(label) = spec.strip_prefix("rss:") {
+            eprintln!("rss {label}: {}", process_memory());
+            continue;
+        }
+        // `gallery:<label>` prints what the gallery drawn last holds and has done
+        // (`type_table::GalleryStats`).
+        if let Some(label) = spec.strip_prefix("gallery:") {
+            match cx.update(|cx| cx.try_global::<type_table::GalleryStats>().copied()) {
+                Some(stats) => eprintln!("gallery {label}: {stats:?}"),
+                None => eprintln!("gallery {label}: no gallery drawn"),
+            }
+            continue;
+        }
+        // `idle:<ms>` lets that long pass, with timers and reads running, and prints the
+        // process's CPU use over it: what the app costs while nothing happens.
+        if let Some(ms) = spec.strip_prefix("idle:") {
+            let wall = Duration::from_millis(ms.trim().parse().expect("idle:<milliseconds>"));
+            let (start, cpu_start) = (Instant::now(), process_cpu_time());
+            let mut clock = Instant::now();
+            while start.elapsed() < wall {
+                std::thread::sleep(Duration::from_millis(10));
+                let now = Instant::now();
+                cx.advance_clock(now - clock);
+                clock = now;
+                cx.run_until_parked();
+            }
+            let cpu = process_cpu_time() - cpu_start;
+            eprintln!(
+                "idle {ms} ms: cpu {:.1?} = {:.1}% of one core",
+                cpu,
+                100. * cpu.as_secs_f64() / start.elapsed().as_secs_f64()
+            );
+            continue;
+        }
         let step_wait = recorder.as_ref().and_then(|r| r.step_wait).unwrap_or(wait);
         // `measure:<n>` draws n frames, each after the workspace (the window's root view) is
         // notified, as a toast or a hover in the frame would, and prints the draw times;
@@ -811,9 +1013,13 @@ fn main() {
             let mut drag: Option<(f32, f32)> = None;
             let mut at: Option<gpui::Point<gpui::Pixels>> = None;
             let mut live = false;
+            let mut onward = false;
             for part in parts {
                 if part == "live" {
                     live = true;
+                } else if part == "onward" {
+                    // A fling: the scroll goes one way for every frame, not back and forth.
+                    onward = true;
                 } else if part == "refresh" {
                     refresh = true;
                 } else if part == "type" {
@@ -858,7 +1064,11 @@ fn main() {
             let mut allocated = Vec::with_capacity(frames);
             for frame in 0..frames {
                 // Back and forth every 30 frames, so the view stays where it can be measured.
-                let sign = if (frame / 30) % 2 == 0 { 1. } else { -1. };
+                let sign = if onward || (frame / 30) % 2 == 0 {
+                    1.
+                } else {
+                    -1.
+                };
                 // `live`: a frame's worth of real time passes before each frame, and what landed
                 // meanwhile (reads, timers) is handled inside the frame's time and allocations, as
                 // the app does between two frames.
@@ -952,6 +1162,18 @@ fn main() {
             // Wall time is what a frame took; the main thread's CPU time is the work in it,
             // which other processes on a busy machine do not inflate; its allocations are
             // exact, the same on any machine for the same frame.
+            let over = |ms: u64| {
+                times
+                    .iter()
+                    .filter(|t| **t > Duration::from_millis(ms))
+                    .count()
+            };
+            eprintln!(
+                "measure{kind}: frames over 16.7 ms: {} of {frames}, over 33 ms: {}, over 100 ms: {}",
+                times.iter().filter(|t| t.as_secs_f64() > 1. / 60.).count(),
+                over(33),
+                over(100)
+            );
             eprintln!(
                 "measure{kind}: {frames} frames, median {:.2?}, p90 {:.2?}, p95 {:.2?}, p99 {:.2?}, max {:.2?} | cpu median {:.2?}, p95 {:.2?}, p99 {:.2?}, mean {:.2?} | allocs median {}, p95 {}, max {}, bytes median {}",
                 at(&times, 0.5),

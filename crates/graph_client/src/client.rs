@@ -4125,6 +4125,43 @@ mod tests {
         assert!(matches!(outcome, WriteOutcome::Unknown { .. }));
     }
 
+    /// A refusal with a code this build does not know names the code in its message, from a read
+    /// and from a write, through the whole client; a known code is not repeated, and the typed
+    /// `code` stays `Other` for the handling that matches on it.
+    #[test]
+    fn a_refusal_with_an_unknown_code_names_it_from_a_read_and_a_write() {
+        let body = |code: &str| {
+            format!(
+                r#"{{"error":"slow down","code":"{code}","disposition":{{"effects":"none","action":"fix"}}}}"#
+            )
+        };
+        let read = |code: &str| {
+            let json_body: &'static str = Box::leak(body(code).into_boxed_str());
+            match block_on(client(respond(409, Some(CONTRACT), json_body)).branches("g")) {
+                Err(ReadError::Refused(summary)) => summary,
+                other => panic!("{other:?}"),
+            }
+        };
+        let unknown = read("brand_new_code");
+        assert_eq!(unknown.message, "slow down [brand_new_code]");
+        assert_eq!(unknown.code, Some(crate::api::ErrorCode::Other));
+        assert_eq!(read("forbidden").message, "slow down");
+
+        let write = |code: &str| {
+            let json_body: &'static str = Box::leak(body(code).into_boxed_str());
+            let client = client(respond(409, Some(CONTRACT), json_body));
+            match block_on(client.mutate("g", &ChangeRequest::default(), None)) {
+                WriteOutcome::Refused(error) => error,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            write("brand_new_code").body.error,
+            "slow down [brand_new_code]"
+        );
+        assert_eq!(write("conflict").body.error, "slow down");
+    }
+
     /// The access route asks about the branch, and the target only with it, and its answer
     /// decodes, an action a later build adds included.
     #[test]

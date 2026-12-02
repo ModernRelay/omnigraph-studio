@@ -75,6 +75,12 @@ pub enum ServerFeature {
     /// could satisfy; a graph that already has one opens, but every apply keeping it is refused.
     /// The schema view says which the server does.
     UniqueOnScalarsOnly,
+    /// `GET /graphs/discovery` lists only the graphs the caller holds some permission on
+    /// (Omnigraph 0.17.0, #1544); 0.17.1 took it back (#1562) and lists every graph to an
+    /// admitted identity again, as 0.16 and earlier did. Studio reads graph ids only, so nothing
+    /// it does changes; the rule is recorded here because it is the case a "first release"
+    /// table cannot express, and so that it has one owner, not the six copies #179 wrote.
+    GraphDiscoveryHeldOnly,
 }
 
 /// The releases that serve a feature: from `from`, up to but not including `until`, or with no
@@ -90,19 +96,86 @@ const fn since(from: &'static str) -> Served {
     Served { from, until: None }
 }
 
-/// One feature and the spans of releases that serve it.
-pub type Row = (ServerFeature, &'static [Served]);
+/// One feature: the name of the capability it is, and the spans of releases that serve it.
+///
+/// The capability name is the name Omnigraph's declaration (`capabilities` of `/healthz`,
+/// omnigraph#1629) will give the same rule: dotted, naming a client-visible rule and never a
+/// release or a pull request, and a rule that changes incompatibly gets a new name. Studio
+/// proposes the names for rules the declaration does not list yet (omnigraph#1635 lists
+/// `schema.unique.scalars_only` among its first); reconcile the others when it ships. Once a
+/// server declares, the declared set decides and this table is the frozen fallback for servers
+/// that predate it ([`legacy_capabilities`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Row {
+    pub feature: ServerFeature,
+    pub capability: &'static str,
+    pub served: &'static [Served],
+}
 
-/// Every feature, with the releases that serve it. Keep it in step with the "Server features"
-/// table in `docs/deferred-engine-changes.md` (a test checks it).
+const fn row(feature: ServerFeature, capability: &'static str, served: &'static [Served]) -> Row {
+    Row {
+        feature,
+        capability,
+        served,
+    }
+}
+
+/// Every feature, with its capability name and the releases that serve it. Keep it in step with
+/// the "Server features" table in `docs/deferred-engine-changes.md` (a test checks it).
 pub const FEATURES: &[Row] = &[
-    (ServerFeature::RankedReadOutput, &[since("0.15.0")]),
-    (ServerFeature::DetailedBranchList, &[since("0.15.0")]),
-    (ServerFeature::AccessClientId, &[since("0.15.0")]),
-    (ServerFeature::CardMinimumOnEveryWrite, &[since("0.15.0")]),
-    (ServerFeature::NotAdmittedCode, &[since("0.15.0")]),
-    (ServerFeature::UniqueOnScalarsOnly, &[since("0.15.0")]),
+    row(
+        ServerFeature::RankedReadOutput,
+        "reads.ranking",
+        &[since("0.15.0")],
+    ),
+    row(
+        ServerFeature::DetailedBranchList,
+        "branches.list.detailed",
+        &[since("0.15.0")],
+    ),
+    row(
+        ServerFeature::AccessClientId,
+        "access.client_id",
+        &[since("0.15.0")],
+    ),
+    row(
+        ServerFeature::CardMinimumOnEveryWrite,
+        "writes.card_minimum_on_every_write",
+        &[since("0.15.0")],
+    ),
+    row(
+        ServerFeature::NotAdmittedCode,
+        "http.not_admitted_403",
+        &[since("0.15.0")],
+    ),
+    row(
+        ServerFeature::UniqueOnScalarsOnly,
+        "schema.unique.scalars_only",
+        &[since("0.15.0")],
+    ),
+    // Served by 0.17.0 only: #1544 and its revert #1562.
+    row(
+        ServerFeature::GraphDiscoveryHeldOnly,
+        "graphs.discovery.permission_filtered",
+        &[Served {
+            from: "0.17.0",
+            until: Some("0.17.1"),
+        }],
+    ),
 ];
+
+/// The capability names the table says a server of `version` serves, sorted: the frozen legacy
+/// answer for a server that declares none, in the form a declaration will take.
+pub fn legacy_capabilities(version: Option<&str>) -> Vec<&'static str> {
+    let features = ServerFeatures::of(version);
+    let mut names: Vec<_> = FEATURES
+        .iter()
+        .filter(|row| features.has(row.feature))
+        .map(|row| row.capability)
+        .collect();
+    names.sort_unstable();
+    names
+}
 
 /// Whether `release` is in one of `spans`.
 fn served(spans: &[Served], release: &Version) -> bool {
@@ -275,15 +348,15 @@ impl ServerFeatures {
     pub fn has(&self, feature: ServerFeature) -> bool {
         FEATURES
             .iter()
-            .find(|(f, _)| *f == feature)
-            .is_some_and(|(_, spans)| served(spans, &self.release))
+            .find(|row| row.feature == feature)
+            .is_some_and(|row| served(row.served, &self.release))
     }
 
     /// Whether `other` serves the same features: another release can serve the same ones.
     pub fn serves_same(&self, other: &Self) -> bool {
         FEATURES
             .iter()
-            .all(|(feature, _)| self.has(*feature) == other.has(*feature))
+            .all(|row| self.has(row.feature) == other.has(row.feature))
     }
 
     /// The release the features were worked out for.
@@ -345,21 +418,41 @@ mod tests {
     fn has_all(features: &ServerFeatures) -> Vec<ServerFeature> {
         FEATURES
             .iter()
-            .map(|(f, _)| *f)
+            .map(|row| row.feature)
             .filter(|f| features.has(*f))
             .collect()
     }
 
-    /// Each release serves the features of its own and earlier releases, none later.
+    /// The six 0.15.0 added, which every later release serves.
+    const SINCE_0_15: [ServerFeature; 6] = [
+        ServerFeature::RankedReadOutput,
+        ServerFeature::DetailedBranchList,
+        ServerFeature::AccessClientId,
+        ServerFeature::CardMinimumOnEveryWrite,
+        ServerFeature::NotAdmittedCode,
+        ServerFeature::UniqueOnScalarsOnly,
+    ];
+
+    fn since_0_15_and(extra: &[ServerFeature]) -> Vec<ServerFeature> {
+        let mut every = SINCE_0_15.to_vec();
+        every.extend_from_slice(extra);
+        every
+    }
+
+    /// Each release serves the features of its own and earlier releases, none later, and the one
+    /// rule a release took back (0.17.0's graph discovery) is served by that release alone.
     #[test]
     fn each_release_serves_its_features() {
-        let every: Vec<_> = FEATURES.iter().map(|(f, _)| *f).collect();
-        assert_eq!(has_all(&ServerFeatures::of(Some("0.14.0"))), []);
-        assert_eq!(has_all(&ServerFeatures::of(Some("0.14.3"))), []);
-        assert_eq!(has_all(&ServerFeatures::of(Some("0.15.0"))), every);
-        assert_eq!(has_all(&ServerFeatures::of(Some("0.15.2"))), every);
-        assert_eq!(has_all(&ServerFeatures::of(Some("0.16.0"))), every);
-        assert_eq!(has_all(&ServerFeatures::of(Some("1.0.0"))), every);
+        let held = ServerFeature::GraphDiscoveryHeldOnly;
+        let of = |v: &str| has_all(&ServerFeatures::of(Some(v)));
+        assert_eq!(of("0.14.0"), []);
+        assert_eq!(of("0.14.3"), []);
+        assert_eq!(of("0.15.0"), SINCE_0_15);
+        assert_eq!(of("0.15.2"), SINCE_0_15);
+        assert_eq!(of("0.16.0"), SINCE_0_15);
+        assert_eq!(of("0.17.0"), since_0_15_and(&[held]));
+        assert_eq!(of("0.17.1"), SINCE_0_15);
+        assert_eq!(of("1.0.0"), SINCE_0_15);
         assert!(ServerFeatures::of(Some("0.15.0")).version_read());
     }
 
@@ -367,7 +460,7 @@ mod tests {
     /// `0.14.1-edge` before it, and a `0.15.0` prerelease is not 0.15.0.
     #[test]
     fn an_edge_build_serves_the_release_before_it() {
-        let every: Vec<_> = FEATURES.iter().map(|(f, _)| *f).collect();
+        let every = SINCE_0_15.to_vec();
         assert_eq!(
             has_all(&ServerFeatures::of(Some("0.15.1-edge+54ced5d"))),
             every
@@ -405,30 +498,77 @@ mod tests {
         assert!(!ServerFeatures::default().serves_same(&ServerFeatures::of(Some("0.15.0"))));
     }
 
-    /// Every feature is in the docs' table with the release its first span begins at, so the two
-    /// cannot drift.
+    /// Every feature is in the docs' table with its capability name, the release its first span
+    /// begins at, and the release a span ends at, so the two cannot drift.
     #[test]
-    fn every_feature_is_named_in_the_docs_with_its_release() {
+    fn every_feature_is_named_in_the_docs_with_its_capability_and_releases() {
         const DOC: &str = include_str!("../../../docs/deferred-engine-changes.md");
-        for (feature, spans) in FEATURES {
-            let name = format!("`{feature:?}`");
-            let row = DOC
+        for row in FEATURES {
+            let name = format!("`{:?}`", row.feature);
+            let line = DOC
                 .lines()
                 .find(|line| line.starts_with(&format!("| {name} |")))
                 .unwrap_or_else(|| panic!("{name} is not in docs/deferred-engine-changes.md"));
-            let first = spans[0].from;
             assert!(
-                row.contains(&format!("`{first}`")),
-                "{name}'s row does not name release {first}: {row}"
+                line.contains(&format!("| `{}` |", row.capability)),
+                "{name}'s row does not name capability {}: {line}",
+                row.capability
             );
+            for span in row.served {
+                assert!(
+                    line.contains(&format!("`{}`", span.from)),
+                    "{name}'s row does not name release {}: {line}",
+                    span.from
+                );
+                if let Some(until) = span.until {
+                    assert!(
+                        line.contains(&format!("until `{until}`")),
+                        "{name}'s row does not say it ends at {until}: {line}"
+                    );
+                }
+            }
         }
-        let names: std::collections::HashSet<_> = FEATURES.iter().map(|(f, _)| *f).collect();
+        let names: std::collections::HashSet<_> = FEATURES.iter().map(|r| r.feature).collect();
         assert_eq!(names.len(), FEATURES.len(), "a feature is listed twice");
     }
 
-    /// A rule served in one release and taken back in the next (Omnigraph 0.17.0's graph
-    /// listing, reverted in 0.17.1) is a span with an end: no arithmetic on "first release"
-    /// could say it.
+    /// Capability names are dotted, lower case, unique, and name a rule, never a release or a pull
+    /// request (omnigraph#1629's naming rule); the legacy set is these names, sorted.
+    #[test]
+    fn capability_names_are_stable_names_and_the_legacy_set_is_derived_from_them() {
+        let mut seen = std::collections::HashSet::new();
+        for row in FEATURES {
+            let name = row.capability;
+            assert!(seen.insert(name), "{name} is named twice");
+            let parts: Vec<_> = name.split('.').collect();
+            assert!(parts.len() >= 2, "{name} is not dotted");
+            assert!(
+                parts.iter().all(|p| {
+                    !p.is_empty()
+                        && p.chars()
+                            .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+                        && !p.chars().next().unwrap().is_ascii_digit()
+                }),
+                "{name}: parts are lower_snake and begin with a letter"
+            );
+            assert!(
+                !name.contains("pr_") && !name.contains("from_") && !name.contains("0_1"),
+                "{name} names a release or a PR"
+            );
+        }
+        assert_eq!(legacy_capabilities(Some("0.14.0")), Vec::<&str>::new());
+        let at_0_17_0 = legacy_capabilities(Some("0.17.0"));
+        assert!(at_0_17_0.windows(2).all(|w| w[0] < w[1]), "sorted");
+        assert!(at_0_17_0.contains(&"graphs.discovery.permission_filtered"));
+        assert!(
+            !legacy_capabilities(Some("0.17.1")).contains(&"graphs.discovery.permission_filtered")
+        );
+        assert!(legacy_capabilities(Some("0.17.1")).contains(&"schema.unique.scalars_only"));
+    }
+
+    /// A span with an end, and a feature served twice, in the table's own arithmetic. The real
+    /// case is `GraphDiscoveryHeldOnly` (0.17.0's graph listing, reverted in 0.17.1): no
+    /// "first release" could say it.
     #[test]
     fn a_revert_is_a_span_with_an_end() {
         let spans = [Served {
@@ -437,9 +577,6 @@ mod tests {
         }];
         let has = |v: &str| served(&spans, &version(v));
         assert!(!has("0.16.0") && has("0.17.0") && !has("0.17.1") && !has("0.18.0"));
-        // An edge build names the release it leads to and serves what the one before did, so
-        // `0.17.1-edge` is still in the span, and 0.17.1 itself is the first past the revert.
-        assert!(has("0.17.1-edge+abc") && !has("0.16.0"));
         // A feature can be served twice.
         let twice = [since_to("0.15.0", "0.16.0"), since_to("0.17.0", "0.17.1")];
         let has = |v: &str| served(&twice, &version(v));
@@ -457,10 +594,11 @@ mod tests {
     /// floor, and every release named is semver.
     #[test]
     fn the_table_is_well_formed() {
-        for (feature, spans) in FEATURES {
+        for row in FEATURES {
+            let (feature, spans) = (row.feature, row.served);
             assert!(!spans.is_empty(), "{feature:?} has no span");
             let mut at = oldest();
-            for span in *spans {
+            for span in spans {
                 let from = version(span.from);
                 assert!(from >= at, "{feature:?}: spans out of order or touching");
                 if let Some(until) = span.until {

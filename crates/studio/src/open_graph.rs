@@ -3142,11 +3142,11 @@ mod tests {
         modal.update_in(cx, |modal, window, cx| {
             modal.select(connection.clone(), window, cx)
         });
-        // Choosing it asked again: the state moved off the refusal (the fake server answers at
-        // once, so it may already be connected).
-        assert_ne!(
+        // Choosing it asked again; the fake server answers at once, so it is already connected.
+        cx.run_until_parked();
+        assert_eq!(
             connection.read_with(cx, |connection, _| connection.state.clone()),
-            ConnectionState::Unauthorized
+            ConnectionState::Ready
         );
     }
 
