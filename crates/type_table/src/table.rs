@@ -9428,13 +9428,18 @@ impl TypeTable {
                 line_count,
                 cx.processor(move |this, range: Range<usize>, window, cx| {
                     this.note_looks(range.clone());
-                    this.want_relations(&drawn, window, cx);
-                    this.note_blob_columns(&drawn);
+                    this.frame_rows_drawn = this.rows_drawn(&drawn, window, cx);
+                    // A relationship or Blob cell is read for the columns the rows draw, not
+                    // every column the window's width picks: beside the inspector those reach
+                    // past the grid's edge, and their reads held the client's slots as a table
+                    // opened.
+                    let rows_drawn = this.frame_rows_drawn.clone();
+                    this.want_relations(&rows_drawn, window, cx);
+                    this.note_blob_columns(&rows_drawn);
                     // Their rows' relationship and Blob cells are asked for once the frame is
                     // out, for the rows these lines show, not every row between their first
                     // and last: grouped, a folded section's rows are on no line.
                     this.frame_line_range = Some(range.clone());
-                    this.frame_rows_drawn = this.rows_drawn(&drawn, window, cx);
                     this.drawn(window, cx);
                     #[cfg(test)]
                     {
@@ -10704,20 +10709,20 @@ impl TypeTable {
         cx.notify();
     }
 
-    /// The columns this frame's header and lines have places for, and the reads ask about:
-    /// the pinned first, those the window's width would show with one either side, the
-    /// cursor's and the edited cell's. A row lays out each cell it draws, so a wide type would
-    /// otherwise pay for every column on every scroll (`docs/drawing.md`); the rows draw the
-    /// cells of only those of these their own strip meets ([`Self::rows_drawn`]). Worked out
-    /// as the frame is drawn, before the grid is laid out, so the header draws the same.
+    /// The columns this frame's header and lines have places for: the pinned first, those the
+    /// window's width would show with one either side, the cursor's and the edited cell's. A
+    /// row lays out each cell it draws, so a wide type would otherwise pay for every column on
+    /// every scroll (`docs/drawing.md`); the rows draw, and read, the cells of only those of
+    /// these their own strip meets ([`Self::rows_drawn`]). Worked out as the frame is drawn,
+    /// before the grid is laid out, so the header draws the same.
     fn drawn_columns(&self, window: &Window, cx: &App) -> Vec<bool> {
         self.drawn_columns_within(window.viewport_size().width, cx)
     }
 
     /// Of the columns `drawn` for the frame ([`Self::drawn_columns`]), those whose cells the
     /// rows draw: the ones the scrolled part of the rows meets, by its width in this frame.
-    /// The window's width bounds the grid's before the grid is laid out, so the header and the
-    /// reads pick from it; but beside the sidebar and the inspector the grid is about half the
+    /// The window's width bounds the grid's before the grid is laid out, so the header picks
+    /// from it; but beside the sidebar and the inspector the grid is about half the
     /// window, and every row drew the cells of several columns past its edge (with the
     /// relationship columns there, a sixth of a scroll frame). The header's scrolled strip
     /// tracks the table's horizontal scroll handle and comes before the rows in the view
@@ -10725,7 +10730,10 @@ impl TypeTable {
     /// this frame's width of the scrolled part before the list asks for the lines to draw, also
     /// when a dock closes beside the grid. The width read here is the part every row scrolls,
     /// with the pinned column already left out. The header and every line keep the same
-    /// places; a column the rows leave out is an empty box as wide as it is, as a gap is.
+    /// places; a column the rows leave out is an empty box as wide as it is, as a gap is. The
+    /// rows' relationship and Blob cells are read for these columns ([`Self::want_relations`],
+    /// [`Self::note_blob_columns`]): a column scrolled in from past the one either side shows
+    /// its counts or Blob values a read later.
     fn rows_drawn(&self, drawn: &[bool], window: &Window, cx: &App) -> Vec<bool> {
         let view = self
             .table_state
@@ -16258,6 +16266,135 @@ mod tests {
         );
         let (picked, rows) = frame(cx);
         assert_eq!(rows, picked);
+    }
+
+    /// A table reads the relationship and Blob cells of the columns its rows draw: in a grid
+    /// narrower than its window, as beside the inspector, a relationship or Blob column the
+    /// window's width picks but past the grid's edge reads nothing, and its read waits until the
+    /// grid shows it.
+    #[gpui::test]
+    async fn rows_read_the_relationships_of_the_columns_they_draw(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let properties: String = (1..=4).map(|i| format!("  p{i:02}: String?\n")).collect();
+        let schema = format!(
+            "node Person {{\n  slug: String @key\n{properties}  doc: Blob?\n}}\nedge Knows: Person -> Person\n"
+        );
+        let people: Vec<Value> = (0..40)
+            .map(|i| {
+                let id = format!("p{i:03}");
+                serde_json::json!({"n": {"@id": id, "slug": id}})
+            })
+            .collect();
+        let (session, asked) = crate::test_support::session_routing(
+            &schema,
+            move |request| match request["name"].as_str() {
+                Some("studio_page") => Value::from(people.clone()),
+                _ => serde_json::json!([]),
+            },
+            cx,
+        );
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let table = cx.new(|cx| {
+                TypeTable::new(
+                    WeakEntity::new_invalid(),
+                    session,
+                    "Person".into(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            NarrowHost {
+                table,
+                width: px(400.),
+            }
+        });
+        cx.run_until_parked();
+        let table = host.read_with(cx, |host, _| host.table.clone());
+        let relationship_columns: Vec<usize> = table.read_with(cx, |table, _| {
+            (0..table.columns.len())
+                .filter(|&col| table.columns[col].relationship().is_some())
+                .collect()
+        });
+        assert!(!relationship_columns.is_empty());
+        let blob_column = table.read_with(cx, |table, _| {
+            table
+                .columns
+                .iter()
+                .position(|column| column.property().is_some_and(|p| p.name == "doc"))
+                .unwrap()
+        });
+        let (picked, rows) = table.read_with(cx, |table, _| {
+            (table.frame_drawn.clone(), table.frame_rows_drawn.clone())
+        });
+        assert!(
+            relationship_columns
+                .iter()
+                .chain([&blob_column])
+                .all(|&col| picked[col] && !rows[col]),
+            "the window's width picks the relationship and Blob columns, past the grid's edge: {picked:?} {rows:?}"
+        );
+        cx.executor().advance_clock(BLOB_READ_AFTER);
+        cx.run_until_parked();
+        let blobs_asked = |table: &TypeTable| {
+            table
+                .rows
+                .iter()
+                .filter(|row| table.blobs.contains(&row.id, "doc"))
+                .count()
+        };
+        table.read_with(cx, |table, _| {
+            assert!(table.blob_columns.is_empty(), "{:?}", table.blob_columns);
+            assert_eq!(blobs_asked(table), 0, "no Blob cell past the edge is read");
+        });
+        let relationship_reads = |asked: &std::sync::Mutex<Vec<String>>| {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|name| name.starts_with("studio_page_"))
+                .count()
+        };
+        assert_eq!(
+            relationship_reads(&asked),
+            0,
+            "nothing is read for columns the rows leave empty: {:?}",
+            asked.lock().unwrap()
+        );
+        table.read_with(cx, |table, _| assert!(table.relations_drawn.is_empty()));
+
+        // The grid widens to show them, as when the inspector closes: their reads go then.
+        host.update(cx, |host, cx| {
+            host.width = px(6000.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(BLOB_READ_AFTER);
+        cx.run_until_parked();
+        assert!(
+            relationship_reads(&asked) > 0,
+            "the columns shown are read: {:?}",
+            asked.lock().unwrap()
+        );
+        table.read_with(cx, |table, _| {
+            let shown = table
+                .rows
+                .get(table.lines_drawn.clone())
+                .unwrap_or_default();
+            assert!(!shown.is_empty());
+            assert_eq!(table.relations_drawn.len(), relationship_columns.len());
+            assert!(shown.iter().all(|row| {
+                table
+                    .relations_drawn
+                    .iter()
+                    .all(|key| table.relations.contains(&row.id, key))
+            }));
+            assert_eq!(table.blob_columns, ["doc"]);
+            assert!(shown.iter().all(|row| table.blobs.contains(&row.id, "doc")));
+        });
     }
 
     /// A row put in or taken out moves the rows after it: the places drawn hold other rows
