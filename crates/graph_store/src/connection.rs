@@ -87,18 +87,43 @@ impl ConnectionState {
             ConnectionState::Idle => "Not connected".into(),
             ConnectionState::Connecting => "Connecting…".into(),
             ConnectionState::Ready => "Connected".into(),
-            ConnectionState::ContractMismatch { served } => match served {
-                Some(served) => format!(
-                    "Server speaks {served}; Studio speaks {}",
-                    graph_client::CONTRACT
-                ),
-                None => "Server did not say which contract it speaks".into(),
-            },
+            ConnectionState::ContractMismatch { served } => {
+                let served = served.as_deref();
+                match crate::compat::contract_mismatch(served).side {
+                    crate::compat::Side::ServerOlder => {
+                        format!("Server too old (contract {})", served.unwrap_or_default())
+                    }
+                    crate::compat::Side::ServerNewer => format!(
+                        "Server newer than Studio (contract {})",
+                        served.unwrap_or_default()
+                    ),
+                    crate::compat::Side::Unknown => {
+                        "Server did not say which contract it speaks".into()
+                    }
+                }
+            }
             ConnectionState::Unauthorized => "Token refused".into(),
             ConnectionState::Unreachable(_) => "Unreachable".into(),
             ConnectionState::Incompatible { route, .. } => {
                 format!("Studio cannot read {route}")
             }
+        }
+    }
+}
+
+impl ConnectionState {
+    /// What the state means and what to do, in full, for the places with room for it: which side
+    /// is out of date, the versions, the remedy. `None` for a state with nothing to add to its
+    /// [`Self::label`].
+    pub fn explain(&self) -> Option<String> {
+        match self {
+            ConnectionState::ContractMismatch { served } => {
+                Some(crate::compat::contract_mismatch(served.as_deref()).text())
+            }
+            ConnectionState::Incompatible { route, detail } => {
+                Some(crate::compat::unreadable_answer(route, detail))
+            }
+            _ => None,
         }
     }
 }
@@ -3438,7 +3463,13 @@ mod tests {
                 served: Some("0.13".into())
             }
         );
-        assert_eq!(refused.label(), "Server speaks 0.13; Studio speaks 0.14");
+        assert_eq!(refused.label(), "Server too old (contract 0.13)");
+        let said = refused.explain().unwrap();
+        assert!(said.contains("older") && said.contains("upgrade it to Omnigraph 0.14.0"));
+        assert_eq!(
+            connect_to("0.15", cx).label(),
+            "Server newer than Studio (contract 0.15)"
+        );
         assert_eq!(
             connect_to(graph_client::CONTRACT, cx),
             ConnectionState::Ready

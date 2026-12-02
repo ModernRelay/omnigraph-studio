@@ -111,6 +111,118 @@ fn served(spans: &[Served], release: &Version) -> bool {
     })
 }
 
+/// Which side of a contract mismatch is out of date, from the numbers: the server's contract
+/// against the one Studio speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The server speaks an older contract: it is the one to upgrade.
+    ServerOlder,
+    /// The server speaks a newer contract: Studio is the one to update.
+    ServerNewer,
+    /// The server named no contract, or one that is not `major.minor`: not clear it is an
+    /// Omnigraph server.
+    Unknown,
+}
+
+/// What a refused contract means, in the words a person is told: which side is out of date, the
+/// numbers, and what to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    pub side: Side,
+    /// What is wrong, with the versions.
+    pub headline: String,
+    /// What to do about it.
+    pub remedy: String,
+}
+
+impl Mismatch {
+    /// Headline and remedy as one text.
+    pub fn text(&self) -> String {
+        format!("{} {}", self.headline, self.remedy)
+    }
+}
+
+/// `major.minor` as the contract header writes it.
+fn contract_number(text: &str) -> Option<(u64, u64)> {
+    let (major, minor) = text.trim().split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// The newest release in [`TESTED`].
+pub fn newest_tested() -> &'static str {
+    TESTED.last().expect("TESTED names the floor at least")
+}
+
+/// What a server that answers contract `served` (the `omnigraph-http-api` header; `None` when it
+/// sent none) is to Studio, which speaks `graph_client::CONTRACT`.
+pub fn contract_mismatch(served: Option<&str>) -> Mismatch {
+    let ours = graph_client::CONTRACT;
+    let theirs = served.and_then(contract_number);
+    let side = match (theirs, contract_number(ours)) {
+        (Some(theirs), Some(ours)) if theirs < ours => Side::ServerOlder,
+        (Some(theirs), Some(ours)) if theirs > ours => Side::ServerNewer,
+        _ => Side::Unknown,
+    };
+    let served = served.unwrap_or("none");
+    let (headline, remedy) = match side {
+        Side::ServerOlder => (
+            format!(
+                "This server is older than Studio supports: it speaks contract {served}, and \
+                 Studio speaks {ours} (Omnigraph {FLOOR} or later)."
+            ),
+            format!("Ask its administrator to upgrade it to Omnigraph {FLOOR} or later."),
+        ),
+        Side::ServerNewer => (
+            format!(
+                "This server is newer than this Studio: it speaks contract {served}, and Studio \
+                 speaks {ours} (tested with Omnigraph {FLOOR} to {}).",
+                newest_tested()
+            ),
+            "Update Studio (Check for updates). If there is no newer Studio yet, this one \
+             cannot read this server."
+                .to_owned(),
+        ),
+        Side::Unknown => (
+            format!(
+                "This server did not say which contract it speaks (got {served}); Studio needs \
+                 {ours}."
+            ),
+            "Check the address: it may not be an Omnigraph server, or a proxy may strip its \
+             headers."
+                .to_owned(),
+        ),
+    };
+    Mismatch {
+        side,
+        headline,
+        remedy,
+    }
+}
+
+/// What Studio knows of a server's release against what CI proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The release is one of [`TESTED`].
+    Tested,
+    /// Newer than every tested release: Studio works from the contract and its table.
+    NewerThanTested,
+    /// Not tested, though not newer than the newest tested: a release between two, or an edge
+    /// build.
+    Untested,
+    /// The server did not say which release it is: Studio assumes [`FLOOR`].
+    Unreadable,
+}
+
+/// The message when a health answer cannot be read at all, as the state names it.
+pub fn unreadable_answer(route: &str, detail: &str) -> String {
+    format!(
+        "Studio could not read the answer of {route} ({detail}). This Studio was built for \
+         Omnigraph {FLOOR} to {}, so the server may be newer. Update Studio (Check for \
+         updates), or ask the server's administrator which release it runs.",
+        newest_tested()
+    )
+}
+
 /// What a server serves, by its release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerFeatures {
@@ -183,6 +295,38 @@ impl ServerFeatures {
     /// [`FLOOR`].
     pub fn version_read(&self) -> bool {
         self.read
+    }
+
+    /// Where the server's release stands against what CI proves.
+    pub fn standing(&self) -> Standing {
+        if !self.read {
+            Standing::Unreadable
+        } else if TESTED.iter().any(|tested| self.release == version(tested)) {
+            Standing::Tested
+        } else if self.release > version(newest_tested()) {
+            Standing::NewerThanTested
+        } else {
+            Standing::Untested
+        }
+    }
+
+    /// The line the connection's card shows of the server's release: the release, and where it
+    /// stands. Says nothing alarming of a release that is merely newer: everything Studio uses
+    /// is read from the contract and the table.
+    pub fn standing_text(&self) -> String {
+        let release = &self.release;
+        match self.standing() {
+            Standing::Tested => format!("Omnigraph {release} · tested"),
+            Standing::NewerThanTested => format!(
+                "Omnigraph {release} · newer than this Studio was tested with ({}); update \
+                 Studio if something does not work",
+                newest_tested()
+            ),
+            Standing::Untested => format!("Omnigraph {release} · not among the tested releases"),
+            Standing::Unreadable => {
+                format!("This server did not say which release it is; Studio assumes {FLOOR}")
+            }
+        }
     }
 }
 
@@ -343,5 +487,59 @@ mod tests {
     fn the_agent_cli_is_no_older_than_the_targets_cli() {
         assert!(version(AGENT_CLI_FIRST_RELEASE) >= version(CLI_FIRST_RELEASE));
         assert!(version(CLI_FIRST_RELEASE) >= oldest());
+    }
+
+    fn features(version: &str) -> ServerFeatures {
+        ServerFeatures::of(Some(version))
+    }
+
+    /// Which side is out of date comes from the numbers; each text names both versions and says
+    /// what to do.
+    #[test]
+    fn a_contract_mismatch_says_which_side_is_out_of_date() {
+        let older = contract_mismatch(Some("0.13"));
+        assert_eq!(older.side, Side::ServerOlder);
+        assert!(older.headline.contains("0.13") && older.headline.contains("0.14"));
+        assert!(older.remedy.contains("upgrade it to Omnigraph 0.14.0"));
+        let newer = contract_mismatch(Some("0.15"));
+        assert_eq!(newer.side, Side::ServerNewer);
+        assert!(newer.headline.contains("0.15") && newer.headline.contains("0.17.1"));
+        assert!(newer.remedy.starts_with("Update Studio"));
+        assert_eq!(contract_mismatch(Some("1.0")).side, Side::ServerNewer);
+        assert_eq!(contract_mismatch(Some("0.9")).side, Side::ServerOlder);
+        for odd in [None, Some(""), Some("abc"), Some("0")] {
+            assert_eq!(contract_mismatch(odd).side, Side::Unknown, "{odd:?}");
+        }
+    }
+
+    /// A release is tested, newer than any tested, or neither; one that cannot be read says so.
+    #[test]
+    fn a_release_stands_against_the_tested_set() {
+        for tested in TESTED {
+            assert_eq!(features(tested).standing(), Standing::Tested, "{tested}");
+        }
+        assert_eq!(features("0.18.0").standing(), Standing::NewerThanTested);
+        assert_eq!(features("1.2.3").standing(), Standing::NewerThanTested);
+        assert_eq!(features("0.16.1").standing(), Standing::Untested);
+        assert_eq!(features("0.17.0-edge+abc").standing(), Standing::Untested);
+        assert_eq!(
+            features("0.17.2-edge+abc").standing(),
+            Standing::NewerThanTested
+        );
+        assert_eq!(features("unknown").standing(), Standing::Unreadable);
+        assert_eq!(
+            features("0.17.1").standing_text(),
+            "Omnigraph 0.17.1 · tested"
+        );
+        assert!(
+            features("0.18.0")
+                .standing_text()
+                .contains("newer than this Studio")
+        );
+        assert!(
+            features("")
+                .standing_text()
+                .contains("did not say which release")
+        );
     }
 }

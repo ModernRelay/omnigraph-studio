@@ -4065,9 +4065,10 @@ impl Workspace {
                 let state = match (&connection.state, connection.latency) {
                     (ConnectionState::Ready, Some(latency)) => {
                         format!(
-                            "{} · contract {} · {}",
+                            "{} · contract {} · {} · {}",
                             connection.label(),
                             graph_client::CONTRACT,
+                            connection.features.standing_text(),
                             studio_ui::format_elapsed(latency)
                         )
                     }
@@ -4118,9 +4119,15 @@ impl Workspace {
                 _ => None,
             }
         });
-        let said = match &unreachable {
-            Some(why) => format!("{state}: {}", studio_ui::clause(why)),
-            None => state.clone(),
+        // A server Studio cannot use says which side is out of date and what to do, in full.
+        let explained = self
+            .session
+            .as_ref()
+            .and_then(|session| session.read(cx).connection.read(cx).state.explain());
+        let said = match (&unreachable, &explained) {
+            (Some(why), _) => format!("{state}: {}", studio_ui::clause(why)),
+            (None, Some(explained)) => format!("{state}. {explained}"),
+            (None, None) => state.clone(),
         };
         let mut tooltip = connection_tooltip(&url, &said, actor.as_deref());
         if let Some(reason) = &unavailable {
