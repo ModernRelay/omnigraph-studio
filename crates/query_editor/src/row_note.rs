@@ -189,12 +189,12 @@ impl Render for RowNote {
                         let at_commit = self.at_commit.clone();
                         move |event: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
                             window.dispatch_action(
-                                Box::new(OpenNodePage {
-                                    type_name: type_name.clone(),
-                                    id: id.clone(),
-                                    at_commit: at_commit.clone(),
-                                    preview: !studio_ui::ds::keeps_tab(event, cx),
-                                }),
+                                Box::new(OpenNodePage::new(
+                                    type_name.clone(),
+                                    id.clone(),
+                                    at_commit.clone(),
+                                    !studio_ui::ds::keeps_tab(event, cx),
+                                )),
                                 cx,
                             )
                         }

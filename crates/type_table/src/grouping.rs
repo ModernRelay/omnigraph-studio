@@ -315,6 +315,18 @@ impl Grouping {
         }
     }
 
+    /// The rows the grid shows, in line order: those of the open sections.
+    pub fn shown_rows(&self) -> Vec<usize> {
+        self.line_map().rows().collect()
+    }
+
+    /// Whether the grouped read holds rows it has not read: a section with more to read, or
+    /// values the sections do not list.
+    pub fn has_unread(&self) -> bool {
+        self.sections().iter().any(Section::has_more)
+            || (!self.complete && matches!(self.sections, Loadable::Loaded(_)))
+    }
+
     /// The grid's lines, by section: each header, then its rows and a read-more line while it
     /// is open.
     pub fn line_map(&self) -> Lines {

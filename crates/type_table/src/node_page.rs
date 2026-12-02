@@ -7,6 +7,8 @@ use gpui::{
 };
 use graph_store::GraphSession;
 use serde_json::json;
+use studio_actions::graph::{OpenNodePage, PageList};
+use studio_actions::node::{NextInList, PreviousInList};
 use studio_actions::{ViewKind, ViewLink};
 use studio_workspace::{Inspected, InspectedNode, Item, ItemEvent, SavedItem};
 use ui::prelude::*;
@@ -29,6 +31,9 @@ pub struct NodePage {
     toolbar: (bool, bool),
     /// The related node selected on the page as the inspector was last told of it.
     selected: Option<InspectedNode>,
+    /// The list the page was opened from, which previous and next step through. Not saved: a
+    /// restored page, a link or a search hit is opened from no list.
+    list: Option<(PageList, usize)>,
     _subscription: Subscription,
 }
 
@@ -81,6 +86,7 @@ impl NodePage {
             tab: (String::new(), false),
             toolbar: (true, false),
             selected: None,
+            list: None,
             _subscription: subscription,
         };
         page.tab = (page.title(cx), page.view.read(cx).is_newer());
@@ -92,6 +98,41 @@ impl NodePage {
     #[cfg(test)]
     pub(crate) fn view(&self) -> &Entity<NodePeek> {
         &self.view
+    }
+
+    /// Opened from `list`: the page steps through it. A list that does not hold this node is
+    /// none: there is no place to step from. The place is found once, here.
+    pub(crate) fn set_list(&mut self, list: PageList, cx: &mut Context<Self>) {
+        self.list = list
+            .position(&self.type_name, &self.id)
+            .map(|at| (list, at));
+        cx.notify();
+    }
+
+    /// Where the page is in its list, and the list's size: none when it was opened from no list.
+    fn place(&self) -> Option<(usize, usize)> {
+        let (list, at) = self.list.as_ref()?;
+        Some((*at, list.nodes().len()))
+    }
+
+    /// Opens the page of the node `by` places away in the list, in the preview slot, with the
+    /// same list. Past either end it does nothing.
+    fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((at, len)), Some((list, _))) = (self.place(), self.list.as_ref()) else {
+            return;
+        };
+        let Some(to) = at.checked_add_signed(by).filter(|to| *to < len) else {
+            return;
+        };
+        let node = &list.nodes()[to];
+        let action = OpenNodePage::new(
+            node.type_name.clone(),
+            node.id.clone(),
+            self.at_commit.clone(),
+            true,
+        )
+        .from_list(list.clone());
+        window.dispatch_action(Box::new(action), cx);
     }
 
     /// What names the tab: the node's label once the page reads it, else the one the tab was
@@ -137,8 +178,18 @@ impl Item for NodePage {
         self.selected.clone().map(Inspected::Node)
     }
 
+    /// The page's view (selection and scroll) and the list it steps through: Back to a page a
+    /// step replaced reopens it with both, so `j` goes on from where it left off (navigation.md,
+    /// R3). The page's place in the list is not saved: it is the node's position in the list.
     fn place_state(&self, cx: &App) -> Option<serde_json::Value> {
-        self.view.read(cx).place_state()
+        let mut state = self.view.read(cx).place_state()?;
+        if let (Some((list, _)), Some(state)) = (&self.list, state.as_object_mut()) {
+            state.insert(
+                "list".into(),
+                serde_json::json!({ "nodes": list.nodes(), "more": list.more() }),
+            );
+        }
+        Some(state)
     }
 
     fn restore_place(
@@ -149,6 +200,14 @@ impl Item for NodePage {
     ) {
         self.view
             .update(cx, |view, cx| view.restore_place(state, cx));
+        let list = state.get("list").and_then(|list| {
+            let nodes: Vec<studio_actions::graph::ResultNode> =
+                serde_json::from_value(list.get("nodes")?.clone()).ok()?;
+            Some(PageList::new(nodes, list.get("more")?.as_bool()?))
+        });
+        if let Some(list) = list {
+            self.set_list(list, cx);
+        }
     }
 
     fn views(&self, _cx: &App) -> Vec<ViewLink> {
@@ -246,6 +305,7 @@ impl NodePage {
         studio_ui::ds::toolbar(cx)
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
             .child(div().flex_1())
+            .children(self.render_steps(cx))
             .child(
                 studio_ui::ds::toolbar_actions()
                     // The eye shows only when it changes something, as on a tree.
@@ -267,11 +327,85 @@ impl NodePage {
     }
 }
 
+impl NodePage {
+    /// "3 / 200 ↑ ↓" for a page opened from a list: where it is, and the two steps. Nothing for
+    /// a page opened from a link.
+    fn render_steps(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use studio_ui::ds;
+        let (at, len) = self.place()?;
+        let more = self.list.as_ref().is_some_and(|(list, _)| list.more());
+        let focus = self.view.read(cx).focus_handle(cx);
+        let count = if more {
+            format!("{} / {}+", ds_count(at + 1), ds_count(len))
+        } else {
+            format!("{} / {}", ds_count(at + 1), ds_count(len))
+        };
+        let button = |id: &'static str,
+                      icon: IconName,
+                      action: &dyn gpui::Action,
+                      title: &str,
+                      none: &str,
+                      ends: bool| {
+            let tip = if ends {
+                ds::tooltip(none.to_owned())
+            } else {
+                ds::tooltip_for_action_in(title.to_owned(), action, &focus)
+            };
+            ds::row_icon_button(id, icon)
+                .icon_color(Color::Muted)
+                .disabled(ends)
+                .tip(tip)
+        };
+        use ds::Tipped as _;
+        Some(
+            h_flex()
+                .gap(px(ds::space::XS))
+                .items_center()
+                .child(ds::text::meta(count))
+                .child(
+                    button(
+                        "previous-in-list",
+                        IconName::ArrowUp,
+                        &PreviousInList,
+                        "Previous in the list",
+                        "This is the first row of the list",
+                        at == 0,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.step(-1, window, cx))),
+                )
+                .child(
+                    button(
+                        "next-in-list",
+                        IconName::ArrowDown,
+                        &NextInList,
+                        "Next in the list",
+                        if more {
+                            "The rows after these were not read: go back to the table to read more"
+                        } else {
+                            "This is the last row of the list"
+                        },
+                        at + 1 == len,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.step(1, window, cx))),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn ds_count(n: usize) -> String {
+    studio_ui::group_digits(n)
+}
+
 impl Render for NodePage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id("node-page")
             .key_context("NodePage")
+            .on_action(
+                cx.listener(|this, _: &PreviousInList, window, cx| this.step(-1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NextInList, window, cx| this.step(1, window, cx)))
             .size_full()
             .bg(studio_ui::ds::surface::document(cx))
             .child(self.render_toolbar(cx))
@@ -309,5 +443,114 @@ mod tests {
         });
         cx.run_until_parked();
         page.read_with(cx, |page, cx| assert_eq!(page.title(cx), "p1"));
+    }
+
+    /// A page opened from a list steps through it in the preview slot, with the list it came
+    /// from, and stops at either end; one opened from no list has no strip.
+    #[gpui::test]
+    async fn a_page_steps_through_the_list_it_was_opened_from(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let opened: std::rc::Rc<std::cell::RefCell<Vec<OpenNodePage>>> = Default::default();
+        cx.update(|cx| {
+            let heard = opened.clone();
+            cx.on_action(move |action: &OpenNodePage, _| heard.borrow_mut().push(action.clone()));
+        });
+        let schema = "node Person {\n  slug: String @key\n  name: String\n}\n";
+        let rows = json!([{"n": {"@id": "p2", "slug": "p2", "name": "Two"}}]);
+        let session = crate::test_support::session_reading(schema, rows, cx);
+        let (page, cx) = cx.add_window_view(move |_, cx| {
+            NodePage::new(session, "Person".into(), "p2".into(), None, None, cx)
+        });
+        cx.run_until_parked();
+        page.update_in(cx, |page, window, cx| {
+            assert!(page.place().is_none(), "no list, no strip");
+            page.step(1, window, cx);
+        });
+        assert!(opened.borrow().is_empty(), "and nothing to step to");
+
+        let list = page_list(&["p1", "p2", "p3"], false);
+        page.update_in(cx, |page, window, cx| {
+            page.set_list(list, cx);
+            assert_eq!(page.place(), Some((1, 3)));
+            page.step(1, window, cx);
+            page.step(-1, window, cx);
+        });
+        let opened = opened.borrow();
+        assert_eq!(opened.len(), 2);
+        assert_eq!((opened[0].id.as_str(), opened[1].id.as_str()), ("p3", "p1"));
+        assert!(opened.iter().all(|a| a.preview));
+        assert!(opened.iter().all(|a| a.list.is_some()));
+    }
+
+    fn page_list(ids: &[&str], more: bool) -> PageList {
+        PageList::new(
+            ids.iter().map(|id| studio_actions::graph::ResultNode {
+                type_name: "Person".into(),
+                id: (*id).into(),
+                label: None,
+            }),
+            more,
+        )
+    }
+
+    /// Back to a page a step replaced reopens it with the list it stepped through, as its place
+    /// says: the same list, the page's own position in it, and nothing for a page with none.
+    #[gpui::test]
+    async fn a_reopened_page_gets_its_list_back_with_its_place(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let schema = "node Person {\n  slug: String @key\n  name: String\n}\n";
+        let session = crate::test_support::session_reading(schema, json!([]), cx);
+        let make = |session: Entity<GraphSession>| {
+            move |_: &mut Window, cx: &mut Context<NodePage>| {
+                NodePage::new(session, "Person".into(), "p2".into(), None, None, cx)
+            }
+        };
+        let (page, cx) = cx.add_window_view(make(session.clone()));
+        page.update(cx, |page, cx| {
+            let no_list = Item::place_state(page, cx).unwrap();
+            assert!(no_list.get("list").is_none(), "no list, none saved");
+            page.set_list(page_list(&["p1", "p2", "p3"], true), cx);
+        });
+        let state = page.read_with(cx, |page, cx| Item::place_state(page, cx).unwrap());
+        let (again, cx) = cx.add_window_view(make(session));
+        again.update_in(cx, |page, window, cx| {
+            assert_eq!(page.place(), None, "made from no list");
+            Item::restore_place(page, &state, window, cx);
+            assert_eq!(page.place(), Some((1, 3)));
+            assert!(page.list.as_ref().unwrap().0.more());
+        });
+    }
+
+    /// A list that names a node twice, as a table grouped by a relationship does, holds it once:
+    /// next walks every node and ends, and the page's place and the count are the node's own.
+    #[gpui::test]
+    async fn next_walks_a_list_that_named_a_node_twice_to_its_end(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let schema = "node Person {\n  slug: String @key\n  name: String\n}\n";
+        let session = crate::test_support::session_reading(schema, json!([]), cx);
+        let (page, cx) = cx.add_window_view(move |_, cx| {
+            NodePage::new(session, "Person".into(), "p2".into(), None, None, cx)
+        });
+        let list = page_list(&["p1", "p2", "p1", "p3"], false);
+        assert_eq!(list.nodes().len(), 3);
+        page.update(cx, |page, cx| {
+            page.set_list(list.clone(), cx);
+            assert_eq!(page.place(), Some((1, 3)));
+        });
+        // A page that is not in its list has no place to step from.
+        let other = page_list(&["p7"], false);
+        page.update(cx, |page, cx| {
+            page.set_list(other, cx);
+            assert_eq!(page.place(), None);
+        });
     }
 }

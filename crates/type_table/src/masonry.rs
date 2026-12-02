@@ -28,6 +28,14 @@ impl Place {
     }
 }
 
+/// What the next row takes: a tile of a shape (height over width), or no place at all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fit {
+    Shape(f32),
+    /// The row is left out: it takes no place and no room, and later rows keep their order.
+    Skip,
+}
+
 /// The columns and what is placed in them, for one column count and width.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Masonry {
@@ -36,12 +44,14 @@ pub struct Masonry {
     gap: f32,
     /// What a tile adds to its preview's height: its frame and its caption.
     chrome: f32,
-    /// By row: the first `places.len()` rows are placed.
-    places: Vec<Place>,
+    /// By row: the first `places.len()` rows are decided, each placed or skipped.
+    places: Vec<Option<Place>>,
     /// Each column's rows, top to bottom.
     by_column: Vec<Vec<usize>>,
     /// Where each column's next tile goes.
     bottoms: Vec<f32>,
+    /// How many rows were skipped since the last one placed.
+    skip_run: usize,
 }
 
 impl Masonry {
@@ -57,6 +67,7 @@ impl Masonry {
             places: Vec::new(),
             by_column: vec![Vec::new(); columns],
             bottoms: vec![0.; columns],
+            skip_run: 0,
         }
     }
 
@@ -73,13 +84,36 @@ impl Masonry {
         self.columns == columns.max(1) && (self.width - width).abs() < 0.5
     }
 
-    /// How many rows are placed: rows `0..placed()`.
+    /// How many rows are decided, placed or skipped: rows `0..placed()`.
     pub fn placed(&self) -> usize {
         self.places.len()
     }
 
     pub fn place_of(&self, row: usize) -> Option<&Place> {
-        self.places.get(row)
+        self.places.get(row)?.as_ref()
+    }
+
+    /// How many of the decided rows were skipped.
+    #[cfg(test)]
+    pub fn skipped(&self) -> usize {
+        self.places.iter().filter(|place| place.is_none()).count()
+    }
+
+    /// The first and the last row that has a place.
+    pub fn first(&self) -> Option<usize> {
+        self.by_column
+            .iter()
+            .filter_map(|column| column.first())
+            .copied()
+            .min()
+    }
+
+    pub fn last(&self) -> Option<usize> {
+        self.by_column
+            .iter()
+            .filter_map(|column| column.last())
+            .copied()
+            .max()
     }
 
     /// A preview's height in a column, for a shape (height over width).
@@ -99,19 +133,51 @@ impl Masonry {
         };
         self.bottoms[column] = place.bottom() + self.gap;
         self.by_column[column].push(self.places.len());
-        self.places.push(place);
+        self.places.push(Some(place));
+        self.skip_run = 0;
         place
+    }
+
+    /// Decides the next row to have no place.
+    pub fn skip(&mut self) {
+        self.places.push(None);
+        self.skip_run += 1;
+    }
+
+    /// How many rows in a row, ending at the last one decided, were skipped.
+    pub fn skip_run(&self) -> usize {
+        self.skip_run
+    }
+
+    /// The nearest row after `row` that has a place, and the nearest before it.
+    pub fn next_shown(&self, row: usize) -> Option<usize> {
+        (row + 1..self.places.len()).find(|&r| self.places[r].is_some())
+    }
+
+    pub fn prev_shown(&self, row: usize) -> Option<usize> {
+        (0..row.min(self.places.len()))
+            .rev()
+            .find(|&r| self.places[r].is_some())
+    }
+
+    fn at(&self, row: usize) -> &Place {
+        self.places[row]
+            .as_ref()
+            .expect("a row in a column has a place")
     }
 
     /// Places rows from the next one on while their shapes are known (`shape(row)`), up to
     /// `rows`; stops at the first row whose shape is not.
-    pub fn place_known(&mut self, rows: usize, shape: impl Fn(usize) -> Option<f32>) -> usize {
+    pub fn place_known(&mut self, rows: usize, shape: impl Fn(usize) -> Option<Fit>) -> usize {
         let before = self.places.len();
         while self.places.len() < rows {
-            let Some(ratio) = shape(self.places.len()) else {
-                break;
-            };
-            self.place(ratio);
+            match shape(self.places.len()) {
+                None => break,
+                Some(Fit::Shape(ratio)) => {
+                    self.place(ratio);
+                }
+                Some(Fit::Skip) => self.skip(),
+            }
         }
         self.places.len() - before
     }
@@ -126,7 +192,7 @@ impl Masonry {
         self.by_column
             .iter()
             .filter_map(|column| column.last())
-            .map(|&row| self.places[row].bottom())
+            .map(|&row| self.at(row).bottom())
             .fold(0., f32::max)
     }
 
@@ -147,11 +213,11 @@ impl Masonry {
             .by_column
             .iter()
             .flat_map(|column| {
-                let first = column.partition_point(|&row| self.places[row].bottom() <= span.start);
+                let first = column.partition_point(|&row| self.at(row).bottom() <= span.start);
                 column[first..]
                     .iter()
                     .copied()
-                    .take_while(|&row| self.places[row].top < span.end)
+                    .take_while(|&row| self.at(row).top < span.end)
             })
             .collect();
         rows.sort_unstable();
@@ -160,7 +226,7 @@ impl Masonry {
 
     /// The tile above or below `row` in its column (`by` −1 or 1).
     pub fn vertical(&self, row: usize, by: isize) -> Option<usize> {
-        let place = self.places.get(row)?;
+        let place = self.place_of(row)?;
         let column = &self.by_column[place.column];
         let at = column.iter().position(|&r| r == row)?;
         let next = at.checked_add_signed(by)?;
@@ -170,12 +236,12 @@ impl Masonry {
     /// The tile in the next column left or right (`by` −1 or 1) whose vertical middle is
     /// nearest `row`'s, the higher of two as near.
     pub fn across(&self, row: usize, by: isize) -> Option<usize> {
-        let place = self.places.get(row)?;
+        let place = self.place_of(row)?;
         let column = place.column.checked_add_signed(by)?;
         let middle = place.middle();
         self.by_column.get(column)?.iter().copied().min_by(|a, b| {
-            let da = (self.places[*a].middle() - middle).abs();
-            let db = (self.places[*b].middle() - middle).abs();
+            let da = (self.at(*a).middle() - middle).abs();
+            let db = (self.at(*b).middle() - middle).abs();
             da.total_cmp(&db).then(a.cmp(b))
         })
     }
@@ -217,18 +283,61 @@ mod tests {
         let mut known: Vec<Option<f32>> = shapes.iter().map(|&s| Some(s)).collect();
         known[3] = None;
         let mut m = masonry();
-        assert_eq!(m.place_known(shapes.len(), |row| known[row]), 3);
+        assert_eq!(
+            m.place_known(shapes.len(), |row| known[row].map(Fit::Shape)),
+            3
+        );
         let early: Vec<Place> = (0..3).map(|row| *m.place_of(row).unwrap()).collect();
         // Shapes 4 to 6 landed first, then 3: nothing past 3 was placed meanwhile.
-        assert_eq!(m.place_known(shapes.len(), |row| known[row]), 0);
+        assert_eq!(
+            m.place_known(shapes.len(), |row| known[row].map(Fit::Shape)),
+            0
+        );
         known[3] = Some(shapes[3]);
-        assert_eq!(m.place_known(shapes.len(), |row| known[row]), 4);
+        assert_eq!(
+            m.place_known(shapes.len(), |row| known[row].map(Fit::Shape)),
+            4
+        );
         for (row, place) in early.iter().enumerate() {
             assert_eq!(m.place_of(row), Some(place), "row {row} moved");
         }
         let mut all = masonry();
-        all.place_known(shapes.len(), |row| Some(shapes[row]));
+        all.place_known(shapes.len(), |row| Some(Fit::Shape(shapes[row])));
         assert_eq!(m, all);
+    }
+
+    /// A skipped row takes no place and no room: the rows after it go where they would have
+    /// gone had it never been in the set, and the arrows pass over it.
+    #[test]
+    fn a_skipped_row_takes_no_room_and_keeps_the_order() {
+        let mut m = masonry();
+        let fits = [
+            Fit::Skip,
+            Fit::Shape(1.),
+            Fit::Skip,
+            Fit::Shape(1.),
+            Fit::Shape(2.),
+        ];
+        assert_eq!(m.place_known(fits.len(), |row| Some(fits[row])), 5);
+        assert_eq!(m.skipped(), 2);
+        assert!(m.place_of(0).is_none() && m.place_of(2).is_none());
+        let columns: Vec<usize> = [1, 3, 4]
+            .iter()
+            .map(|&r| m.place_of(r).unwrap().column)
+            .collect();
+        assert_eq!(columns, [0, 1, 2]);
+        assert_eq!((m.first(), m.last()), (Some(1), Some(4)));
+        assert_eq!(m.vertical(0, 1), None);
+        assert_eq!(m.meeting(0.0..10.), [1, 3, 4]);
+        assert_eq!((m.next_shown(1), m.next_shown(4)), (Some(3), None));
+        assert_eq!((m.prev_shown(3), m.prev_shown(1)), (Some(1), None));
+        // The run counts back from the last row decided, and a placed tile ends it.
+        assert_eq!(m.skip_run(), 0);
+        m.skip();
+        m.skip();
+        assert_eq!(m.skip_run(), 2);
+        m.place(1.);
+        assert_eq!(m.skip_run(), 0);
     }
 
     /// A tile is shown while it meets the span, whatever its column.

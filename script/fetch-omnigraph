@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Download an Omnigraph release's `omnigraph` and `omnigraph-server` into a directory, checked
+# against the release's own SHA-256 file. Used by the compatibility workflow and by hand:
+#
+#   script/fetch-omnigraph v0.17.1 /tmp/og-0.17.1    # then OMNIGRAPH_BIN=/tmp/og-0.17.1/omnigraph …
+#
+# The platform is this machine's (Linux or macOS, x86_64 or arm64). Needs `gh`, signed in.
+set -euo pipefail
+
+tag=${1:?usage: fetch-omnigraph <tag> <dir>}
+dir=${2:?usage: fetch-omnigraph <tag> <dir>}
+os=$(uname -s | tr '[:upper:]' '[:lower:]'); [[ $os == darwin ]] && os=macos
+arch=$(uname -m); [[ $arch == aarch64 ]] && arch=arm64
+asset=omnigraph-$os-$arch
+
+mkdir -p "$dir"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+gh release download "$tag" -R ModernRelay/omnigraph -p "$asset.tar.gz" -p "$asset.sha256" -D "$work"
+want=$(awk '{ print $1 }' "$work/$asset.sha256")
+have=$( (sha256sum "$work/$asset.tar.gz" 2> /dev/null || shasum -a 256 "$work/$asset.tar.gz") | awk '{ print $1 }')
+if [[ "$want" != "$have" ]]; then
+  echo "fetch-omnigraph: $tag $asset has sha256 $have, the release says $want" >&2
+  exit 1
+fi
+tar xzf "$work/$asset.tar.gz" -C "$dir" omnigraph omnigraph-server
+echo "$dir: $("$dir/omnigraph" version | head -1)"
