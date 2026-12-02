@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A script that serves one of Studio's development or measuring graphs, and whose generator
 needs Python modules beyond the standard library, checks for them before it writes anything
-(script/cards-server stopped on an ImportError after applying its cluster).
+(script/cards-server stopped on an ImportError after applying its cluster). That every write
+names its actor is script/check-direct-writes.py's.
 
     python3 script/test_dev_servers.py
 """
