@@ -10,7 +10,7 @@ use gpui::{Context, EventEmitter, Task};
 use graph_client::api::{GraphInfo, HealthOutput};
 use graph_client::{Challenge, GraphClient, ReadError, Unauthorized};
 
-use crate::server_features::{ServerFeature, ServerFeatures};
+use crate::compat::{ServerFeature, ServerFeatures};
 use http_client::HttpClient;
 use studio_settings::StudioSettings;
 
@@ -3136,7 +3136,7 @@ mod tests {
     /// refused, and a server rolled back to 0.14 meanwhile reads as 0.14 at the next check.
     #[gpui::test]
     async fn a_refused_connect_still_reads_what_the_server_serves(cx: &mut TestAppContext) {
-        use crate::server_features::ServerFeature;
+        use crate::compat::ServerFeature;
         let version: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("0.15.0"));
         let reported = version.clone();
         let http = FakeHttpClient::create(move |request| {
@@ -3229,7 +3229,7 @@ mod tests {
     /// oldest supported release.
     #[gpui::test]
     async fn a_servers_features_follow_the_release_it_reports(cx: &mut TestAppContext) {
-        use crate::server_features::ServerFeature;
+        use crate::compat::ServerFeature;
         let version: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("0.14.0"));
         let reported = version.clone();
         let http = FakeHttpClient::create(move |request| {

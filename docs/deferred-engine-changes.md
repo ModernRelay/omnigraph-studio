@@ -1,6 +1,6 @@
 # Deferred Omnigraph engine changes
 
-Studio's oldest supported server is Omnigraph `v0.14.0`, the release that fixed HTTP contract
+Studio's oldest supported server is Omnigraph `v0.14.0` (`graph_store::compat::FLOOR`), the release that fixed HTTP contract
 0.14, and Studio changes nothing in the Omnigraph repository
 (constitution X). This is the index; the design of each change, its engine rules and its
 evidence are in [spec 012](../specs/012-omnigraph-engine-changes/plan.md). When one is picked up
@@ -91,7 +91,7 @@ route takes, a rule a write must meet. Studio decodes every later field as optio
 server, and uses what a release adds only where the server serves it: `graph_store::ServerFeatures`
 works that out from the release `/healthz` reports, at each health answer, from this table. A
 version Studio cannot read is taken to be `v0.14.0`, and an edge build (`0.15.1-edge+…`) serves
-what the release before it does. A feature goes in this table and in `FEATURES` together; a test
+what the release before it does. A feature goes in this table and in `graph_store::compat::FEATURES` together; a test
 (`every_feature_is_named_in_the_docs_with_its_release`) fails when they drift.
 
 | Feature | First release | What the server does | Studio with it | Studio without it (a 0.14 server) |

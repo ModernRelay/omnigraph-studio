@@ -1,8 +1,8 @@
 # Omnigraph Studio constitution
 
-Version 1.6.0 · ratified 2026-10-11 · amended 2026-10-17 (IV: ↵ and Undo for what Studio can
+Version 1.7.0 · ratified 2026-10-11 · amended 2026-10-17 (IV: ↵ and Undo for what Studio can
 put back) · amended 2026-10-18 (IV: ↵ for what loses no data) · amended 2026-10-22 (I: the
-updater's requests) · amended 2026-10-24 (X: Omnigraph `v0.14.0` and later) · amended 2026-10-30 (I: model calls) · amended 2026-11-01 (XIII: one rule for what a pick does) · amended 2026-11-05 (I: control-plane calls) · amended 2026-11-10 (II, V: a view in front may take new data itself) · amended 2026-11-11 (I: telemetry's uploads) · amended 2026-11-14 (I: telemetry removed) · amended 2026-11-24 (IV: nothing is confirmed by typing)
+updater's requests) · amended 2026-10-24 (X: Omnigraph `v0.14.0` and later) · amended 2026-10-30 (I: model calls) · amended 2026-11-01 (XIII: one rule for what a pick does) · amended 2026-11-05 (I: control-plane calls) · amended 2026-11-10 (II, V: a view in front may take new data itself) · amended 2026-11-11 (I: telemetry's uploads) · amended 2026-11-14 (I: telemetry removed) · amended 2026-11-24 (IV: nothing is confirmed by typing) · amended 2026-12-02 (X: the supported range has one owner; a server declares what it serves; newer routes no longer wait on its OpenAPI document)
 
 Omnigraph Studio is a native desktop app for exploring and changing Omnigraph graphs: type
 tables, a relationship tree, a graph canvas, a `.gq` query editor, branches, review, merge and
@@ -80,12 +80,16 @@ thread. A frame does no I/O.
 
 ## X. The engine moves at its own pace
 
-Studio speaks Omnigraph's HTTP contract 0.14 (Omnigraph `v0.14.0` and later) and refuses a
-server that speaks another contract. A feature that would be better
-with an engine change is designed against today's API, and the change is recorded in
-`docs/deferred-engine-changes.md`. Studio never works around a missing route by keeping its own
-authoritative state. Newer routes are used only when the server's own OpenAPI document
-advertises them.
+Studio speaks Omnigraph's HTTP admission contract (`omnigraph-http-api`, 0.14 today) and refuses
+a server that speaks another. Within it, what a server serves is decided from one value, the
+server's profile: from the server's own declaration when it makes one (`/healthz`
+`capabilities`, `gq_language`), and for a server that predates it from the legacy table in
+`graph_store::compat`, which is frozen. A feature is used only where it is present, and a rule a
+release took back is absent from it again. A feature that would be better with an engine change
+is designed against today's API and recorded in `docs/deferred-engine-changes.md`. Studio never
+works around a missing route by keeping its own authoritative state. What Studio claims to
+support is the set CI proves (`compat::TESTED`), and every statement of it in the docs is
+checked against `compat` (`script/check-compat-docs.py`).
 
 ## XI. Zed lineage, GPL boundary
 

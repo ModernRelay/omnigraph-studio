@@ -390,7 +390,7 @@ fn no_cli_text(found: &[(PathBuf, Unfit)]) -> String {
     text.push_str(&format!(
         ". Install Omnigraph {} or later: `{INSTALL}`. Or set `omnigraph_cli` in Studio's \
          settings to such a CLI.",
-        cli::FIRST_CLI_RELEASE
+        graph_store::AGENT_CLI_FIRST_RELEASE
     ));
     text
 }
@@ -823,7 +823,11 @@ mod tests {
                     ),
                     "0.16.0, whose target protocol 3",
                     "0.15.0, which speaks HTTP contract 0.15",
-                    "Install Omnigraph 0.14.0 or later",
+                    // The agent's CLI floor, not the one for a server's targets.
+                    &format!(
+                        "Install Omnigraph {} or later",
+                        graph_store::AGENT_CLI_FIRST_RELEASE
+                    ),
                     "scripts/install.sh",
                     "set `omnigraph_cli` in Studio's settings",
                 ] {
