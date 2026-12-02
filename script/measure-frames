@@ -98,9 +98,11 @@ EOF
   # A step that must read and read nothing, or never settled, measured nothing: a point that
   # missed its control, an action renamed, a head that never moved. The Refresh must read the
   # page's node, since a head poll that lands in its window reads too. The sideways scroll may
-  # read nothing, when the table read those columns as it opened.
-  exec python3 "$ROOT/script/reads-steps.py" check "$2" \
+  # read nothing, when the table read those columns as it opened. Not `exec`: the EXIT trap
+  # stops the proxy and removes $OUT, and `set -e` passes a failed check's status on.
+  python3 "$ROOT/script/reads-steps.py" check "$2" \
     studio_graph::OpenType studio_graph::OpenNodePage head click=studio_node
+  exit 0
 fi
 
 QUERY='query people() { match { $p: Person } return { $p.slug, $p.name, $p.title, $p.email, $p.born, $p.tags } }'
