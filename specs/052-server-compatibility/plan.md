@@ -1,6 +1,6 @@
 # 052: Server compatibility
 
-Status: in progress · 2026-12-02
+Status: stage 1 implemented · 2026-12-02 (stage 2 waits on omnigraph#1629)
 
 Stage 1 of the design in the compatibility report of 2026-12-02 (Studio only; the server's own
 declaration and GQ 3 are stage 2).
@@ -24,8 +24,8 @@ One source of truth per fact; cheap derived views.
 | 1 | Live compatibility CI: this plan's "Live CI" | landed 2026-12-02 (#189) |
 | 2 | Refresh the pinned OpenAPI document and offline compiler; one source for the pins | landed 2026-12-02 (#190) |
 | 3 | Tolerant decoding with explicit unknown handling | landed 2026-12-02 (#191) |
-| 4 | One `compat` module: the supported range and the feature table as data, with a capability name per feature (the frozen fallback for omnigraph#1629's declaration) | in review (#192) |
-| 5 | A mismatch message that says which side is out of date | in review (#193) |
+| 4 | One `compat` module: the supported range and the feature table as data, with a capability name per feature (the frozen fallback for omnigraph#1629's declaration) | landed 2026-12-02 (#192) |
+| 5 | A mismatch message that says which side is out of date | landed 2026-12-02 (#193) |
 
 ## Live CI
 
