@@ -9307,8 +9307,7 @@ mod tests {
     /// 403), and is not sent again; once the server takes a write with the next token, its lapse
     /// in turn asks again, though no read took it; one whose token never arrived asks
     /// nothing. Before, only a read's 401 asked, and only a read taken let the next lapse ask,
-    /// so once a token lapsed writes and the agent's requests were refused until a read
-    /// happened to notice.
+    /// so once a token lapsed writes were refused until a read happened to notice.
     #[gpui::test]
     async fn a_write_refused_for_its_token_asks_the_source_again(cx: &mut TestAppContext) {
         /// Gives `t1`, `t2`, `t3` in turn, then `t3` again.

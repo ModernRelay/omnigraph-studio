@@ -471,7 +471,7 @@ pub struct ModelSettings {
     /// tried, in about 10 s.
     #[schemars(title = "Careful model", extend("x-control" = "model"))]
     pub careful: String,
-    /// For Studio's own model features, Studio sends a task's input to OpenRouter and the model named above, with your key,
+    /// Studio sends a task's input to OpenRouter and the model named above, with your key,
     /// which the system keychain holds: a table filter sends the type's property names and
     /// your sentence, a branch summary the changed records' titles and property names, a
     /// column fill the row's values in the columns you pick. Nothing is sent without a key.

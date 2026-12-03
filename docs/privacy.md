@@ -56,8 +56,8 @@ Versions after 0.4.10 read the list only once you have stored an OpenRouter key,
 
 ## Features you set up yourself
 
-Two features send what they work on to a company other than us. Neither sends anything until
-you set it up, and we receive nothing from either.
+One feature sends what it works on to a company other than us. It sends nothing until you set
+it up, and we receive nothing from it.
 
 **AI features, with your own OpenRouter key.** Once you store an OpenRouter key in Settings, an
 AI feature you use sends its input to OpenRouter and the model named in Settings, under your
@@ -155,6 +155,17 @@ extensions, and on the Standard Contractual Clauses in that agreement.
   on macOS, `%APPDATA%\Omnigraph Studio` on Windows, and `~/.config/omnigraph-studio` on Linux
   (under `$XDG_CONFIG_HOME` when that is set). You can delete that file, or the whole
   `telemetry` folder, at any time.
+- **Delete what the agent panel left:** versions after 0.4.16 have no agent panel and no
+  server for outside agents, and they no longer read or remove what earlier versions kept for
+  them. You can delete these at any time. In Studio's data folder (named under "Access or erase
+  your data" below): the `ui-tools` folder, which holds the address and a token that outside
+  agents used to reach Studio. In the system keychain: the item `omnigraph-studio://ui-tools`
+  (Keychain Access on macOS, Credential Manager on Windows, the desktop's secret service on
+  Linux). The `agent` folder, in Studio's data folder on macOS and Linux and in
+  `%LOCALAPPDATA%\Omnigraph Studio` on Windows: it holds the agent conversations and the working
+  folders an agent wrote in, which can include data it read from your graphs, so look inside
+  before you delete it. An `omnigraph-studio` entry that an earlier version's "copy command"
+  added to Claude Code's or Codex's configuration now points at nothing; remove it there.
 - **Complain:** if you are in the EU, EEA or UK, you can complain to your data protection
   authority. We would like the chance to fix the problem first, so please write to us.
 
