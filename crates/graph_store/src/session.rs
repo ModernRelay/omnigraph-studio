@@ -4634,14 +4634,12 @@ impl GraphSession {
     /// For tests: a write in flight whose outcome the test chooses. It counts among the writes
     /// in flight until [`ExternalWrite::finish`] records its outcome with the session's own
     /// writes, and views of the branch learn of its commit. Dropped without an outcome, it is
-    /// recorded as unknown. `moves_branches`, for a write that creates or deletes `branch`,
-    /// reads the branch list again once it went through.
+    /// recorded as unknown.
     #[cfg(any(test, feature = "test-support"))]
     pub fn external_write(
         &mut self,
         branch: String,
         description: String,
-        moves_branches: bool,
         cx: &mut Context<Self>,
     ) -> ExternalWrite {
         let (done, outcome) = oneshot::channel();
@@ -4653,15 +4651,7 @@ impl GraphSession {
                 reason: "Studio stopped before the server answered.".into(),
             });
             this.update(cx, |this, cx| {
-                let went_through = matches!(
-                    outcome,
-                    OutcomeKind::Committed { .. } | OutcomeKind::Held { .. }
-                );
-                let moved = (moves_branches && went_through).then(|| branch.clone());
                 this.finish_write(WriteLog::new(branch, description), outcome, None, cx);
-                if let Some(moved) = moved {
-                    this.read_branches(Some(moved), cx);
-                }
             })
             .ok();
         })
@@ -6053,7 +6043,7 @@ mod tests {
         };
         session.update(cx, |session, cx| {
             session
-                .external_write("other/x".into(), "w".into(), false, cx)
+                .external_write("other/x".into(), "w".into(), cx)
                 .finish(committed("c2"));
         });
         cx.run_until_parked();
@@ -6064,7 +6054,7 @@ mod tests {
         );
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "w".into(), false, cx)
+                .external_write("main".into(), "w".into(), cx)
                 .finish(committed("c3"));
         });
         cx.run_until_parked();
@@ -6081,7 +6071,7 @@ mod tests {
         for commit in ["c4", "c5", "c6"] {
             session.update(cx, |session, cx| {
                 session
-                    .external_write("main".into(), "w".into(), false, cx)
+                    .external_write("main".into(), "w".into(), cx)
                     .finish(committed(commit));
             });
             cx.run_until_parked();
@@ -6103,7 +6093,7 @@ mod tests {
         failing.store(true, Ordering::SeqCst);
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "w".into(), false, cx)
+                .external_write("main".into(), "w".into(), cx)
                 .finish(committed("c7"));
         });
         cx.run_until_parked();
@@ -6222,10 +6212,10 @@ mod tests {
     ) {
         let session = listing_session(r#"{"branches":["main"]}"#, "main", cx);
         let first = session.update(cx, |session, cx| {
-            session.external_write("main".into(), "sent".into(), false, cx)
+            session.external_write("main".into(), "sent".into(), cx)
         });
         let second = session.update(cx, |session, cx| {
-            session.external_write("main".into(), "stopped".into(), false, cx)
+            session.external_write("main".into(), "stopped".into(), cx)
         });
         session.read_with(cx, |session, _| assert_eq!(session.writes_in_flight, 2));
         first.finish(OutcomeKind::Refused {
@@ -6310,7 +6300,7 @@ mod tests {
             };
             session.update(cx, |session, cx| {
                 session
-                    .external_write("main".into(), format!("write {n}"), false, cx)
+                    .external_write("main".into(), format!("write {n}"), cx)
                     .finish(refused);
             });
             cx.run_until_parked();
@@ -8070,7 +8060,7 @@ mod tests {
         // A commit on main: its head is read again.
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "w".into(), false, cx)
+                .external_write("main".into(), "w".into(), cx)
                 .finish(OutcomeKind::Committed {
                     commit: Some("c3".into()),
                 });
@@ -9797,7 +9787,7 @@ mod tests {
         served.lock().unwrap().commit("c2", Vec::new());
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "Write".into(), false, cx)
+                .external_write("main".into(), "Write".into(), cx)
                 .finish(OutcomeKind::Committed {
                     commit: Some("c2".into()),
                 });

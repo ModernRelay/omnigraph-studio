@@ -1822,8 +1822,7 @@ pub fn sheet_close_button(id: impl Into<ElementId>) -> IconButton {
 
 /// A text field's frame: a hairline box at a control's height, so a field lines up with the
 /// buttons beside it, around an editor and an icon or a counter. `invalid` draws the error
-/// border. Every single-line field in Studio is one, but for a filter among a sidebar's rows
-/// ([`sidebar_search`]).
+/// border. Every single-line field in Studio is one.
 pub fn field_frame(invalid: bool, cx: &App) -> Div {
     h_flex()
         .h(px(size::CONTROL))
@@ -1862,20 +1861,6 @@ pub fn search_field(editor: impl IntoElement, cx: &App) -> Div {
                 .size(IconSize::XSmall)
                 .color(Color::Muted),
         )
-        .child(field_input(editor))
-}
-
-/// A filter at the top of a sidebar's list: a sunken row as tall as the rows under it, its
-/// text on their edge, as their titles are, with no border, since it is part of the list.
-pub fn sidebar_search(editor: impl IntoElement, cx: &App) -> Div {
-    h_flex()
-        .h(px(size::SIDEBAR_ROW))
-        .mx(px(space::SM))
-        .mb(px(space::XS))
-        .px(px(space::SM))
-        .items_center()
-        .rounded(px(radii(cx).sm))
-        .bg(surface::sunken(cx))
         .child(field_input(editor))
 }
 

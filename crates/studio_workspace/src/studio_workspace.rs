@@ -1759,7 +1759,8 @@ impl Workspace {
     }
 
     /// Opens an item of type `T` in a new tab whatever is open: one that has no key yet.
-    pub fn add_item<T: Item>(
+    #[cfg(test)]
+    fn add_item<T: Item>(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1893,16 +1894,6 @@ impl Workspace {
         self.pane(self.active_pane)?
             .active_item()
             .map(|item| item.as_ref())
-    }
-
-    /// Keeps a tab that is its pane's preview, wherever it is: it was opened again to stay, or
-    /// the person did work in it that the tab cannot say with its dirty state.
-    pub fn keep_tab(&mut self, id: EntityId) {
-        if let Some((pane, _)) = self.find_item(id)
-            && let Some(pane) = self.pane_mut(pane)
-        {
-            pane.keep(id);
-        }
     }
 
     /// Keeps the active tab if it is the pane's preview: a view opened from it must not take its
@@ -7590,7 +7581,7 @@ mod tests {
 
     /// A preview tab kept by name stays when the next preview opens, which goes beside it; one
     /// nobody kept gives its place up. A tab is kept so when it is opened again to stay, or
-    /// when the person worked in it in a way its dirty state does not say (`keep_tab`).
+    /// when the person worked in it in a way its dirty state does not say (`keep_active_tab`).
     #[gpui::test]
     fn a_tab_kept_by_name_is_not_replaced_by_the_next_preview(cx: &mut gpui::TestAppContext) {
         fn preview(
@@ -7618,7 +7609,7 @@ mod tests {
             assert!(workspace.find_item(source).is_none(), "the first is gone");
 
             // Kept: the next preview opens beside it.
-            workspace.keep_tab(second);
+            workspace.keep_active_tab(cx);
             let third = preview("third", workspace, window, cx);
             let pane = workspace.pane(workspace.active_pane).expect("the pane");
             let tabs: Vec<EntityId> = pane.items.iter().map(|item| item.item_id()).collect();
