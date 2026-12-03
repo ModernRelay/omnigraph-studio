@@ -6,8 +6,9 @@ one that names no actor, and the operator file has no default actor for a direct
 call site is the only place the actor can be set. The server scripts each run their own apply
 and loads; this finds a write that forgot it.
 
-A write is one of WRITES run through the CLI as these scripts call it (CALLERS). Lines continued
-with a backslash are read as one. Run from anywhere; exits 1 and names each write without `--as`.
+A write is one of WRITES (data, branch and commit writes, and maintenance) run through the CLI as
+these scripts call it (CALLERS). Lines continued with a backslash are read as one. Run from
+anywhere; exits 1 and names each write without `--as`.
 """
 import pathlib
 import re
@@ -15,10 +16,17 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# How the scripts run the CLI: their wrappers, the binary's variable, or the binary by name.
-CALLERS = r'(?:\bquietly|\bog|"\$CLI"|\$CLI|\bomnigraph)'
-# The commands a graph's policy judges as writes.
-WRITES = r"(?:cluster\s+apply|load|mutate|branch\s+(?:create|delete|merge)|blob\s+(?:put|clear))"
+# How the scripts run the CLI: their wrappers, the binary by name, or a variable that holds it
+# (`$CLI`, `"${CLI}"`, `"${OMNIGRAPH_BIN:-omnigraph}"`), quoted or not.
+CALLERS = r'(?:\bquietly|\bog|\bomnigraph|"?\$\{?(?:CLI|OMNIGRAPH_BIN)\b\S*)'
+# The direct commands a cluster graph's policy judges, as Omnigraph v0.17.1 does: the writes,
+# which are `change` and the branch and commit actions, and the maintenance, which is `maintain`
+# and `reclaim` (Omnigraph's docs/user/operations/policy.md, "Actor identity"). A policy denies
+# each of them when it names no actor.
+WRITES = (
+    r"(?:cluster\s+apply|load|mutate|branch\s+(?:create|delete|merge)|commit\s+(?:publish|drop)"
+    r"|blob\s+(?:put|clear)|optimize|index\s+(?:build|rebuild)|cleanup)"
+)
 WRITE = re.compile(rf"{CALLERS}\s+{WRITES}\b")
 ACTOR = re.compile(r"(?:^|\s)--as(?:\s|=)")
 
