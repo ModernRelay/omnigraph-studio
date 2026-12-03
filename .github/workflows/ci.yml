@@ -101,6 +101,7 @@ jobs:
       - run: python3 script/check-brand.py
       - run: python3 script/check-pins.py
       - run: python3 script/check-compat-docs.py
+      - run: python3 script/check-direct-writes.py
       - run: python3 script/test_release_files.py
       - run: python3 script/test_measure_expand_all.py
       - run: python3 script/test_measure_gallery.py

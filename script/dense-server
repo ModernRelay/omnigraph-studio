@@ -41,6 +41,8 @@ trap 'rm -rf "$home"' EXIT
 mkdir -p "$DATA"
 uri=$(python3 -c 'import json, pathlib, sys; print(json.dumps(pathlib.Path(sys.argv[1]).resolve().as_uri()))' "$DATA")
 printf 'version: 1\ntargets:\n  dense: {kind: direct, scope: root, uri: %s}\n' "$uri" > "$home/config.yaml"
+# The direct apply and load act as `act-dev`, as gallery-server's do: Omnigraph 0.16 judges a
+# direct write to a cluster graph by its policy and denies one that names no actor.
 og() { OMNIGRAPH_HOME=$home "$CLI" "$@"; }
 quietly() {
   local out
@@ -81,13 +83,13 @@ policies:
     file: server.policy.yaml
     applies_to: [cluster]
 EOF
-  quietly cluster apply --config "$DATA" --target dense
+  quietly cluster apply --config "$DATA" --target dense --as act-dev
 fi
 release_exited_lock
 
 if [[ -f "$pending" ]]; then
   python3 "$ROOT/script/dense-graph.py" > "$DATA/dense.jsonl"
-  quietly load --target dense --graph dense --data "$DATA/dense.jsonl" --mode overwrite
+  quietly load --target dense --graph dense --data "$DATA/dense.jsonl" --mode overwrite --as act-dev
   release_exited_lock
   rm -f "$pending"
   echo "Loaded $(wc -l < "$DATA/dense.jsonl") rows into dense."
