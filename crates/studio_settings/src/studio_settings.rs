@@ -544,8 +544,8 @@ pub struct StudioSettings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-hidden" = true))]
     pub servers: BTreeMap<String, ServerOverrides>,
-    /// The omnigraph program Studio runs to list its servers and read their tokens, and that the
-    /// agent runs to reach the graph. Studio tries it first, then each omnigraph on PATH and in
+    /// The omnigraph program Studio runs to list its servers and read their tokens. Studio tries
+    /// it first, then each omnigraph on PATH and in
     /// the usual install folders, and runs the first that fits.
     #[schemars(title = "Omnigraph CLI", extend("x-section" = "Connection"))]
     pub omnigraph_cli: Option<String>,

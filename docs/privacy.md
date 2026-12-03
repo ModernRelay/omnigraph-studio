@@ -1,6 +1,6 @@
 # Omnigraph Studio privacy notice
 
-Last updated: 21 November 2026
+Last updated: 3 December 2026
 
 This notice covers the Omnigraph Studio desktop app ("Studio"). It says where your graphs go;
 what Studio sends to us, which from version 0.4.7 is no report of any kind; which requests

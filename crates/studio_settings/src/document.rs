@@ -329,7 +329,7 @@ fn ignored_steps(path: &serde_ignored::Path) -> Vec<Step> {
 }
 
 /// A path as the person would write it: `studio.tree_page_size`, `graphs."dev/knowledge"`,
-/// `agent.command[1]`.
+/// `graphs."dev/knowledge".views[0]`.
 fn display(path: &[Step]) -> String {
     let mut out = String::new();
     for step in path {

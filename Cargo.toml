@@ -101,7 +101,7 @@ futures = "0.3"
 libc = "0.2"
 log = "0.4"
 getrandom = "0.3"
-# Directory handles for the updater's install step (`statvfs`, `access`, `renameat`).
+# Free-space and write-access checks and atomic path exchange for the updater.
 rustix = { version = "1.1", features = ["fs"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Studio's updater (spec 017): an update's minisign signature, checked against the update key.

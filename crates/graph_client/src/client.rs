@@ -753,7 +753,8 @@ impl GraphClient {
     }
 
     /// The server answered a request to `url` that carried `carried` with `status`, in
-    /// `contract`'s words: a success or a 403 to a graph's own route (a read or a write) took that token, so when it is the token held, the one more try after a refusal
+    /// `contract`'s words: a success or a 403 to a graph's own route (a read or a write) took
+    /// that token, so when it is the token held, the one more try after a refusal
     /// ends ([`Self::refusal_asked`]). A 404 does not count, as the server checks no token on a
     /// path it does not route; nor do the server-level listing and health: a server that refused
     /// a graph's reads but answered its listing would be asked in a loop.

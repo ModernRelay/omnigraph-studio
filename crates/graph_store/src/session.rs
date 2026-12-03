@@ -9772,7 +9772,7 @@ mod tests {
         );
     }
 
-    /// One of Studio's own commits that names no parent (an agent's write) is placed by a head
+    /// One of Studio's own commits whose answer names no parent is placed by a head
     /// read; found at the head, it is not another writer's commit, and lands once.
     #[gpui::test]
     async fn an_own_commit_a_head_read_places_lands_once(cx: &mut TestAppContext) {
