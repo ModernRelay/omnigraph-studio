@@ -31,7 +31,6 @@ const MOST_PROBLEMS: usize = 100;
 /// A person's file may still name them, and nothing they could do there is worth an error at
 /// every start, so they are not reported. Their text stays, as any other key's.
 const RETIRED: [&[&str]; 7] = [
-    // The agent panel and the MCP server (all of the `agent` section).
     &["agent"],
     &["models"],
     &["panels"],

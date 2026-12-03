@@ -417,8 +417,6 @@ jobs:
 
           On Windows, run the installer. It installs Studio for you alone, without administrator rights, into \`%LOCALAPPDATA%\\Programs\\Omnigraph Studio\`, with a Start menu entry; Installed apps uninstalls it, and leaves your settings in \`%APPDATA%\\Omnigraph Studio\`. Or unzip the zip anywhere and run \`omnigraph-studio.exe\`. Neither is signed, so SmartScreen may ask first: choose More info, then Run anyway.
 
-          Versions after 0.4.16 have no agent panel. An \`omnigraph-studio\` entry that an earlier version added to Claude Code's or Codex's configuration can be removed, and [the privacy notice](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/privacy.md) lists the files earlier versions left that you can delete.
-
           Studio connects to an Omnigraph server of v0.14.0 or later (HTTP contract 0.14); see the README for connecting and for a sample graph. The servers of your \`omnigraph\` CLI's targets need that CLI at v0.14.0 or later.
           NOTES
           # A full release, so `latest` names it: Studio's updater and the CLI read it there. A

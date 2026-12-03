@@ -1,6 +1,6 @@
 # 013: The agent uses the Omnigraph CLI
 
-Status: **removed 2026-12-02** ("refactor!: remove the agents panel and ACP support"). This plan is kept as the record of what existed; no code, setting or dependency of it remains; the files earlier builds left are listed in `docs/privacy.md`. Earlier status: implemented; the CLI is the only graph tool · 2026-10-13. The CLI home is Omnigraph's
+Status: **removed 2026-12-02** ("refactor!: remove the agents panel and ACP support"). This plan is kept as the record of what existed; no code, setting or dependency of it remains. Earlier status: implemented; the CLI is the only graph tool · 2026-10-13. The CLI home is Omnigraph's
 version-1 operator configuration over loopback TLS since 2026-10-21. The agent's CLI is found as
 Studio's own is, by `graph_store::cli`, since 2026-10-22, and is Omnigraph `v0.14.0` or later,
 the first release to report protocol 2, since 2026-10-24 (see "Choosing the CLI").

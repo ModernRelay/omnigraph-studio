@@ -1,6 +1,6 @@
 # 032: Agents drive Studio's window
 
-Status: **removed 2026-12-02** ("refactor!: remove the agents panel and ACP support"). This plan is kept as the record of what existed; no code, setting or dependency of it remains; the files earlier builds left are listed in `docs/privacy.md`. Earlier status: steps 1 and 2 built · step 3 (the canvas and the tree, the settings, the port) built 2026-11-17 · amended 2026-11-18 (the tools in their own crate, a tab's hooks named for no caller, nothing started until an agent is served; see "Where each part lives")
+Status: **removed 2026-12-02** ("refactor!: remove the agents panel and ACP support"). This plan is kept as the record of what existed; no code, setting or dependency of it remains. Earlier status: steps 1 and 2 built · step 3 (the canvas and the tree, the settings, the port) built 2026-11-17 · amended 2026-11-18 (the tools in their own crate, a tab's hooks named for no caller, nothing started until an agent is served; see "Where each part lives")
 
 ## Problem
 

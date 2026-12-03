@@ -1710,8 +1710,8 @@ mod tests {
         assert_eq!(documented, actual, "default.json names every setting");
     }
 
-    /// Studio once had an `agent` section (the agent panel and its MCP server). A file that
-    /// still holds one, in any shape, loads as if it were not there and reports nothing.
+    /// A file that holds a retired `agent` section, in any shape, loads as if it were not
+    /// there and reports nothing.
     #[test]
     fn a_file_with_the_retired_agent_section_still_loads() {
         let reading = StudioSettings::read(
