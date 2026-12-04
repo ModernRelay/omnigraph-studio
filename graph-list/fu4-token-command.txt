@@ -11,7 +11,6 @@ $ omnigraph-studio token set 'not a url' < /dev/null
 not a url is not a server address Studio can use.
 (exit 2)
 
-$ printf "tok
-" | omnigraph-studio token set http://localhost:8787   # this Linux box has no secret service
+$ printf "tok\n" | omnigraph-studio token set http://localhost:8787   # this Linux box has no secret service
 The keychain did not keep the token: DBus error zbus error I/O error: No such file or directory (os error 2)
 (exit 1)
