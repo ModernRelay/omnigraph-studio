@@ -325,6 +325,9 @@ pub struct Connection {
     /// Which of the graphs the server named the credential held may read
     /// ([`Connection::read_readable_graphs`]).
     readable: Option<Readable>,
+    /// The address a graph of the list moved here from (Update, spec 053): a token is kept per
+    /// address, so the token question says why it asks again.
+    pub readdressed_from: Option<String>,
 }
 
 /// Which of the graphs a server named one credential may read, by the access route (E15).
@@ -595,6 +598,7 @@ impl Connection {
             renewal_missed: false,
             unanswered_checks: 0,
             readable: None,
+            readdressed_from: None,
         })
     }
 

@@ -431,3 +431,148 @@ async fn an_address_is_a_server_or_a_control_plane(cx: &mut TestAppContext) {
     );
     assert!(probe("http://nothing.test", cx).await.is_err());
 }
+
+/// The token question's hint names the CLI command for a server an operator-file target names,
+/// with that target and the server's address, and only its operator for any other.
+#[gpui::test]
+fn the_token_hint_names_the_target_that_names_the_server(cx: &mut TestAppContext) {
+    let file = std::env::temp_dir()
+        .join("omnigraph-home")
+        .join("config.yaml");
+    let operator = OperatorFile::parse(
+        file,
+        "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: \
+         http://127.0.0.1:8787\n    auth: {provider: anonymous}\n",
+    );
+    let registry = cx.update(|cx| {
+        ConnectionRegistry::init_with_for_tests(
+            FakeHttpClient::with_404_response(),
+            Arc::new(MemoryKeychain::default()),
+            GraphList::new(),
+            operator,
+            cx,
+        )
+    });
+    registry.read_with(cx, |registry, _| {
+        assert_eq!(
+            registry.token_hint("http://127.0.0.1:8787"),
+            "Run `omnigraph credentials export --target local | omnigraph-studio token set \
+             http://127.0.0.1:8787`, or ask its operator for a token."
+        );
+        assert_eq!(
+            registry.token_hint("http://127.0.0.1:9797"),
+            "Ask its operator for a token."
+        );
+    });
+}
+
+/// A cluster of the list is called what its control plane calls it, and its organization too,
+/// wherever Studio names it: before, it took the name of a graph on it ("spike"), and a toast
+/// that read the control plane called the same cluster by its own name. The names are kept in
+/// the list for the next start.
+#[gpui::test]
+fn a_cluster_is_named_as_its_control_plane_names_it(cx: &mut TestAppContext) {
+    const CLOUD: &str = "https://platform.omnigraph.dev";
+    let cluster = ClusterIdentity {
+        route: CLOUD.into(),
+        organization: "org_1".into(),
+        cluster_id: "01C".into(),
+        incarnation: "01I".into(),
+    };
+    let address = Address::new(At::Cluster(cluster.clone()), "spike");
+    let mut entry = Entry::new(address.clone(), Origin::ControlPlane);
+    entry.endpoint = Some("https://01c.graphs.test".into());
+    let mut list = GraphList::new();
+    list.add(entry);
+    let registry = registry_with(
+        FakeHttpClient::with_404_response(),
+        Arc::new(MemoryKeychain::default()),
+        list,
+        OperatorFile::default(),
+        cx,
+    );
+    let plane = registry.update(cx, |registry, cx| registry.hold_cloud_for_tests(CLOUD, cx));
+    let connection = registry
+        .update(cx, |registry, cx| registry.connection_for(&address, cx))
+        .unwrap();
+    assert_eq!(
+        connection.read_with(cx, |connection, _| connection.server.name.clone()),
+        "spike",
+        "until the control plane answers, the graph's id"
+    );
+    let listed: control_client::Envelope<control_client::ClusterList> =
+        serde_json::from_value(serde_json::json!({
+            "data": {"clusters": [{
+                "cluster_id": "01C", "name": "modernrelay-og-cluster", "incarnation": "01I",
+                "canonical_root": "s3://b/c",
+                "binding": {"mode": "github", "repository": "a/g", "ref": "main"},
+                "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
+                "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
+                "data_endpoint": "https://01c.graphs.test",
+                "mcp_url": "https://01c.graphs.test/mcp",
+            }]},
+            "meta": {"provenance": "service_db", "assurance": "observed", "stale": false,
+                     "observed_at": "2026-11-05T00:00:00Z"},
+        }))
+        .unwrap();
+    plane.update(cx, |plane, cx| {
+        plane.signed_in_for_test(
+            vec![control_client::OrganizationSummary {
+                organization_id: "org_1".into(),
+                name: Some("ModernRelay".into()),
+            }],
+            vec![("org_1".into(), Listing::Listed(listed))],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        connection.read_with(cx, |connection, _| connection.server.name.clone()),
+        "modernrelay-og-cluster"
+    );
+    registry.read_with(cx, |registry, cx| {
+        let entry = registry.entry(&address).unwrap();
+        assert_eq!(
+            entry.cluster_name.as_deref(),
+            Some("modernrelay-og-cluster")
+        );
+        assert_eq!(entry.organization_name.as_deref(), Some("ModernRelay"));
+        assert_eq!(registry.organization_name(&cluster, cx), "ModernRelay");
+    });
+}
+
+/// A token handed to Studio by `omnigraph-studio token set` while Studio runs is taken up when
+/// Studio asks the keychain again (a window becoming active): the server that asked for one
+/// connects with it, nothing typed.
+#[gpui::test]
+async fn a_token_set_from_another_program_is_taken_up(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (http, _sent) = token_server();
+    let keychain = Arc::new(MemoryKeychain::default());
+    let registry = registry_with(
+        http,
+        keychain.clone(),
+        GraphList::new(),
+        OperatorFile::default(),
+        cx,
+    );
+    let connection = registry
+        .update(cx, |registry, cx| registry.server_connection(SERVER, cx))
+        .unwrap();
+    connection.update(cx, |connection, cx| connection.connect(cx));
+    cx.run_until_parked();
+    assert!(connection.read_with(cx, |connection, _| connection.asks_token()));
+
+    // What `omnigraph-studio token set https://graphs.test` does, from another process.
+    let set = server_token::parse_token_command(&["set".into(), SERVER.into()]).unwrap();
+    server_token::run_token_command(
+        &set,
+        || server_token::token_from_input(format!("{RIGHT}\n").as_bytes(), false),
+        keychain.as_ref(),
+    )
+    .await
+    .unwrap();
+    registry.update(cx, |registry, cx| registry.ask_kept_tokens_again(cx));
+    cx.run_until_parked();
+    assert_eq!(state(&connection, cx), ConnectionState::Ready);
+}

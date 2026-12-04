@@ -808,6 +808,43 @@ impl ControlPlane {
     }
 }
 
+impl ControlPlane {
+    /// What the person calls `organization`, read from the control plane when its list of the
+    /// person's organizations is not held: a question that names the organization names it as
+    /// the person knows it. `None` without a sign-in held, so nothing is sent; the task answers
+    /// `None` when the control plane gives no name.
+    pub fn read_organization_name(
+        &self,
+        organization: &str,
+        cx: &App,
+    ) -> Option<Task<Option<String>>> {
+        if let Some(Organizations::Listed(listed)) = &self.organizations {
+            let name = listed
+                .iter()
+                .find(|summary| summary.organization_id == organization)
+                .and_then(|summary| summary.name.clone());
+            return Some(Task::ready(name));
+        }
+        let source = self.oauth.clone()?;
+        let http = self.context.as_ref()?.elsewhere.clone();
+        let route = self.route.clone();
+        let organization = organization.to_owned();
+        Some(cx.background_executor().spawn(async move {
+            let listed = with_access(&http, &route, &source, None, |client| async move {
+                client.organizations().await
+            })
+            .await
+            .ok()?;
+            listed
+                .data
+                .organizations
+                .into_iter()
+                .find(|summary| summary.organization_id == organization)
+                .and_then(|summary| summary.name)
+        }))
+    }
+}
+
 /// One request with the sign-in's access token, and one silent refresh after a 401.
 async fn with_access<T, F, Fut>(
     http: &Arc<dyn HttpClient>,

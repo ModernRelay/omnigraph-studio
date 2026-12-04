@@ -25,6 +25,13 @@ pub fn canonical(url: &str) -> Option<String> {
     omnigraph_config::canonical_url(url.trim())
 }
 
+/// The order every list of graphs takes, the Open dialog's and the window's graph menu alike:
+/// by place (a server's or cluster's name), then by graph (its label, else its id), ignoring
+/// case.
+pub fn order_key(place: &str, graph: &str) -> (String, String) {
+    (place.to_lowercase(), graph.to_lowercase())
+}
+
 /// The name Studio shows for a server at `url`: its host and port.
 pub fn server_name(url: &str) -> String {
     url::Url::parse(url)
@@ -149,6 +156,15 @@ pub struct Entry {
     /// The person's name for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// A managed graph's cluster's name, as its control plane last gave it: what Studio calls the
+    /// cluster everywhere, kept so a start names it without the network, and taken again
+    /// whenever the control plane answers for the cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_name: Option<String>,
+    /// A managed graph's organization's name, as its control plane last gave it, kept and taken
+    /// again as [`Self::cluster_name`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_name: Option<String>,
     pub origin: Origin,
     /// The change at its source the person chose to keep the entry over ([`Drift::kept`]): the
     /// mark stays away until the source changes again.
@@ -162,6 +178,8 @@ impl Entry {
             address,
             endpoint: None,
             label: None,
+            cluster_name: None,
+            organization_name: None,
             origin,
             kept: None,
         }

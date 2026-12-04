@@ -19,7 +19,9 @@ use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Subscription
 use http_client::HttpClient;
 
 use crate::connection::{Connection, ServerEntry, ServerSource};
-use crate::control_plane::{ClusterIdentity, ControlPlane, Listing, PlaneSignInChanged};
+use crate::control_plane::{
+    ClusterIdentity, ControlPlane, Listing, Organizations, PlaneSignInChanged,
+};
 use crate::control_token::ControlTokenSource;
 use crate::graph_list::{self, Address, At, Drift, Entry, GraphList, Origin};
 use crate::operator_file::{self, OperatorFile};
@@ -71,8 +73,21 @@ pub struct ConnectionRegistry {
     read_waiters: Vec<oneshot::Sender<()>>,
     /// What watches each control plane for a sign-in ([`Self::watch_plane`]).
     plane_watches: Vec<(EntityId, Subscription)>,
+    /// The clusters whose names have been asked of their control planes this run
+    /// ([`Self::learn_cluster_names`]).
+    naming: std::collections::HashSet<String>,
     _setting: Option<Subscription>,
     _watch: Option<Task<()>>,
+}
+
+/// What a cluster of the list is called: its control plane's name for it, else, until that is
+/// read, its graph's label or id; never the cluster's id, nor a target's name.
+fn cluster_name(entry: &Entry) -> String {
+    entry
+        .cluster_name
+        .clone()
+        .or_else(|| entry.label.clone())
+        .unwrap_or_else(|| entry.address.graph.clone())
 }
 
 struct GlobalRegistry(Entity<ConnectionRegistry>);
@@ -305,6 +320,7 @@ impl ConnectionRegistry {
             sources_read: true,
             read_waiters: Vec::new(),
             plane_watches: Vec::new(),
+            naming: Default::default(),
             _setting: None,
             _watch: None,
         }
@@ -534,12 +550,7 @@ impl ConnectionRegistry {
         let mut clusters: Vec<(ClusterIdentity, String, String, Option<String>)> = Vec::new();
         for entry in &self.list.graphs {
             if let (At::Cluster(cluster), Some(endpoint)) = (&entry.address.at, &entry.endpoint) {
-                // Named as the person knows it: the graph's label, else its id; never the
-                // cluster's id.
-                let name = entry
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| entry.address.graph.clone());
+                let name = cluster_name(entry);
                 clusters.push((
                     cluster.clone(),
                     endpoint.clone(),
@@ -560,6 +571,7 @@ impl ConnectionRegistry {
                 connection.update(cx, |connection, _| connection.remember_graph(&graph));
             }
         }
+        self.learn_cluster_names(cx);
     }
 
     /// Holds one control plane per route the setting, the operator file's profiles, the list
@@ -636,6 +648,7 @@ impl ConnectionRegistry {
         self.plane_watches
             .retain(|(id, _)| held.contains(id) || *id == plane.entity_id());
         let watch = cx.observe(plane, |this, plane, cx| {
+            this.learn_cluster_names(cx);
             if !plane.read(cx).holds_sign_in() {
                 return;
             }
@@ -644,6 +657,160 @@ impl ConnectionRegistry {
             }
         });
         self.plane_watches.push((plane.entity_id(), watch));
+    }
+
+    /// Names each cluster of the list as its control plane does (spec 053): from the control
+    /// plane's lists of clusters once it has read them, else by reading the cluster once a sign-in
+    /// is held, once a run. The name is kept in the list and is the connection's, so a cluster is
+    /// called one thing everywhere, never a graph's or a target's name.
+    pub fn learn_cluster_names(&mut self, cx: &mut Context<Self>) {
+        let mut learned: Vec<(ClusterIdentity, String)> = Vec::new();
+        let mut organizations: Vec<(ClusterIdentity, String)> = Vec::new();
+        for entry in &self.list.graphs {
+            let At::Cluster(cluster) = &entry.address.at else {
+                continue;
+            };
+            let Some(plane) = self.plane_at(&cluster.route, cx) else {
+                continue;
+            };
+            if let Some(Organizations::Listed(listed)) = plane.read(cx).organizations()
+                && let Some(name) = listed
+                    .iter()
+                    .find(|summary| summary.organization_id == cluster.organization)
+                    .and_then(|summary| summary.name.clone())
+            {
+                organizations.push((cluster.clone(), name));
+            }
+            if let Some(Listing::Listed(listed)) = plane.read(cx).listing(&cluster.organization)
+                && let Some(view) = listed.data.clusters.iter().find(|view| {
+                    view.cluster_id == cluster.cluster_id && view.incarnation == cluster.incarnation
+                })
+            {
+                learned.push((cluster.clone(), view.name.clone()));
+            }
+        }
+        for (cluster, name) in learned {
+            self.name_cluster(&cluster, Some(&name), None, cx);
+        }
+        for (cluster, name) in organizations {
+            self.name_cluster(&cluster, None, Some(&name), cx);
+        }
+        for entry in self.list.graphs.clone() {
+            let At::Cluster(cluster) = entry.address.at else {
+                continue;
+            };
+            if entry.cluster_name.is_some() || self.naming.contains(&cluster.cluster_id) {
+                continue;
+            }
+            let Some(plane) = self.plane_at(&cluster.route, cx) else {
+                continue;
+            };
+            let Some(read) =
+                plane
+                    .read(cx)
+                    .read_cluster(&cluster.organization, &cluster.cluster_id, cx)
+            else {
+                continue;
+            };
+            let organization = plane
+                .read(cx)
+                .read_organization_name(&cluster.organization, cx);
+            self.naming.insert(cluster.cluster_id.clone());
+            cx.spawn(async move |this, cx| {
+                let read = read.await;
+                let organization = match organization {
+                    Some(organization) => organization.await,
+                    None => None,
+                };
+                this.update(cx, |this, cx| {
+                    let answer = read.into_current(plane.read(cx));
+                    let name = match answer {
+                        Some(Ok(answer))
+                            if answer.data.cluster.cluster_id == cluster.cluster_id
+                                && answer.data.cluster.incarnation == cluster.incarnation =>
+                        {
+                            Some(answer.data.cluster.name)
+                        }
+                        _ => None,
+                    };
+                    this.name_cluster(&cluster, name.as_deref(), organization.as_deref(), cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Names `cluster` `name`, and its organization `organization`, in the list and on its
+    /// connection; what is `None` stays as it was.
+    fn name_cluster(
+        &mut self,
+        cluster: &ClusterIdentity,
+        name: Option<&str>,
+        organization: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for entry in &mut self.list.graphs {
+            if !matches!(&entry.address.at, At::Cluster(held) if held.is(cluster)) {
+                continue;
+            }
+            if let Some(name) = name
+                && entry.cluster_name.as_deref() != Some(name)
+            {
+                entry.cluster_name = Some(name.to_owned());
+                changed = true;
+            }
+            if let Some(organization) = organization
+                && entry.organization_name.as_deref() != Some(organization)
+            {
+                entry.organization_name = Some(organization.to_owned());
+                changed = true;
+            }
+        }
+        let Some(name) = name else {
+            if changed {
+                self.save();
+                cx.notify();
+            }
+            return;
+        };
+        for connection in &self.connections {
+            let named = {
+                let server = &connection.read(cx).server;
+                server.cluster.as_ref().is_some_and(|held| held.is(cluster)) && server.name != name
+            };
+            if named {
+                connection.update(cx, |connection, cx| {
+                    connection.server.name = name.to_owned();
+                    cx.notify();
+                });
+            }
+        }
+        if changed {
+            self.save();
+            cx.notify();
+        }
+    }
+
+    /// What the person calls `cluster`'s organization: its name as its control plane lists it
+    /// now, else as the list kept it, else its id.
+    pub fn organization_name(&self, cluster: &ClusterIdentity, cx: &App) -> String {
+        if let Some(plane) = self.plane_at(&cluster.route, cx)
+            && let Some(Organizations::Listed(listed)) = plane.read(cx).organizations()
+            && let Some(name) = listed
+                .iter()
+                .find(|summary| summary.organization_id == cluster.organization)
+                .and_then(|summary| summary.name.clone())
+        {
+            return name;
+        }
+        self.list
+            .graphs
+            .iter()
+            .filter(|entry| matches!(&entry.address.at, At::Cluster(held) if held.is(cluster)))
+            .find_map(|entry| entry.organization_name.clone())
+            .unwrap_or_else(|| cluster.organization.clone())
     }
 
     /// The control plane at `route`, when Studio holds one there.
@@ -835,7 +1002,7 @@ impl ConnectionRegistry {
                 }
                 let entry = self.list.find(address)?;
                 let endpoint = entry.endpoint.clone()?;
-                let name = entry.label.clone().unwrap_or_else(|| address.graph.clone());
+                let name = cluster_name(entry);
                 self.cluster_connection(cluster, &endpoint, &name, cx)
             }
         }
@@ -976,8 +1143,39 @@ impl ConnectionRegistry {
         }
         self.save();
         self.sync(cx);
+        // A token is kept per address: the new one's question says why it asks again.
+        if let (At::Server(from), At::Server(_)) = (&address.at, &to.at)
+            && let Some(connection) = self.connection_for(&to, cx)
+        {
+            let from = from.clone();
+            connection.update(cx, |connection, cx| {
+                connection.readdressed_from = Some(from);
+                cx.notify();
+            });
+        }
         cx.notify();
         Some((address.clone(), to))
+    }
+
+    /// Asks the keychain again for each server that asks for a token (none kept, or the kept
+    /// one refused): a token handed to Studio meanwhile by `omnigraph-studio token set` is used
+    /// at once. Studio asks when one of its windows becomes active, as the person comes back
+    /// from the terminal, and on a server's next 401; it never watches the keychain.
+    pub fn ask_kept_tokens_again(&mut self, cx: &mut Context<Self>) {
+        for connection in self.connections.clone() {
+            if connection.read(cx).asks_token() {
+                connection.update(cx, |connection, cx| connection.connect(cx));
+            }
+        }
+    }
+
+    /// Where a token for the server at `url` comes from, as the token question and the graph's
+    /// page say it: the command that hands Studio the CLI's token when the operator file names
+    /// the server, else its operator ([`server_token::hint`]).
+    pub fn token_hint(&self, url: &str) -> String {
+        let target =
+            graph_list::canonical(url).and_then(|url| self.operator.target_at(&At::Server(url)));
+        server_token::hint(url, target.as_deref())
     }
 
     /// Writes the list to `graphs.json`, in turn on the write thread.
