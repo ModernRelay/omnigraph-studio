@@ -63,6 +63,19 @@ pub(crate) fn same_route(a: &str, b: &str) -> bool {
     }
 }
 
+/// What Studio calls the control plane at `route`: Omnigraph Cloud for the default one
+/// (`default_control_plane`), else its host.
+pub fn plane_name(route: &str, is_default: bool) -> String {
+    if is_default {
+        "Omnigraph Cloud".to_owned()
+    } else {
+        url::Url::parse(route)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| route.to_owned())
+    }
+}
+
 /// What the control plane last answered for an organization's clusters.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Listing {
@@ -214,6 +227,11 @@ impl ControlPlane {
         }
         self.oauth = source;
         cx.emit(PlaneSignInChanged);
+    }
+
+    /// What Studio calls it ([`plane_name`]).
+    pub fn name(&self) -> String {
+        plane_name(&self.route, self.is_default)
     }
 
     /// Whether it is Omnigraph Cloud's default.

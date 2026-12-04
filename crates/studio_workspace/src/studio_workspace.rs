@@ -10,12 +10,11 @@
 mod confirm;
 mod item;
 pub mod models;
-mod open_failure;
+pub mod open_failure;
 mod pane;
 mod panels;
 mod persistence;
 mod process_stats;
-mod sign_in_prompt;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -60,7 +59,6 @@ pub use item::{
     OutlineEdge, OutlineGroup, OutlineNode, Refusal, SelectedIds, ViewOutline,
     register_node_inspector,
 };
-pub use open_failure::open_failure;
 use pane::{Member, Pane, PaneId, Place, SplitAxis, SplitDirection, Step, Tab};
 pub use panels::PanelPosition;
 use panels::{Dock, PanelEntry};
@@ -69,7 +67,6 @@ pub use persistence::{
     SavedGraph, SavedItem, SavedPane, SavedSession, SavedWindow, SavedWorkspace,
     keep_saved_windows, load_windows, saved_window_bounds,
 };
-pub use sign_in_prompt::sign_in_prompt;
 
 /// A modal: dismissing it emits [`DismissEvent`]. Following Zed's modal layer, the workspace
 /// asks [`ModalView::on_before_dismiss`] before every close.
@@ -363,6 +360,9 @@ struct StatusItem {
 
 pub struct Workspace {
     session: Option<Entity<GraphSession>>,
+    /// The page the shown graph draws while it cannot be read ([`open_failure`]), made for the
+    /// session shown.
+    open_failure: Option<Entity<open_failure::OpenFailureView>>,
     /// The other graphs open in this window, and every open graph's session in the order they
     /// were opened (the switcher's order).
     parked: Vec<ParkedGraph>,
@@ -742,6 +742,7 @@ impl Workspace {
         });
         let mut this = Self {
             session: None,
+            open_failure: None,
             parked: Vec::new(),
             graph_order: Vec::new(),
             saved_session: None,
@@ -4712,18 +4713,14 @@ impl Workspace {
             .and_then(|pane| pane.active_item())
             .is_some();
         let active = self.pane(pane_id).and_then(|pane| pane.active_item());
-        // A tab that reads the graph shows the sign-in its server asks for instead of the 401s
-        // its reads would get.
-        let prompt = active
-            .filter(|item| item.reads_graph(cx))
-            .and_then(|_| sign_in_prompt(&self.session.as_ref()?.read(cx).connection, cx));
-        // A graph that would not open says why where the centre would be empty (spec 029); a
-        // tab open there stays, showing what it can.
-        let prompt = prompt.or_else(|| {
-            active
-                .is_none()
-                .then(|| open_failure(self.session.as_ref()?, cx))
-                .flatten()
+        // A graph that cannot be read says why on one page (spec 029, spec 053): a credential it
+        // lacks in place of every tab that reads it, anything else where the centre is empty.
+        let prompt = self.open_failure.clone().filter(|view| {
+            let session = view.read(cx).session().read(cx);
+            match active {
+                Some(item) => item.reads_graph(cx) && open_failure::shows_page(session, true, cx),
+                None => open_failure::shows_page(session, false, cx),
+            }
         });
         let body = match active {
             _ if prompt.is_some() => div()
@@ -5710,6 +5707,17 @@ impl Render for Workspace {
         // hover), so the state is compared at most every `SAVE_CHECK`, not on every frame.
         // The connection dot beats while its server is ready and someone can see it; render
         // runs when either changes (a connection's state, the window's activation).
+        // The shown graph's page, made with the window for its token field.
+        let stale = match (&self.session, &self.open_failure) {
+            (Some(session), Some(view)) => view.read(cx).session() != session,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if stale {
+            self.open_failure = self.session.clone().map(|session| {
+                cx.new(|cx| open_failure::OpenFailureView::new(session, window, cx))
+            });
+        }
         let live =
             self.server_ready(cx) && window.is_window_active() && studio_ui::motion::enabled(cx);
         self.count_beats(live, cx);
@@ -7090,8 +7098,8 @@ mod tests {
         }
     }
 
-    /// While the graph's server asks for a sign-in nobody holds, a tab that reads the graph says
-    /// who asks and where, and offers Sign in, in place of its refused reads; a tab that reads
+    /// While the graph's server asks for a sign-in nobody holds, a tab that reads the graph shows
+    /// the graph's page, which says who asks and offers Sign in, in place of its refused reads; a tab that reads
     /// nothing from the server is drawn as it is. Once the server stops asking, the tab is drawn
     /// again: the pane read the connection when it drew, so the connection's change redraws it.
     #[gpui::test]
@@ -7153,7 +7161,7 @@ mod tests {
             cx.run_until_parked();
         };
         asks(true, cx);
-        assert!(cx.debug_bounds("sign-in-prompt").is_some());
+        assert!(cx.debug_bounds("open-failure").is_some());
         assert!(cx.debug_bounds("graph-probe").is_none());
 
         workspace.update_in(cx, |workspace, window, cx| {
@@ -7161,15 +7169,15 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("local-probe").is_some());
-        assert!(cx.debug_bounds("sign-in-prompt").is_none());
+        assert!(cx.debug_bounds("open-failure").is_none());
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.activate_item(1, window, cx)
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("sign-in-prompt").is_some());
+        assert!(cx.debug_bounds("open-failure").is_some());
         asks(false, cx);
-        assert!(cx.debug_bounds("sign-in-prompt").is_none());
+        assert!(cx.debug_bounds("open-failure").is_none());
         assert!(cx.debug_bounds("graph-probe").is_some());
     }
 

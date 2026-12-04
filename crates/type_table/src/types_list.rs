@@ -307,16 +307,18 @@ impl Render for TypesList {
             return v_flex().into_any_element();
         };
         let s = session.read(cx);
-        // The window's tab says where to sign in and offers it; this says why there are no
-        // types, rather than the refused read's 401 and a Try again that would be refused too.
+        // The window's page says what the graph lacks and offers it; this says the same, rather
+        // than the refused read's 401 and a Try again that would be refused too.
         if !matches!(s.schema, Loadable::Loaded(_))
-            && let Some(prompt) = s.connection.read(cx).sign_in_prompt()
+            && studio_workspace::open_failure::shows_page(s, true, cx)
+            && let Some(failure) = studio_workspace::open_failure::open_failure_of(s, cx)
         {
-            return studio_ui::ds::sidebar_note(format!(
-                "Sign in to {} to see its types.",
-                prompt.server
-            ))
-            .into_any_element();
+            let page = studio_workspace::open_failure::page(
+                &failure,
+                &studio_workspace::open_failure::graph_name(s, cx),
+                &studio_workspace::open_failure::place_of(s, cx),
+            );
+            return studio_ui::ds::sidebar_note(format!("{}.", page.title)).into_any_element();
         }
         let schema = match &s.schema {
             Loadable::Loaded(schema) => schema.clone(),

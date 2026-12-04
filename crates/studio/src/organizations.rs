@@ -221,11 +221,7 @@ pub(crate) fn failure(error: &ControlError, organization: &str) -> String {
 
 /// What a control plane is called in the sidebar: Omnigraph Cloud, or its host.
 pub(crate) fn plane_name(route: &str, cloud: bool) -> String {
-    if cloud {
-        "Omnigraph Cloud".to_owned()
-    } else {
-        oauth_host(route)
-    }
+    graph_store::control_plane::plane_name(route, cloud)
 }
 
 /// Which CLI profiles use `organization`: "CLI profile work", or "No CLI profile".

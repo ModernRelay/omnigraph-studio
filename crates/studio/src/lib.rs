@@ -1624,6 +1624,51 @@ mod start_tests {
         assert!(registry.read_with(cx, |registry, _| registry.lists(&managed)));
     }
 
+    /// A cluster's graph restored from the graph list, its control plane signed out, ends at the
+    /// page that asks for that control plane's sign-in, not at a token question: every path that
+    /// opens a cluster address reaches its credential the same way (spec 053, Credentials).
+    #[gpui::test]
+    fn a_restored_cluster_graph_asks_for_its_control_planes_sign_in(cx: &mut TestAppContext) {
+        let managed = Address::new(At::Cluster(cluster_identity("01I")), "gtm");
+        let mut list = GraphList::new();
+        let mut entry = Entry::new(managed.clone(), Origin::ControlPlane);
+        entry.endpoint = Some("https://acme.graphs.test".into());
+        list.add(entry);
+        let _registry = studio_with_list(list, "version: 1\n", cx);
+        let saved: SavedWindow = serde_json::from_value(serde_json::json!({
+            "graphs": [{"address": managed, "branch": "main"}],
+            "shown": 0,
+        }))
+        .unwrap();
+        let window = cx.add_window(Workspace::new);
+        cx.update(|cx| fill_reopened(vec![(window, saved)], cx));
+        cx.run_until_parked();
+        let page = window
+            .read_with(cx, |workspace, cx| {
+                let session = workspace.session().expect("reopened").read(cx);
+                let failure = studio_workspace::open_failure::open_failure_of(session, cx)
+                    .expect("it cannot be read yet");
+                assert_eq!(
+                    failure,
+                    studio_workspace::open_failure::OpenFailure::PlaneSignedOut
+                );
+                studio_workspace::open_failure::page(
+                    &failure,
+                    &studio_workspace::open_failure::graph_name(session, cx),
+                    &studio_workspace::open_failure::place_of(session, cx),
+                )
+            })
+            .unwrap();
+        assert_eq!(page.title, "Sign in to Omnigraph Cloud to open gtm");
+        assert_eq!(
+            page.offers,
+            [
+                studio_workspace::open_failure::Offer::SignInToPlane,
+                studio_workspace::open_failure::Offer::OpenGraph
+            ]
+        );
+    }
+
     /// The last toast `workspace` said.
     fn last_toast(workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> String {
         workspace.read_with(cx, |workspace, _| {

@@ -852,6 +852,44 @@ impl Render for DesignGallery {
             .child(ds::menu_separator(cx))
             .child(ds::MenuRow::new("g-menu-delete").child(text::plain("Delete row")));
 
+        // A graph that cannot be read: the four pages of spec 053's credentials, from the one
+        // value the window draws them from.
+        let pages = {
+            use studio_workspace::open_failure::{OpenFailure, Place, page, specimen};
+            let cloud = Place::Cluster {
+                plane: "Omnigraph Cloud".into(),
+            };
+            let server = Place::Server {
+                host: "127.0.0.1:8443".into(),
+                url: "http://127.0.0.1:8443".into(),
+            };
+            let cell = |failure: OpenFailure, place: &Place| {
+                div()
+                    .debug_selector(|| "graph-page-specimen".into())
+                    .w(px(size::STATE_DETAIL_WIDTH + 2. * space::XL))
+                    .p(px(space::XL))
+                    .rounded(px(radii(cx).md))
+                    .border_1()
+                    .border_color(surface::rule(cx))
+                    .child(specimen(&page(&failure, "gtm", place), cx))
+            };
+            v_flex()
+                .gap(px(space::XL))
+                .child(
+                    h_flex()
+                        .gap(px(space::XL))
+                        .items_start()
+                        .child(cell(OpenFailure::PlaneSignedOut, &cloud))
+                        .child(cell(OpenFailure::PlaneRefused, &cloud)),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(space::XL))
+                        .items_start()
+                        .child(cell(OpenFailure::TokenNeeded, &server))
+                        .child(cell(OpenFailure::TokenRefused, &server)),
+                )
+        };
         v_flex()
             .id("design-gallery")
             .track_focus(&self.focus_handle)
@@ -859,6 +897,10 @@ impl Render for DesignGallery {
             .overflow_y_scroll()
             .p(px(space::PAGE))
             .gap(px(space::XXXL))
+            .child(section(
+                "A graph that cannot be read · one page per reason",
+                pages,
+            ))
             .child(
                 h_flex()
                     .gap(px(space::XXXL))

@@ -398,3 +398,14 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     while the Open dialog shows it; its graph offers Remove, not Keep.
 13. **The pin.** `script/check-pins.py` now checks that every Omnigraph crate Studio links is at
     the pinned release; `omnigraph-config` at #1664's commit fails it until a release carries it.
+14. **A graph says what credential it lacks, on its own page, whatever opened it.** The plan
+    put the control plane's sign-in in the link's path alone (rule 2), so a cluster's graph
+    restored from the list or opened from the Open dialog, its control plane signed out, got no
+    data token, sent its reads without one, and its page took the 401 for a missing server token.
+    The decision is now one value made from the graph's address and its connection's and control
+    plane's state (`studio_workspace::open_failure`), and one function from it to the page's
+    title, line and actions, which are on the page: Sign in to the control plane, Sign in with
+    another account when it holds a sign-in the cluster refuses, the server's own sign-in, or the
+    token field and Connect, which keep the token in the one keychain item. The Open dialog's pane
+    for a cluster asks the same. The page names the graph (its label, else its id) and where it
+    lives (the control plane's name, or the server's host and port).

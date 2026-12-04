@@ -10,6 +10,8 @@ path = "src/studio_workspace.rs"
 
 [dependencies]
 gpui = { workspace = true }
+# The token field on a graph's page (`open_failure`).
+editor = { workspace = true }
 menu = { workspace = true }
 theme_settings = { workspace = true }
 ui = { workspace = true }

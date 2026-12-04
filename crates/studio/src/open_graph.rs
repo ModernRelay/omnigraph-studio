@@ -944,7 +944,7 @@ impl OpenGraphModal {
 
     /// Makes `connection` the server chosen, by a click, the keyboard or the registry dropping
     /// the one chosen. A new token typed for another server is that server's alone: the field
-    /// and its error are cleared, so Update token never sends it to this server's address.
+    /// and its error are cleared, so Save token never sends it to this server's address.
     fn choose(
         &mut self,
         connection: Option<Entity<Connection>>,
@@ -1440,9 +1440,22 @@ impl OpenGraphModal {
         };
         let registry = ConnectionRegistry::try_global(cx);
         let c = connection.read(cx);
-        let status = server_status(c);
+        // A cluster's credential is its control plane's sign-in, as on the graph's page
+        // (`open_failure::plane_failure`): the pane says so and offers it.
+        let plane_failure = studio_workspace::open_failure::plane_failure(
+            c,
+            c.state == ConnectionState::Unauthorized,
+            cx,
+        );
+        let plane = studio_workspace::open_failure::plane_of(c, cx);
+        let (status, actions) = match (&plane_failure, &plane) {
+            (Some(failure), Some(plane)) => (
+                plane_status(failure, &plane.read(cx).name()),
+                plane_actions(failure),
+            ),
+            _ => (server_status(c), line_actions(c)),
+        };
         let state = c.state.clone();
-        let actions = line_actions(c);
         // A server that refused Studio and offers no sign-in asks for a token (spec 053,
         // Credentials, rule 3). One that offers a sign-in is signed in to instead.
         let question = token_question(c);
@@ -1511,7 +1524,15 @@ impl OpenGraphModal {
             Some(ds::text::meta(address).truncate().into_any_element()),
             actions
                 .into_iter()
-                .map(|action| line_button(action, &selected).into_any_element())
+                .map(|action| match (&action, &plane) {
+                    (
+                        LineAction::PlaneSignIn
+                        | LineAction::PlaneSignInAgain
+                        | LineAction::CancelPlaneSignIn,
+                        Some(plane),
+                    ) => plane_button(action, plane).into_any_element(),
+                    _ => line_button(action, &selected).into_any_element(),
+                })
                 .collect(),
         );
         let removing = self
@@ -2069,6 +2090,53 @@ enum LineAction {
     Cancel,
     /// Connects again ([`retries_on_select`]).
     Retry,
+    /// Starts the cluster's control plane's sign-in.
+    PlaneSignIn,
+    /// Signs in to the cluster's control plane again, as another account.
+    PlaneSignInAgain,
+    /// Ends the control plane's sign-in waiting for the browser.
+    CancelPlaneSignIn,
+}
+
+/// What a cluster's pane says when its control plane, `plane`, gives it no token.
+fn plane_status(failure: &studio_workspace::open_failure::OpenFailure, plane: &str) -> String {
+    use studio_workspace::open_failure::OpenFailure;
+    match failure {
+        OpenFailure::PlaneSigningIn => format!("Finish signing in to {plane} in your browser."),
+        OpenFailure::PlaneRefused => format!(
+            "{plane} did not let this account into the cluster. Sign in with an account that has \
+             access, or ask someone in the organization to add you."
+        ),
+        _ => format!("Studio reaches this cluster with your {plane} account. Sign in to open it."),
+    }
+}
+
+/// What a cluster's pane offers when its control plane gives it no token.
+fn plane_actions(failure: &studio_workspace::open_failure::OpenFailure) -> Vec<LineAction> {
+    use studio_workspace::open_failure::OpenFailure;
+    match failure {
+        OpenFailure::PlaneSigningIn => vec![LineAction::CancelPlaneSignIn],
+        OpenFailure::PlaneRefused => vec![LineAction::PlaneSignInAgain],
+        _ => vec![LineAction::PlaneSignIn],
+    }
+}
+
+/// The button for a control plane's sign-in on a cluster's pane.
+fn plane_button(action: LineAction, plane: &Entity<ControlPlane>) -> ds::Button {
+    let plane = plane.clone();
+    match action {
+        LineAction::CancelPlaneSignIn => studio_ui::ds::button("cancel-plane-sign-in", "Cancel")
+            .style(ButtonStyle::Subtle)
+            .on_click(move |_, _, cx| plane.update(cx, |plane, cx| plane.cancel_sign_in(cx))),
+        LineAction::PlaneSignInAgain => {
+            studio_ui::ds::button("plane-sign-in-again", "Sign in with another account")
+                .style(ButtonStyle::Subtle)
+                .on_click(move |_, _, cx| plane.update(cx, |plane, cx| plane.sign_in(cx)))
+        }
+        _ => studio_ui::ds::button("plane-sign-in", "Sign in")
+            .style(ButtonStyle::Filled)
+            .on_click(move |_, _, cx| plane.update(cx, |plane, cx| plane.sign_in(cx))),
+    }
 }
 
 /// The actions the chosen server's line offers, in order (spec 016). A sign-in being kept offers
@@ -2146,6 +2214,10 @@ fn line_button(action: LineAction, selected: &Entity<Connection>) -> ds::Button 
         LineAction::SignOut => sign_out_button(&selected),
         LineAction::Cancel => cancel_button(&selected),
         LineAction::Retry => retry_button(&selected),
+        // A control plane's buttons are drawn by `plane_button`; without the plane, Retry.
+        LineAction::PlaneSignIn | LineAction::PlaneSignInAgain | LineAction::CancelPlaneSignIn => {
+            retry_button(&selected)
+        }
     }
 }
 
@@ -2756,7 +2828,7 @@ mod tests {
     }
 
     /// What the dialog says shows beside what it is about: an id not entered under the id field,
-    /// a token not entered under Update token.
+    /// a token not entered under Save token.
     #[gpui::test]
     fn an_error_shows_beside_its_field(cx: &mut TestAppContext) {
         let alpha = server(&["one"], cx);
@@ -2827,7 +2899,7 @@ mod tests {
     }
 
     /// A new token typed for one refused server is gone once another is chosen, by a click, by
-    /// the keyboard or by the registry dropping the first: Update token then asks for one
+    /// the keyboard or by the registry dropping the first: Save token then asks for one
     /// rather than sending the first server's to the second's address.
     #[gpui::test]
     fn a_token_typed_for_one_server_is_cleared_when_another_is_chosen(cx: &mut TestAppContext) {
@@ -3200,8 +3272,8 @@ mod tests {
     }
 
     /// A 401 to a request that carried no token says the server asks for one, not that it
-    /// refused one; a CLI server the CLI gave no token says why; Update token names the CLI's
-    /// own command, and no command the CLI lacks.
+    /// refused one; a server Studio keeps no token for says so, and the token question names
+    /// where a token comes from.
     #[gpui::test]
     fn a_server_sent_no_token_is_said_to_ask_for_one(cx: &mut TestAppContext) {
         let connection = server(&[], cx);
