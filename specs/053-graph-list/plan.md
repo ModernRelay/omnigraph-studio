@@ -13,9 +13,8 @@ Studio has no list of graphs of its own. Every server it knows is a target in th
 CLI's operator file, and adding a server in Studio writes that file by running the CLI. So
 Studio needs the CLI installed and at a version it accepts, gets no token on Windows, and keeps
 everything it saves of a graph (settings, tabs, drafts, saved queries) under the CLI target's
-name, which a rename in the operator file leaves behind. A managed cluster, whether on Omnigraph
-Cloud, on a control plane an organization runs itself, or in the customer's own cloud account
-(BYOC), appears only while the Open dialog is open, and is remembered only by the window that
+name, which a rename in the operator file leaves behind. A managed cluster, one that a control plane
+runs, appears only while the Open dialog is open, and is remembered only by the window that
 had it.
 
 Links cannot be shared. A link names a server by its address and opens only a server Studio
@@ -128,9 +127,8 @@ Studio keeps its list in `graphs.json` in its data directory:
 - **An entry is one graph.** Its `address` identifies it: a managed cluster's graph by the
   cluster's identity (its control plane's route, organization, cluster id and incarnation) and
   the graph id, any other by the server's URL and the graph id. A managed cluster is one a
-  control plane runs, at any route: Omnigraph Cloud, a control plane the organization hosts, or
-  a cluster whose data plane is in the customer's own cloud account (BYOC). They differ only in
-  `route` and in where `endpoint` points; Studio treats them alike. A self-hosted server that no
+  control plane runs, wherever the control plane and the cluster run. Studio needs only the
+  control plane's route and the cluster's `endpoint`, and treats every control plane alike. A self-hosted server that no
   control plane runs is a server address. Two entries never
   share an address; adding a graph that is already listed opens the existing entry.
 - `endpoint` is a managed graph's last known data address, so a start reopens it without the
@@ -180,8 +178,9 @@ the list.
 | Link | The graph a link names | When a link arrives (Links, below) |
 
 - A `direct` target is not offered: Studio reaches graphs only over HTTP (I).
-- Studio holds a control plane when the `omnigraph_cloud` setting names it (Omnigraph Cloud by
-  default, spec 021), a profile in the operator file names it, an entry in the list is under it,
+- Studio holds a control plane when the `default_control_plane` setting names it (spec 021's
+  `omnigraph_cloud`, renamed; its default is `https://platform.omnigraph.dev`, shown as
+  "Omnigraph Cloud", and is the one place this design names a particular control plane), a profile in the operator file names it, an entry in the list is under it,
   or the person adds it by its address ("Add by address" takes a control plane's HTTPS route as
   well as a server's URL; Studio signs in, then lists its clusters). This is derived, not a
   second list.
@@ -260,8 +259,8 @@ Copy Link in Studio writes this form for every tab.
 A link never runs a query, writes or carries a token, as today.
 
 **Shared from a control plane's web console.** A link someone sends is the same address and
-page as an `https` URL on the control plane's web console (Omnigraph Cloud's first; a control
-plane without a console shares the `omnigraph-studio://` form). Opening it there hands the `omnigraph-studio://` form to Studio,
+page as an `https` URL on the control plane's web console, where it has one; a control plane
+without a console shares the `omnigraph-studio://` form. Opening it there hands the `omnigraph-studio://` form to Studio,
 and offers the download when Studio is not installed. Access is the reader's own: the link
 grants nothing. That page belongs to the control plane (Deferred).
 
@@ -281,7 +280,7 @@ grants nothing. That page belongs to the control plane (Deferred).
 ### What goes away in Studio
 
 `cli_tokens.rs` (finding, checking and running the CLI), `CLI_PROTOCOLS`, the `omnigraph_cli`
-setting, `ConnectionRegistry::add_target`, the `open` link and its digest check, the
+setting, the `omnigraph_cloud` setting's name (now `default_control_plane`, with no alias), `ConnectionRegistry::add_target`, the `open` link and its digest check, the
 `open-cluster` link, `SavedGraph.target`, `url` and `plane_owned`, and the Windows rule that
 disables the token field.
 
