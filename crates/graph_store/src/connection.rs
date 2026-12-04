@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::channel::oneshot;
 use gpui::{Context, EventEmitter, Task};
-use graph_client::api::{GraphInfo, HealthOutput};
+use graph_client::api::{AccessAction, GraphInfo, HealthOutput};
 use graph_client::{Challenge, GraphClient, ReadError, Unauthorized};
 
 use crate::compat::{ServerFeature, ServerFeatures};
@@ -322,7 +322,24 @@ pub struct Connection {
     /// comes after the ready interval, doubled for each, up to a failed check's. Any answer
     /// starts it again.
     unanswered_checks: u32,
+    /// Which of the graphs the server named the credential held may read
+    /// ([`Connection::read_readable_graphs`]).
+    readable: Option<Readable>,
 }
+
+/// Which of the graphs a server named one credential may read, by the access route (E15).
+struct Readable {
+    /// The credential asked about ([`GraphClient::token_serial`]) and the graphs: another of
+    /// either is asked again.
+    serial: u64,
+    of: Vec<String>,
+    /// `None` while the answers are out.
+    ids: Option<Vec<String>>,
+    _task: Option<Task<()>>,
+}
+
+/// How many of a server's graphs are asked whether the credential may read them, at most.
+const READABLE_ASKED: usize = 16;
 
 /// A sign-in under way.
 struct SigningIn {
@@ -577,6 +594,7 @@ impl Connection {
             _renewal: None,
             renewal_missed: false,
             unanswered_checks: 0,
+            readable: None,
         })
     }
 
@@ -1109,6 +1127,72 @@ impl Connection {
             GraphListing::Discovered(ids) => Some(ids.clone()),
             GraphListing::Unknown | GraphListing::NotAllowed | GraphListing::Failed(_) => None,
         }
+    }
+
+    /// Asks the server which of the graphs it named ([`Self::listed_graph_ids`], the first
+    /// [`READABLE_ASKED`]) the credential it holds may read on `main`, unless that was asked of
+    /// this credential and these graphs: the access route answers without reading any graph
+    /// (E15). A graph refused the credential offers the others it may open by it.
+    pub fn read_readable_graphs(&mut self, cx: &mut Context<Self>) {
+        let Some(listed) = self.listed_graph_ids() else {
+            return;
+        };
+        let serial = self.client.token_serial();
+        if self
+            .readable
+            .as_ref()
+            .is_some_and(|readable| readable.serial == serial && readable.of == listed)
+        {
+            return;
+        }
+        let client = self.client.clone();
+        let asked: Vec<String> = listed.iter().take(READABLE_ASKED).cloned().collect();
+        let task = cx.spawn(async move |this, cx| {
+            let ids = cx
+                .background_executor()
+                .spawn(async move {
+                    let answers = futures::future::join_all(asked.iter().map(|graph| {
+                        let client = client.clone();
+                        async move { client.access(graph, Some("main"), None).await }
+                    }))
+                    .await;
+                    asked
+                        .into_iter()
+                        .zip(answers)
+                        .filter(|(_, answer)| {
+                            answer.as_ref().is_ok_and(|access| {
+                                access.graph_wide.contains(&AccessAction::Read)
+                                    || access.actions.contains(&AccessAction::Read)
+                            })
+                        })
+                        .map(|(graph, _)| graph)
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(readable) = this.readable.as_mut().filter(|r| r.serial == serial) {
+                    readable.ids = Some(ids);
+                    readable._task = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.readable = Some(Readable {
+            serial,
+            of: listed,
+            ids: None,
+            _task: Some(task),
+        });
+    }
+
+    /// The graphs the server named that the credential it holds may read, once
+    /// [`Self::read_readable_graphs`] has its answers for this credential; `None` until then.
+    pub fn readable_graph_ids(&self) -> Option<&[String]> {
+        self.readable
+            .as_ref()
+            .filter(|readable| readable.serial == self.client.token_serial())
+            .and_then(|readable| readable.ids.as_deref())
     }
 
     /// Graph ids to offer: the listed or discovered graphs, then known ids the listing lacks.
@@ -1895,6 +1979,12 @@ impl Connection {
     /// would replace stays held until that one is taken.
     pub fn holds_sign_in(&self) -> bool {
         self.oauth.is_some()
+    }
+
+    /// What the person signed in to the server is called, when the sign-in says
+    /// ([`OAuthSource::name`]).
+    pub fn account_name(&self) -> Option<String> {
+        self.oauth.as_ref().and_then(OAuthSource::name)
     }
 
     /// What a window shows in place of the server's content while the server asks for a sign-in
