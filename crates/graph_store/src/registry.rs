@@ -534,10 +534,12 @@ impl ConnectionRegistry {
         let mut clusters: Vec<(ClusterIdentity, String, String, Option<String>)> = Vec::new();
         for entry in &self.list.graphs {
             if let (At::Cluster(cluster), Some(endpoint)) = (&entry.address.at, &entry.endpoint) {
+                // Named as the person knows it: the graph's label, else its id; never the
+                // cluster's id.
                 let name = entry
                     .label
                     .clone()
-                    .unwrap_or_else(|| cluster.cluster_id.clone());
+                    .unwrap_or_else(|| entry.address.graph.clone());
                 clusters.push((
                     cluster.clone(),
                     endpoint.clone(),
@@ -846,7 +848,7 @@ impl ConnectionRegistry {
                 let name = entry
                     .label
                     .clone()
-                    .unwrap_or_else(|| cluster.cluster_id.clone());
+                    .unwrap_or_else(|| address.graph.clone());
                 self.cluster_connection(cluster, &endpoint, &name, cx)
             }
         }
