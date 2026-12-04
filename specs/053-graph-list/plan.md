@@ -13,13 +13,15 @@ Studio has no list of graphs of its own. Every server it knows is a target in th
 CLI's operator file, and adding a server in Studio writes that file by running the CLI. So
 Studio needs the CLI installed and at a version it accepts, gets no token on Windows, and keeps
 everything it saves of a graph (settings, tabs, drafts, saved queries) under the CLI target's
-name, which a rename in the operator file leaves behind. A Cloud cluster appears only while the
-Open dialog is open, and is remembered only by the window that had it.
+name, which a rename in the operator file leaves behind. A managed cluster, whether on Omnigraph
+Cloud, on a control plane an organization runs itself, or in the customer's own cloud account
+(BYOC), appears only while the Open dialog is open, and is remembered only by the window that
+had it.
 
 Links cannot be shared. A link names a server by its address and opens only a server Studio
 already knows; `omnigraph studio`'s link opens only on the computer that made it; and the one
-link that names a Cloud cluster (`open-cluster`) opens a graph but no page in it. Someone on
-Omnigraph Cloud cannot send a colleague a link to a node page that opens in the colleague's
+link that names a managed cluster (`open-cluster`) opens a graph but no page in it. Someone on
+a managed cluster cannot send a colleague a link to a node page that opens in the colleague's
 Studio.
 
 ## Principles
@@ -108,12 +110,12 @@ Studio keeps its list in `graphs.json` in its data directory:
   "version": 1,
   "graphs": [
     {
-      "address": {"cloud": {"route": "https://platform.omnigraph.dev", "organization": "org_…",
+      "address": {"cluster": {"route": "https://platform.omnigraph.dev", "organization": "org_…",
                             "cluster_id": "…", "incarnation": "…"},
                   "graph": "knowledge"},
       "endpoint": "https://….graph.omnigraph.dev",
       "label": "Knowledge (prod)",
-      "origin": {"source": "cloud"}
+      "origin": {"source": "control_plane"}
     },
     {
       "address": {"server": "http://127.0.0.1:8787", "graph": "dev"},
@@ -123,19 +125,24 @@ Studio keeps its list in `graphs.json` in its data directory:
 }
 ```
 
-- **An entry is one graph.** Its `address` identifies it: a Cloud graph by its cluster's
-  identity and the graph id, any other by the server's URL and the graph id. Two entries never
+- **An entry is one graph.** Its `address` identifies it: a managed cluster's graph by the
+  cluster's identity (its control plane's route, organization, cluster id and incarnation) and
+  the graph id, any other by the server's URL and the graph id. A managed cluster is one a
+  control plane runs, at any route: Omnigraph Cloud, a control plane the organization hosts, or
+  a cluster whose data plane is in the customer's own cloud account (BYOC). They differ only in
+  `route` and in where `endpoint` points; Studio treats them alike. A self-hosted server that no
+  control plane runs is a server address. Two entries never
   share an address; adding a graph that is already listed opens the existing entry.
-- `endpoint` is a Cloud graph's last known data address, so a start reopens it without the
+- `endpoint` is a managed graph's last known data address, so a start reopens it without the
   network (as [the 021 amendment](../021-control-plane/reopening.md) does). A data token whose
   `endpoint` differs replaces it; one for another incarnation is refused, as there.
 - `label` is the person's name for the entry; without one, Studio shows the graph id and its
   server or cluster name.
 - `origin` records where the entry came from: `config` (with the target's name and the file),
-  `cloud`, `link` or `manual`. It is used only to notice changes at the source.
+  `control_plane`, `link` or `manual`. It is used only to notice changes at the source.
 - **The address is the key for everything Studio saves of a graph**: `graphs` settings, tabs,
   drafts and the saved queries' folder. Its string form is
-  `cloud:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>` or
+  `cluster:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>` or
   `server:<url>/<graph>`. A window saves `{address, branch}`; `target`, `url` and
   `plane_owned` go.
 - **Adding**: from a source in the Open dialog, or by URL and graph id ("Add by address"). The
@@ -150,12 +157,12 @@ The first start without `graphs.json` moves what earlier releases saved, once, t
 `graphs.json`; a later start never moves anything. For each saved key `<target>@<url>/<graph>`
 (in `graphs` settings, saved windows, tabs and drafts, and the saved queries' folders):
 
-1. A saved window's graph with a `cluster`: its Cloud address.
+1. A saved window's graph with a `cluster`: its cluster address.
 2. Else the operator file's target named `<target>`: a `server` target at `<url>` gives
-   `server:<url>/<graph>`, a `managed` target gives its Cloud address.
+   `server:<url>/<graph>`, a `managed` target gives its cluster address.
 3. Else, when `<url>` is the first run's `http://127.0.0.1:8787`: `server:<url>/<graph>`.
 
-Each key that resolves becomes an entry (origin `config`, or `cloud` for 1, or `manual` for 3)
+Each key that resolves becomes an entry (origin `config`, or `control_plane` for 1, or `manual` for 3)
 and its saved state is moved to the address key; when two old keys resolve to one address, the
 first is moved and the other is left in place. A key that resolves to nothing is left where it
 is. The move is logged with what moved and what stayed, and is deleted from the code one
@@ -169,11 +176,16 @@ the list.
 | Source | Offers | Read |
 |---|---|---|
 | Operator file | Each `server` target, and each `managed` target with an `endpoint`, read with `omnigraph-config` | When the Open dialog opens and when the file changes |
-| Omnigraph Cloud | For each control plane Studio is signed in to, its ready clusters; picking one lists its graphs from the cluster's server | When the Open dialog opens and on Refresh, 10 s and 2 MiB per control plane (as 021) |
+| Control planes | For each control plane Studio holds and is signed in to, its ready clusters; picking one lists its graphs from the cluster's server | When the Open dialog opens and on Refresh, 10 s and 2 MiB per control plane (as 021) |
 | Link | The graph a link names | When a link arrives (Links, below) |
 
 - A `direct` target is not offered: Studio reaches graphs only over HTTP (I).
-- A `managed` target is offered under its Cloud address, so it and the Cloud source's row for
+- Studio holds a control plane when the `omnigraph_cloud` setting names it (Omnigraph Cloud by
+  default, spec 021), a profile in the operator file names it, an entry in the list is under it,
+  or the person adds it by its address ("Add by address" takes a control plane's HTTPS route as
+  well as a server's URL; Studio signs in, then lists its clusters). This is derived, not a
+  second list.
+- A `managed` target is offered under its cluster address, so it and the control plane's row for
   the same cluster are one candidate.
 - A server candidate whose target names `default_graph` offers that graph; otherwise picking it
   lists the server's graphs.
@@ -197,10 +209,10 @@ Nothing changes until the person chooses. Keep clears the mark until the source 
 
 ### Credentials
 
-Credentials belong to a server (a URL's origin) or a Cloud cluster, not to an entry, since one
+Credentials belong to a server (a URL's origin) or a managed cluster, not to an entry, since one
 server serves many graphs. A request refused with 401 is settled by the first that applies:
 
-1. A Cloud address, with its control plane signed in: the cluster's data token (spec 021).
+1. A cluster address, with its control plane signed in: the cluster's data token (spec 021).
 2. A 401 that offers a sign-in (`resource_metadata`): Studio's sign-in (spec 016).
 3. Otherwise Studio asks for a token, naming the server: "`<origin>` needs a token. Ask its
    operator for one, or run `omnigraph credentials export --target NAME | pbcopy` where the CLI
@@ -216,7 +228,7 @@ runs the CLI. Studio holds one identity per server.
 Every link names a graph by its address and, optionally, a place in it:
 
 ```
-omnigraph-studio://<page>?cloud=<route>&organization=<org>&cluster=<id>&incarnation=<id>&graph=<id>[&branch=<name>|&at=<commit>][&<page parameters>]
+omnigraph-studio://<page>?api=<route>&organization=<org>&cluster=<id>&incarnation=<id>&graph=<id>[&branch=<name>|&at=<commit>][&<page parameters>]
 omnigraph-studio://<page>?server=<url>&graph=<id>[&branch=<name>|&at=<commit>][&<page parameters>]
 ```
 
@@ -230,7 +242,9 @@ Copy Link in Studio writes this form for every tab.
 
 1. The address is in the list: open it in the window that has it, else the active window,
    else a new one, then open the page.
-2. A Cloud address that is not: read the cluster from its control plane (`GET
+2. A cluster address that is not: if Studio does not hold its control plane (`api`), the link is
+   refused: "This link names the control plane `<route>`, which Studio doesn't know. Add it with
+   Add by address if you trust it." Otherwise read the cluster from its control plane (`GET
    /v1/clusters/{id}`, which also checks the person may see it), then ask: "Add knowledge from
    Acme / prod-eu to your graphs?" · Add and open · Cancel. A control plane Studio is not
    signed in to asks for the sign-in first. A refusal says: "You don't have access to this
@@ -245,8 +259,9 @@ Copy Link in Studio writes this form for every tab.
 
 A link never runs a query, writes or carries a token, as today.
 
-**Shared on Cloud.** A link someone sends is the same address and page as an `https` URL on
-Omnigraph Cloud's web console. Opening it there hands the `omnigraph-studio://` form to Studio,
+**Shared from a control plane's web console.** A link someone sends is the same address and
+page as an `https` URL on the control plane's web console (Omnigraph Cloud's first; a control
+plane without a console shares the `omnigraph-studio://` form). Opening it there hands the `omnigraph-studio://` form to Studio,
 and offers the download when Studio is not installed. Access is the reader's own: the link
 grants nothing. That page belongs to the control plane (Deferred).
 
@@ -282,14 +297,15 @@ disables the token field.
 
 | Decision | Rejected alternatives | Why |
 |---|---|---|
-| Studio keeps its own list of graphs | The operator file as Studio's list (RFC 1017, today); no list, sources read at each start | The operator file cannot hold Cloud graphs Studio found itself, ties Studio to the CLI, and a rename there leaves Studio's saved state behind. Reading sources at each start makes opening a graph depend on a source being readable |
+| Studio keeps its own list of graphs | The operator file as Studio's list (RFC 1017, today); no list, sources read at each start | The operator file cannot hold managed graphs Studio found itself, ties Studio to the CLI, and a rename there leaves Studio's saved state behind. Reading sources at each start makes opening a graph depend on a source being readable |
 | An entry is one graph | An entry is a server or cluster | Links, saved state and windows all name a graph. A cluster groups graphs in the picker only |
 | An entry is a copy that records its origin | An entry that refers to its source | A reference cannot open while its source is unreadable. A copy can drift, and the drift is shown (V) |
-| A Cloud graph's address includes the incarnation | The cluster id alone | A re-created cluster is another cluster with other data (the 021 amendment) |
+| One kind of address for every managed cluster, keyed by its control plane's route | A `cloud` kind for Omnigraph Cloud, with self-hosted control planes and BYOC as other kinds | They differ only in the route and the data endpoint. A kind per hosting model would add a branch for each without a difference in behavior |
+| A managed graph's address includes the incarnation | The cluster id alone | A re-created cluster is another cluster with other data (the 021 amendment) |
 | Read the operator file with a shared crate | Studio's own reader checked against the JSON Schema; running the CLI (today) | One reader by construction. The schema says it does not establish a usable file. Running the CLI is the dependency this removes |
 | `version` is the file's contract, read leniently | Keep refusing unknown fields everywhere | A strict reader breaks every older Studio on any added field |
 | Ask for a token Studio cannot get by sign-in | Resolve the CLI's sources (store, variable, file, helper, M2M) | One rule, the same one that starts a sign-in. The CLI's stored token is keyed by a hash of its own serialization and owned by the CLI's binary in the keychain; an app opened from the Dock gets no shell variables; the other sources serve unattended setups. The cost: a token is kept twice, and a stale copy costs one prompt |
-| A link adds a Cloud graph after asking; a server only when a local source offers it | Add any address a link names; refuse every unknown address (today) | The control plane vouches for a Cloud graph and checks access. An arbitrary server from a clicked link could ask for a token |
+| A link adds a managed graph after asking, only under a control plane Studio holds; a server only when a local source offers it | Add any address a link names; refuse every unknown address (today) | A control plane Studio already holds vouches for its graph and checks access. An arbitrary server or control plane from a clicked link could ask for a token or a sign-in |
 | Move what was saved under the old keys once (owner, 2026-12-03) | Start fresh | Saved queries kept on this computer would otherwise disappear from Studio. The move is one pass at one start and is deleted a release later |
 | One identity per server | An identity per entry | Studio is one person. The operator file's separate targets for separate identities at one endpoint are offered as one server |
 
@@ -305,7 +321,7 @@ disables the token field.
 
 ## Open questions
 
-1. Should the control plane list a cluster's graphs, so the Cloud source can offer graphs
+1. Should the control plane list a cluster's graphs, so the control-plane source can offer graphs
    without a data token? Today the cluster's server lists them.
 
 ## Validation log
