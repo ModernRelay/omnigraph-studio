@@ -21,7 +21,7 @@ use studio_actions::graph::{
 use studio_ui::ds::Tipped;
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_ui::{ds, now_micros, relative_time, short_commit_id};
-use studio_workspace::{Workspace, WorkspaceEvent};
+use studio_workspace::{Attention, Workspace, WorkspaceEvent};
 use ui::prelude::*;
 use ui::right_click_menu;
 
@@ -133,6 +133,25 @@ impl BranchList {
         self.reads.clear();
         self.unread.clear();
         cx.notify();
+    }
+
+    /// What the panel's button asks attention for: the shown graph has a branch besides
+    /// [`TARGET`], from the branch list the session reads and keeps current. The list notifies
+    /// when that list changes or another graph is shown, which asks this again.
+    pub fn attention(&self, cx: &App) -> Option<Attention> {
+        let session = self.session.as_ref()?.read(cx);
+        let others = session
+            .branches
+            .loaded()?
+            .iter()
+            .filter(|branch| branch.as_str() != TARGET)
+            .count();
+        (others > 0).then(|| {
+            Attention::new(format!(
+                "{} besides {TARGET}",
+                studio_ui::plural(others, "branch", "branches")
+            ))
+        })
     }
 
     /// The branch list changed. A branch made, or deleted and made again, has another head, so
@@ -1156,6 +1175,79 @@ mod tests {
             .collect();
         heads.sort();
         heads
+    }
+
+    /// The Branches button in the status bar carries a dot while the shown graph has a branch
+    /// besides main, from the branch list the session reads anyway: none with main alone, one
+    /// once a branch is made, and none again once it is gone. Its tooltip counts them.
+    #[gpui::test]
+    async fn the_branches_button_marks_a_branch_besides_main(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(studio_settings::StudioSettings::default());
+            crate::init(cx);
+        });
+        let listed = std::sync::Arc::new(std::sync::Mutex::new(vec!["main".to_owned()]));
+        let served = listed.clone();
+        let (session, asked) = fake_server(
+            move |path, _, _| {
+                if path.ends_with("/branches") {
+                    (200, json!({ "branches": *served.lock().unwrap() }))
+                } else {
+                    (404, json!({ "error": "not here" }))
+                }
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_session(session.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        // The button's id says whether it is lit; the dot is the same either way.
+        let dotted = |cx: &mut gpui::VisualTestContext| {
+            [
+                "panel-button-branches-0-indicator",
+                "panel-button-branches-1-indicator",
+            ]
+            .into_iter()
+            .any(|dot| cx.debug_bounds(dot).is_some())
+        };
+        let branch_lists = |asked: &std::sync::Mutex<Vec<String>>| {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.contains("/branches"))
+                .count()
+        };
+        let reads = branch_lists(&asked);
+        assert!(reads > 0, "the session read its branch list");
+        assert!(!dotted(cx), "main alone: no dot");
+
+        listed.lock().unwrap().push("feature".into());
+        session.update(cx, |session, cx| session.reload_branches(cx));
+        cx.run_until_parked();
+        assert!(dotted(cx), "a branch besides main");
+        // What its tooltip says under the title.
+        let held = session.clone();
+        let reason = workspace.update_in(cx, |_, window, cx| {
+            let list =
+                cx.new(|cx| BranchList::new(WeakEntity::new_invalid(), Some(held), window, cx));
+            list.read(cx).attention(cx).map(|a| a.reason)
+        });
+        assert_eq!(reason.as_deref(), Some("1 branch besides main"));
+        assert_eq!(
+            branch_lists(&asked),
+            reads + 1,
+            "the mark asked the server nothing of its own"
+        );
+
+        listed.lock().unwrap().retain(|branch| branch == TARGET);
+        session.update(cx, |session, cx| session.reload_branches(cx));
+        cx.run_until_parked();
+        assert!(!dotted(cx), "the branch is gone");
     }
 
     /// The sidebar's branches are a list that builds only the rows in view, however many
