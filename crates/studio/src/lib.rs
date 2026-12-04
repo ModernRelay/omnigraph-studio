@@ -1560,7 +1560,11 @@ mod start_tests {
                     .unwrap())
             })
         });
-        let operator = OperatorFile::parse("/home/a/.omnigraph/config.yaml".into(), operator);
+        // Absolute on every system, as the reader requires.
+        let path = std::env::temp_dir()
+            .join("omnigraph-home")
+            .join("config.yaml");
+        let operator = OperatorFile::parse(path, operator);
         let registry = cx.update(|cx| {
             ConnectionRegistry::init_with_for_tests(
                 http,

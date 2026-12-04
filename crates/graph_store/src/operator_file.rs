@@ -292,12 +292,16 @@ targets:
   files:
     kind: direct
     scope: root
-    uri: file:///srv/graphs
+    uri: DIRECT
 ";
 
+    /// The operator file holding `text` in a directory of its own; `DIRECT` in it is an
+    /// absolute `file://` URI on this system, as a direct target names.
     fn file(text: &str) -> (tempfile::TempDir, OperatorFile) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
+        let direct = url::Url::from_directory_path(dir.path().join("graphs")).unwrap();
+        let text = &text.replace("DIRECT", direct.as_str());
         std::fs::write(&path, text).unwrap();
         let read = read(&path);
         (

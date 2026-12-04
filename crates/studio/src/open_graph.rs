@@ -3403,10 +3403,13 @@ mod tests {
     #[gpui::test]
     fn a_listed_graph_is_named_marked_and_removed_after_its_question(cx: &mut TestAppContext) {
         cx.update(studio_settings::init_test);
-        let file = "/home/a/.omnigraph/config.yaml";
+        // Absolute on every system, as the reader requires.
+        let file = std::env::temp_dir()
+            .join("omnigraph-home")
+            .join("config.yaml");
         let operator = |port: u16| {
             graph_store::operator_file::OperatorFile::parse(
-                file.into(),
+                file.clone(),
                 &format!(
                     "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: \
                      http://127.0.0.1:{port}\n    auth: {{provider: anonymous}}\n"
@@ -3419,7 +3422,7 @@ mod tests {
             address.clone(),
             Origin::Config {
                 key: "local".into(),
-                file: file.into(),
+                file: file.clone(),
             },
         ));
         let http = http_client::FakeHttpClient::with_404_response();

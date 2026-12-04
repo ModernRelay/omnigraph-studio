@@ -56,6 +56,14 @@ fn token_server() -> (Arc<dyn HttpClient>, Sent) {
     (http, sent)
 }
 
+/// Where a test's operator file is said to be: an absolute path on every system, which the
+/// reader requires.
+fn operator_path() -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join("omnigraph-home")
+        .join("config.yaml")
+}
+
 fn registry_with(
     http: Arc<dyn HttpClient>,
     keychain: Arc<MemoryKeychain>,
@@ -163,7 +171,7 @@ async fn a_server_that_offers_no_sign_in_asks_for_a_token_and_keeps_it(cx: &mut 
 fn graphs_are_added_by_address_from_their_source(cx: &mut TestAppContext) {
     let (http, _) = token_server();
     let operator = OperatorFile::parse(
-        "/home/a/.omnigraph/config.yaml".into(),
+        operator_path(),
         "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: http://127.0.0.1:8787/\n    \
          auth: {provider: anonymous}\n    default_graph: knowledge\n",
     );
@@ -203,7 +211,7 @@ fn graphs_are_added_by_address_from_their_source(cx: &mut TestAppContext) {
             registry.entry(&from_file).unwrap().origin,
             Origin::Config {
                 key: "local".into(),
-                file: "/home/a/.omnigraph/config.yaml".into(),
+                file: operator_path(),
             }
         );
         assert_eq!(registry.entry(&by_hand).unwrap().origin, Origin::Manual);
@@ -244,7 +252,7 @@ fn control_planes_follow_the_setting_the_operator_file_and_the_list(cx: &mut Tes
     entry.endpoint = Some("https://cl-2.data.example".into());
     list.add(entry);
     let operator = OperatorFile::parse(
-        "/home/a/.omnigraph/config.yaml".into(),
+        operator_path(),
         "version: 1\nprofiles:\n  work:\n    api: HTTPS://Control.Acme.Example:443/v1/\n    \
          organization_id: org_1\n    auth: {provider: omnigraph}\n",
     );
@@ -313,10 +321,10 @@ fn control_planes_follow_the_setting_the_operator_file_and_the_list(cx: &mut Tes
 #[gpui::test]
 fn a_moved_target_marks_its_graph_until_the_person_chooses(cx: &mut TestAppContext) {
     let (http, _) = token_server();
-    let file = "/home/a/.omnigraph/config.yaml";
+    let file = operator_path();
     let at = |port: u16| {
         OperatorFile::parse(
-            file.into(),
+            file.clone(),
             &format!(
                 "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: \
                  http://127.0.0.1:{port}\n    auth: {{provider: anonymous}}\n"
@@ -329,7 +337,7 @@ fn a_moved_target_marks_its_graph_until_the_person_chooses(cx: &mut TestAppConte
         before.clone(),
         Origin::Config {
             key: "local".into(),
-            file: file.into(),
+            file: file.clone(),
         },
     ));
     let registry = registry_with(
@@ -370,7 +378,7 @@ fn a_moved_target_marks_its_graph_until_the_person_chooses(cx: &mut TestAppConte
     // The target gone: Keep or Remove.
     registry.update(cx, |registry, cx| {
         registry.set_operator_for_tests(
-            OperatorFile::parse(file.into(), "version: 1\ntargets: {}\n"),
+            OperatorFile::parse(file.clone(), "version: 1\ntargets: {}\n"),
             cx,
         )
     });
