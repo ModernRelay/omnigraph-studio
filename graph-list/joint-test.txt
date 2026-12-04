@@ -1,0 +1,50 @@
+== Omnigraph at 814534e1 (/src/omnigraph-cfg)
+    Finished `dev` profile [unoptimized] target(s) in 1.71s
+== the CLI: /src/omnigraph/target-cfg/debug/omnigraph
+{
+  "version": "0.18.0",
+  "channel": null,
+  "commit": null,
+  "http_contract": "0.14",
+  "protocols": {
+    "studio": 2,
+    "target": 2,
+    "credential": 2,
+    "access": 2
+  },
+  "internal_schema": {
+    "writes": 20,
+    "serves": [
+      14,
+      20
+    ]
+  }
+}
+== Studio at 28b885f
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 30.46s
+== the joint tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.36s
+     Running unittests src/lib.rs (target/debug/deps/studio-b3ae27e7e0b9cdbd)
+
+running 5 tests
+test joint_tests::a_server_that_needs_a_token_is_asked_for_one ... 401 with no sign-in offered: Studio asks for the token
+a wrong token: refused, and asked for again
+the token connects, kept under dev.omnigraph.studio.server-token:http://127.0.0.1:18797
+the next start connects with the kept token
+ok
+test joint_tests::an_earlier_studios_state_moves_once_with_the_clis_operator_file ... moved: [("local@https://graphs.example.com/knowledge", "server:https://graphs.example.com/knowledge"), ("local@http://127.0.0.1:8787/scratch", "server:http://127.0.0.1:8787/scratch"), ("prod@https://cl-1.data.acme.example/notes", "cluster:control.acme.example/org_1/cl-1@inc-1/notes")]
+stayed: ["gone@https://gone.example/crm"]
+ok
+test joint_tests::the_clis_links_parse_to_the_targets_addresses ... server target's link: omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A18787&graph=knowledge
+managed target's link: omnigraph-studio://graph?api=https%3A%2F%2Fcontrol.acme.example%2Fv1&organization=org_1&cluster=cl-1&incarnation=inc-1&graph=notes
+ok
+test joint_tests::the_clis_links_resolve_by_the_rules ... ok
+test joint_tests::the_clis_operator_file_is_offered_at_its_addresses ... the CLI's refusal: {
+  "error": "target_config_invalid: operator config '/tmp/.tmpl5lZn7/config.yaml': the operator file is version 2, and this omnigraph reads version 1; use an omnigraph that reads version 2",
+  "code": "target_config_invalid"
+}
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 175 filtered out; finished in 2.66s
+
+exit status: 0
