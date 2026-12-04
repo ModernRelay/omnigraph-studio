@@ -208,7 +208,7 @@ compared with it:
 
 | Found | The entry shows |
 |---|---|
-| The same target, now at another address | "Changed in the operator file: now `<address>`." · Update · Keep |
+| The same target, now at another address | "Changed in the operator file: now `<address>`." · Update · Keep · Remove |
 | The target is gone | "No longer in the operator file." · Keep · Remove |
 | The cluster has another incarnation | The 021 amendment's message, with Remove |
 
@@ -221,14 +221,33 @@ server serves many graphs. A request refused with 401 is settled by the first th
 
 1. A cluster address, with its control plane signed in: the cluster's data token (spec 021).
 2. A 401 that offers a sign-in (`resource_metadata`): Studio's sign-in (spec 016).
-3. Otherwise Studio asks for a token, naming the server: "`<origin>` needs a token. Ask its
-   operator for one, or run `omnigraph credentials export --target NAME | pbcopy` where the CLI
-   has it." The token is kept in Studio's keychain, service `dev.omnigraph.studio.server-token`,
-   account the origin. A saved token the server refuses asks again: "The server refused the
-   saved token."
+3. Otherwise Studio asks for a token, naming the server, once: "`<host>` needs a token." (or
+   "The server refused the token Studio keeps for it.", or, after Update moved the graph,
+   that a token is kept per address), then where one comes from: when an operator-file target
+   names the server, "Run `omnigraph credentials export --target <target> | omnigraph-studio
+   token set <origin>`, or ask its operator for a token."; otherwise "Ask its operator for a
+   token." The token is kept in Studio's keychain, service `dev.omnigraph.studio.server-token`,
+   account the origin.
 
-Studio never reads a token from a variable, a file, a helper or the CLI's store, and never
-runs the CLI. Studio holds one identity per server.
+**Handing Studio a token from another program.** `omnigraph-studio token set <server-url>` reads
+the token from standard input, takes one trailing line end off, and writes the same keychain item
+the token question writes, for the URL's origin in canonical form
+(`omnigraph_config::canonical_url`). It refuses a terminal on standard input (a token typed there
+would show) and an empty input, prints nothing secret, and exits 0. `omnigraph-studio token forget
+<server-url>` deletes the item. It opens no window: the keychain is reached through GPUI's headless
+platform, as Studio reaches it. A running Studio asks the keychain again for every server that
+asks for a token when one of its windows becomes active, as the person comes back from the
+terminal, and on a server's next 401; it does not watch the keychain.
+
+*Why this is safe.* The command is a process of the same user on the same machine, writing an item
+that user's keychain already lets Studio write: it grants nothing the person could not type into
+the token field. The token travels only on standard input, never in an argument (the process list
+and the shell's history show those) and never in a link: a link is text anyone can send, so a
+link carries no token and no command ever reads one from it. Studio still never reads a token from
+a variable, a file, a helper or the CLI's store, and never runs the CLI: the person runs the
+CLI and hands its output over.
+
+Studio holds one identity per server.
 
 ### Links
 
@@ -438,3 +457,33 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     page's title, with a warning dot. Try again is offered only where the failure can pass by
     itself (the server did not answer, its answer could not be read), never for a refusal, and
     no longer for a token the server did not receive.
+16. **A link that starts Studio was lost.** `open_windows` opened the saved windows as empty
+    shells, waited for the control planes of the clusters they named (up to five seconds), then
+    filled them. A link that came meanwhile, by argument or by the platform's open-URL event,
+    opened in the active shell, and the fill replaced its graph or, for a shell with nothing
+    left to reopen, closed the window: the link did nothing visible. The empty shells were the
+    blank "No graph open" window seen before the restored ones. Now no window opens until it can
+    show its graphs, and links that come while the windows reopen wait for them and open after.
+17. **A link never takes a window with another graph.** A link opens its graph in the window
+    that has it open, else in a window with no graph, else in a new window. Before, it opened in
+    the active window and replaced that window's graph and tabs.
+18. **One rule for a graph open in a window** (Correction 10). The check read each window, and
+    a window cannot be read while it handles an event, so the dialog's own window seemed to hold
+    nothing and Remove went through. Which window has a graph open is now read from the
+    workspaces themselves (`studio_workspace::workspaces`). Remove and Update are disabled
+    while it is open, saying "Close GRAPH in its window first", and refuse with it. The window's
+    graph menu counts and lists only the graphs the list holds, named and ordered as the list
+    names and orders them.
+19. **A cluster has one name, its control plane's.** A cluster connection took the name of the
+    first graph of the list on it (its label or id, "spike"), and a toast that read the control
+    plane called the same cluster by its own name. Each entry now keeps its cluster's and its
+    organization's names as the control plane last gave them (`cluster_name`,
+    `organization_name`), taken from the control plane's lists when it has read them, else read
+    once a sign-in is held; until then a cluster is named by its graph. The link question, the
+    connection, the Open dialog and the hover card ("strategy · Until Labs") use them.
+20. **Lists of graphs share one order:** by place, then by graph, ignoring case
+    (`graph_list::order_key`), in the Open dialog's sidebar and rows and the window's graph menu.
+21. **Smaller things the build showed.** The remove question leaves out what is zero; a drift
+    row never cuts the graph's name, and offers Remove whatever the drift; after Update the
+    dialog stays on the graph at its new address; Settings › Omnigraph Cloud names the account
+    when the sign-in names it.

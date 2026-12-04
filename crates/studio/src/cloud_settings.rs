@@ -407,14 +407,28 @@ impl CloudPage {
 }
 
 /// The sign-in's row: what it holds, and Sign in, Cancel or Sign out with Refresh.
+/// The account row's line while signed in: who, when the sign-in names the person (the same
+/// name a page of a graph they cannot open uses), and where.
+fn signed_in_line(account: Option<&str>, service: &str) -> String {
+    let who = account
+        .map(|name| format!(" as {name}"))
+        .unwrap_or_default();
+    format!("Signed in{who} at {service}. One sign-in reaches every organization's clusters.")
+}
+
 fn account_row(
     plane: &Entity<ControlPlane>,
     title: &'static str,
     cx: &mut Context<CloudPage>,
 ) -> AnyElement {
-    let (route, cloud, state) = {
+    let (route, cloud, state, account) = {
         let p = plane.read(cx);
-        (p.route.clone(), p.is_default(), p.sign_in_state().clone())
+        (
+            p.route.clone(),
+            p.is_default(),
+            p.sign_in_state().clone(),
+            p.account_name(),
+        )
     };
     let state = &state;
     let id = plane.entity_id().as_u64();
@@ -424,9 +438,7 @@ fn account_row(
         SignIn::SignedIn { service, .. } => {
             let refresh = plane.clone();
             (
-                format!(
-                    "Signed in at {service}. One sign-in reaches every organization's clusters."
-                ),
+                signed_in_line(account.as_deref(), service),
                 h_flex()
                     .gap(px(space::XS))
                     .child(
@@ -698,6 +710,17 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    /// Signed in, the account row names the person when the sign-in does, never by an id.
+    #[test]
+    fn the_account_row_names_who_is_signed_in() {
+        assert_eq!(
+            super::signed_in_line(Some("ada@example.com"), "login.platform.omnigraph.dev"),
+            "Signed in as ada@example.com at login.platform.omnigraph.dev. One sign-in reaches \
+             every organization's clusters."
+        );
+        assert!(super::signed_in_line(None, "login.test").starts_with("Signed in at login.test."));
+    }
 
     /// A control plane signed in to, listing `org_1` (Acme) with the cluster `acme` and its MCP
     /// link.

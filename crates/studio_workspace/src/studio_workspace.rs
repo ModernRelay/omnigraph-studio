@@ -22,10 +22,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Action, AnimationExt as _, AnyView, App, Bounds, ClickEvent, Context, DismissEvent, Div,
-    DragMoveEvent, ElementId, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext,
-    MouseButton, Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Subscription, Task,
-    WeakEntity, Window, WindowControlArea, WindowHandle, deferred, div, point,
+    Action, AnimationExt as _, AnyView, AnyWindowHandle, App, Bounds, ClickEvent, Context,
+    DismissEvent, Div, DragMoveEvent, ElementId, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, KeyContext, MouseButton, Pixels, Point, Render, ScrollHandle, SharedString,
+    Stateful, Subscription, Task, WeakEntity, Window, WindowControlArea, WindowHandle, deferred,
+    div, point,
 };
 use graph_store::{
     AccessAction, AccessScope, ConnectionRegistry, ConnectionState, ControlPlane, GraphSession,
@@ -698,6 +699,7 @@ impl Workspace {
         let performance_subscription =
             cx.observe_global::<StudioSettings>(|this, cx| this.watch_performance(cx));
         let window_slot = persistence::window_opened(window, cx);
+        Workspaces::add(cx.entity().downgrade(), window.window_handle(), cx);
         // A window with a write still running stays open until the write ends; one with unsaved
         // tabs asks first.
         let this = cx.entity().downgrade();
@@ -738,6 +740,11 @@ impl Workspace {
                 .collect();
             for session in sessions {
                 session.update(cx, |session, cx| session.window_activated(cx));
+            }
+            // A token handed to Studio from a terminal meanwhile (`omnigraph-studio token set`)
+            // is taken up as the person comes back.
+            if let Some(registry) = ConnectionRegistry::try_global(cx) {
+                registry.update(cx, |registry, cx| registry.ask_kept_tokens_again(cx));
             }
         });
         let mut this = Self {
@@ -4090,20 +4097,43 @@ impl Workspace {
                 None,
             ),
         };
-        let open = self.open_graphs();
+        // The window's graphs as the graph list has them: what the list does not hold (none,
+        // while a graph open in a window cannot leave it) is not counted, and each is named and
+        // ordered as the list names and orders it.
+        let registry = ConnectionRegistry::try_global(cx);
+        let open: Vec<_> = self
+            .open_graphs()
+            .into_iter()
+            .filter(|(session, _)| {
+                let s = session.read(cx);
+                let environment =
+                    s.connection.read(cx).server.source == graph_store::ServerSource::Environment;
+                environment
+                    || registry
+                        .as_ref()
+                        .is_none_or(|registry| registry.read(cx).lists(&s.address))
+            })
+            .collect();
         let others = open.len().saturating_sub(1);
         let workspace = cx.entity().downgrade();
-        let entries: Vec<(EntityId, String, bool)> = open
+        let mut entries: Vec<((String, String), EntityId, String, bool)> = open
             .iter()
             .map(|(session, shown)| {
                 let s = session.read(cx);
-                let server = s.connection.read(cx).server.name.clone();
+                let place = s.connection.read(cx).server.name.clone();
+                let graph = open_failure::graph_name(s, cx);
                 (
+                    graph_store::graph_list::order_key(&place, &graph),
                     session.entity_id(),
-                    format!("{server} / {}", s.graph_id),
+                    format!("{place} / {graph}"),
                     *shown,
                 )
             })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let entries: Vec<(EntityId, String, bool)> = entries
+            .into_iter()
+            .map(|(_, id, label, shown)| (id, label, shown))
             .collect();
         // The chip says only that the server did not answer; its tooltip says why, and its
         // menu connects again.
@@ -4139,15 +4169,30 @@ impl Workspace {
                 .control_cluster(&connection, cx)
         });
         let trigger = ButtonLike::new("graph-switcher");
+        let cluster_name = server.clone();
+        // Its organization as the person knows it, as the list and the control plane name it.
+        let organization_name = self.session.as_ref().and_then(|session| {
+            let identity = session
+                .read(cx)
+                .connection
+                .read(cx)
+                .server
+                .cluster
+                .clone()?;
+            Some(
+                ConnectionRegistry::try_global(cx)?
+                    .read(cx)
+                    .organization_name(&identity, cx),
+            )
+        });
+        let organization_name = organization_name.unwrap_or_default();
         let trigger = match cluster {
             Some((plane, organization, cluster_id)) => trigger.tip_fn(move |_, cx| {
-                // A card's title truncates to its width: the address is the title, and the
-                // state and actor the line under it.
-                let rest = tooltip
-                    .strip_prefix(&format!("{url} · "))
-                    .unwrap_or(&tooltip)
-                    .to_owned();
-                let content = studio_ui::ds::tooltip(url.clone()).meta(rest);
+                // The card leads with what the person calls the cluster: its name and its
+                // organization's, as the control plane gives them; the data address, the
+                // state and the actor are the line under it.
+                let title = format!("{cluster_name} · {organization_name}");
+                let content = studio_ui::ds::tooltip(title).meta(tooltip.clone());
                 match ControlPlane::card(&plane, Some(organization.clone()), cluster_id.clone(), cx)
                 {
                     Some(card) => content
@@ -6695,6 +6740,51 @@ fn connection_tooltip(url: &str, state: &str, actor: Option<&str>) -> String {
         Some(actor) => format!("{url} · {state} · as {actor} · Switch graph"),
         None => format!("{url} · {state} · Switch graph"),
     }
+}
+
+/// Every workspace alive, each with its window. What asks which window has a graph open reads
+/// the workspaces, never their windows: a window cannot be read while it handles an event, so
+/// asked from a dialog its own window would seem to hold nothing.
+#[derive(Default)]
+struct Workspaces(Vec<(WeakEntity<Workspace>, AnyWindowHandle)>);
+
+impl gpui::Global for Workspaces {}
+
+impl Workspaces {
+    fn add(workspace: WeakEntity<Workspace>, window: AnyWindowHandle, cx: &mut App) {
+        let all = &mut cx.default_global::<Workspaces>().0;
+        all.retain(|(workspace, _)| workspace.upgrade().is_some());
+        all.push((workspace, window));
+    }
+}
+
+/// Every workspace alive and its window, in the order they were made.
+pub fn workspaces(cx: &App) -> Vec<(Entity<Workspace>, AnyWindowHandle)> {
+    cx.try_global::<Workspaces>()
+        .map(|all| {
+            all.0
+                .iter()
+                .filter_map(|(workspace, window)| Some((workspace.upgrade()?, *window)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The window that has the graph at `address` open, and its session there: a graph is open in
+/// one window at a time, since its tabs and drafts are saved by graph.
+pub fn window_with_graph(
+    address: &graph_store::graph_list::Address,
+    cx: &App,
+) -> Option<(AnyWindowHandle, Entity<GraphSession>)> {
+    workspaces(cx).into_iter().find_map(|(workspace, window)| {
+        let session = workspace
+            .read(cx)
+            .open_graphs()
+            .into_iter()
+            .map(|(session, _)| session)
+            .find(|session| session.read(cx).address == *address)?;
+        Some((window, session))
+    })
 }
 
 /// The workspace that owns a window, if any.

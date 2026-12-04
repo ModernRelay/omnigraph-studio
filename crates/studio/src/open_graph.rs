@@ -446,7 +446,11 @@ impl OpenGraphModal {
                     if connection.asks_token() {
                         places.push(Place::Token);
                     }
-                    places.extend(connection.graph_ids().into_iter().map(Place::Graph));
+                    places.extend(
+                        ordered_graph_ids(connection, cx)
+                            .into_iter()
+                            .map(Place::Graph),
+                    );
                     places.push(Place::GraphId);
                 }
             }
@@ -1017,8 +1021,12 @@ impl OpenGraphModal {
             match (open, elsewhere) {
                 (None, Some((handle, session))) => cx.defer(move |cx| {
                     handle
-                        .update(cx, |workspace, window, cx| {
-                            workspace.show_graph(session.entity_id(), window, cx);
+                        .update(cx, |root, window, cx| {
+                            if let Ok(workspace) = root.downcast::<Workspace>() {
+                                workspace.update(cx, |workspace, cx| {
+                                    workspace.show_graph(session.entity_id(), window, cx)
+                                });
+                            }
                             window.activate_window();
                         })
                         .ok();
@@ -1466,7 +1474,7 @@ impl OpenGraphModal {
         let state = c.state.clone();
         // A server that refused Studio and offers no sign-in asks for a token (spec 053,
         // Credentials, rule 3). One that offers a sign-in is signed in to instead.
-        let question = token_question(c);
+        let question = token_question(c, cx);
         let selected = connection.clone();
         let listing_note = match &c.graphs {
             GraphListing::NotAllowed => {
@@ -1475,7 +1483,7 @@ impl OpenGraphModal {
             GraphListing::Failed(_) => Some("The graph list could not be read. Enter a graph id."),
             _ => None,
         };
-        let graphs = c.graph_ids();
+        let graphs = ordered_graph_ids(c, cx);
         // An empty list says why, rather than leaving a blank pane.
         let listing_note =
             listing_note.or_else(|| graphs.is_empty().then_some(empty_list_note(&c.state)));
@@ -1553,19 +1561,22 @@ impl OpenGraphModal {
             .min_h_0()
             .gap(px(space::LG))
             .child(head)
-            .child(
-                // Wraps, so the whole reason shows within the pane.
-                h_flex()
-                    .px(px(space::MD))
-                    .gap(px(space::MD))
-                    .items_start()
-                    .child(
-                        div()
-                            .pt(px(space::XS))
-                            .child(ds::dot(connection_color(&state))),
-                    )
-                    .child(div().flex_1().min_w_0().child(ds::text::muted(status))),
-            )
+            // While the token question asks, it says why, once: the status line waits.
+            .when(question.is_none(), |pane| {
+                pane.child(
+                    // Wraps, so the whole reason shows within the pane.
+                    h_flex()
+                        .px(px(space::MD))
+                        .gap(px(space::MD))
+                        .items_start()
+                        .child(
+                            div()
+                                .pt(px(space::XS))
+                                .child(ds::dot(connection_color(&state))),
+                        )
+                        .child(div().flex_1().min_w_0().child(ds::text::muted(status))),
+                )
+            })
             .when_some(question, |pane, question| {
                 pane.child(
                     v_flex()
@@ -1655,22 +1666,31 @@ impl OpenGraphModal {
         let id = row.address.graph.clone();
         let at_cursor = self.cursor.as_ref() == Some(&Place::Graph(id.clone()));
         let address = row.address.clone();
+        // A graph a window has open keeps its address: Remove and Update wait for it to close.
+        let held = open_in_window(&address, cx);
+        let guarded = |button: ds::Button, tip: &'static str| match &held {
+            Some(why) => button
+                .disabled(true)
+                .tip(studio_ui::ds::tooltip(why.clone())),
+            None => button.tip(studio_ui::ds::tooltip(tip)),
+        };
         let end = match &row.drift {
             Some(drift) => {
-                let says = drift.says();
                 let mut buttons = h_flex()
                     .gap(px(space::XS))
-                    .debug_selector(|| "drift-mark".into())
-                    .child(ds::dot(Color::Warning))
-                    .child(ds::text::meta(says));
+                    .debug_selector(|| "drift-mark".into());
                 if matches!(drift, Drift::Moved(_)) {
                     let address = address.clone();
                     buttons = buttons.child(
-                        studio_ui::ds::button(("drift-update", index), "Update")
-                            .style(ButtonStyle::Subtle)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.update_entry(&address, window, cx)
-                            })),
+                        guarded(
+                            studio_ui::ds::button(("drift-update", index), "Update")
+                                .style(ButtonStyle::Subtle),
+                            "Moves it, with what Studio keeps of it, to the address its source \
+                             gives now",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.update_entry(&address, window, cx),
+                        )),
                     );
                 }
                 if drift.keeps() {
@@ -1684,14 +1704,17 @@ impl OpenGraphModal {
                             })),
                     );
                 }
-                if !matches!(drift, Drift::Moved(_)) {
+                {
                     let address = address.clone();
                     buttons = buttons.child(
-                        studio_ui::ds::button(("drift-remove", index), "Remove…")
-                            .style(ButtonStyle::Subtle)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.ask_removal(&address, cx)),
-                            ),
+                        guarded(
+                            studio_ui::ds::button(("drift-remove", index), "Remove…")
+                                .style(ButtonStyle::Subtle),
+                            "Removes it from your graphs, with what Studio keeps of it here",
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.ask_removal(&address, cx)),
+                        ),
                     );
                 }
                 Some(buttons.into_any_element())
@@ -1712,15 +1735,14 @@ impl OpenGraphModal {
                                 })),
                         )
                         .child(
-                            studio_ui::ds::button(("remove-graph", index), "Remove…")
-                                .style(ButtonStyle::Subtle)
-                                .tip(studio_ui::ds::tooltip(
-                                    "Removes it from your graphs, with what Studio keeps of it \
-                                     here",
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ask_removal(&address, cx)
-                                })),
+                            guarded(
+                                studio_ui::ds::button(("remove-graph", index), "Remove…")
+                                    .style(ButtonStyle::Subtle),
+                                "Removes it from your graphs, with what Studio keeps of it here",
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.ask_removal(&address, cx)),
+                            ),
                         )
                         .into_any_element(),
                 )
@@ -1735,8 +1757,19 @@ impl OpenGraphModal {
                 h_flex()
                     .gap(px(space::MD))
                     .min_w_0()
-                    .child(studio_ui::ds::text::body(row.label))
-                    .child(studio_ui::ds::text::meta(row.detail).truncate()),
+                    // The graph's name is never cut: what is said beside it gives way first, and
+                    // the choices a mark offers stay whole at the end.
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(studio_ui::ds::text::body(row.label)),
+                    )
+                    .map(|line| match &row.drift {
+                        Some(drift) => line
+                            .child(div().flex_none().child(ds::dot(Color::Warning)))
+                            .child(ds::text::meta(drift.says()).truncate()),
+                        None => line.child(studio_ui::ds::text::meta(row.detail).truncate()),
+                    }),
             )
             .when_some(end, |item, end| item.end_slot(end))
             .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)))
@@ -1757,19 +1790,12 @@ impl OpenGraphModal {
             .find(|row| row.address == *address)
             .map(|row| row.label.clone())
             .unwrap_or_else(|| address.graph.clone());
-        let queries = match queries {
-            1 => "1 saved query".to_owned(),
-            n => format!("{n} saved queries"),
-        };
         let confirmed = address.clone();
         v_flex()
             .debug_selector(|| "remove-question".into())
             .px(px(space::MD))
             .gap(px(space::SM))
-            .child(ds::text::body(format!(
-                "Remove {name} from your graphs? Its tabs, drafts and {queries} on this \
-                 computer are deleted with it. The graph itself is not touched."
-            )))
+            .child(ds::text::body(removal_question(&name, queries)))
             .child(
                 h_flex()
                     .gap(px(space::MD))
@@ -1884,7 +1910,7 @@ impl OpenGraphModal {
         }
         let registry = ConnectionRegistry::global(cx);
         let moved = registry.update(cx, |registry, cx| registry.update_entry(address, cx));
-        if let Some((from, to)) = moved
+        if let Some((from, to)) = &moved
             && let Err(error) = crate::graph_move::move_saved_state(
                 &crate::graph_move::Places::real(),
                 &from.key(),
@@ -1893,25 +1919,23 @@ impl OpenGraphModal {
         {
             log::warn!("Studio could not move what it kept of a graph updated: {error}");
         }
+        // The selection stays with the graph, at its new address.
+        if let Some((_, to)) = &moved {
+            let connection = registry.update(cx, |registry, cx| registry.connection_for(to, cx));
+            if let Some(connection) = connection {
+                self.choose(Some(connection.clone()), window, cx);
+                connection.update(cx, |connection, cx| connection.connect_if_idle(cx));
+                self.cursor = Some(Place::Graph(to.graph.clone()));
+            }
+        }
         self.follow(shown_connections(&registry, cx), window, cx);
         cx.notify();
     }
 
-    /// Why the graph at `address` cannot leave its address now: a window has it open.
+    /// Why the graph at `address` cannot leave its address now: a window has it open (spec 053,
+    /// Correction 10). Remove and Update say it, disabled, and refuse with it.
     fn open_elsewhere(&self, address: &Address, cx: &App) -> Option<String> {
-        let open = cx
-            .windows()
-            .into_iter()
-            .filter_map(|window| window.downcast::<Workspace>())
-            .any(|handle| {
-                handle.read(cx).is_ok_and(|workspace| {
-                    workspace
-                        .open_graphs()
-                        .iter()
-                        .any(|(session, _)| session.read(cx).address == *address)
-                })
-            });
-        open.then(|| format!("Close {} first: a window has it open.", address.graph))
+        open_in_window(address, cx)
     }
 
     fn render_add(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2021,6 +2045,56 @@ fn group_of(
     })
 }
 
+/// The question before `name` leaves the list: what goes with it on this computer, without what
+/// it has none of, and that the graph itself is not touched.
+fn removal_question(name: &str, queries: usize) -> String {
+    let goes = match queries {
+        0 => "Its tabs and drafts".to_owned(),
+        1 => "Its tabs, drafts and 1 saved query".to_owned(),
+        n => format!("Its tabs, drafts and {n} saved queries"),
+    };
+    format!(
+        "Remove {name} from your graphs? {goes} on this computer are deleted with it. The graph \
+         itself is not touched."
+    )
+}
+
+/// The graphs `c` offers, in the order of every list of graphs (`graph_list::order_key`): by
+/// name, the list's label else the id. The rows and the keyboard follow it alike.
+fn ordered_graph_ids(c: &Connection, cx: &App) -> Vec<String> {
+    let registry = ConnectionRegistry::try_global(cx);
+    let at = c.server.at();
+    let mut ids: Vec<(String, String)> = c
+        .graph_ids()
+        .into_iter()
+        .map(|id| {
+            let label = registry
+                .as_ref()
+                .and_then(|registry| {
+                    registry
+                        .read(cx)
+                        .entry(&Address::new(at.clone(), id.clone()))
+                        .and_then(|entry| entry.label.clone())
+                })
+                .unwrap_or_else(|| id.clone());
+            (graph_store::graph_list::order_key("", &label).1, id)
+        })
+        .collect();
+    ids.sort();
+    ids.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Why the graph at `address` cannot leave the list or its address now: a window has it open,
+/// and its tabs would be written again under the address it left (spec 053, Correction 10).
+pub(crate) fn open_in_window(address: &Address, cx: &App) -> Option<String> {
+    studio_workspace::window_with_graph(address, cx).map(|(_, session)| {
+        format!(
+            "Close {} in its window first: a graph open in a window stays at its address.",
+            session.read(cx).graph_id
+        )
+    })
+}
+
 /// The servers and clusters the dialog lists, in the sidebar's order: those of the graph list,
 /// then the operator file's servers, then the others.
 pub(crate) fn shown_connections(
@@ -2035,31 +2109,38 @@ pub(crate) fn shown_connections(
             group_of(connection, Some(registry), cx).map(|group| (group.rank(), connection.clone()))
         })
         .collect();
-    connections.sort_by_key(|(rank, _)| *rank);
+    // By group, then by name: the order of every list of graphs (`graph_list::order_key`).
+    connections.sort_by_cached_key(|(rank, connection)| {
+        (
+            *rank,
+            graph_store::graph_list::order_key(&connection.read(cx).server.name, ""),
+        )
+    });
     connections
         .into_iter()
         .map(|(_, connection)| connection)
         .collect()
 }
 
-/// The token question for `c` (spec 053, Credentials, rule 3), when it asks: the server refused
-/// the saved token, or none is kept for it; naming the server and where a token comes from.
-fn token_question(c: &Connection) -> Option<Vec<String>> {
+/// The token question for `c` (spec 053, Credentials, rule 3), when it asks: why, once (the
+/// server refused the token kept, the graph moved to an address Studio keeps no token for, or
+/// none is kept), then where a token comes from. The status line says nothing more meanwhile.
+fn token_question(c: &Connection, cx: &App) -> Option<Vec<String>> {
     if !c.asks_token() {
         return None;
     }
-    let asks = graph_store::server_token::asks(&c.server.url);
-    Some(match c.refusal {
-        Some(Unauthorized::TokenRefused) => {
-            vec![graph_store::server_token::REFUSED.to_owned(), asks]
-        }
-        _ => vec![asks],
-    })
+    let why = match (c.refusal, &c.readdressed_from) {
+        (Some(Unauthorized::TokenRefused), _) => graph_store::server_token::REFUSED.to_owned(),
+        (_, Some(_)) => graph_store::server_token::readdressed(&c.server.url),
+        _ => graph_store::server_token::asks(&c.server.url),
+    };
+    let hint = match ConnectionRegistry::try_global(cx) {
+        Some(registry) => registry.read(cx).token_hint(&c.server.url),
+        None => graph_store::server_token::hint(&c.server.url, None),
+    };
+    Some(vec![why, hint])
 }
 
-/// What the dialog says of `graph_id` on `c`'s server when the server says which graphs the
-/// token reaches and it is not one: the graphs it has instead. `None` for a server that lists
-/// none, whose 404 the window's page explains.
 fn missing_graph(c: &Connection, graph_id: &str) -> Option<String> {
     let listed = match &c.graphs {
         GraphListing::Listed(infos) => infos.iter().map(|info| info.graph_id.clone()).collect(),
@@ -2417,7 +2498,7 @@ fn state_status(c: &Connection) -> String {
             format!("The control plane gave no token for this cluster: {reason}")
         }
         // The token question below says what to do.
-        (ConnectionState::Unauthorized, Some(_)) if token_question(c).is_some() => {
+        (ConnectionState::Unauthorized, Some(_)) if c.asks_token() => {
             "This server needs a token, and Studio keeps none for it.".into()
         }
         (ConnectionState::Unauthorized, Some(reason)) => reason.clone(),
@@ -2889,7 +2970,8 @@ mod tests {
             "↓ chooses the next server"
         );
         cx.dispatch_action(menu::SelectNext);
-        assert_eq!(at(cx).0, Some(Place::Graph("two".into())));
+        // Its graphs in the order of every list of graphs: by name.
+        assert_eq!(at(cx).0, Some(Place::Graph("three".into())));
         cx.dispatch_action(menu::SelectPrevious);
         cx.dispatch_action(menu::SelectPrevious);
         assert_eq!(at(cx), (on(&alpha), Some(alpha.clone())));
@@ -3341,15 +3423,27 @@ mod tests {
                 "Asks for a token".to_owned()
             )
         );
-        let question = connection.read_with(cx, |connection, _| token_question(connection));
+        let question = connection.read_with(cx, token_question);
+        let host = connection.read_with(cx, |connection, _| {
+            graph_store::graph_list::server_name(&connection.server.url)
+        });
         assert_eq!(
             question,
-            Some(vec![format!(
-                "{} needs a token. Ask its operator for one, or run `omnigraph credentials \
-                 export --target NAME | pbcopy` where the CLI has it.",
-                connection.read_with(cx, |connection, _| connection.server.url.clone())
-            )])
+            Some(vec![
+                format!("{host} needs a token."),
+                "Ask its operator for a token.".to_owned()
+            ]),
+            "said once, and no CLI command without a target naming the server"
         );
+        // Moved here by Update: a token is kept per address, so it asks again, and says so.
+        connection.update(cx, |connection, _| {
+            connection.readdressed_from = Some("http://127.0.0.1:9797".into());
+        });
+        let question = connection.read_with(cx, token_question);
+        assert!(question.unwrap()[0].starts_with(&format!(
+            "This graph moved to {host}, and Studio \
+                 keeps a token for each address"
+        )),);
         assert_eq!(source_label(&ServerSource::Url), "reached at its address");
 
         // A server its source gave no token is asked again when chosen, as its Retry does: the
@@ -3571,11 +3665,60 @@ mod tests {
                 "the entry moved, its name with it"
             );
         });
+        modal.read_with(cx, |modal, cx| {
+            let selected = modal.selected.as_ref().expect("still selected");
+            assert_eq!(selected.read(cx).server.url, "http://127.0.0.1:9797");
+            assert_eq!(modal.cursor, Some(Place::Graph("knowledge".into())));
+        });
+
+        // Open in a window, it keeps its address: Remove says why and does nothing.
+        let held = registry
+            .update(cx, |registry, cx| registry.connection_for(&moved, cx))
+            .unwrap();
+        let session = cx.new(|cx| {
+            graph_store::GraphSession::parked(held, "knowledge".into(), "main".into(), cx)
+        });
+        let window = cx.update(|_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Workspace::new(window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.set_session(session.clone(), window, cx)
+            })
+            .unwrap();
+        let why = cx.update(|_, cx| open_in_window(&moved, cx));
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "Close knowledge in its window first: a graph open in a window stays at its address."
+            )
+        );
+        modal.update_in(cx, |modal, window, cx| {
+            modal.remove_entry(&moved, window, cx)
+        });
+        assert!(
+            registry.read_with(cx, |registry, _| registry.lists(&moved)),
+            "refused while open"
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        drop(session);
+        cx.run_until_parked();
 
         modal.update(cx, |modal, cx| modal.ask_removal(&moved, cx));
         modal.read_with(cx, |modal, _| {
             assert_eq!(modal.removing, Some((moved.clone(), 0)));
         });
+        assert_eq!(
+            removal_question("Knowledge (local)", 0),
+            "Remove Knowledge (local) from your graphs? Its tabs and drafts on this computer are \
+             deleted with it. The graph itself is not touched."
+        );
+        assert!(removal_question("k", 2).contains("Its tabs, drafts and 2 saved queries"));
         assert!(
             registry.read_with(cx, |registry, _| registry.lists(&moved)),
             "only asked"

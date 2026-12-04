@@ -102,10 +102,11 @@ pub enum OpenFailure {
     /// The server offers a sign-in of its own (spec 016), not yet held: `says` is what the
     /// connection says of it, `waiting` while the browser is open.
     ServerSignIn { says: String, waiting: bool },
-    /// The server needs a token, and Studio keeps none for it.
-    TokenNeeded,
+    /// The server needs a token, and Studio keeps none for it. `hint`, where one comes from
+    /// ([`ConnectionRegistry::token_hint`]).
+    TokenNeeded { hint: String },
     /// The server refused the token Studio sent.
-    TokenRefused,
+    TokenRefused { hint: String },
     /// Studio sent a token the server never received.
     TokenNotReceived,
     /// The server has no such graph; `listed`, the ones it said it has.
@@ -125,8 +126,8 @@ impl OpenFailure {
                 | Self::PlaneSigningIn
                 | Self::NoAccess { .. }
                 | Self::ServerSignIn { .. }
-                | Self::TokenNeeded
-                | Self::TokenRefused
+                | Self::TokenNeeded { .. }
+                | Self::TokenRefused { .. }
                 | Self::TokenNotReceived
         )
     }
@@ -244,22 +245,20 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
                 Offer::OpenGraph,
             ],
         ),
-        OpenFailure::TokenNeeded => page(
+        OpenFailure::TokenNeeded { hint } => page(
             IconName::UserCheck,
             format!("{graph} on {at} needs a token"),
-            "Ask the server's operator for one, or run `omnigraph credentials export --target \
-             NAME | pbcopy` where the CLI has it. Studio keeps it in your keychain."
-                .to_owned(),
+            format!("{hint} Studio keeps it in your keychain."),
             vec![
                 Offer::TokenField { focused: false },
                 Offer::Connect,
                 Offer::OpenGraph,
             ],
         ),
-        OpenFailure::TokenRefused => page(
+        OpenFailure::TokenRefused { hint } => page(
             IconName::UserCheck,
             format!("The token for {at} was refused"),
-            graph_store::server_token::REFUSED.to_owned(),
+            hint.clone(),
             vec![Offer::TokenField { focused: true }, Offer::Connect],
         ),
         OpenFailure::TokenNotReceived => page(
@@ -480,18 +479,22 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
     if refused && connection.not_admitted() {
         return Some(no_access(Vec::new()));
     }
+    let hint = || match ConnectionRegistry::try_global(cx) {
+        Some(registry) => registry.read(cx).token_hint(&connection.server.url),
+        None => graph_store::server_token::hint(&connection.server.url, None),
+    };
     if refused {
         return Some(match connection.refusal {
-            Some(Unauthorized::TokenRefused) => OpenFailure::TokenRefused,
+            Some(Unauthorized::TokenRefused) => OpenFailure::TokenRefused { hint: hint() },
             Some(Unauthorized::TokenNotReceived) => OpenFailure::TokenNotReceived,
-            _ => OpenFailure::TokenNeeded,
+            _ => OpenFailure::TokenNeeded { hint: hint() },
         });
     }
     if !matches!(session.schema, graph_store::Loadable::Failed(_)) {
         return None;
     }
     Some(match session.schema_failure? {
-        SchemaFailure::Unauthorized => OpenFailure::TokenNeeded,
+        SchemaFailure::Unauthorized => OpenFailure::TokenNeeded { hint: hint() },
         SchemaFailure::NotAdmitted => no_access(Vec::new()),
         SchemaFailure::Forbidden => no_access(
             connection
@@ -736,7 +739,7 @@ impl Render for OpenFailureView {
             return div().into_any_element();
         };
         // A refused token puts the keyboard in the field, once for each refusal.
-        let focuses = matches!(failure, OpenFailure::TokenRefused);
+        let focuses = matches!(failure, OpenFailure::TokenRefused { .. });
         if focuses && self.focused_for.as_ref() != Some(&failure) {
             window.focus(&self.token.focus_handle(cx), cx);
             self.focused_for = Some(failure.clone());
@@ -1048,8 +1051,18 @@ mod tests {
                 },
                 false,
             ),
-            (OpenFailure::TokenNeeded, false),
-            (OpenFailure::TokenRefused, false),
+            (
+                OpenFailure::TokenNeeded {
+                    hint: String::new(),
+                },
+                false,
+            ),
+            (
+                OpenFailure::TokenRefused {
+                    hint: String::new(),
+                },
+                false,
+            ),
             (OpenFailure::TokenNotReceived, false),
             (OpenFailure::NotFound { listed: None }, false),
             (OpenFailure::Unreachable { loopback: true }, true),
@@ -1379,7 +1392,8 @@ mod page_tests {
         );
         let (page, focused) = drawn(&session, cx);
         assert_eq!(page.title, "The token for 127.0.0.1:8443 was refused");
-        assert_eq!(page.text, "The server refused the saved token.");
+        // The title says it was refused; the line says only where a token comes from.
+        assert_eq!(page.text, "Ask its operator for a token.");
         assert_eq!(
             page.offers,
             [Offer::TokenField { focused: true }, Offer::Connect]
