@@ -647,6 +647,17 @@ requests, compared commit to commit; a merge is credited "via merge of *branch*"
 the node was created and a value set. The change feed filtered by type and op is the alternative
 where a type changes rarely; its cost follows what the type wrote.
 
+### Who is signed in (spec 053)
+
+**E63. The signed-in person's name.** A control plane's sign-in holds an opaque subject
+(`user_…`), and `GET /v1/auth/session` answers the account, principal and client ids alone, so a
+page that tells a person they have no access cannot say whom it refused as they know themselves.
+The person's email and display name, in that answer or as `email`/`name` claims in the access
+token, would let it. Engine rule: what the identity provider holds, for the session's own
+account only. *Waits:* 053. *Today:* the page names the person when the token carries `email`
+or `name` (`oauth_client::Account::name`), else says only where they are signed in; it never
+shows an id, which goes only into the access request an admin reads.
+
 ### In 0.14, not in 0.13.0
 
 Studio's minimum server serves these, so it uses them without asking the server's OpenAPI

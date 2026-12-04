@@ -409,3 +409,32 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     token field and Connect, which keep the token in the one keychain item. The Open dialog's pane
     for a cluster asks the same. The page names the graph (its label, else its id) and where it
     lives (the control plane's name, or the server's host and port).
+15. **A refused identity is spoken to, once, with what helps.** A signed-in person refused a
+    graph by its policy (a 403) saw "This token may not read" it, the Data panel repeated the
+    failure with the server's cut text and a Try again that would be refused again, the top bar
+    kept the branch, "read only" and "Environment not set" of a graph that never opened, and the
+    switcher said the server was "Connected" as the graph's state. Every refusal of a credential
+    the server knows is now one case of the value (`OpenFailure::NoAccess`): a 403, a server
+    that admits no one for it, and a control plane signed in that gives the account nothing for
+    the cluster (once "Your Omnigraph Cloud account can't open"). Its page speaks of whose
+    credential it is:
+
+    | Credential | Title | Line | Actions |
+    |---|---|---|---|
+    | A person's sign-in, cluster | "You don't have access to GRAPH" | "You're signed in to ORG on PLANE as NAME. Ask an admin of ORG to grant you access." | the cluster's graphs it may read, **Copy access request**, **Sign in with another account**, **Open a graph…** |
+    | A person's sign-in, server | "You don't have access to GRAPH" | "You're signed in to HOST as NAME. Ask an admin of HOST to grant you access." | the server's graphs it may read, **Copy access request**, **Sign in with another account**, **Open a graph…** |
+    | A token | "This token doesn't have access to GRAPH" | "HOST accepts the token and does not let it read GRAPH. Ask an admin of HOST to grant it access." | the server's graphs it may read, **Copy access request**, **Open a graph…** |
+
+    NAME is what the sign-in's token calls the person (its `email`, else its `name`); without
+    either the line leaves it out, and never shows an id (E63). The graphs it may read are those
+    the server named that the access route says the credential may read on `main` (E15), at most
+    16 asked and 5 shown, never the refused one; a refusal of the whole cluster or server offers
+    none. **Copy access request** copies plain text with the graph id, the cluster id, the
+    organization's name and id and the control plane's address (or the server's), the account
+    and the principal the server resolved, and no credential. The page shows in place of every
+    tab that reads the graph. The Data panel says only "Types show once the graph opens."
+    while any page says why; the top bar shows no branch, read-only or environment mark for a
+    graph whose schema was never read; the switcher says "The server answered in N ms" and the
+    page's title, with a warning dot. Try again is offered only where the failure can pass by
+    itself (the server did not answer, its answer could not be read), never for a refusal, and
+    no longer for a token the server did not receive.

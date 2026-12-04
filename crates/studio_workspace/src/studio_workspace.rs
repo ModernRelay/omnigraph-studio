@@ -3539,7 +3539,11 @@ impl Workspace {
             })
             .child(self.render_graph_switcher(cx))
             .children(self.render_branch(cx))
-            .children(environment.map(|environment| self.render_environment(environment, cx)))
+            .children(environment.map(|environment| {
+                div()
+                    .debug_selector(|| "top-bar-environment".into())
+                    .child(self.render_environment(environment, cx))
+            }))
             .child(div().flex_1())
             .when(shown, |bar| {
                 bar.child(self.render_panel_buttons(PanelPosition::Bottom, cx))
@@ -3568,11 +3572,20 @@ impl Workspace {
             .children(right)
     }
 
-    /// What the shown graph's server is, by its address; none without a graph.
+    /// What the shown graph's server is, by its address; none without a graph, and none for one
+    /// that has not opened: its page says why, and no mark beside it says where it would write.
     fn server_environment(&self, cx: &App) -> Option<ServerEnvironment> {
-        let session = self.session.as_ref()?;
+        let session = self.shown_opened(cx)?;
         let url = &session.read(cx).connection.read(cx).server.url;
         Some(environment_of(url, cx))
+    }
+
+    /// The shown graph, once it has opened: its schema read. The top bar's branch and
+    /// environment are a graph's that opened; one that did not has no branch to read.
+    fn shown_opened(&self, cx: &App) -> Option<&Entity<GraphSession>> {
+        self.session
+            .as_ref()
+            .filter(|session| matches!(session.read(cx).schema, Loadable::Loaded(_)))
     }
 
     /// The top bar's mark of what the server is, and the menu that says so. One not set reads as
@@ -4054,21 +4067,9 @@ impl Workspace {
                 });
                 let connection = s.connection.read(cx);
                 let ready = connection.state == ConnectionState::Ready;
-                // The server's round trip from the last health check, beside its state.
-                let state = match (&connection.state, connection.latency) {
-                    (ConnectionState::Ready, Some(latency)) => {
-                        format!(
-                            "{} · contract {} · {} · {}",
-                            connection.label(),
-                            graph_client::CONTRACT,
-                            connection.features.standing_text(),
-                            studio_ui::format_elapsed(latency)
-                        )
-                    }
-                    _ => connection.label(),
-                };
+                let (color, state) = graph_state(s, cx);
                 (
-                    connection_color(&connection.state),
+                    color,
                     connection.server.name.clone(),
                     connection.server.url.clone(),
                     state,
@@ -5060,7 +5061,7 @@ impl Workspace {
     /// The breadcrumb's last part, after the graph switcher: the branch the window reads and
     /// edits, its menu switching it, and "read only" when the credential may not change it.
     fn render_branch(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let session = self.session.as_ref()?;
+        let session = self.shown_opened(cx)?;
         let s = session.read(cx);
         let branch = s.branch.clone();
         // The access route refused changes on the window's branch: its edits are disabled, so
@@ -5077,6 +5078,7 @@ impl Workspace {
         let session_for_menu = session.clone();
         Some(
             h_flex()
+                .debug_selector(|| "top-bar-branch".into())
                 .gap(px(studio_ui::ds::space::XS))
                 .items_center()
                 .flex_none()
@@ -6648,6 +6650,46 @@ pub fn property_icon(property: &gq_language::Property) -> IconName {
 
 /// What the connection chip's tooltip says: the server, its state, and the actor the
 /// credential resolves to once the access route has named it.
+/// The shown graph's state, as the graph switcher's dot and tooltip say it: its server's, or,
+/// when the server answered and the graph did not open, that it answered and why the graph did
+/// not open, in the words of the graph's page. A server is never said to be connected as the
+/// state of a graph it refused.
+fn graph_state(s: &GraphSession, cx: &App) -> (Color, String) {
+    let connection = s.connection.read(cx);
+    let failed = open_failure::open_failure_of(s, cx).map(|failure| {
+        open_failure::page(
+            &failure,
+            &open_failure::graph_name(s, cx),
+            &open_failure::place_of(s, cx),
+        )
+        .title
+    });
+    match (&connection.state, connection.latency, failed) {
+        (ConnectionState::Ready, latency, Some(failed)) => (
+            Color::Warning,
+            match latency {
+                Some(latency) => format!(
+                    "The server answered in {} · {failed}",
+                    studio_ui::format_elapsed(latency)
+                ),
+                None => format!("The server answered · {failed}"),
+            },
+        ),
+        // The server's round trip from the last health check, beside its state.
+        (ConnectionState::Ready, Some(latency), None) => (
+            Color::Success,
+            format!(
+                "{} · contract {} · {} · {}",
+                connection.label(),
+                graph_client::CONTRACT,
+                connection.features.standing_text(),
+                studio_ui::format_elapsed(latency)
+            ),
+        ),
+        (state, _, _) => (connection_color(state), connection.label()),
+    }
+}
+
 fn connection_tooltip(url: &str, state: &str, actor: Option<&str>) -> String {
     match actor {
         Some(actor) => format!("{url} · {state} · as {actor} · Switch graph"),
@@ -7420,6 +7462,13 @@ mod tests {
                             ),
                         )
                     }
+                    _ if path.ends_with("/schema") => (
+                        200,
+                        serde_json::json!({
+                            "schema_source": include_str!("../../../dev/cluster/knowledge.pg")
+                        })
+                        .to_string(),
+                    ),
                     _ => (200, r#"{"branches":["main","fix"]}"#.to_owned()),
                 };
                 Ok(http_client::http::Response::builder()
@@ -7463,6 +7512,77 @@ mod tests {
             connection_tooltip("http://studio.test", "ready", actor.as_deref()),
             "http://studio.test · ready · as act-ada · Switch graph"
         );
+    }
+
+    /// A graph that did not open shows no branch and no environment in the top bar, and its
+    /// server, which answered, is not said to be connected: the switcher says the server
+    /// answered and why the graph did not open, as its page does. Once it opens, both show.
+    #[gpui::test]
+    fn a_graph_that_did_not_open_has_no_branch_and_is_not_said_connected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            editor::init(cx);
+        });
+        let server = graph_store::ServerEntry {
+            name: "test".into(),
+            url: "http://studio.test".into(),
+            source: graph_store::ServerSource::Environment,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let http = http_client::FakeHttpClient::with_404_response();
+        let connection =
+            cx.new(|_| graph_store::Connection::new(server, Some("t".into()), http).unwrap());
+        let session = cx
+            .new(|cx| GraphSession::parked(connection.clone(), "notes".into(), "main".into(), cx));
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update(cx, |workspace, cx| {
+            workspace.graph_order.push(session.entity_id());
+            workspace.subscribe_session(session.clone(), cx);
+        });
+        cx.run_until_parked();
+        connection.update(cx, |connection, cx| {
+            connection.state = ConnectionState::Ready;
+            connection.latency = Some(std::time::Duration::from_millis(361));
+            cx.notify();
+        });
+        session.update(cx, |session, cx| {
+            session.schema = Loadable::Failed("forbidden".into());
+            session.schema_failure = Some(graph_store::SchemaFailure::Forbidden);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("open-failure").is_some(),
+            "the page says why"
+        );
+        assert!(cx.debug_bounds("top-bar-branch").is_none());
+        assert!(cx.debug_bounds("top-bar-environment").is_none());
+        let (color, state) = cx.update(|_, cx| graph_state(session.read(cx), cx));
+        assert_eq!(color, Color::Warning);
+        assert_eq!(
+            state,
+            "The server answered in 361 ms · This token doesn't have access to notes"
+        );
+        assert!(!state.contains("Connected"));
+
+        session.update(cx, |session, cx| {
+            session.schema = Loadable::Loaded(std::sync::Arc::new(
+                gq_language::SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg"))
+                    .unwrap(),
+            ));
+            session.schema_failure = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("top-bar-branch").is_some());
+        assert!(cx.debug_bounds("top-bar-environment").is_some());
+        let (color, state) = cx.update(|_, cx| graph_state(session.read(cx), cx));
+        assert_eq!(color, Color::Success);
+        assert!(state.starts_with("Connected"), "{state}");
     }
 
     /// The tab strip and its tabs are the header strip's height, under which every column's

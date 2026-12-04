@@ -26,9 +26,16 @@ const GRAPHS_OFFERED: usize = 5;
 /// Where a graph lives, as its page names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
-    /// A managed cluster, named by the control plane that runs it: Omnigraph Cloud for the
-    /// default one, else its host.
-    Cluster { plane: String },
+    /// A managed cluster, named by the control plane that runs it (`plane`: Omnigraph Cloud for
+    /// the default one, else its host) and by its organization's name. Its route and ids go only
+    /// into an access request, which an admin reads: the page never shows them.
+    Cluster {
+        plane: String,
+        route: String,
+        organization: String,
+        organization_id: String,
+        cluster: String,
+    },
     /// A server, by its host and a port that is not the scheme's default.
     Server { host: String, url: String },
 }
@@ -36,10 +43,42 @@ pub enum Place {
 impl Place {
     fn name(&self) -> &str {
         match self {
-            Self::Cluster { plane } => plane,
+            Self::Cluster { plane, .. } => plane,
             Self::Server { host, .. } => host,
         }
     }
+
+    /// Where a credential is refused, as the person knows it: a cluster's organization on its
+    /// control plane ("until-labs on Omnigraph Cloud"), a server's host.
+    fn whose(&self) -> String {
+        match self {
+            Self::Cluster {
+                plane,
+                organization,
+                ..
+            } => format!("{organization} on {plane}"),
+            Self::Server { host, .. } => host.clone(),
+        }
+    }
+
+    /// Who grants access there: a cluster's organization, a server's host.
+    fn granter(&self) -> &str {
+        match self {
+            Self::Cluster { organization, .. } => organization,
+            Self::Server { host, .. } => host,
+        }
+    }
+}
+
+/// Whose credential a server refused, as the page speaks of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holder {
+    /// A person's sign-in, a control plane's or the server's own: spoken to as "you", and named
+    /// by what the sign-in calls them when it says ([`ControlPlane::account_name`]), never by an
+    /// id.
+    Person { name: Option<String> },
+    /// A token: "this token".
+    Token,
 }
 
 /// Why a graph cannot be read now.
@@ -49,9 +88,17 @@ pub enum OpenFailure {
     PlaneSignedOut,
     /// The control plane's sign-in is under way in the browser.
     PlaneSigningIn,
-    /// The control plane holds a sign-in, and the cluster refused what it gave, or the control
-    /// plane gave nothing for this account: a refusal of the account, not a token question.
-    PlaneRefused,
+    /// The server or cluster knows the credential and refuses it this graph: its policy refuses
+    /// the graph (a 403), it admits no one for the credential, or a control plane holding a
+    /// sign-in gives this account nothing for the cluster. `principal`, whom the server resolved
+    /// the credential to, when it said; `readable`, the server's other graphs the credential may
+    /// read, once asked ([`Connection::read_readable_graphs`]), and none when it is refused
+    /// everywhere there.
+    NoAccess {
+        holder: Holder,
+        principal: Option<String>,
+        readable: Vec<String>,
+    },
     /// The server offers a sign-in of its own (spec 016), not yet held: `says` is what the
     /// connection says of it, `waiting` while the browser is open.
     ServerSignIn { says: String, waiting: bool },
@@ -61,10 +108,6 @@ pub enum OpenFailure {
     TokenRefused,
     /// Studio sent a token the server never received.
     TokenNotReceived,
-    /// The server accepts the credential and admits no one for it.
-    NotAdmitted,
-    /// The server's policy refuses this credential the graph.
-    Forbidden,
     /// The server has no such graph; `listed`, the ones it said it has.
     NotFound { listed: Option<Vec<String>> },
     /// The server did not answer.
@@ -80,7 +123,7 @@ impl OpenFailure {
             self,
             Self::PlaneSignedOut
                 | Self::PlaneSigningIn
-                | Self::PlaneRefused
+                | Self::NoAccess { .. }
                 | Self::ServerSignIn { .. }
                 | Self::TokenNeeded
                 | Self::TokenRefused
@@ -94,8 +137,10 @@ impl OpenFailure {
 pub enum Offer {
     /// Starts the control plane's sign-in in the browser.
     SignInToPlane,
-    /// Signs in to the control plane again, as another account.
+    /// Signs in again as another account: to the control plane, or to the server's own sign-in.
     SignInAsAnotherAccount,
+    /// Copies a request for access an admin can act on ([`access_request`]).
+    CopyAccessRequest,
     /// Ends the control plane's sign-in waiting for the browser.
     CancelPlaneSignIn,
     /// Starts the server's own sign-in (spec 016).
@@ -145,15 +190,43 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
             format!("Finish signing in in your browser. {graph} opens once you have."),
             vec![Offer::CancelPlaneSignIn, Offer::OpenGraph],
         ),
-        OpenFailure::PlaneRefused => page(
-            IconName::UserCheck,
-            format!("Your {at} account can't open {graph}"),
-            format!(
-                "{at} did not let this account into the cluster {graph} is in. Sign in with an \
-                 account that has access, or ask someone in the organization to add you."
-            ),
-            vec![Offer::SignInAsAnotherAccount, Offer::OpenGraph],
-        ),
+        OpenFailure::NoAccess {
+            holder, readable, ..
+        } => {
+            let whose = place.whose();
+            let granter = place.granter();
+            let (title, text) = match holder {
+                Holder::Person { name } => (
+                    format!("You don't have access to {graph}"),
+                    format!(
+                        "You're signed in to {whose}{}. Ask an admin of {granter} to grant you \
+                         access.",
+                        name.as_deref()
+                            .map(|name| format!(" as {name}"))
+                            .unwrap_or_default()
+                    ),
+                ),
+                Holder::Token => (
+                    format!("This token doesn't have access to {graph}"),
+                    format!(
+                        "{whose} accepts the token and does not let it read {graph}. Ask an \
+                         admin of {granter} to grant it access."
+                    ),
+                ),
+            };
+            let mut offers: Vec<Offer> = readable
+                .iter()
+                .take(GRAPHS_OFFERED)
+                .cloned()
+                .map(Offer::OpenListed)
+                .collect();
+            offers.push(Offer::CopyAccessRequest);
+            if matches!(holder, Holder::Person { .. }) {
+                offers.push(Offer::SignInAsAnotherAccount);
+            }
+            offers.push(Offer::OpenGraph);
+            page(IconName::UserCheck, title, text, offers)
+        }
         OpenFailure::ServerSignIn { says, waiting } => page(
             IconName::UserCheck,
             if *waiting {
@@ -195,20 +268,6 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
             "Studio sent one, and the server did not receive it: something between them, such \
              as a proxy, may drop it."
                 .to_owned(),
-            vec![Offer::TryAgain, Offer::OpenGraph],
-        ),
-        OpenFailure::NotAdmitted => page(
-            IconName::UserCheck,
-            format!("{at} has not admitted this account"),
-            "The server accepts the account but admits no one for it, so signing in again does \
-             not help. Ask the server's operator to admit you."
-                .to_owned(),
-            vec![Offer::OpenGraph],
-        ),
-        OpenFailure::Forbidden => page(
-            IconName::UserCheck,
-            format!("This account may not read {graph}"),
-            format!("{at}'s policy does not let this account read the graph. Ask for access."),
             vec![Offer::OpenGraph],
         ),
         OpenFailure::NotFound { listed } => {
@@ -256,6 +315,67 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
     }
 }
 
+/// The request "Copy access request" copies: plain text an admin can act on, naming the graph
+/// by its id, where it is (the cluster, its organization and control plane, or the server), and
+/// whom to grant (the account, when the sign-in names it, and the principal the server resolved
+/// the credential to). It holds no credential.
+pub fn access_request(
+    graph_id: &str,
+    place: &Place,
+    holder: &Holder,
+    principal: Option<&str>,
+) -> String {
+    let mut lines = vec![
+        match holder {
+            Holder::Person { .. } => format!("Please grant me access to the graph {graph_id}."),
+            Holder::Token => format!("Please grant this token access to the graph {graph_id}."),
+        },
+        String::new(),
+        format!("Graph: {graph_id}"),
+    ];
+    match place {
+        Place::Cluster {
+            route,
+            organization,
+            organization_id,
+            cluster,
+            ..
+        } => {
+            lines.push(format!("Cluster: {cluster}"));
+            lines.push(if organization == organization_id {
+                format!("Organization: {organization_id}")
+            } else {
+                format!("Organization: {organization} ({organization_id})")
+            });
+            lines.push(format!("Control plane: {route}"));
+        }
+        Place::Server { url, .. } => lines.push(format!("Server: {url}")),
+    }
+    if let Holder::Person { name: Some(name) } = holder {
+        lines.push(format!("Account: {name}"));
+    }
+    if let Some(principal) = principal {
+        lines.push(format!("Principal: {principal}"));
+    }
+    lines.join("\n")
+}
+
+/// Whose credential `connection` sends: a cluster's is the person's control-plane sign-in, a
+/// server's the person's when they signed in to it, else a token.
+pub fn holder_of(connection: &Connection, cx: &App) -> Holder {
+    if connection.server.source == ServerSource::ControlPlane {
+        Holder::Person {
+            name: plane_of(connection, cx).and_then(|plane| plane.read(cx).account_name()),
+        }
+    } else if connection.holds_sign_in() {
+        Holder::Person {
+            name: connection.account_name(),
+        }
+    } else {
+        Holder::Token
+    }
+}
+
 /// The control plane of `connection`'s cluster, when it is one and Studio holds it.
 pub fn plane_of(connection: &Connection, cx: &App) -> Option<Entity<ControlPlane>> {
     let cluster = connection.server.cluster.clone()?;
@@ -278,7 +398,14 @@ pub fn plane_failure(connection: &Connection, refused: bool, cx: &App) -> Option
             if plane.holds_sign_in()
                 || matches!(plane.sign_in_state(), SignIn::SignedIn { .. }) =>
         {
-            OpenFailure::PlaneRefused
+            // The account is refused the whole cluster: no graph there opens with it.
+            OpenFailure::NoAccess {
+                holder: Holder::Person {
+                    name: plane.account_name(),
+                },
+                principal: None,
+                readable: Vec::new(),
+            }
         }
         Some(plane)
             if matches!(
@@ -296,11 +423,21 @@ pub fn plane_failure(connection: &Connection, refused: bool, cx: &App) -> Option
 pub fn place_of(session: &GraphSession, cx: &App) -> Place {
     let server = &session.connection.read(cx).server;
     match &server.cluster {
-        Some(cluster) => Place::Cluster {
-            plane: plane_of(session.connection.read(cx), cx)
-                .map(|plane| plane.read(cx).name())
-                .unwrap_or_else(|| graph_store::control_plane::plane_name(&cluster.route, false)),
-        },
+        Some(cluster) => {
+            let plane = plane_of(session.connection.read(cx), cx);
+            let plane = plane.as_ref().map(|plane| plane.read(cx));
+            Place::Cluster {
+                plane: plane.map(ControlPlane::name).unwrap_or_else(|| {
+                    graph_store::control_plane::plane_name(&cluster.route, false)
+                }),
+                route: cluster.route.clone(),
+                organization: plane
+                    .map(|plane| plane.organization_name(&cluster.organization))
+                    .unwrap_or_else(|| cluster.organization.clone()),
+                organization_id: cluster.organization.clone(),
+                cluster: cluster.cluster_id.clone(),
+            }
+        }
         None => Place::Server {
             host: graph_store::graph_list::server_name(&server.url),
             url: server.url.clone(),
@@ -322,6 +459,15 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
     let connection = session.connection.read(cx);
     let refused = connection.state == ConnectionState::Unauthorized
         || session.schema_failure == Some(SchemaFailure::Unauthorized);
+    // The server refused the credential it knows: a 403 offers the other graphs it may read.
+    let no_access = |readable: Vec<String>| OpenFailure::NoAccess {
+        holder: holder_of(connection, cx),
+        principal: session.actor().map(str::to_owned),
+        readable: readable
+            .into_iter()
+            .filter(|graph| *graph != session.graph_id)
+            .collect(),
+    };
     if let Some(failure) = plane_failure(connection, refused, cx) {
         return Some(failure);
     }
@@ -332,7 +478,7 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
         });
     }
     if refused && connection.not_admitted() {
-        return Some(OpenFailure::NotAdmitted);
+        return Some(no_access(Vec::new()));
     }
     if refused {
         return Some(match connection.refusal {
@@ -346,8 +492,13 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
     }
     Some(match session.schema_failure? {
         SchemaFailure::Unauthorized => OpenFailure::TokenNeeded,
-        SchemaFailure::NotAdmitted => OpenFailure::NotAdmitted,
-        SchemaFailure::Forbidden => OpenFailure::Forbidden,
+        SchemaFailure::NotAdmitted => no_access(Vec::new()),
+        SchemaFailure::Forbidden => no_access(
+            connection
+                .readable_graph_ids()
+                .map(<[String]>::to_vec)
+                .unwrap_or_default(),
+        ),
         SchemaFailure::NotFound => OpenFailure::NotFound {
             listed: connection.listed_graph_ids(),
         },
@@ -372,6 +523,8 @@ pub struct OpenFailureView {
     focus_handle: FocusHandle,
     /// The failure the field was last focused for: a refused token focuses it once.
     focused_for: Option<OpenFailure>,
+    /// The failure whose access request was copied: its button says so until the page changes.
+    copied_for: Option<OpenFailure>,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -392,8 +545,14 @@ impl OpenFailureView {
         });
         let connection = session.read(cx).connection.clone();
         let mut subscriptions = vec![
-            cx.observe(&session, |_, _, cx| cx.notify()),
-            cx.observe(&connection, |_, _, cx| cx.notify()),
+            cx.observe(&session, |this, _, cx| {
+                this.ask_readable(cx);
+                cx.notify()
+            }),
+            cx.observe(&connection, |this, _, cx| {
+                this.ask_readable(cx);
+                cx.notify()
+            }),
         ];
         if let Some(registry) = ConnectionRegistry::try_global(cx) {
             // A control plane signing in or out changes the page.
@@ -401,13 +560,26 @@ impl OpenFailureView {
                 subscriptions.push(cx.observe(&plane, |_, _, cx| cx.notify()));
             }
         }
-        Self {
+        let this = Self {
             session,
             token,
             focus_handle: cx.focus_handle(),
             focused_for: None,
+            copied_for: None,
             error: None,
             _subscriptions: subscriptions,
+        };
+        this.ask_readable(cx);
+        this
+    }
+
+    /// Asks which of the server's other graphs the credential may read, while its policy
+    /// refuses it this one: the page offers those.
+    fn ask_readable(&self, cx: &mut App) {
+        let session = self.session.read(cx);
+        if session.schema_failure == Some(SchemaFailure::Forbidden) {
+            let connection = session.connection.clone();
+            connection.update(cx, |connection, cx| connection.read_readable_graphs(cx));
         }
     }
 
@@ -465,9 +637,28 @@ impl OpenFailureView {
         let session = self.session.clone();
         let connection = session.read(cx).connection.clone();
         match offer {
-            Offer::SignInToPlane | Offer::SignInAsAnotherAccount => {
+            Offer::SignInToPlane => {
                 if let Some(plane) = plane_of(connection.read(cx), cx) {
                     plane.update(cx, |plane, cx| plane.sign_in(cx));
+                }
+            }
+            // A cluster's account is its control plane's; a server's, its own sign-in's.
+            Offer::SignInAsAnotherAccount => match plane_of(connection.read(cx), cx) {
+                Some(plane) => plane.update(cx, |plane, cx| plane.sign_in(cx)),
+                None => connection.update(cx, |c, cx| c.sign_in(cx)),
+            },
+            Offer::CopyAccessRequest => {
+                let s = session.read(cx);
+                if let Some(failure) = open_failure_of(s, cx)
+                    && let OpenFailure::NoAccess {
+                        holder, principal, ..
+                    } = &failure
+                {
+                    let request =
+                        access_request(&s.graph_id, &place_of(s, cx), holder, principal.as_deref());
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(request));
+                    self.copied_for = Some(failure);
+                    cx.notify();
                 }
             }
             Offer::CancelPlaneSignIn => {
@@ -515,13 +706,23 @@ impl OpenFailureView {
                     .into_any_element()
             }
             other => {
-                let (label, style) = label_of(other);
+                let (mut label, style) = label_of(other);
                 let id: SharedString = match other {
                     Offer::OpenGraph => "open-another-graph".into(),
+                    Offer::CopyAccessRequest => "copy-access-request".into(),
                     _ => format!("open-failure-action-{index}").into(),
                 };
+                let copied = matches!(other, Offer::CopyAccessRequest)
+                    && self.copied_for.is_some()
+                    && self.copied_for == open_failure_of(self.session.read(cx), cx);
+                if copied {
+                    label = "Copied";
+                }
                 studio_ui::ds::button(id, label)
                     .style(style)
+                    .when(copied, |button| {
+                        button.start_icon(Icon::new(IconName::Check))
+                    })
                     .on_click(run)
                     .into_any_element()
             }
@@ -638,7 +839,8 @@ pub fn specimen(page: &Page, cx: &App) -> AnyElement {
 fn label_of(offer: &Offer) -> (&'static str, ButtonStyle) {
     match offer {
         Offer::SignInToPlane | Offer::SignInToServer => ("Sign in", ButtonStyle::Filled),
-        Offer::SignInAsAnotherAccount => ("Sign in with another account", ButtonStyle::Filled),
+        Offer::SignInAsAnotherAccount => ("Sign in with another account", ButtonStyle::Outlined),
+        Offer::CopyAccessRequest => ("Copy access request", ButtonStyle::Filled),
         Offer::CancelPlaneSignIn | Offer::CancelServerSignIn => ("Cancel", ButtonStyle::Outlined),
         Offer::Connect => ("Connect", ButtonStyle::Filled),
         Offer::TryAgain => ("Try again", ButtonStyle::Filled),
@@ -720,6 +922,147 @@ mod tests {
         );
     }
 
+    fn cloud() -> Place {
+        Place::Cluster {
+            plane: "Omnigraph Cloud".into(),
+            route: "https://platform.omnigraph.dev".into(),
+            organization: "until-labs".into(),
+            organization_id: "org_01".into(),
+            cluster: "01M5MD5TK0BBQHX7FPTXD8RQX7".into(),
+        }
+    }
+
+    fn server() -> Place {
+        Place::Server {
+            host: "127.0.0.1:8443".into(),
+            url: "http://127.0.0.1:8443".into(),
+        }
+    }
+
+    /// A person refused a graph is spoken to, named as the sign-in names them, told where they
+    /// are signed in and whom to ask; the page never shows an id. A token is "this token".
+    #[test]
+    fn a_refused_person_is_spoken_to_and_a_refused_token_spoken_of() {
+        let person = |name: Option<&str>| OpenFailure::NoAccess {
+            holder: Holder::Person {
+                name: name.map(str::to_owned),
+            },
+            principal: Some("principal:01M7".into()),
+            readable: vec!["notes".into()],
+        };
+        let named = page(&person(Some("ada@example.com")), "strategy", &cloud());
+        assert_eq!(named.title, "You don't have access to strategy");
+        assert_eq!(
+            named.text,
+            "You're signed in to until-labs on Omnigraph Cloud as ada@example.com. Ask an admin \
+             of until-labs to grant you access."
+        );
+        assert_eq!(
+            named.offers,
+            [
+                Offer::OpenListed("notes".into()),
+                Offer::CopyAccessRequest,
+                Offer::SignInAsAnotherAccount,
+                Offer::OpenGraph
+            ]
+        );
+        for id in ["01M5MD5TK0BBQHX7FPTXD8RQX7", "org_01", "principal:01M7"] {
+            assert!(
+                !named.title.contains(id) && !named.text.contains(id),
+                "{id}"
+            );
+        }
+        let unnamed = page(&person(None), "strategy", &cloud());
+        assert_eq!(
+            unnamed.text,
+            "You're signed in to until-labs on Omnigraph Cloud. Ask an admin of until-labs to \
+             grant you access."
+        );
+        let on_server = page(&person(Some("ada")), "strategy", &server());
+        assert_eq!(
+            on_server.text,
+            "You're signed in to 127.0.0.1:8443 as ada. Ask an admin of 127.0.0.1:8443 to grant \
+             you access."
+        );
+
+        let token = page(
+            &OpenFailure::NoAccess {
+                holder: Holder::Token,
+                principal: None,
+                readable: Vec::new(),
+            },
+            "strategy",
+            &server(),
+        );
+        assert_eq!(token.title, "This token doesn't have access to strategy");
+        assert_eq!(
+            token.text,
+            "127.0.0.1:8443 accepts the token and does not let it read strategy. Ask an admin of \
+             127.0.0.1:8443 to grant it access."
+        );
+        assert_eq!(token.offers, [Offer::CopyAccessRequest, Offer::OpenGraph]);
+    }
+
+    /// The access request names the graph by id, where it is, and whom to grant, in plain text.
+    #[test]
+    fn an_access_request_names_the_graph_the_place_and_the_principal() {
+        assert_eq!(
+            access_request(
+                "strategy",
+                &cloud(),
+                &Holder::Person {
+                    name: Some("ada@example.com".into())
+                },
+                Some("principal:01M7"),
+            ),
+            "Please grant me access to the graph strategy.\n\nGraph: strategy\nCluster: \
+             01M5MD5TK0BBQHX7FPTXD8RQX7\nOrganization: until-labs (org_01)\nControl plane: \
+             https://platform.omnigraph.dev\nAccount: ada@example.com\nPrincipal: principal:01M7"
+        );
+        assert_eq!(
+            access_request("gtm", &server(), &Holder::Token, None),
+            "Please grant this token access to the graph gtm.\n\nGraph: gtm\nServer: \
+             http://127.0.0.1:8443"
+        );
+    }
+
+    /// Try again is offered for what can pass by itself (a server that did not answer, an
+    /// answer that could not be read), and never for a refusal, which a retry would meet again.
+    #[test]
+    fn only_what_can_pass_by_itself_offers_try_again() {
+        let failures = [
+            (OpenFailure::PlaneSignedOut, false),
+            (OpenFailure::PlaneSigningIn, false),
+            (
+                OpenFailure::NoAccess {
+                    holder: Holder::Token,
+                    principal: None,
+                    readable: Vec::new(),
+                },
+                false,
+            ),
+            (
+                OpenFailure::ServerSignIn {
+                    says: "Sign in.".into(),
+                    waiting: false,
+                },
+                false,
+            ),
+            (OpenFailure::TokenNeeded, false),
+            (OpenFailure::TokenRefused, false),
+            (OpenFailure::TokenNotReceived, false),
+            (OpenFailure::NotFound { listed: None }, false),
+            (OpenFailure::Unreachable { loopback: true }, true),
+            (OpenFailure::Unreadable, true),
+        ];
+        for (failure, passes) in failures {
+            for place in [cloud(), server()] {
+                let offers = page(&failure, "gtm", &place).offers;
+                assert_eq!(offers.contains(&Offer::TryAgain), passes, "{failure:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_graph_link_carries_its_server_encoded() {
         assert_eq!(
@@ -754,6 +1097,14 @@ mod page_tests {
     /// A registry holding the default control plane, Omnigraph Cloud, signed out, and a graph
     /// list with the cluster graph `gtm` and the server graph `gtm` on 127.0.0.1:8443.
     fn studio(cx: &mut TestAppContext) -> Entity<ConnectionRegistry> {
+        studio_with(http_client::FakeHttpClient::with_404_response(), cx)
+    }
+
+    /// [`studio`], its servers answered by `http`.
+    fn studio_with(
+        http: Arc<http_client::HttpClientWithUrl>,
+        cx: &mut TestAppContext,
+    ) -> Entity<ConnectionRegistry> {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
@@ -770,7 +1121,6 @@ mod page_tests {
             Address::server("http://127.0.0.1:8443", "gtm").unwrap(),
             Origin::Manual,
         ));
-        let http = http_client::FakeHttpClient::with_404_response();
         let registry = cx.update(|cx| {
             ConnectionRegistry::init_with_for_tests(
                 http,
@@ -853,15 +1203,28 @@ mod page_tests {
         assert!(!page.title.contains("01M5MD5TK0BBQHX7FPTXD8RQX7"));
     }
 
-    /// A cluster's graph refused while its control plane holds a sign-in: the account is
-    /// refused, and another account is offered, not a token.
+    /// Signs Omnigraph Cloud in, its organization `org_1` listed as until-labs.
+    fn sign_in(registry: &Entity<ConnectionRegistry>, cx: &mut TestAppContext) {
+        let plane = registry.read_with(cx, |registry, cx| registry.plane_at(CLOUD, cx).unwrap());
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(
+                vec![graph_store::OrganizationSummary {
+                    organization_id: "org_1".into(),
+                    name: Some("until-labs".into()),
+                }],
+                Vec::new(),
+                cx,
+            )
+        });
+    }
+
+    /// A cluster's graph refused while its control plane holds a sign-in: the person is told
+    /// they have no access, where they are signed in and whom to ask, and offered the request,
+    /// another account and another graph; never a token, never Try again.
     #[gpui::test]
     fn a_signed_in_account_the_cluster_refuses_is_said_so(cx: &mut TestAppContext) {
         let registry = studio(cx);
-        let plane = registry.read_with(cx, |registry, cx| registry.plane_at(CLOUD, cx).unwrap());
-        plane.update(cx, |plane, cx| {
-            plane.signed_in_for_test(Vec::new(), Vec::new(), cx)
-        });
+        sign_in(&registry, cx);
         let session = refused(
             &registry,
             &Address::new(At::Cluster(cluster()), "gtm"),
@@ -869,10 +1232,112 @@ mod page_tests {
             cx,
         );
         let (page, _) = drawn(&session, cx);
-        assert_eq!(page.title, "Your Omnigraph Cloud account can't open gtm");
+        assert_eq!(page.title, "You don't have access to gtm");
+        assert_eq!(
+            page.text,
+            "You're signed in to until-labs on Omnigraph Cloud. Ask an admin of until-labs to \
+             grant you access."
+        );
         assert_eq!(
             page.offers,
-            [Offer::SignInAsAnotherAccount, Offer::OpenGraph]
+            [
+                Offer::CopyAccessRequest,
+                Offer::SignInAsAnotherAccount,
+                Offer::OpenGraph
+            ]
+        );
+    }
+
+    /// A cluster's graph its policy refuses (a 403) while the sign-in stands: the same page as a
+    /// cluster that refuses the account, which blocks every tab that reads the graph.
+    #[gpui::test]
+    fn a_graph_the_policy_refuses_a_signed_in_person_is_the_same_page(cx: &mut TestAppContext) {
+        let registry = studio(cx);
+        sign_in(&registry, cx);
+        let address = Address::new(At::Cluster(cluster()), "gtm");
+        let session = refused(&registry, &address, None, cx);
+        forbidden(&session, cx);
+        let (page, _) = drawn(&session, cx);
+        assert_eq!(page.title, "You don't have access to gtm");
+        assert!(
+            page.text
+                .starts_with("You're signed in to until-labs on Omnigraph Cloud.")
+        );
+        assert!(!page.offers.contains(&Offer::TryAgain));
+        assert!(session.read_with(cx, |session, cx| shows_page(session, true, cx)));
+    }
+
+    /// The session's schema read refused by policy (a 403), its server ready.
+    fn forbidden(session: &Entity<GraphSession>, cx: &mut TestAppContext) {
+        let connection = session.read_with(cx, |session, _| session.connection.clone());
+        connection.update(cx, |connection, cx| {
+            connection.state = ConnectionState::Ready;
+            connection.refusal = None;
+            cx.notify();
+        });
+        session.update(cx, |session, cx| {
+            session.schema = graph_store::Loadable::Failed("forbidden".into());
+            session.schema_failure = Some(SchemaFailure::Forbidden);
+            cx.notify();
+        });
+    }
+
+    /// A server's graph its policy refuses the token kept: "this token", the server's other
+    /// graphs the token may read (asked of the access route) as buttons, never the refused one
+    /// nor one it may not read, and the access request copied as plain text.
+    #[gpui::test]
+    fn a_refused_token_is_offered_the_graphs_it_may_read_and_a_request(cx: &mut TestAppContext) {
+        let http = http_client::FakeHttpClient::create(|request| async move {
+            let path = request.uri().path().to_owned();
+            let read = path == "/graphs/notes/access";
+            let body = format!(
+                r#"{{"graph_id":"g","actor_id":"principal:01M7","graph_wide":{0},"actions":{0}}}"#,
+                if read { r#"["read"]"# } else { "[]" }
+            );
+            Ok(http_client::http::Response::builder()
+                .status(200)
+                .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                .body(http_client::AsyncBody::from(body))
+                .unwrap())
+        });
+        let registry = studio_with(http, cx);
+        let address = Address::server("http://127.0.0.1:8443", "gtm").unwrap();
+        let session = refused(&registry, &address, None, cx);
+        let connection = session.read_with(cx, |session, _| session.connection.clone());
+        connection.update(cx, |connection, _| {
+            connection.graphs = graph_store::GraphListing::Discovered(vec![
+                "gtm".into(),
+                "notes".into(),
+                "strategy".into(),
+            ]);
+        });
+        forbidden(&session, cx);
+
+        let view_session = session.clone();
+        let (view, cx): (Entity<OpenFailureView>, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| OpenFailureView::new(view_session, window, cx));
+        cx.run_until_parked();
+        let page = cx.update(|_, cx| view.read(cx).page(cx).expect("a page"));
+        assert_eq!(page.title, "This token doesn't have access to gtm");
+        assert_eq!(
+            page.offers,
+            [
+                Offer::OpenListed("notes".into()),
+                Offer::CopyAccessRequest,
+                Offer::OpenGraph
+            ]
+        );
+
+        view.update_in(cx, |view, window, cx| {
+            view.run(&Offer::CopyAccessRequest, window, cx)
+        });
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some(
+                "Please grant this token access to the graph gtm.\n\nGraph: gtm\nServer: \
+                 http://127.0.0.1:8443"
+            )
         );
     }
 
@@ -937,7 +1402,7 @@ mod page_tests {
         );
         let (page, _) = drawn(&session, cx);
         assert_eq!(page.title, "127.0.0.1:8443 received no token");
-        assert_eq!(page.offers, [Offer::TryAgain, Offer::OpenGraph]);
+        assert_eq!(page.offers, [Offer::OpenGraph]);
 
         let connection = session.read_with(cx, |session, _| session.connection.clone());
         connection.update(cx, |connection, _| {
@@ -955,20 +1420,16 @@ mod page_tests {
             connection.sign_in = SignIn::NotOffered;
             connection.state = ConnectionState::Ready;
         });
-        for (failure, title) in [
-            (
-                SchemaFailure::NotAdmitted,
-                "127.0.0.1:8443 has not admitted this account",
-            ),
-            (SchemaFailure::Forbidden, "This account may not read gtm"),
-        ] {
+        // A server that admits no one for the token, and one whose policy refuses it the
+        // graph: one page, of the token.
+        for failure in [SchemaFailure::NotAdmitted, SchemaFailure::Forbidden] {
             session.update(cx, |session, _| {
                 session.schema = graph_store::Loadable::Failed("refused".into());
                 session.schema_failure = Some(failure);
             });
             let (page, _) = drawn(&session, cx);
-            assert_eq!(page.title, title);
-            assert_eq!(page.offers, [Offer::OpenGraph]);
+            assert_eq!(page.title, "This token doesn't have access to gtm");
+            assert_eq!(page.offers, [Offer::CopyAccessRequest, Offer::OpenGraph]);
         }
     }
 }

@@ -2124,9 +2124,9 @@ fn plane_status(failure: &studio_workspace::open_failure::OpenFailure, plane: &s
     use studio_workspace::open_failure::OpenFailure;
     match failure {
         OpenFailure::PlaneSigningIn => format!("Finish signing in to {plane} in your browser."),
-        OpenFailure::PlaneRefused => format!(
-            "{plane} did not let this account into the cluster. Sign in with an account that has \
-             access, or ask someone in the organization to add you."
+        OpenFailure::NoAccess { .. } => format!(
+            "You don't have access to this cluster on {plane}. Sign in with another account, or \
+             ask an admin of its organization to grant you access."
         ),
         _ => format!("Studio reaches this cluster with your {plane} account. Sign in to open it."),
     }
@@ -2137,7 +2137,7 @@ fn plane_actions(failure: &studio_workspace::open_failure::OpenFailure) -> Vec<L
     use studio_workspace::open_failure::OpenFailure;
     match failure {
         OpenFailure::PlaneSigningIn => vec![LineAction::CancelPlaneSignIn],
-        OpenFailure::PlaneRefused => vec![LineAction::PlaneSignInAgain],
+        OpenFailure::NoAccess { .. } => vec![LineAction::PlaneSignInAgain],
         _ => vec![LineAction::PlaneSignIn],
     }
 }
