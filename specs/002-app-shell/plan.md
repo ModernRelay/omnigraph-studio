@@ -114,6 +114,13 @@ title bar; Ragnor's choice over a Zed-style title bar) over one status bar acros
   for the next time; pressing any other shows its panel and opens its dock. The tooltip names
   the panel, or "Hide sidebar" (inspector, bottom panel) with the key. A hidden sidebar comes
   back from its icons; before, only ⌘B did.
+- A panel may ask for attention (since 2026-12-04): its feature derives an `Attention` (a
+  reason) from an entity of its own (`Workspace::set_panel_attention`), and while it has one,
+  the panel's button carries an accent `ds::dot` at its icon's lower right, ringed in the bar's
+  fill (`ds::IconButton::indicator`, after Zed's `IconButton::indicator`), and its tooltip says
+  the reason under the title. The window is drawn again only when the answer changes. The
+  accent, as an unread conversation's dot: warning amber is unsaved work, and Zed's error red
+  something wrong. The Branches panel's: the graph has a branch besides main (spec 008).
 - The status bar's first button is the sidebar toggle, as Zed's: its icon drawn as the sidebar
   is (shown or hidden), then a divider. The sidebar's header has no toggle of its own: the
   traffic lights' room, the panel's title and search.
@@ -1084,6 +1091,7 @@ link carries and no more, so it opens in a Studio that knows the server (since 2
 ## Validation log
 
 | Date | Claim | Check | Result |
+| 2026-12-04 | Any panel may ask for attention, and its button shows it | `studio_workspace` `a_panel_asks_for_attention_from_its_source` (a panel whose source counts things waiting: no dot at 0; at 2 a dot on its button and on no other, lit or not and moved between docks, the reason held; none again at 0); `review` `the_branches_button_marks_a_branch_besides_main`; offscreen snapshots of the status bar before and after | Zed's 6 px `Indicator` is not used: Studio's buttons are `ds::IconButton`, which takes the indicator with the 7 px `ds::dot` in Zed's place and ring (`ui` `IconWithIndicator` at the Zed pin) |
 | 2026-11-18 | A link copied on main opens on main, in a window already on another branch (Devin's review of #142) | `studio` `copy_link_copies_where_the_window_is`, extended: a window on knowledge at main copies a link naming `branch=main` | Before, a link copied on main named no branch, and `show_graph_in` keeps an open session's branch when a link names none: opened in a window on review, it showed review. Now a copied link always names its branch |
 | 2026-11-18 | Copy Link copies a link that opens where the window is | `studio` `deep_link::tests::a_copied_link_opens_what_it_was_copied_from` (a graph, a branch with spaces and `&`, a node id with `?&=`, each read back by `parse`); `copy_link_copies_where_the_window_is` (a window on knowledge at review: the clipboard holds its graph link); offscreen snapshot of the palette finding it with Ctrl-Alt-C | Studio opened links and the CLI made them, but nothing in Studio made one: to send someone a node, a person wrote the URL by hand |
 | 2026-11-15 | A page's group still being read when its neighbours' type is named otherwise lands renamed (review of #111) | `type_table` `a_group_read_out_when_nodes_are_named_otherwise_lands_renamed`: Ada's page, her companies' read held, Company named by `code`, then the read let go; failing with the check removed | Before: the group showed "Analytical Engines" for good, since only groups already read were renamed. Now a group's first read and its next page carry the schema they were built under, and land renamed when it names their type by another property than the view's (`NodePeek::rename_if_named_otherwise`), as a table's relationship cells do. The next page goes the same way; it has no test of its own |

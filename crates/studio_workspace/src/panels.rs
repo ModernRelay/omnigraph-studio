@@ -71,6 +71,25 @@ pub struct PanelEntry<V = AnyView> {
     /// What takes the keyboard when the panel is shown from its button or its key, as Zed
     /// focuses a dock's panel; `None` for a panel with no keys of its own.
     pub focus: Option<PanelFocus>,
+    /// Why the panel asks to be looked at now, drawn as a dot on its status-bar button and said
+    /// in the button's tooltip; `None` while it asks nothing. Its feature derives it from an
+    /// entity ([`crate::Workspace::set_panel_attention`]), and the workspace keeps it current.
+    pub attention: Option<Attention>,
+}
+
+/// What a panel says to ask for attention (after Zed's `Panel::icon_label`): a dot on its
+/// button, and this reason in the button's tooltip, so the dot explains itself (constitution VI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attention {
+    pub reason: SharedString,
+}
+
+impl Attention {
+    pub fn new(reason: impl Into<SharedString>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
 }
 
 /// The panel's focus as it is now (its view may be replaced, as when the graph changes).
@@ -159,8 +178,8 @@ impl<V> Dock<V> {
         self.panels.iter().position(|panel| panel.id.as_ref() == id)
     }
 
-    /// Adds a panel, or replaces the one with its id, keeping that one's header actions and
-    /// focus handle when the new one brings none.
+    /// Adds a panel, or replaces the one with its id, keeping that one's header actions, focus
+    /// handle and attention when the new one brings none.
     pub fn insert(&mut self, mut panel: PanelEntry<V>) {
         match self.position_of(&panel.id) {
             Some(index) => {
@@ -169,6 +188,9 @@ impl<V> Dock<V> {
                 }
                 if panel.focus.is_none() {
                     panel.focus = self.panels[index].focus.take();
+                }
+                if panel.attention.is_none() {
+                    panel.attention = self.panels[index].attention.take();
                 }
                 self.panels[index] = panel;
             }
@@ -226,6 +248,7 @@ mod tests {
             view: (),
             actions: None,
             focus: None,
+            attention: None,
         }
     }
 

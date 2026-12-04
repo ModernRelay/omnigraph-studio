@@ -48,6 +48,11 @@ place), X (designed on 0.13; the better routes are deferred).
   branch list changes; one that changes while the list is hidden is read when it is shown again
   (since 2026-10-22; before, the first 20 heads were read as the list was made and again at
   every commit or change of the list, shown or not).
+- The Branches button in the status bar carries a dot while the shown graph has a branch
+  besides main, its tooltip counting them ("2 branches besides main"); it reads the branch list
+  the session already reads and keeps current, and asks the server nothing (since 2026-12-04,
+  spec 002's panel attention). A finer rule (unmerged work, branches not yet seen) would change
+  `BranchList::attention` alone.
 - Built (start at a commit, E21, 2026-10-20): History's "New branch here…" (spec 009)
   dispatches `CreateBranchAt`, which opens the same new-branch dialog started at that commit:
   "New branch at <short id>", then who made it and when, read by its id as the dialog opens
@@ -305,6 +310,7 @@ place), X (designed on 0.13; the better routes are deferred).
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
+| 2026-12-04 | The Branches button shows a dot while the graph has a branch besides main | `review` `the_branches_button_marks_a_branch_besides_main` (a window on a graph with main alone: no dot; a branch made and the list read again: a dot, "1 branch besides main", and one branch-list read more than the session's own; the branch gone: no dot) | The owner asked for "any branch" for now |
 | 2026-11-18 | Merge is offered by key and in the palette only while it can run | `review` `merge_is_offered_only_while_it_can_run` (a review of the whole branch offers it; the same review scoped to one commit does not; fails with the condition taken out) | As Revert and Edit are. Before, ⌘⇧↵ and the palette's "Merge the reviewed branch" were offered while the button was disabled, and did nothing (constitution VIII) |
 | 2026-11-18 | A refused merge says what refused it and what to do next | `review` `a_refused_merge_says_what_refused_it` (a merge answered 403, 429, 503 and 400, each with a disposition saying nothing was done; fails with the server's words alone shown) | A 403 reads "Your credential may not merge feature into main.", as the disabled Merge does; a 429 says the server is busy and a 503 that the graph is not available, each to merge again later; anything else keeps the server's words. Each ends "Nothing was merged". Before, every refusal read "The merge was refused: <the server's error>.", and with Omnigraph's policy that is "policy denied action 'branch_merge' on branch 'feature' for actor 'act-dev'". Usage reports from 0.4.5 (13 to 18 November) recorded two merges, both refused |
 | 2026-10-31 | The review reads as a feed of types or one record at a time, with a two-line header and long text folded to what changed | `studio_ui` `a_text_shows_its_changed_lines_and_folds_the_rest` (lines, sentences, word pairs, folds, spacing), `cargo test -p review -p change_cards -p studio_settings`, clippy `-D warnings`; offscreen snapshots of `apple-jose-address-reply-20261030` against main in both layouts, judged against the HTML mock the layouts were chosen from (Feed and Split of three; Ledger dropped) | Pass; see the snapshots in the session. A first version of the day (flat foldable rows, whole − and + texts, the old header) was judged crowded and rebuilt from a blank page |
