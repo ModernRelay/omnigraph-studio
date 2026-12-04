@@ -1,0 +1,328 @@
+# 053: Studio's graph list, where graphs come from, and links to them
+
+Status: draft · 2026-12-03
+
+Supersedes, once accepted: in [003](../003-connections/plan.md), servers from the CLI's targets,
+a server added through the CLI, tokens from `credentials export`, and "Links from the CLI"; in
+[021](../021-control-plane/plan.md), "Studio keeps no list" and the `open-cluster` link; in
+[the 021 amendment](../021-control-plane/reopening.md), what a window saves.
+
+## Problem
+
+Studio has no list of graphs of its own. Every server it knows is a target in the Omnigraph
+CLI's operator file, and adding a server in Studio writes that file by running the CLI. So
+Studio needs the CLI installed and at a version it accepts, gets no token on Windows, and keeps
+everything it saves of a graph (settings, tabs, drafts, saved queries) under the CLI target's
+name, which a rename in the operator file leaves behind. A Cloud cluster appears only while the
+Open dialog is open, and is remembered only by the window that had it.
+
+Links cannot be shared. A link names a server by its address and opens only a server Studio
+already knows; `omnigraph studio`'s link opens only on the computer that made it; and the one
+link that names a Cloud cluster (`open-cluster`) opens a graph but no page in it. Someone on
+Omnigraph Cloud cannot send a colleague a link to a node page that opens in the colleague's
+Studio.
+
+## Principles
+
+- I: the control plane stays the authority on clusters and the server on graphs. The list
+  holds addresses, never graph data. Studio links one more Omnigraph crate, `omnigraph-config`,
+  for reading the operator file; this needs a patch amendment to I (it parses configuration and
+  opens no data).
+- IV: removing a graph from the list says what goes with it (its saved tabs, drafts and saved
+  queries) and asks.
+- V: an entry whose source changed is marked and offered an update. It never changes by
+  itself.
+- VI: where an `omnigraph` command does the same (`target add`, `cluster list`), Studio shows
+  it. Studio no longer runs it.
+- IX: each source is read with a time limit and a size cap, when the picker opens and on
+  Refresh, never on a timer.
+- XII: the validation log below.
+
+## What exists today (checked)
+
+- Studio (main at `f65198f`):
+  - "Studio keeps no server list or token of its own (Omnigraph RFC 1017): a server is added as
+    a CLI target, through the CLI" (`crates/graph_store/src/registry.rs:1`). The Open dialog's
+    add form and the first run both call `ConnectionRegistry::add_target`
+    (`crates/studio/src/open_graph.rs:852`, `:1156`); the first run adds `local` at
+    `http://127.0.0.1:8787` (`crates/studio/src/first_run.rs:9`).
+  - Studio finds, checks and runs the CLI (`crates/graph_store/src/cli_tokens.rs`) and requires
+    its target, credential and access protocols to be 2 (`CLI_PROTOCOLS`,
+    `crates/graph_store/src/compat.rs:46`). On Windows the add form's token field is disabled,
+    because the CLI exports no token there (`crates/studio/src/open_graph.rs:1`).
+  - Everything Studio saves of a graph is filed under `<target>@<url>/<graph>`: its `graphs`
+    settings, tabs, drafts and saved queries' folder (`overrides_key`,
+    `crates/studio_settings/src/studio_settings.rs:447`).
+  - A window saves each graph as `{target, url, graph, branch, cluster, plane_owned}`, where
+    `cluster` is `ClusterIdentity {route, organization, cluster_id, incarnation}`
+    (`SavedGraph`, `crates/studio_workspace/src/persistence.rs:214`).
+  - Links (`crates/studio/src/deep_link.rs:1`): `graph`, `node`, `type`, `schema`, `review`,
+    `commit` and `query`, each naming `server=<url>&graph=<id>`; `open?target=…&binding=…&home=…`
+    from `omnigraph studio`, checked against this computer's CLI; and
+    `open-cluster?api=…&organization=…&cluster=…&incarnation=…[&graph=…]`. "A link only shows;
+    it never runs a query, writes, adds a server, or carries a token." Every thing that can be
+    a tab has a link (`link_to`).
+  - Studio signs in to a server whose 401 offers it (spec 016, `crates/graph_store/src/sign_in.rs`)
+    and to a control plane, from which it gets a cluster's data token
+    (spec 021, `crates/graph_store/src/control_token.rs`).
+- The control plane (spec 021, What exists today): `GET /v1/clusters` lists the clusters of an
+  organization, each with `cluster_id`, `incarnation`, `name`, `state` and, while data access is
+  available, `data_endpoint`. It lists no graphs. A hosted cluster's data address contains its
+  id and incarnation, so a re-created cluster has another address
+  ([the 021 amendment](../021-control-plane/reopening.md)).
+- Omnigraph (main at `95c83e81`):
+  - The operator file has `version: 1`, and the CLI refuses any other value
+    (`crates/omnigraph-cli/src/operator_schema/validation.rs:40`). Every struct in it refuses
+    unknown fields (`deny_unknown_fields`, `operator_schema.rs`, `targets.rs`).
+  - Target kinds are `direct` (a local `file://` graph), `server` (an `endpoint` and one `auth`
+    provider) and `managed` (a `profile`, `cluster_id`, `cluster_incarnation`, an optional
+    `endpoint` and `default_graph`); a profile has `api` and `organization_id`
+    (`crates/omnigraph-cli/src/targets.rs:50`, `docs/user/cli/targets.md`).
+  - Parsing is private to `omnigraph-cli`; no library crate exposes it. The published JSON
+    Schema says that schema validation alone "does not establish a usable" configuration
+    (`docs/user/cli/operator-config.schema.json`).
+  - Compatibility is tracked by separate numbers, `TARGET_PROTOCOL`, `CREDENTIAL_PROTOCOL` and
+    `ACCESS_PROTOCOL` (2) and `STUDIO_PROTOCOL` (1), "independent of the YAML document version"
+    (`crates/omnigraph-cli/src/targets.rs:14`), reported by `version --json`
+    (`commands/local/output.rs:54`).
+  - Auth providers are `omnigraph`, `token` (from the secure store, a variable or a file),
+    `exec` (a helper program), `oauth_client_credentials` and `anonymous`
+    (`operator_schema.rs:106`). A stored token's keychain account is the SHA-256 of the
+    target's owner binding serialized as JSON, under service `omnigraph.operator.static-token.v1`
+    (`crates/omnigraph-cli/src/credential_sources/store.rs:36`). On macOS the CLI writes it with
+    `SecKeychain::add_generic_password` and no access list (`macos_secure_store.rs`).
+  - `credentials export` writes only to a pipe, and the pipe check is false on every platform
+    but Unix (`crates/omnigraph-cli/src/commands/targets/mod.rs:454`).
+
+## Design
+
+Three parts, each changing without the others: **sources** say what graphs exist, **the graph
+list** says what Studio opens, and **credentials** are settled when a server refuses a request.
+
+### The graph list
+
+Studio keeps its list in `graphs.json` in its data directory:
+
+```json
+{
+  "version": 1,
+  "graphs": [
+    {
+      "address": {"cloud": {"route": "https://platform.omnigraph.dev", "organization": "org_…",
+                            "cluster_id": "…", "incarnation": "…"},
+                  "graph": "knowledge"},
+      "endpoint": "https://….graph.omnigraph.dev",
+      "label": "Knowledge (prod)",
+      "origin": {"source": "cloud"}
+    },
+    {
+      "address": {"server": "http://127.0.0.1:8787", "graph": "dev"},
+      "origin": {"source": "config", "key": "local", "file": "/Users/…/.omnigraph/config.yaml"}
+    }
+  ]
+}
+```
+
+- **An entry is one graph.** Its `address` identifies it: a Cloud graph by its cluster's
+  identity and the graph id, any other by the server's URL and the graph id. Two entries never
+  share an address; adding a graph that is already listed opens the existing entry.
+- `endpoint` is a Cloud graph's last known data address, so a start reopens it without the
+  network (as [the 021 amendment](../021-control-plane/reopening.md) does). A data token whose
+  `endpoint` differs replaces it; one for another incarnation is refused, as there.
+- `label` is the person's name for the entry; without one, Studio shows the graph id and its
+  server or cluster name.
+- `origin` records where the entry came from: `config` (with the target's name and the file),
+  `cloud`, `link` or `manual`. It is used only to notice changes at the source.
+- **The address is the key for everything Studio saves of a graph**: `graphs` settings, tabs,
+  drafts and the saved queries' folder. Its string form is
+  `cloud:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>` or
+  `server:<url>/<graph>`. A window saves `{address, branch}`; `target`, `url` and
+  `plane_owned` go.
+- **Adding**: from a source in the Open dialog, or by URL and graph id ("Add by address"). The
+  first run adds `server:http://127.0.0.1:8787/<graph>` as a `manual` entry.
+- **Removing** asks: "Remove Knowledge (prod) from your graphs? Its tabs, drafts and 3 saved
+  queries on this computer are deleted with it. The graph itself is not touched." · Remove ·
+  Cancel.
+
+### Moving what Studio saved before
+
+The first start without `graphs.json` moves what earlier releases saved, once, then writes
+`graphs.json`; a later start never moves anything. For each saved key `<target>@<url>/<graph>`
+(in `graphs` settings, saved windows, tabs and drafts, and the saved queries' folders):
+
+1. A saved window's graph with a `cluster`: its Cloud address.
+2. Else the operator file's target named `<target>`: a `server` target at `<url>` gives
+   `server:<url>/<graph>`, a `managed` target gives its Cloud address.
+3. Else, when `<url>` is the first run's `http://127.0.0.1:8787`: `server:<url>/<graph>`.
+
+Each key that resolves becomes an entry (origin `config`, or `cloud` for 1, or `manual` for 3)
+and its saved state is moved to the address key; when two old keys resolve to one address, the
+first is moved and the other is left in place. A key that resolves to nothing is left where it
+is. The move is logged with what moved and what stayed, and is deleted from the code one
+release after it ships (Deferred).
+
+### Sources
+
+A source reads and offers candidates. It never writes, and adding a candidate copies it into
+the list.
+
+| Source | Offers | Read |
+|---|---|---|
+| Operator file | Each `server` target, and each `managed` target with an `endpoint`, read with `omnigraph-config` | When the Open dialog opens and when the file changes |
+| Omnigraph Cloud | For each control plane Studio is signed in to, its ready clusters; picking one lists its graphs from the cluster's server | When the Open dialog opens and on Refresh, 10 s and 2 MiB per control plane (as 021) |
+| Link | The graph a link names | When a link arrives (Links, below) |
+
+- A `direct` target is not offered: Studio reaches graphs only over HTTP (I).
+- A `managed` target is offered under its Cloud address, so it and the Cloud source's row for
+  the same cluster are one candidate.
+- A server candidate whose target names `default_graph` offers that graph; otherwise picking it
+  lists the server's graphs.
+- An operator file whose `version` this Studio does not read is shown, not offered:
+  "This operator file is version 2; this Studio reads version 1. Update Studio to add its
+  targets." Other sources are unaffected.
+- A candidate already in the list is marked "In your graphs" and opens it.
+- Each source row shows the CLI command that does the same where one exists (VI):
+  `omnigraph target add`, `omnigraph cluster list`.
+
+**When a source changes.** Each time a source is read, entries whose `origin` it owns are
+compared with it:
+
+| Found | The entry shows |
+|---|---|
+| The same target, now at another address | "Changed in the operator file: now `<address>`." · Update · Keep |
+| The target is gone | "No longer in the operator file." · Keep · Remove |
+| The cluster has another incarnation | The 021 amendment's message, with Remove |
+
+Nothing changes until the person chooses. Keep clears the mark until the source changes again.
+
+### Credentials
+
+Credentials belong to a server (a URL's origin) or a Cloud cluster, not to an entry, since one
+server serves many graphs. A request refused with 401 is settled by the first that applies:
+
+1. A Cloud address, with its control plane signed in: the cluster's data token (spec 021).
+2. A 401 that offers a sign-in (`resource_metadata`): Studio's sign-in (spec 016).
+3. Otherwise Studio asks for a token, naming the server: "`<origin>` needs a token. Ask its
+   operator for one, or run `omnigraph credentials export --target NAME | pbcopy` where the CLI
+   has it." The token is kept in Studio's keychain, service `dev.omnigraph.studio.server-token`,
+   account the origin. A saved token the server refuses asks again: "The server refused the
+   saved token."
+
+Studio never reads a token from a variable, a file, a helper or the CLI's store, and never
+runs the CLI. Studio holds one identity per server.
+
+### Links
+
+Every link names a graph by its address and, optionally, a place in it:
+
+```
+omnigraph-studio://<page>?cloud=<route>&organization=<org>&cluster=<id>&incarnation=<id>&graph=<id>[&branch=<name>|&at=<commit>][&<page parameters>]
+omnigraph-studio://<page>?server=<url>&graph=<id>[&branch=<name>|&at=<commit>][&<page parameters>]
+```
+
+`<page>` and its parameters are today's: `graph`, `node` (`type`, `id`, `view`), `type`,
+`schema`, `review` (`name`, `view`), `commit` (`id`) and `query` (`text`). `open` and
+`open-cluster` are removed. A link carries only what has a name on the server: a saved query
+or view that lives on this computer is not linked; a query link carries its text, as today.
+Copy Link in Studio writes this form for every tab.
+
+**Resolving a link:**
+
+1. The address is in the list: open it in the window that has it, else the active window,
+   else a new one, then open the page.
+2. A Cloud address that is not: read the cluster from its control plane (`GET
+   /v1/clusters/{id}`, which also checks the person may see it), then ask: "Add knowledge from
+   Acme / prod-eu to your graphs?" · Add and open · Cancel. A control plane Studio is not
+   signed in to asks for the sign-in first. A refusal says: "You don't have access to this
+   cluster in Acme. Ask someone in the organization to add you."
+3. A server address that is not: added only when a source on this computer offers that address,
+   with the same question. Otherwise it is refused: "This link names `<url>`, which Studio
+   doesn't know. Add it with Add by address if you trust it." A clicked link cannot point
+   Studio at a server that then asks for a token.
+4. A branch, commit, node or view the graph no longer has: the graph opens, and the tab says
+   what is missing ("No node Person `p-17` on main"). Studio never opens something else in its
+   place.
+
+A link never runs a query, writes or carries a token, as today.
+
+**Shared on Cloud.** A link someone sends is the same address and page as an `https` URL on
+Omnigraph Cloud's web console. Opening it there hands the `omnigraph-studio://` form to Studio,
+and offers the download when Studio is not installed. Access is the reader's own: the link
+grants nothing. That page belongs to the control plane (Deferred).
+
+### Changes in Omnigraph
+
+1. A library crate `omnigraph-config` (MIT, no engine dependency) that reads the operator file's
+   profiles and targets. The CLI and Studio both use it, so there is one reader by
+   construction.
+2. The file's `version` becomes its compatibility contract. Reading ignores fields it does not
+   know; a change an older reader must understand bumps `version`; a reader refuses a version
+   it does not know and names the one it reads. Refusing unknown fields stays as the CLI's own
+   check of a file it is asked to validate, not part of reading.
+3. `omnigraph studio --target NAME` sends the link above for the target's address, and
+   `STUDIO_PROTOCOL` becomes 2. Studio no longer reads `TARGET_PROTOCOL`, `CREDENTIAL_PROTOCOL`
+   or `ACCESS_PROTOCOL`.
+
+### What goes away in Studio
+
+`cli_tokens.rs` (finding, checking and running the CLI), `CLI_PROTOCOLS`, the `omnigraph_cli`
+setting, `ConnectionRegistry::add_target`, the `open` link and its digest check, the
+`open-cluster` link, `SavedGraph.target`, `url` and `plane_owned`, and the Windows rule that
+disables the token field.
+
+### Order
+
+1. This spec, accepted.
+2. Omnigraph: `omnigraph-config`, the `version` rule, and `omnigraph studio`'s new link.
+3. Studio, in one change: the list, the sources, the credential order and the links, with the
+   removals above and the constitution I amendment.
+4. The control plane: the `https` share page.
+
+## Decisions
+
+| Decision | Rejected alternatives | Why |
+|---|---|---|
+| Studio keeps its own list of graphs | The operator file as Studio's list (RFC 1017, today); no list, sources read at each start | The operator file cannot hold Cloud graphs Studio found itself, ties Studio to the CLI, and a rename there leaves Studio's saved state behind. Reading sources at each start makes opening a graph depend on a source being readable |
+| An entry is one graph | An entry is a server or cluster | Links, saved state and windows all name a graph. A cluster groups graphs in the picker only |
+| An entry is a copy that records its origin | An entry that refers to its source | A reference cannot open while its source is unreadable. A copy can drift, and the drift is shown (V) |
+| A Cloud graph's address includes the incarnation | The cluster id alone | A re-created cluster is another cluster with other data (the 021 amendment) |
+| Read the operator file with a shared crate | Studio's own reader checked against the JSON Schema; running the CLI (today) | One reader by construction. The schema says it does not establish a usable file. Running the CLI is the dependency this removes |
+| `version` is the file's contract, read leniently | Keep refusing unknown fields everywhere | A strict reader breaks every older Studio on any added field |
+| Ask for a token Studio cannot get by sign-in | Resolve the CLI's sources (store, variable, file, helper, M2M) | One rule, the same one that starts a sign-in. The CLI's stored token is keyed by a hash of its own serialization and owned by the CLI's binary in the keychain; an app opened from the Dock gets no shell variables; the other sources serve unattended setups. The cost: a token is kept twice, and a stale copy costs one prompt |
+| A link adds a Cloud graph after asking; a server only when a local source offers it | Add any address a link names; refuse every unknown address (today) | The control plane vouches for a Cloud graph and checks access. An arbitrary server from a clicked link could ask for a token |
+| Move what was saved under the old keys once (owner, 2026-12-03) | Start fresh | Saved queries kept on this computer would otherwise disappear from Studio. The move is one pass at one start and is deleted a release later |
+| One identity per server | An identity per entry | Studio is one person. The operator file's separate targets for separate identities at one endpoint are offered as one server |
+
+## Deferred
+
+- The `https` share page on the web console, and its path (og-control-plane).
+- "Request access" from a refused link.
+- More than one identity for a server.
+- Tokens from a file, a helper or a machine-to-machine login, if someone uses Studio with them.
+- Other sources, such as servers found on the local network.
+- Deleting the one-time move, one release after it ships.
+- The Omnigraph changes go in `docs/deferred-engine-changes.md` when this is accepted.
+
+## Open questions
+
+1. Should the control plane list a cluster's graphs, so the Cloud source can offer graphs
+   without a data token? Today the cluster's server lists them.
+
+## Validation log
+
+| Date | Claim | Check | Result |
+|---|---|---|---|
+| 2026-12-03 | Studio keeps no list, adds servers through the CLI | Read `registry.rs:1`, `open_graph.rs:852`, `:1156` at `f65198f` | Holds |
+| 2026-12-03 | Saved state is keyed by target and address | Read `overrides_key`, `studio_settings.rs:447` | Holds |
+| 2026-12-03 | Today's link grammar and "a link never adds a server" | Read `deep_link.rs:1`, `lib.rs:832` | Holds |
+| 2026-12-03 | The operator file accepts only `version: 1` and refuses unknown fields | Read `operator_schema/validation.rs:40` and the structs' `deny_unknown_fields` at omnigraph `95c83e81` | Holds |
+| 2026-12-03 | Parsing is private to the CLI | `git grep OperatorConfig` at `95c83e81`: only `omnigraph-cli` (and a bench test) | Holds |
+| 2026-12-03 | Five auth providers | Read `StrictAuthProfile`, `operator_schema.rs:106` | Holds |
+| 2026-12-03 | A stored token's keychain account is a hash of the owner binding | Read `credential_sources/store.rs:36` | Holds |
+| 2026-12-03 | Export needs a pipe and fails off Unix | Read `stdout_is_pipe`, `commands/targets/mod.rs:454` | Holds |
+| 2026-12-03 | Another app reading the CLI's keychain item is prompted | Apple's default access list for `SecKeychainItem`; the CLI sets none | Not yet run |
+| 2026-12-03 | An app opened from the Dock gets no shell variables | macOS launch behavior | Not yet run |
+
+## Corrections
+
+None yet.
