@@ -129,7 +129,13 @@ Studio keeps its list in `graphs.json` in its data directory:
   the graph id, any other by the server's URL and the graph id. A managed cluster is one a
   control plane runs, wherever the control plane and the cluster run. Studio needs only the
   control plane's route and the cluster's `endpoint`, and treats every control plane alike. A self-hosted server that no
-  control plane runs is a server address. Two entries never
+  control plane runs is a server address.
+- **Addresses are compared in one canonical form.** A control plane's route and a server's URL
+  are parsed as URLs and kept as scheme, lower-case host, port only when it is not the scheme's
+  default, and path with no trailing `/`. The list, the key string, links and the sources all
+  use that form, so `https://Platform.omnigraph.dev/` from a profile and
+  `https://platform.omnigraph.dev` from the setting are one control plane. Today Studio compares
+  routes by trimming a trailing `/` only (`same_route`, `crates/graph_store/src/control_plane.rs:55`). Two entries never
   share an address; adding a graph that is already listed opens the existing entry.
 - `endpoint` is a managed graph's last known data address, so a start reopens it without the
   network (as [the 021 amendment](../021-control-plane/reopening.md) does). A data token whose
