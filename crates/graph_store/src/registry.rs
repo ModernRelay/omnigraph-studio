@@ -845,10 +845,7 @@ impl ConnectionRegistry {
                 }
                 let entry = self.list.find(address)?;
                 let endpoint = entry.endpoint.clone()?;
-                let name = entry
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| address.graph.clone());
+                let name = entry.label.clone().unwrap_or_else(|| address.graph.clone());
                 self.cluster_connection(cluster, &endpoint, &name, cx)
             }
         }
