@@ -8,7 +8,7 @@ it goes through Omnigraph's own RFC process.
 
 | ID | Change | Waiting spec | Studio does today |
 |---|---|---|---|
-| E1 | `omnigraph studio` CLI command: resolve the target, serve locally on loopback, single-use code handoff ([#980](https://github.com/ModernRelay/omnigraph/issues/980)) | 003, 013 | Connects to running servers the CLI's targets name (`omnigraph target list`) or added by URL through `omnigraph target add`; local graphs served with `omnigraph-server --cluster <dir>` first |
+| E1 | `omnigraph studio` CLI command: resolve the target, serve locally on loopback, single-use code handoff ([#980](https://github.com/ModernRelay/omnigraph/issues/980)) | 003, 013 | Opens running servers' graphs from its own list, offered by the operator file, the control planes and links (spec 053); local graphs served with `omnigraph-server --cluster <dir>` first |
 | E2 | Supported local embedding API in `omnigraph-server`, with a read-only mode | E1 | — |
 | E3 | Loopback guard (Host allowlist, Origin check, no CORS) in the launcher | E1 | — |
 | E4 | Owner discovery for a graph root (discovery, not fencing) | E1 | — |
@@ -27,6 +27,7 @@ it goes through Omnigraph's own RFC process.
 | E26 | Edge update (T16) | 014 | An unkeyed edge's properties save as delete and insert, with a new id |
 | E27 | Annotation-only schema changes (a display hint on an existing property) | 014 | Every String reads as markdown; a hint can go only on a new property or type |
 | E28 | Merge bound to the reviewed source head (a precondition on the source, as `If-Graph-Commit` binds a write to its target) | 008 | Checks the source head just before merging; a commit landing in between is merged too, and the outcome says the merge took a commit made after the review was read |
+| — | `omnigraph-config`, the one reader of the operator file; its `version` as the file's contract, read leniently; `omnigraph studio` sending a graph's address (`protocols.studio` 2) ([#1664](https://github.com/ModernRelay/omnigraph/pull/1664)) | 053 | Links `omnigraph-config` at that pull request's commit until a release carries it (`script/check-pins.py` says so) |
 | E29 | A Blob write bound to an empty cell (`If-None-Match: *` on `PUT /graphs/{id}/blob`; `If-Match` matches only a cell that holds a value; [#1110](https://github.com/ModernRelay/omnigraph/issues/1110)) | 004 | Reads the cell at the head just before sending, and sends only while it is still empty; a value set in between is overwritten |
 | E30 | Lance versions declared as wide as the server sends them: `graph_manifest_version` (`CommitOutput`, `SnapshotOutput`, `SchemaApplyOutput`) and the `published_dataset_version` fields are `u64` in `omnigraph-api-types`, and the OpenAPI document says `int64` with `minimum: 0`. A commit held in a detached `__manifest` version (a write `as commit` or `as unattached branch`) carries a version with the high bit set, past `i64::MAX`, which a client generated from the document cannot decode (format `uint64`, or `int64` without the claim) | 004, 007 | Decodes every manifest and dataset version as `u64`; the contract tests compare field names, not widths |
 | E35 | A diff whose cost follows what changed: `GET /diff` and `GET /branches/diff` read both full tables of each type the endpoints differ in unless they are one transaction apart, so a review on a large graph takes most of a minute ([#969](https://github.com/ModernRelay/omnigraph/issues/969); RFC [#1171](https://github.com/ModernRelay/omnigraph/pull/1171) proposes fragment identity) | 008 | Waits up to five minutes for a read of changes (`graph_client::CHANGE_READ_TIMEOUT`); a review says the server is still working after 10 s, and when it stopped waiting; *partly landed in `v0.15.0`* (#1201): across several commits of one history with no merge between them a diff reads only the changed rows, while across a merge, or between two branches that both moved, it still reads both tables, so the waits stay, as a 0.14 server needs them too |
@@ -80,9 +81,9 @@ Also served: unattached snapshots (`as unattached branch`; `CommitOutput.kind`,
 `GET /commits?listing=unattached`) and `ReadOutput.page` for a paged `branch diff` read. The CLI
 selects a backend with `--target` and reads an operator file of `targets` in its version-1 form
 (#1090, #1115, #1126). Studio's agent CLI follows it (spec 013), from `v0.14.0` on.
-Since 2026-10-22 Studio reads no operator file for the
-person's servers: it takes them and their tokens from the CLI's own commands (`target list`,
-`target inspect`, `credentials status`, `credentials export`; spec 003).
+Studio reads the operator file itself with `omnigraph-config`, the CLI's own reader, and offers
+its server and managed targets; it reads no credential source of the file and runs no CLI command
+for its servers (spec 053).
 
 ## Server features by release
 

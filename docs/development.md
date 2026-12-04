@@ -17,9 +17,8 @@ Studio is and how to install it: the [README](../README.md). Rules every change 
   libraries, and `nix build` for `result/bin/omnigraph-studio` (`flake.nix`).
 - An Omnigraph server of `v0.14.0` or later (HTTP contract 0.14). Studio refuses a server
   that speaks another contract, such as Omnigraph 0.13, and its query checks follow `v0.17.1`.
-- For the servers of the CLI's targets and the sample graph, the `omnigraph` CLI of `v0.14.0` or
-  later; for the agent panel, `v0.15.0` or later (`graph_store::compat`). Omnigraph's installer
-  puts it in `~/.local/bin`:
+- For the agent panel, the `omnigraph` CLI of `v0.15.0` or later (`graph_store::compat`); for
+  the sample graph, `v0.14.0` or later. Omnigraph's installer puts it in `~/.local/bin`:
 
   ```bash
   curl -fsSL https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/install.sh | bash
@@ -60,18 +59,18 @@ started when Studio quits. Its arguments go to `cargo run` (`script/dev --releas
 To try signing in ([spec 016](../specs/016-oauth-client/plan.md)), `script/dev-sign-in` serves
 the same graphs on `https://127.0.0.1:8791` behind a sign-in: an `omnigraph-server` that trusts
 a stand-in sign-in service, through TLS from a certificate authority of the script's own. It
-writes an operator home with one anonymous target, `oauth-bed`, that trusts that authority:
+writes an operator home with one anonymous target, `oauth-bed`, which the Open dialog offers.
+Studio trusts the authority through `SSL_CERT_FILE`, in place of the system's roots for that run:
 
 ```bash
-OMNIGRAPH_HOME=dev/.sign-in/studio-home OMNIGRAPH_STUDIO_OAUTH_CLIENT=https://studio.test/client.json cargo run
+SSL_CERT_FILE=dev/.sign-in/keys/ca.pem OMNIGRAPH_HOME=dev/.sign-in/studio-home OMNIGRAPH_STUDIO_OAUTH_CLIENT=https://studio.test/client.json cargo run
 ```
 
 ## Environment variables
 
-Without them, Studio takes its servers from the `omnigraph` CLI's targets
-(`omnigraph target list`) and each server's token from `omnigraph credentials export`; it reads
-no operator configuration or credential itself. File → Open Graph… adds a server through the
-CLI too (`omnigraph target add`, and `credentials set` for its token).
+Without them, Studio opens the graphs of its own list (`graphs.json` in its data directory) and
+offers those of the operator file, which it reads with `omnigraph-config`, and of the control
+planes it holds (spec 053). It never runs the CLI for them.
 
 | Variable | Effect |
 |---|---|

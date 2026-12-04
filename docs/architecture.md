@@ -19,7 +19,7 @@ other: what two features share moves down a layer.
 | 2 | `model` | Model calls through OpenRouter (spec 019): a task's input and schema in, a typed answer out; the only crate that calls OpenRouter. Holds no key and reads no setting. **No `gpui`** | Zed `http_client`, `smol`, `schemars` |
 | 2 | `gq_language` | Schema and query intelligence on `omnigraph-compiler`: parse, diagnostics, completion items, hover text, result-column types. **No `gpui`** | `omnigraph-compiler` |
 | 2 | `studio_ui` | Studio components on Zed's `ui`: the design system (`ds`: buttons, modals, the context menu forked from Zed's), state chips, write-outcome banners, empty and error states, text read as markdown | `ui`, `menu`, `theme`, `studio_theme`, `pulldown-cmark` |
-| 3 | `graph_store` | GPUI entities: connections, graph sessions, schema model, snapshot pins, exploration, drafts | `gpui`, `graph_client`, `gq_language`, Zed's `reqwest_client` and the `reqwest` it pins |
+| 3 | `graph_store` | GPUI entities: the graph list and its sources (spec 053), connections, graph sessions, schema model, snapshot pins, exploration, drafts | `gpui`, `graph_client`, `gq_language`, `omnigraph-config` (the operator file's reader), Zed's `reqwest_client` and the `reqwest` it pins |
 | 3 | `studio_update` | The updater (spec 017): checks Studio's own releases, downloads, verifies and installs an update. The only requests not to an Omnigraph server or the sign-in service it names | `gpui`, `studio_settings`, `http_client`, `minisign-verify` |
 | 3 | `filter_words` | A filter from a sentence (spec 019): what a type's table or a relationship in the tree sends the model, the answer's shape, and the answer checked against the keys, operators, orders and groupings offered. **No `gpui`** | `model`, `gq_language`, serde |
 | 4 | `studio_workspace` | The window frame: panes, tabs, docks, panels, status bar, modal and toast layers | `gpui`, `ui`, `studio_ui`, `studio_actions`, `studio_settings` |
@@ -54,8 +54,7 @@ view (layer 5) ──reads──▶ entity in graph_store ──calls──▶ g
   another crate holds is the agent gateway's (`GraphSession::gateway_client`), which forwards
   the agent CLI's own requests inside its sandbox.
 - `graph_client` sends through Zed's `HttpClient` (the `reqwest_client` that `graph_store::init`
-  installs, or one of its own for a CLI target whose `transport` names a proxy or a certificate
-  authority); `graph_store` awaits it in a task it keeps in a field, so dropping or replacing the
+  installs); `graph_store` awaits it in a task it keeps in a field, so dropping or replacing the
   task cancels the request.
 - Results are applied in one `update` on the main thread, followed by one `notify`.
 
@@ -63,8 +62,9 @@ view (layer 5) ──reads──▶ entity in graph_store ──calls──▶ g
 
 | Entity | Holds | Notes |
 |---|---|---|
-| `Connection` | server URL and name (the CLI target it is reached as, or `environment`), the token (in memory only: the one the CLI exports for that target, or one given), contract and version check, health and latency, what the server serves beyond contract 0.14 (`ServerFeatures`, from the release each health answer reports), the graph list, state (`connecting`, `ready`, `contract-mismatch`, `unauthorized`, `unreachable`) | One per server address; the status-bar chip renders it. Code asks `features.has(ServerFeature::…)` before it asks a server for something a later release added or saves as a later release requires, never compares versions itself; a health answer whose release serves other features says so (`ConnectionEvent::FeaturesChanged`), and the sessions on it read the branch list again (spec 003, Server features). Health is checked while a window shows one of its graphs or the Open dialog lists it (`Connection::watch`). A graph's first reads wait until its token is ready (`Connection::token_ready`) |
-| `GraphSession` | graph id, branch, schema, branch list, type counts and the commit they count (`counts_commit`), the heads it watches, the read memo, the node-search name indexes by type and commit (spec 031; at most 32 MiB, forgotten with the memo), what the credential may do, drafts and the outcome log | One per open graph in a window; its views share it. Each view holds its own snapshot pin. What Studio saves of it is under one key, its CLI target and its id (`overrides_key`, `<target>/<graph>`). A new token on its connection reads what it may do again, forgets every answer the read memo kept with the old one (reads at a commit, Blob cells, relationship counts, branch heads, commits' changes), and reads the type counts, the stored-query catalog (once a view has wanted it) and the branch list again, showing none of the old token's meanwhile; a parked session forgets at once and reads when shown again. A read a view sent under the old token answers nothing of it, and views that show what they read (tables, node pages, the tree and canvas, review) let it go and read it again at the commit they show. It keeps the schema, which the server answers alike to every credential that may read the graph, and reads it again only when none is held, since a 401 may have refused it; it keeps the heads and change logs, which describe commits and only carry forward answers read since. A 403 on its graph reads what the credential may do again and keeps the answers; one on another graph of the server changes nothing here |
+| `ConnectionRegistry` | the graph list (`graphs.json`: each graph's address, last known endpoint, label and origin), the operator file as last read (`omnigraph-config`), the control planes Studio holds (the `default_control_plane` setting's, each profile's `api`, each one a listed graph is under, each added by address) and every connection | One for the app (spec 053). An address is canonical (`omnigraph_config::canonical_url`) and is the key of everything Studio saves of a graph. A source offers graphs and never changes an entry: one whose source changed is marked, and changes only when the person chooses Update, Keep or Remove |
+| `Connection` | server URL, in canonical form, and name (its host, a cluster's name, or `environment`), the cluster it is when it is one, the token (in memory only: a cluster's from its control plane, a sign-in's, or one the person gave, kept in Studio's keychain item `dev.omnigraph.studio.server-token:<origin>`), contract and version check, health and latency, what the server serves beyond contract 0.14 (`ServerFeatures`, from the release each health answer reports), the graph list, state (`connecting`, `ready`, `contract-mismatch`, `unauthorized`, `unreachable`) | One per server origin or managed cluster, which every graph on it shares (one identity per server); the status-bar chip renders it. A 401 is settled by the first that applies: a cluster's data token, the sign-in the 401 offers, then a token the person is asked for (spec 053, Credentials). Code asks `features.has(ServerFeature::…)` before it asks a server for something a later release added or saves as a later release requires, never compares versions itself; a health answer whose release serves other features says so (`ConnectionEvent::FeaturesChanged`), and the sessions on it read the branch list again (spec 003, Server features). Health is checked while a window shows one of its graphs or the Open dialog lists it (`Connection::watch`). A graph's first reads wait until its token is ready (`Connection::token_ready`) |
+| `GraphSession` | graph id, branch, schema, branch list, type counts and the commit they count (`counts_commit`), the heads it watches, the read memo, the node-search name indexes by type and commit (spec 031; at most 32 MiB, forgotten with the memo), what the credential may do, drafts and the outcome log | One per open graph in a window; its views share it. Each view holds its own snapshot pin. What Studio saves of it is under one key, its address's (`overrides_key`: `server:<url>/<graph>` or `cluster:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>`). A new token on its connection reads what it may do again, forgets every answer the read memo kept with the old one (reads at a commit, Blob cells, relationship counts, branch heads, commits' changes), and reads the type counts, the stored-query catalog (once a view has wanted it) and the branch list again, showing none of the old token's meanwhile; a parked session forgets at once and reads when shown again. A read a view sent under the old token answers nothing of it, and views that show what they read (tables, node pages, the tree and canvas, review) let it go and read it again at the commit they show. It keeps the schema, which the server answers alike to every credential that may read the graph, and reads it again only when none is held, since a 401 may have refused it; it keeps the heads and change logs, which describe commits and only carry forward answers read since. A 403 on its graph reads what the credential may do again and keeps the answers; one on another graph of the server changes nothing here |
 | `SchemaModel` | the `.pg` source from `GET /schema`, compiled with `omnigraph-compiler` into node, edge and property shapes | One per session, rebuilt when the schema is read again (Refresh, or another writer's schema seen at a head move) |
 | `Exploration` | the set of expanded paths (node → relationship group → node …) | Shared by the relationship tree and the canvas |
 | Drafts (`GraphSession::drafts`) | unsaved property values by branch, each with the value it was read at (spec 014) | A branch's wait while another is shown; a save is one mutation bound to the values read |
@@ -152,24 +152,24 @@ write that matched nothing, or a 412, reopens the draft.
   document's routes.
 - macOS screenshot tests for the main views, once the views exist.
 
-## Connecting to graphs today
+## Connecting to graphs
 
-Until the `omnigraph studio` launcher exists (deferred, `docs/deferred-engine-changes.md`),
-Studio connects to running servers:
+Studio opens the graphs of its own list (spec 053), reached only over HTTP (constitution I):
 
-1. The server targets the Omnigraph CLI lists (`omnigraph target list --json`), each token
-   exported by the CLI through a pipe (`omnigraph credentials export --target NAME`) and kept in
-   memory: Studio parses neither the operator file nor any credential source (spec 003). The
-   CLI is the first Studio can drive of the one the `omnigraph_cli` setting names, those on
-   `PATH` and those in the install folders (`graph_store::cli`, which finds the agent's CLI too).
-2. A server added by URL and token in Studio becomes a CLI target, through the CLI (`omnigraph
-   target add`, and `omnigraph credentials set` for its token); Studio keeps no server list.
-3. A local graph is opened by serving it first (`omnigraph-server --cluster <dir>`); Studio
-   does not open storage itself.
-4. A managed cluster is opened from its control plane: from the plane's list in the Open
-   dialog, or from an `omnigraph-studio://open-cluster` link that names it (the 0.15 CLI's `omnigraph
-   studio` refuses managed targets, so it sends none yet), with the control plane's data token
-   (spec 021). Each managed link reads its cluster using Studio’s sign-in and opens the graph
-   on that connection. The same control-plane credential source serves the window after a
-   restart. A managed CLI target can be selected separately in the Open dialog. Displaying its
-   row alone leaves its credentials alone. See [Reopening a cluster](../specs/021-control-plane/reopening.md).
+1. **The graph list** (`graphs.json` in Studio's data directory) holds each graph by its
+   address: a server's URL and the graph id, or a managed cluster's control plane, organization,
+   cluster id and incarnation and the graph id. A window saves `{address, branch}` and reopens
+   what is still listed, without the network.
+2. **Sources** offer graphs, and adding one copies it into the list with its origin: the
+   operator file (`~/.omnigraph/config.yaml`, read with `omnigraph-config` when the Open dialog
+   opens and when it changes; Studio never writes it or runs the CLI), the control planes' ready
+   clusters, a link, and Add by address.
+3. **Credentials** belong to a server origin or a cluster: the cluster's data token from its
+   control plane (spec 021), else the sign-in a 401 offers (spec 016), else a token the person
+   gives, kept in Studio's keychain.
+4. **Links** name a graph by its address (`server=` or `api=…&organization=…&cluster=…&incarnation=`),
+   as `omnigraph studio --target NAME` sends them: a listed graph opens; one under a control
+   plane Studio holds, or on a server a local source offers, is added after asking; anything
+   else is refused.
+5. A local graph is opened by serving it first (`omnigraph-server --cluster <dir>`); Studio does
+   not open storage itself.
