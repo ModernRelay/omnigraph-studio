@@ -668,6 +668,7 @@ impl OAuthSource {
             Account {
                 subject,
                 organization: None,
+                name: None,
             },
             Kept::This,
         )
@@ -711,6 +712,18 @@ impl OAuthSource {
 
     pub(crate) fn account(&self) -> String {
         self.inner.subject()
+    }
+
+    /// What the person is called, when the token last issued or refreshed said
+    /// ([`oauth_client::Account::name`]): a sign-in read back from the keychain names nobody
+    /// until its first refresh.
+    pub(crate) fn name(&self) -> Option<String> {
+        self.inner
+            .account
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .name
+            .clone()
     }
 
     /// The organization its token names (`org_id`), as last issued or refreshed: the one the
@@ -3894,6 +3907,7 @@ mod tests {
                 account: Account {
                     subject: "user_2".into(),
                     organization: None,
+                    name: None,
                 },
             },
             earlier.clone(),
@@ -3925,6 +3939,7 @@ mod tests {
                 account: Account {
                     subject: "user_1".into(),
                     organization: None,
+                    name: None,
                 },
             },
             Kept::Nothing,

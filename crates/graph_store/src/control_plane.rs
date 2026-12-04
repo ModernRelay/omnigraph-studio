@@ -261,6 +261,24 @@ impl ControlPlane {
         self.organizations.as_ref()
     }
 
+    /// What the person calls `organization`: its name, as this control plane last listed it,
+    /// else its id.
+    pub fn organization_name(&self, organization: &str) -> String {
+        match &self.organizations {
+            Some(Organizations::Listed(listed)) => listed
+                .iter()
+                .find(|summary| summary.organization_id == organization)
+                .and_then(|summary| summary.name.clone()),
+            _ => None,
+        }
+        .unwrap_or_else(|| organization.to_owned())
+    }
+
+    /// What the person signed in is called, when the sign-in says ([`OAuthSource::name`]).
+    pub fn account_name(&self) -> Option<String> {
+        self.oauth.as_ref().and_then(OAuthSource::name)
+    }
+
     /// An organization's clusters as last read, while something shows them.
     pub fn listing(&self, organization: &str) -> Option<&Listing> {
         self.listings.get(organization)

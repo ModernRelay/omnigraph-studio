@@ -1071,7 +1071,7 @@ fn link_cluster(
     cx: &mut App,
 ) -> Result<(String, Entry), String> {
     let plane_name = organizations::plane_name(&cluster.route, plane.read(cx).is_default());
-    let organization = organizations::organization_name(plane, &cluster.organization, cx);
+    let organization = plane.read(cx).organization_name(&cluster.organization);
     let detail = match answer {
         None => {
             return Err(format!(

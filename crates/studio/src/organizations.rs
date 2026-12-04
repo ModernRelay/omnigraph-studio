@@ -95,23 +95,6 @@ pub(crate) fn cluster_row(
     }
 }
 
-/// What the person calls `organization` on `plane`: its name, as the control plane last listed
-/// it, else its id.
-pub(crate) fn organization_name(
-    plane: &Entity<ControlPlane>,
-    organization: &str,
-    cx: &App,
-) -> String {
-    match plane.read(cx).organizations() {
-        Some(graph_store::Organizations::Listed(listed)) => listed
-            .iter()
-            .find(|summary| summary.organization_id == organization)
-            .and_then(|summary| summary.name.clone())
-            .unwrap_or_else(|| organization.to_owned()),
-        _ => organization.to_owned(),
-    }
-}
-
 /// The CLI command that creates a cluster, for an organization with none (constitution VI):
 /// Studio creates none itself (spec 022). `<NAME>` is the person's to fill, and so is the
 /// `--profile` that picks the organization, which the CLI would otherwise take from its default.
