@@ -219,6 +219,14 @@ pub enum Group {
     Node,
     /// The session's branches (⌘⇧B).
     Branch,
+    /// The graphs of the person's list (spec 053).
+    Graph,
+    /// What a source offers to add.
+    Offer,
+    /// The ways to add more: an address, a control plane's sign-in, the clusters.
+    Way,
+    /// Each control plane's clusters and their graphs.
+    Cluster,
     /// Actions from Zed's crates, such as the editor's.
     Other,
 }

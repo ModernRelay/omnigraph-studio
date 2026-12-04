@@ -547,6 +547,12 @@
         {
           "index": 5
         }
+      ],
+      "cmd-7": [
+        "studio_palette::ShowScope",
+        {
+          "index": 6
+        }
       ]
     }
   },

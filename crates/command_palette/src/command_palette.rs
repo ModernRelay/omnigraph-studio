@@ -1,11 +1,11 @@
 //! The command palette (spec 002): every action available where the person is, with its
-//! binding, fuzzy filtered and ranked by recent use, plus the graph's types, nodes found by id
-//! or name in every type (spec 031), queries (open tabs, saved files and stored queries) and
-//! branches.
-//! Scope tabs narrow it (All ⌘1, Types ⌘2, Nodes ⌘3, Queries ⌘4, Branches ⌘5, Commands ⌘6);
-//! Tab hands the text to the agent. ⌘K opens All, ⌘P Nodes, ⌘⇧B Branches, and in an open
-//! palette ⌘P and ⌘⇧B change the scope and keep the text; `?` opens the keyboard shortcuts
-//! available where the person is.
+//! binding, fuzzy filtered and ranked by recent use, plus the graphs of the person's list and
+//! those the sources offer (spec 053), the graph's types, nodes found by id or name in every type
+//! (spec 031), queries (open tabs, saved files and stored queries) and branches.
+//! Scope tabs narrow it (All ⌘1, Graphs ⌘2, Types ⌘3, Nodes ⌘4, Queries ⌘5, Branches ⌘6,
+//! Commands ⌘7); Tab hands the text to the agent. ⌘K opens All, ⌥⌘O Graphs, ⌘P Nodes, ⌘⇧B
+//! Branches, and in an open palette ⌘P and ⌘⇧B change the scope and keep the text; `?` opens
+//! the keyboard shortcuts available where the person is.
 //!
 //! Layer 5 (`docs/architecture.md`). Plan: `specs/002-app-shell/plan.md`.
 //!
@@ -14,6 +14,7 @@
 // restores that focus, then dispatches. Studio does not depend on Zed's `picker`, which needs
 // `project` and `workspace`; the list, matching and persistence are Studio's own.
 
+mod graphs;
 mod matching;
 mod recent;
 
@@ -36,7 +37,9 @@ use serde_json::Value;
 use studio_actions::agent::Ask;
 use studio_actions::graph::{OpenQueryFile, OpenSavedView, OpenStoredQuery, OpenType};
 use studio_actions::palette::{AskAgent, ShowScope};
-use studio_actions::workspace::{GoTo, ShowKeyBindings, SwitchBranch, ToggleCommandPalette};
+use studio_actions::workspace::{
+    GoTo, OpenGraph, ShowKeyBindings, SwitchBranch, ToggleCommandPalette,
+};
 use studio_ui::ds::Tipped;
 use studio_ui::ds::{InsetEdge, KeyCaps, MenuRow, elevation, radii, size, space, surface};
 use studio_workspace::{ToastKind, Workspace};
@@ -54,6 +57,9 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|workspace, _: &ToggleCommandPalette, window, cx| {
             open(workspace, Mode::Picker(Scope::All), window, cx);
+        });
+        workspace.register_action(|workspace, _: &OpenGraph, window, cx| {
+            open(workspace, Mode::Picker(Scope::Graphs), window, cx);
         });
         workspace.register_action(|workspace, _: &GoTo, window, cx| {
             open(workspace, Mode::Picker(Scope::Nodes), window, cx);
@@ -111,6 +117,23 @@ fn open(
     });
 }
 
+/// Opens the palette on its Graphs scope (spec 053): "Open a graph", from wherever Studio
+/// offers it; with `by_cluster`, on each control plane's clusters.
+pub fn open_graphs(
+    workspace: &mut Workspace,
+    by_cluster: bool,
+    window: &mut Window,
+    cx: &mut gpui::Context<Workspace>,
+) {
+    workspace.hide_modal(window, cx);
+    open(workspace, Mode::Picker(Scope::Graphs), window, cx);
+    if by_cluster && let Some(palette) = workspace.active_modal::<CommandPalette>() {
+        palette.update(cx, |palette, cx| {
+            palette.run_graph_row(graphs::GraphRow::ByCluster, false, window, cx)
+        });
+    }
+}
+
 /// The graph whose saved query files the picker lists, and the files a tab has open already,
 /// which it leaves out.
 #[derive(Default)]
@@ -138,6 +161,7 @@ impl SavedQueries {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     All,
+    Graphs,
     Types,
     Nodes,
     Queries,
@@ -146,8 +170,9 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
-    const TABS: [Scope; 6] = [
+    const TABS: [Scope; 7] = [
         Scope::All,
+        Scope::Graphs,
         Scope::Types,
         Scope::Nodes,
         Scope::Queries,
@@ -158,6 +183,7 @@ impl Scope {
     fn title(self) -> &'static str {
         match self {
             Scope::All => "All",
+            Scope::Graphs => "Graphs",
             Scope::Types => "Types",
             Scope::Nodes => "Nodes",
             Scope::Queries => "Queries",
@@ -168,7 +194,11 @@ impl Scope {
 
     fn includes(self, group: Group) -> bool {
         match self {
-            Scope::All => true,
+            Scope::All => group != Group::Cluster,
+            Scope::Graphs => matches!(
+                group,
+                Group::Graph | Group::Offer | Group::Way | Group::Cluster
+            ),
             Scope::Types => matches!(group, Group::Type | Group::View),
             Scope::Nodes => group == Group::Node,
             Scope::Queries => group == Group::Query,
@@ -194,7 +224,10 @@ pub(crate) enum Mode {
 impl Mode {
     fn placeholder(self) -> &'static str {
         match self {
-            Mode::Picker(Scope::All) => "Search commands, types, nodes, queries and branches…",
+            Mode::Picker(Scope::All) => {
+                "Search commands, graphs, types, nodes, queries and branches…"
+            }
+            Mode::Picker(Scope::Graphs) => "Open a graph, or type an address to add…",
             Mode::Picker(Scope::Types) => "Open a type…",
             Mode::Picker(Scope::Nodes) => "Find a node by id or name…",
             Mode::Picker(Scope::Queries) => "Go to a query…",
@@ -207,6 +240,7 @@ impl Mode {
     fn noun(self, count: usize) -> &'static str {
         let one = count == 1;
         match self {
+            Mode::Picker(Scope::Graphs) => ["graphs", "graph"][one as usize],
             Mode::Picker(Scope::Types) => ["types", "type"][one as usize],
             Mode::Picker(Scope::Nodes) => ["nodes", "node"][one as usize],
             Mode::Picker(Scope::Queries) => ["queries", "query"][one as usize],
@@ -222,6 +256,7 @@ impl Mode {
             Mode::Picker(Scope::Nodes | Scope::All) if searching => "Searching nodes…",
             Mode::Picker(Scope::Nodes) if !typed => "Type an id or a name to find nodes.",
             Mode::Picker(Scope::Nodes) => "No node matches.",
+            Mode::Picker(Scope::Graphs) => "No graph matches.",
             Mode::Picker(Scope::Types) => "No type matches.",
             Mode::Picker(Scope::Queries) => "No query matches.",
             Mode::Picker(Scope::Branches) => "No branch matches.",
@@ -320,6 +355,8 @@ enum Row {
         type_name: String,
         error: SharedString,
     },
+    /// A row of the Graphs scope (spec 053).
+    Graph(graphs::GraphRow),
 }
 
 /// How a row that goes to a thing opens it: in the pane's preview slot, or with `keep` in a tab
@@ -357,7 +394,11 @@ impl Row {
             | Row::Saved { action }
             | Row::View { action, .. }
             | Row::Stored { action, .. } => Some(action.open(keep)),
-            Row::Branch { .. } | Row::Tab { .. } | Row::MoreIn { .. } | Row::Retry { .. } => None,
+            Row::Branch { .. }
+            | Row::Tab { .. }
+            | Row::MoreIn { .. }
+            | Row::Retry { .. }
+            | Row::Graph(_) => None,
         }
     }
 
@@ -368,7 +409,11 @@ impl Row {
     fn remembered(&self) -> bool {
         !matches!(
             self,
-            Row::Tab { .. } | Row::Node { .. } | Row::MoreIn { .. } | Row::Retry { .. }
+            Row::Tab { .. }
+                | Row::Node { .. }
+                | Row::MoreIn { .. }
+                | Row::Retry { .. }
+                | Row::Graph(_)
         )
     }
 }
@@ -401,6 +446,10 @@ fn heading(group: Group) -> &'static str {
         Group::Query => "Queries",
         Group::Node => "Nodes",
         Group::Branch => "Branches",
+        Group::Graph => "Your graphs",
+        // The ways to add more follow what is offered, under the same name.
+        Group::Offer | Group::Way => "Available to add",
+        Group::Cluster => "Clusters",
         Group::Other => "Other commands",
     }
 }
@@ -482,6 +531,8 @@ pub(crate) struct CommandPalette {
     /// until every type read has answered.
     searching: bool,
     _subscription: Subscription,
+    /// The Graphs scope's panel fields and what it watches.
+    graphs: Option<graphs::GraphsState>,
     /// The graph's stored-query catalog, which the graph reads when a view first wants it:
     /// heard while it is being read, so its queries are listed when it lands.
     _catalog: Option<Subscription>,
@@ -565,8 +616,13 @@ impl CommandPalette {
         });
         let subscription = cx.subscribe(&query, |this, _, event: &EditorEvent, cx| {
             if let EditorEvent::BufferEdited = event {
-                // New text starts on its first match; the node search keeps that row.
-                this.update_matches(cx);
+                // New text starts on its first match; the node search keeps that row. The Graphs
+                // scope offers the text typed as an address to add.
+                if this.graphs.is_some() {
+                    this.graphs_for_text(cx);
+                } else {
+                    this.update_matches(cx);
+                }
                 if this.mode.scope().is_some_and(Scope::searches_nodes) {
                     this.schedule_node_search(cx);
                 }
@@ -615,8 +671,13 @@ impl CommandPalette {
             searching: false,
             _saved: None,
             _subscription: subscription,
+            graphs: None,
             _catalog: catalog,
         };
+        if matches!(mode, Mode::Picker(_)) {
+            palette.graphs = Some(graphs::GraphsState::new(window, cx));
+            palette.refresh_graphs(cx);
+        }
         if read_saved {
             let read = cx.background_spawn(async move { saved.read() });
             palette._saved = Some(cx.spawn(async move |this, cx| {
@@ -1037,6 +1098,13 @@ impl CommandPalette {
 
     /// Tab: the text goes to the agent as a question (spec 011's Ask).
     fn ask_agent(&mut self, _: &AskAgent, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .graphs
+            .as_ref()
+            .is_some_and(|graphs| graphs.field_focused(window, cx))
+        {
+            return;
+        }
         let text = self.query.read(cx).text(cx).trim().to_owned();
         if text.is_empty() {
             return;
@@ -1055,7 +1123,27 @@ impl CommandPalette {
         let include =
             |candidate: &Candidate| scope.is_none_or(|scope| scope.includes(candidate.group));
         let fixed = &self.candidates[..self.fixed];
-        self.matches = rank(fixed, &query, &recent::keys(cx), include);
+        let by_cluster = self.graphs.as_ref().is_some_and(|graphs| graphs.by_cluster)
+            && self.mode == Mode::Picker(Scope::Graphs);
+        self.matches = if by_cluster {
+            // Clusters keep their control planes' order, each under its organization with its
+            // graphs after it: matched, never ranked.
+            let pattern = Pattern::new(&normalize_query(&query));
+            fixed
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| candidate.group == Group::Cluster)
+                .filter_map(|(index, candidate)| {
+                    let found = pattern.find(&candidate.label)?;
+                    Some(Ranked {
+                        index,
+                        positions: found.positions,
+                    })
+                })
+                .collect()
+        } else {
+            rank(fixed, &query, &recent::keys(cx), include)
+        };
         // The nodes found follow in the order they came, not by score: a type that answers
         // later adds rows below and moves none shown. The server matched them; the pattern
         // only marks the letters.
@@ -1134,19 +1222,22 @@ impl CommandPalette {
     /// while nodes are still to come.
     fn layout(&self, cx: &App) -> Vec<Shown> {
         let typed = !self.query.read(cx).is_empty(cx);
-        let mut runs: Vec<(&'static str, std::ops::Range<usize>)> = Vec::new();
+        let mut runs: Vec<(SharedString, std::ops::Range<usize>)> = Vec::new();
         if typed {
             if !self.matches.is_empty() {
-                runs.push(("", 0..self.matches.len()));
+                runs.push((SharedString::default(), 0..self.matches.len()));
             }
         } else {
             let recent = recent::keys(cx);
             for (at, ranked) in self.matches.iter().enumerate() {
                 let candidate = &self.candidates[ranked.index];
-                let title = if recent.contains(&candidate.key) {
-                    "Recent"
-                } else {
-                    heading(candidate.group)
+                let title: SharedString = match &self.rows[ranked.index] {
+                    // A cluster is listed under its organization.
+                    Row::Graph(row) if row.organization_title().is_some() => {
+                        row.organization_title().unwrap_or_default()
+                    }
+                    _ if recent.contains(&candidate.key) => "Recent".into(),
+                    _ => heading(candidate.group).into(),
                 };
                 match runs.last_mut() {
                     Some((last, range)) if *last == title => range.end = at + 1,
@@ -1166,7 +1257,7 @@ impl CommandPalette {
         for (title, range) in runs {
             if named {
                 shown.push(Shown::Label {
-                    text: title.into(),
+                    text: title,
                     count: false,
                 });
             }
@@ -1210,6 +1301,9 @@ impl CommandPalette {
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_field(window, cx) {
+            return;
+        }
         self.run_selected(false, window, cx);
     }
 
@@ -1240,6 +1334,11 @@ impl CommandPalette {
             Row::Retry { type_name, .. } => {
                 let type_name = type_name.clone();
                 self.retry_type(type_name, cx);
+                return;
+            }
+            Row::Graph(row) => {
+                let row = row.clone();
+                self.run_graph_row(row, keep, window, cx);
                 return;
             }
             _ => {}
@@ -1345,6 +1444,10 @@ impl CommandPalette {
             }),
             Row::MoreIn { .. } => muted(format!("up to {NODES_EXPANDED}")),
             Row::Retry { .. } => muted("Retry".into()),
+            Row::Graph(row) => match row.end() {
+                (mark, true) => studio_ui::ds::tag(mark, cx).into_any_element(),
+                (words, false) => muted(words),
+            },
         };
         let icon_tile = |glyph| studio_ui::ds::icon_tile(glyph, cx);
         // A type's colour is data, so it stays, as its dot in the tile: the row names the type
@@ -1373,6 +1476,7 @@ impl CommandPalette {
             Row::MoreIn { .. } => icon_tile(IconName::MagnifyingGlass),
             Row::Retry { .. } => icon_tile(IconName::Warning),
             Row::Action { .. } => icon_tile(command_icon(&candidate.key)),
+            Row::Graph(row) => icon_tile(row.icon()),
         };
         Some(
             studio_ui::ds::inset_slice(edge, ROW_HEIGHT, cx)
@@ -1457,6 +1561,8 @@ impl CommandPalette {
                 format!("{type_name} could not be searched: {error} Retry searches it again.")
                     .into(),
             ),
+            // A graph's panel says it.
+            Row::Graph(_) => None,
         }
     }
 }
@@ -1697,7 +1803,7 @@ fn add_type_rows(
 }
 
 impl Render for CommandPalette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
@@ -1738,6 +1844,7 @@ impl Render for CommandPalette {
             .into_any_element()
         };
         let description = self.selected_description();
+        let graph_panel = self.render_graph_panel(window, cx);
         let typed = !self.query.read(cx).is_empty(cx);
         let focus = self.query.focus_handle(cx);
         // The scope tabs, as text tabs; each carries its ⌘ number in the tooltip.
@@ -1774,7 +1881,17 @@ impl Render for CommandPalette {
         };
         let hints = studio_ui::ds::key_hints()
             .child(hint(&menu::SelectPrevious, "Navigate").and(&menu::SelectNext, &focus))
-            .child(hint(&menu::Confirm, "Select"))
+            .child(hint(
+                &menu::Confirm,
+                if self.mode == Mode::Picker(Scope::Graphs) {
+                    "Open"
+                } else {
+                    "Select"
+                },
+            ))
+            .when(self.mode == Mode::Picker(Scope::Graphs), |hints| {
+                hints.child(hint(&menu::SecondaryConfirm, "New window"))
+            })
             .child(hint(&menu::Cancel, "Close"))
             .when(typed && self.mode != Mode::Keys, |hints| {
                 hints.child(hint(&AskAgent, "Ask"))
@@ -1825,6 +1942,7 @@ impl Render for CommandPalette {
             )
             .children(tabs)
             .child(list)
+            .children(graph_panel)
             .child(
                 h_flex()
                     .px(px(space::SM))
@@ -1849,7 +1967,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use gpui::{TestAppContext, VisualTestContext};
-    use graph_store::{Connection, ServerEntry, ServerSource};
+    use graph_store::{Connection, ConnectionRegistry, ServerEntry, ServerSource};
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use serde_json::json;
 
@@ -2731,5 +2849,164 @@ mod tests {
         assert!(hidden("workspace::NewFile"));
         assert!(!hidden("studio_query::Run"));
         assert!(!hidden("editor::SelectAll"));
+    }
+
+    /// One graph as a server lists it.
+    fn graph_info(id: &str) -> Value {
+        json!({
+            "graph_id": id,
+            "uri": format!("s3://g/{id}"),
+            "state": "ready",
+            "read_available": true,
+            "write_available": true,
+            "action": "none"
+        })
+    }
+
+    /// A registry over a server at `http://server.test` that lists `knowledge` and `notes`, with
+    /// `knowledge` in the list, and that server's connection: what the Graphs scope opens on.
+    /// `token` is what the server asks of a request: none, or a 401 to every one without it.
+    fn listed_server(token: bool, cx: &mut TestAppContext) -> Entity<Connection> {
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_owned();
+            let sent = request.headers().contains_key("authorization");
+            async move {
+                let (status, body) = if path.ends_with("/healthz") {
+                    (
+                        200,
+                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16})
+                            .to_string(),
+                    )
+                } else if token && !sent {
+                    (
+                        401,
+                        json!({"error": "unauthorized", "code": "unauthorized"}).to_string(),
+                    )
+                } else if path.ends_with("/graphs") {
+                    (
+                        200,
+                        json!({"graphs": [graph_info("knowledge"), graph_info("notes")]})
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        404,
+                        json!({"error": "not found", "code": "not_found"}).to_string(),
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        let address = graph_store::graph_list::Address::server("http://server.test", "knowledge")
+            .expect("a server's address");
+        let mut list = graph_store::graph_list::GraphList::new();
+        list.add(graph_store::graph_list::Entry::new(
+            address.clone(),
+            graph_store::graph_list::Origin::Manual,
+        ));
+        let connection = cx.update(|cx| {
+            let registry = ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                list,
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+            registry.update(cx, |registry, cx| {
+                let connection = registry
+                    .connection_for(&address, cx)
+                    .expect("the listed server's connection");
+                connection.update(cx, |c, cx| c.connect(cx));
+                connection
+            })
+        });
+        cx.run_until_parked();
+        connection
+    }
+
+    /// The Graphs scope lists the list's graph by where it lives, offers the server's other
+    /// graph to add, and offers the text typed as an address.
+    #[gpui::test]
+    async fn the_graphs_scope_lists_your_graphs_and_offers_the_others(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        assert_eq!(
+            listed(&palette, cx),
+            vec![
+                "graph:server:http://server.test/knowledge",
+                "offer:server:http://server.test/notes",
+                "add-address",
+            ]
+        );
+        let label = palette.read_with(cx, |palette, _| {
+            palette.candidates[palette.matches[0].index].label.clone()
+        });
+        assert_eq!(label, "knowledge · server.test");
+        type_text(&palette, "https://graphs.example.com", cx);
+        let rows = listed(&palette, cx);
+        assert_eq!(rows, vec!["add-address"]);
+        let label = palette.read_with(cx, |palette, _| {
+            palette.candidates[palette.matches[0].index].label.clone()
+        });
+        assert_eq!(label, "Add https://graphs.example.com");
+    }
+
+    /// ↵ on a graph offered adds it to the list and opens it.
+    #[gpui::test]
+    async fn an_offered_graph_is_added_and_opened(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        type_text(&palette, "notes", cx);
+        assert_eq!(
+            listed(&palette, cx).first().map(String::as_str),
+            Some("offer:server:http://server.test/notes")
+        );
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_selected(false, window, cx)
+        });
+        cx.run_until_parked();
+        let listed = cx.update(|_, cx| {
+            ConnectionRegistry::global(cx).read(cx).lists(
+                &graph_store::graph_list::Address::server("http://server.test", "notes").unwrap(),
+            )
+        });
+        assert!(listed, "the graph offered joins the list");
+    }
+
+    /// A graph whose server asks for a token is marked so, and its panel holds the token field
+    /// and Connect: never a pointer to another dialog.
+    #[gpui::test]
+    async fn a_graph_needing_a_token_is_marked_and_fixed_in_place(cx: &mut TestAppContext) {
+        listed_server(true, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let mark = palette.read_with(cx, |palette, _| match palette.selected_graph_row() {
+            Some(graphs::GraphRow::Listed { need, .. }) => need.as_ref().map(|need| need.mark()),
+            _ => None,
+        });
+        assert_eq!(mark, Some("Needs a token"));
+        assert!(
+            cx.debug_bounds("palette-graph-panel").is_some(),
+            "the chosen graph's panel is drawn"
+        );
+    }
+
+    /// Graphs is the second scope, so ⌘2 shows it and the others follow it in order.
+    #[test]
+    fn graphs_is_the_second_scope() {
+        assert_eq!(Scope::TABS[1], Scope::Graphs);
+        assert_eq!(Scope::TABS.len(), 7);
+        assert!(Scope::Graphs.includes(Group::Graph));
+        assert!(Scope::Graphs.includes(Group::Offer));
+        assert!(Scope::Graphs.includes(Group::Way));
+        assert!(Scope::All.includes(Group::Graph));
+        assert!(!Scope::All.includes(Group::Cluster));
+        assert!(!Scope::Types.includes(Group::Graph));
     }
 }

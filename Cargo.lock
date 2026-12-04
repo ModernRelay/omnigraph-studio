@@ -1644,6 +1644,7 @@ dependencies = [
 name = "command_palette"
 version = "0.4.16"
 dependencies = [
+ "control_client",
  "editor",
  "futures",
  "gpui",
@@ -1660,6 +1661,7 @@ dependencies = [
  "studio_ui",
  "studio_workspace",
  "ui",
+ "url",
 ]
 
 [[package]]
