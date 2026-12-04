@@ -467,29 +467,10 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
             .filter(|graph| *graph != session.graph_id)
             .collect(),
     };
-    if let Some(failure) = plane_failure(connection, refused, cx) {
+    if let Some(failure) = credential_failure(connection, refused, session.actor(), cx) {
         return Some(failure);
     }
-    if let Some(prompt) = connection.sign_in_prompt() {
-        return Some(OpenFailure::ServerSignIn {
-            says: prompt.says,
-            waiting: prompt.offers == Some(PromptAction::Cancel),
-        });
-    }
-    if refused && connection.not_admitted() {
-        return Some(no_access(Vec::new()));
-    }
-    let hint = || match ConnectionRegistry::try_global(cx) {
-        Some(registry) => registry.read(cx).token_hint(&connection.server.url),
-        None => graph_store::server_token::hint(&connection.server.url, None),
-    };
-    if refused {
-        return Some(match connection.refusal {
-            Some(Unauthorized::TokenRefused) => OpenFailure::TokenRefused { hint: hint() },
-            Some(Unauthorized::TokenNotReceived) => OpenFailure::TokenNotReceived,
-            _ => OpenFailure::TokenNeeded { hint: hint() },
-        });
-    }
+    let hint = || token_hint(connection, cx);
     if !matches!(session.schema, graph_store::Loadable::Failed(_)) {
         return None;
     }
@@ -510,6 +491,69 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
         },
         SchemaFailure::Other => OpenFailure::Unreadable,
     })
+}
+
+/// The credential `connection` lacks, in spec 053's order: its control plane's sign-in for a
+/// cluster, the sign-in the server offers, an account the server admits no one for, then a token.
+/// `refused`: the server answered 401 to the credential sent; `principal`, whom it resolved it to.
+fn credential_failure(
+    connection: &Connection,
+    refused: bool,
+    principal: Option<&str>,
+    cx: &App,
+) -> Option<OpenFailure> {
+    if let Some(failure) = plane_failure(connection, refused, cx) {
+        return Some(failure);
+    }
+    if let Some(prompt) = connection.sign_in_prompt() {
+        return Some(OpenFailure::ServerSignIn {
+            says: prompt.says,
+            waiting: prompt.offers == Some(PromptAction::Cancel),
+        });
+    }
+    if !refused {
+        return None;
+    }
+    if connection.not_admitted() {
+        return Some(OpenFailure::NoAccess {
+            holder: holder_of(connection, cx),
+            principal: principal.map(str::to_owned),
+            readable: Vec::new(),
+        });
+    }
+    let hint = || token_hint(connection, cx);
+    Some(match connection.refusal {
+        Some(Unauthorized::TokenRefused) => OpenFailure::TokenRefused { hint: hint() },
+        Some(Unauthorized::TokenNotReceived) => OpenFailure::TokenNotReceived,
+        _ => OpenFailure::TokenNeeded { hint: hint() },
+    })
+}
+
+/// How a token can reach Studio for `connection`'s server: the command that hands it one, with
+/// the operator file's target for the server when it has one.
+fn token_hint(connection: &Connection, cx: &App) -> String {
+    match ConnectionRegistry::try_global(cx) {
+        Some(registry) => registry.read(cx).token_hint(&connection.server.url),
+        None => graph_store::server_token::hint(&connection.server.url, None),
+    }
+}
+
+/// Why no graph on `connection` can be read now, from the connection alone, before a graph on it
+/// is opened: what the palette's Graphs scope marks a graph of the list with.
+pub fn connection_failure(connection: &Connection, cx: &App) -> Option<OpenFailure> {
+    let refused = connection.state == ConnectionState::Unauthorized;
+    if let Some(failure) = credential_failure(connection, refused, None, cx) {
+        return Some(failure);
+    }
+    match &connection.state {
+        ConnectionState::Unreachable(_) => Some(OpenFailure::Unreachable {
+            loopback: graph_client::is_loopback(&connection.server.url),
+        }),
+        ConnectionState::ContractMismatch { .. } | ConnectionState::Incompatible { .. } => {
+            Some(OpenFailure::Unreadable)
+        }
+        _ => None,
+    }
 }
 
 /// Whether `session`'s graph shows its page in place of a tab that reads it (`tab`), or in the
@@ -839,7 +883,7 @@ pub fn specimen(page: &Page, cx: &App) -> AnyElement {
 }
 
 /// A button offer's label and style.
-fn label_of(offer: &Offer) -> (&'static str, ButtonStyle) {
+pub fn label_of(offer: &Offer) -> (&'static str, ButtonStyle) {
     match offer {
         Offer::SignInToPlane | Offer::SignInToServer => ("Sign in", ButtonStyle::Filled),
         Offer::SignInAsAnotherAccount => ("Sign in with another account", ButtonStyle::Outlined),
