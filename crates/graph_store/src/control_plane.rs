@@ -1,5 +1,5 @@
-//! A managed control plane (spec 021): the default one (Omnigraph Cloud), or one the operator
-//! file's profiles, the graph list or the person names (spec 053). Studio signs
+//! A managed control plane (spec 021): the default one (Omnigraph Cloud), or another Studio
+//! holds (spec 053). Studio signs
 //! in once, as its own OAuth client with the control plane as the resource, and lists every
 //! organization the person is a member of, each with its clusters, while something shows them.
 //!
@@ -53,7 +53,7 @@ impl ClusterIdentity {
 /// Whether two control-plane routes are one, compared in canonical form
 /// ([`crate::graph_list::canonical`]): `https://Platform.omnigraph.dev/` is
 /// `https://platform.omnigraph.dev`.
-pub(crate) fn same_route(a: &str, b: &str) -> bool {
+pub fn same_route(a: &str, b: &str) -> bool {
     match (
         crate::graph_list::canonical(a),
         crate::graph_list::canonical(b),
@@ -125,8 +125,6 @@ pub struct ControlPlane {
     /// The default control plane (`default_control_plane`), shown as Omnigraph Cloud at its
     /// default address.
     is_default: bool,
-    /// The operator file's profiles that name it, each with the organization it is in.
-    pub profiles: Vec<(String, Option<String>)>,
     context: Option<SignInContext>,
     service: Option<Service>,
     sign_in: SignIn,
@@ -156,7 +154,6 @@ impl ControlPlane {
             },
             route,
             is_default: false,
-            profiles: Vec::new(),
             context,
             service: None,
             oauth: None,
@@ -244,14 +241,6 @@ impl ControlPlane {
             self.is_default = is_default;
             cx.notify();
         }
-    }
-
-    /// The organization the operator file's profile `profile` names here.
-    pub fn organization_of(&self, profile: &str) -> Option<String> {
-        self.profiles
-            .iter()
-            .find(|(name, _)| name == profile)
-            .and_then(|(_, organization)| organization.clone())
     }
 
     /// The keychain item of its sign-in: one per route (spec 021, Signing in).
@@ -371,7 +360,7 @@ impl ControlPlane {
         }));
     }
 
-    /// Signs in through the person's browser, as they asked (Sign in on the profile's row):
+    /// Signs in through the person's browser, as they asked (Sign in on its row):
     /// reads the control plane's sign-in details first when none are held.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
         if matches!(
@@ -1161,11 +1150,7 @@ mod tests {
     }
 
     fn plane(context: SignInContext, cx: &mut TestAppContext) -> Entity<ControlPlane> {
-        cx.new(|cx| {
-            let mut plane = ControlPlane::new(ROUTE.into(), Some(context), cx);
-            plane.profiles = vec![("other".into(), Some(OTHER.into()))];
-            plane
-        })
+        cx.new(|cx| ControlPlane::new(ROUTE.into(), Some(context), cx))
     }
 
     /// A plane whose keychain holds a sign-in that `served` honours: launch takes it up.

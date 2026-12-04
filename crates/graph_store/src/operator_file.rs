@@ -115,15 +115,6 @@ pub struct ManagedTarget {
     pub default_graph: Option<String>,
 }
 
-/// A profile the file names: an identity at a control plane.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Profile {
-    pub name: String,
-    /// Its `api`, in canonical form.
-    pub route: String,
-    pub organization: String,
-}
-
 /// The operator file as last read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OperatorFile {
@@ -192,21 +183,21 @@ impl OperatorFile {
             .collect()
     }
 
-    /// The profiles, by name, their `api` in canonical form.
-    pub fn profiles(&self) -> Vec<Profile> {
+    /// The control planes its profiles name, each once, in canonical form: what makes Studio
+    /// hold a control plane (spec 053). Studio uses nothing else of a profile: it signs in itself.
+    pub fn control_planes(&self) -> Vec<String> {
         let Some(config) = self.read.config() else {
             return Vec::new();
         };
-        config
-            .profiles
-            .iter()
-            .map(|(name, profile)| Profile {
-                name: name.clone(),
-                route: omnigraph_config::canonical_url(&profile.api)
-                    .unwrap_or_else(|| profile.api.clone()),
-                organization: profile.organization_id.clone(),
-            })
-            .collect()
+        let mut routes: Vec<String> = Vec::new();
+        for profile in config.profiles.values() {
+            let route = omnigraph_config::canonical_url(&profile.api)
+                .unwrap_or_else(|| profile.api.clone());
+            if !routes.contains(&route) {
+                routes.push(route);
+            }
+        }
+        routes
     }
 
     /// Where the target `name` is now, for a graph on it: `None` when the file has no such
@@ -345,8 +336,8 @@ targets:
             Some("local".into())
         );
         assert_eq!(
-            operator.profiles()[0].route,
-            "https://control.acme.example/v1"
+            operator.control_planes(),
+            ["https://control.acme.example/v1"]
         );
     }
 

@@ -55,24 +55,27 @@ pub(crate) struct ClusterRow {
     pub target: Option<String>,
 }
 
-/// The CLI command that makes `cluster` a target of `profile`, for using it from the CLI too
-/// (constitution VI). Studio needs none to open it or to reopen it.
-pub(crate) fn add_command(cluster: &ClusterView, profile: Option<&str>) -> String {
-    let command = format!(
+/// The CLI command that makes `cluster` a target, for using it from the CLI too (constitution
+/// VI). Studio needs none to open it or to reopen it.
+pub(crate) fn add_command(cluster: &ClusterView) -> String {
+    format!(
         "omnigraph target add {} --cluster {}",
         cluster.name, cluster.cluster_id
-    );
-    match profile {
-        Some(profile) => format!("{command} --profile {profile}"),
-        // The CLI's default profile.
-        None => command,
-    }
+    )
 }
 
-/// The row for `cluster`, given the operator file's managed targets.
-pub(crate) fn cluster_row(cluster: &ClusterView, managed: &[ManagedTarget]) -> ClusterRow {
+/// The row for `cluster`, listed in `organization` of the control plane at `route`, given the
+/// operator file's managed targets: one names it when it names that whole identity.
+pub(crate) fn cluster_row(
+    cluster: &ClusterView,
+    managed: &[ManagedTarget],
+    route: &str,
+    organization: &str,
+) -> ClusterRow {
     let target = managed.iter().find(|target| {
-        target.cluster.cluster_id == cluster.cluster_id
+        graph_store::control_plane::same_route(&target.cluster.route, route)
+            && target.cluster.organization == organization
+            && target.cluster.cluster_id == cluster.cluster_id
             && target.cluster.incarnation == cluster.incarnation
     });
     let state = state_label(&cluster.state);
@@ -109,16 +112,11 @@ pub(crate) fn organization_name(
     }
 }
 
-/// The CLI command that creates a cluster in the organization `profile` names, for an
-/// organization with none (constitution VI): Studio creates none itself (spec 022). The CLI picks
-/// the organization by its profile, so with no profile in this one the command names a
-/// `<PROFILE>` to fill rather than leaving it to the default profile, which may be another
-/// organization's. `<NAME>` is the person's to fill too.
-pub(crate) fn create_command(profile: Option<&str>) -> String {
-    format!(
-        "omnigraph cluster create <NAME> --profile {}",
-        profile.unwrap_or("<PROFILE>")
-    )
+/// The CLI command that creates a cluster, for an organization with none (constitution VI):
+/// Studio creates none itself (spec 022). `<NAME>` is the person's to fill, and so is the
+/// `--profile` that picks the organization, which the CLI would otherwise take from its default.
+pub(crate) fn create_command() -> String {
+    "omnigraph cluster create <NAME> --profile <PROFILE>".to_owned()
 }
 
 /// What a sign-in that could not start says, with the control plane called by its name: the
@@ -137,8 +135,7 @@ pub(crate) fn plane_words(why: &str, cloud: bool) -> String {
 /// What "No clusters" says: how a cluster is made, beside the command that makes it. Cloud's copy
 /// states the fact and the action, never a pitch (spec 047, Copy).
 pub(crate) const NO_CLUSTERS: &str = "This organization has no clusters. A member whose role \
-     allows it creates one with the Omnigraph CLI, through a profile in this organization. Then \
-     Refresh.";
+     allows it creates one with the Omnigraph CLI. Then Refresh.";
 
 /// What a sign-in in no organization says: where the waitlist is offered (`waitlist::offered`,
 /// the same rule as its links), that Omnigraph Cloud is in private preview and how invitations
@@ -173,16 +170,20 @@ pub(crate) fn signed_out_words(plane: &ControlPlane) -> &'static str {
     }
 }
 
-/// The operator file's managed targets on the control plane's profiles that name a cluster its
-/// list does not have: "Not in org_… on the control plane".
+/// The operator file's managed targets in `organization` of the control plane at `route` that
+/// name a cluster its list does not have: "Not in org_… on the control plane".
 pub(crate) fn missing_targets<'a>(
     clusters: &[ClusterView],
     managed: &'a [ManagedTarget],
-    profiles: &[String],
+    route: &str,
+    organization: &str,
 ) -> Vec<&'a ManagedTarget> {
     managed
         .iter()
-        .filter(|target| profiles.contains(&target.profile))
+        .filter(|target| {
+            graph_store::control_plane::same_route(&target.cluster.route, route)
+                && target.cluster.organization == organization
+        })
         .filter(|target| {
             !clusters.iter().any(|cluster| {
                 cluster.cluster_id == target.cluster.cluster_id
@@ -222,20 +223,6 @@ pub(crate) fn failure(error: &ControlError, organization: &str) -> String {
 /// What a control plane is called in the sidebar: Omnigraph Cloud, or its host.
 pub(crate) fn plane_name(route: &str, cloud: bool) -> String {
     graph_store::control_plane::plane_name(route, cloud)
-}
-
-/// Which CLI profiles use `organization`: "CLI profile work", or "No CLI profile".
-pub(crate) fn profile_note(profiles: &[(String, Option<String>)], organization: &str) -> String {
-    let named: Vec<&str> = profiles
-        .iter()
-        .filter(|(_, of)| of.as_deref() == Some(organization))
-        .map(|(profile, _)| profile.as_str())
-        .collect();
-    match named.as_slice() {
-        [] => "No CLI profile".to_owned(),
-        [one] => format!("CLI profile {one}"),
-        many => format!("CLI profiles {}", many.join(", ")),
-    }
 }
 
 /// "1 purged cluster not shown", "5 purged clusters not shown".
@@ -306,7 +293,7 @@ mod tests {
         let ready = cluster("ready", Some("https://acme.test"));
         let targets = [target("prod", "work", "01C", "01I")];
         assert_eq!(
-            cluster_row(&ready, &targets),
+            cluster_row(&ready, &targets, "https://control.test", "org_1"),
             ClusterRow {
                 name: "acme".into(),
                 meta: "Operator file target prod · Ready".into(),
@@ -315,21 +302,31 @@ mod tests {
                 target: Some("prod".into()),
             }
         );
+        // The same cluster id in another organization is another cluster.
+        let mut elsewhere = target("prod", "work", "01C", "01I");
+        elsewhere.cluster.organization = "org_2".into();
+        assert_eq!(
+            cluster_row(&ready, &[elsewhere], "https://control.test", "org_1").meta,
+            "Ready"
+        );
         // Another incarnation of the same cluster is not the target's.
         let other = [target("prod", "work", "01C", "01OLD")];
-        assert_eq!(cluster_row(&ready, &other).meta, "Ready");
-        assert!(cluster_row(&ready, &other).opens);
         assert_eq!(
-            add_command(&ready, Some("work")),
-            "omnigraph target add acme --cluster 01C --profile work"
+            cluster_row(&ready, &other, "https://control.test", "org_1").meta,
+            "Ready"
         );
-        // Listed by Omnigraph Cloud with no profile: the CLI's default profile.
+        assert!(cluster_row(&ready, &other, "https://control.test", "org_1").opens);
         assert_eq!(
-            add_command(&ready, None),
+            add_command(&ready),
             "omnigraph target add acme --cluster 01C"
         );
         assert_eq!(
-            cluster_row(&cluster("provisioning", None), &[]),
+            cluster_row(
+                &cluster("provisioning", None),
+                &[],
+                "https://control.test",
+                "org_1"
+            ),
             ClusterRow {
                 name: "acme".into(),
                 meta: "Provisioning".into(),
@@ -338,7 +335,12 @@ mod tests {
                 target: None,
             }
         );
-        let off = cluster_row(&cluster("data_access_off", None), &[]);
+        let off = cluster_row(
+            &cluster("data_access_off", None),
+            &[],
+            "https://control.test",
+            "org_1",
+        );
         assert_eq!(off.meta, "No data endpoint · Data access off");
         assert!(off.dimmed);
     }
@@ -352,15 +354,18 @@ mod tests {
     #[test]
     fn a_target_the_list_does_not_have_is_said() {
         let clusters = [cluster("ready", Some("https://acme.test"))];
+        let mut elsewhere = target("elsewhere", "work", "01Y", "01I");
+        elsewhere.cluster.organization = "org_2".into();
         let targets = [
             target("prod", "work", "01C", "01I"),
             target("gone", "work", "01X", "01I"),
-            target("elsewhere", "other", "01Y", "01I"),
+            elsewhere,
         ];
-        let missing: Vec<&str> = missing_targets(&clusters, &targets, &["work".into()])
-            .into_iter()
-            .map(|t| t.name.as_str())
-            .collect();
+        let missing: Vec<&str> =
+            missing_targets(&clusters, &targets, "https://Control.test/", "org_1")
+                .into_iter()
+                .map(|t| t.name.as_str())
+                .collect();
         assert_eq!(missing, ["gone"]);
     }
 

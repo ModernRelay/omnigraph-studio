@@ -563,7 +563,7 @@ impl ConnectionRegistry {
     }
 
     /// Holds one control plane per route the setting, the operator file's profiles, the list
-    /// and the person name, with the profiles naming each; one no longer named is retired, its
+    /// and the person name; one no longer named is retired, its
     /// sign-in left in the keychain for the next launch.
     fn sync_planes(&mut self, cx: &mut Context<Self>) {
         let mut routes: Vec<String> = Vec::new();
@@ -573,9 +573,8 @@ impl ConnectionRegistry {
                 routes.push(route);
             }
         };
-        let profiles = self.operator.profiles();
-        for profile in &profiles {
-            name(&profile.route);
+        for route in self.operator.control_planes() {
+            name(&route);
         }
         for entry in &self.list.graphs {
             if let Some(route) = entry.address.at.route() {
@@ -617,17 +616,8 @@ impl ConnectionRegistry {
                     plane
                 }
             };
-            let named: Vec<(String, Option<String>)> = profiles
-                .iter()
-                .filter(|profile| profile.route == route)
-                .map(|profile| (profile.name.clone(), Some(profile.organization.clone())))
-                .collect();
             let default = route == self.default_route;
             plane.update(cx, |plane, cx| {
-                if plane.profiles != named {
-                    plane.profiles = named;
-                    cx.notify();
-                }
                 plane.set_default(default, cx);
             });
             ordered.push(plane);

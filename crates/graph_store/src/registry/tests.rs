@@ -284,12 +284,10 @@ fn control_planes_follow_the_setting_the_operator_file_and_the_list(cx: &mut Tes
         ]
     );
     registry.read_with(cx, |registry, cx| {
-        let work = registry
-            .plane_at("https://control.acme.example/v1/", cx)
-            .unwrap();
-        assert_eq!(
-            work.read(cx).organization_of("work").as_deref(),
-            Some("org_1")
+        assert!(
+            registry
+                .plane_at("https://control.acme.example/v1/", cx)
+                .is_some()
         );
         assert!(
             registry

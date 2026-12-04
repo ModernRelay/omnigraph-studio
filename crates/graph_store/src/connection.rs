@@ -1475,7 +1475,7 @@ impl Connection {
     }
 
     /// The server's 401 offers a sign-in, its details at `metadata`: Studio reads them, and a
-    /// sign-in the keychain kept for this target is refreshed without asking. A connection whose
+    /// sign-in the keychain kept for this server is refreshed without asking. A connection whose
     /// credential comes from the CLI keeps it: a refused one is said as refused (spec 016, When
     /// Studio signs in). Read once: a sign-out keeps what was read, and a failed sign-in reads
     /// them again before the next ([`Self::sign_in`]). Details that could not be read are read

@@ -359,11 +359,10 @@ pub struct Service {
     pub resource: ProtectedResource,
     pub server: AuthorizationServer,
     pub client_id: String,
-    /// The organization the target names, which a token's `org_id` must equal: a managed
-    /// target's profile's; `None` for a target that names none, and the server checks it alone.
+    /// The organization a token's `org_id` must equal: a managed cluster's; `None` for a server
+    /// that names none, and the server checks it alone.
     pub organization: Option<String>,
-    /// What names `organization`, as a refusal says it: "this target" for a cluster, "this
-    /// profile" for a control plane.
+    /// What names `organization`, as a refusal says it: "this cluster".
     pub(crate) organization_of: &'static str,
     pub(crate) clients: Clients,
 }
@@ -430,7 +429,7 @@ pub(crate) async fn discover(
         server,
         client_id,
         organization,
-        organization_of: "this target",
+        organization_of: "this cluster",
         clients,
     })
 }
@@ -4721,7 +4720,7 @@ mod tests {
         assert_eq!(lists(&served), 3, "the CLI's token is asked for first now");
     }
 
-    /// A sign-in to a managed target is in the organization its CLI profile names: a token for
+    /// A sign-in to a managed cluster is in the cluster's organization: a token for
     /// another is refused before it is used, and said.
     #[gpui::test]
     async fn a_sign_in_to_a_managed_target_must_be_in_its_organization(cx: &mut TestAppContext) {
@@ -4742,7 +4741,7 @@ mod tests {
             unreachable!()
         };
         assert!(
-            why.contains("The sign-in was for org_1, and this target is in org_2."),
+            why.contains("The sign-in was for org_1, and this cluster is in org_2."),
             "{why}"
         );
         assert_eq!(login.asked(), 0);

@@ -659,7 +659,13 @@ impl OpenGraphModal {
                                     .map(|cluster| (plane.clone(), cluster))
                             });
                     if let Some((plane, cluster)) = found
-                        && organizations::cluster_row(&cluster, &self.managed).opens
+                        && organizations::cluster_row(
+                            &cluster,
+                            &self.managed,
+                            &plane.read(cx).route,
+                            &organization,
+                        )
+                        .opens
                     {
                         self.open_cluster(&plane, &organization, &cluster, window, cx);
                     }
@@ -765,8 +771,8 @@ impl OpenGraphModal {
     ) {
         match choice {
             Choice::Cloud => {
-                // Omnigraph Cloud's plane only, as the row's line reads it: a plane a CLI profile
-                // names is not Cloud, and stays in the sidebar under its own name.
+                // Omnigraph Cloud's plane only, as the row's line reads it: another control plane
+                // Studio holds is not Cloud, and stays in the sidebar under its own name.
                 let plane = self
                     .planes
                     .iter()
@@ -1152,7 +1158,9 @@ impl OpenGraphModal {
         let registry = ConnectionRegistry::try_global(cx);
         let mut groups: Vec<(Group, Vec<AnyElement>)> = Vec::new();
         for (index, connection) in self.connections.clone().into_iter().enumerate() {
-            let group = group_of(&connection, registry.as_ref(), cx);
+            let Some(group) = group_of(&connection, registry.as_ref(), cx) else {
+                continue;
+            };
             let c = connection.read(cx);
             let (label, tip) = match &group {
                 Group::Listed => (
@@ -1988,37 +1996,50 @@ impl Group {
     }
 }
 
-/// Where `connection` is listed in the sidebar.
+/// Where `connection` is listed in the sidebar, if it is: a cluster none of whose graphs is in
+/// the list is not a row of its own, but its control plane's cluster row once signed in (an
+/// operator file's managed target and that row are one candidate, spec 053).
 fn group_of(
     connection: &Entity<Connection>,
     registry: Option<&Entity<ConnectionRegistry>>,
     cx: &App,
-) -> Group {
+) -> Option<Group> {
     let Some(registry) = registry else {
-        return Group::Other;
+        return Some(Group::Other);
     };
     let registry = registry.read(cx);
     if !registry.entries_on(connection, cx).is_empty() {
-        return Group::Listed;
+        return Some(Group::Listed);
     }
-    match registry
-        .operator()
-        .target_at(&connection.read(cx).server.at())
-    {
+    let server = &connection.read(cx).server;
+    if server.source == ServerSource::ControlPlane {
+        return None;
+    }
+    Some(match registry.operator().target_at(&server.at()) {
         Some(target) => Group::Operator(target),
         None => Group::Other,
-    }
+    })
 }
 
 /// The servers and clusters the dialog lists, in the sidebar's order: those of the graph list,
-/// then the operator file's, then the others.
+/// then the operator file's servers, then the others.
 pub(crate) fn shown_connections(
     registry: &Entity<ConnectionRegistry>,
     cx: &App,
 ) -> Vec<Entity<Connection>> {
-    let mut connections = registry.read(cx).connections.clone();
-    connections.sort_by_key(|connection| group_of(connection, Some(registry), cx).rank());
+    let mut connections: Vec<(u8, Entity<Connection>)> = registry
+        .read(cx)
+        .connections
+        .iter()
+        .filter_map(|connection| {
+            group_of(connection, Some(registry), cx).map(|group| (group.rank(), connection.clone()))
+        })
+        .collect();
+    connections.sort_by_key(|(rank, _)| *rank);
     connections
+        .into_iter()
+        .map(|(_, connection)| connection)
+        .collect()
 }
 
 /// The token question for `c` (spec 053, Credentials, rule 3), when it asks: the server refused
@@ -3565,6 +3586,65 @@ mod tests {
         assert!(!registry.read_with(cx, |registry, _| registry.lists(&moved)));
     }
 
+    /// The sidebar holds what spec 053 says: the graph list, the operator file's servers, the
+    /// control planes. An operator file's managed target is not a row of its own, named by its
+    /// target or its profile: it is its control plane's cluster row once signed in, and a row of
+    /// "Your graphs" once one of its graphs is in the list.
+    #[gpui::test]
+    fn a_managed_target_is_its_control_planes_cluster_not_a_row(cx: &mut TestAppContext) {
+        cx.update(studio_settings::init_test);
+        let file = std::env::temp_dir()
+            .join("omnigraph-home")
+            .join("config.yaml");
+        let operator = graph_store::operator_file::OperatorFile::parse(
+            file,
+            "version: 1\nprofiles:\n  work:\n    api: https://control.test\n    \
+             organization_id: org_1\n    auth: {provider: omnigraph}\ntargets:\n  prod:\n    \
+             kind: managed\n    profile: work\n    cluster_id: cl-1\n    cluster_incarnation: \
+             inc-1\n    endpoint: https://cl-1.data.test\n  local:\n    kind: server\n    \
+             endpoint: http://127.0.0.1:8787\n    auth: {provider: anonymous}\n",
+        );
+        let registry = cx.update(|cx| {
+            ConnectionRegistry::init_with_for_tests(
+                http_client::FakeHttpClient::with_404_response(),
+                std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                operator,
+                cx,
+            )
+        });
+        let names = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                shown_connections(&registry, cx)
+                    .iter()
+                    .map(|connection| connection.read(cx).server.url.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            names(cx),
+            ["http://127.0.0.1:8787"],
+            "the server target only"
+        );
+        let cluster = graph_store::ClusterIdentity {
+            route: "https://control.test".into(),
+            organization: "org_1".into(),
+            cluster_id: "cl-1".into(),
+            incarnation: "inc-1".into(),
+        };
+        let mut entry = Entry::new(
+            Address::new(graph_store::graph_list::At::Cluster(cluster), "notes"),
+            Origin::ControlPlane,
+        );
+        entry.endpoint = Some("https://cl-1.data.test".into());
+        registry.update(cx, |registry, cx| registry.add_entry(entry, cx));
+        assert_eq!(
+            names(cx),
+            ["https://cl-1.data.test", "http://127.0.0.1:8787"],
+            "listed, under Your graphs"
+        );
+    }
+
     /// Which of Add by address's fields has the keyboard.
     fn add_field_focused(
         modal: &Entity<OpenGraphModal>,
@@ -3601,16 +3681,12 @@ mod tests {
         assert_eq!(add_tab_order(&modal, cx), ["address", "graph", "address"]);
     }
 
-    /// A profile's control plane is shown under the servers with its sign-in, and lists no
+    /// A control plane Studio holds is shown under the servers with its sign-in, and lists no
     /// clusters, nor sends anything, before a sign-in is held (spec 021).
     #[gpui::test]
     fn a_control_plane_without_a_sign_in_offers_one(cx: &mut TestAppContext) {
         let (modal, cx) = dialog(vec![server(&["knowledge"], cx)], cx);
-        let plane = cx.new(|cx| {
-            let mut plane = ControlPlane::new("https://control.test".into(), None, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
-            plane
-        });
+        let plane = cx.new(|cx| ControlPlane::new("https://control.test".into(), None, cx));
         modal.update(cx, |modal, cx| {
             modal.follow_planes(vec![plane.clone()], Vec::new(), cx)
         });
@@ -3626,11 +3702,7 @@ mod tests {
     fn the_keyboard_reaches_a_control_plane(cx: &mut TestAppContext) {
         let alpha = server(&["one"], cx);
         let (modal, cx) = dialog(vec![alpha.clone()], cx);
-        let plane = cx.new(|cx| {
-            let mut plane = ControlPlane::new("https://control.test".into(), None, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
-            plane
-        });
+        let plane = cx.new(|cx| ControlPlane::new("https://control.test".into(), None, cx));
         modal.update(cx, |modal, cx| {
             modal.follow_planes(vec![plane.clone()], Vec::new(), cx)
         });
@@ -3915,8 +3987,8 @@ mod tests {
         assert!(!words(&elsewhere, cx).1.contains("waitlist"));
     }
 
-    /// An organization with no clusters says how one is made, with the CLI command that makes it
-    /// in the organization's profile; a member of an organization sees no waitlist.
+    /// An organization with no clusters says how one is made, with the CLI command that makes it;
+    /// a member of an organization sees no waitlist.
     #[gpui::test]
     fn no_clusters_gives_the_command_that_makes_one(cx: &mut TestAppContext) {
         let (modal, cx) = dialog(Vec::new(), cx);
@@ -3930,7 +4002,6 @@ mod tests {
         let plane = cx.new(|cx| {
             let mut plane = ControlPlane::new(studio_settings::OMNIGRAPH_CLOUD.into(), None, cx);
             plane.set_default_for_test(true, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
             plane.signed_in_for_test(
                 vec![control_client::OrganizationSummary {
                     organization_id: "org_1".into(),
@@ -3960,14 +4031,10 @@ mod tests {
         );
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("omnigraph cluster create <NAME> --profile work".to_owned())
+            Some("omnigraph cluster create <NAME> --profile <PROFILE>".to_owned())
         );
         assert!(cx.debug_bounds("waitlist-sign-in").is_none());
         assert!(cx.debug_bounds("waitlist-no-organizations").is_none());
-        assert_eq!(
-            organizations::create_command(None),
-            "omnigraph cluster create <NAME> --profile <PROFILE>"
-        );
 
         // Get started, with that sign-in held, offers no waitlist either.
         modal.update_in(cx, |modal, window, cx| {
@@ -4001,12 +4068,8 @@ mod tests {
     #[gpui::test]
     fn cloud_off_links_to_its_setting_and_offers_no_waitlist(cx: &mut TestAppContext) {
         let (modal, cx) = dialog(Vec::new(), cx);
-        // A plane a CLI profile names stays, and is not taken for Omnigraph Cloud.
-        let elsewhere = cx.new(|cx| {
-            let mut plane = ControlPlane::new("https://control.test".into(), None, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
-            plane
-        });
+        // Another control plane Studio holds stays, and is not taken for Omnigraph Cloud.
+        let elsewhere = cx.new(|cx| ControlPlane::new("https://control.test".into(), None, cx));
         modal.update(cx, |modal, cx| {
             modal.follow_planes(vec![elsewhere.clone()], Vec::new(), cx)
         });
@@ -4037,16 +4100,12 @@ mod tests {
         assert!(cx.opened_url().is_none(), "nothing opened in the browser");
     }
 
-    /// A control plane only a CLI profile names is not Omnigraph Cloud: its pane offers no
+    /// Another control plane Studio holds is not Omnigraph Cloud: its pane offers no
     /// waitlist, signed out or in no organization.
     #[gpui::test]
     fn another_control_plane_offers_no_waitlist(cx: &mut TestAppContext) {
         let (modal, cx) = dialog(vec![server(&["knowledge"], cx)], cx);
-        let plane = cx.new(|cx| {
-            let mut plane = ControlPlane::new("https://control.test".into(), None, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
-            plane
-        });
+        let plane = cx.new(|cx| ControlPlane::new("https://control.test".into(), None, cx));
         modal.update(cx, |modal, cx| {
             modal.follow_planes(vec![plane.clone()], Vec::new(), cx)
         });

@@ -54,10 +54,10 @@ pub struct Expected<'a> {
     pub issuer: &'a str,
     pub resource: &'a str,
     pub client_id: &'a str,
-    /// The organization the target names, which `org_id` must equal; `None` when it names none,
-    /// and the server checks it alone.
+    /// The organization `org_id` must equal, a managed cluster's; `None` when there is none, and
+    /// the server checks it alone.
     pub organization: Option<&'a str>,
-    /// What names that organization, as the refusal says it: "this target", "this profile".
+    /// What names that organization, as the refusal says it: "this cluster".
     pub organization_of: &'a str,
 }
 
@@ -374,7 +374,7 @@ mod tests {
             resource: RESOURCE,
             client_id: CLIENT,
             organization,
-            organization_of: "this target",
+            organization_of: "this cluster",
         }
     }
 
@@ -427,7 +427,7 @@ mod tests {
         assert!(refused(client, 300, None).contains("another client"));
         assert!(refused(good(secs), 301, None).contains("at most 300"));
         assert!(
-            refused(good(secs), 300, Some("org_2")).contains("org_1, and this target is in org_2")
+            refused(good(secs), 300, Some("org_2")).contains("org_1, and this cluster is in org_2")
         );
         let mut no_expiry = good(secs);
         no_expiry.as_object_mut().unwrap().remove("exp");

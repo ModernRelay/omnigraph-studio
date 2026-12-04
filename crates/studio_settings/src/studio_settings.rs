@@ -617,9 +617,8 @@ pub struct StudioSettings {
     /// speaks the graph's HTTP API.
     #[schemars(title = "Omnigraph CLI", extend("x-section" = "Connection"))]
     pub omnigraph_cli: Option<String>,
-    /// The control plane Studio offers to sign in to and lists the clusters of, besides those
-    /// the operator file's profiles name and those your graphs are on. Its default is Omnigraph
-    /// Cloud. Empty turns it off.
+    /// The control plane Studio offers to sign in to and lists the clusters of, besides any
+    /// other it holds. Its default is Omnigraph Cloud. Empty turns it off.
     #[schemars(title = "Address", extend("x-section" = "Omnigraph Cloud"))]
     pub default_control_plane: String,
     #[schemars(extend("x-section" = "Agent"))]
