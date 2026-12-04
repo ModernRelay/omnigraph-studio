@@ -1,5 +1,5 @@
 //! The control planes' organizations and clusters in Studio's words (spec 021): Omnigraph
-//! Cloud, and any other a CLI profile names. One sign-in each serves every organization the
+//! Cloud, and any other Studio holds (spec 053). One sign-in each serves every organization the
 //! person is a member of. What a cluster's row shows, what a plane's sign-in and a failed read
 //! say, and the CLI commands offered beside them, which the Open dialog's control planes
 //! (`open_graph::planes`) and the Cloud settings pages (`cloud_settings`) both show. Nothing here
@@ -7,7 +7,7 @@
 
 use control_client::{ClusterView, ControlError};
 use gpui::Entity;
-use graph_store::cli_config::ManagedTarget;
+use graph_store::operator_file::ManagedTarget;
 use graph_store::sign_in::SignIn;
 use graph_store::{ControlPlane, Listing};
 use ui::prelude::*;
@@ -49,10 +49,9 @@ pub(crate) struct ClusterRow {
     pub meta: String,
     /// Shown dimmed: it has no data endpoint, so there is nothing to open.
     pub dimmed: bool,
-    /// Clicking it opens the cluster from its control plane: no CLI target names it, and it has
-    /// a data endpoint.
+    /// Clicking it opens the cluster from its control plane: it has a data endpoint.
     pub opens: bool,
-    /// The CLI target that names it, which clicking it chooses.
+    /// The operator file's managed target that names it: the same cluster, one candidate.
     pub target: Option<String>,
 }
 
@@ -70,39 +69,43 @@ pub(crate) fn add_command(cluster: &ClusterView, profile: Option<&str>) -> Strin
     }
 }
 
-/// The row for `cluster`, given the CLI's managed targets.
+/// The row for `cluster`, given the operator file's managed targets.
 pub(crate) fn cluster_row(cluster: &ClusterView, managed: &[ManagedTarget]) -> ClusterRow {
     let target = managed.iter().find(|target| {
-        target.cluster_id == cluster.cluster_id && target.cluster_incarnation == cluster.incarnation
+        target.cluster.cluster_id == cluster.cluster_id
+            && target.cluster.incarnation == cluster.incarnation
     });
     let state = state_label(&cluster.state);
-    match (target, &cluster.data_endpoint) {
-        (Some(target), _) => ClusterRow {
-            name: cluster.name.clone(),
-            meta: format!("CLI target {} · {state}", target.name),
-            dimmed: cluster.data_endpoint.is_none(),
-            opens: false,
-            target: Some(target.name.clone()),
-        },
-        (None, Some(_)) => ClusterRow {
-            name: cluster.name.clone(),
-            // A CLI target is a label a cluster may have; one without it needs no remark.
-            meta: state.to_owned(),
-            dimmed: false,
-            opens: true,
-            target: None,
-        },
-        (None, None) => ClusterRow {
-            name: cluster.name.clone(),
-            meta: if cluster.state == "provisioning" {
-                "Provisioning".to_owned()
-            } else {
-                format!("No data endpoint · {state}")
-            },
-            dimmed: true,
-            opens: false,
-            target: None,
-        },
+    let opens = cluster.data_endpoint.is_some();
+    let meta = match (target, opens) {
+        (Some(target), _) => format!("Operator file target {} · {state}", target.name),
+        (None, true) => state.to_owned(),
+        (None, false) if cluster.state == "provisioning" => "Provisioning".to_owned(),
+        (None, false) => format!("No data endpoint · {state}"),
+    };
+    ClusterRow {
+        name: cluster.name.clone(),
+        meta,
+        dimmed: !opens,
+        opens,
+        target: target.map(|target| target.name.clone()),
+    }
+}
+
+/// What the person calls `organization` on `plane`: its name, as the control plane last listed
+/// it, else its id.
+pub(crate) fn organization_name(
+    plane: &Entity<ControlPlane>,
+    organization: &str,
+    cx: &App,
+) -> String {
+    match plane.read(cx).organizations() {
+        Some(graph_store::Organizations::Listed(listed)) => listed
+            .iter()
+            .find(|summary| summary.organization_id == organization)
+            .and_then(|summary| summary.name.clone())
+            .unwrap_or_else(|| organization.to_owned()),
+        _ => organization.to_owned(),
     }
 }
 
@@ -170,8 +173,8 @@ pub(crate) fn signed_out_words(plane: &ControlPlane) -> &'static str {
     }
 }
 
-/// The CLI's targets on the control plane's profiles that name a cluster its list does not
-/// have: "Not in org_… on the control plane".
+/// The operator file's managed targets on the control plane's profiles that name a cluster its
+/// list does not have: "Not in org_… on the control plane".
 pub(crate) fn missing_targets<'a>(
     clusters: &[ClusterView],
     managed: &'a [ManagedTarget],
@@ -182,8 +185,8 @@ pub(crate) fn missing_targets<'a>(
         .filter(|target| profiles.contains(&target.profile))
         .filter(|target| {
             !clusters.iter().any(|cluster| {
-                cluster.cluster_id == target.cluster_id
-                    && cluster.incarnation == target.cluster_incarnation
+                cluster.cluster_id == target.cluster.cluster_id
+                    && cluster.incarnation == target.cluster.incarnation
             })
         })
         .collect()
@@ -291,8 +294,12 @@ mod tests {
         ManagedTarget {
             name: name.into(),
             profile: profile.into(),
-            cluster_id: cluster.into(),
-            cluster_incarnation: incarnation.into(),
+            cluster: graph_store::ClusterIdentity {
+                route: "https://control.test".into(),
+                organization: "org_1".into(),
+                cluster_id: cluster.into(),
+                incarnation: incarnation.into(),
+            },
             endpoint: None,
             default_graph: None,
         }
@@ -306,9 +313,9 @@ mod tests {
             cluster_row(&ready, &targets),
             ClusterRow {
                 name: "acme".into(),
-                meta: "CLI target prod · Ready".into(),
+                meta: "Operator file target prod · Ready".into(),
                 dimmed: false,
-                opens: false,
+                opens: true,
                 target: Some("prod".into()),
             }
         );

@@ -104,9 +104,7 @@ impl AgentSessions {
         let sessions = match cx.try_global::<GlobalSessions>() {
             Some(global) => global.0.clone(),
             None => {
-                let path = studio_settings::data_dir()
-                    .join("agent")
-                    .join("sessions.json");
+                let path = index_path(&studio_settings::data_dir());
                 let sessions = cx.new(|_| AgentSessions::load(path));
                 cx.set_global(GlobalSessions(sessions.clone()));
                 sessions
@@ -579,6 +577,65 @@ const VERSION: u64 = 2;
 struct SessionsFile {
     version: u64,
     sessions: Vec<SessionRecord>,
+}
+
+/// The conversations index in Studio's data directory `data`.
+pub fn index_path(data: &Path) -> PathBuf {
+    data.join("agent").join("sessions.json")
+}
+
+/// Files the conversations of the graph keyed `from` under the key `to` in the index at `path`,
+/// beside those `to` has: how many. Each keeps its working directory, where the agent's own
+/// record of it is found. For a change made before the index is loaded
+/// ([`AgentSessions::global`]), which would otherwise write its own records over it.
+pub fn refile_conversations(path: &Path, from: &str, to: &str) -> Result<usize, String> {
+    edit_index(path, |records| {
+        let moved = records.iter_mut().filter(|record| record.graph == from);
+        moved.fold(0, |count, record| {
+            record.graph = to.to_owned();
+            count + 1
+        })
+    })
+}
+
+/// Removes the conversations of the graph keyed `graph` from the index at `path`: how many.
+/// The agent keeps its own record of each, and its working directory stays. As
+/// [`refile_conversations`], before the index is loaded.
+pub fn forget_conversations(path: &Path, graph: &str) -> Result<usize, String> {
+    edit_index(path, |records| {
+        let before = records.len();
+        records.retain(|record| record.graph != graph);
+        before - records.len()
+    })
+}
+
+/// Changes the records of the index at `path` as `change` does, and writes them back when it
+/// changed any: how many it says it changed. A file of another version, or one that does not
+/// parse, is left as it is for [`read_records`] to set aside.
+fn edit_index(
+    path: &Path,
+    change: impl FnOnce(&mut Vec<SessionRecord>) -> usize,
+) -> Result<usize, String> {
+    let Some(text) = read_text(path)? else {
+        return Ok(0);
+    };
+    let mut file = serde_json::from_str::<SessionsFile>(&text)
+        .map_err(|error| format!("{} does not parse: {error}", path.display()))?;
+    if file.version != VERSION {
+        return Err(format!(
+            "{} is version {}, where this Studio reads {VERSION}",
+            path.display(),
+            file.version
+        ));
+    }
+    let changed = change(&mut file.sessions);
+    if changed > 0 {
+        let value = serde_json::json!({ "version": VERSION, "sessions": file.sessions });
+        let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+        studio_settings::write_atomic(path, text.as_bytes(), studio_settings::Access::Private)
+            .map_err(|error| format!("{} could not be saved: {error}", path.display()))?;
+    }
+    Ok(changed)
 }
 
 /// What Studio read of one of its state files, and whether it may write the file again.

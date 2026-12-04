@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use graph_store::cli;
+use crate::cli;
 
 use crate::confined::Confined;
 
@@ -271,19 +271,17 @@ fn window_paragraph(server: &str, command: &str) -> String {
     )
 }
 
-use graph_store::cli::INSTALL;
+use crate::cli::INSTALL;
 
-/// How long the choice of a conversation's CLI waits for its turn at the CLI, which Studio's own
-/// commands may hold (a token's export waits for its credential helper). The choice goes before
-/// the asks nobody waits on.
+/// How long the choice of a conversation's CLI waits for its turn at the CLI, which the choice
+/// for another conversation may hold. The choice goes before the looks nobody waits on.
 const CHOICE_WAIT: Duration = Duration::from_secs(120);
 
 /// Why a CLI Studio found is not the conversation's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unfit {
-    /// Studio does not run it at all ([`cli::probe`], which Studio's own CLI passes too): its
-    /// words, which follow the CLI's path ("is 0.15.0, whose target protocol 3 Studio does not
-    /// know").
+    /// It is not the agent's CLI at all ([`cli::probe`]): its words, which follow the CLI's
+    /// path ("is 0.15.0, which speaks HTTP contract 0.15, not Studio's 0.14").
     Probe(String),
     /// It is `version`, whose wrapper Studio could not write.
     Wrapper { version: String, error: String },
@@ -317,9 +315,10 @@ impl CliChoice {
 }
 
 /// Chooses the conversation's CLI from `candidates` ([`cli::candidates`] in Studio), in their
-/// order, with Studio's own finder: the first program there that Studio runs ([`cli::probe`],
-/// remembered while its file is unchanged), whose protocols say it reads the version-1 operator
-/// configuration Studio writes, so a slow or unavailable server never decides it. The commands run one at a time with Studio's others ([`cli::take_turn`]).
+/// order: the first program there that speaks the graph's HTTP contract ([`cli::probe`],
+/// remembered while its file is unchanged), asked of the program itself, so a slow or
+/// unavailable server never decides it. One conversation's look runs at a time
+/// ([`cli::take_turn`]).
 /// With no match the wrapper runs nothing and says why, rather than pointing at a CLI the server
 /// or the home would refuse.
 pub async fn choose_cli(home: &CliHome, candidates: Vec<PathBuf>) -> CliChoice {
@@ -361,12 +360,11 @@ pub async fn choose_cli(home: &CliHome, candidates: Vec<PathBuf>) -> CliChoice {
     CliChoice::NoMatch { found }
 }
 
-/// Why a conversation has no CLI: what the graph and the home need, each CLI found with why it
-/// does not fit, and what to install.
+/// Why a conversation has no CLI: what the agent's CLI needs, each CLI found with why it does
+/// not fit, and what to install.
 fn no_cli_text(found: &[(PathBuf, Unfit)]) -> String {
     let mut text = format!(
-        "No omnigraph CLI here speaks this graph's HTTP API ({}) and reads Omnigraph's \
-         version-1 operator configuration, which Studio writes for the agent's CLI",
+        "No omnigraph CLI here speaks this graph's HTTP API ({})",
         graph_client::CONTRACT
     );
     if found.is_empty() {
@@ -388,8 +386,9 @@ fn no_cli_text(found: &[(PathBuf, Unfit)]) -> String {
         text.push_str(&each.join("; "));
     }
     text.push_str(&format!(
-        ". Install Omnigraph {} or later: `{INSTALL}`. Or set `omnigraph_cli` in Studio's \
-         settings to such a CLI.",
+        ". The agent's CLI needs Omnigraph {} or later, which also reads the operator \
+         configuration Studio writes for it. Install it: `{INSTALL}`. Or set `omnigraph_cli` in \
+         Studio's settings to such a CLI.",
         graph_store::AGENT_CLI_FIRST_RELEASE
     ));
     text
@@ -417,7 +416,7 @@ const LOOPBACK: &str = "127.0.0.1,localhost";
 /// ([`posix_script`], [`cmd_script`]), so only their syntax differs. Run, it removes every
 /// Omnigraph variable from the CLI's environment, each whose name starts with
 /// [`cli::VARIABLE_PREFIX`] in any ASCII case, as the agent's launch and
-/// Studio's own CLI do ([`cli::omnigraph_variables`]), so no token kept for another target,
+/// the probe of its CLI do ([`cli::omnigraph_variables`]), so no token kept for another target,
 /// profile, home or control-plane address the agent's environment holds reaches the
 /// conversation's CLI. Then it sets `OMNIGRAPH_HOME` to `home`, `.studio` beside it, puts
 /// [`LOOPBACK`] first in `NO_PROXY` (and `no_proxy`), and runs `cli` with the agent's arguments as they came. Refusing, it runs
@@ -672,8 +671,8 @@ mod tests {
         path
     }
 
-    /// What `version --json` reports for a CLI of `version` that speaks `contract`, reads target
-    /// protocol `target` and credential and access protocol 2, as Omnigraph 0.14.0 does.
+    /// What `version --json` reports for a CLI of `version` that speaks `contract`, with target
+    /// protocol `target` and credential and access protocol 2, as Omnigraph 0.14.0 reports them.
     #[cfg(unix)]
     fn reports(version: &str, contract: &str, target: u64) -> String {
         format!(
@@ -681,16 +680,15 @@ mod tests {
         )
     }
 
-    /// The first candidate that Studio's own finder takes (it speaks the graph's contract and
-    /// reports target, credential and access protocol 2, as Omnigraph 0.14.0 does) is chosen,
-    /// with no server behind the gateway. A build before the release (the edge builds
-    /// `0.14.0-edge+50283ce` and `0.14.0-edge+888223b`, which report protocol 1), one that
-    /// reports a target protocol Studio does not know, one that speaks another contract and one
-    /// without protocols are passed over; with none left, the wrapper runs nothing and its
-    /// refusal names each CLI found, why, and the release to install.
+    /// The first candidate that speaks the graph's contract is chosen, with no server behind the
+    /// gateway, whatever protocols it reports. One that predates `version --json`, one that
+    /// reports no contract and one that speaks another are passed over; with none left, the
+    /// wrapper runs nothing and its refusal names each CLI found, why, and the release to
+    /// install.
     #[cfg(unix)]
     #[test]
-    fn the_first_cli_studio_drives_is_chosen_without_a_server() {
+    fn the_first_cli_that_speaks_the_contract_is_chosen_without_a_server() {
+        let _probing = crate::cli::tests::probing();
         let dir = std::env::temp_dir().join(format!("studio-cli-choice-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
@@ -701,21 +699,14 @@ mod tests {
             None,
             r#"[ "$1" = --version ] && { echo "omnigraph 0.13.0"; exit 0; }"#,
         );
-        // Speaks the contract but reports no protocols.
-        let untargeted = fake(
+        // Reports no contract.
+        let uncontracted = fake(
             "omnigraph-0.14-dev",
-            Some(r#"{"version":"0.14.0-dev","http_contract":"0.14"}"#),
+            Some(r#"{"version":"0.14.0-dev","protocols":{"target":1,"credential":1}}"#),
             "",
         );
-        // Edge builds before the release report protocol 1.
+        // An edge build before the release, which reports protocol 1: protocols do not decide.
         let before = fake(
-            "omnigraph-50283ce",
-            Some(
-                r#"{"version":"0.14.0-edge+50283ce","http_contract":"0.14","protocols":{"target":1,"credential":1}}"#,
-            ),
-            "",
-        );
-        let early = fake(
             "omnigraph-888223b",
             Some(
                 r#"{"version":"0.14.0-edge+888223b","http_contract":"0.14","protocols":{"target":1,"credential":1,"access":1}}"#,
@@ -743,13 +734,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
 
-        match choose(vec![
-            old.clone(),
-            untargeted.clone(),
-            before.clone(),
-            early.clone(),
-            current.clone(),
-        ]) {
+        match choose(vec![old.clone(), uncontracted.clone(), current.clone()]) {
             CliChoice::Chosen {
                 cli,
                 version,
@@ -765,8 +750,9 @@ mod tests {
         assert_eq!(chosen(vec![other.clone(), later.clone()]), later);
         assert_eq!(
             chosen(vec![unknown_protocol.clone(), current.clone()]),
-            current
+            unknown_protocol
         );
+        assert_eq!(chosen(vec![before.clone(), current.clone()]), before);
 
         let started = std::time::Instant::now();
         assert_eq!(chosen(vec![current.clone(), hung.clone()]), current);
@@ -776,14 +762,7 @@ mod tests {
             started.elapsed()
         );
 
-        let refused = vec![
-            old.clone(),
-            untargeted.clone(),
-            before.clone(),
-            early.clone(),
-            unknown_protocol.clone(),
-            other.clone(),
-        ];
+        let refused = vec![old.clone(), uncontracted.clone(), other.clone()];
         let choice = choose(refused.clone());
         let why = choice.refusal().unwrap_or_default();
         match choice {
@@ -799,33 +778,22 @@ mod tests {
                                 "answers no `version --json` (older than Omnigraph 0.14, or not \
                                  its CLI)"
                             ),
-                            probe("is 0.14.0-dev, which reports no target protocol"),
-                            probe(
-                                "is 0.14.0-edge+50283ce, whose target protocol 1 Studio does not \
-                                 know"
-                            ),
-                            probe(
-                                "is 0.14.0-edge+888223b, whose target protocol 1 Studio does not \
-                                 know"
-                            ),
-                            probe("is 0.16.0, whose target protocol 3 Studio does not know"),
+                            probe("is 0.14.0-dev, which reports no HTTP contract"),
                             probe("is 0.15.0, which speaks HTTP contract 0.15, not Studio's 0.14"),
                         ])
                         .collect::<Vec<_>>()
                 );
                 for says in [
-                    "speaks this graph's HTTP API (0.14) and reads Omnigraph's version-1 operator \
-                     configuration",
+                    "No omnigraph CLI here speaks this graph's HTTP API (0.14)",
                     "omnigraph-0.13 answers no `version --json`",
                     &format!(
-                        "{} is 0.14.0-edge+50283ce, whose target protocol 1",
-                        before.display()
+                        "{} is 0.14.0-dev, which reports no HTTP contract",
+                        uncontracted.display()
                     ),
-                    "0.16.0, whose target protocol 3",
                     "0.15.0, which speaks HTTP contract 0.15",
                     // The agent's CLI floor, not the one for a server's targets.
                     &format!(
-                        "Install Omnigraph {} or later",
+                        "needs Omnigraph {} or later",
                         graph_store::AGENT_CLI_FIRST_RELEASE
                     ),
                     "scripts/install.sh",
@@ -833,6 +801,7 @@ mod tests {
                 ] {
                     assert!(why.contains(says), "{says}: {why}");
                 }
+                assert!(!why.contains("protocol"), "{why}");
             }
             other => panic!("{other:?}"),
         }
@@ -848,12 +817,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The agent's choice uses Studio's own finder: a CLI is probed once (`version --json`),
-    /// what it was found to be is remembered while its file is unchanged, and a later
-    /// conversation asks it nothing.
+    /// A CLI is probed once (`version --json`), what it was found to be is remembered while its
+    /// file is unchanged, and a later conversation asks it nothing.
     #[cfg(unix)]
     #[test]
     fn a_cli_is_probed_once_for_every_conversation() {
+        let _probing = crate::cli::tests::probing();
         let dir = std::env::temp_dir().join(format!("studio-cli-probed-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();

@@ -2875,7 +2875,7 @@ mod end_to_end {
 
         let candidates = match env("STUDIO_GATEWAY_E2E_CLI") {
             Some(cli) => vec![PathBuf::from(cli)],
-            None => graph_store::cli::candidates(),
+            None => crate::cli::candidates(),
         };
         let chosen = smol::block_on(cli_home::choose_cli(&home, candidates));
         assert!(

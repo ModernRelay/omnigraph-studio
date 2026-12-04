@@ -23,7 +23,7 @@
     "auto_update": true
   },
   "omnigraph_cli": null,
-  "omnigraph_cloud": "https://platform.omnigraph.dev",
+  "default_control_plane": "https://platform.omnigraph.dev",
   "agent": {
     "command": [],
     "env": {},

@@ -403,7 +403,7 @@ pub mod workspace {
     }
 
     /// Open an `omnigraph-studio://` link: a graph, a node, or a query to read. A link never
-    /// runs a query or adds a server.
+    /// runs a query or writes, and adds a graph to your list only after asking.
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
     #[action(namespace = studio)]
     pub struct OpenLink {

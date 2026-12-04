@@ -14,45 +14,50 @@ use crate::compat::{ServerFeature, ServerFeatures};
 use http_client::HttpClient;
 use studio_settings::StudioSettings;
 
-use crate::cli_tokens::{Lease, NoToken, Token, TokenSource};
+use crate::control_plane::ClusterIdentity;
+use crate::graph_list::At;
 use crate::sign_in::{
     self, End, Kept, KeychainTurn, OAuthSource, Refusal, Service, SignIn, SignInContext,
 };
+use crate::token::{Lease, NoToken, Token, TokenSource};
 
-/// Where Studio learned about a server.
+/// How Studio reaches a server and where its credential comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerSource {
-    /// A server target the Omnigraph CLI lists; its token, if any, is the CLI's to give.
-    Cli,
+    /// A server reached at its URL: one a graph in the list is on, one a source offers, or one
+    /// added by its address (spec 053). Its credential is a sign-in it offers, else a token the
+    /// person gave Studio, kept in Studio's keychain.
+    Url,
     /// `OMNIGRAPH_STUDIO_SERVER` in the environment, for development and tests; its token,
     /// `OMNIGRAPH_STUDIO_TOKEN`, lasts the run.
     Environment,
-    /// A managed cluster opened with Studio’s control-plane sign-in: from the
-    /// plane's list, from a link that names it, or again at a start by the window that had it
-    /// open (spec 021); its data token is the control plane's.
+    /// A managed cluster opened with Studio's control-plane sign-in: from the plane's list, from
+    /// the graph list, or from a link that names it (spec 021); its data token is the control
+    /// plane's.
     ControlPlane,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerEntry {
+    /// What Studio calls it: a server's host, or a cluster's name.
     pub name: String,
+    /// Its URL in canonical form (`graph_list::canonical`): a cluster's data endpoint.
     pub url: String,
     pub source: ServerSource,
-    /// Graph ids known without listing: the default graphs of the CLI targets on the server,
-    /// and ids opened before.
+    /// Graph ids known without listing: the graphs of the list on the server, the default
+    /// graphs sources name, and ids opened before.
     pub known_graphs: Vec<String>,
+    /// The managed cluster it is, as its control plane names it.
+    pub cluster: Option<ClusterIdentity>,
 }
 
 impl ServerEntry {
-    /// How what Studio saves of a graph names its server ([`crate::GraphSession::overrides_key`]):
-    /// the target's name and its address, `<name>@<address>` (a target's name holds no `@`).
-    /// The CLI gives a server target no identity that outlives its name: the owner and profile
-    /// ids `credentials status` reports belong to the name, are new after a rename, and stay
-    /// with the name when it is given to another server. A name alone would hand one server's
-    /// saved state to another that took its name; with the address, that server starts with
-    /// nothing saved, as a target renamed or moved to another address does.
-    pub fn saved_key(&self) -> String {
-        format!("{}@{}", self.name, self.url)
+    /// Where its graphs are, as their addresses name it: its cluster, else its URL.
+    pub fn at(&self) -> At {
+        match &self.cluster {
+            Some(cluster) => At::cluster(cluster).unwrap_or_else(|| At::Cluster(cluster.clone())),
+            None => At::server(&self.url).unwrap_or_else(|| At::Server(self.url.clone())),
+        }
     }
 }
 
@@ -137,8 +142,8 @@ pub enum GraphListing {
     /// server answers with the ids of the graphs it may know of and nothing about their state.
     Discovered(Vec<String>),
     /// The token may neither list nor discover graphs (`graph_list` needs a cluster policy,
-    /// and a static token is refused discovery); graph ids come from the CLI's targets or are
-    /// typed in.
+    /// and a static token is refused discovery); graph ids come from the graph list and the
+    /// sources, or are typed in.
     NotAllowed,
     Failed(String),
 }
@@ -228,7 +233,8 @@ pub struct Connection {
     /// that may pass leaves it in use while it lives ([`Self::keeps_token`]).
     token_from_source: bool,
     /// Where the token comes from each time it is asked ([`Connection::with_token_source`]): a
-    /// CLI server's is the CLI's `credentials export`. `None` for a server given its token.
+    /// cluster's control plane, or the token kept for a server in Studio's keychain (spec 053).
+    /// `None` for a server given its token.
     token_source: Option<Arc<dyn TokenSource>>,
     /// The token held was given (typed in), so the source is not asked until
     /// [`Connection::refresh_token`] or a new source ([`Connection::take_token_from`]).
@@ -289,8 +295,6 @@ pub struct Connection {
     /// The organization a sign-in to the server must be in: the one a managed target's profile
     /// names ([`TokenSource::organization`]).
     organization: Option<String>,
-    /// The managed profile `organization` was named for.
-    organization_profile: Option<String>,
     /// The sign-in service the server's 401 named, once read and checked; none again after a
     /// sign-in failed, as what it named may be what failed.
     service: Option<Service>,
@@ -513,7 +517,7 @@ impl Connection {
             {
                 "No token from the control plane".into()
             }
-            (ConnectionState::Unauthorized, Some(_)) => "No token from the CLI".into(),
+            (ConnectionState::Unauthorized, Some(_)) => "Asks for a token".into(),
             (ConnectionState::Unauthorized, None) if self.token_not_received() => {
                 "Token not received".into()
             }
@@ -564,7 +568,6 @@ impl Connection {
             standby: None,
             offers_no_sign_in: false,
             organization: None,
-            organization_profile: None,
             service: None,
             sign_in_details: None,
             oauth: None,
@@ -597,23 +600,11 @@ impl Connection {
     /// server has not said that it offers no sign-in, which is then held back as the standby
     /// ([`Self::standby`]). Notes the organization a sign-in must be in.
     fn hold_back(&mut self, source: Option<Arc<dyn TokenSource>>) -> Option<Arc<dyn TokenSource>> {
-        let profile = source.as_ref().and_then(|source| source.login_profile());
-        let login = source
+        let waits = source
             .as_ref()
             .is_some_and(|source| source.waits_for_server_sign_in());
-        // A managed login of the same profile whose organization the CLI would not say this time
-        // (a read it missed) keeps the one said before, so a sign-in held for it stays; one the
-        // CLI says names none, or another profile's, takes what it names.
-        let unread = source
-            .as_ref()
-            .is_some_and(|source| source.organization_unread());
-        self.organization = if unread && profile == self.organization_profile {
-            self.organization.take()
-        } else {
-            source.as_ref().and_then(|source| source.organization())
-        };
-        self.organization_profile = profile;
-        if login && !self.offers_no_sign_in {
+        self.organization = source.as_ref().and_then(|source| source.organization());
+        if waits && !self.offers_no_sign_in {
             self.standby = source;
             return None;
         }
@@ -638,12 +629,12 @@ impl Connection {
         self.replace_source(Some(Arc::new(Waiting)));
     }
 
-    /// Replaces where the token comes from (the CLI target changed), ending every ask of the old
-    /// one. A connection in use, or one whose connect was asking (a window waiting on it among
-    /// them), asks the new one at once; a connect under way starts again with it. With none, where
-    /// a source was held the token held is dropped (the target is anonymous now) and a connection
-    /// in use connects again; otherwise nothing changes, so a sign-in held, or a token typed for an
-    /// anonymous target, stays.
+    /// Replaces where the token comes from (a control plane's sign-in changed, or the server
+    /// said it offers no sign-in), ending every ask of the old one. A connection in use, or one
+    /// whose connect was asking (a window waiting on it among them), asks the new one at once; a
+    /// connect under way starts again with it. With none, where a source was held the token held
+    /// is dropped and a connection in use connects again; otherwise nothing changes, so a sign-in
+    /// held, or a token typed, stays.
     pub(crate) fn take_token_from(
         &mut self,
         source: Option<Arc<dyn TokenSource>>,
@@ -701,44 +692,15 @@ impl Connection {
         }
     }
 
-    /// Sends through `http` from now on, as when the CLI target's proxy or certificate authority
-    /// changed: every holder of the server's transport moves to it (the agent's gateway, and a
-    /// sign-in's requests to the server's address, a code exchange under way among them), and a
-    /// server in use is checked again through it, so one the old transport could not reach does
-    /// not wait for its next health check. A sign-in keeps going: a refresh under way finishes
-    /// and is kept, as a new sign-in read from the keychain here would race it for the refresh
-    /// token it rotates. The registry asks the token source again too, since the target
-    /// changed: the source it takes starts this connect again ([`Self::take_token_from`]).
+    /// Sends through `http` from now on, as a test that changes how the server answers does:
+    /// every holder of the server's client moves to it, and a server in use is checked again.
+    #[cfg(test)]
     pub(crate) fn replace_http(&mut self, http: Arc<dyn HttpClient>, cx: &mut Context<Self>) {
         self.client.set_http(http);
         cx.emit(ConnectionEvent::CredentialChanged);
         if self.state != ConnectionState::Idle {
             self.connect(cx);
         }
-    }
-
-    /// Stops the connection for good, as when its CLI target is gone or names a transport Studio
-    /// cannot use: the token and where it came from are dropped, every request fails with `why`
-    /// without leaving Studio, and nothing is checked again. A window showing one of its graphs
-    /// says so; opening the graph again reaches the target as the CLI lists it now.
-    pub(crate) fn retire(&mut self, why: String, cx: &mut Context<Self>) {
-        // Its client stops first, so no request goes out in between, with the token held or,
-        // once that is dropped, without one.
-        self.client.retire(why.clone());
-        self.drop_sign_in(cx);
-        self.replace_source(None);
-        self.token_given = false;
-        self.token_answered = true;
-        self.client.set_token(None);
-        self.token_from_source = false;
-        self.token_unanswered = false;
-        self._connect = None;
-        self._listing = None;
-        self._health_check = None;
-        self.state = ConnectionState::Unreachable(why);
-        cx.emit(ConnectionEvent::CredentialChanged);
-        cx.emit(ConnectionEvent::StateChanged);
-        cx.notify();
     }
 
     /// A request of one of the server's graphs (a read, a write, the agent's through its
@@ -791,8 +753,8 @@ impl Connection {
         !self.asks_token_source() || self.token_answered
     }
 
-    /// A window waits for this connection's token: its ask goes before the CLI's other work
-    /// waiting, and a connection never connected connects, which asks for it. Nothing changes
+    /// A window waits for this connection's token: its source is told to hurry, and a connection
+    /// never connected connects, which asks for it. Nothing changes
     /// once the token is ready.
     pub fn wait_for_token(&mut self, cx: &mut Context<Self>) {
         if self.token_ready() {
@@ -831,8 +793,7 @@ impl Connection {
     /// Takes the token from `source` from now on; every change of source comes through here. The
     /// old source's asks, a connect's among them, are answered for nobody, so they end: one
     /// answered later could put back a token that was dropped (the person's signed-out one among
-    /// them), and a CLI export each runs with them would hold the CLI's turn from the new
-    /// source's asks. Returns whether a connect was asking, for the caller to ask in its place.
+    /// them), and their work would hold up the new source's asks. Returns whether a connect was asking, for the caller to ask in its place.
     fn replace_source(&mut self, source: Option<Arc<dyn TokenSource>>) -> bool {
         self.token_source = source;
         self._asking = None;
@@ -1249,7 +1210,7 @@ impl Connection {
     /// Stops a connection attempt that is taking too long. A connect still waiting for its
     /// token keeps asking for it while a window waits for that token too
     /// ([`Self::wait_for_token`]), or while the token held is another source's (the one before
-    /// a change to the CLI target): the window's first reads go once it answers, the answer
+    /// a change of source): the window's first reads go once it answers, the answer
     /// replaces the old token, and the connect stops there ([`Self::token_answered`]). Dropped,
     /// the ask would leave the window waiting for a token nothing asks for, empty until it is
     /// hidden and shown again, and the old source's token in the client, where the agent's
@@ -1412,20 +1373,14 @@ impl Connection {
         }
     }
 
-    /// The CLI profile whose managed data token this server's token is, when it is one
-    /// ([`TokenSource::login_profile`]).
-    pub fn login_profile(&self) -> Option<String> {
-        self.token_source.as_ref()?.login_profile()
-    }
-
     /// Whether the token held was given to Studio (typed in), so it lasts until Studio quits or
     /// asks the source again (spec 029).
     pub fn token_given(&self) -> bool {
         self.token_given
     }
 
-    /// Whether the server's token comes from a source Studio asks (the CLI's `credentials
-    /// export`, a control plane): a CLI target added anonymous has none.
+    /// Whether the server's token comes from a source Studio asks: a control plane, or the token
+    /// Studio keeps for the server; the development server has none.
     pub fn has_token_source(&self) -> bool {
         self.token_source.is_some()
     }
@@ -1545,7 +1500,7 @@ impl Connection {
             self.client.transport(),
             context.elsewhere.clone(),
         );
-        let target = self.server.name.clone();
+        let target = self.server.url.clone();
         let organization = self.organization.clone();
         self.signing_in = Some(SigningIn::new(cx.spawn(async move |this, cx| {
             let found = cx
@@ -1645,7 +1600,7 @@ impl Connection {
         };
         cx.emit(ConnectionEvent::StateChanged);
         cx.notify();
-        let target = self.server.name.clone();
+        let target = self.server.url.clone();
         self.signing_in = Some(SigningIn::new(cx.spawn(async move |this, cx| {
             let signed_in = browser.tokens.await;
             // Finishing from here, not to be cancelled: the sign-in this one replaces (another
@@ -2058,10 +2013,10 @@ impl Connection {
         drop(source.end(End::Replaced, None));
     }
 
-    /// Whether `source`'s keychain item is the target's under its name now: one made under a
-    /// name the target has since lost is that name's ([`Self::rename`]).
+    /// Whether `source`'s keychain item is this server's: one per server origin (spec 053, One
+    /// identity per server).
     fn names(&self, source: &OAuthSource) -> bool {
-        source.key() == source.service_key(&self.server.name)
+        source.key() == source.service_key(&self.server.url)
     }
 
     /// Ends `source` for `how` in its item's keychain turn ([`OAuthSource::end`]), and says what
@@ -2103,37 +2058,6 @@ impl Connection {
         .detach();
     }
 
-    /// Renames the target, as the CLI's configuration did. The keychain item is the target's
-    /// (spec 016, Custody), so to a sign-in the old target is gone and a new one is at the same
-    /// address: a sign-in held or under way is dropped as for a target the CLI no longer lists,
-    /// what it leaves kept under the old name, and the server's answer offers a sign-in under
-    /// the new one, which reads that name's item.
-    pub(crate) fn rename(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.server.name == name {
-            return;
-        }
-        let held = self.oauth.is_some();
-        let signs_in = held || self.signing_in.is_some() || self.sign_in != SignIn::NotOffered;
-        // Dropped under the old name, so what it leaves is that name's.
-        if signs_in {
-            self.drop_sign_in(cx);
-        }
-        self.server.name = name;
-        self.left = Kept::Nothing;
-        if held {
-            let was_ready = self.token_ready();
-            self.replace_source(None);
-            if !was_ready {
-                cx.emit(ConnectionEvent::TokenReady);
-            }
-        }
-        if signs_in && self.token_source.is_none() {
-            self.replace_token(None, cx);
-        }
-        cx.emit(ConnectionEvent::StateChanged);
-        cx.notify();
-    }
-
     /// Takes the token from `source`, a sign-in just made or kept, and connects with it.
     fn use_sign_in(&mut self, source: OAuthSource, cx: &mut Context<Self>) {
         self.left = Kept::Nothing;
@@ -2147,10 +2071,9 @@ impl Connection {
         self.connect(cx);
     }
 
-    /// Forgets the sign-in: the CLI's credential for the target replaces it, the connection is
-    /// retired, or the target renamed ([`Self::rename`]). The keychain keeps what it holds, for
-    /// the target under that name made anonymous again, and an item it kept but would not delete
-    /// stays said while the name stands; a sign-in whose token the keychain does not hold is
+    /// Forgets the sign-in: another credential for the server replaces it, or the connection is
+    /// let go. The keychain keeps what it holds, for the server's next sign-in, and an item it
+    /// kept but would not delete stays said; a sign-in whose token the keychain does not hold is
     /// revoked, since nothing else would hold it ([`End::Dropped`]). One finishing is kept, then
     /// dropped so.
     fn drop_sign_in(&mut self, cx: &mut Context<Self>) {
@@ -2521,60 +2444,6 @@ mod tests {
     use gpui::{AppContext as _, Entity, TestAppContext};
     use http_client::{AsyncBody, FakeHttpClient, Response};
 
-    /// A managed login whose profile's organization the CLI would not say this time keeps the
-    /// one it said before, so a sign-in held for it stays; one the CLI says names none, another
-    /// organization or another profile takes what it names, and a target with no source names
-    /// none. Before, a read the CLI missed took the organization away, and with it the sign-in.
-    #[gpui::test]
-    fn a_login_that_does_not_say_its_organization_keeps_the_one_before(cx: &mut TestAppContext) {
-        /// A login of a profile, in an organization or none, or `Err` when the CLI would not say.
-        struct Login(&'static str, Result<Option<&'static str>, ()>);
-        impl TokenSource for Login {
-            fn token(&self, _: Arc<AtomicBool>) -> BoxFuture<'static, Result<Token, NoToken>> {
-                futures::future::pending().boxed()
-            }
-
-            fn login_profile(&self) -> Option<String> {
-                Some(self.0.into())
-            }
-
-            fn organization(&self) -> Option<String> {
-                self.1.ok().flatten().map(str::to_owned)
-            }
-
-            fn organization_unread(&self) -> bool {
-                self.1.is_err()
-            }
-        }
-        let server = ServerEntry {
-            name: "work".into(),
-            url: "https://cluster.example.com".into(),
-            source: ServerSource::Cli,
-            known_graphs: Vec::new(),
-        };
-        let http = FakeHttpClient::with_404_response();
-        let connection = cx.new(|_| Connection::new(server, None, http).unwrap());
-        let take = |login: Option<Login>, cx: &mut TestAppContext| {
-            let source = login.map(|login| Arc::new(login) as Arc<dyn TokenSource>);
-            connection.update(cx, |c, cx| {
-                c.take_token_from(source, cx);
-                c.organization.clone()
-            })
-        };
-        let org = |name| Ok(Some(name));
-        let work = |cx: &mut TestAppContext| take(Some(Login("work", org("org_1"))), cx);
-        assert_eq!(work(cx).as_deref(), Some("org_1"));
-        let missed = take(Some(Login("work", Err(()))), cx);
-        assert_eq!(missed.as_deref(), Some("org_1"), "kept");
-        assert_eq!(take(Some(Login("work", Ok(None))), cx), None, "names none");
-        work(cx);
-        let other = take(Some(Login("personal", Err(()))), cx);
-        assert_eq!(other, None, "another profile");
-        let moved = take(Some(Login("work", org("org_2"))), cx);
-        assert_eq!(moved.as_deref(), Some("org_2"));
-        assert_eq!(take(None, cx), None, "no source");
-    }
-
     /// The state a connection reaches to a server whose answers carry `contract`.
     fn connect_to(contract: &'static str, cx: &mut TestAppContext) -> ConnectionState {
         connect_to_health(
@@ -2609,6 +2478,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -2656,6 +2526,7 @@ mod tests {
                 name: "dev".into(),
                 url: "http://127.0.0.1:8787".into(),
                 source: ServerSource::Environment,
+                cluster: None,
                 known_graphs: Vec::new(),
             };
             let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -2686,6 +2557,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: vec!["knowlege".into()],
         };
         let http = FakeHttpClient::with_404_response();
@@ -2842,7 +2714,8 @@ mod tests {
         let server = ServerEntry {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let source: Arc<dyn TokenSource> = source;
@@ -2884,7 +2757,8 @@ mod tests {
         let server = ServerEntry {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, None, http).unwrap());
@@ -2954,7 +2828,8 @@ mod tests {
         let server = ServerEntry {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -3001,7 +2876,8 @@ mod tests {
         let server = ServerEntry {
             name: "cloud".into(),
             url: "https://cluster.test".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, None, http).unwrap());
@@ -3061,7 +2937,8 @@ mod tests {
         let server = ServerEntry {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -3136,6 +3013,7 @@ mod tests {
                 name: "dev".into(),
                 url: "http://127.0.0.1:8787".into(),
                 source: ServerSource::Environment,
+                cluster: None,
                 known_graphs: Vec::new(),
             };
             let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -3192,6 +3070,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -3228,6 +3107,7 @@ mod tests {
                 name: "dev".into(),
                 url: "http://127.0.0.1:8787".into(),
                 source: ServerSource::Environment,
+                cluster: None,
                 known_graphs: Vec::new(),
             };
             let http = FakeHttpClient::create(|_| async {
@@ -3279,6 +3159,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -3359,7 +3240,8 @@ mod tests {
         let server = ServerEntry {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -3423,7 +3305,8 @@ mod tests {
         let server = ServerEntry {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -3559,7 +3442,8 @@ mod tests {
         let server = ServerEntry {
             name: "managed".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let held: Arc<dyn TokenSource> = source.clone();
@@ -3731,7 +3615,8 @@ mod tests {
         let server = ServerEntry {
             name: "signed".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let held: Arc<dyn TokenSource> = source.clone();
@@ -3817,7 +3702,8 @@ mod tests {
         let server = ServerEntry {
             name: "signed".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let held: Arc<dyn TokenSource> = source.clone();
@@ -3946,7 +3832,8 @@ mod tests {
         let server = ServerEntry {
             name: "signed".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let held: Arc<dyn TokenSource> = source;
@@ -4486,7 +4373,8 @@ mod tests {
         let server = ServerEntry {
             name: "typed".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("typed".into()), http).unwrap());
@@ -4943,7 +4831,8 @@ mod tests {
         let server = ServerEntry {
             name: "signed".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let held: Arc<dyn TokenSource> = source.clone();
@@ -5307,7 +5196,8 @@ mod tests {
         let server = ServerEntry {
             name: "signed".into(),
             url: "http://127.0.0.1:8787".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let held: Arc<dyn TokenSource> = source.clone();

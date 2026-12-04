@@ -436,7 +436,7 @@ mod tests {
                 "studio.show_performance",
                 "studio.auto_update",
                 "omnigraph_cli",
-                "omnigraph_cloud",
+                "default_control_plane",
                 "agent.command",
                 "agent.ask_before_writes",
                 "agent.outside_agents",
@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(cli.kind, FieldKind::Text { nullable: true });
         assert_eq!(
             cli.section, "Connection",
-            "Studio's CLI and the agent's alike"
+            "the agent's CLI, beside the servers it reaches"
         );
     }
 

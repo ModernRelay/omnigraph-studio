@@ -1882,14 +1882,14 @@ fn without_variables(
 }
 
 /// Omnigraph's variables among `names`, every `OMNIGRAPH_*` one in any ASCII case
-/// ([`graph_store::cli::omnigraph_variables`], the one rule Studio's own CLI follows too),
-/// except those the agent's own settings set.
+/// ([`crate::cli::omnigraph_variables`], the one rule the probe of the agent's CLI follows
+/// too), except those the agent's own settings set.
 fn credential_variables(
     names: impl Iterator<Item = std::ffi::OsString>,
     configured: &std::collections::BTreeMap<String, String>,
 ) -> Vec<String> {
     let kept: Vec<&str> = configured.keys().map(String::as_str).collect();
-    graph_store::cli::omnigraph_variables(names, &kept)
+    crate::cli::omnigraph_variables(names, &kept)
 }
 
 #[cfg(test)]
@@ -2063,7 +2063,7 @@ mod credential_tests {
         );
 
         // Windows reads a variable by its name in any case, and settings set it in any case;
-        // names are matched so on every system, as Studio's own CLI matches them.
+        // names are matched so on every system, as the probe of the agent's CLI matches them.
         let names = [
             "omnigraph_profile",
             "Omnigraph_Token_Work",

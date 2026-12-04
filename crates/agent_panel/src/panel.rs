@@ -1413,14 +1413,12 @@ impl AgentPanel {
             }
         }));
         if let Some(home) = cli_home.clone() {
-            // Where Studio looks for its own CLI, the one the settings name first
-            // (`omnigraph_cli`), so the agent and Studio take the same CLI.
-            let configured = graph_store::cli::configured();
+            // The CLI the settings name (`omnigraph_cli`) is looked at first.
+            let configured = crate::cli::configured();
             tasks.push(cx.spawn(async move |this, cx| {
                 let (chosen, passed_over) = cx
                     .background_spawn(async move {
-                        let chosen =
-                            cli_home::choose_cli(&home, graph_store::cli::candidates()).await;
+                        let chosen = cli_home::choose_cli(&home, crate::cli::candidates()).await;
                         let passed_over = configured.filter(|configured| match &chosen {
                             cli_home::CliChoice::Chosen { cli, .. } => {
                                 std::fs::canonicalize(configured).ok()
@@ -2557,8 +2555,7 @@ impl AgentPanel {
                     self.say(
                         format!(
                             "`omnigraph_cli` ({}) does not speak this graph's HTTP API \
-                             ({contract}) with Omnigraph's version-1 operator configuration, so \
-                             the agent uses {} ({version}).",
+                             ({contract}), so the agent uses {} ({version}).",
                             configured.display(),
                             cli.display(),
                         ),

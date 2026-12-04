@@ -5,7 +5,7 @@
 //! cluster say is in `organizations`, which the Cloud settings pages show too.
 
 use gpui::{AnyElement, Context, Entity, EntityId};
-use graph_store::cli_config::ManagedTarget;
+use graph_store::operator_file::ManagedTarget;
 use graph_store::sign_in::SignIn;
 use graph_store::{ControlPlane, Listing, Organizations};
 use studio_ui::ds::Tipped as _;
@@ -41,7 +41,7 @@ pub(super) fn nav_places(planes: &[Entity<ControlPlane>], cx: &App) -> Vec<Place
 }
 
 /// The clusters of `organization` on `plane` the keyboard reaches in its pane: those that open
-/// from the control plane, and those a CLI target names, which choose that server.
+/// from the control plane, an operator file's managed target naming one or not.
 pub(super) fn pane_places(
     plane: &Entity<ControlPlane>,
     organization: &str,
@@ -55,10 +55,7 @@ pub(super) fn pane_places(
             .clusters
             .iter()
             .filter(|cluster| !is_purged(cluster))
-            .filter(|cluster| {
-                let row = cluster_row(cluster, managed);
-                row.opens || row.target.is_some()
-            })
+            .filter(|cluster| cluster_row(cluster, managed).opens)
             .map(|cluster| Place::Cluster(id, organization.to_owned(), cluster.cluster_id.clone()))
             .collect(),
         _ => Vec::new(),
@@ -331,12 +328,6 @@ impl OpenGraphModal {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_cluster(&plane, &organization, &cluster, window, cx)
                                 }));
-                        } else if let Some(target) = shown.target.clone() {
-                            item = item
-                                .toggle_state(cursor == Some(&place))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_target(&target, window, cx)
-                                }));
                         }
                         rows.push(if shown.dimmed {
                             div()
@@ -359,8 +350,10 @@ impl OpenGraphModal {
                                         .gap(px(space::MD))
                                         .child(ds::text::body(target.name.clone()))
                                         .child(
-                                            ds::text::meta(format!("CLI target, not in {name}"))
-                                                .truncate(),
+                                            ds::text::meta(format!(
+                                                "Operator file target, not in {name}"
+                                            ))
+                                            .truncate(),
                                         ),
                                 )
                                 .into_any_element(),

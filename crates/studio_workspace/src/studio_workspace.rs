@@ -64,6 +64,7 @@ pub use open_failure::open_failure;
 use pane::{Member, Pane, PaneId, Place, SplitAxis, SplitDirection, Step, Tab};
 pub use panels::PanelPosition;
 use panels::{Dock, PanelEntry};
+pub use persistence::workspace_file;
 pub use persistence::{
     SavedGraph, SavedItem, SavedPane, SavedSession, SavedWindow, SavedWorkspace,
     keep_saved_windows, load_windows, saved_window_bounds,
@@ -712,8 +713,8 @@ impl Workspace {
                 this.update(cx, |this, cx| this.save_bounds(cx)).ok();
             }));
         });
-        // So is each notice about the servers: the CLI's targets that cannot be listed or used
-        // (servers read before stand meanwhile), the environment's server not added.
+        // So is each notice about the servers: a graph list this Studio does not read, the
+        // environment's server not added.
         let registry = ConnectionRegistry::try_global(cx);
         let registry_subscription = registry.as_ref().map(|registry| {
             cx.observe(registry, |this, registry, cx| {
@@ -982,27 +983,18 @@ impl Workspace {
         }
     }
 
-    /// The open graphs as Studio reopens them at its next start: each by its server's name and
-    /// address, and a managed cluster's by what its control plane names it too.
+    /// The open graphs as Studio reopens them at its next start: each by its address and branch.
     pub fn session_snapshot(&self, cx: &App) -> SavedSession {
         let open = self.open_graphs();
         let shown = open.iter().position(|(_, shown)| *shown).unwrap_or(0);
-        let registry = graph_store::ConnectionRegistry::try_global(cx);
         SavedSession {
             graphs: open
                 .iter()
                 .map(|(session, _)| {
                     let session = session.read(cx);
-                    let server = &session.connection.read(cx).server;
                     SavedGraph {
-                        target: server.name.clone(),
-                        url: server.url.clone(),
-                        graph: session.graph_id.clone(),
+                        address: session.address.clone(),
                         branch: session.branch.clone(),
-                        plane_owned: server.source == graph_store::ServerSource::ControlPlane,
-                        cluster: registry.as_ref().and_then(|registry| {
-                            registry.read(cx).cluster_identity(&session.connection, cx)
-                        }),
                     }
                 })
                 .collect(),
@@ -3049,8 +3041,8 @@ impl Workspace {
     ) {
         let notices = registry.read(cx).notices().to_vec();
         for notice in &notices {
-            // A server Studio could not take from the CLI's configuration stops no work: it is
-            // said once and goes by itself, where a refused connection says so in place.
+            // A notice about the servers stops no work: it is said once and goes by itself, where
+            // a refused connection says so in place.
             if !self.server_notices.contains(notice) {
                 self.show_toast(ToastKind::Info, notice.clone(), cx);
             }
@@ -4154,7 +4146,8 @@ impl Workspace {
                     .unwrap_or(&tooltip)
                     .to_owned();
                 let content = studio_ui::ds::tooltip(url.clone()).meta(rest);
-                match ControlPlane::card(&plane, organization.clone(), cluster_id.clone(), cx) {
+                match ControlPlane::card(&plane, Some(organization.clone()), cluster_id.clone(), cx)
+                {
                     Some(card) => content
                         .detail(move |cx| {
                             v_flex()
@@ -5636,9 +5629,9 @@ fn address_of(session: &Entity<GraphSession>, cx: &App) -> (String, String) {
     (url, session.graph_id.clone())
 }
 
-/// The key a graph's tabs and drafts are saved under: the graph's one key, its CLI target's
-/// name and address and its id (`GraphSession::overrides_key`), as the saved windows name the
-/// graph and its settings, saved queries and conversations are filed (spec 002).
+/// The key a graph's tabs and drafts are saved under: the graph's one key, its address's
+/// (`GraphSession::overrides_key`), as its settings, saved queries and conversations are filed
+/// (spec 053).
 fn saved_key_of(session: &Entity<GraphSession>, cx: &App) -> String {
     session.read(cx).overrides_key()
 }
@@ -6895,6 +6888,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -7118,6 +7112,7 @@ mod tests {
             name: "until-labs".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -7230,6 +7225,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -7282,6 +7278,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -7428,6 +7425,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection =
@@ -8466,6 +8464,7 @@ mod tests {
             name: "test".into(),
             url: url.into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -8660,6 +8659,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         // One server under two names, each its own connection: one the registry replaced,

@@ -2,7 +2,7 @@
 //! use on a connection (specs 003 and 052).
 //!
 //! This module is the one owner of the supported range: the floor, the releases CI proves
-//! ([`TESTED`]), the CLI's first releases, and the table of features ([`FEATURES`]). Prose that
+//! ([`TESTED`]), the agent's CLI's first release, and the table of features ([`FEATURES`]). Prose that
 //! states any of it (`AGENTS.md`, the docs, the release notes, the constitution) is checked
 //! against it by `script/check-compat-docs.py`, and CI's rows and the live test's by tests
 //! below and in `tests/live_compat.rs`. Nothing else types a release number as a claim.
@@ -37,18 +37,10 @@ pub const FLOOR: &str = "0.14.0";
 /// taken on the strength of the contract and the table, and reported as untested.
 pub const TESTED: &[&str] = &["0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1"];
 
-/// The first CLI release Studio drives for a server's targets (`omnigraph version --json`
-/// reports the protocols in [`CLI_PROTOCOLS`]).
-pub const CLI_FIRST_RELEASE: &str = "0.14.0";
-
 /// The first CLI release the agent panel drives: 0.14.0's CLI does not read the version-1
 /// operator configuration Studio writes for the agent's CLI (found by the compatibility job,
 /// 2026-12-02).
 pub const AGENT_CLI_FIRST_RELEASE: &str = "0.15.0";
-
-/// The protocols a CLI's `version --json` reports, with the one number of each Studio drives.
-/// Exact equality today; a set of numbers is stage 2.
-pub const CLI_PROTOCOLS: &[(&str, u64)] = &[("target", 2), ("credential", 2), ("access", 2)];
 
 /// A server feature Studio uses where the server serves it, and does without otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -621,11 +613,10 @@ mod tests {
         assert!(TESTED.windows(2).all(|w| version(w[0]) < version(w[1])));
     }
 
-    /// The agent's CLI is the same as or newer than the CLI Studio drives for targets.
+    /// The agent's CLI is a supported release.
     #[test]
-    fn the_agent_cli_is_no_older_than_the_targets_cli() {
-        assert!(version(AGENT_CLI_FIRST_RELEASE) >= version(CLI_FIRST_RELEASE));
-        assert!(version(CLI_FIRST_RELEASE) >= oldest());
+    fn the_agent_cli_is_a_supported_release() {
+        assert!(version(AGENT_CLI_FIRST_RELEASE) >= oldest());
     }
 
     fn features(version: &str) -> ServerFeatures {

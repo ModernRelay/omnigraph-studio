@@ -2,8 +2,8 @@
 //! the keychain that keeps a refresh token, and the token source that refreshes from it.
 //!
 //! A connection signs in only to a server whose 401 offers it (`resource_metadata`) and for which
-//! it holds no other credential: a CLI target with `auth: anonymous`, or a managed one, whose CLI
-//! login is held back until the server's 401 says it offers no sign-in, and is then used instead.
+//! it holds no other credential: a token Studio keeps for the server is held back until the
+//! server's 401 says it offers no sign-in, and is then used instead (spec 053, Credentials).
 //! The browser opens only when the person chooses Sign in; a kept sign-in is refreshed without
 //! asking.
 
@@ -24,7 +24,7 @@ use oauth_client::{
     TokenError, Tokens,
 };
 
-use crate::cli_tokens::{Lease, NoToken, Token, TokenSource};
+use crate::token::{Lease, NoToken, Token, TokenSource};
 
 /// The URL of Studio's Client ID Metadata Document, served by omnigraph.dev (spec 016, Client
 /// identity). It is Studio's client ID at every sign-in service that takes metadata documents:
@@ -403,8 +403,9 @@ impl Service {
         }
     }
 
-    /// The keychain item of the sign-in to this service for the CLI target `target`: one per
-    /// target, issuer and resource (spec 016, Custody).
+    /// The keychain item of the sign-in to this service for the server at `target`, its URL in
+    /// canonical form: one per server, issuer and resource (spec 016, Custody; spec 053, one
+    /// identity per server).
     pub(crate) fn key(&self, target: &str) -> String {
         format!(
             "omnigraph-studio-oauth:{target}#{}#{}",
@@ -482,8 +483,8 @@ pub(crate) enum End {
     /// Another sign-in for the target replaces it: the item is left to that one, and the
     /// refresh token revoked.
     Replaced,
-    /// The connection no longer takes its token from it (the CLI's credential, a retired
-    /// connection, a renamed target, the service ending it): the item stays, given a token a refresh rotated
+    /// The connection no longer takes its token from it (another credential, the connection let
+    /// go, the service ending it): the item stays, given a token a refresh rotated
     /// meanwhile (forgotten if the keychain will not take it, or if the refresh found it spent),
     /// and the refresh token is revoked unless the keychain keeps it for the next launch.
     Dropped,
@@ -1313,7 +1314,7 @@ mod tests {
     const ISSUER: &str = "https://id.test";
     const CLIENT: &str = "https://studio.test/client.json";
 
-    /// The keychain key of a sign-in to the fake service for the target `target`.
+    /// The keychain key of a sign-in to the fake service for the server at `target`.
     fn key(target: &str) -> String {
         format!("omnigraph-studio-oauth:{target}#{ISSUER}#{RESOURCE}")
     }
@@ -1419,7 +1420,7 @@ mod tests {
             .items
             .lock()
             .unwrap()
-            .insert(key("work"), ("user_1".into(), b"kept".to_vec()));
+            .insert(key(SERVER), ("user_1".into(), b"kept".to_vec()));
         keychain
     }
 
@@ -1708,7 +1709,8 @@ mod tests {
         let server = ServerEntry {
             name: "work".into(),
             url: SERVER.into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let http = fake(served.clone());
@@ -1848,7 +1850,7 @@ mod tests {
             }
         );
         assert_eq!(kept(&connection, cx), Kept::This);
-        let key = key("work");
+        let key = key(SERVER);
         assert_eq!(
             keychain.items.lock().unwrap()[&key],
             ("user_1".to_owned(), b"r1".to_vec())
@@ -2036,7 +2038,7 @@ mod tests {
         let served = Arc::new(Mutex::new(Served::default()));
         served.lock().unwrap().refresh.insert("kept".into());
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -2139,7 +2141,7 @@ mod tests {
         let served = Arc::new(Mutex::new(Served::default()));
         served.lock().unwrap().refresh.insert("kept".into());
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -2378,7 +2380,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        for rename in [false, true] {
+        {
             let served = Arc::new(Mutex::new(Served::default()));
             let keychain = kept_at_launch(&served);
             let connection = connection(&served, keychain, cx);
@@ -2398,13 +2400,7 @@ mod tests {
             served.lock().unwrap().hold_token = true;
             connection.update(cx, |c, cx| c.request_refused(cx));
             until(cx, "the refresh the 401 asked for", |_| refreshes() == 2);
-            connection.update(cx, |c, cx| {
-                if rename {
-                    c.rename("renamed".into(), cx);
-                } else {
-                    c.sign_out(cx);
-                }
-            });
+            connection.update(cx, |c, cx| c.sign_out(cx));
             until(cx, "a sign-in offered", |cx| {
                 matches!(sign_in_state(&connection, cx).1, SignIn::Offered { .. })
             });
@@ -2476,135 +2472,6 @@ mod tests {
                 .count()
                 == 3
         });
-    }
-
-    /// A target the CLI renames is, to its sign-in, the old target gone and a new one at the same
-    /// address, as its keychain item is the target's: the sign-in held is dropped, its item kept
-    /// under the old name and its token not revoked, and the server offers a sign-in under the
-    /// new name, whose item is kept under it. Before, the sign-in held went on under the new name
-    /// while its refreshes wrote under the old one, which the next launch, reading the new name,
-    /// did not read.
-    #[gpui::test]
-    async fn a_renamed_target_is_signed_in_to_under_its_new_name(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let served = Arc::new(Mutex::new(Served::default()));
-        let keychain = kept_at_launch(&served);
-        let held = |target: &str| {
-            keychain
-                .items
-                .lock()
-                .unwrap()
-                .get(&key(target))
-                .map(|(_, secret)| String::from_utf8(secret.clone()).unwrap())
-        };
-        let connection = connection(&served, keychain.clone(), cx);
-        connection.update(cx, |c, cx| c.connect(cx));
-        until(cx, "the kept sign-in", |cx| {
-            sign_in_state(&connection, cx).0 == ConnectionState::Ready
-        });
-        assert_eq!(held("work").as_deref(), Some("r1"), "rotated at launch");
-        // A refresh in flight across the rename, so the old sign-in's ending, a drop that waits
-        // for it, reports only after the new name's offer.
-        {
-            let mut served = served.lock().unwrap();
-            served.hold_token = true;
-            served.admits_nobody = true;
-        }
-        let refreshes = || {
-            served
-                .lock()
-                .unwrap()
-                .log
-                .iter()
-                .filter(|l| l.starts_with("token refresh_token"))
-                .count()
-        };
-        let before = refreshes();
-        connection.update(cx, |c, cx| c.connect(cx));
-        until(cx, "a refresh in flight", |_| refreshes() > before);
-        served.lock().unwrap().admits_nobody = false;
-
-        connection.update(cx, |c, cx| c.rename("job".into(), cx));
-        until(cx, "a sign-in offered under the new name", |cx| {
-            matches!(
-                sign_in_state(&connection, cx).1,
-                SignIn::Offered { why: None, .. }
-            )
-        });
-        assert!(!connection.read_with(cx, |c, _| c.holds_sign_in()));
-        served.lock().unwrap().hold_token = false;
-        until(
-            cx,
-            "the old sign-in's rotation kept under the old name",
-            |_| held("work").as_deref() == Some("r2"),
-        );
-        never(cx, "the old name's item said under the new name", |cx| {
-            kept(&connection, cx) != Kept::Nothing
-        });
-        assert!(!logged(&served, "revoke r2"), "kept, so not revoked");
-
-        connection.update(cx, |c, cx| c.sign_in(cx));
-        let browser = approve(&served, &cx.opened_url().unwrap());
-        until(cx, "signed in under the new name", |cx| {
-            let (state, sign_in, _) = sign_in_state(&connection, cx);
-            state == ConnectionState::Ready && matches!(sign_in, SignIn::SignedIn { .. })
-        });
-        browser.join().unwrap();
-        assert_eq!(held("job").as_deref(), Some("r3"));
-        assert_eq!(kept(&connection, cx), Kept::This);
-        assert_eq!(held("work").as_deref(), Some("r2"));
-    }
-
-    /// A rename while a sign-in as someone else finishes, the one held ended as replaced (its
-    /// token revoked) when the finishing one took its turn: the finishing one is kept, under the
-    /// name it began with, then dropped as that name's; meanwhile the connection reads as signing
-    /// in, not as asking for a token; and once it is kept, a sign-in is offered under the new
-    /// name.
-    #[gpui::test]
-    async fn a_rename_while_a_sign_in_finishes_offers_one_under_the_new_name(
-        cx: &mut TestAppContext,
-    ) {
-        cx.executor().allow_parking();
-        let served = Arc::new(Mutex::new(Served::default()));
-        let keychain = kept_at_launch(&served);
-        let connection = connection(&served, keychain.clone(), cx);
-        connection.update(cx, |c, cx| c.connect(cx));
-        until(cx, "the kept sign-in", |cx| {
-            sign_in_state(&connection, cx).0 == ConnectionState::Ready
-        });
-        let release = sign_in_with_its_write_held(&served, &keychain, &connection, cx);
-        connection.update(cx, |c, cx| c.rename("job".into(), cx));
-        until(cx, "the held sign-in, replaced, revoked", |_| {
-            logged(&served, "revoke r1")
-        });
-        assert_eq!(
-            connection.read_with(cx, |c, _| c.label()),
-            "Signing in…",
-            "kept before anything is offered"
-        );
-        release.send(()).unwrap();
-        until(cx, "a sign-in offered under the new name", |cx| {
-            matches!(
-                sign_in_state(&connection, cx).1,
-                SignIn::Offered { why: None, .. }
-            )
-        });
-        let held = |target: &str| {
-            keychain
-                .items
-                .lock()
-                .unwrap()
-                .get(&key(target))
-                .map(|(_, secret)| String::from_utf8(secret.clone()).unwrap())
-        };
-        assert_eq!(
-            held("work").as_deref(),
-            Some("r2"),
-            "kept under the name it began with"
-        );
-        assert_eq!(held("job"), None);
-        assert_eq!(kept(&connection, cx), Kept::Nothing);
-        assert!(!logged(&served, "revoke r2"));
     }
 
     /// While a sign-in as someone else finishes, the one it replaces has ended and answers so;
@@ -2685,7 +2552,7 @@ mod tests {
                 && kept(&connection, cx) == Kept::This
         });
         assert_eq!(
-            keychain.items.lock().unwrap()[&key("work")].1,
+            keychain.items.lock().unwrap()[&key(SERVER)].1,
             b"r2".to_vec()
         );
     }
@@ -2703,7 +2570,7 @@ mod tests {
             .items
             .lock()
             .unwrap()
-            .insert(key("work"), ("user_9".into(), b"earlier".to_vec()));
+            .insert(key(SERVER), ("user_9".into(), b"earlier".to_vec()));
         keychain.refuses_writes.store(true, Ordering::SeqCst);
         keychain.refuses_deletes.store(true, Ordering::SeqCst);
         let connection = connection(&served, keychain.clone(), cx);
@@ -2733,7 +2600,7 @@ mod tests {
         served.lock().unwrap().admits_nobody = true;
         connection.update(cx, |c, cx| c.connect(cx));
         until(cx, "the rotation kept", |_| {
-            keychain.items.lock().unwrap()[&key("work")].1 == b"r2".to_vec()
+            keychain.items.lock().unwrap()[&key(SERVER)].1 == b"r2".to_vec()
         });
         until(cx, "the earlier token revoked", |_| {
             logged(&served, "revoke earlier")
@@ -2753,7 +2620,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        for retired in [true, false] {
+        {
             let served = Arc::new(Mutex::new(Served::default()));
             let keychain = Arc::new(MemoryKeychain::default());
             // An earlier item the keychain will not let go of at launch: said as left.
@@ -2761,7 +2628,7 @@ mod tests {
                 .items
                 .lock()
                 .unwrap()
-                .insert(key("work"), ("user_9".into(), b"earlier".to_vec()));
+                .insert(key(SERVER), ("user_9".into(), b"earlier".to_vec()));
             keychain.refuses_deletes.store(true, Ordering::SeqCst);
             let context = context(&served, keychain.clone());
             let connection = connection_in(&served, context.clone(), cx);
@@ -2774,12 +2641,7 @@ mod tests {
             });
             keychain.refuses_deletes.store(false, Ordering::SeqCst);
             let release = sign_in_with_its_write_held(&served, &keychain, &connection, cx);
-            // Retired, then released, as the registry does; or released alone, as at quitting.
-            if retired {
-                connection.update(cx, |c, cx| {
-                    c.retire("The CLI no longer lists it".into(), cx)
-                });
-            }
+            // Released, as at quitting.
             let released = connection.downgrade();
             drop(connection);
             cx.update(|_| {});
@@ -2790,7 +2652,7 @@ mod tests {
                 logged(&served, "revoke earlier")
             });
             assert_eq!(
-                keychain.items.lock().unwrap()[&key("work")].1,
+                keychain.items.lock().unwrap()[&key(SERVER)].1,
                 b"r1".to_vec()
             );
             // A connection to the target later reads the item in its turn, and signs in with it.
@@ -2802,7 +2664,7 @@ mod tests {
             });
             assert!(
                 !logged(&served, "revoke r1"),
-                "kept for the target's return, so not revoked (retired: {retired})"
+                "kept for the server's return, so not revoked"
             );
         }
     }
@@ -2836,10 +2698,7 @@ mod tests {
         });
         browser.join().unwrap();
         connection.update(cx, |c, cx| c.sign_out(cx));
-        // As the registry does: retired, then released.
-        connection.update(cx, |c, cx| {
-            c.retire("The CLI no longer lists it".into(), cx)
-        });
+        // Released, as at quitting.
         let released = connection.downgrade();
         drop(connection);
         cx.update(|_| {});
@@ -2849,7 +2708,7 @@ mod tests {
         *keychain.delete_gate.lock().unwrap() = Some(delete_gate.shared());
         release_write.send(()).unwrap();
         until(cx, "the new sign-in written", |_| {
-            keychain.items.lock().unwrap()[&key("work")].1 == b"r2".to_vec()
+            keychain.items.lock().unwrap()[&key(SERVER)].1 == b"r2".to_vec()
         });
         let again = connection_in(&served, context, cx);
         again.update(cx, |c, cx| c.connect(cx));
@@ -2912,7 +2771,7 @@ mod tests {
         *keychain.delete_gate.lock().unwrap() = Some(delete_gate.shared());
         release.send(()).unwrap();
         until(cx, "the new sign-in written", |_| {
-            keychain.items.lock().unwrap()[&key("work")].1 == b"r2".to_vec()
+            keychain.items.lock().unwrap()[&key(SERVER)].1 == b"r2".to_vec()
         });
         never(
             cx,
@@ -3172,7 +3031,7 @@ mod tests {
         let served = Arc::new(Mutex::new(Served::default()));
         served.lock().unwrap().refresh.insert("kept".into());
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -3233,7 +3092,7 @@ mod tests {
             .items
             .lock()
             .unwrap()
-            .insert(key("work"), ("user_9".into(), b"earlier".to_vec()));
+            .insert(key(SERVER), ("user_9".into(), b"earlier".to_vec()));
         keychain.refuses_writes.store(true, Ordering::SeqCst);
         keychain.refuses_deletes.store(true, Ordering::SeqCst);
         connection.update(cx, |c, cx| c.sign_in(cx));
@@ -3397,7 +3256,7 @@ mod tests {
             sign_in_state(&connection, cx).0 == ConnectionState::Ready
         });
         assert_eq!(cx.opened_url(), None);
-        let key = key("work");
+        let key = key(SERVER);
         assert_eq!(
             keychain.items.lock().unwrap()[&key].1,
             b"r1".to_vec(),
@@ -3441,7 +3300,7 @@ mod tests {
         }));
         served.lock().unwrap().refresh.insert("kept".into());
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -3514,7 +3373,7 @@ mod tests {
         let served = Arc::new(Mutex::new(Served::default()));
         served.lock().unwrap().refresh.insert("kept".into());
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -3894,7 +3753,7 @@ mod tests {
         let keychain = Arc::new(MemoryKeychain::default());
         let source = OAuthSource::kept(
             service,
-            "work",
+            SERVER,
             keychain.clone(),
             "user_1".into(),
             "kept".into(),
@@ -3925,7 +3784,7 @@ mod tests {
             1,
             "the service was asked once"
         );
-        let key = key("work");
+        let key = key(SERVER);
         assert_eq!(keychain.items.lock().unwrap()[&key].1, b"r1".to_vec());
     }
 
@@ -3972,7 +3831,7 @@ mod tests {
         let served = Arc::new(Mutex::new(Served::default()));
         let service = discovered(&served);
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -3995,7 +3854,7 @@ mod tests {
 
         let kept = OAuthSource::kept(
             service.clone(),
-            "work",
+            SERVER,
             keychain.clone(),
             "user_1".into(),
             "kept".into(),
@@ -4013,7 +3872,7 @@ mod tests {
         keychain.refuses_deletes.store(true, Ordering::SeqCst);
         let kept = OAuthSource::kept(
             service.clone(),
-            "work",
+            SERVER,
             keychain.clone(),
             "user_1".into(),
             "kept-again".into(),
@@ -4027,7 +3886,7 @@ mod tests {
         let earlier = Kept::Left("the keychain refused".into());
         let over_earlier = OAuthSource::signed_in(
             service,
-            "work",
+            SERVER,
             keychain.clone(),
             Tokens {
                 access_token: "held".into(),
@@ -4058,7 +3917,7 @@ mod tests {
         let expires_at = SystemTime::now() + Duration::from_secs(3);
         let source = OAuthSource::signed_in(
             discovered(&served),
-            "work",
+            SERVER,
             Arc::new(MemoryKeychain::default()),
             Tokens {
                 access_token: "held".into(),
@@ -4113,7 +3972,7 @@ mod tests {
         let served = Arc::new(Mutex::new(Served::default()));
         let service = discovered(&served);
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -4123,7 +3982,7 @@ mod tests {
         // The service no longer knows the kept token: its first ask is refused for good.
         let source = OAuthSource::kept(
             service,
-            "work",
+            SERVER,
             keychain.clone(),
             "user_1".into(),
             "stale".into(),
@@ -4156,7 +4015,7 @@ mod tests {
             served.lock().unwrap().refresh.insert("kept".into());
             let service = discovered(&served);
             let keychain = Arc::new(MemoryKeychain::default());
-            let key = key("work");
+            let key = key(SERVER);
             keychain
                 .items
                 .lock()
@@ -4167,7 +4026,7 @@ mod tests {
                 .store(refuses_writes, Ordering::SeqCst);
             let source = OAuthSource::kept(
                 service,
-                "work",
+                SERVER,
                 keychain.clone(),
                 "user_1".into(),
                 "kept".into(),
@@ -4234,7 +4093,7 @@ mod tests {
         // "spent" is no grant the service holds: the refresh answers `invalid_grant`.
         let source = OAuthSource::kept(
             discovered(&served),
-            "work",
+            SERVER,
             keychain.clone(),
             "user_1".into(),
             "spent".into(),
@@ -4289,7 +4148,7 @@ mod tests {
     /// before.
     #[test]
     fn a_drop_decides_by_what_the_refresh_in_flight_learns() {
-        let key = key("work");
+        let key = key(SERVER);
         // The service's first answer is held until the drop has begun; `fails` fails it (503),
         // and the retry is answered at once.
         let dropped_during_refresh = |token: &str, granted: bool, fails: u32, lives: u64| {
@@ -4310,7 +4169,7 @@ mod tests {
                 .insert(key.clone(), ("user_1".into(), token.as_bytes().to_vec()));
             let source = OAuthSource::kept(
                 discovered(&served),
-                "work",
+                SERVER,
                 keychain.clone(),
                 "user_1".into(),
                 token.into(),
@@ -4377,7 +4236,7 @@ mod tests {
             served.lock().unwrap().refresh.insert("kept".into());
             let source = OAuthSource::kept(
                 discovered(&served),
-                "work",
+                SERVER,
                 Arc::new(MemoryKeychain::default()),
                 "user_1".into(),
                 "kept".into(),
@@ -4414,7 +4273,7 @@ mod tests {
         served.lock().unwrap().refresh.insert("kept".into());
         let source = OAuthSource::kept(
             discovered(&served),
-            "work",
+            SERVER,
             Arc::new(MemoryKeychain::default()),
             "user_1".into(),
             "kept".into(),
@@ -4489,7 +4348,7 @@ mod tests {
         served.lock().unwrap().refresh.insert("kept".into());
         let service = discovered(&served);
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -4499,7 +4358,7 @@ mod tests {
         keychain.refuses_deletes.store(true, Ordering::SeqCst);
         let source = OAuthSource::kept(
             service,
-            "work",
+            SERVER,
             keychain.clone(),
             "user_1".into(),
             "kept".into(),
@@ -4558,7 +4417,7 @@ mod tests {
         // A kept refresh token the service no longer honours: signed out, and forgotten.
         let served = Arc::new(Mutex::new(Served::default()));
         let keychain = Arc::new(MemoryKeychain::default());
-        let key = key("work");
+        let key = key(SERVER);
         keychain
             .items
             .lock()
@@ -4647,8 +4506,8 @@ mod tests {
             futures::future::ready(Ok(Token::typed("from-the-cli".into()))).boxed()
         }
 
-        fn login_profile(&self) -> Option<String> {
-            Some("work-profile".into())
+        fn waits_for_server_sign_in(&self) -> bool {
+            true
         }
 
         fn organization(&self) -> Option<String> {
@@ -4702,14 +4561,7 @@ mod tests {
         });
         assert_eq!(login.asked(), 0, "the CLI's login is not asked");
         assert_eq!(cx.opened_url(), None);
-        connection.read_with(cx, |c, _| {
-            assert!(c.holds_sign_in());
-            assert_eq!(
-                c.login_profile(),
-                None,
-                "the connection is no CLI profile's"
-            );
-        });
+        connection.read_with(cx, |c, _| assert!(c.holds_sign_in()));
         assert!(served.lock().unwrap().refused.is_empty());
 
         // With nothing kept, the cluster asks for a sign-in, and still not the CLI's login.
@@ -4845,10 +4697,7 @@ mod tests {
         assert_eq!(login.asked(), 1);
         let (_, offer, _) = sign_in_state(&connection, cx);
         assert_eq!(offer, SignIn::NotOffered);
-        assert_eq!(
-            connection.read_with(cx, |c, _| c.login_profile()),
-            Some("work-profile".into())
-        );
+        assert!(connection.read_with(cx, |c, _| c.has_token_source()));
         let lists = |served: &Arc<Mutex<Served>>| {
             served
                 .lock()
@@ -4934,7 +4783,7 @@ mod tests {
 
     /// The sign-in against a real Omnigraph server: `script/dev-sign-in` serves one of v0.14.0
     /// that trusts the bed's sign-in service, behind TLS from the bed's own certificate
-    /// authority, which the CLI target names (`transport.tls.ca`).
+    /// authority, which this test trusts.
     #[gpui::test]
     #[ignore = "needs the sign-in bed: run script/dev-sign-in, set STUDIO_SIGN_IN_E2E_DATA to its data directory"]
     async fn a_real_server_is_signed_in_to_through_the_bed(cx: &mut TestAppContext) {
@@ -4945,15 +4794,16 @@ mod tests {
             .unwrap_or_else(|_| "https://127.0.0.1:8791".into());
         cx.executor().allow_parking();
         let ca = data.join("keys/ca.pem");
-        let transport = crate::cli_config::CliTransport {
-            proxy: None,
-            roots: Some(crate::cli_config::CliRoots {
-                replace: false,
-                bundle: std::fs::read(&ca).unwrap(),
-                file: ca,
-            }),
-        };
-        let http = crate::registry::transport_client(&transport).unwrap();
+        // The bed's own certificate authority, trusted with the system's roots.
+        let mut builder = reqwest::Client::builder().use_rustls_tls();
+        for certificate in
+            reqwest::Certificate::from_pem_bundle(&std::fs::read(&ca).unwrap()).unwrap()
+        {
+            builder = builder.add_root_certificate(certificate);
+        }
+        let http: Arc<dyn HttpClient> = Arc::new(reqwest_client::ReqwestClient::from(
+            builder.build().unwrap(),
+        ));
         let control = |subject: &str| {
             let request = http_client::http::Request::post(format!("{endpoint}/oauth/_bed"))
                 .body(AsyncBody::from(json!({"subject": subject}).to_string()))
@@ -4973,7 +4823,8 @@ mod tests {
         let server = ServerEntry {
             name: "oauth-bed".into(),
             url: endpoint.clone(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| {

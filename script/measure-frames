@@ -34,9 +34,8 @@ ROUNDS=${1:-1}
 FRAMES=${STUDIO_MEASURE_FRAMES:-200}
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
-# Studio lists the person's CLI targets beside the server it is given, and a toast for each one it
-# cannot reach is drawn in every frame measured (180 allocations a frame on one machine). Each case
-# runs with an empty operator home instead, so it measures the development graph alone.
+# Studio reads the person's operator file and offers its servers beside the one it is given. Each
+# case runs with an empty operator home instead, so it measures the development graph alone.
 export OMNIGRAPH_HOME="$OUT/omnigraph-home"
 mkdir -p "$OMNIGRAPH_HOME"
 

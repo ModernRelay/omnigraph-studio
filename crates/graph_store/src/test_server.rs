@@ -270,6 +270,7 @@ pub fn followed_session_named(
             format!("http://{name}.test")
         },
         source: ServerSource::Environment,
+        cluster: None,
         known_graphs: Vec::new(),
     };
     let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());

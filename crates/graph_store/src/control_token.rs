@@ -1,6 +1,6 @@
-//! A managed cluster's data token from its control plane (spec 021, The data token), in place of
-//! the CLI's `credentials export`: asked for while the profile's control plane has a sign-in
-//! held, with the CLI's export as the source otherwise.
+//! A managed cluster's data token from its control plane (spec 021, The data token): the first
+//! credential of a cluster address, asked for while Studio holds a sign-in to the control plane
+//! (spec 053, Credentials, rule 1).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,8 +11,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use http_client::HttpClient;
 
-use crate::cli_tokens::{Lease, NoToken, Token, TokenSource};
 use crate::sign_in::OAuthSource;
+use crate::token::{Lease, NoToken, Token, TokenSource};
 
 /// How long before a data token ends the next is asked for (spec 021, Limits).
 const RENEW_LEAD: Duration = Duration::from_secs(60);
@@ -50,16 +50,10 @@ impl PlaneHandle {
     }
 }
 
-/// A managed cluster's data token from Studio's sign-in to its control plane. A manually
-/// selected CLI target can also supply its own credential when the plane is signed out
-/// (specs 016, 021).
+/// A managed cluster's data token from Studio's sign-in to its control plane.
 pub(crate) struct ControlTokenSource {
-    /// The CLI's export for the target, when a CLI target names the cluster.
-    cli: Option<Arc<dyn TokenSource>>,
-    /// The profile of a cluster no CLI target names: its control plane's, when one names it.
-    profile: Option<String>,
     /// The organization the cluster is in, which each request names.
-    organization: Option<String>,
+    organization: String,
     /// The control plane that gives its token.
     plane: PlaneHandle,
     cluster_id: String,
@@ -75,65 +69,16 @@ pub(crate) struct ControlTokenSource {
 }
 
 impl ControlTokenSource {
-    /// The source of a CLI target in `organization` whose export is `cli`, while its control
-    /// plane holds no sign-in.
-    pub(crate) fn new(
-        cli: Arc<dyn TokenSource>,
-        plane: PlaneHandle,
-        organization: Option<String>,
-        cluster_id: String,
-        incarnation: String,
-        endpoint: String,
-    ) -> Self {
-        Self::with(
-            Some(cli),
-            None,
-            organization,
-            plane,
-            cluster_id,
-            incarnation,
-            endpoint,
-        )
-    }
-
-    /// The source of a cluster no CLI target names, in `organization`: only the control plane
-    /// gives its token.
+    /// The source of the cluster `cluster_id` in `organization`: only the control plane gives
+    /// its token.
     pub(crate) fn of_plane(
-        profile: Option<String>,
         organization: String,
         plane: PlaneHandle,
         cluster_id: String,
         incarnation: String,
         endpoint: String,
     ) -> Self {
-        Self::with(
-            None,
-            profile,
-            Some(organization),
-            plane,
-            cluster_id,
-            incarnation,
-            endpoint,
-        )
-    }
-
-    /// A refusal of the previous account's token does not delay the new account's first ask.
-    pub(crate) fn forget_refusal(&self) {
-        self.refused.store(false, Ordering::SeqCst);
-    }
-
-    fn with(
-        cli: Option<Arc<dyn TokenSource>>,
-        profile: Option<String>,
-        organization: Option<String>,
-        plane: PlaneHandle,
-        cluster_id: String,
-        incarnation: String,
-        endpoint: String,
-    ) -> Self {
         Self {
-            cli,
-            profile,
             organization,
             plane,
             cluster_id,
@@ -143,15 +88,17 @@ impl ControlTokenSource {
             refused: AtomicBool::new(false),
         }
     }
+
+    /// A refusal of the previous account's token does not delay the new account's first ask.
+    pub(crate) fn forget_refusal(&self) {
+        self.refused.store(false, Ordering::SeqCst);
+    }
 }
 
 impl TokenSource for ControlTokenSource {
-    fn token(&self, hurry: Arc<AtomicBool>) -> BoxFuture<'static, Result<Token, NoToken>> {
+    fn token(&self, _: Arc<AtomicBool>) -> BoxFuture<'static, Result<Token, NoToken>> {
         let Some(source) = self.plane.held() else {
-            return match &self.cli {
-                Some(cli) => cli.token(hurry),
-                None => futures::future::ready(Err(no_sign_in())).boxed(),
-            };
+            return futures::future::ready(Err(no_sign_in())).boxed();
         };
         let now = SystemTime::now();
         {
@@ -172,7 +119,7 @@ impl TokenSource for ControlTokenSource {
             *asked = Some(now);
         }
         let plane = self.plane.clone();
-        let organization = self.organization.clone();
+        let organization = Some(self.organization.clone());
         let cluster_id = self.cluster_id.clone();
         let incarnation = self.incarnation.clone();
         let endpoint = self.endpoint.clone();
@@ -209,38 +156,12 @@ impl TokenSource for ControlTokenSource {
         .boxed()
     }
 
-    /// A manually selected CLI target may use the server’s sign-in when the plane has none.
-    /// A control-plane connection always asks the plane and sends nothing to the data server
-    /// when Studio has no sign-in there.
-    fn waits_for_server_sign_in(&self) -> bool {
-        self.cli.is_some() && self.plane.held().is_none()
-    }
-
-    fn login_profile(&self) -> Option<String> {
-        match &self.cli {
-            Some(cli) => cli.login_profile(),
-            None => self.profile.clone(),
-        }
-    }
-
     fn organization(&self) -> Option<String> {
-        match &self.cli {
-            Some(cli) => cli.organization(),
-            None => self.organization.clone(),
-        }
-    }
-
-    fn organization_unread(&self) -> bool {
-        self.cli
-            .as_ref()
-            .is_some_and(|cli| cli.organization_unread())
+        Some(self.organization.clone())
     }
 
     fn note_refused(&self) {
         self.refused.store(true, Ordering::SeqCst);
-        if let Some(cli) = &self.cli {
-            cli.note_refused();
-        }
     }
 }
 
@@ -251,11 +172,15 @@ fn no_sign_in() -> NoToken {
     }
 }
 
+/// What a cluster made again under its id says (the 021 amendment): its control plane's token
+/// is for the new one, and a graph listed under the old one is another cluster's.
+pub const REMADE: &str = "The control plane's token is for a newer cluster with this id: the one \
+                          opened here was deleted and made again. Open it again from its \
+                          organization's clusters";
+
 fn another_incarnation() -> NoToken {
     NoToken {
-        why: "The control plane's token is for a newer cluster with this id: the one opened here \
-              was deleted and made again. Open it again from its organization's clusters"
-            .into(),
+        why: REMADE.into(),
         passing: false,
     }
 }
@@ -321,20 +246,6 @@ mod tests {
 
     use super::*;
 
-    /// The CLI's export: one token, counted.
-    struct Cli(Arc<Mutex<u32>>);
-
-    impl TokenSource for Cli {
-        fn token(&self, _: Arc<AtomicBool>) -> BoxFuture<'static, Result<Token, NoToken>> {
-            *self.0.lock().unwrap() += 1;
-            futures::future::ready(Ok(Token::typed("from-the-cli".into()))).boxed()
-        }
-
-        fn login_profile(&self) -> Option<String> {
-            Some("work".into())
-        }
-    }
-
     fn control(asked: Arc<Mutex<Vec<String>>>, endpoint: &'static str) -> Arc<dyn HttpClient> {
         FakeHttpClient::create(move |request| {
             let asked = asked.clone();
@@ -359,27 +270,23 @@ mod tests {
     }
 
     #[test]
-    fn without_a_sign_in_the_clis_export_is_the_source() {
-        let exported = Arc::new(Mutex::new(0));
+    fn without_a_sign_in_the_control_plane_gives_no_token_and_is_not_asked() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let plane = PlaneHandle::new(
             "https://control.test".into(),
             control(asked.clone(), "https://acme.test"),
         );
-        let source = ControlTokenSource::new(
-            Arc::new(Cli(exported.clone())),
+        let source = ControlTokenSource::of_plane(
+            "org_1".into(),
             plane,
-            Some("org_1".into()),
             "01C".into(),
             "01I".into(),
             "https://acme.test".into(),
         );
-        let token = smol::block_on(source.token(Arc::default())).unwrap();
-        assert_eq!(token.into_string(), "from-the-cli");
-        assert_eq!(*exported.lock().unwrap(), 1);
+        let refused = smol::block_on(source.token(Arc::default())).unwrap_err();
+        assert!(refused.why.contains("Sign in"), "{}", refused.why);
         assert!(asked.lock().unwrap().is_empty());
-        // Still the managed target's login to the connection.
-        assert_eq!(source.login_profile().as_deref(), Some("work"));
+        assert_eq!(source.organization().as_deref(), Some("org_1"));
     }
 
     #[test]

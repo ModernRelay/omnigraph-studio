@@ -445,8 +445,9 @@ impl TypeNaming {
 }
 
 /// A graph's one key for everything Studio saves of it: its server's key and its id,
-/// `<server>/<graph id>`. The server's key is its CLI target's name and address,
-/// `<target>@<address>` (`graph_store::ServerEntry::saved_key`), and a graph id holds no `/`.
+/// `<server>/<graph id>`. The server's key is the first part of the graph's address
+/// (`graph_store::graph_list::At::key`: `server:<url>` or a cluster's identity), and a graph id
+/// holds no `/`.
 /// Its `graphs` settings, its tabs and drafts, its saved queries' folder ([`queries_dir`]) and
 /// its agent conversations are kept under it, as the windows a start reopens name the graph.
 pub fn overrides_key(target: &str, graph: &str) -> String {
@@ -611,15 +612,16 @@ pub struct StudioSettings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-hidden" = true))]
     pub servers: BTreeMap<String, ServerOverrides>,
-    /// The omnigraph program Studio runs to list its servers and read their tokens, and that the
-    /// agent runs to reach the graph. Studio tries it first, then each omnigraph on PATH and in
-    /// the usual install folders, and runs the first that fits.
+    /// The omnigraph program the agent runs to reach the graph. Studio tries it first, then each
+    /// omnigraph on PATH and in the usual install folders, and gives the agent the first that
+    /// speaks the graph's HTTP API.
     #[schemars(title = "Omnigraph CLI", extend("x-section" = "Connection"))]
     pub omnigraph_cli: Option<String>,
-    /// The Omnigraph Cloud control plane Studio offers to sign in to and lists the clusters of,
-    /// besides those your CLI profiles name. Empty turns it off.
+    /// The control plane Studio offers to sign in to and lists the clusters of, besides those
+    /// the operator file's profiles name and those your graphs are on. Its default is Omnigraph
+    /// Cloud. Empty turns it off.
     #[schemars(title = "Address", extend("x-section" = "Omnigraph Cloud"))]
-    pub omnigraph_cloud: String,
+    pub default_control_plane: String,
     #[schemars(extend("x-section" = "Agent"))]
     pub agent: AgentSettings,
     #[schemars(extend("x-section" = "Models"))]
@@ -695,7 +697,7 @@ impl Default for StudioSettings {
             studio: StudioOptions::default(),
             servers: BTreeMap::new(),
             omnigraph_cli: None,
-            omnigraph_cloud: OMNIGRAPH_CLOUD.to_owned(),
+            default_control_plane: OMNIGRAPH_CLOUD.to_owned(),
             agent: AgentSettings::default(),
             models: ModelSettings::default(),
             graphs: BTreeMap::new(),
@@ -842,22 +844,39 @@ fn is_test_binary(exe: &std::path::Path) -> bool {
 }
 
 /// Where a graph's saved queries live (spec 007): one folder per graph key ([`overrides_key`])
-/// under the data directory, its name made safe for any file system.
+/// under the data directory ([`queries_dir_in`]).
 pub fn queries_dir(graph: &str) -> PathBuf {
-    let safe: String = graph
+    queries_dir_in(&data_dir(), graph)
+}
+
+/// The saved queries' folder of the graph whose key is `graph` under the data directory `data`:
+/// `queries/` and the key made safe ([`queries_folder_name`]).
+pub fn queries_dir_in(data: &Path, graph: &str) -> PathBuf {
+    data.join("queries").join(queries_folder_name(graph))
+}
+
+/// The name of the saved queries' folder of the graph whose key is `graph`: the key made safe
+/// for any file system, each `/` made `~` and each other character a file system may refuse
+/// made `_`. Two keys can have one name.
+pub fn queries_folder_name(graph: &str) -> String {
+    graph
         .chars()
         .map(|c| match c {
             '/' => '~',
             c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') => c,
             _ => '_',
         })
-        .collect();
-    data_dir().join("queries").join(safe)
+        .collect()
 }
 
 /// A graph's saved `.gq` files, the most recently changed first.
 pub fn saved_queries(graph: &str) -> Vec<(PathBuf, SystemTime)> {
-    let Ok(entries) = std::fs::read_dir(queries_dir(graph)) else {
+    saved_queries_in(&queries_dir(graph))
+}
+
+/// The saved `.gq` files in the saved queries' folder `dir`, the most recently changed first.
+pub fn saved_queries_in(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut files: Vec<(PathBuf, SystemTime)> = entries
@@ -1090,7 +1109,7 @@ impl StudioSettings {
         self.graphs.retain(|_, overrides| !overrides.is_empty());
     }
 
-    /// The limits in effect for `graph` on the CLI target `target`.
+    /// The limits in effect for `graph` on the server or cluster whose key is `target`.
     pub fn for_graph(&self, target: &str, graph: &str) -> GraphOptions {
         let own = self.graphs.get(&overrides_key(target, graph));
         let pick = |get: fn(&GraphOverrides) -> Option<u32>, fallback: u32| {
@@ -1382,6 +1401,27 @@ enum Written {
 /// How many times a change is edited into the file again when the file was saved elsewhere
 /// while the change was being written.
 const SAVE_ATTEMPTS: usize = 3;
+
+/// Edits the settings file at `path` as `change` changes its settings, there and then: only the
+/// settings that differ are rewritten, and the person's comments, order and every other key
+/// stay, as with [`update`] ([`document::edit`]). Nothing is written when nothing differs, and a
+/// file that cannot be read or whose syntax is broken is left as it is, with why. For a change
+/// made before the settings are loaded ([`init`]); a running Studio changes them with
+/// [`update`].
+pub fn edit_file(path: &Path, change: impl FnOnce(&mut StudioSettings)) -> Result<(), String> {
+    let unchanged = |why: String| format!("{} was not changed: {why}", path.display());
+    let text = settings_text(path).map_err(unchanged)?;
+    let old = StudioSettings::read(&text).map_err(unchanged)?.settings;
+    let mut new = old.clone();
+    change(&mut new);
+    if new == old {
+        return Ok(());
+    }
+    let edited = document::edit(&text, &old, &new).map_err(unchanged)?;
+    // Private: `agent.env` may hold a model provider's key.
+    files::write_atomic(path, edited.as_bytes(), Access::Private)
+        .map_err(|error| format!("{} could not be saved: {error}", path.display()))
+}
 
 /// The settings file's text, empty when there is none yet.
 fn settings_text(path: &Path) -> Result<String, String> {

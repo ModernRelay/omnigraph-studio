@@ -4050,13 +4050,13 @@ dependencies = [
  "chrono",
  "control_client",
  "futures",
- "futures-rustls",
  "gpui",
  "gq_language",
  "graph_client",
  "http_client",
+ "log",
  "oauth_client",
- "rcgen",
+ "omnigraph-config",
  "reqwest_client",
  "semver",
  "serde",
@@ -4064,6 +4064,7 @@ dependencies = [
  "smol",
  "studio_settings",
  "studio_ui",
+ "tempfile",
  "unicode-normalization",
  "url",
  "zed-reqwest",
@@ -5353,6 +5354,12 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "libyaml-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "linebender_resource_handle"
@@ -6724,6 +6731,18 @@ dependencies = [
  "sha2",
  "thiserror 2.0.17",
  "ulid",
+]
+
+[[package]]
+name = "omnigraph-config"
+version = "0.18.0"
+source = "git+https://github.com/ragnorc/omnigraph?rev=814534e1aa031a2a12ac70d47f603cc8e7997e5a#814534e1aa031a2a12ac70d47f603cc8e7997e5a"
+dependencies = [
+ "libyaml-rs",
+ "serde",
+ "serde_json",
+ "url",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -9510,11 +9529,14 @@ dependencies = [
  "log",
  "menu",
  "objc2-app-kit 0.3.2",
+ "omnigraph-config",
  "query_editor",
  "relationship_tree",
+ "reqwest_client",
  "review",
  "schemars 1.0.4",
  "semver",
+ "serde",
  "serde_json",
  "serde_norway",
  "settings",
@@ -9525,6 +9547,7 @@ dependencies = [
  "studio_ui",
  "studio_update",
  "studio_workspace",
+ "tempfile",
  "theme",
  "type_table",
  "ui",
@@ -12711,6 +12734,19 @@ name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
+
+[[package]]
+name = "yaml_serde"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33b729a08a9a6be689bbad3e2bf8015926db54b6622cc89c3a5f7dc174b9e918"
+dependencies = [
+ "indexmap 2.14.0",
+ "itoa",
+ "libyaml-rs",
+ "ryu",
+ "serde",
+]
 
 [[package]]
 name = "yasna"

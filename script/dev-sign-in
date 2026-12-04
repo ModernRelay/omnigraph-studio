@@ -10,9 +10,11 @@
 #   http://127.0.0.1:8792         the sign-in page, which approves at once as user_alice
 #
 # It writes an operator home with one anonymous server target, `oauth-bed`, that trusts the
-# bed's CA. Studio has no client ID for the bed's sign-in service of its own, so give it one:
+# bed's CA, which Studio's Open dialog offers. Studio trusts the CA through `SSL_CERT_FILE`, in
+# place of the system's roots for that run, and has no client ID for the bed's sign-in service of
+# its own, so give it one:
 #
-#   OMNIGRAPH_HOME=dev/.sign-in/studio-home \
+#   SSL_CERT_FILE=dev/.sign-in/keys/ca.pem OMNIGRAPH_HOME=dev/.sign-in/studio-home \
 #     OMNIGRAPH_STUDIO_OAUTH_CLIENT=https://studio.test/client.json cargo run
 #
 # POST {"subject": "user_mallory"} to https://127.0.0.1:8791/oauth/_bed to sign in as an account

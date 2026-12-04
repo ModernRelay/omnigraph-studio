@@ -6,6 +6,7 @@
 //!
 //! Layer 5 (`docs/architecture.md`). Plan: `specs/011-agent-panel/plan.md`.
 
+pub mod cli;
 mod cli_home;
 mod codex;
 mod confined;
@@ -27,6 +28,7 @@ mod ui_tools;
 
 pub use launch::launch_agent;
 pub use panel::PRESETS;
+pub use sessions::{forget_conversations, index_path, refile_conversations};
 pub use ui_tools::{UiToolEndpoint, UiToolEntry};
 
 use gpui::{App, AppContext as _};
@@ -41,6 +43,10 @@ pub const LAUNCH_COMMAND: &str = "launch-agent";
 pub fn init(cx: &mut App) {
     // Agents run with the login shell's PATH (spec 011); read it before the first one starts.
     program::warm();
+    // The agent's CLI is looked for first where `omnigraph_cli` says, now and after each change.
+    follow_cli_setting(cx);
+    cx.observe_global::<studio_settings::StudioSettings>(follow_cli_setting)
+        .detach();
     // A restored tab comes back with its conversation.
     studio_workspace::register_item_kind(cx, "agent", |data, workspace, window, cx| {
         match data.get("session").and_then(|id| id.as_str()) {
@@ -99,6 +105,15 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Takes the `omnigraph_cli` setting as the first place the agent's CLI is looked for
+/// ([`cli::configured`]).
+fn follow_cli_setting(cx: &mut App) {
+    let named = cx
+        .try_global::<studio_settings::StudioSettings>()
+        .and_then(|settings| settings.omnigraph_cli.as_deref());
+    cli::set_configured(named);
 }
 
 /// The agent works on the graph in front: with none open, the Agent action says so and offers

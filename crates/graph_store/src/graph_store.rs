@@ -6,8 +6,6 @@
 mod access;
 pub mod carry;
 mod changes;
-pub mod cli_config;
-mod cli_tokens;
 mod compat;
 mod connection;
 pub mod control_plane;
@@ -17,19 +15,21 @@ pub mod deletes;
 mod entity_groups;
 mod exploration;
 pub mod fixes;
+pub mod graph_list;
 pub mod ledger;
 mod memo;
 pub mod node_history;
 pub mod node_search;
+pub mod operator_file;
 mod refusal;
 mod registry;
 pub mod scope;
+pub mod server_token;
 mod session;
 pub mod sign_in;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_server;
-#[cfg(test)]
-mod test_tls;
+pub mod token;
 
 use std::sync::Arc;
 
@@ -41,8 +41,8 @@ pub use changes::{
     REVIEW_CHANGE_CAP, TypeCounts, contains_merge_of, summary_sentence,
 };
 pub use compat::{
-    AGENT_CLI_FIRST_RELEASE, CLI_FIRST_RELEASE, CLI_PROTOCOLS, FEATURES, FLOOR, Served,
-    ServerFeature, ServerFeatures, TESTED, legacy_capabilities,
+    AGENT_CLI_FIRST_RELEASE, FEATURES, FLOOR, Served, ServerFeature, ServerFeatures, TESTED,
+    legacy_capabilities,
 };
 pub use connection::{
     Connection, ConnectionEvent, ConnectionState, ConnectionWatch, GraphListing, HeldRefusal,
@@ -58,20 +58,8 @@ pub use exploration::*;
 pub use fixes::{RevertUnavailable, revert_query};
 pub use graph_client::api::{AccessAction, EntityKind};
 pub use refusal::CardViolation;
-pub use registry::ConnectionRegistry;
+pub use registry::{ConnectionRegistry, Found};
 
-/// The Omnigraph CLI as Studio finds, checks and runs it, for its own servers and tokens
-/// (spec 003) and for the agent's CLI (spec 013): where Studio looks ([`cli::candidates`]),
-/// which program it runs ([`cli::probe`]), how it runs one, one sequence at a time
-/// ([`cli::take_turn`], [`cli::run`]), and which variables none of them inherits
-/// ([`cli::omnigraph_variables`]).
-pub mod cli {
-    pub use crate::cli_tokens::{
-        FoundCli, Held, INSTALL, MAX_ANSWER_BYTES, READ_TIMEOUT, Ran, TargetDigests, Unrun,
-        VARIABLE_PREFIX, candidates, configured, installed, omnigraph_variables, probe, run,
-        take_turn,
-    };
-}
 pub use session::{
     BranchStart, DraftEntry, DraftKey, ExternalWrite, FollowUp, GraphSession, HeadWatch, HeldAs,
     LastChange, Loadable, MergeEntry, MergeSent, MergeSettled, NAME_LIMIT, OutcomeEntry,

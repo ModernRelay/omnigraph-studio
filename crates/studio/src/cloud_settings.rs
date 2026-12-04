@@ -9,8 +9,8 @@
 
 use control_client::ClusterView;
 use gpui::{AnyElement, Context, Entity, EntityId, Subscription};
-use graph_store::cli_config::ManagedTarget;
 use graph_store::control_plane::ClusterCard;
+use graph_store::operator_file::ManagedTarget;
 use graph_store::sign_in::SignIn;
 use graph_store::{ConnectionRegistry, ControlPlane, Listing, Organizations};
 use studio_ui::CopyableValue;
@@ -83,7 +83,7 @@ impl CloudPage {
             let registry = registry.read(cx);
             (
                 registry.control_planes.clone(),
-                registry.managed_targets.clone(),
+                registry.operator().managed(),
             )
         };
         let same = planes.len() == self.planes.len()
@@ -702,8 +702,8 @@ fn field(label: &'static str, key: &'static str, id: &str, value: Option<String>
 }
 
 /// The CLI commands that manage `cluster`, each with its label and key (constitution VI): through
-/// the CLI target that names it, or, without one, the target `add_command` keeps it as, by its
-/// name. Placeholders in angle brackets are the person's to fill.
+/// the operator file's target that names it, or, without one, the target `add_command` keeps it
+/// as, by its name. Placeholders in angle brackets are the person's to fill.
 pub(crate) fn commands(
     cluster: &ClusterView,
     target: Option<&str>,
@@ -822,7 +822,7 @@ mod tests {
         assert!(plane.read_with(cx, |plane, _| plane.organizations().is_none()));
     }
 
-    /// Omnigraph Cloud's plane, as the `omnigraph_cloud` setting makes it.
+    /// Omnigraph Cloud's plane, as the `default_control_plane` setting makes it.
     fn cloud_plane(cx: &mut VisualTestContext) -> Entity<ControlPlane> {
         cx.new(|cx| {
             let mut plane = ControlPlane::new(studio_settings::OMNIGRAPH_CLOUD.into(), None, cx);

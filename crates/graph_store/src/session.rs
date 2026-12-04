@@ -742,11 +742,9 @@ pub struct GraphSession {
     /// canvases each had a root, keyed as the canvas keys them: each new canvas copies these
     /// (spec 020). Saved with the graph's tabs.
     pub canvas_positions: std::collections::BTreeMap<String, [f32; 2]>,
-    /// How this graph's saved state names its server ([`crate::ServerEntry::saved_key`]),
-    /// taken when the session is made: a target renamed while the graph is open keeps the
-    /// graph's state where it was until the graph is opened again, under the new name, with
-    /// nothing saved.
-    server_key: String,
+    /// This graph's address (spec 053): its server's or cluster's, taken when the session is
+    /// made, and its id. What Studio saves of the graph is filed under its key.
+    pub address: crate::graph_list::Address,
     pub schema: Loadable<Arc<SchemaModel>>,
     /// The tints of this graph's node types, made with its schema: views of the graph draw its
     /// types in them, so another graph's types never move them (spec 014).
@@ -994,13 +992,13 @@ impl GraphSession {
         branch: String,
         cx: &mut Context<Self>,
     ) -> Self {
-        let server_key = connection.read(cx).server.saved_key();
+        let address = crate::graph_list::Address::new(connection.read(cx).server.at(), &graph_id);
         let mut session = Self {
             connection,
             graph_id,
             branch,
             canvas_positions: Default::default(),
-            server_key,
+            address,
             schema: Loadable::NotLoaded,
             type_tints: studio_ui::TypeTints::default(),
             schema_failure: None,
@@ -2079,19 +2077,19 @@ impl GraphSession {
         }));
     }
 
-    /// This graph's one key for what Studio saves of it: its server, by its CLI target's name
-    /// and address as the session was made with them ([`crate::ServerEntry::saved_key`]), and
-    /// its id, `<target>@<address>/<graph>` ([`studio_settings::overrides_key`]). Its settings
+    /// This graph's one key for what Studio saves of it: its address's
+    /// ([`crate::graph_list::Address::key`]), `server:<url>/<graph>` or
+    /// `cluster:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>`. Its settings
     /// (spec 002), its tabs and drafts, its saved queries' folder and its agent conversations
-    /// are filed under it. The same for the session's life: a rename meanwhile moves nothing.
+    /// are filed under it.
     pub fn overrides_key(&self) -> String {
-        studio_settings::overrides_key(&self.server_key, &self.graph_id)
+        self.address.key()
     }
 
     /// The browsing limits in effect for this graph: its overrides in the settings, else the
     /// shared ones.
     pub fn options(&self, cx: &App) -> studio_settings::GraphOptions {
-        let (server, graph) = (&self.server_key, &self.graph_id);
+        let (server, graph) = (&self.address.at.key(), &self.graph_id);
         match cx.try_global::<studio_settings::StudioSettings>() {
             Some(settings) => settings.for_graph(server, graph),
             None => studio_settings::StudioSettings::default().for_graph(server, graph),
@@ -5462,8 +5460,8 @@ mod tests {
     use http_client::{AsyncBody, FakeHttpClient};
 
     use super::*;
-    use crate::cli_tokens::{NoToken, Token, TokenSource};
     use crate::connection::{ConnectionState, ServerEntry, ServerSource};
+    use crate::token::{NoToken, Token, TokenSource};
 
     /// A write never sent is logged as refused, with why and that nothing was sent: nothing
     /// was written.
@@ -5560,6 +5558,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -5628,6 +5627,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -5671,6 +5671,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -5709,6 +5710,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -6048,6 +6050,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -6185,6 +6188,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -6590,6 +6594,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -6689,6 +6694,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -6761,6 +6767,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -6900,6 +6907,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7013,6 +7021,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7086,6 +7095,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7178,6 +7188,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7472,6 +7483,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7529,6 +7541,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7712,6 +7725,7 @@ mod tests {
                 name: "dev".into(),
                 url: "http://127.0.0.1:8787".into(),
                 source: ServerSource::Environment,
+                cluster: None,
                 known_graphs: Vec::new(),
             };
             let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7836,6 +7850,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7935,6 +7950,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -8046,6 +8062,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -8120,6 +8137,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -8273,6 +8291,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -8340,6 +8359,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -8500,6 +8520,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -8659,6 +8680,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -8820,6 +8842,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         // The access read the session opens with, under the read-only token, is held.
@@ -9088,7 +9111,8 @@ mod tests {
         let server = ServerEntry {
             name: "personal".into(),
             url: "https://graph.test".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let (give, gate) = oneshot::channel();
@@ -9132,7 +9156,8 @@ mod tests {
         let server = ServerEntry {
             name: "personal".into(),
             url: "https://graph.test".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let held: Arc<dyn TokenSource> = source.clone();
@@ -9198,7 +9223,8 @@ mod tests {
         let server = ServerEntry {
             name: "personal".into(),
             url: "https://graph.test".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| {
@@ -9262,7 +9288,8 @@ mod tests {
         let server = ServerEntry {
             name: "personal".into(),
             url: "https://graph.test".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| {
@@ -9393,7 +9420,8 @@ mod tests {
         let server = ServerEntry {
             name: "personal".into(),
             url: "https://graph.test".into(),
-            source: ServerSource::Cli,
+            source: ServerSource::Url,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let held: Arc<dyn TokenSource> = source.clone();
@@ -9601,25 +9629,24 @@ mod tests {
         assert_eq!(state(&connection, cx), ConnectionState::Ready);
     }
 
-    /// What Studio saves of a graph is filed by its CLI target's name and address: a name the
-    /// CLI gives another server is another key, so that server inherits none of the first one's
-    /// settings, tabs, saved queries or conversations. A target renamed while its graph is open
-    /// keeps the open graph's key, settings included, so nothing moves under the session; the
-    /// graph opened again under the new name starts with nothing saved. Before, the key was the
-    /// target's name alone, read again at each call: a rename moved it all to an empty key in
-    /// the middle of a session, and a name reused for another server handed it everything.
+    /// What Studio saves of a graph is filed by its address (spec 053): a server's graph by the
+    /// server's URL in canonical form, a managed cluster's by the cluster's identity, whatever the
+    /// connection is called. Another server's graph of the same id is another key, so it inherits
+    /// none of the first one's settings, tabs, saved queries or conversations.
     #[gpui::test]
-    fn a_graphs_saved_state_is_filed_by_its_targets_name_and_address(cx: &mut TestAppContext) {
+    fn a_graphs_saved_state_is_filed_by_its_address(cx: &mut TestAppContext) {
         let http = FakeHttpClient::with_404_response();
-        let server = |url: &str, cx: &mut TestAppContext| {
-            let entry = ServerEntry {
-                name: "prod".into(),
-                url: url.into(),
-                source: ServerSource::Cli,
-                known_graphs: Vec::new(),
+        let server =
+            |url: &str, cluster: Option<crate::ClusterIdentity>, cx: &mut TestAppContext| {
+                let entry = ServerEntry {
+                    name: "prod".into(),
+                    url: url.into(),
+                    source: ServerSource::Url,
+                    cluster,
+                    known_graphs: Vec::new(),
+                };
+                cx.new(|_| Connection::new(entry, None, http.clone()).unwrap())
             };
-            cx.new(|_| Connection::new(entry, None, http.clone()).unwrap())
-        };
         let open = |connection: &Entity<Connection>, cx: &mut TestAppContext| {
             let connection = connection.clone();
             cx.update(|cx| open_session_behind(connection, "crm".into(), "main".into(), cx))
@@ -9630,11 +9657,25 @@ mod tests {
         let page = |session: &Entity<GraphSession>, cx: &mut TestAppContext| {
             session.read_with(cx, |session, cx| session.options(cx).tree_page_size)
         };
-        let first = server("https://a.test", cx);
-        let reused = server("https://b.test", cx);
-        let (at_a, at_b) = (open(&first, cx), open(&reused, cx));
-        assert_eq!(key(&at_a, cx), "prod@https://a.test/crm");
-        assert_eq!(key(&at_b, cx), "prod@https://b.test/crm");
+        let first = server("https://a.test", None, cx);
+        let other = server("https://b.test", None, cx);
+        let managed = server(
+            "https://cl-1.data.test",
+            Some(crate::ClusterIdentity {
+                route: "https://Control.test/".into(),
+                organization: "org_1".into(),
+                cluster_id: "cl-1".into(),
+                incarnation: "inc-1".into(),
+            }),
+            cx,
+        );
+        let (at_a, at_b, at_cluster) = (open(&first, cx), open(&other, cx), open(&managed, cx));
+        assert_eq!(key(&at_a, cx), "server:https://a.test/crm");
+        assert_eq!(key(&at_b, cx), "server:https://b.test/crm");
+        assert_eq!(
+            key(&at_cluster, cx),
+            "cluster:control.test/org_1/cl-1@inc-1/crm"
+        );
         cx.update(|cx| {
             let mut settings = studio_settings::StudioSettings::default();
             let overrides = studio_settings::GraphOverrides {
@@ -9643,24 +9684,15 @@ mod tests {
             };
             settings
                 .graphs
-                .insert("prod@https://a.test/crm".into(), overrides);
+                .insert("server:https://a.test/crm".into(), overrides);
             cx.set_global(settings);
         });
         assert_eq!(page(&at_a, cx), 7);
         assert_ne!(page(&at_b, cx), 7, "another server's settings");
-
         first.update(cx, |connection, _| {
             connection.server.name = "production".into()
         });
-        assert_eq!(key(&at_a, cx), "prod@https://a.test/crm", "nothing moves");
-        assert_eq!(page(&at_a, cx), 7);
-        let renamed = open(&first, cx);
-        assert_eq!(key(&renamed, cx), "production@https://a.test/crm");
-        assert_ne!(
-            page(&renamed, cx),
-            7,
-            "opened again, it starts with nothing saved"
-        );
+        assert_eq!(key(&open(&first, cx), cx), "server:https://a.test/crm");
     }
 
     /// A branch starts at a branch's head or at a commit, and its request names the one, never
@@ -9699,6 +9731,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());

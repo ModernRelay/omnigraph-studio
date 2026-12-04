@@ -35,7 +35,7 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# An empty operator home, so no CLI target of the person's adds toasts or reads (as measure-frames).
+# An empty operator home, so no server of the person's operator file adds reads (as measure-frames).
 mkdir -p "$work/omnigraph-home"
 export OMNIGRAPH_HOME="$work/omnigraph-home"
 export OMNIGRAPH_STUDIO_DATA="$work/studio-data"

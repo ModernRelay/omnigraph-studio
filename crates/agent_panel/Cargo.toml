@@ -55,8 +55,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-# The CLI choice's stand-ins are scripts each test writes, whose first run can wait for macOS's
-# scan of it: `test-support` lifts the bound on the CLI's answers (`graph_store::cli::READ_TIMEOUT`).
+# The fake server (`graph_store::test_server`), for a panel shown over a graph session.
 graph_store = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true }
 # The CLI home's config checked against Omnigraph's operator-config JSON Schema.

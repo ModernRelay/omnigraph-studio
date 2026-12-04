@@ -2,6 +2,8 @@
 """The Omnigraph release Studio is pinned to has one source: the tag `omnigraph-compiler` is
 linked at in Cargo.toml. Everything else that names it is derived and checked here:
 
+- every other Omnigraph crate Studio links (`omnigraph-config`, spec 053) is that release's, from
+  the same repository at the same tag,
 - the one document in crates/graph_client/openapi/ is that release's (also a test there),
 - the prose that states the pin names the same release.
 
@@ -33,6 +35,12 @@ def main() -> int:
         return 1
     tag = found.group(1)
     problems = []
+    for name, source in re.findall(r'^(omnigraph-[a-z-]+)\s*=\s*\{([^}]*)\}', manifest, re.M):
+        expected = f'git = "https://github.com/ModernRelay/omnigraph", tag = "v{tag}"'
+        if " ".join(source.split()) != expected:
+            problems.append(
+                f"Cargo.toml: {name} is not linked at the pinned release ({expected}): {source.strip()}"
+            )
     docs = sorted(p.name for p in (ROOT / "crates/graph_client/openapi").iterdir() if p.is_file())
     if docs != [f"omnigraph-{tag}.json"]:
         problems.append(f"crates/graph_client/openapi holds {docs}, expected omnigraph-{tag}.json")
