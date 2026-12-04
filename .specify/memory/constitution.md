@@ -1,8 +1,8 @@
 # Omnigraph Studio constitution
 
-Version 1.7.0 · ratified 2026-10-11 · amended 2026-10-17 (IV: ↵ and Undo for what Studio can
+Version 1.7.1 · ratified 2026-10-11 · amended 2026-10-17 (IV: ↵ and Undo for what Studio can
 put back) · amended 2026-10-18 (IV: ↵ for what loses no data) · amended 2026-10-22 (I: the
-updater's requests) · amended 2026-10-24 (X: Omnigraph `v0.14.0` and later) · amended 2026-10-30 (I: model calls) · amended 2026-11-01 (XIII: one rule for what a pick does) · amended 2026-11-05 (I: control-plane calls) · amended 2026-11-10 (II, V: a view in front may take new data itself) · amended 2026-11-11 (I: telemetry's uploads) · amended 2026-11-14 (I: telemetry removed) · amended 2026-11-24 (IV: nothing is confirmed by typing) · amended 2026-12-02 (X: the supported range has one owner; a server declares what it serves; newer routes no longer wait on its OpenAPI document)
+updater's requests) · amended 2026-10-24 (X: Omnigraph `v0.14.0` and later) · amended 2026-10-30 (I: model calls) · amended 2026-11-01 (XIII: one rule for what a pick does) · amended 2026-11-05 (I: control-plane calls) · amended 2026-11-10 (II, V: a view in front may take new data itself) · amended 2026-11-11 (I: telemetry's uploads) · amended 2026-11-14 (I: telemetry removed) · amended 2026-11-24 (IV: nothing is confirmed by typing) · amended 2026-12-02 (X: the supported range has one owner; a server declares what it serves; newer routes no longer wait on its OpenAPI document) · amended 2026-12-04 (I: the operator file's reader)
 
 Omnigraph Studio is a native desktop app for exploring and changing Omnigraph graphs: type
 tables, a relationship tree, a graph canvas, a `.gq` query editor, branches, review, merge and
@@ -14,7 +14,9 @@ touches; a change that breaks one amends this file first.
 Studio reads and writes graphs only through an Omnigraph server's HTTP API. It never opens
 graph storage, never links the engine, and never keeps a copy of graph data that it treats as
 true. The one engine crate it links is `omnigraph-compiler`, for parsing schemas and queries
-offline; parsing is language intelligence, not data access.
+offline; parsing is language intelligence, not data access. It also links `omnigraph-config`,
+which reads the operator file's profiles and targets (spec 053): it parses configuration and
+opens no data.
 
 *In practice:* one client crate owns every request to a server. Every request sends the
 `omnigraph-http-api` contract header and every response is checked for it. `studio_update`
