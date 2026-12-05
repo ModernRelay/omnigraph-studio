@@ -895,12 +895,11 @@ pub fn command_line(id: impl Into<ElementId>, command: &str, cx: &App) -> AnyEle
         .rounded(px(studio_ui::ds::radii(cx).inset_row()))
         .bg(studio_ui::ds::surface::tile(cx))
         .child(
-            div().flex_1().min_w_0().overflow_hidden().child(
-                Label::new(command.to_owned())
-                    .buffer_font(cx)
-                    .size(LabelSize::Small)
-                    .truncate(),
-            ),
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(studio_ui::ds::text::code(command.to_owned(), cx).truncate()),
         )
         .child(
             studio_ui::ds::button(id, "Copy")
