@@ -1,21 +1,22 @@
-//! The first run (spec 029): the choices an empty Open dialog offers, and the recipe for a graph
+//! The first run (spec 029): what an empty Graphs scope offers, and the recipe for a graph
 //! on this computer. Studio runs none of the recipe's commands: it shows them to copy, then adds
 //! the graph of the server they start to the graph list, `server:http://127.0.0.1:8787/knowledge`
-//! (spec 053), and waits for it (constitution I; spec 012 E1 and E5). Its text lives here, beside the tests that its files are what the CLI takes.
+//! (spec 053), and opens it (constitution I; spec 012 E1 and E5). Its text lives here, beside the
+//! tests that its files are what the CLI takes.
 
 use std::time::Duration;
 
 /// Where the recipe's server listens, as its last step starts it.
-pub(crate) const LOCAL_ADDRESS: &str = "http://127.0.0.1:8787";
+pub const LOCAL_ADDRESS: &str = "http://127.0.0.1:8787";
 /// The graph the recipe's `cluster.yaml` declares, opened once the server answers: the server
 /// does not list its graphs without a cluster policy (spec 012 E47).
-pub(crate) const LOCAL_GRAPH: &str = "knowledge";
+pub const LOCAL_GRAPH: &str = "knowledge";
 /// How often the server is checked while the recipe waits for it, and for how long.
-pub(crate) const WAIT_EVERY: Duration = Duration::from_secs(2);
-pub(crate) const WAIT_AT_MOST: Duration = Duration::from_secs(10 * 60);
+pub const WAIT_EVERY: Duration = Duration::from_secs(2);
+pub const WAIT_AT_MOST: Duration = Duration::from_secs(10 * 60);
 
 /// The recipe's `cluster.yaml`.
-pub(crate) const CLUSTER_YAML: &str = "version: 1
+pub const CLUSTER_YAML: &str = "version: 1
 state: { backend: cluster, lock: true }
 graphs:
   knowledge:
@@ -23,49 +24,21 @@ graphs:
 ";
 
 /// The recipe's schema: one node type, to be changed with `cluster apply` later.
-pub(crate) const SCHEMA: &str = "node Person {
+pub const SCHEMA: &str = "node Person {
   slug: String @key
   name: String
 }
 ";
 
-/// One of the start screen's rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Choice {
-    Cloud,
-    Server,
-    Local,
-}
-
-impl Choice {
-    pub(crate) const ALL: [Choice; 3] = [Choice::Cloud, Choice::Server, Choice::Local];
-
-    pub(crate) fn title(self) -> &'static str {
-        match self {
-            Choice::Cloud => "Omnigraph Cloud",
-            Choice::Server => "Connect to a server",
-            Choice::Local => "Make a local graph",
-        }
-    }
-
-    pub(crate) fn line(self) -> &'static str {
-        match self {
-            Choice::Cloud => "Sign in and open a cluster of your organization.",
-            Choice::Server => "Add a server by its address.",
-            Choice::Local => "Run a graph on this computer with the Omnigraph CLI.",
-        }
-    }
-}
-
 /// One step of the recipe: what it does, and the command to copy.
-pub(crate) struct Step {
-    pub(crate) says: &'static str,
-    pub(crate) command: String,
+pub struct Step {
+    pub says: &'static str,
+    pub command: String,
 }
 
 /// The recipe's steps, for this system's shell: a POSIX shell on macOS and Linux, PowerShell on
 /// Windows.
-pub(crate) fn steps(windows: bool) -> Vec<Step> {
+pub fn steps(windows: bool) -> Vec<Step> {
     let (source, data) = if windows {
         (r"$HOME\omnigraph\source", r"$HOME\omnigraph\data")
     } else {

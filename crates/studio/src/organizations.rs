@@ -1,46 +1,13 @@
 //! The control planes' organizations and clusters in Studio's words (spec 021): Omnigraph
 //! Cloud, and any other Studio holds (spec 053). One sign-in each serves every organization the
 //! person is a member of. What a cluster's row shows, what a plane's sign-in and a failed read
-//! say, and the CLI commands offered beside them, which the Open dialog's control planes
-//! (`open_graph::planes`) and the Cloud settings pages (`cloud_settings`) both show. Nothing here
-//! draws either surface.
+//! say, and the CLI commands offered beside them, which the Cloud settings pages
+//! (`cloud_settings`) show. Nothing here draws them.
 
 use control_client::{ClusterView, ControlError};
-use gpui::Entity;
+use graph_store::ControlPlane;
 use graph_store::operator_file::ManagedTarget;
-use graph_store::sign_in::SignIn;
-use graph_store::{ControlPlane, Listing};
 use ui::prelude::*;
-
-/// ↵ on a control plane's line: signs in, cancels a sign-in under way, or reads again.
-pub(crate) fn enter(plane: &mut ControlPlane, cx: &mut gpui::Context<ControlPlane>) {
-    match plane.sign_in_state() {
-        SignIn::SignedIn { .. } => plane.read_clusters(cx),
-        SignIn::Waiting { .. } | SignIn::Reading => plane.cancel_sign_in(cx),
-        SignIn::Finishing { .. } => {}
-        // Reads the sign-in details again: what failed may have passed (spec 029).
-        SignIn::Unavailable(_) => plane.sign_in(cx),
-        SignIn::Offered { .. } | SignIn::NotOffered => plane.sign_in(cx),
-    }
-}
-
-/// The cluster `cluster_id` of `organization`'s list on the plane, while it is shown.
-pub(crate) fn cluster(
-    plane: &Entity<ControlPlane>,
-    organization: &str,
-    cluster_id: &str,
-    cx: &App,
-) -> Option<ClusterView> {
-    match plane.read(cx).listing(organization) {
-        Some(Listing::Listed(listed)) => listed
-            .data
-            .clusters
-            .iter()
-            .find(|cluster| cluster.cluster_id == cluster_id)
-            .cloned(),
-        _ => None,
-    }
-}
 
 /// How a cluster of the list is shown (spec 021, Listing clusters).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,44 +103,6 @@ pub(crate) fn no_organizations(plane: &ControlPlane, account: &str) -> String {
              owner of one to invite you, then Refresh."
         )
     }
-}
-
-/// What Omnigraph Cloud's sign-in pane says before a sign-in (spec 047): it does not imply that
-/// anyone can sign in and get a cluster.
-pub(crate) const CLOUD_SIGN_IN: &str = "Omnigraph Cloud is in private preview. Invitations go out \
-     from the waitlist. Once invited, sign in to open your organization's clusters.";
-
-/// What a plane's sign-in pane says before a sign-in, with no reason to give: [`CLOUD_SIGN_IN`]
-/// where the waitlist is offered, by the same rule as its link; otherwise what one sign-in does.
-pub(crate) fn signed_out_words(plane: &ControlPlane) -> &'static str {
-    if crate::waitlist::offered(plane) {
-        CLOUD_SIGN_IN
-    } else {
-        "One sign-in lists every organization you are a member of, with its clusters."
-    }
-}
-
-/// The operator file's managed targets in `organization` of the control plane at `route` that
-/// name a cluster its list does not have: "Not in org_… on the control plane".
-pub(crate) fn missing_targets<'a>(
-    clusters: &[ClusterView],
-    managed: &'a [ManagedTarget],
-    route: &str,
-    organization: &str,
-) -> Vec<&'a ManagedTarget> {
-    managed
-        .iter()
-        .filter(|target| {
-            graph_store::control_plane::same_route(&target.cluster.route, route)
-                && target.cluster.organization == organization
-        })
-        .filter(|target| {
-            !clusters.iter().any(|cluster| {
-                cluster.cluster_id == target.cluster.cluster_id
-                    && cluster.incarnation == target.cluster.incarnation
-            })
-        })
-        .collect()
 }
 
 /// A cluster's `state` as the person reads it: the first letter up, `_` as a space.
@@ -332,24 +261,6 @@ mod tests {
     fn a_purged_cluster_is_counted_not_listed() {
         assert!(is_purged(&cluster("purged", None)));
         assert!(!is_purged(&cluster("ready", Some("https://acme.test"))));
-    }
-
-    #[test]
-    fn a_target_the_list_does_not_have_is_said() {
-        let clusters = [cluster("ready", Some("https://acme.test"))];
-        let mut elsewhere = target("elsewhere", "work", "01Y", "01I");
-        elsewhere.cluster.organization = "org_2".into();
-        let targets = [
-            target("prod", "work", "01C", "01I"),
-            target("gone", "work", "01X", "01I"),
-            elsewhere,
-        ];
-        let missing: Vec<&str> =
-            missing_targets(&clusters, &targets, "https://Control.test/", "org_1")
-                .into_iter()
-                .map(|t| t.name.as_str())
-                .collect();
-        assert_eq!(missing, ["gone"]);
     }
 
     #[test]

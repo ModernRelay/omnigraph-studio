@@ -349,10 +349,10 @@ fn the_clis_links_resolve_by_the_rules(cx: &mut TestAppContext) {
     let managed = studio_link(&cli, home.path(), "prod", "notes");
     cx.cx.update(|cx| crate::open_link(&managed, cx));
     cx.run_until_parked();
-    workspace.read_with(cx, |workspace, _| {
+    workspace.read_with(cx, |workspace, cx| {
         assert!(
-            workspace.active_modal::<crate::OpenGraphModal>().is_some(),
-            "the Open dialog shows the control plane, to sign in"
+            command_palette::shows_graphs(workspace, cx),
+            "Open a graph shows the control plane, to sign in"
         );
     });
     assert_eq!(

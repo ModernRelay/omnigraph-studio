@@ -7,16 +7,15 @@ mod cloud_settings;
 pub mod deep_link;
 #[cfg(debug_assertions)]
 mod design_gallery;
-mod first_run;
 // Unused until startup, Remove and Update call it (spec 053).
 #[allow(dead_code)]
 mod graph_move;
 #[cfg(test)]
 mod joint_tests;
 mod keymaps;
+mod listed_graphs;
 pub mod logging;
 mod menus;
-mod open_graph;
 mod organizations;
 mod reduce_motion;
 mod settings_view;
@@ -41,13 +40,11 @@ use graph_store::{ConnectionRegistry, open_session, open_session_behind};
 use studio_actions::offered;
 use studio_actions::update::{CheckForUpdates, DownloadUpdate, RestartToUpdate, ViewReleaseNotes};
 use studio_actions::workspace::{
-    About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenGraph, OpenLink, OpenSettings, Quit,
+    About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenLink, OpenSettings, Quit,
     ResetFontSize, RevealLog,
 };
 use studio_update::{UpdateState, Updater};
 use studio_workspace::{SavedGraph, SavedWindow, ToastKind, Workspace};
-
-pub use open_graph::OpenGraphModal;
 
 /// Sets up settings, themes, the editor, keymaps, the server registry and every feature.
 pub fn init(cx: &mut App) {
@@ -70,6 +67,7 @@ pub fn init(cx: &mut App) {
     keymaps::load(cx);
 
     command_palette::init(cx);
+    listed_graphs::init(cx);
     type_table::init(cx);
     relationship_tree::init(cx);
     graph_canvas::init(cx);
@@ -255,21 +253,6 @@ pub fn init(cx: &mut App) {
                 window.cycle_debug_frame_overlay_mode();
             },
         );
-        workspace.register_action(|workspace, _: &OpenGraph, window, cx| {
-            let handle = cx.entity().downgrade();
-            // The window's own server is the one chosen: the page for a graph it would not open
-            // sends the person here for a new token or another graph (spec 029).
-            let shown = workspace
-                .session()
-                .map(|session| session.read(cx).connection.clone());
-            workspace.toggle_modal(window, cx, |window, cx| {
-                let mut modal = OpenGraphModal::new(handle, open_cloud_settings, window, cx);
-                if let Some(connection) = shown.filter(|c| modal.lists(c)) {
-                    modal.select(connection, window, cx);
-                }
-                modal
-            });
-        });
     })
     .detach();
 }
@@ -347,22 +330,6 @@ fn copied_link_note(
     } else {
         (here.to_owned(), None)
     })
-}
-
-/// Opens Settings at Omnigraph Cloud, as `OpenAgentSettings` opens it at Agent: what the Open
-/// dialog's link to the setting does in place of naming where it is (spec 047). The dialog is
-/// handed it ([`open_graph::OpenCloudSettings`]): the app opens Settings, and the dialog knows
-/// nothing of it.
-fn open_cloud_settings(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    if let Some(view) = open_settings(workspace, window, cx) {
-        view.update(cx, |view, cx| {
-            view.show_section(settings_view::CLOUD, window, cx)
-        });
-    }
 }
 
 /// Opens the settings tab, offering the workspace's graph as a scope. The tab says a file it
@@ -795,13 +762,10 @@ fn link_opened(cx: &mut App) {
     }
 }
 
-/// Opens "Open a graph", which reads the sources again and checks the servers it lists.
+/// Opens "Open a graph", the palette's Graphs scope, which checks the servers it lists.
 fn show_open_dialog(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
-    let handle = workspace.downgrade();
     workspace.update(cx, |workspace, cx| {
-        workspace.toggle_modal(window, cx, |window, cx| {
-            OpenGraphModal::new(handle, open_cloud_settings, window, cx)
-        });
+        command_palette::open_graphs(workspace, command_palette::GraphsAt::Graphs, window, cx)
     });
 }
 
@@ -1031,8 +995,10 @@ fn open_cluster_link(
             cx.update(|cx| ask_for_sign_in(&plane, cx));
             let mut waited = Duration::ZERO;
             while !cx.update(|cx| plane.read(cx).holds_sign_in()) && waited < LINK_SIGN_IN_WAIT {
-                cx.background_executor().timer(first_run::WAIT_EVERY).await;
-                waited += first_run::WAIT_EVERY;
+                cx.background_executor()
+                    .timer(command_palette::first_run::WAIT_EVERY)
+                    .await;
+                waited += command_palette::first_run::WAIT_EVERY;
             }
         }
         let reading = cx.update(|cx| {
@@ -1067,19 +1033,17 @@ fn open_cluster_link(
     .detach();
 }
 
-/// Shows "Open a graph" on `plane`, which offers its sign-in: what a link to one of its clusters
-/// asks for first.
+/// Shows "Open a graph" at `plane`'s sign-in: what a link to one of its clusters asks for first.
 fn ask_for_sign_in(plane: &Entity<graph_store::ControlPlane>, cx: &mut App) {
-    let id = plane.entity_id();
+    let key = plane.read(cx).key();
     let show = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
-        let handle = workspace.downgrade();
         workspace.update(cx, |workspace, cx| {
-            workspace.hide_modal(window, cx);
-            workspace.toggle_modal(window, cx, |window, cx| {
-                let mut dialog = OpenGraphModal::new(handle, open_cloud_settings, window, cx);
-                dialog.move_to(open_graph::Place::Plane(id), window, cx);
-                dialog
-            });
+            command_palette::open_graphs(
+                workspace,
+                command_palette::GraphsAt::SignIn(key.clone()),
+                window,
+                cx,
+            )
         });
         window.activate_window();
     };

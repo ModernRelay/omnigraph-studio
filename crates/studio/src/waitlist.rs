@@ -16,8 +16,6 @@ pub(crate) const PREVIEW: &str =
     "Omnigraph Cloud is in private preview. Invitations go out from the waitlist.";
 /// The same, short, before a link: the About window, the local recipe and the Copy Link toast.
 pub(crate) const PREVIEW_SHORT: &str = "Omnigraph Cloud: private preview";
-/// The same under Omnigraph Cloud's own name: its sidebar row.
-pub(crate) const PREVIEW_UNDER_NAME: &str = "Private preview";
 /// The link's label everywhere.
 pub(crate) const JOIN: &str = "Join the waitlist";
 
@@ -239,7 +237,7 @@ mod tests {
     /// The copy states facts: no question, no exclamation, no pitch.
     #[test]
     fn the_copy_is_plain() {
-        for text in [PREVIEW, PREVIEW_SHORT, PREVIEW_UNDER_NAME, JOIN] {
+        for text in [PREVIEW, PREVIEW_SHORT, JOIN] {
             assert!(!text.contains('?') && !text.contains('!'), "{text}");
             assert!(!text.to_lowercase().contains("for you"), "{text}");
         }

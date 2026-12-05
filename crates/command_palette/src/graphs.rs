@@ -90,6 +90,8 @@ pub(crate) enum GraphRow {
     SignIn { plane: Entity<ControlPlane> },
     /// Lists the clusters of each control plane signed in to.
     ByCluster,
+    /// The recipe for a graph on this computer, while the list is empty (spec 029).
+    Local,
     /// Back from the clusters to the graphs.
     AllGraphs,
     /// A cluster of an organization: ↵ shows or hides its graphs.
@@ -135,6 +137,7 @@ impl GraphRow {
             GraphRow::Offered { .. } | GraphRow::AddAddress { .. } => IconName::Plus,
             GraphRow::SignIn { .. } => IconName::UserCheck,
             GraphRow::ByCluster => IconName::ListTree,
+            GraphRow::Local => IconName::Terminal,
             GraphRow::AllGraphs => IconName::ArrowLeft,
             GraphRow::Cluster { expanded, .. } => {
                 if *expanded {
@@ -157,7 +160,7 @@ impl GraphRow {
             GraphRow::Offered { source, .. } => (source.clone(), false),
             GraphRow::AddAddress { .. } => ("Add".into(), false),
             GraphRow::SignIn { .. } => ("Sign in".into(), false),
-            GraphRow::ByCluster | GraphRow::AllGraphs => (String::new(), false),
+            GraphRow::ByCluster | GraphRow::AllGraphs | GraphRow::Local => (String::new(), false),
             GraphRow::Cluster { cluster, .. } => (
                 if cluster.data_endpoint.is_some() {
                     cluster.state.clone()
@@ -225,11 +228,13 @@ impl GraphsState {
                     registry.control_planes.clone(),
                 )
             };
+            // Every server and cluster Studio holds is checked while the scope lists it, as a
+            // start would leave one it reached for nothing yet.
             for connection in connections {
-                if connection.read(cx).server.source == ServerSource::Environment {
-                    continue;
-                }
-                watches.push(connection.update(cx, |c, cx| c.watch(cx)));
+                watches.push(connection.update(cx, |c, cx| {
+                    c.connect_if_idle(cx);
+                    c.watch(cx)
+                }));
                 subscriptions.push(cx.observe(&connection, |this, _, cx| this.refresh_graphs(cx)));
             }
             for plane in planes {
@@ -515,6 +520,16 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
             },
         ));
     }
+    if registry.entries().is_empty() {
+        out.push((
+            GraphRow::Local,
+            Candidate {
+                label: "Make a graph on this computer".into(),
+                key: "local-graph".into(),
+                group: Group::Way,
+            },
+        ));
+    }
     // The text itself, when it reads as an address; else the way to add one.
     let typed = text.trim();
     out.push((
@@ -657,7 +672,10 @@ impl CommandPalette {
                 kept_candidates.push(candidate);
             }
         }
-        let graph_rows: Vec<Row> = rows.into_iter().map(Row::Graph).collect();
+        let graph_rows: Vec<Row> = rows
+            .into_iter()
+            .map(|row| Row::Graph(Box::new(row)))
+            .collect();
         self.fixed = graph_rows.len() + kept_rows.len();
         let mut fixed_rows = graph_rows;
         fixed_rows.extend(kept_rows);
@@ -671,7 +689,7 @@ impl CommandPalette {
     pub(crate) fn selected_graph_row(&self) -> Option<&GraphRow> {
         let ranked = self.matches.get(self.selected)?;
         match &self.rows[ranked.index] {
-            Row::Graph(row) => Some(row),
+            Row::Graph(row) => Some(row.as_ref()),
             _ => None,
         }
     }
@@ -718,6 +736,8 @@ impl CommandPalette {
             GraphRow::AddAddress { url } => self.add_address(url, window, cx),
             GraphRow::SignIn { plane } => plane.update(cx, |plane, cx| plane.sign_in(cx)),
             GraphRow::ByCluster => self.show_clusters(true, window, cx),
+            // The panel shows the recipe; its Open it opens the graph once it runs.
+            GraphRow::Local => {}
             GraphRow::AllGraphs => self.show_clusters(false, window, cx),
             GraphRow::Cluster {
                 plane,
@@ -1155,8 +1175,9 @@ impl CommandPalette {
                                 match &offer {
                                     Offer::OpenGraph => continue,
                                     Offer::TokenField { .. } => {
-                                        let focus = matches!(failure, OpenFailure::TokenRefused { .. })
-                                            && !state.field_focused(window, cx);
+                                        let focus =
+                                            matches!(failure, OpenFailure::TokenRefused { .. })
+                                                && !state.field_focused(window, cx);
                                         if focus {
                                             window.focus(&state.token.focus_handle(cx), cx);
                                         }
@@ -1263,6 +1284,55 @@ impl CommandPalette {
                 plane.read(cx).name()
             ))),
             GraphRow::ByCluster | GraphRow::AllGraphs => return None,
+            GraphRow::Local => {
+                lines.push(text(
+                    "Run these with the Omnigraph CLI: Studio runs none of them. Then Open it \
+                     adds the graph to your graphs and opens it."
+                        .into(),
+                ));
+                for (index, step) in crate::first_run::steps(cfg!(windows))
+                    .into_iter()
+                    .enumerate()
+                {
+                    let command = step.command.clone();
+                    lines.push(
+                        h_flex()
+                            .w_full()
+                            .gap(px(space::SM))
+                            .justify_between()
+                            .child(ds::text::meta(format!("{}. {}", index + 1, step.says)))
+                            .child(
+                                button(&format!("local-step-{index}"), "Copy", ButtonStyle::Subtle)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            command.clone(),
+                                        ));
+                                        if let Some(state) = this.graphs.as_mut() {
+                                            state.said = Some(("Copied.".into(), false));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                buttons.push(
+                    button("local-open", "Open it", ButtonStyle::Filled)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let Some(address) = Address::server(
+                                crate::first_run::LOCAL_ADDRESS,
+                                crate::first_run::LOCAL_GRAPH,
+                            ) else {
+                                return;
+                            };
+                            ConnectionRegistry::global(cx).update(cx, |registry, cx| {
+                                registry.add_entry(Entry::new(address.clone(), Origin::Manual), cx)
+                            });
+                            this.open_address(&address, false, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
             GraphRow::Cluster { cluster, .. } => {
                 if cluster.data_endpoint.is_none() {
                     lines.push(text(

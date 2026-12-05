@@ -25,6 +25,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+serde_norway = { workspace = true }
 graph_store = { workspace = true, features = ["test-support"] }
 futures = { workspace = true }
 gpui = { workspace = true, features = ["test-support"] }

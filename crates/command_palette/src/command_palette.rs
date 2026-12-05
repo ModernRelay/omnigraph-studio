@@ -14,6 +14,7 @@
 // restores that focus, then dispatches. Studio does not depend on Zed's `picker`, which needs
 // `project` and `workspace`; the list, matching and persistence are Studio's own.
 
+pub mod first_run;
 mod graphs;
 mod matching;
 mod recent;
@@ -117,21 +118,43 @@ fn open(
     });
 }
 
+/// Where the Graphs scope opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphsAt {
+    /// The graphs, the first highlighted.
+    Graphs,
+    /// Each control plane's clusters.
+    Clusters,
+    /// The sign-in of the control plane whose key ([`graph_store::ControlPlane::key`]) this is:
+    /// what a link to one of its clusters asks for first.
+    SignIn(String),
+}
+
 /// Opens the palette on its Graphs scope (spec 053): "Open a graph", from wherever Studio
-/// offers it; with `by_cluster`, on each control plane's clusters.
+/// offers it, at `at`.
 pub fn open_graphs(
     workspace: &mut Workspace,
-    by_cluster: bool,
+    at: GraphsAt,
     window: &mut Window,
     cx: &mut gpui::Context<Workspace>,
 ) {
     workspace.hide_modal(window, cx);
     open(workspace, Mode::Picker(Scope::Graphs), window, cx);
-    if by_cluster && let Some(palette) = workspace.active_modal::<CommandPalette>() {
-        palette.update(cx, |palette, cx| {
-            palette.run_graph_row(graphs::GraphRow::ByCluster, false, window, cx)
-        });
-    }
+    let Some(palette) = workspace.active_modal::<CommandPalette>() else {
+        return;
+    };
+    palette.update(cx, |palette, cx| match at {
+        GraphsAt::Graphs => {}
+        GraphsAt::Clusters => palette.run_graph_row(graphs::GraphRow::ByCluster, false, window, cx),
+        GraphsAt::SignIn(plane) => palette.select_key(Some(format!("sign-in:{plane}")), cx),
+    });
+}
+
+/// Whether `workspace` shows the palette on its Graphs scope.
+pub fn shows_graphs(workspace: &Workspace, cx: &App) -> bool {
+    workspace
+        .active_modal::<CommandPalette>()
+        .is_some_and(|palette| palette.read(cx).mode == Mode::Picker(Scope::Graphs))
 }
 
 /// The graph whose saved query files the picker lists, and the files a tab has open already,
@@ -356,7 +379,7 @@ enum Row {
         error: SharedString,
     },
     /// A row of the Graphs scope (spec 053).
-    Graph(graphs::GraphRow),
+    Graph(Box<graphs::GraphRow>),
 }
 
 /// How a row that goes to a thing opens it: in the pane's preview slot, or with `keep` in a tab
@@ -531,6 +554,9 @@ pub(crate) struct CommandPalette {
     /// until every type read has answered.
     searching: bool,
     _subscription: Subscription,
+    /// The actions where the person was are listed: read when the palette opened, or, opened on
+    /// Graphs, when a scope that lists them is first shown.
+    actions_read: bool,
     /// The Graphs scope's panel fields and what it watches.
     graphs: Option<graphs::GraphsState>,
     /// The graph's stored-query catalog, which the graph reads when a view first wants it:
@@ -567,14 +593,19 @@ impl CommandPalette {
         let previous_focus = window.focused(cx);
         let mut rows = Vec::new();
         let mut candidates = Vec::new();
-        add_action_rows(
-            mode,
-            previous_focus.as_ref(),
-            window,
-            cx,
-            &mut rows,
-            &mut candidates,
-        );
+        // "Open a graph" lists no actions, and may open in a window not drawn yet, which has
+        // none to offer: they are read when a scope that lists them is shown.
+        let actions_read = mode != Mode::Picker(Scope::Graphs);
+        if actions_read {
+            add_action_rows(
+                mode,
+                previous_focus.as_ref(),
+                window,
+                cx,
+                &mut rows,
+                &mut candidates,
+            );
+        }
         let mut catalog = None;
         if let (Some(session), Mode::Picker(_)) = (&session, mode) {
             add_type_rows(session, window, cx, &mut rows, &mut candidates);
@@ -671,6 +702,7 @@ impl CommandPalette {
             searching: false,
             _saved: None,
             _subscription: subscription,
+            actions_read,
             graphs: None,
             _catalog: catalog,
         };
@@ -1048,6 +1080,19 @@ impl CommandPalette {
             return;
         }
         self.mode = Mode::Picker(scope);
+        if !self.actions_read && matches!(scope, Scope::All | Scope::Commands) {
+            self.actions_read = true;
+            let (mut rows, mut candidates) = (Vec::new(), Vec::new());
+            add_action_rows(
+                self.mode,
+                self.previous_focus.as_ref(),
+                window,
+                cx,
+                &mut rows,
+                &mut candidates,
+            );
+            self.insert_fixed(rows, candidates, cx);
+        }
         let placeholder = self.mode.placeholder();
         self.query.update(cx, |query, cx| {
             query.set_placeholder_text(placeholder, window, cx)
@@ -1337,7 +1382,7 @@ impl CommandPalette {
                 return;
             }
             Row::Graph(row) => {
-                let row = row.clone();
+                let row = (**row).clone();
                 self.run_graph_row(row, keep, window, cx);
                 return;
             }

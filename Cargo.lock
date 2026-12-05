@@ -1655,6 +1655,7 @@ dependencies = [
  "menu",
  "serde",
  "serde_json",
+ "serde_norway",
  "studio_actions",
  "studio_settings",
  "studio_theme",
