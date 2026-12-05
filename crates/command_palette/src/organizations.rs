@@ -1,17 +1,16 @@
 //! The control planes' organizations and clusters in Studio's words (spec 021): Omnigraph
 //! Cloud, and any other Studio holds (spec 053). One sign-in each serves every organization the
 //! person is a member of. What a cluster's row shows, what a plane's sign-in and a failed read
-//! say, and the CLI commands offered beside them, which the Cloud settings pages
-//! (`cloud_settings`) show. Nothing here draws them.
+//! say, and the CLI commands offered beside them, which the Graphs scope's By cluster shows and
+//! Settings › Omnigraph Cloud words its sign-in with. Nothing here draws them.
 
 use control_client::{ClusterView, ControlError};
 use graph_store::ControlPlane;
 use graph_store::operator_file::ManagedTarget;
-use ui::prelude::*;
 
 /// How a cluster of the list is shown (spec 021, Listing clusters).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ClusterRow {
+pub struct ClusterRow {
     pub name: String,
     pub meta: String,
     /// Shown dimmed: it has no data endpoint, so there is nothing to open.
@@ -24,7 +23,7 @@ pub(crate) struct ClusterRow {
 
 /// The CLI command that makes `cluster` a target, for using it from the CLI too (constitution
 /// VI). Studio needs none to open it or to reopen it.
-pub(crate) fn add_command(cluster: &ClusterView) -> String {
+fn add_command(cluster: &ClusterView) -> String {
     format!(
         "omnigraph target add {} --cluster {}",
         cluster.name, cluster.cluster_id
@@ -33,7 +32,7 @@ pub(crate) fn add_command(cluster: &ClusterView) -> String {
 
 /// The row for `cluster`, listed in `organization` of the control plane at `route`, given the
 /// operator file's managed targets: one names it when it names that whole identity.
-pub(crate) fn cluster_row(
+pub fn cluster_row(
     cluster: &ClusterView,
     managed: &[ManagedTarget],
     route: &str,
@@ -65,14 +64,14 @@ pub(crate) fn cluster_row(
 /// The CLI command that creates a cluster, for an organization with none (constitution VI):
 /// Studio creates none itself (spec 022). `<NAME>` is the person's to fill, and so is the
 /// `--profile` that picks the organization, which the CLI would otherwise take from its default.
-pub(crate) fn create_command() -> String {
+pub fn create_command() -> String {
     "omnigraph cluster create <NAME> --profile <PROFILE>".to_owned()
 }
 
 /// What a sign-in that could not start says, with the control plane called by its name: the
 /// reason is worded for any server (`oauth_client`), and here the server is Omnigraph Cloud, or
 /// another control plane.
-pub(crate) fn plane_words(why: &str, cloud: bool) -> String {
+pub fn plane_words(why: &str, cloud: bool) -> String {
     let (capital, lower) = if cloud {
         ("Omnigraph Cloud", "Omnigraph Cloud")
     } else {
@@ -84,13 +83,13 @@ pub(crate) fn plane_words(why: &str, cloud: bool) -> String {
 
 /// What "No clusters" says: how a cluster is made, beside the command that makes it. Cloud's copy
 /// states the fact and the action, never a pitch (spec 047, Copy).
-pub(crate) const NO_CLUSTERS: &str = "This organization has no clusters. A member whose role \
+pub const NO_CLUSTERS: &str = "This organization has no clusters. A member whose role \
      allows it creates one with the Omnigraph CLI. Then Refresh.";
 
 /// What a sign-in in no organization says: where the waitlist is offered (`waitlist::offered`,
 /// the same rule as its links), that Omnigraph Cloud is in private preview and how invitations
 /// are given (spec 047); on any other plane or address, to ask an owner.
-pub(crate) fn no_organizations(plane: &ControlPlane, account: &str) -> String {
+pub fn no_organizations(plane: &ControlPlane, account: &str) -> String {
     if crate::waitlist::offered(plane) {
         format!(
             "Signed in as {account}. No organization has you as a member yet. Omnigraph Cloud is \
@@ -106,7 +105,7 @@ pub(crate) fn no_organizations(plane: &ControlPlane, account: &str) -> String {
 }
 
 /// A cluster's `state` as the person reads it: the first letter up, `_` as a space.
-pub(crate) fn state_label(state: &str) -> String {
+fn state_label(state: &str) -> String {
     let words = state.replace('_', " ");
     let mut chars = words.chars();
     match chars.next() {
@@ -116,7 +115,7 @@ pub(crate) fn state_label(state: &str) -> String {
 }
 
 /// What a failed read says, in the organization's words (spec 021, Errors).
-pub(crate) fn failure(error: &ControlError, organization: &str) -> String {
+pub fn failure(error: &ControlError, organization: &str) -> String {
     match error {
         ControlError::Unauthenticated(_) => "Sign in needed".to_owned(),
         ControlError::Forbidden(problem) => {
@@ -133,37 +132,63 @@ pub(crate) fn failure(error: &ControlError, organization: &str) -> String {
 }
 
 /// What a control plane is called in the sidebar: Omnigraph Cloud, or its host.
-pub(crate) fn plane_name(route: &str, cloud: bool) -> String {
+pub fn plane_name(route: &str, cloud: bool) -> String {
     graph_store::control_plane::plane_name(route, cloud)
 }
 
 /// "1 purged cluster not shown", "5 purged clusters not shown".
-pub(crate) fn purged_note(purged: usize) -> String {
+pub fn purged_note(purged: usize) -> String {
     match purged {
         1 => "1 purged cluster not shown".to_owned(),
         n => format!("{n} purged clusters not shown"),
     }
 }
 
-/// A cluster's dot: green when ready, amber while it changes, grey otherwise.
-pub(crate) fn state_color(state: &str) -> Color {
-    match state {
-        "ready" => Color::Success,
-        "provisioning" | "updating" | "restoring" | "pausing" | "resuming" => Color::Warning,
-        _ => Color::Muted,
-    }
-}
-
 /// Whether `cluster` was purged: deleted for good, with nothing to open or undo.
-pub(crate) fn is_purged(cluster: &ClusterView) -> bool {
+pub fn is_purged(cluster: &ClusterView) -> bool {
     cluster.state == "purged"
 }
 
-pub(crate) fn oauth_host(route: &str) -> String {
+pub fn oauth_host(route: &str) -> String {
     url::Url::parse(route)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_else(|| route.to_owned())
+}
+
+/// The CLI commands that manage `cluster`, each with its label and key (constitution VI): through
+/// the operator file's target that names it, or, without one, the target `add_command` keeps it
+/// as, by its name. Placeholders in angle brackets are the person's to fill.
+pub fn commands(
+    cluster: &ClusterView,
+    target: Option<&str>,
+) -> Vec<(&'static str, &'static str, String)> {
+    let named = target.unwrap_or(&cluster.name);
+    let mut commands = Vec::new();
+    if target.is_none() {
+        commands.push(("Keep as target", "add", add_command(cluster)));
+    }
+    let cli = |rest: String| format!("omnigraph cluster {rest} --target {named}");
+    commands.extend([
+        ("Status", "status", cli("status".to_owned())),
+        ("History", "history", cli("history".to_owned())),
+        (
+            "Push",
+            "push",
+            cli(
+                "push --config <DIR> --expected-revision <REVISION> --message \"<MESSAGE>\""
+                    .to_owned(),
+            ),
+        ),
+        ("Plan", "plan", cli("plan --rev <REVISION>".to_owned())),
+        ("Apply", "apply", cli("apply --plan <PLAN>".to_owned())),
+        (
+            "Delete",
+            "delete",
+            cli(format!("delete --incarnation {}", cluster.incarnation)),
+        ),
+    ]);
+    commands
 }
 
 #[cfg(test)]
@@ -290,5 +315,30 @@ mod tests {
             ),
             "Control plane unreachable"
         );
+    }
+
+    /// A cluster a target names is managed through that target; one no target names first gets
+    /// the command that keeps it as one.
+    #[test]
+    fn each_command_names_the_clusters_target() {
+        let cluster: ClusterView = serde_json::from_value(serde_json::json!({
+            "cluster_id": "01C", "name": "acme", "incarnation": "01I",
+            "canonical_root": "s3://b/c", "binding": {"mode": "github", "repository": "a/g"},
+            "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
+            "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
+        }))
+        .unwrap();
+        let targeted = commands(&cluster, Some("prod"));
+        assert_eq!(
+            targeted.iter().map(|(_, key, _)| *key).collect::<Vec<_>>(),
+            ["status", "history", "push", "plan", "apply", "delete"]
+        );
+        assert_eq!(
+            targeted[5].2,
+            "omnigraph cluster delete --incarnation 01I --target prod"
+        );
+        let untargeted = commands(&cluster, None);
+        assert_eq!(untargeted[0].2, "omnigraph target add acme --cluster 01C");
+        assert_eq!(untargeted[1].2, "omnigraph cluster status --target acme");
     }
 }

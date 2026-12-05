@@ -14,9 +14,9 @@ mod graph_move;
 mod joint_tests;
 mod keymaps;
 mod listed_graphs;
+use command_palette::{organizations, waitlist};
 pub mod logging;
 mod menus;
-mod organizations;
 mod reduce_motion;
 mod settings_view;
 mod ui_tools;
@@ -25,7 +25,6 @@ mod ui_tools_canvas_tests;
 #[cfg(test)]
 mod ui_tools_tests;
 mod update_status;
-mod waitlist;
 
 use std::collections::HashSet;
 use std::time::Duration;

@@ -94,13 +94,25 @@ pub(crate) enum GraphRow {
     Local,
     /// Back from the clusters to the graphs.
     AllGraphs,
-    /// A cluster of an organization: ↵ shows or hides its graphs.
+    /// A cluster of an organization: ↵ shows or hides its graphs; its panel copies its links
+    /// and holds its Manage section.
     Cluster {
         plane: Entity<ControlPlane>,
         organization: String,
         organization_name: String,
         cluster: ClusterView,
+        /// How it is shown: its state, and the operator file's target that names it.
+        shown: crate::organizations::ClusterRow,
         expanded: bool,
+    },
+    /// What an organization's place in By cluster says instead of clusters: none yet, a read
+    /// that failed, a sign-in in no organization, clusters purged. The cases are data: its words,
+    /// the CLI command that helps, and whether Omnigraph Cloud's waitlist is offered.
+    Note {
+        organization_name: String,
+        says: String,
+        command: Option<String>,
+        waitlist: bool,
     },
     /// A graph of a cluster shown: ↵ adds it when it is not listed, and opens it.
     ClusterGraph {
@@ -121,6 +133,9 @@ impl GraphRow {
                 organization_name, ..
             }
             | GraphRow::ClusterGraph {
+                organization_name, ..
+            }
+            | GraphRow::Note {
                 organization_name, ..
             } => Some(organization_name.clone().into()),
             _ => None,
@@ -147,6 +162,7 @@ impl GraphRow {
                 }
             }
             GraphRow::ClusterGraph { .. } => IconName::Blocks,
+            GraphRow::Note { .. } => IconName::Info,
         }
     }
 
@@ -161,14 +177,8 @@ impl GraphRow {
             GraphRow::AddAddress { .. } => ("Add".into(), false),
             GraphRow::SignIn { .. } => ("Sign in".into(), false),
             GraphRow::ByCluster | GraphRow::AllGraphs | GraphRow::Local => (String::new(), false),
-            GraphRow::Cluster { cluster, .. } => (
-                if cluster.data_endpoint.is_some() {
-                    cluster.state.clone()
-                } else {
-                    "no data endpoint".into()
-                },
-                false,
-            ),
+            GraphRow::Cluster { shown, .. } => (shown.meta.clone(), false),
+            GraphRow::Note { .. } => (String::new(), false),
             GraphRow::ClusterGraph { listed, .. } => (
                 if *listed {
                     "In your graphs".into()
@@ -199,6 +209,9 @@ pub(crate) struct GraphsState {
     said: Option<(SharedString, bool)>,
     /// What answers at an address typed, while Studio looks.
     probing: Option<Task<()>>,
+    /// The cluster whose Manage section is open, at most one: its state and latest delivery are
+    /// read only while it shows (spec 021, Limits).
+    managing: Option<Managing>,
     /// Keeps the health of each server and cluster listed checked while the palette shows it.
     watches: Vec<ConnectionWatch>,
     _subscriptions: Vec<Subscription>,
@@ -250,6 +263,7 @@ impl GraphsState {
             naming: None,
             said: None,
             probing: None,
+            managing: None,
             watches,
             _subscriptions: subscriptions,
         }
@@ -285,6 +299,43 @@ fn signed_in(plane: &ControlPlane) -> bool {
             plane.sign_in_state(),
             graph_store::sign_in::SignIn::SignedIn { .. }
         )
+}
+
+/// An open Manage section: its cluster's row key, and the card that reads the cluster's state
+/// while it is open (none without a sign-in).
+struct Managing {
+    key: String,
+    card: Option<Entity<graph_store::control_plane::ClusterCard>>,
+    _watch: Option<Subscription>,
+}
+
+/// The key of `cluster`'s row in `organization` of `plane`.
+fn cluster_key(plane: &ControlPlane, organization: &str, cluster_id: &str) -> String {
+    format!("cluster:{}/{organization}/{cluster_id}", plane.key())
+}
+
+/// A labelled command, copied with a click (constitution VI).
+fn command_line(label: &'static str, key: &'static str, command: String) -> AnyElement {
+    h_flex()
+        .w_full()
+        .gap(px(space::MD))
+        .min_w_0()
+        .child(
+            div()
+                .w(px(ds::size::FIELD_LABEL))
+                .flex_none()
+                .child(ds::text::meta(label)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(studio_ui::CopyableValue::new(
+                    SharedString::from(format!("command-{key}")),
+                    Some(command),
+                )),
+        )
+        .into_any_element()
 }
 
 /// What the person calls `organization` on `plane`.
@@ -613,22 +664,93 @@ fn cluster_rows(
             group: Group::Cluster,
         },
     ));
+    let managed = registry.operator().managed();
+    let note = |organization_name: String, title: String, says: String, command, waitlist| {
+        let key = format!("note:{organization_name}:{title}");
+        (
+            GraphRow::Note {
+                organization_name,
+                says,
+                command,
+                waitlist,
+            },
+            Candidate {
+                label: title,
+                key,
+                group: Group::Cluster,
+            },
+        )
+    };
     for plane in &registry.control_planes {
         let p = plane.read(cx);
         if !signed_in(p) {
             continue;
         }
-        let Some(Organizations::Listed(organizations)) = p.organizations() else {
-            continue;
+        let organizations = match p.organizations() {
+            Some(Organizations::Listed(organizations)) => organizations,
+            Some(Organizations::Failed(error)) => {
+                out.push(note(
+                    p.name(),
+                    format!("{} could not list your organizations", p.name()),
+                    crate::organizations::failure(error, &p.name()),
+                    None,
+                    false,
+                ));
+                continue;
+            }
+            _ => continue,
         };
+        if organizations.is_empty() {
+            let account = p.account_name().unwrap_or_else(|| "this account".into());
+            out.push(note(
+                p.name(),
+                "In no organization yet".into(),
+                crate::organizations::no_organizations(p, &account),
+                None,
+                crate::waitlist::offered(p),
+            ));
+            continue;
+        }
         for organization in organizations {
             let id = &organization.organization_id;
             let organization_name = p.organization_name(id);
-            let Some(Listing::Listed(listed)) = p.listing(id) else {
-                continue;
+            let listed = match p.listing(id) {
+                Some(Listing::Listed(listed)) => listed,
+                Some(Listing::Failed(error)) => {
+                    out.push(note(
+                        organization_name.clone(),
+                        format!("{organization_name}'s clusters could not be read"),
+                        crate::organizations::failure(error, &organization_name),
+                        None,
+                        false,
+                    ));
+                    continue;
+                }
+                _ => continue,
             };
-            for cluster in &listed.data.clusters {
-                let key = format!("cluster:{}/{id}/{}", p.key(), cluster.cluster_id);
+            let purged = listed
+                .data
+                .clusters
+                .iter()
+                .filter(|cluster| crate::organizations::is_purged(cluster))
+                .count();
+            let clusters: Vec<&ClusterView> = listed
+                .data
+                .clusters
+                .iter()
+                .filter(|cluster| !crate::organizations::is_purged(cluster))
+                .collect();
+            if clusters.is_empty() {
+                out.push(note(
+                    organization_name.clone(),
+                    "No clusters yet".into(),
+                    crate::organizations::NO_CLUSTERS.into(),
+                    Some(crate::organizations::create_command()),
+                    false,
+                ));
+            }
+            for cluster in clusters {
+                let key = cluster_key(p, id, &cluster.cluster_id);
                 let expanded = state.expanded.contains(&key);
                 out.push((
                     GraphRow::Cluster {
@@ -636,6 +758,7 @@ fn cluster_rows(
                         organization: id.clone(),
                         organization_name: organization_name.clone(),
                         cluster: cluster.clone(),
+                        shown: crate::organizations::cluster_row(cluster, &managed, &p.route, id),
                         expanded,
                     },
                     Candidate {
@@ -681,6 +804,15 @@ fn cluster_rows(
                         },
                     ));
                 }
+            }
+            if purged > 0 {
+                out.push(note(
+                    organization_name.clone(),
+                    crate::organizations::purged_note(purged),
+                    "A purged cluster's data is gone; the control plane still lists it.".into(),
+                    None,
+                    false,
+                ));
             }
         }
     }
@@ -784,8 +916,8 @@ impl CommandPalette {
             GraphRow::AddAddress { url } => self.add_address(url, window, cx),
             GraphRow::SignIn { plane } => plane.update(cx, |plane, cx| plane.sign_in(cx)),
             GraphRow::ByCluster => self.show_clusters(true, window, cx),
-            // The panel shows the recipe; its Open it opens the graph once it runs.
-            GraphRow::Local => {}
+            // The panel shows the recipe, or the note's words and command.
+            GraphRow::Local | GraphRow::Note { .. } => {}
             GraphRow::AllGraphs => self.show_clusters(false, window, cx),
             GraphRow::Cluster {
                 plane,
@@ -793,11 +925,7 @@ impl CommandPalette {
                 cluster,
                 ..
             } => {
-                let key = format!(
-                    "cluster:{}/{organization}/{}",
-                    plane.read(cx).key(),
-                    cluster.cluster_id
-                );
+                let key = cluster_key(plane.read(cx), &organization, &cluster.cluster_id);
                 let Some(state) = self.graphs.as_mut() else {
                     return;
                 };
@@ -1039,6 +1167,50 @@ impl CommandPalette {
         cx.notify();
     }
 
+    /// Whether a cluster's Manage section is open.
+    #[cfg(test)]
+    pub(crate) fn manages(&self) -> bool {
+        self.graphs
+            .as_ref()
+            .is_some_and(|state| state.managing.is_some())
+    }
+
+    /// Opens the Manage section of the cluster `cluster_id`, closing any other, or closes it when
+    /// it is open: its state is read only while the section shows (spec 021, Limits).
+    pub(crate) fn toggle_manage(
+        &mut self,
+        plane: Entity<ControlPlane>,
+        organization: String,
+        cluster_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = cluster_key(plane.read(cx), &organization, &cluster_id);
+        if self
+            .graphs
+            .as_ref()
+            .and_then(|state| state.managing.as_ref())
+            .is_some_and(|managing| managing.key == key)
+        {
+            if let Some(state) = self.graphs.as_mut() {
+                state.managing = None;
+            }
+            cx.notify();
+            return;
+        }
+        let card = ControlPlane::card(&plane, Some(organization), cluster_id, cx);
+        let watch = card
+            .as_ref()
+            .map(|card| cx.observe(card, |_, _, cx| cx.notify()));
+        if let Some(state) = self.graphs.as_mut() {
+            state.managing = Some(Managing {
+                key,
+                card,
+                _watch: watch,
+            });
+        }
+        cx.notify();
+    }
+
     /// Asks before the chosen graph leaves the list, counting its saved queries here.
     fn ask_removal(&mut self, address: Address, cx: &mut Context<Self>) {
         let queries = studio_settings::saved_queries(&address.key()).len();
@@ -1155,6 +1327,8 @@ impl CommandPalette {
         };
         let mut lines: Vec<AnyElement> = Vec::new();
         let mut buttons: Vec<AnyElement> = Vec::new();
+        // What follows the buttons: a cluster's Manage section, a note's command.
+        let mut after: Vec<AnyElement> = Vec::new();
         match &row {
             GraphRow::Listed {
                 address,
@@ -1392,7 +1566,13 @@ impl CommandPalette {
                         .into_any_element(),
                 );
             }
-            GraphRow::Cluster { cluster, .. } => {
+            GraphRow::Cluster {
+                plane,
+                organization,
+                cluster,
+                shown,
+                ..
+            } => {
                 if cluster.data_endpoint.is_none() {
                     lines.push(text(
                         "This cluster has no data endpoint yet, so it has no graphs to open."
@@ -1420,6 +1600,72 @@ impl CommandPalette {
                             .into_any_element(),
                     );
                 }
+                // Manage: the cluster's state and latest delivery, read while it shows, and the
+                // CLI command for each change Studio does not make itself (spec 021, VI).
+                let key = cluster_key(plane.read(cx), organization, &cluster.cluster_id);
+                let managing = state
+                    .managing
+                    .as_ref()
+                    .filter(|managing| managing.key == key);
+                let toggle = (
+                    plane.clone(),
+                    organization.clone(),
+                    cluster.cluster_id.clone(),
+                );
+                buttons.push(
+                    button("cluster-manage", "Manage", ButtonStyle::Subtle)
+                        .toggle_state(managing.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let (plane, organization, cluster_id) = toggle.clone();
+                            this.toggle_manage(plane, organization, cluster_id, cx)
+                        }))
+                        .into_any_element(),
+                );
+                if let Some(managing) = managing {
+                    let read = match &managing.card {
+                        Some(card) => card.read(cx).lines(),
+                        None => vec!["Sign in to read the cluster's state.".to_owned()],
+                    };
+                    after.extend(read.into_iter().map(text));
+                    for (label, key, command) in
+                        crate::organizations::commands(cluster, shown.target.as_deref())
+                    {
+                        after.push(command_line(label, key, command));
+                    }
+                }
+            }
+            GraphRow::Note {
+                says,
+                command,
+                waitlist,
+                ..
+            } => {
+                lines.push(text(says.clone()));
+                if let Some(command) = command {
+                    after.push(command_line("Command", "note", command.clone()));
+                }
+                if *waitlist {
+                    buttons.push(
+                        button(
+                            "note-waitlist",
+                            crate::waitlist::JOIN,
+                            ButtonStyle::Outlined,
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(studio_actions::workspace::JoinCloudWaitlist {
+                                    from: Some(
+                                        crate::waitlist::Surface::NoOrganizations
+                                            .content()
+                                            .to_owned(),
+                                    ),
+                                }),
+                                cx,
+                            )
+                        })
+                        .into_any_element(),
+                    );
+                }
             }
             GraphRow::ClusterGraph { listed, .. } => lines.push(text(if *listed {
                 "↵ opens it.".into()
@@ -1444,6 +1690,7 @@ impl CommandPalette {
                 .when(!buttons.is_empty(), |panel| {
                     panel.child(h_flex().flex_wrap().gap(px(space::SM)).children(buttons))
                 })
+                .children(after)
                 .children(said)
                 .into_any_element(),
         )

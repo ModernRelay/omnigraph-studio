@@ -16,6 +16,8 @@
 
 pub mod first_run;
 mod graphs;
+pub mod organizations;
+pub mod waitlist;
 pub use graphs::open_in_a_window;
 mod matching;
 mod recent;
@@ -1457,8 +1459,27 @@ impl CommandPalette {
         // A click runs the row clicked, by its key: rows that came in since this frame was
         // drawn (nodes found, saved queries) can have moved it.
         let key = candidate.key.clone();
-        let label =
-            HighlightedLabel::new(candidate.label.clone(), ranked.positions.clone()).truncate();
+        // A graph's row names the graph first, and where it lives after it, muted: the label
+        // matched as one text, its letters marked in the name.
+        let label: AnyElement = match (row, candidate.label.split_once(" · ")) {
+            (Row::Graph(_), Some((name, place))) => {
+                let positions = ranked
+                    .positions
+                    .iter()
+                    .copied()
+                    .filter(|at| *at < name.len())
+                    .collect();
+                h_flex()
+                    .min_w_0()
+                    .gap(px(space::MD))
+                    .child(HighlightedLabel::new(name.to_owned(), positions).truncate())
+                    .child(studio_ui::ds::text::meta(place.to_owned()).truncate())
+                    .into_any_element()
+            }
+            _ => HighlightedLabel::new(candidate.label.clone(), ranked.positions.clone())
+                .truncate()
+                .into_any_element(),
+        };
         let muted = |text: String| studio_ui::ds::text::muted(text).into_any_element();
         let end: AnyElement = match row {
             Row::Action { action, .. } => match &self.previous_focus {
@@ -3057,5 +3078,94 @@ mod tests {
         assert!(Scope::All.includes(Group::Graph));
         assert!(!Scope::All.includes(Group::Cluster));
         assert!(!Scope::Types.includes(Group::Graph));
+    }
+
+    /// By cluster lists each organization's clusters under its name, says why an organization
+    /// shows none, and opens one cluster's Manage section in its panel.
+    #[gpui::test]
+    async fn by_cluster_lists_clusters_and_manages_one(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let plane = cx.update(|cx| {
+            ConnectionRegistry::global(cx).update(cx, |registry, cx| {
+                registry.hold_cloud_for_tests("https://control.test", cx)
+            })
+        });
+        let acme: control_client::Envelope<control_client::ClusterList> =
+            serde_json::from_value(json!({
+                "data": {"clusters": [{
+                    "cluster_id": "01C", "name": "acme", "incarnation": "01I",
+                    "canonical_root": "s3://b/c",
+                    "binding": {"mode": "github", "repository": "a/g", "ref": "main"},
+                    "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
+                    "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
+                    "data_endpoint": "https://acme.test",
+                    "mcp_url": "https://acme.test/mcp",
+                }]},
+                "meta": {"provenance": "service_db", "assurance": "observed", "stale": false,
+                         "observed_at": "2026-11-05T00:00:00Z"},
+            }))
+            .unwrap();
+        let empty: control_client::Envelope<control_client::ClusterList> =
+            serde_json::from_value(json!({
+                "data": {"clusters": []},
+                "meta": {"provenance": "service_db", "assurance": "observed", "stale": false,
+                         "observed_at": "2026-11-05T00:00:00Z"},
+            }))
+            .unwrap();
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(
+                vec![
+                    control_client::OrganizationSummary {
+                        organization_id: "org_1".into(),
+                        name: Some("Acme".into()),
+                    },
+                    control_client::OrganizationSummary {
+                        organization_id: "org_2".into(),
+                        name: Some("Quiet".into()),
+                    },
+                ],
+                vec![
+                    ("org_1".into(), graph_store::Listing::Listed(acme)),
+                    ("org_2".into(), graph_store::Listing::Listed(empty)),
+                ],
+                cx,
+            )
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_graph_row(graphs::GraphRow::ByCluster, false, window, cx)
+        });
+        cx.run_until_parked();
+        let rows = listed(&palette, cx);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0], "all-graphs");
+        assert!(
+            rows[1].starts_with("cluster:") && rows[1].ends_with("/org_1/01C"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[2], "note:Quiet:No clusters yet");
+        // The cluster's panel opens its Manage section, which offers the CLI's commands.
+        palette.update_in(cx, |palette, window, cx| {
+            palette.select(1, cx);
+            let Some(graphs::GraphRow::Cluster {
+                plane,
+                organization,
+                cluster,
+                ..
+            }) = palette.selected_graph_row().cloned()
+            else {
+                panic!("a cluster is chosen");
+            };
+            let _ = window;
+            palette.toggle_manage(plane, organization, cluster.cluster_id, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("palette-graph-panel").is_some(),
+            "the cluster's panel is drawn"
+        );
+        let managing = palette.read_with(cx, |palette, _| palette.manages());
+        assert!(managing, "Manage is open");
     }
 }
