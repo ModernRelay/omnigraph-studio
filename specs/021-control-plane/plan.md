@@ -170,29 +170,28 @@ a sign-in on the web for each organization. Without a control-plane sign-in, a c
 offers its own is signed in to as before. When the plane signs in later, a cluster that asked
 for its own sign-in and holds none takes the plane's token; one that holds a sign-in keeps it.
 
-### The settings pages
+### Where clusters are shown
 
-Omnigraph Cloud and the clusters are two sections of Settings, since clusters need not be
-Omnigraph Cloud's: a CLI profile may name another control plane (2026-11-06; the first version
-put both on one page).
+Settings has one section for this, **Omnigraph Cloud**: the `default_control_plane` address
+(spec 053), and under it Omnigraph Cloud's sign-in: what it holds, with Sign in, Cancel, or Sign
+out and Refresh. Nothing is listed there.
 
-- **Omnigraph Cloud**: the `omnigraph_cloud` address, and under it Omnigraph Cloud's sign-in:
-  what it holds, with Sign in, Cancel, or Sign out and Refresh, and the CLI profiles that use
-  it. Nothing is listed here.
-- **Clusters**, after it: every control plane Studio holds, each under its name ("Omnigraph
-  Cloud", or its host). A plane not signed in to shows its Sign in; another plane than
-  Omnigraph Cloud shows its sign-in over its organizations, since it has no section of its own.
-- **Each organization**, by name, with the CLI profiles in it, and a card of its clusters (purged
-  ones counted, not listed). A cluster shows its state and CLI target, Copy MCP link, and its MCP
-  link, data endpoint, id and repository, each copied with a click.
-- **Manage**, on each cluster, opens a section under it, one cluster at a time: its state and
-  latest delivery, read as the connection chip's card reads them while the section is open, and
-  the CLI command for each change Studio does not make (VI): status, history, push, plan, apply
-  and delete, through the CLI target that names the cluster, or first the `omnigraph target add`
-  that keeps it as one. Making these changes in Studio is spec 022.
+Every control plane's organizations and clusters are in Open a graph, the palette's Graphs scope,
+under By cluster (spec 053, Open a graph; 2026-12-05, where the first versions had a Clusters
+section of Settings):
 
-The lists are read when Clusters shows and let go when it no longer does, as the Open dialog's
-are. Nothing is read on a timer.
+- **Each organization**, by name, with its clusters (purged ones counted, not listed); an
+  organization with none says how one is made, with the CLI command; a sign-in in no
+  organization says why, with Omnigraph Cloud's waitlist where it is offered (spec 047).
+- **A cluster** shows its state and the operator file's target that names it; its panel copies
+  its MCP link, data endpoint and id.
+- **Manage**, in a cluster's panel, one cluster at a time: its state and latest delivery, read as
+  the connection chip's card reads them while it shows, and the CLI command for each change
+  Studio does not make (VI): status, history, push, plan, apply and delete, through the CLI
+  target that names the cluster, or first the `omnigraph target add` that keeps it as one.
+  Making these changes in Studio is spec 022.
+
+The lists are read when By cluster shows. Nothing is read on a timer.
 
 ### Errors
 
@@ -375,7 +374,7 @@ of the client, cluster sign-ins included.
 | 2026-11-05 | The authorize request cannot name an organization | WorkOS Connect reference, `GET /oauth2/authorize` | Parameters: `client_id`, `nonce`, `redirect_uri`, `response_type`, `scope`, `state`, PKCE. No organization, no `prompt`: `prompt=login` asking is undocumented |
 | 2026-11-05 | A person has one organization through Studio's client at a time, and every token of it follows | WorkOS Connect reference, token exchange ("`org_id` reflects the organization currently associated with the user's consent"); a live experiment: a sign-in in A, a second choosing B, then a refresh of each | Both sign-ins shared one consent (`sid`); the refresh of the token issued in A named B. Cluster sign-ins (spec 016) use the same client and consent |
 | 2026-11-05 | The control plane scopes every request to the token's `org_id` | Its source, read with its owners' access | Membership of `org_id` checked; no request names an organization; nothing lists a person's organizations |
-| 2026-11-06 | The settings page copies a cluster's MCP link and lets its lists go | `cargo test -p studio the_page_copies_a_clusters_mcp_link` | The click puts `https://acme.test/mcp` on the clipboard; hidden, the plane holds no organizations |
+| 2026-11-06 | The settings page copies a cluster's MCP link and lets its lists go | `cargo test -p studio the_page_copies_a_clusters_mcp_link` (since 2026-12-05 the clusters are in By cluster: `cargo test -p command_palette by_cluster_lists_clusters_and_manages_one`) | The click puts `https://acme.test/mcp` on the clipboard; hidden, the plane holds no organizations |
 | 2026-11-06 | A control plane's sign-in is preferred over a cluster's own | `cargo test -p graph_store a_control_plane_sign_in_is_preferred`, which fails with the preference removed | The plane's token connects a cluster that offers its own sign-in, made before or after the plane signed in, and one that offered its own already; nothing opens a browser |
 
 ## Corrections

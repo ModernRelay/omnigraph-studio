@@ -515,6 +515,11 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     (Design, Open a graph), on the palette's design and keys, and the dialog, its control-plane
     panes and the helpers only it used are gone. The first run's recipe is a row of the empty
     list whose Open it adds and opens the graph, which says Not answering, with Try again, until
-    the server runs: the recipe no longer waits for the server itself. Settings keeps its
-    Clusters page: its Manage section (a cluster's state and latest delivery, and the commands
-    for what Studio does not change itself) has no place in the picker yet.
+    the server runs: the recipe no longer waits for the server itself. Settings' Clusters
+    section goes with it: By cluster lists each organization's clusters, and a cluster's panel
+    holds its Manage section (its state and latest delivery, read while it shows, and the CLI
+    command for each change Studio does not make itself); an organization with no clusters, a
+    sign-in in no organization, a failed read and purged clusters are a note row each (spec 021,
+    Where clusters are shown). The wording both use (`organizations`, `waitlist`) is the
+    palette's, which the app depends on. A row names the graph first and where it lives after it,
+    muted.
