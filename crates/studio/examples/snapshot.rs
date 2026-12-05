@@ -44,7 +44,7 @@
 //! three at the right) or `linux-left` (close at the left, as some desktops lay them out).
 //! Remembered tabs are not restored unless `OMNIGRAPH_STUDIO_NO_RESTORE=0`. The run
 //! keeps its state in a fresh temporary directory unless `OMNIGRAPH_STUDIO_DATA` names one, so
-//! it neither reads nor writes the app's settings, tabs or conversations.
+//! it neither reads nor writes the app's settings or tabs.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -685,13 +685,6 @@ impl Reads {
 }
 
 fn main() {
-    // On Windows the agent panel starts the running executable as the agent's launcher (spec
-    // 013); answer that here as Studio's own binary does.
-    let raw: Vec<_> = std::env::args_os().skip(1).collect();
-    if raw.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new(agent_panel::LAUNCH_COMMAND))
-    {
-        std::process::exit(agent_panel::launch_agent(raw.into_iter().skip(1)));
-    }
     // Start without remembered tabs so a render depends only on its actions; set the variable
     // to 0 to check restoring.
     if std::env::var_os("OMNIGRAPH_STUDIO_NO_RESTORE").is_none() {

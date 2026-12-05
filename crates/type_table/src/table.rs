@@ -729,7 +729,7 @@ pub struct Opening {
     pub layout: ColumnLayout,
     /// The saved view the tab is (spec 024), by id: what it saves to and is named by.
     pub view: Option<String>,
-    /// The tab's own key, for a filtered table opened beside the type's own (spec 032): it is
+    /// The tab's own key, for a filtered table opened beside the type's own: it is
     /// not the type's table, which stays as the person has it.
     pub own_key: Option<String>,
 }
@@ -968,7 +968,7 @@ pub struct TypeTable {
     _subscriptions: Vec<Subscription>,
     /// The saved view this tab is (spec 024), by id; `None` is the type's own table.
     view_id: Option<String>,
-    /// The key of a filtered table opened beside the type's own (spec 032).
+    /// The key of a filtered table opened beside the type's own.
     own_key: Option<String>,
     /// How often the table drew, for the test that moving through the offers draws it and
     /// leaves the grid alone.
@@ -1094,23 +1094,6 @@ impl Item for TypeTable {
 
     fn held_at(&self, _cx: &App) -> Option<String> {
         self.at_commit.clone()
-    }
-
-    /// The rows picked, or else the row under the cursor, by id (spec 032).
-    fn selected_ids(&self, _cx: &App) -> Option<studio_workspace::SelectedIds> {
-        let ids: Vec<String> = if self.selection.is_empty() {
-            self.cursor_row()
-                .map(|row| row.id.clone())
-                .into_iter()
-                .collect()
-        } else {
-            self.selection.iter().cloned().collect()
-        };
-        (!ids.is_empty()).then(|| studio_workspace::SelectedIds {
-            type_name: Some(self.type_name.clone()),
-            ids,
-            root: None,
-        })
     }
 
     /// The row under the cursor, with the values the table holds of it.

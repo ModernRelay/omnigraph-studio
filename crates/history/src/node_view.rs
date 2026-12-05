@@ -222,22 +222,8 @@ impl Item for NodeHistoryView {
         }))
     }
 
-    fn selected_ids(&self, _cx: &App) -> Option<studio_workspace::SelectedIds> {
-        Some(studio_workspace::SelectedIds {
-            type_name: Some(self.type_name.clone()),
-            ids: vec![self.id.clone()],
-            root: None,
-        })
-    }
-
     fn is_stale(&self, _cx: &App) -> bool {
         self.newer
-    }
-
-    fn settling(&self, _cx: &App) -> bool {
-        matches!(self.state, State::Reading)
-            || matches!(self.older, Older::Reading(_))
-            || matches!(self.search, Search::Running)
     }
 
     fn caches_its_parts(&self) -> bool {
@@ -850,8 +836,6 @@ impl NodeHistoryView {
         let mut facts: Vec<String> = Vec::new();
         if studio {
             facts.push("Studio".into());
-        } else if newest.by_agent() {
-            facts.push("agent".into());
         }
         if newest.created() {
             facts.push("created".into());
@@ -2323,9 +2307,8 @@ mod tests {
         assert_eq!(listings(&asked), 1, "nothing is asked again by itself");
         failing.store(false, Ordering::SeqCst);
         view.update(cx, |view, cx| view.reload(cx));
-        view.read_with(cx, |view, cx| {
+        view.read_with(cx, |view, _| {
             assert!(matches!(view.state, State::Reading), "reading again");
-            assert!(Item::settling(view, cx));
         });
         cx.run_until_parked();
         assert_eq!(listings(&asked), 2);
@@ -2401,7 +2384,7 @@ mod tests {
         let before = renders(cx);
         session.update(cx, |_, cx| {
             cx.emit(SessionEvent::Committed {
-                branch: "agent/x".into(),
+                branch: "other/x".into(),
             })
         });
         cx.run_until_parked();

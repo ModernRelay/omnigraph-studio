@@ -37,11 +37,6 @@ pub const FLOOR: &str = "0.14.0";
 /// taken on the strength of the contract and the table, and reported as untested.
 pub const TESTED: &[&str] = &["0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1"];
 
-/// The first CLI release the agent panel drives: 0.14.0's CLI does not read the version-1
-/// operator configuration Studio writes for the agent's CLI (found by the compatibility job,
-/// 2026-12-02).
-pub const AGENT_CLI_FIRST_RELEASE: &str = "0.15.0";
-
 /// A server feature Studio uses where the server serves it, and does without otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServerFeature {
@@ -611,12 +606,6 @@ mod tests {
     fn the_tested_set_begins_at_the_floor() {
         assert_eq!(TESTED[0], FLOOR);
         assert!(TESTED.windows(2).all(|w| version(w[0]) < version(w[1])));
-    }
-
-    /// The agent's CLI is a supported release.
-    #[test]
-    fn the_agent_cli_is_a_supported_release() {
-        assert!(version(AGENT_CLI_FIRST_RELEASE) >= oldest());
     }
 
     fn features(version: &str) -> ServerFeatures {

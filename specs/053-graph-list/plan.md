@@ -36,7 +36,9 @@ Studio.
 - V: an entry whose source changed is marked and offered an update. It never changes by
   itself.
 - VI: where an `omnigraph` command does the same (`target add`, `cluster list`), Studio shows
-  it. Studio no longer runs it.
+  it. No Studio code runs the `omnigraph` program: Studio reads the operator file with
+  `omnigraph-config`, and the person runs the CLI and hands its output to Studio
+  (`omnigraph-studio token set`, Studio's own binary).
 - IX: each source is read with a time limit and a size cap, when the picker opens and on
   Refresh, never on a timer.
 - XII: the validation log below.
@@ -364,9 +366,8 @@ disables the token field.
 | 2026-12-03 | Export needs a pipe and fails off Unix | Read `stdout_is_pipe`, `commands/targets/mod.rs:454` | Holds |
 | 2026-12-03 | Another app reading the CLI's keychain item is prompted | Apple's default access list for `SecKeychainItem`; the CLI sets none | Not yet run |
 | 2026-12-03 | An app opened from the Dock gets no shell variables | macOS launch behavior | Not yet run |
-| 2026-12-04 | `cli_tokens.rs` serves Studio's servers alone | Read `graph_store::cli` (`graph_store.rs`) and its users at `f65198f` | Does not hold: the agent panel finds, probes and runs the agent's CLI through it (spec 013), and `omnigraph_cli` chooses that CLI (Corrections 1) |
-| 2026-12-04 | GPUI keeps an item per service and account | Read `App::write_credentials(url, username, password)` at Zed `v1.27.0` | One item per key string, its user the account (Corrections 2) |
-| 2026-12-04 | Saved state is filed under one key | `git grep overrides_key` at `f65198f` | Also the agent's conversations, by `sessions.json` and `graph_cwd` (Corrections 4) |
+| 2026-12-04 | GPUI keeps an item per service and account | Read `App::write_credentials(url, username, password)` at Zed `v1.27.0` | One item per key string, its user the account (Corrections 1) |
+| 2026-12-04 | Saved state is filed under one key | `git grep overrides_key` at `f65198f` | Holds: settings, tabs and drafts, and the saved queries' folder |
 | 2026-12-04 | The CLI of #1664 writes a version-1 file `omnigraph-config` reads; an unknown field reads; `version: 2` is said and the CLI refuses it | Joint check 1, `script/joint-test` with the CLI at `814534e1` | Holds |
 | 2026-12-04 | `omnigraph studio --json` prints the new link for a server and a managed target; Studio resolves it by rules 1 to 3 | Joint check 2 | Holds; on a box with no handler the CLI exits 2 (`studio_unavailable`) and still prints `link` |
 | 2026-12-04 | A local server that needs a token gets one asked for, kept, and asked for again when wrong | Joint check 3, `omnigraph-server` at `814534e1` behind `script/dev-server` | Holds: its 401 offers no sign-in, a wrong token is refused, the kept one connects the next start |
@@ -377,47 +378,39 @@ disables the token field.
 
 Made while building it (2026-12-04), where the code showed the plan wrong or silent.
 
-1. **The agent's CLI stays.** `cli_tokens.rs` also found, probed and ran the agent panel's
-   `omnigraph` CLI (spec 013), and `omnigraph_cli` chose it. That part moved to
-   `agent_panel::cli`, whose probe now checks the HTTP contract alone; `omnigraph_cli` stays, as
-   the agent's CLI. What goes away is everything that ran the CLI for Studio's servers and
-   tokens: no connection, source or link runs it.
-2. **The token's keychain item.** GPUI keys an item by one string, with its user as the account,
+1. **The token's keychain item.** GPUI keys an item by one string, with its user as the account,
    so the item is `dev.omnigraph.studio.server-token:<origin>`, its account the origin. A server's
    sign-in (spec 016) is kept by the origin too, where it was kept by the CLI target's name: one
    identity per server. A sign-in kept under a target's name is not read again.
-3. **Transports are not carried.** A target's own proxy or certificate authority
+2. **Transports are not carried.** A target's own proxy or certificate authority
    (`transport`) is not copied into the list: an entry holds an address, and Studio's client
    trusts the system's roots and proxy settings (`SSL_CERT_FILE` names a bundle, as
    `script/dev-sign-in` does). Deferred: a transport per server.
-4. **The move takes the agent's conversations too.** They are filed under the same key, in the
-   agent's sessions index; their records are filed under the new key, and their working folders
-   stay where the agent's own records find them.
-5. **The move's rule 2 for a managed target** also needs the target's `endpoint` to be the old
+3. **The move's rule 2 for a managed target** also needs the target's `endpoint` to be the old
    key's URL, as a server target's must be: the old key was the endpoint, and a name given to
    another target must not take a graph's state. A managed target without one resolves nothing.
-6. **Saved queries' folder names lose characters** (`/` becomes `~`, others `_`), so the move
+4. **Saved queries' folder names lose characters** (`/` becomes `~`, others `_`), so the move
    finds a folder's key from the keys it knows, else from a known `<target>@<url>/` and the rest
    of the name as the graph id; with none, or more than one, the folder stays. Tabs and drafts
    are files named by a hash of the key, found only by hashing the keys Studio can name.
-7. **Saved windows are rewritten** in the new shape `{address, branch}`; a graph whose key
+5. **Saved windows are rewritten** in the new shape `{address, branch}`; a graph whose key
    resolves to nothing leaves its window, its saved state staying where it is.
-8. **The development server stays.** `OMNIGRAPH_STUDIO_SERVER` and `OMNIGRAPH_STUDIO_TOKEN`,
+6. **The development server stays.** `OMNIGRAPH_STUDIO_SERVER` and `OMNIGRAPH_STUDIO_TOKEN`,
    which Studio's scripts and snapshots use, open a server that is in no list and adds nothing to
    it. "Never reads a token from a variable" is about the operator file's token sources.
-9. **Add by address without a graph id** tells a server from a control plane by the server's
+7. **Add by address without a graph id** tells a server from a control plane by the server's
    `/healthz`: one that answers with the contract header is a server, whose graphs are listed;
    another `https://` address is held as a control plane for the run, offering its sign-in.
-10. **A graph a window has open** is neither removed nor updated until it is closed: its tabs
-    would be written again under the old key.
-11. **Rule 2 waits for the sign-in.** A link to a cluster of a control plane Studio holds and is
-    not signed in to shows "Open a graph" at that control plane, and goes on once the sign-in is
-    held, for up to ten minutes.
-12. **A cluster made again** is found from the control plane's list of the organization, read
+8. **A graph a window has open** is neither removed nor updated until it is closed: its tabs
+   would be written again under the old key.
+9. **Rule 2 waits for the sign-in.** A link to a cluster of a control plane Studio holds and is
+   not signed in to shows "Open a graph" at that control plane, and goes on once the sign-in is
+   held, for up to ten minutes.
+10. **A cluster made again** is found from the control plane's list of the organization, read
     while the Open dialog shows it; its graph offers Remove, not Keep.
-13. **The pin.** `script/check-pins.py` now checks that every Omnigraph crate Studio links is at
+11. **The pin.** `script/check-pins.py` now checks that every Omnigraph crate Studio links is at
     the pinned release; `omnigraph-config` at #1664's commit fails it until a release carries it.
-14. **A graph says what credential it lacks, on its own page, whatever opened it.** The plan
+12. **A graph says what credential it lacks, on its own page, whatever opened it.** The plan
     put the control plane's sign-in in the link's path alone (rule 2), so a cluster's graph
     restored from the list or opened from the Open dialog, its control plane signed out, got no
     data token, sent its reads without one, and its page took the 401 for a missing server token.
@@ -428,7 +421,7 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     token field and Connect, which keep the token in the one keychain item. The Open dialog's pane
     for a cluster asks the same. The page names the graph (its label, else its id) and where it
     lives (the control plane's name, or the server's host and port).
-15. **A refused identity is spoken to, once, with what helps.** A signed-in person refused a
+13. **A refused identity is spoken to, once, with what helps.** A signed-in person refused a
     graph by its policy (a 403) saw "This token may not read" it, the Data panel repeated the
     failure with the server's cut text and a Try again that would be refused again, the top bar
     kept the branch, "read only" and "Environment not set" of a graph that never opened, and the
@@ -457,33 +450,33 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     page's title, with a warning dot. Try again is offered only where the failure can pass by
     itself (the server did not answer, its answer could not be read), never for a refusal, and
     no longer for a token the server did not receive.
-16. **A link that starts Studio was lost.** `open_windows` opened the saved windows as empty
+14. **A link that starts Studio was lost.** `open_windows` opened the saved windows as empty
     shells, waited for the control planes of the clusters they named (up to five seconds), then
     filled them. A link that came meanwhile, by argument or by the platform's open-URL event,
     opened in the active shell, and the fill replaced its graph or, for a shell with nothing
     left to reopen, closed the window: the link did nothing visible. The empty shells were the
     blank "No graph open" window seen before the restored ones. Now no window opens until it can
     show its graphs, and links that come while the windows reopen wait for them and open after.
-17. **A link never takes a window with another graph.** A link opens its graph in the window
+15. **A link never takes a window with another graph.** A link opens its graph in the window
     that has it open, else in a window with no graph, else in a new window. Before, it opened in
     the active window and replaced that window's graph and tabs.
-18. **One rule for a graph open in a window** (Correction 10). The check read each window, and
+16. **One rule for a graph open in a window** (Correction 8). The check read each window, and
     a window cannot be read while it handles an event, so the dialog's own window seemed to hold
     nothing and Remove went through. Which window has a graph open is now read from the
     workspaces themselves (`studio_workspace::workspaces`). Remove and Update are disabled
     while it is open, saying "Close GRAPH in its window first", and refuse with it. The window's
     graph menu counts and lists only the graphs the list holds, named and ordered as the list
     names and orders them.
-19. **A cluster has one name, its control plane's.** A cluster connection took the name of the
+17. **A cluster has one name, its control plane's.** A cluster connection took the name of the
     first graph of the list on it (its label or id, "spike"), and a toast that read the control
     plane called the same cluster by its own name. Each entry now keeps its cluster's and its
     organization's names as the control plane last gave them (`cluster_name`,
     `organization_name`), taken from the control plane's lists when it has read them, else read
     once a sign-in is held; until then a cluster is named by its graph. The link question, the
     connection, the Open dialog and the hover card ("strategy · Until Labs") use them.
-20. **Lists of graphs share one order:** by place, then by graph, ignoring case
+18. **Lists of graphs share one order:** by place, then by graph, ignoring case
     (`graph_list::order_key`), in the Open dialog's sidebar and rows and the window's graph menu.
-21. **Smaller things the build showed.** The remove question leaves out what is zero; a drift
+19. **Smaller things the build showed.** The remove question leaves out what is zero; a drift
     row never cuts the graph's name, and offers Remove whatever the drift; after Update the
     dialog stays on the graph at its new address; Settings › Omnigraph Cloud names the account
     when the sign-in names it.

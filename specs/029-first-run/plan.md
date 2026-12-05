@@ -392,8 +392,8 @@ E1 (`omnigraph studio`) would replace the local recipe.
   design says the server's own. They come from the server's listing now, without the graph that
   would not open.
 - **Refusals and credentials moved to spec 053** (2026-12-04): the Unauthorized and Forbidden
-  rows above, the Data panel's note and Retry are replaced by spec 053's pages (Corrections 14
-  and 15): one page per credential, "You don't have access to `ID`" for a person refused, the
+  rows above, the Data panel's note and Retry are replaced by spec 053's pages (Corrections 12
+  and 13): one page per credential, "You don't have access to `ID`" for a person refused, the
   Data panel silent on why, and Try again only for a failure that can pass by itself.
 - **The agent's sign-in restarts the agent's conversation** once the agent accepts it, on the same
   agent process, which the panel holds while the sign-in runs.

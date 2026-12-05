@@ -2,7 +2,6 @@
 //! binding and the palette offers the same command.
 
 use gpui::{App, Menu, MenuItem, OsAction, SystemMenuType};
-use studio_actions::agent::OpenAgent;
 use studio_actions::graph::{
     CreateBranch, NewQuery, OpenHistory, OpenMap, OpenQueryFile, OpenSource, ReviewBranch,
 };
@@ -96,7 +95,6 @@ pub fn set(cx: &mut App) {
             MenuItem::action("History", OpenHistory),
             MenuItem::action("Map", OpenMap::default()),
             MenuItem::action("Source", OpenSource::default()),
-            MenuItem::action("Agent", OpenAgent),
             MenuItem::separator(),
             MenuItem::action("Create Branch…", CreateBranch),
             MenuItem::action("Review Branch", ReviewBranch),

@@ -20,11 +20,6 @@ mod open_graph;
 mod organizations;
 mod reduce_motion;
 mod settings_view;
-mod ui_tools;
-#[cfg(test)]
-mod ui_tools_canvas_tests;
-#[cfg(test)]
-mod ui_tools_tests;
 mod update_status;
 mod waitlist;
 
@@ -76,9 +71,6 @@ pub fn init(cx: &mut App) {
     query_editor::init(cx);
     review::init(cx);
     history::init(cx);
-    agent_panel::init(cx);
-    // The UI tools and their server (spec 032). Nothing starts here.
-    ui_tools::init(cx);
 
     #[cfg(debug_assertions)]
     studio_workspace::register_item_kind(cx, "design-system", |_, workspace, window, cx| {
@@ -221,23 +213,6 @@ pub fn init(cx: &mut App) {
                 )))
             },
         );
-        workspace.register_action(|_, _: &studio_actions::workspace::ToggleMcpServer, _, cx| {
-            studio_settings::update(cx, |settings| {
-                settings.agent.outside_agents = !settings.agent.outside_agents
-            });
-        });
-        workspace.register_action(
-            |_, _: &studio_actions::workspace::ReplaceMcpToken, window, cx| {
-                ui_tools::replace_agent_token(window, cx);
-            },
-        );
-        workspace.register_action(
-            |workspace, _: &studio_actions::workspace::OpenAgentSettings, window, cx| {
-                if let Some(view) = open_settings(workspace, window, cx) {
-                    view.update(cx, |view, cx| view.show_section("Agent", window, cx));
-                }
-            },
-        );
         if let Some(updater) = Updater::global(cx) {
             let status = cx.new(|cx| update_status::UpdateStatus::new(updater.clone(), cx));
             workspace.add_status_item(
@@ -349,7 +324,7 @@ fn copied_link_note(
     })
 }
 
-/// Opens Settings at Omnigraph Cloud, as `OpenAgentSettings` opens it at Agent: what the Open
+/// Opens Settings at Omnigraph Cloud: what the Open
 /// dialog's link to the setting does in place of naming where it is (spec 047). The dialog is
 /// handed it ([`open_graph::OpenCloudSettings`]): the app opens Settings, and the dialog knows
 /// nothing of it.
@@ -2230,7 +2205,7 @@ mod start_tests {
 
     /// A window opens with every feature's part of the workspace made and drawn. Each feature
     /// makes its part while the workspace is being made (`observe_new`), when reading the
-    /// workspace panics: the Conversations panel's read of the shown tab there aborted every
+    /// workspace panics: a panel's read of the shown tab there aborted every
     /// launch before a window showed.
     #[gpui::test]
     fn a_window_opens_with_every_feature(cx: &mut TestAppContext) {
@@ -2243,7 +2218,6 @@ mod start_tests {
             query_editor::init(cx);
             review::init(cx);
             history::init(cx);
-            agent_panel::init(cx);
         });
         let (_workspace, cx) = cx.add_window_view(Workspace::new);
         cx.update(|window, _| window.refresh());

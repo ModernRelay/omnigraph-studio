@@ -24,20 +24,12 @@ other: what two features share moves down a layer.
 | 3 | `filter_words` | A filter from a sentence (spec 019): what a type's table or a relationship in the tree sends the model, the answer's shape, and the answer checked against the keys, operators, orders and groupings offered. **No `gpui`** | `model`, `gq_language`, serde |
 | 4 | `studio_workspace` | The window frame: panes, tabs, docks, panels, status bar, modal and toast layers | `gpui`, `ui`, `editor` (the token field on a graph's page), `studio_ui`, `studio_actions`, `studio_settings`, `graph_store` |
 | 4 | `change_cards` | One way to show a change (spec 033), wherever Studio shows one: an entity's row and card, its relationship lines, a run's row, the kind's mark, the summary line by type, a listed commit's counts, the states of a change being read, empty or across a schema change, the button that opens a change's node | `gpui`, `ui`, `studio_ui`, `studio_actions`, `graph_store`, `gq_language` |
-| 5 | `command_palette`, `type_table`, `relationship_tree`, `graph_canvas`, `query_editor`, `review`, `history`, `agent_panel` | One surface each | layers 0–4 |
-| 5 | `ui_tool_server` | Studio's UI tools and the server that serves them (spec 032): the allow-list of Studio's actions an agent may call and what each answers (`tools`), served as MCP over Streamable HTTP on `127.0.0.1` to the panel's agents and, when turned on, to agents outside Studio. Makes no request to an Omnigraph server. Only `studio` depends on it, and hands `agent_panel` its entries through `agent_panel::UiToolEndpoint`; the workspace and the views know nothing of it | layers 0–4, `smol`, `httparse`, `getrandom` |
+| 5 | `command_palette`, `type_table`, `relationship_tree`, `graph_canvas`, `query_editor`, `review`, `history` | One surface each | layers 0–4 |
 | 6 | `studio` | The binary: initialises every crate in order, menus, windows, single instance, URL scheme | everything |
 
 `studio_workspace` is forked and trimmed from Zed's `workspace`, without projects,
 collaboration or Zed's database (spec 002). `command_palette` is forked from Zed's `picker` and
 `command_palette` the same way.
-
-The UI tools (spec 032) are one feature and stay in one crate. A person's key, the palette and
-a tool reach the same action handlers; what `ui_tool_server` needs of a window it reads through
-what the workspace and every tab answer any reader (`Workspace::pane_tabs`; `Item::outline`,
-`settling`, `catch_up` and `refuses`), and none of those names an agent or a tool. Only
-`crates/studio/src/ui_tools.rs` names the crate, and nothing in it runs until an agent is
-served. `script/check-layers.py` checks all but the last, which a test does.
 
 ## Data flow
 
@@ -50,9 +42,7 @@ view (layer 5) ──reads──▶ entity in graph_store ──calls──▶ g
 - Views never call `graph_client` directly. They read entities and dispatch actions. The
   session's client is private to `graph_store`, so every read goes through a session method
   that counts it while it runs and notes what it says about the server (the history's and the
-  review's change pages among them). The one client
-  another crate holds is the agent gateway's (`GraphSession::gateway_client`), which forwards
-  the agent CLI's own requests inside its sandbox.
+  review's change pages among them). No crate outside `graph_store` holds that client.
 - `graph_client` sends through Zed's `HttpClient` (the `reqwest_client` that `graph_store::init`
   installs); `graph_store` awaits it in a task it keeps in a field, so dropping or replacing the
   task cancels the request.
@@ -108,8 +98,8 @@ write that matched nothing, or a 412, reopens the draft.
 - Top bar (spec 020): the traffic lights, the connection chip, graph and branch, what the server is,
   and the Activity and inspector toggles.
 - Each column's header is its panel's own (title and buttons).
-- Left dock: Data (the schema, node types and edge types with counts), Queries, Branches,
-  Conversations. Right dock: the inspector, which shows what the tab in front has selected
+- Left dock: Data (the schema, node types and edge types with counts), Queries, Branches.
+  Right dock: the inspector, which shows what the tab in front has selected
   (spec 020). A tab says its selection changed (`ItemEvent::Selected`) and the workspace asks it
   what is selected (`Item::inspected`) while the inspector is shown; it keeps one view per tab.
   A new window shows the inspector, and only its toggle, ⌘⌥B or Space hides it. Bottom dock:

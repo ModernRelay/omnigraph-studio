@@ -57,7 +57,6 @@ use confirm::{Closing, ConfirmClose};
 pub use confirm::{Confirm, confirm, confirm_expand};
 pub use item::{
     Inspected, InspectedNode, Item, ItemEvent, ItemHandle, ItemStatus, KeyHint, NodeInspector,
-    OutlineEdge, OutlineGroup, OutlineNode, Refusal, SelectedIds, ViewOutline,
     register_node_inspector,
 };
 use pane::{Member, Pane, PaneId, Place, SplitAxis, SplitDirection, Step, Tab};
@@ -479,31 +478,7 @@ pub struct Workspace {
     /// toasted or passed over.
     outcomes_toasted: HashMap<EntityId, u64>,
     _item_subscriptions: Vec<(gpui::EntityId, Subscription)>,
-    /// The agent whose tool call last opened or showed something here (spec 032), shown in the
-    /// status bar as "Opened by <agent>" for [`OPENED_BY_FOR`].
-    opened_by: Option<SharedString>,
-    _opened_by: Option<Task<()>>,
 }
-
-/// One pane's tabs, as [`Workspace::pane_tabs`] lists them.
-pub struct PaneTabs<'a> {
-    /// The window's active pane.
-    pub active: bool,
-    pub tabs: Vec<PaneTab<'a>>,
-}
-
-/// One tab of a pane.
-pub struct PaneTab<'a> {
-    pub item: &'a dyn ItemHandle,
-    /// The tab in front of its pane.
-    pub active: bool,
-    /// The pane's preview tab, which the next pick takes the place of.
-    pub preview: bool,
-}
-
-/// How long the status bar says who opened or showed something in the window
-/// ([`Workspace::show_opened_by`]).
-pub const OPENED_BY_FOR: Duration = Duration::from_secs(4);
 
 /// How often, at most, the workspace's state is compared with what was last written.
 const SAVE_CHECK: Duration = Duration::from_millis(250);
@@ -799,8 +774,6 @@ impl Workspace {
             _settings_subscription: settings_subscription,
             performance: None,
             status_items: Vec::new(),
-            opened_by: None,
-            _opened_by: None,
             window_active: window.is_window_active(),
             _performance: None,
             _performance_subscription: performance_subscription,
@@ -915,14 +888,11 @@ impl Workspace {
         let tooltip = match memory {
             Some((now, peak)) => format!(
                 "Studio holds {} of memory, at most {} so far. CPU is how much of one core \
-                 Studio used over the last two seconds; agents run as their own processes and \
-                 are not counted.",
+                 Studio used over the last two seconds.",
                 studio_ui::format_bytes(now),
                 studio_ui::format_bytes(peak)
             ),
-            None => "CPU is how much of one core Studio used over the last two seconds; agents \
-                     run as their own processes and are not counted."
-                .to_owned(),
+            None => "CPU is how much of one core Studio used over the last two seconds.".to_owned(),
         };
         Some(
             div()
@@ -1117,7 +1087,7 @@ impl Workspace {
             let mut pinned = 0;
             let mut active = 0;
             for (index, item) in saved_pane.items.iter().enumerate() {
-                // Set for each tab: one that opens once (a conversation) shows the tab another
+                // Set for each tab: one that opens once shows the tab another
                 // pane holds, which makes that pane the active one.
                 self.active_pane = id;
                 let before = self.pane(id).map_or(0, |pane| pane.items.len());
@@ -1586,7 +1556,7 @@ impl Workspace {
     /// the log ([`GraphSession::outcomes_logged`]), never by its text: two deletes described
     /// alike are two toasts, each with its own Undo. Every refusal, every outcome nobody knows
     /// and every commit is toasted. None waits for the graph's other writes, which may be
-    /// another view's or the agent's, so a delete's Undo, which only its toast offers, is never
+    /// another view's, so a delete's Undo, which only its toast offers, is never
     /// passed over. Nothing is folded: the session logs each write's outcome in an update of
     /// its own, which the window hears before the next is logged, and an outcome names no run
     /// of writes it belongs to. A graph not shown names itself.
@@ -1723,29 +1693,6 @@ impl Workspace {
 
     // ---- panes and items ----
 
-    /// The window's panes in layout order, each with its tabs in strip order: what a reader of
-    /// the window lists (a UI tool, a test).
-    pub fn pane_tabs(&self) -> Vec<PaneTabs<'_>> {
-        self.center
-            .panes()
-            .into_iter()
-            .filter_map(|id| self.pane(id))
-            .map(|pane| PaneTabs {
-                active: pane.id == self.active_pane,
-                tabs: pane
-                    .items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| PaneTab {
-                        item: item.as_ref(),
-                        active: index == pane.active,
-                        preview: pane.is_preview(index),
-                    })
-                    .collect(),
-            })
-            .collect()
-    }
-
     fn pane(&self, id: PaneId) -> Option<&Pane<Box<dyn ItemHandle>>> {
         self.panes.iter().find(|pane| pane.id == id)
     }
@@ -1811,9 +1758,9 @@ impl Workspace {
         Some(self.add_new(preview, window, cx, build))
     }
 
-    /// Opens an item of type `T` in a new tab whatever is open: one that has no key yet, as a
-    /// new conversation before the agent names it.
-    pub fn add_item<T: Item>(
+    /// Opens an item of type `T` in a new tab whatever is open: one that has no key yet.
+    #[cfg(test)]
+    fn add_item<T: Item>(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1838,7 +1785,7 @@ impl Workspace {
                 ItemEvent::UpdateTab => {
                     // Work in a preview tab keeps it.
                     let id = item.entity_id();
-                    if item.read(cx).keeps_preview(cx)
+                    if item.read(cx).is_dirty(cx)
                         && let Some((pane, _)) = this.find_item(id)
                         && let Some(pane) = this.pane_mut(pane)
                     {
@@ -1847,7 +1794,7 @@ impl Workspace {
                     cx.notify()
                 }
                 // The item asked to close; it has already decided. A tab of a parked graph
-                // (a conversation deleted in another window) goes from that graph's panes, so
+                // (deleted in another window) goes from that graph's panes, so
                 // the graph shows without it when shown again.
                 ItemEvent::Close => match this.find_item(item.entity_id()) {
                     Some((pane, index)) => this.force_close(pane, index, window, cx),
@@ -1887,7 +1834,7 @@ impl Workspace {
         // A preview with work in it is not replaced.
         if let Some(current) = pane.preview
             && let Some(index) = pane.position(current)
-            && pane.items[index].keeps_preview(cx)
+            && pane.items[index].is_dirty(cx)
         {
             pane.keep(current);
         }
@@ -1947,16 +1894,6 @@ impl Workspace {
         self.pane(self.active_pane)?
             .active_item()
             .map(|item| item.as_ref())
-    }
-
-    /// Keeps a tab that is its pane's preview, wherever it is: it was opened again to stay, or
-    /// the person did work in it that the tab cannot say with its dirty state.
-    pub fn keep_tab(&mut self, id: EntityId) {
-        if let Some((pane, _)) = self.find_item(id)
-            && let Some(pane) = self.pane_mut(pane)
-        {
-            pane.keep(id);
-        }
     }
 
     /// Keeps the active tab if it is the pane's preview: a view opened from it must not take its
@@ -2201,7 +2138,7 @@ impl Workspace {
             return;
         };
         // The keyboard moves to the tab shown now only when the one closed held it: a tab
-        // closed from elsewhere (a conversation deleted from the sidebar) leaves it where it is.
+        // closed from elsewhere (deleted from the sidebar) leaves it where it is.
         let held_focus = removed.focus_handle(cx).contains_focused(window, cx);
         self._item_subscriptions
             .retain(|(id, _)| *id != removed.item_id());
@@ -2262,7 +2199,7 @@ impl Workspace {
     }
 
     /// Splits the active pane; the new pane opens a copy of the active tab, when the tab can
-    /// be reopened, and becomes active. A tab that opens once in a window (a conversation)
+    /// be reopened, and becomes active. A tab that opens once in a window
     /// stays where it is, and the new pane opens empty.
     pub fn split(
         &mut self,
@@ -2606,65 +2543,6 @@ impl Workspace {
             }
         }
         cx.notify();
-    }
-
-    /// The panels shown now: each open dock's panel in front.
-    pub fn shown_panels(&self) -> Vec<SharedString> {
-        [&self.left, &self.right, &self.bottom]
-            .into_iter()
-            .filter(|dock| dock.open)
-            .filter_map(|dock| dock.active_id())
-            .collect()
-    }
-
-    /// Whether the window has a panel by this id, in any dock.
-    pub fn has_panel(&self, id: &str) -> bool {
-        self.dock_of(id).is_some()
-    }
-
-    /// Every panel's id, dock by dock.
-    pub fn panel_ids(&self) -> Vec<SharedString> {
-        [&self.left, &self.right, &self.bottom]
-            .into_iter()
-            .flat_map(|dock| dock.panels.iter().map(|panel| panel.id.clone()))
-            .collect()
-    }
-
-    /// A panel's title, as its header says it.
-    pub fn panel_title(&self, id: &str) -> Option<SharedString> {
-        [&self.left, &self.right, &self.bottom]
-            .into_iter()
-            .flat_map(|dock| dock.panels.iter())
-            .find(|panel| panel.id.as_ref() == id)
-            .map(|panel| panel.title.clone())
-    }
-
-    /// Says in the status bar that an agent's tool call opened or showed something here (spec
-    /// 032, Focus): "Opened by <agent>", for [`OPENED_BY_FOR`]. Another call
-    /// meanwhile starts the time again.
-    pub fn show_opened_by(
-        &mut self,
-        agent: SharedString,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.opened_by.as_ref() != Some(&agent) {
-            self.opened_by = Some(agent);
-            cx.notify();
-        }
-        self._opened_by = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(OPENED_BY_FOR).await;
-            this.update(cx, |this, cx| {
-                this.opened_by = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
-    /// The agent the status bar says opened something, while it says so.
-    pub fn opened_by(&self) -> Option<&SharedString> {
-        self.opened_by.as_ref()
     }
 
     /// Whether the inspector is shown: its dock open, with the inspector in front. Zoom and
@@ -3122,7 +3000,7 @@ impl Workspace {
     /// Makes room for one more toast within [`TOASTS_SHOWN`], past which they would run below
     /// the window's edge, the newest last: the oldest toast that is not kept ([`Toast::kept`])
     /// goes, one with no follow-up before one with. While every toast shown is kept, errors
-    /// fold instead ([`Self::fold_oldest_error`]), so a run of them, such as an agent's
+    /// fold instead ([`Self::fold_oldest_error`]), so a run of them, such as a script's
     /// refused writes, takes the place of one, whatever graphs they are about. An Undo, which
     /// only its toast offers, is never taken away nor folded: the stack passes the limit only
     /// when Undos fill it, with at most one error and the toast coming. Undos come only from
@@ -3996,26 +3874,6 @@ impl Workspace {
                     .and_then(|focus| focus(cx))
                     .is_some_and(|focus| focus.contains_focused(window, cx))
         })
-    }
-
-    /// The panel whose body or focus target holds the keyboard, as the frame drawn last says.
-    pub fn panel_with_focus(&self, window: &Window, cx: &App) -> Option<SharedString> {
-        [&self.left, &self.right, &self.bottom]
-            .into_iter()
-            .flat_map(|dock| dock.panels.iter())
-            .find(|panel| {
-                let in_body = self
-                    .dock_hosts
-                    .get(&panel.view.entity_id())
-                    .is_some_and(|host| host.read(cx).focus_handle.contains_focused(window, cx));
-                in_body
-                    || panel
-                        .focus
-                        .as_ref()
-                        .and_then(|focus| focus(cx))
-                        .is_some_and(|focus| focus.contains_focused(window, cx))
-            })
-            .map(|panel| panel.id.clone())
     }
 
     /// Gives the keyboard to the active tab: the dock that had it is hidden or covered, and the
@@ -5037,16 +4895,6 @@ impl Workspace {
                     .child(studio_ui::ds::spinner())
                     .child(studio_ui::ds::text::meta(text).single_line())
             }))
-            .children(self.opened_by.clone().map(|agent| {
-                // Rare, and a sign something moved: it comes in with a short fade (VII).
-                studio_ui::ds::chip(format!("Opened by {agent}"), cx)
-                    .id("opened-by")
-                    .with_animation(
-                        "opened-by-arrives",
-                        studio_ui::motion::arrival(studio_ui::motion::ENTER),
-                        |chip, delta| chip.opacity(delta),
-                    )
-            }))
             .children(status.end)
             // The tab's keys, behind one button: the bar names facts, not shortcuts.
             .when(!keys.is_empty(), |bar| {
@@ -5475,13 +5323,6 @@ impl Workspace {
                         IconName::GitBranch,
                         Box::new(studio_actions::graph::OpenHistory),
                         cx,
-                    ))
-                    .child(action_button(
-                        "agent",
-                        "Agent",
-                        IconName::ZedAssistant,
-                        Box::new(studio_actions::agent::OpenAgent),
-                        cx,
                     )),
             )
             .into_any_element()
@@ -5674,8 +5515,7 @@ fn address_of(session: &Entity<GraphSession>, cx: &App) -> (String, String) {
 }
 
 /// The key a graph's tabs and drafts are saved under: the graph's one key, its address's
-/// (`GraphSession::overrides_key`), as its settings, saved queries and conversations are filed
-/// (spec 053).
+/// (`GraphSession::overrides_key`), as its settings and saved queries are filed (spec 053).
 fn saved_key_of(session: &Entity<GraphSession>, cx: &App) -> String {
     session.read(cx).overrides_key()
 }
@@ -7956,7 +7796,7 @@ mod tests {
 
     /// A preview tab kept by name stays when the next preview opens, which goes beside it; one
     /// nobody kept gives its place up. A tab is kept so when it is opened again to stay, or
-    /// when the person worked in it in a way its dirty state does not say (`keep_tab`).
+    /// when the person worked in it in a way its dirty state does not say (`keep_active_tab`).
     #[gpui::test]
     fn a_tab_kept_by_name_is_not_replaced_by_the_next_preview(cx: &mut gpui::TestAppContext) {
         fn preview(
@@ -7984,7 +7824,7 @@ mod tests {
             assert!(workspace.find_item(source).is_none(), "the first is gone");
 
             // Kept: the next preview opens beside it.
-            workspace.keep_tab(second);
+            workspace.keep_active_tab(cx);
             let third = preview("third", workspace, window, cx);
             let pane = workspace.pane(workspace.active_pane).expect("the pane");
             let tabs: Vec<EntityId> = pane.items.iter().map(|item| item.item_id()).collect();
@@ -7994,11 +7834,10 @@ mod tests {
         });
     }
 
-    /// A tab that holds work its dirty state does not say (a conversation whose agent is on a
-    /// turn) is asked before the next preview takes its place, and stays; one that says so
-    /// while it is the preview stays for good once it said it. Neither asks before closing.
+    /// A dirty tab is not replaced by the next preview, and stays; a preview that says it became
+    /// dirty stays for good once it said it.
     #[gpui::test]
-    fn a_preview_that_keeps_itself_is_not_replaced(cx: &mut gpui::TestAppContext) {
+    fn a_dirty_preview_is_not_replaced(cx: &mut gpui::TestAppContext) {
         struct Working {
             focus_handle: FocusHandle,
             key: &'static str,
@@ -8022,7 +7861,7 @@ mod tests {
             fn dedupe_key(&self, _: &App) -> Option<SharedString> {
                 Some(self.key.into())
             }
-            fn keeps_preview(&self, _: &App) -> bool {
+            fn is_dirty(&self, _: &App) -> bool {
                 self.working
             }
         }
@@ -8058,7 +7897,6 @@ mod tests {
             let first = preview("first", true, workspace, window, cx);
             let second = preview("second", false, workspace, window, cx);
             assert_eq!(tabs(workspace), [first.entity_id(), second.entity_id()]);
-            assert!(!first.read(cx).is_dirty(cx), "closing it does not ask");
         });
         // Told: a tab that said it holds work stays when it holds none by the next preview.
         let second = workspace.update(cx, |workspace, _| workspace.items()[1].item_id());
@@ -8395,7 +8233,7 @@ mod tests {
 
     /// Hiding a dock, or zooming a pane over it, gives the keyboard back to the tab from
     /// anywhere in the dock's panel: from a field of a panel that names no focus of its own
-    /// too, as the Conversations filter, the inspector and the activity log are. A side panel
+    /// too, as the inspector and the activity log are. A side panel
     /// and a bottom one are drawn differently, so both are asked. The zoom buttons hand it over
     /// as ⇧⎋ does: a pane's from the panel under it, a dock's from the tab under it.
     #[gpui::test]
@@ -8974,7 +8812,7 @@ mod tests {
                     open_tab(workspace, key, window, cx);
                 }
             });
-            // As a conversation another pane holds: shown there, opening nothing here.
+            // As a tab another pane holds: shown there, opening nothing here.
             register_item_kind(cx, "elsewhere", |_, workspace, window, cx| {
                 let shown = workspace.all_items().next().map(|item| item.item_id());
                 if let Some(id) = shown {
@@ -9014,7 +8852,7 @@ mod tests {
                 pinned: 0,
             };
             assert_eq!(restored(workspace, pane, window, cx), (2, 0, 0));
-            // A tab shown in another pane instead (a conversation has one tab) leaves the tabs
+            // A tab shown in another pane instead (such a tab has one) leaves the tabs
             // after it in their own pane.
             let mut layout = Member::Pane(0);
             layout.split(0, 1, SplitDirection::Right);
@@ -9476,7 +9314,7 @@ mod tests {
     }
 
     /// Closing a tab moves the keyboard only when that tab held it: one closed while the keyboard
-    /// is elsewhere (a conversation deleted from the sidebar's list) leaves it there.
+    /// is elsewhere (deleted from the sidebar's list) leaves it there.
     #[gpui::test]
     fn closing_a_tab_moves_the_keyboard_only_from_that_tab(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -9823,7 +9661,7 @@ mod tests {
     }
 
     /// A delete's Undo, which only its toast offers, is offered though another write of the
-    /// graph (a cell's save, the agent's) is still out; so is every other commit.
+    /// graph (a cell's save) is still out; so is every other commit.
     #[gpui::test]
     fn a_commit_is_toasted_while_another_write_of_its_graph_is_out(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -9836,7 +9674,7 @@ mod tests {
             workspace.graph_order.push(people.entity_id());
             workspace.subscribe_session(people.clone(), cx);
         });
-        // The agent's write, out the whole time.
+        // Another write, out the whole time.
         people.update(cx, |session, _| session.writes_in_flight = 1);
         let commit = |id: &str| OutcomeKind::Committed {
             commit: Some(id.into()),
@@ -9878,7 +9716,7 @@ mod tests {
     }
 
     /// A full stack takes away a toast with no follow-up first, then the oldest with one, but
-    /// never an Undo or an error: an agent's four commits after a delete leave the delete's
+    /// never an Undo or an error: four commits after a delete leave the delete's
     /// Undo up. A stack of nothing but those makes room by folding its two oldest errors into
     /// A toast dismissed, or run out, is off the stack at once (nothing counts or folds it) but
     /// is drawn where it was while it fades, then gone; the toasts below keep their order.
@@ -9964,7 +9802,7 @@ mod tests {
         let commit = |n: usize, follow_up, cx: &mut gpui::VisualTestContext| {
             let description = match follow_up {
                 Some(_) => "Delete Person ada".to_owned(),
-                None => format!("Agent write {n}"),
+                None => format!("Write {n}"),
             };
             let outcome = OutcomeKind::Committed {
                 commit: Some(format!("c{n}")),
@@ -9996,8 +9834,8 @@ mod tests {
             [
                 "A write to people is still running.",
                 "Delete Person ada · committed to main",
-                "Agent write 5 · committed to main",
-                "Agent write 6 · committed to main",
+                "Write 5 · committed to main",
+                "Write 6 · committed to main",
             ],
             "the info went first, then the oldest commits"
         );
@@ -10012,14 +9850,14 @@ mod tests {
                 "2 earlier errors",
                 "Delete Person ada · committed to main",
                 "Third error",
-                "Agent write 8 · committed to main",
+                "Write 8 · committed to main",
             ],
             "with kept toasts filling the stack, the two oldest errors folded; the newest commit \
              took the place of the one before it"
         );
     }
 
-    /// An agent's writes refused one after another fold into one toast once the stack is full,
+    /// Writes refused one after another fold into one toast once the stack is full,
     /// rather than pushing what follows them below the window's edge: a delete's Undo among a
     /// dozen refusals stays within [`TOASTS_SHOWN`], beside the newest refusals, and the folded
     /// toast counts the rest and opens the activity log.
@@ -10051,7 +9889,7 @@ mod tests {
             let outcome = OutcomeKind::Refused {
                 message: "the policy denies it".into(),
             };
-            log_outcome(&people, &format!("Agent write {n}"), outcome, None, cx);
+            log_outcome(&people, &format!("Write {n}"), outcome, None, cx);
         };
         for n in 1..=6 {
             refuse(n, cx);
@@ -10068,9 +9906,8 @@ mod tests {
         for n in 8..=13 {
             refuse(n, cx);
         }
-        let refused = |n: usize| {
-            format!("Agent write {n} · refused: the policy denies it. Nothing was written.")
-        };
+        let refused =
+            |n: usize| format!("Write {n} · refused: the policy denies it. Nothing was written.");
         let (shown, fold) = workspace.read_with(cx, |workspace, _| {
             let shown = workspace
                 .toasts
@@ -10431,7 +10268,7 @@ mod tests {
         });
     }
 
-    /// A tab of a parked graph that asks to close (a conversation deleted in another window)
+    /// A tab of a parked graph that asks to close (deleted in another window)
     /// closes there, and the pane it leaves empty with it: the graph shows without it when
     /// shown again.
     #[gpui::test]

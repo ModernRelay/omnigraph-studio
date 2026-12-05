@@ -14,9 +14,6 @@
 //! - its tabs and drafts, `workspaces/<FNV-1a of the key>.json`
 //!   ([`studio_workspace::workspace_file`]);
 //! - its saved queries' folder, `queries/<the key made safe>` ([`studio_settings::queries_dir_in`]);
-//! - its agent conversations, the records of `agent/sessions.json` whose `graph` is the key
-//!   ([`agent_panel::refile_conversations`]). Each conversation keeps its working directory,
-//!   where the agent's own record of it is;
 //! - and the windows of `session.json` that had it open, rewritten in the new shape
 //!   (`{address, branch}`).
 //!
@@ -75,10 +72,6 @@ impl Places {
 
     fn workspace_file(&self, key: &str) -> PathBuf {
         studio_workspace::workspace_file(&self.data_dir, key)
-    }
-
-    fn conversations(&self) -> PathBuf {
-        agent_panel::index_path(&self.data_dir)
     }
 }
 
@@ -334,13 +327,12 @@ pub(crate) fn move_once(places: &Places) -> Option<MoveReport> {
 }
 
 /// Moves what Studio saved of one graph from the key `from` to the key `to`: its settings'
-/// `graphs` entry, its tabs and drafts, its saved queries' folder and its agent conversations.
-/// Each moves only where `to` has none of it, so nothing at `to` is overwritten; a query tab
-/// that names a file in the folder moved names it in its new place. Conversations join those
-/// `to` has. Every part is tried; the error says each that failed.
+/// `graphs` entry, its tabs and drafts and its saved queries' folder. Each moves only where `to`
+/// has none of it, so nothing at `to` is overwritten; a query tab that names a file in the
+/// folder moved names it in its new place. Every part is tried; the error says each that failed.
 ///
-/// It edits the files themselves: a running Studio holds the settings, the open graphs' tabs
-/// and the conversations in memory, and writes them back, so call it before they are loaded or
+/// It edits the files themselves: a running Studio holds the settings and the open graphs' tabs
+/// in memory, and writes them back, so call it before they are loaded or
 /// for a graph no window has open.
 pub(crate) fn move_saved_state(places: &Places, from: &str, to: &str) -> Result<(), String> {
     let mut errors = Vec::new();
@@ -375,9 +367,6 @@ pub(crate) fn move_saved_state(places: &Places, from: &str, to: &str) -> Result<
         errors.push(error);
     }
 
-    if let Err(error) = agent_panel::refile_conversations(&places.conversations(), from, to) {
-        errors.push(error);
-    }
     if errors.is_empty() {
         Ok(())
     } else {
@@ -428,9 +417,8 @@ fn rebase_paths(value: &mut Value, from: &Path, to: &Path) {
 }
 
 /// Deletes what Studio saved of the graph whose key is `key`: its settings' `graphs` entry, its
-/// tabs and drafts, its saved queries' folder and its agent conversations' records (the agent
-/// keeps its own record of each, and their working directories stay). Every part is tried; the
-/// error says each that failed. As [`move_saved_state`], for a graph no window has open.
+/// tabs and drafts and its saved queries' folder. Every part is tried; the error says each that
+/// failed. As [`move_saved_state`], for a graph no window has open.
 pub(crate) fn delete_saved_state(places: &Places, key: &str) -> Result<(), String> {
     let mut errors = Vec::new();
     let settings = studio_settings::edit_file(&places.settings_file, |settings| {
@@ -451,9 +439,6 @@ pub(crate) fn delete_saved_state(places: &Places, key: &str) -> Result<(), Strin
             "{} could not be removed: {error}",
             queries.display()
         ));
-    }
-    if let Err(error) = agent_panel::forget_conversations(&places.conversations(), key) {
-        errors.push(error);
     }
     if errors.is_empty() {
         Ok(())
@@ -770,17 +755,6 @@ mod tests {
                 .settings
                 .graphs
         }
-
-        fn conversations(&self) -> Vec<String> {
-            let text = self.read(&self.places.conversations());
-            let value: Value = serde_json::from_str(&text).unwrap();
-            value["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|record| record["graph"].as_str().unwrap().to_owned())
-                .collect()
-        }
     }
 
     const LOCAL: &str = "local@http://127.0.0.1:8787/knowledge";
@@ -857,18 +831,9 @@ targets:
     endpoint: https://cl-2.graph.omnigraph.dev
 ";
 
-    fn conversation(graph: &str, session: &str) -> Value {
-        serde_json::json!({
-            "session": session, "graph": graph, "agent": "claude", "title": null,
-            "title_override": null, "created_at": "2026-11-01T10:00:00Z",
-            "updated_at": "2026-11-01T10:00:00Z", "branch": "agent/a", "branch_created": false,
-            "pinned": false, "archived": false, "cwd": "/tmp/agent/graphs/x"
-        })
-    }
-
     /// An earlier Studio's state: two graphs' settings beside one at another spelling of a
     /// server and one nothing resolves, windows with a server graph, a cluster graph and a graph
-    /// nothing resolves, tabs, saved queries, a conversation and the remembered graph ids.
+    /// nothing resolves, tabs, saved queries and the remembered graph ids.
     fn earlier() -> Earlier {
         let earlier = Earlier::new();
         earlier.write(&earlier.places.settings_file, SETTINGS);
@@ -895,11 +860,6 @@ targets:
         earlier.tabs(CRM, r#"{"panes": [], "sidebar_open": true}"#);
         earlier.tabs(INVENTORY, r#"{"panes": [], "inspector_open": true}"#);
         earlier.tabs(GONE, r#"{"panes": []}"#);
-        let index = serde_json::json!({
-            "version": 2,
-            "sessions": [conversation(LOCAL, "s-1"), conversation(GONE, "s-2")]
-        });
-        earlier.write(&earlier.places.conversations(), &index.to_string());
         earlier
     }
 
@@ -967,7 +927,7 @@ targets:
         assert_eq!(graphs[GONE].tree_page_size, Some(30));
         assert!(!graphs.contains_key(LOCAL) && !graphs.contains_key(CRM));
 
-        // Saved queries, tabs (with the path into the moved folder) and conversations.
+        // Saved queries and tabs (with the path into the moved folder).
         assert_eq!(saved_query_count(&earlier.places, NEW_LOCAL), 2);
         assert_eq!(saved_query_count(&earlier.places, NEW_SALES), 1);
         assert_eq!(saved_query_count(&earlier.places, LOCAL), 0);
@@ -985,7 +945,6 @@ targets:
         assert!(earlier.places.workspace_file(NEW_CRM).exists());
         assert!(earlier.places.workspace_file(NEW_INVENTORY).exists());
         assert!(earlier.places.workspace_file(GONE).exists());
-        assert_eq!(earlier.conversations(), [NEW_LOCAL, GONE]);
 
         // Windows: the new shape, the graph nothing resolves dropped, the rest of each kept.
         let session: Value =
@@ -1081,8 +1040,6 @@ targets:
         earlier.query(CRM, "old.gq");
         earlier.query(NEW_CRM, "new.gq");
         earlier.tabs(CRM, r#"{"panes": [], "sidebar_open": true}"#);
-        let index = serde_json::json!({"version": 2, "sessions": [conversation(CRM, "s-1")]});
-        earlier.write(&earlier.places.conversations(), &index.to_string());
 
         move_saved_state(&earlier.places, CRM, NEW_CRM).unwrap();
         let graphs = earlier.settings_graphs();
@@ -1096,10 +1053,9 @@ targets:
                 .read(&earlier.places.workspace_file(NEW_CRM))
                 .contains("sidebar_open")
         );
-        assert_eq!(earlier.conversations(), [NEW_CRM]);
     }
 
-    /// Deleting a graph's state removes its settings, tabs, saved queries and conversations,
+    /// Deleting a graph's state removes its settings, tabs and saved queries,
     /// and nothing of another graph's.
     #[test]
     fn deleting_removes_one_graphs_state() {
@@ -1118,10 +1074,6 @@ targets:
         earlier.query(NEW_LOCAL, "a.gq");
         earlier.tabs(NEW_CRM, "{}");
         earlier.tabs(NEW_LOCAL, "{}");
-        let index = serde_json::json!({"version": 2, "sessions": [
-            conversation(NEW_CRM, "s-1"), conversation(NEW_LOCAL, "s-2")
-        ]});
-        earlier.write(&earlier.places.conversations(), &index.to_string());
         assert_eq!(saved_query_count(&earlier.places, NEW_CRM), 3);
 
         delete_saved_state(&earlier.places, NEW_CRM).unwrap();
@@ -1138,7 +1090,6 @@ targets:
         );
         assert_eq!(saved_query_count(&earlier.places, NEW_LOCAL), 1);
         assert!(earlier.places.workspace_file(NEW_LOCAL).exists());
-        assert_eq!(earlier.conversations(), [NEW_LOCAL]);
         // A graph with nothing saved deletes nothing, without an error.
         delete_saved_state(&earlier.places, NEW_INVENTORY).unwrap();
     }

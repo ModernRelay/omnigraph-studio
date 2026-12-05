@@ -725,8 +725,8 @@ impl Connection {
         }
     }
 
-    /// A request of one of the server's graphs (a read, a write, the agent's through its
-    /// gateway) was answered 401 refusing the source's token it carried
+    /// A request of one of the server's graphs (a read or a write) was answered 401 refusing the
+    /// source's token it carried
     /// ([`Unauthorized::TokenRefused`]; one that refused none, the token never arriving,
     /// is not told here): the token may have lapsed (a managed data token lives an hour), with `/healthz`, which
     /// asks for none, still answering. The source is told ([`TokenSource::note_refused`]), then
@@ -1301,8 +1301,7 @@ impl Connection {
     /// a change of source): the window's first reads go once it answers, the answer
     /// replaces the old token, and the connect stops there ([`Self::token_answered`]). Dropped,
     /// the ask would leave the window waiting for a token nothing asks for, empty until it is
-    /// hidden and shown again, and the old source's token in the client, where the agent's
-    /// gateway would still send it.
+    /// hidden and shown again, and the old source's token in the client.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.state == ConnectionState::Connecting {
             let keeps_asking =
@@ -1483,7 +1482,7 @@ impl Connection {
     /// refused is asked for once more: a rotated one connects again, the same one stays
     /// refused, and a probe's 401 asks nothing again until a connect is ready,
     /// [`Self::refresh_token`] (the person's Refresh, or a change to the CLI) or a new source. A
-    /// 401 to a graph's request (a read, a write, the agent's) has its own bound
+    /// 401 to a graph's request (a read or a write) has its own bound
     /// ([`Self::request_refused`]). One the server did not refuse is not asked about.
     fn refused(&mut self, mut failed: Failed, token_sent: bool, cx: &mut Context<Self>) {
         // What the server serves decides how its refusal reads, so it is kept first.
@@ -4784,7 +4783,7 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(3600));
         cx.run_until_parked();
         assert!(connection.read_with(cx, |connection, _| connection.renewal_missed));
-        // The token ends, and an agent's request has the next asked for.
+        // The token ends, and another holder's request has the next asked for.
         let client = connection.update(cx, |connection, _| {
             connection
                 .client
@@ -5196,7 +5195,7 @@ mod tests {
     /// A Cancel of the connect a new token source started (a change to the CLI target) keeps
     /// asking that source while the token held is the old one's: its answer replaces the old
     /// token, and the connection stays as Cancel left it. Before, the ask was dropped and the
-    /// old source's token stayed in the client, where the agent's gateway would still send it.
+    /// old source's token stayed in the client.
     #[gpui::test]
     async fn a_cancel_after_a_source_change_still_replaces_the_old_token(cx: &mut TestAppContext) {
         let source = Arc::new(Scripted::default());

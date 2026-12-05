@@ -41,8 +41,7 @@ pub use changes::{
     REVIEW_CHANGE_CAP, TypeCounts, contains_merge_of, summary_sentence,
 };
 pub use compat::{
-    AGENT_CLI_FIRST_RELEASE, FEATURES, FLOOR, Served, ServerFeature, ServerFeatures, TESTED,
-    legacy_capabilities,
+    FEATURES, FLOOR, Served, ServerFeature, ServerFeatures, TESTED, legacy_capabilities,
 };
 pub use connection::{
     Connection, ConnectionEvent, ConnectionState, ConnectionWatch, GraphListing, HeldRefusal,
@@ -62,10 +61,9 @@ pub use refusal::CardViolation;
 pub use registry::{ConnectionRegistry, Found};
 
 pub use session::{
-    BranchStart, DraftEntry, DraftKey, ExternalWrite, FollowUp, GraphSession, HeadWatch, HeldAs,
-    LastChange, Loadable, MergeEntry, MergeSent, MergeSettled, NAME_LIMIT, OutcomeEntry,
-    OutcomeKind, SchemaFailure, SessionEvent, Wrote, nothing_sent, open_session,
-    open_session_behind,
+    BranchStart, DraftEntry, DraftKey, FollowUp, GraphSession, HeadWatch, HeldAs, LastChange,
+    Loadable, MergeEntry, MergeSent, MergeSettled, NAME_LIMIT, OutcomeEntry, OutcomeKind,
+    SchemaFailure, SessionEvent, Wrote, nothing_sent, open_session, open_session_behind,
 };
 
 /// The user agent of Studio's requests.

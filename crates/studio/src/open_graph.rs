@@ -1933,7 +1933,7 @@ impl OpenGraphModal {
     }
 
     /// Why the graph at `address` cannot leave its address now: a window has it open (spec 053,
-    /// Correction 10). Remove and Update say it, disabled, and refuse with it.
+    /// Correction 8). Remove and Update say it, disabled, and refuse with it.
     fn open_elsewhere(&self, address: &Address, cx: &App) -> Option<String> {
         open_in_window(address, cx)
     }
@@ -2085,7 +2085,7 @@ fn ordered_graph_ids(c: &Connection, cx: &App) -> Vec<String> {
 }
 
 /// Why the graph at `address` cannot leave the list or its address now: a window has it open,
-/// and its tabs would be written again under the address it left (spec 053, Correction 10).
+/// and its tabs would be written again under the address it left (spec 053, Correction 8).
 pub(crate) fn open_in_window(address: &Address, cx: &App) -> Option<String> {
     studio_workspace::window_with_graph(address, cx).map(|(_, session)| {
         format!(

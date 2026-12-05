@@ -88,4 +88,4 @@ Root: HKA; Subkey: "Software\Classes\omnigraph-studio\shell\open\command"; Value
 Filename: "{app}\omnigraph-studio.exe"; Description: "{cm:LaunchProgram,Omnigraph Studio}"; Flags: nowait postinstall skipifsilent
 
 ; Uninstalling leaves %APPDATA%\Omnigraph Studio: Studio wrote it, and a reinstall finds the
-; connections and conversations it holds.
+; connections and settings it holds.
