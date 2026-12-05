@@ -262,6 +262,16 @@ impl GraphsState {
     }
 }
 
+/// Whether `plane` holds a sign-in, or has one: what lists its clusters, as a graph's page
+/// decides it ([`open_failure::plane_failure`]).
+fn signed_in(plane: &ControlPlane) -> bool {
+    plane.holds_sign_in()
+        || matches!(
+            plane.sign_in_state(),
+            graph_store::sign_in::SignIn::SignedIn { .. }
+        )
+}
+
 /// What the person calls `organization` on `plane`.
 fn organization_name(plane: Option<&ControlPlane>, organization: &str) -> String {
     plane
@@ -392,7 +402,7 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
                 // A cluster nothing has reached yet: its control plane's sign-in decides.
                 (At::Cluster(cluster), None) => registry
                     .plane_at(&cluster.route, cx)
-                    .filter(|plane| !plane.read(cx).holds_sign_in())
+                    .filter(|plane| !signed_in(plane.read(cx)))
                     .map(|_| Need::Failure(OpenFailure::PlaneSignedOut)),
                 _ => None,
             });
@@ -492,11 +502,11 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
             },
         ));
     }
-    let mut signed_in = false;
+    let mut any_signed_in = false;
     for plane in &registry.control_planes {
         let p = plane.read(cx);
-        if p.holds_sign_in() {
-            signed_in = true;
+        if self::signed_in(p) {
+            any_signed_in = true;
             continue;
         }
         out.push((
@@ -510,7 +520,7 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
             },
         ));
     }
-    if signed_in {
+    if any_signed_in {
         out.push((
             GraphRow::ByCluster,
             Candidate {
@@ -567,7 +577,7 @@ fn cluster_rows(
     ));
     for plane in &registry.control_planes {
         let p = plane.read(cx);
-        if !p.holds_sign_in() {
+        if !signed_in(p) {
             continue;
         }
         let Some(Organizations::Listed(organizations)) = p.organizations() else {
@@ -805,7 +815,7 @@ impl CommandPalette {
             {
                 let unread = {
                     let plane = plane.read(cx);
-                    plane.holds_sign_in() && plane.organizations().is_none()
+                    signed_in(plane) && plane.organizations().is_none()
                 };
                 if unread {
                     plane.update(cx, |plane, cx| plane.read_clusters(cx));
