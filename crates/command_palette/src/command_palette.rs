@@ -16,6 +16,7 @@
 
 pub mod first_run;
 mod graphs;
+pub use graphs::open_in_a_window;
 mod matching;
 mod recent;
 

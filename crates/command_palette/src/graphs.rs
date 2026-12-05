@@ -262,6 +262,21 @@ impl GraphsState {
     }
 }
 
+/// Whether a window has the graph at `address` open: it keeps its address, and its place in the
+/// list, until it is closed (spec 053, Correction 18). Read from the workspaces themselves, so the
+/// window handling the event counts too.
+pub fn open_in_a_window(address: &Address, cx: &App) -> bool {
+    studio_workspace::workspaces(cx)
+        .into_iter()
+        .any(|(workspace, _)| {
+            workspace
+                .read(cx)
+                .open_graphs()
+                .iter()
+                .any(|(session, _)| session.read(cx).address == *address)
+        })
+}
+
 /// Whether `plane` holds a sign-in, or has one: what lists its clusters, as a graph's page
 /// decides it ([`open_failure::plane_failure`]).
 fn signed_in(plane: &ControlPlane) -> bool {
@@ -305,6 +320,7 @@ fn cluster_name(
 /// Where a graph at `at` lives, as a page and a row name it.
 fn place_at(
     at: &At,
+    entry: Option<&Entry>,
     connection: Option<&Connection>,
     registry: &ConnectionRegistry,
     cx: &App,
@@ -322,9 +338,13 @@ fn place_at(
                     graph_store::control_plane::plane_name(&cluster.route, false)
                 }),
                 route: cluster.route.clone(),
-                organization: organization_name(plane, &cluster.organization),
+                organization: entry
+                    .and_then(|entry| entry.organization_name.clone())
+                    .unwrap_or_else(|| organization_name(plane, &cluster.organization)),
                 organization_id: cluster.organization.clone(),
-                cluster: cluster_name(cluster, connection, plane),
+                cluster: entry
+                    .and_then(|entry| entry.cluster_name.clone())
+                    .unwrap_or_else(|| cluster_name(cluster, connection, plane)),
             }
         }
     }
@@ -385,6 +405,7 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
         let connection = connection_at(&address.at);
         let place = place_at(
             &address.at,
+            Some(entry),
             connection.as_ref().map(|c| c.read(cx)),
             registry,
             cx,
@@ -494,6 +515,7 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
         let connection = connection_at(&entry.address.at);
         let place = place_words(&place_at(
             &entry.address.at,
+            Some(&entry),
             connection.as_ref().map(|c| c.read(cx)),
             registry,
             cx,
@@ -1142,6 +1164,14 @@ impl CommandPalette {
                 origin,
                 ..
             } => {
+                // A graph open in a window keeps its address and its place in the list until it
+                // is closed (spec 053, Correction 18).
+                let open = open_in_a_window(address, cx);
+                if open {
+                    lines.push(text(format!(
+                        "Close {name} in its window first to remove it or change its address."
+                    )));
+                }
                 if let Some((removing, queries)) = &state.removing
                     && removing == address
                 {
@@ -1244,6 +1274,7 @@ impl CommandPalette {
                                         "Use the new address",
                                         ButtonStyle::Filled,
                                     )
+                                    .disabled(open)
                                     .on_click(cx.listener(move |_, _, window, cx| {
                                         window.dispatch_action(
                                             Box::new(UpdateListedGraph { key: key.clone() }),
@@ -1266,6 +1297,7 @@ impl CommandPalette {
                             let removed = address.clone();
                             buttons.push(
                                 button("graph-remove", "Remove…", ButtonStyle::Outlined)
+                                    .disabled(open)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.ask_removal(removed.clone(), cx)
                                     }))
@@ -1285,6 +1317,7 @@ impl CommandPalette {
                             let removed = address.clone();
                             buttons.push(
                                 button("graph-remove", "Remove…", ButtonStyle::Subtle)
+                                    .disabled(open)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.ask_removal(removed.clone(), cx)
                                     }))

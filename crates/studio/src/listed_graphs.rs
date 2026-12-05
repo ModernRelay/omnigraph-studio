@@ -102,21 +102,10 @@ fn open_listed(
 }
 
 /// Why the graph at `address` cannot leave its address now: a window has it open, whose tabs
-/// would be written again.
+/// would be written again (spec 053, Correction 18).
 fn open_in_a_window(address: &Address, cx: &App) -> Option<String> {
-    let open = cx
-        .windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<Workspace>())
-        .any(|handle| {
-            handle.read(cx).is_ok_and(|workspace| {
-                workspace
-                    .open_graphs()
-                    .iter()
-                    .any(|(session, _)| session.read(cx).address == *address)
-            })
-        });
-    open.then(|| format!("Close {} first: a window has it open.", address.graph))
+    command_palette::open_in_a_window(address, cx)
+        .then(|| format!("Close {} in its window first.", address.graph))
 }
 
 /// Takes the graph at `key` out of the list and deletes what Studio keeps of it here. A graph a
