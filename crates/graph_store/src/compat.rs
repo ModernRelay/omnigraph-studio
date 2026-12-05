@@ -35,7 +35,7 @@ pub const FLOOR: &str = "0.14.0";
 /// `tests/live_compat.rs`): the floor, every release since, and the version the managed cluster
 /// pins. What Studio claims to support is this set; a release outside it, newer or between, is
 /// taken on the strength of the contract and the table, and reported as untested.
-pub const TESTED: &[&str] = &["0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1"];
+pub const TESTED: &[&str] = &["0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1", "0.18.0"];
 
 /// The first CLI release Studio drives for a server's targets (`omnigraph version --json`
 /// reports the protocols in [`CLI_PROTOCOLS`]).
@@ -448,6 +448,7 @@ mod tests {
         assert_eq!(of("0.16.0"), SINCE_0_15);
         assert_eq!(of("0.17.0"), since_0_15_and(&[held]));
         assert_eq!(of("0.17.1"), SINCE_0_15);
+        assert_eq!(of("0.18.0"), SINCE_0_15);
         assert_eq!(of("1.0.0"), SINCE_0_15);
         assert!(ServerFeatures::of(Some("0.15.0")).version_read());
     }
@@ -636,7 +637,7 @@ mod tests {
         assert!(older.remedy.contains("upgrade it to Omnigraph 0.14.0"));
         let newer = contract_mismatch(Some("0.15"));
         assert_eq!(newer.side, Side::ServerNewer);
-        assert!(newer.headline.contains("0.15") && newer.headline.contains("0.17.1"));
+        assert!(newer.headline.contains("0.15") && newer.headline.contains(newest_tested()));
         assert!(newer.remedy.starts_with("Update Studio"));
         assert_eq!(contract_mismatch(Some("1.0")).side, Side::ServerNewer);
         assert_eq!(contract_mismatch(Some("0.9")).side, Side::ServerOlder);
@@ -651,21 +652,22 @@ mod tests {
         for tested in TESTED {
             assert_eq!(features(tested).standing(), Standing::Tested, "{tested}");
         }
-        assert_eq!(features("0.18.0").standing(), Standing::NewerThanTested);
+        assert_eq!(features("0.18.1").standing(), Standing::NewerThanTested);
         assert_eq!(features("1.2.3").standing(), Standing::NewerThanTested);
         assert_eq!(features("0.16.1").standing(), Standing::Untested);
         assert_eq!(features("0.17.0-edge+abc").standing(), Standing::Untested);
+        assert_eq!(features("0.17.2-edge+abc").standing(), Standing::Untested);
         assert_eq!(
-            features("0.17.2-edge+abc").standing(),
+            features("0.18.1-edge+abc").standing(),
             Standing::NewerThanTested
         );
         assert_eq!(features("unknown").standing(), Standing::Unreadable);
         assert_eq!(
-            features("0.17.1").standing_text(),
-            "Omnigraph 0.17.1 · tested"
+            features("0.18.0").standing_text(),
+            "Omnigraph 0.18.0 · tested"
         );
         assert!(
-            features("0.18.0")
+            features("0.18.1")
                 .standing_text()
                 .contains("newer than this Studio")
         );

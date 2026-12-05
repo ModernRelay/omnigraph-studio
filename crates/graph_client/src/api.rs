@@ -391,6 +391,13 @@ pub struct BranchDetailOutput {
     /// The commit the branch started at; a later merge does not move it.
     #[serde(default)]
     pub from_commit_id: Option<String>,
+    /// The branch's current writer epoch (Omnigraph 0.18.0 and later). Not read yet.
+    #[serde(default)]
+    pub writer_epoch: Option<i64>,
+    /// Whether the answering process holds that epoch (Omnigraph 0.18.0 and later). Not read
+    /// yet.
+    #[serde(default)]
+    pub held: Option<bool>,
 }
 
 /// `POST /graphs/{id}/branches`: the new branch starts at `from`'s head, or at the published
@@ -427,8 +434,8 @@ pub struct BranchDeleteOutput {
     pub actor_id: Option<String>,
 }
 
-/// A branch create refused at the commit `from_commit` named (409, or 410 for
-/// `not_retained`); nothing was created.
+/// A branch create refused at the commit `from_commit` named (409, or 410 for `not_retained`
+/// up to Omnigraph 0.17.1); nothing was created.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BranchStartRefusalOutput {
     pub reason: BranchStartRefusalReason,
@@ -436,7 +443,8 @@ pub struct BranchStartRefusalOutput {
     /// For `branch_deleted`, the branch that wrote the commit.
     #[serde(default)]
     pub branch: Option<String>,
-    /// For `not_retained`, the type whose stored version cleanup reclaimed.
+    /// For `not_retained`, the type whose stored version cleanup reclaimed (Omnigraph 0.17.1
+    /// and earlier).
     #[serde(default)]
     pub type_name: Option<String>,
 }
@@ -444,7 +452,8 @@ pub struct BranchStartRefusalOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchStartRefusalReason {
-    /// Cleanup reclaimed a version the commit names.
+    /// Cleanup reclaimed a version the commit names (Omnigraph 0.17.1 and earlier; 0.18.0
+    /// answers [`ErrorCode::SnapshotReleased`] instead).
     NotRetained,
     /// The schema changed since the commit.
     SchemaChanged,
@@ -884,6 +893,11 @@ pub enum ErrorCode {
     ExternalBlobSource,
     /// The change feed no longer holds the position asked for; read a new baseline.
     ChangeFeedGap,
+    /// A cleanup released the graph snapshot the request needs: a branch started at a commit,
+    /// a merge, or a read or write of an old commit (410, Omnigraph 0.18.0 and later, where
+    /// 0.17 answered a branch start with `branch_start_refusal` `not_retained`). Choose a
+    /// retained commit or a branch head. Nothing was written.
+    SnapshotReleased,
     /// The request did not arrive whole in time (408).
     RequestTimeout,
     /// A branch could not start at the commit named; see `branch_start_refusal`.
@@ -913,6 +927,10 @@ pub enum ErrorCode {
     /// The branch's create wrote the branch and no tree: it refuses reads and writes until
     /// `branch delete` removes it (409, Omnigraph 0.17.0 and later). Nothing was written.
     BranchNotReady,
+    /// A file the write staged was collected, or is old enough that a cleanup may collect it,
+    /// before the write could publish (409, Omnigraph 0.18.0 and later). Nothing was published;
+    /// the same write sent again stages new files.
+    StagedObjectExpired,
     /// A value a later build speaking contract 0.14 may send, so an answer still decodes.
     #[serde(other)]
     Other,
@@ -993,7 +1011,8 @@ mod contract_tests {
     }
 
     /// (schema name, the fields our type declares). Fields we declare must exist in the
-    /// contract, and every field the contract requires must be declared.
+    /// contract or the floor's ([`named_by_the_floor`]), and every field the contract requires
+    /// must be declared.
     const OBJECTS: &[(&str, &[&str])] = &[
         (
             "HealthOutput",
@@ -1102,6 +1121,8 @@ mod contract_tests {
                 "created_at",
                 "from",
                 "from_commit_id",
+                "writer_epoch",
+                "held",
             ],
         ),
         ("BranchCreateRequest", &["name", "from", "from_commit"]),
@@ -1320,6 +1341,8 @@ mod contract_tests {
                 "branch_exists",
                 "branch_deleted",
                 "branch_not_ready",
+                "snapshot_released",
+                "staged_object_expired",
             ],
         ),
         (
@@ -1389,6 +1412,24 @@ mod contract_tests {
             .clone()
     }
 
+    /// What the floor release's document names under `schema`: its fields, or its values. A
+    /// field or value a later release took back is still sent by the servers before it, so
+    /// Studio still declares it, and it is checked against the floor's document instead.
+    fn named_by_the_floor(schema: &str) -> BTreeSet<String> {
+        let schemas = floor_schemas();
+        let Some(schema) = schemas.get(schema) else {
+            return BTreeSet::new();
+        };
+        let fields = schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().cloned());
+        let values = schema["enum"].as_array().into_iter().flatten();
+        fields
+            .chain(values.filter_map(|v| v.as_str().map(str::to_owned)))
+            .collect()
+    }
+
     #[test]
     fn object_types_match_the_contract() {
         let schemas = schemas();
@@ -1407,7 +1448,11 @@ mod contract_tests {
                 .map(|r| r.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             let ours: BTreeSet<&str> = ours.iter().copied().collect();
-            let unknown: Vec<_> = ours.difference(&theirs).collect();
+            let floor = named_by_the_floor(name);
+            let unknown: Vec<_> = ours
+                .difference(&theirs)
+                .filter(|field| !floor.contains(**field))
+                .collect();
             assert!(
                 unknown.is_empty(),
                 "{name}: fields not in the contract: {unknown:?}"
@@ -1434,7 +1479,20 @@ mod contract_tests {
                 .filter_map(Value::as_str)
                 .collect();
             let ours: BTreeSet<&str> = ours.iter().copied().collect();
-            assert_eq!(ours, theirs, "{name}: variants differ from the contract");
+            let missing: Vec<_> = theirs.difference(&ours).collect();
+            assert!(
+                missing.is_empty(),
+                "{name}: variants not declared: {missing:?}"
+            );
+            let floor = named_by_the_floor(name);
+            let unknown: Vec<_> = ours
+                .difference(&theirs)
+                .filter(|value| !floor.contains(**value))
+                .collect();
+            assert!(
+                unknown.is_empty(),
+                "{name}: variants not in the contract: {unknown:?}"
+            );
         }
     }
 
