@@ -159,11 +159,16 @@ pub fn oauth_host(route: &str) -> String {
 /// The CLI commands that manage `cluster`, each with its label and key (constitution VI): through
 /// the operator file's target that names it, or, without one, the target `add_command` keeps it
 /// as, by its name. Placeholders in angle brackets are the person's to fill.
+///
+/// `revision`, the source revision the control plane last took for the cluster, when Studio has
+/// read it: push expects it and plan reads it, in place of the placeholder.
 pub fn commands(
     cluster: &ClusterView,
     target: Option<&str>,
+    revision: Option<&str>,
 ) -> Vec<(&'static str, &'static str, String)> {
     let named = target.unwrap_or(&cluster.name);
+    let revision = revision.unwrap_or("<REVISION>");
     let mut commands = Vec::new();
     if target.is_none() {
         commands.push(("Keep as target", "add", add_command(cluster)));
@@ -175,12 +180,11 @@ pub fn commands(
         (
             "Push",
             "push",
-            cli(
-                "push --config <DIR> --expected-revision <REVISION> --message \"<MESSAGE>\""
-                    .to_owned(),
-            ),
+            cli(format!(
+                "push --config <DIR> --expected-revision {revision} --message \"<MESSAGE>\""
+            )),
         ),
-        ("Plan", "plan", cli("plan --rev <REVISION>".to_owned())),
+        ("Plan", "plan", cli(format!("plan --rev {revision}"))),
         ("Apply", "apply", cli("apply --plan <PLAN>".to_owned())),
         (
             "Delete",
@@ -328,7 +332,7 @@ mod tests {
             "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
         }))
         .unwrap();
-        let targeted = commands(&cluster, Some("prod"));
+        let targeted = commands(&cluster, Some("prod"), None);
         assert_eq!(
             targeted.iter().map(|(_, key, _)| *key).collect::<Vec<_>>(),
             ["status", "history", "push", "plan", "apply", "delete"]
@@ -337,7 +341,14 @@ mod tests {
             targeted[5].2,
             "omnigraph cluster delete --incarnation 01I --target prod"
         );
-        let untargeted = commands(&cluster, None);
+        let untargeted = commands(&cluster, None, None);
+        let read = commands(&cluster, Some("prod"), Some("r7"));
+        assert_eq!(read[3].2, "omnigraph cluster plan --rev r7 --target prod");
+        assert!(
+            read[2].2.contains("--expected-revision r7 "),
+            "{}",
+            read[2].2
+        );
         assert_eq!(untargeted[0].2, "omnigraph target add acme --cluster 01C");
         assert_eq!(untargeted[1].2, "omnigraph cluster status --target acme");
     }

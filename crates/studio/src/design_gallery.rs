@@ -878,7 +878,12 @@ impl Render for DesignGallery {
                     .child(specimen(&page(&failure, "gtm", place), cx))
             };
             let row = || h_flex().gap(px(space::XL)).items_start();
-            let hint = || graph_store::server_token::hint("http://127.0.0.1:8443", Some("local"));
+            let command = || {
+                Some(graph_store::server_token::command(
+                    "http://127.0.0.1:8443",
+                    "local",
+                ))
+            };
             v_flex()
                 .gap(px(space::XL))
                 .child(
@@ -897,8 +902,14 @@ impl Render for DesignGallery {
                 )
                 .child(
                     row()
-                        .child(cell(OpenFailure::TokenNeeded { hint: hint() }, &server))
-                        .child(cell(OpenFailure::TokenRefused { hint: hint() }, &server)),
+                        .child(cell(
+                            OpenFailure::TokenNeeded { command: command() },
+                            &server,
+                        ))
+                        .child(cell(
+                            OpenFailure::TokenRefused { command: command() },
+                            &server,
+                        )),
                 )
                 .child(row().child(cell(
                     OpenFailure::NoAccess {

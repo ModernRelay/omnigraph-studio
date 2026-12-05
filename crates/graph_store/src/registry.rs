@@ -1169,13 +1169,13 @@ impl ConnectionRegistry {
         }
     }
 
-    /// Where a token for the server at `url` comes from, as the token question and the graph's
-    /// page say it: the command that hands Studio the CLI's token when the operator file names
-    /// the server, else its operator ([`server_token::hint`]).
-    pub fn token_hint(&self, url: &str) -> String {
+    /// The command that hands Studio the CLI's token for the server at `url`, when an operator
+    /// file's target names the server ([`server_token::command`]); without one, only its
+    /// operator has a token for it.
+    pub fn token_command(&self, url: &str) -> Option<String> {
         let target =
-            graph_list::canonical(url).and_then(|url| self.operator.target_at(&At::Server(url)));
-        server_token::hint(url, target.as_deref())
+            graph_list::canonical(url).and_then(|url| self.operator.target_at(&At::Server(url)))?;
+        Some(server_token::command(url, &target))
     }
 
     /// Writes the list to `graphs.json`, in turn on the write thread.

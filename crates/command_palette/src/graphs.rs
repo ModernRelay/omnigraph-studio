@@ -305,6 +305,8 @@ fn signed_in(plane: &ControlPlane) -> bool {
 /// while it is open (none without a sign-in).
 struct Managing {
     key: String,
+    /// Its CLI commands are shown: they are folded under Commands until asked for.
+    commands: bool,
     card: Option<Entity<graph_store::control_plane::ClusterCard>>,
     _watch: Option<Subscription>,
 }
@@ -798,7 +800,8 @@ fn cluster_rows(
                             listed,
                         },
                         Candidate {
-                            label: format!("{graph} · {}", cluster.name),
+                            // Under its cluster, a graph is named alone.
+                            label: graph.clone(),
                             key: format!("{key}/{graph}"),
                             group: Group::Cluster,
                         },
@@ -1204,6 +1207,7 @@ impl CommandPalette {
         if let Some(state) = self.graphs.as_mut() {
             state.managing = Some(Managing {
                 key,
+                commands: false,
                 card,
                 _watch: watch,
             });
@@ -1308,7 +1312,10 @@ impl CommandPalette {
                 });
                 self.open_address(&other, false, window, cx);
             }
-            Offer::TokenField { .. } | Offer::OpenGraph | Offer::SignInToPlane => {}
+            Offer::TokenField { .. }
+            | Offer::OpenGraph
+            | Offer::SignInToPlane
+            | Offer::CopyCommand(_) => {}
         }
     }
 
@@ -1399,11 +1406,20 @@ impl CommandPalette {
                 } else {
                     match need {
                         Some(Need::Failure(failure)) => {
+                            // The panel has no title: the page's title and line read as one.
                             let page = open_failure::page(failure, name, place);
-                            lines.push(text(page.text.clone()));
+                            lines.push(text(format!("{}. {}", page.title, page.text)));
                             for (index, offer) in page.offers.into_iter().enumerate() {
                                 match &offer {
                                     Offer::OpenGraph => continue,
+                                    Offer::CopyCommand(command) => {
+                                        after.push(open_failure::command_line(
+                                            ("graph-command", index),
+                                            command,
+                                            cx,
+                                        ));
+                                        continue;
+                                    }
                                     Offer::TokenField { .. } => {
                                         let focus =
                                             matches!(failure, OpenFailure::TokenRefused { .. })
@@ -1622,15 +1638,59 @@ impl CommandPalette {
                         .into_any_element(),
                 );
                 if let Some(managing) = managing {
-                    let read = match &managing.card {
-                        Some(card) => card.read(cx).lines(),
-                        None => vec!["Sign in to read the cluster's state.".to_owned()],
+                    // Its state and latest delivery first, in words; the commands folded.
+                    let (read, revision) = match &managing.card {
+                        Some(card) => {
+                            let card = card.read(cx);
+                            (card.lines(), card.revision().map(str::to_owned))
+                        }
+                        None => (
+                            vec!["Sign in to read the cluster's state.".to_owned()],
+                            None,
+                        ),
                     };
                     after.extend(read.into_iter().map(text));
-                    for (label, key, command) in
-                        crate::organizations::commands(cluster, shown.target.as_deref())
-                    {
-                        after.push(command_line(label, key, command));
+                    let shown_commands = managing.commands;
+                    after.push(
+                        h_flex()
+                            .child(
+                                button(
+                                    "cluster-commands",
+                                    if shown_commands {
+                                        "Hide commands"
+                                    } else {
+                                        "Commands"
+                                    },
+                                    ButtonStyle::Subtle,
+                                )
+                                .start_icon(Icon::new(if shown_commands {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                }))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Some(managing) = this
+                                            .graphs
+                                            .as_mut()
+                                            .and_then(|state| state.managing.as_mut())
+                                        {
+                                            managing.commands = !managing.commands;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .into_any_element(),
+                    );
+                    if shown_commands {
+                        for (label, key, command) in crate::organizations::commands(
+                            cluster,
+                            shown.target.as_deref(),
+                            revision.as_deref(),
+                        ) {
+                            after.push(command_line(label, key, command));
+                        }
                     }
                 }
             }

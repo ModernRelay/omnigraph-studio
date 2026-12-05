@@ -102,11 +102,12 @@ pub enum OpenFailure {
     /// The server offers a sign-in of its own (spec 016), not yet held: `says` is what the
     /// connection says of it, `waiting` while the browser is open.
     ServerSignIn { says: String, waiting: bool },
-    /// The server needs a token, and Studio keeps none for it. `hint`, where one comes from
-    /// ([`ConnectionRegistry::token_hint`]).
-    TokenNeeded { hint: String },
+    /// The server needs a token, and Studio keeps none for it. `command`, the one that hands
+    /// Studio the CLI's token, when an operator-file target names the server
+    /// ([`ConnectionRegistry::token_command`]).
+    TokenNeeded { command: Option<String> },
     /// The server refused the token Studio sent.
-    TokenRefused { hint: String },
+    TokenRefused { command: Option<String> },
     /// Studio sent a token the server never received.
     TokenNotReceived,
     /// The server has no such graph; `listed`, the ones it said it has.
@@ -156,6 +157,8 @@ pub enum Offer {
     TryAgain,
     /// Another graph the server has.
     OpenListed(String),
+    /// A command to copy, on a line of its own: the one that hands Studio the CLI's token.
+    CopyCommand(String),
     /// "Open a graph…".
     OpenGraph,
 }
@@ -167,6 +170,26 @@ pub struct Page {
     pub title: String,
     pub text: String,
     pub offers: Vec<Offer>,
+}
+
+/// A token page's line, under its title: where Studio keeps the token, and, with no command
+/// that hands Studio the CLI's token, who has one.
+fn token_text(kept: &str, command: &Option<String>) -> String {
+    match command {
+        Some(_) => kept.to_owned(),
+        None => format!("{kept} Ask its operator for a token."),
+    }
+}
+
+/// A token page's offers: the field, Connect, then the command that hands Studio the CLI's token
+/// when there is one, on its own line.
+fn token_offers(focused: bool, command: &Option<String>, open_graph: bool) -> Vec<Offer> {
+    let mut offers = vec![Offer::TokenField { focused }, Offer::Connect];
+    offers.extend(command.clone().map(Offer::CopyCommand));
+    if open_graph {
+        offers.push(Offer::OpenGraph);
+    }
+    offers
 }
 
 /// What the page says and offers for `failure` of the graph named `graph` at `place`.
@@ -245,21 +268,23 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
                 Offer::OpenGraph,
             ],
         ),
-        OpenFailure::TokenNeeded { hint } => page(
+        OpenFailure::TokenNeeded { command } => page(
             IconName::UserCheck,
             format!("{graph} on {at} needs a token"),
-            format!("{hint} Studio keeps it in your keychain."),
-            vec![
-                Offer::TokenField { focused: false },
-                Offer::Connect,
-                Offer::OpenGraph,
-            ],
+            token_text(
+                "Studio keeps it in your keychain, for this address only.",
+                command,
+            ),
+            token_offers(false, command, true),
         ),
-        OpenFailure::TokenRefused { hint } => page(
+        OpenFailure::TokenRefused { command } => page(
             IconName::UserCheck,
             format!("The token for {at} was refused"),
-            hint.clone(),
-            vec![Offer::TokenField { focused: true }, Offer::Connect],
+            match command {
+                Some(_) => "Paste a new one.".to_owned(),
+                None => "Paste a new one, or ask its operator for one.".to_owned(),
+            },
+            token_offers(true, command, false),
         ),
         OpenFailure::TokenNotReceived => page(
             IconName::UserCheck,
@@ -470,12 +495,12 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
     if let Some(failure) = credential_failure(connection, refused, session.actor(), cx) {
         return Some(failure);
     }
-    let hint = || token_hint(connection, cx);
+    let command = || token_command(connection, cx);
     if !matches!(session.schema, graph_store::Loadable::Failed(_)) {
         return None;
     }
     Some(match session.schema_failure? {
-        SchemaFailure::Unauthorized => OpenFailure::TokenNeeded { hint: hint() },
+        SchemaFailure::Unauthorized => OpenFailure::TokenNeeded { command: command() },
         SchemaFailure::NotAdmitted => no_access(Vec::new()),
         SchemaFailure::Forbidden => no_access(
             connection
@@ -521,21 +546,20 @@ fn credential_failure(
             readable: Vec::new(),
         });
     }
-    let hint = || token_hint(connection, cx);
+    let command = || token_command(connection, cx);
     Some(match connection.refusal {
-        Some(Unauthorized::TokenRefused) => OpenFailure::TokenRefused { hint: hint() },
+        Some(Unauthorized::TokenRefused) => OpenFailure::TokenRefused { command: command() },
         Some(Unauthorized::TokenNotReceived) => OpenFailure::TokenNotReceived,
-        _ => OpenFailure::TokenNeeded { hint: hint() },
+        _ => OpenFailure::TokenNeeded { command: command() },
     })
 }
 
-/// How a token can reach Studio for `connection`'s server: the command that hands it one, with
-/// the operator file's target for the server when it has one.
-fn token_hint(connection: &Connection, cx: &App) -> String {
-    match ConnectionRegistry::try_global(cx) {
-        Some(registry) => registry.read(cx).token_hint(&connection.server.url),
-        None => graph_store::server_token::hint(&connection.server.url, None),
-    }
+/// The command that hands Studio the CLI's token for `connection`'s server, when an
+/// operator-file target names it.
+fn token_command(connection: &Connection, cx: &App) -> Option<String> {
+    ConnectionRegistry::try_global(cx)?
+        .read(cx)
+        .token_command(&connection.server.url)
 }
 
 /// Why no graph on `connection` can be read now, from the connection alone, before a graph on it
@@ -730,7 +754,7 @@ impl OpenFailureView {
             Offer::OpenGraph => {
                 window.dispatch_action(Box::new(studio_actions::workspace::OpenGraph), cx)
             }
-            Offer::TokenField { .. } => {}
+            Offer::TokenField { .. } | Offer::CopyCommand(_) => {}
         }
     }
 
@@ -745,6 +769,9 @@ impl OpenFailureView {
                 .debug_selector(|| "open-failure-token".into())
                 .child(studio_ui::ds::field_input(self.token.clone()))
                 .into_any_element(),
+            Offer::CopyCommand(command) => {
+                command_line(("open-failure-command", index), command, cx)
+            }
             Offer::OpenListed(graph) => {
                 studio_ui::ds::button(("open-listed-graph", index), graph.clone())
                     .style(ButtonStyle::Subtle)
@@ -803,10 +830,17 @@ impl Render for OpenFailureView {
             .offers
             .iter()
             .enumerate()
-            .filter(|(_, offer)| !matches!(offer, Offer::OpenListed(_)))
+            .filter(|(_, offer)| !matches!(offer, Offer::OpenListed(_) | Offer::CopyCommand(_)))
             .map(|(index, offer)| self.render_offer(index, offer, cx))
             .collect();
-        layout(&page, listed, actions, self.error.clone())
+        let commands: Vec<AnyElement> = page
+            .offers
+            .iter()
+            .enumerate()
+            .filter(|(_, offer)| matches!(offer, Offer::CopyCommand(_)))
+            .map(|(index, offer)| self.render_offer(index, offer, cx))
+            .collect();
+        layout(&page, listed, actions, commands, self.error.clone())
             .key_context("OpenFailure")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
@@ -824,6 +858,7 @@ fn layout(
     page: &Page,
     listed: Vec<AnyElement>,
     actions: Vec<AnyElement>,
+    commands: Vec<AnyElement>,
     error: Option<SharedString>,
 ) -> Div {
     studio_ui::ds::empty_state(page.icon, page.title.clone())
@@ -843,7 +878,38 @@ fn layout(
                 .gap(px(studio_ui::ds::space::SM))
                 .children(actions),
         )
+        .children(commands)
         .children(error.map(studio_ui::ds::text::error))
+}
+
+/// A command to copy, on a line of its own: the whole command in the buffer font, cut off only on
+/// screen, and Copy, which copies all of it.
+pub fn command_line(id: impl Into<ElementId>, command: &str, cx: &App) -> AnyElement {
+    let copied = command.to_owned();
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(studio_ui::ds::space::SM))
+        .px(px(studio_ui::ds::space::SM))
+        .py(px(studio_ui::ds::space::XS))
+        .rounded(px(studio_ui::ds::radii(cx).inset_row()))
+        .bg(studio_ui::ds::surface::tile(cx))
+        .child(
+            div().flex_1().min_w_0().overflow_hidden().child(
+                Label::new(command.to_owned())
+                    .buffer_font(cx)
+                    .size(LabelSize::Small)
+                    .truncate(),
+            ),
+        )
+        .child(
+            studio_ui::ds::button(id, "Copy")
+                .style(ButtonStyle::Subtle)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
+                }),
+        )
+        .into_any_element()
 }
 
 /// `page` as the design gallery shows it: laid out as a graph's page is, its offers drawn and
@@ -851,6 +917,7 @@ fn layout(
 pub fn specimen(page: &Page, cx: &App) -> AnyElement {
     let mut listed = Vec::new();
     let mut actions = Vec::new();
+    let mut commands = Vec::new();
     for (index, offer) in page.offers.iter().enumerate() {
         let drawn = match offer {
             Offer::TokenField { focused } => studio_ui::ds::field_frame(false, cx)
@@ -860,6 +927,7 @@ pub fn specimen(page: &Page, cx: &App) -> AnyElement {
                 })
                 .child(studio_ui::ds::text::muted("Token"))
                 .into_any_element(),
+            Offer::CopyCommand(command) => command_line(("specimen-command", index), command, cx),
             Offer::OpenListed(graph) => {
                 studio_ui::ds::button(("specimen-listed", index), graph.clone())
                     .style(ButtonStyle::Subtle)
@@ -873,13 +941,13 @@ pub fn specimen(page: &Page, cx: &App) -> AnyElement {
                     .into_any_element()
             }
         };
-        if matches!(offer, Offer::OpenListed(_)) {
-            listed.push(drawn);
-        } else {
-            actions.push(drawn);
+        match offer {
+            Offer::OpenListed(_) => listed.push(drawn),
+            Offer::CopyCommand(_) => commands.push(drawn),
+            _ => actions.push(drawn),
         }
     }
-    layout(page, listed, actions, None).into_any_element()
+    layout(page, listed, actions, commands, None).into_any_element()
 }
 
 /// A button offer's label and style.
@@ -892,7 +960,9 @@ pub fn label_of(offer: &Offer) -> (&'static str, ButtonStyle) {
         Offer::Connect => ("Connect", ButtonStyle::Filled),
         Offer::TryAgain => ("Try again", ButtonStyle::Filled),
         Offer::OpenGraph => ("Open a graph…", ButtonStyle::Outlined),
-        Offer::TokenField { .. } | Offer::OpenListed(_) => ("", ButtonStyle::Subtle),
+        Offer::TokenField { .. } | Offer::OpenListed(_) | Offer::CopyCommand(_) => {
+            ("", ButtonStyle::Subtle)
+        }
     }
 }
 
@@ -1095,18 +1165,8 @@ mod tests {
                 },
                 false,
             ),
-            (
-                OpenFailure::TokenNeeded {
-                    hint: String::new(),
-                },
-                false,
-            ),
-            (
-                OpenFailure::TokenRefused {
-                    hint: String::new(),
-                },
-                false,
-            ),
+            (OpenFailure::TokenNeeded { command: None }, false),
+            (OpenFailure::TokenRefused { command: None }, false),
             (OpenFailure::TokenNotReceived, false),
             (OpenFailure::NotFound { listed: None }, false),
             (OpenFailure::Unreachable { loopback: true }, true),
@@ -1436,8 +1496,8 @@ mod page_tests {
         );
         let (page, focused) = drawn(&session, cx);
         assert_eq!(page.title, "The token for 127.0.0.1:8443 was refused");
-        // The title says it was refused; the line says only where a token comes from.
-        assert_eq!(page.text, "Ask its operator for a token.");
+        // The title says it was refused; the line says only what to do.
+        assert_eq!(page.text, "Paste a new one, or ask its operator for one.");
         assert_eq!(
             page.offers,
             [Offer::TokenField { focused: true }, Offer::Connect]

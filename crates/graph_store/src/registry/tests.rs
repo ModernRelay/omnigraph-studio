@@ -435,7 +435,7 @@ async fn an_address_is_a_server_or_a_control_plane(cx: &mut TestAppContext) {
 /// The token question's hint names the CLI command for a server an operator-file target names,
 /// with that target and the server's address, and only its operator for any other.
 #[gpui::test]
-fn the_token_hint_names_the_target_that_names_the_server(cx: &mut TestAppContext) {
+fn the_token_command_names_the_target_that_names_the_server(cx: &mut TestAppContext) {
     let file = std::env::temp_dir()
         .join("omnigraph-home")
         .join("config.yaml");
@@ -455,14 +455,13 @@ fn the_token_hint_names_the_target_that_names_the_server(cx: &mut TestAppContext
     });
     registry.read_with(cx, |registry, _| {
         assert_eq!(
-            registry.token_hint("http://127.0.0.1:8787"),
-            "Run `omnigraph credentials export --target local | omnigraph-studio token set \
-             http://127.0.0.1:8787`, or ask its operator for a token."
+            registry.token_command("http://127.0.0.1:8787").as_deref(),
+            Some(
+                "omnigraph credentials export --target local | omnigraph-studio token set \
+                 http://127.0.0.1:8787"
+            )
         );
-        assert_eq!(
-            registry.token_hint("http://127.0.0.1:9797"),
-            "Ask its operator for a token."
-        );
+        assert_eq!(registry.token_command("http://127.0.0.1:9797"), None);
     });
 }
 

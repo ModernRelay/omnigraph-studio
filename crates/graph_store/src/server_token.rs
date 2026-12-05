@@ -41,18 +41,11 @@ pub fn readdressed(origin: &str) -> String {
     )
 }
 
-/// Where a token for the server at `origin` comes from: the command that hands Studio the
-/// Omnigraph CLI's token for it when the operator file names the server (`target`), else its
-/// operator. A token goes into Studio by standard input or the token field, never in a link or
-/// an argument.
-pub fn hint(origin: &str, target: Option<&str>) -> String {
-    match target {
-        Some(target) => format!(
-            "Run `omnigraph credentials export --target {target} | omnigraph-studio token set \
-             {origin}`, or ask its operator for a token."
-        ),
-        None => "Ask its operator for a token.".to_owned(),
-    }
+/// The command that hands Studio the Omnigraph CLI's token for the server at `origin`, through
+/// the operator file's target that names it. A token goes into Studio by standard input or the
+/// token field, never in a link or an argument.
+pub fn command(origin: &str, target: &str) -> String {
+    format!("omnigraph credentials export --target {target} | omnigraph-studio token set {origin}")
 }
 
 /// The token kept for one server. The connection holds it back until the server's 401 says it
@@ -180,18 +173,13 @@ pub(crate) fn keep(
 mod tests {
     use super::*;
 
-    /// The hint names the exact command when the operator file names the server, and only its
-    /// operator otherwise: never a placeholder to fill in.
+    /// The command names the target and the server whole: never a placeholder to fill in.
     #[test]
-    fn the_hint_names_the_command_for_this_server_only_with_a_target() {
+    fn the_command_names_the_target_and_this_server() {
         assert_eq!(
-            hint("http://127.0.0.1:8787", Some("local")),
-            "Run `omnigraph credentials export --target local | omnigraph-studio token set \
-             http://127.0.0.1:8787`, or ask its operator for a token."
-        );
-        assert_eq!(
-            hint("http://127.0.0.1:8787", None),
-            "Ask its operator for a token."
+            command("http://127.0.0.1:8787", "local"),
+            "omnigraph credentials export --target local | omnigraph-studio token set \
+             http://127.0.0.1:8787"
         );
         assert_eq!(
             asks("http://127.0.0.1:8787"),

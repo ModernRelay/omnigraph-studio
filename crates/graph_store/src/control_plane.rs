@@ -717,6 +717,21 @@ impl ClusterCard {
     }
 }
 
+impl ClusterCard {
+    /// The source revision the control plane last took for the cluster, once its status is read:
+    /// what a push expects and a plan reads.
+    pub fn revision(&self) -> Option<&str> {
+        match &self.status {
+            Some(Ok(status)) => status
+                .data
+                .requested
+                .as_ref()
+                .map(|requested| requested.revision.as_str()),
+            _ => None,
+        }
+    }
+}
+
 impl ControlPlane {
     /// A card reading the cluster `cluster_id`'s state while it is held; `None` without a
     /// sign-in, so nothing is sent.
