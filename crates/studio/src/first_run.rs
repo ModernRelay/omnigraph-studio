@@ -1,14 +1,12 @@
 //! The first run (spec 029): the choices an empty Open dialog offers, and the recipe for a graph
 //! on this computer. Studio runs none of the recipe's commands: it shows them to copy, then adds
-//! the server they start as an anonymous CLI target and waits for it (constitution I; spec 012
-//! E1 and E5). Its text lives here, beside the tests that its files are what the CLI takes.
+//! the graph of the server they start to the graph list, `server:http://127.0.0.1:8787/knowledge`
+//! (spec 053), and waits for it (constitution I; spec 012 E1 and E5). Its text lives here, beside the tests that its files are what the CLI takes.
 
 use std::time::Duration;
 
 /// Where the recipe's server listens, as its last step starts it.
 pub(crate) const LOCAL_ADDRESS: &str = "http://127.0.0.1:8787";
-/// The CLI target Studio adds for it.
-pub(crate) const LOCAL_TARGET: &str = "local";
 /// The graph the recipe's `cluster.yaml` declares, opened once the server answers: the server
 /// does not list its graphs without a cluster policy (spec 012 E47).
 pub(crate) const LOCAL_GRAPH: &str = "knowledge";
@@ -56,12 +54,6 @@ impl Choice {
             Choice::Server => "Add a server by its address.",
             Choice::Local => "Run a graph on this computer with the Omnigraph CLI.",
         }
-    }
-
-    /// Whether the choice runs the Omnigraph CLI: a server is added as one of its targets. Cloud
-    /// is Studio's own sign-in (spec 021).
-    pub(crate) fn needs_cli(self) -> bool {
-        !matches!(self, Choice::Cloud)
     }
 }
 

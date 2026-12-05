@@ -1,6 +1,6 @@
 //! Two pages of Settings (spec 021, The settings pages). Omnigraph Cloud: under its address, the
-//! sign-in Studio holds there. Clusters: every control plane's organizations and clusters,
-//! Omnigraph Cloud's or one a CLI profile names, which need not be Omnigraph Cloud; each cluster
+//! sign-in Studio holds there. Clusters: the organizations and clusters of every control plane
+//! Studio holds, Omnigraph Cloud's or another's; each cluster
 //! with its state, its MCP link, data endpoint, id and repository, each copied with a click. The
 //! lists are read while Clusters shows and let go when it no longer does, as the Open dialog's
 //! are: Studio keeps no list of its own. A cluster's Manage section reads its state and latest delivery while it is
@@ -9,8 +9,8 @@
 
 use control_client::ClusterView;
 use gpui::{AnyElement, Context, Entity, EntityId, Subscription};
-use graph_store::cli_config::ManagedTarget;
 use graph_store::control_plane::ClusterCard;
+use graph_store::operator_file::ManagedTarget;
 use graph_store::sign_in::SignIn;
 use graph_store::{ConnectionRegistry, ControlPlane, Listing, Organizations};
 use studio_ui::CopyableValue;
@@ -83,7 +83,7 @@ impl CloudPage {
             let registry = registry.read(cx);
             (
                 registry.control_planes.clone(),
-                registry.managed_targets.clone(),
+                registry.operator().managed(),
             )
         };
         let same = planes.len() == self.planes.len()
@@ -214,8 +214,8 @@ impl Render for CloudPage {
             Some(Part::Clusters) => page
                 .when(planes.is_empty(), |page| {
                     page.child(ds::text::muted(
-                        "No control plane lists clusters: set Omnigraph Cloud's address, or \
-                         name a control plane in a CLI profile.",
+                        "No control plane lists clusters: set Omnigraph Cloud's address, or add \
+                         another control plane by its address under Open a graph.",
                     ))
                 })
                 .children(planes.iter().map(|plane| self.render_plane(plane, cx))),
@@ -227,15 +227,14 @@ impl Render for CloudPage {
 impl CloudPage {
     /// A control plane's clusters on the Clusters page, under its name: its organizations once
     /// signed in, or its sign-in while not. Omnigraph Cloud's sign-in is on its own page; another
-    /// plane's, which a CLI profile names, is here, over its organizations.
+    /// plane's is here, over its organizations.
     fn render_plane(&self, plane: &Entity<ControlPlane>, cx: &mut Context<Self>) -> AnyElement {
-        let (route, cloud, state, profiles, listed) = {
+        let (route, cloud, state, listed) = {
             let p = plane.read(cx);
             (
                 p.route.clone(),
                 p.is_default(),
                 p.sign_in_state().clone(),
-                p.profiles.clone(),
                 p.organizations().cloned(),
             )
         };
@@ -281,13 +280,7 @@ impl CloudPage {
                             .name
                             .clone()
                             .unwrap_or_else(|| organization.organization_id.clone());
-                        self.render_organization(
-                            plane,
-                            &organization.organization_id,
-                            label,
-                            &profiles,
-                            cx,
-                        )
+                        self.render_organization(plane, &organization.organization_id, label, cx)
                     }))
                     .into_any_element(),
             ),
@@ -338,10 +331,8 @@ impl CloudPage {
         plane: &Entity<ControlPlane>,
         organization: &str,
         label: String,
-        profiles: &[(String, Option<String>)],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let note = organizations::profile_note(profiles, organization);
         let listing = plane.read(cx).listing(organization).cloned();
         // The organization titles its card, in the card's header row, as a card's title is.
         let header = |count: Option<String>, cx: &App| {
@@ -351,7 +342,6 @@ impl CloudPage {
                 .child(ds::text::body(label.clone()))
                 .children(count.map(ds::text::meta))
                 .child(div().flex_1())
-                .child(ds::text::meta(note.clone()))
         };
         let message = |text: AnyElement| div().px(px(space::XL)).py(px(space::MD)).child(text);
         let card = match listing {
@@ -371,10 +361,6 @@ impl CloudPage {
                 ds::card(cx)
                     .child(header(Some(counted), cx))
                     .when(count == 0, |card| {
-                        let profile = profiles
-                            .iter()
-                            .find(|(_, of)| of.as_deref() == Some(organization))
-                            .map(|(profile, _)| profile.as_str());
                         card.child(message(
                             v_flex()
                                 .debug_selector(|| "settings-no-clusters".into())
@@ -382,7 +368,7 @@ impl CloudPage {
                                 .child(ds::text::muted(organizations::NO_CLUSTERS))
                                 .child(ds::command_block(
                                     SharedString::from(format!("create-cluster-{organization}")),
-                                    organizations::create_command(profile),
+                                    organizations::create_command(),
                                     cx,
                                 ))
                                 .into_any_element(),
@@ -391,8 +377,7 @@ impl CloudPage {
                     .when(count > 0, |card| {
                         card.child(v_flex().px(px(space::XL)).children(
                             clusters.into_iter().enumerate().map(|(index, cluster)| {
-                                let row =
-                                    self.cluster_row(plane, organization, profiles, cluster, cx);
+                                let row = self.cluster_row(plane, organization, cluster, cx);
                                 if index + 1 < count {
                                     row.border_b_1().dotted(cx).into_any_element()
                                 } else {
@@ -422,43 +407,38 @@ impl CloudPage {
 }
 
 /// The sign-in's row: what it holds, and Sign in, Cancel or Sign out with Refresh.
+/// The account row's line while signed in: who, when the sign-in names the person (the same
+/// name a page of a graph they cannot open uses), and where.
+fn signed_in_line(account: Option<&str>, service: &str) -> String {
+    let who = account
+        .map(|name| format!(" as {name}"))
+        .unwrap_or_default();
+    format!("Signed in{who} at {service}. One sign-in reaches every organization's clusters.")
+}
+
 fn account_row(
     plane: &Entity<ControlPlane>,
     title: &'static str,
     cx: &mut Context<CloudPage>,
 ) -> AnyElement {
-    let (route, cloud, state, profiles) = {
+    let (route, cloud, state, account) = {
         let p = plane.read(cx);
         (
             p.route.clone(),
             p.is_default(),
             p.sign_in_state().clone(),
-            p.profiles.clone(),
+            p.account_name(),
         )
     };
     let state = &state;
     let id = plane.entity_id().as_u64();
     let host = organizations::oauth_host(&route);
-    let named = (!profiles.is_empty()).then(|| {
-        let named = profiles
-            .iter()
-            .map(|(profile, _)| profile.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        if profiles.len() == 1 {
-            format!(" Used by CLI profile {named}.")
-        } else {
-            format!(" Used by CLI profiles {named}.")
-        }
-    });
     let p = plane.clone();
     let (description, control): (String, AnyElement) = match state {
         SignIn::SignedIn { service, .. } => {
             let refresh = plane.clone();
             (
-                format!(
-                    "Signed in at {service}. One sign-in reaches every organization's clusters."
-                ),
+                signed_in_line(account.as_deref(), service),
                 h_flex()
                     .gap(px(space::XS))
                     .child(
@@ -556,14 +536,7 @@ fn account_row(
             div().into_any_element(),
         ),
     };
-    ds::setting_row(
-        ("cloud-account", id),
-        title,
-        format!("{description}{}", named.unwrap_or_default()),
-        control,
-        None,
-    )
-    .into_any_element()
+    ds::setting_row(("cloud-account", id), title, description, control, None).into_any_element()
 }
 
 impl CloudPage {
@@ -573,11 +546,11 @@ impl CloudPage {
         &self,
         plane: &Entity<ControlPlane>,
         organization: &str,
-        profiles: &[(String, Option<String>)],
         cluster: &ClusterView,
         cx: &mut Context<Self>,
     ) -> Div {
-        let row = organizations::cluster_row(cluster, &self.managed);
+        let row =
+            organizations::cluster_row(cluster, &self.managed, &plane.read(cx).route, organization);
         let id: SharedString = cluster.cluster_id.clone().into();
         let mcp = cluster.mcp_url.clone();
         let open = self.managing.as_ref().filter(|managing| {
@@ -642,10 +615,6 @@ impl CloudPage {
                 Some(card) => card.read(cx).lines(),
                 None => vec!["Sign in to read the cluster's state.".to_owned()],
             };
-            let profile = profiles
-                .iter()
-                .find(|(_, of)| of.as_deref() == Some(organization))
-                .map(|(profile, _)| profile.as_str());
             v_flex()
                 .gap(px(space::SM))
                 .pt(px(space::SM))
@@ -655,7 +624,7 @@ impl CloudPage {
                         .children(lines.into_iter().map(ds::text::muted)),
                 )
                 .children(
-                    commands(cluster, row.target.as_deref(), profile)
+                    commands(cluster, row.target.as_deref())
                         .into_iter()
                         .map(|(label, key, command)| field(label, key, &id, Some(command))),
                 )
@@ -702,21 +671,16 @@ fn field(label: &'static str, key: &'static str, id: &str, value: Option<String>
 }
 
 /// The CLI commands that manage `cluster`, each with its label and key (constitution VI): through
-/// the CLI target that names it, or, without one, the target `add_command` keeps it as, by its
-/// name. Placeholders in angle brackets are the person's to fill.
+/// the operator file's target that names it, or, without one, the target `add_command` keeps it
+/// as, by its name. Placeholders in angle brackets are the person's to fill.
 pub(crate) fn commands(
     cluster: &ClusterView,
     target: Option<&str>,
-    profile: Option<&str>,
 ) -> Vec<(&'static str, &'static str, String)> {
     let named = target.unwrap_or(&cluster.name);
     let mut commands = Vec::new();
     if target.is_none() {
-        commands.push((
-            "Keep as target",
-            "add",
-            organizations::add_command(cluster, profile),
-        ));
+        commands.push(("Keep as target", "add", organizations::add_command(cluster)));
     }
     let cli = |rest: String| format!("omnigraph cluster {rest} --target {named}");
     commands.extend([
@@ -746,6 +710,17 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    /// Signed in, the account row names the person when the sign-in does, never by an id.
+    #[test]
+    fn the_account_row_names_who_is_signed_in() {
+        assert_eq!(
+            super::signed_in_line(Some("ada@example.com"), "login.platform.omnigraph.dev"),
+            "Signed in as ada@example.com at login.platform.omnigraph.dev. One sign-in reaches \
+             every organization's clusters."
+        );
+        assert!(super::signed_in_line(None, "login.test").starts_with("Signed in at login.test."));
+    }
 
     /// A control plane signed in to, listing `org_1` (Acme) with the cluster `acme` and its MCP
     /// link.
@@ -822,7 +797,7 @@ mod tests {
         assert!(plane.read_with(cx, |plane, _| plane.organizations().is_none()));
     }
 
-    /// Omnigraph Cloud's plane, as the `omnigraph_cloud` setting makes it.
+    /// Omnigraph Cloud's plane, as the `default_control_plane` setting makes it.
     fn cloud_plane(cx: &mut VisualTestContext) -> Entity<ControlPlane> {
         cx.new(|cx| {
             let mut plane = ControlPlane::new(studio_settings::OMNIGRAPH_CLOUD.into(), None, cx);
@@ -961,7 +936,7 @@ mod tests {
     }
 
     /// A cluster a target names is managed through that target; one no target names first gets
-    /// the command that keeps it as one, in the profile's organization.
+    /// the command that keeps it as one.
     #[test]
     fn each_command_names_the_clusters_target() {
         let cluster: ClusterView = serde_json::from_value(serde_json::json!({
@@ -971,7 +946,7 @@ mod tests {
             "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
         }))
         .unwrap();
-        let targeted = commands(&cluster, Some("prod"), Some("work"));
+        let targeted = commands(&cluster, Some("prod"));
         assert_eq!(
             targeted.iter().map(|(_, key, _)| *key).collect::<Vec<_>>(),
             ["status", "history", "push", "plan", "apply", "delete"]
@@ -980,11 +955,8 @@ mod tests {
             targeted[5].2,
             "omnigraph cluster delete --incarnation 01I --target prod"
         );
-        let untargeted = commands(&cluster, None, Some("work"));
-        assert_eq!(
-            untargeted[0].2,
-            "omnigraph target add acme --cluster 01C --profile work"
-        );
+        let untargeted = commands(&cluster, None);
+        assert_eq!(untargeted[0].2, "omnigraph target add acme --cluster 01C");
         assert_eq!(untargeted[1].2, "omnigraph cluster status --target acme");
     }
 }

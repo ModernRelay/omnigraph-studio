@@ -1,34 +1,30 @@
-//! `omnigraph-studio://` links (spec 002): a link opens a graph, a node, or a query tab with its
-//! text filled in. A link only shows; it never runs a query, writes, adds a server, or carries a
-//! token. The server it names must already be one Studio knows.
+//! `omnigraph-studio://` links (spec 053, Links): every link names a graph by its address and,
+//! optionally, a place in it. A link only shows; it never runs a query, writes, or carries a
+//! token.
 //!
-//! - `omnigraph-studio://graph?server=<url>&graph=<id>[&branch=<name>]`
-//! - `omnigraph-studio://node?server=<url>&graph=<id>&type=<Type>&id=<key>[&view=<view>][&at=<commit>][&branch=<name>]`
-//! - `omnigraph-studio://type?server=<url>&graph=<id>&type=<Type>[&at=<commit>][&branch=<name>]`
-//! - `omnigraph-studio://schema?server=<url>&graph=<id>[&view=<view>][&branch=<name>]`
-//! - `omnigraph-studio://review?server=<url>&graph=<id>&name=<branch>[&view=<view>][&branch=<name>]`
-//!   opens a branch's review, or with `view=history` its commits; `branch` stays the one the
-//!   window reads.
-//! - `omnigraph-studio://commit?server=<url>&graph=<id>&id=<commit>[&branch=<name>]`
+//! - `omnigraph-studio://<page>?server=<url>&graph=<id>[&branch=<name>][&<page parameters>]`
+//! - `omnigraph-studio://<page>?api=<route>&organization=<org>&cluster=<id>&incarnation=<id>&graph=<id>[&branch=<name>][&<page parameters>]`
 //!
-//!   Every thing that can be a tab has such a link ([`link_to`], from [`studio_actions::Link`]).
-//! - `omnigraph-studio://query?server=<url>&graph=<id>&text=<gq>[&branch=<name>]`
-//! - `omnigraph-studio://open?target=<name>&binding=sha256:<hex>&home=sha256:<hex>[&graph=<id>]`
-//!   is what `omnigraph studio --target NAME` sends (Omnigraph 0.15.0, `protocols.studio` 1;
-//!   ModernRelay/omnigraph#1137): a CLI server target by name, with digests of what it resolves
-//!   to and of the operator file it was read from, which Studio checks against its own `target
-//!   inspect` before it opens the target's server. The CLI asks the platform to open it: `open
-//!   -b com.modernrelay.omnigraph-studio` on macOS, the `x-scheme-handler/omnigraph-studio`
-//!   desktop entry's `Exec` on Linux, and the `omnigraph-studio` URL protocol on Windows; on
-//!   Linux and Windows the link reaches Studio as its argument ([`links_in_args`]).
-//! - `omnigraph-studio://open-cluster?api=<control plane>&organization=<org>&cluster=<id>&incarnation=<id>[&graph=<id>]`
-//!   opens a managed cluster as its control plane names it, with no target name, so no CLI
-//!   target need name the cluster here (spec 021, Reopening a cluster). The control plane must
-//!   be one Studio holds and is signed in to. Earlier Studio releases refuse this route.
-//!   The earlier managed `open?api=…&cluster=…` form uses the same receiver in this release.
-//! - `omnigraph-studio://connect?code=<code>` was reserved for that launcher before it existed,
-//!   and is still refused with a note.
+//! A server's graph is named by the server's URL, a managed cluster's by its control plane's
+//! route (`api`) and what the control plane names the cluster, as `omnigraph studio --target
+//! NAME` sends it (`protocols.studio` 2), so a link opens the same graph on any computer whose
+//! Studio can reach it. `<page>` and its parameters:
+//!
+//! - `graph`
+//! - `node`: `type`, `id`, and `view`, `at=<commit>`
+//! - `type`: `type`, and `at=<commit>`
+//! - `schema`: `view`
+//! - `review`: `name` (the branch reviewed), `view` (`history` for its commits)
+//! - `commit`: `id`
+//! - `query`: `text`
+//!
+//! Every thing that can be a tab has such a link ([`link_to`], from [`studio_actions::Link`]).
+//! `omnigraph-studio://connect?code=<code>` was reserved for a launcher before it existed, and is
+//! refused with a note. A link reaches Studio through the app's open-URL event on macOS, and as
+//! its argument on Linux and Windows ([`links_in_args`]).
 
+use graph_store::ClusterIdentity;
+use graph_store::graph_list::{Address, At};
 use studio_actions::{Link, Thing, ViewKind};
 use url::Url;
 
@@ -57,35 +53,15 @@ pub const QUERY_TEXT_MAX: usize = 64 * 1024;
 /// with it.
 const LINK_MAX: usize = QUERY_TEXT_MAX * 3 + 4 * 1024;
 
-/// Where a link points: a server Studio knows, a graph on it, and optionally a branch.
+/// Where a link points: a graph, by its address, and optionally a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    pub server: String,
-    pub graph: String,
+    pub address: Address,
     pub branch: Option<String>,
 }
 
-/// What `omnigraph studio` sends: a CLI target by name, the digests the CLI reports for it
-/// (`target inspect NAME --json`: `binding`, of what the target resolves to; `home`, of the
-/// operator file), and the graph asked for, when one was.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliLink {
-    pub target: String,
-    pub binding: String,
-    pub home: String,
-    pub graph: Option<String>,
-}
-
-/// What `omnigraph studio` sends for a managed target: the cluster as its control plane names
-/// it, and the graph asked for, else the target's default graph, when there is either.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClusterLink {
-    pub cluster: graph_store::ClusterIdentity,
-    pub graph: Option<String>,
-}
-
-/// The longest id a cluster link names (an organization's, a cluster's, an incarnation's), as
-/// the CLI bounds an organization's.
+/// The longest id a link names (an organization's, a cluster's, an incarnation's), as the CLI
+/// bounds an organization's.
 const ID_MAX: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,11 +78,6 @@ pub enum DeepLink {
         target: Target,
         text: String,
     },
-    /// A link from `omnigraph studio`, opened once its digests match this computer's.
-    Open(CliLink),
-    /// A link from `omnigraph studio` for a managed target: a cluster by what its control plane
-    /// names it, opened once that control plane answers for it.
-    OpenCluster(ClusterLink),
     /// The launcher's first shape, from before it existed; refused with a note.
     Connect,
 }
@@ -117,35 +88,14 @@ impl DeepLink {
             DeepLink::Graph(target)
             | DeepLink::Thing { target, .. }
             | DeepLink::Query { target, .. } => Some(target),
-            DeepLink::Open(_) | DeepLink::OpenCluster(_) | DeepLink::Connect => None,
+            DeepLink::Connect => None,
         }
     }
 }
 
-/// Whether an `open` link's digests are what the CLI here reports for its target (`binding`
-/// and `home`, from `target inspect`); when not, which differs, and what that means.
-pub fn verify(link: &CliLink, binding: &str, home: &str) -> Result<(), String> {
-    if link.binding != binding {
-        return Err(format!(
-            "The link's target {} is not this computer's: its binding digest differs, so the \
-             name resolves to another server or credential here. Make the link again with \
-             `omnigraph studio --target {0}` on this computer.",
-            link.target
-        ));
-    }
-    if link.home != home {
-        return Err(format!(
-            "The link was made from another operator file than this computer's CLI reads: its home \
-             digest differs. Make the link again with `omnigraph studio --target {}` here.",
-            link.target
-        ));
-    }
-    Ok(())
-}
-
 /// The link that opens `target` again, at what `link` names when there is one: what Copy Link
-/// puts on the clipboard, as [`parse`] reads it. It carries no token, so it opens only in a
-/// Studio that knows the server.
+/// puts on the clipboard, as [`parse`] reads it. It carries no token: the reader's Studio reaches
+/// the graph with its own credential.
 pub fn link_to(target: &Target, link: Option<&Link>) -> String {
     let route = match link {
         None => "graph",
@@ -161,9 +111,19 @@ pub fn link_to(target: &Target, link: Option<&Link>) -> String {
     let mut url = Url::parse(&format!("{SCHEME}://{route}")).expect("a link's own shape parses");
     {
         let mut query = url.query_pairs_mut();
-        query
-            .append_pair("server", &target.server)
-            .append_pair("graph", &target.graph);
+        match &target.address.at {
+            At::Server(url) => {
+                query.append_pair("server", url);
+            }
+            At::Cluster(cluster) => {
+                query
+                    .append_pair("api", &cluster.route)
+                    .append_pair("organization", &cluster.organization)
+                    .append_pair("cluster", &cluster.cluster_id)
+                    .append_pair("incarnation", &cluster.incarnation);
+            }
+        }
+        query.append_pair("graph", &target.address.graph);
         match link {
             None => {}
             Some(Link::Query { text }) => {
@@ -232,65 +192,9 @@ pub fn parse(link: &str) -> Result<DeepLink, String> {
     if route == "connect" {
         return Ok(DeepLink::Connect);
     }
-    if route == "open-cluster" && get("target").is_some() {
-        return Err("A managed cluster link cannot name a CLI target.".into());
-    }
-    if route == "open-cluster"
-        || (route == "open" && get("target").is_none() && get("cluster").is_some())
-    {
-        // An id goes into a request's path or a header: letters, digits, `_` and `-` only.
-        let id = |key: &str| -> Result<String, String> {
-            let value = need(key)?;
-            let plain = value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-            if !plain || value.len() > ID_MAX {
-                return Err(format!("The link's {key} is not an id."));
-            }
-            Ok(value)
-        };
-        let api = need("api")?;
-        let at = Url::parse(&api).ok().filter(|at| {
-            matches!(at.scheme(), "https" | "http")
-                && at.host_str().is_some()
-                && at.username().is_empty()
-                && at.password().is_none()
-                && at.query().is_none()
-                && at.fragment().is_none()
-        });
-        if at.is_none() {
-            return Err("The link's api is not a control plane's address.".into());
-        }
-        return Ok(DeepLink::OpenCluster(ClusterLink {
-            cluster: graph_store::ClusterIdentity {
-                route: api,
-                organization: id("organization")?,
-                cluster_id: id("cluster")?,
-                incarnation: id("incarnation")?,
-            },
-            graph: get("graph"),
-        }));
-    }
-    if route == "open" {
-        let digest = |key: &str| -> Result<String, String> {
-            let value = need(key)?;
-            let hex = value.strip_prefix("sha256:").unwrap_or_default();
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("The link's {key} is not a sha256 digest."));
-            }
-            Ok(value)
-        };
-        return Ok(DeepLink::Open(CliLink {
-            target: need("target")?,
-            binding: digest("binding")?,
-            home: digest("home")?,
-            graph: get("graph"),
-        }));
-    }
     let target = || -> Result<Target, String> {
         Ok(Target {
-            server: need("server")?,
-            graph: need("graph")?,
+            address: address(&get)?,
             branch: get("branch"),
         })
     };
@@ -335,6 +239,55 @@ pub fn parse(link: &str) -> Result<DeepLink, String> {
     }
 }
 
+/// The address a link names: a server by `server`, or a managed cluster by `api`,
+/// `organization`, `cluster` and `incarnation`; with `graph` either way. URLs are taken in
+/// canonical form, and an id goes into a request's path or a header: letters, digits, `_` and
+/// `-` only.
+fn address(get: &dyn Fn(&str) -> Option<String>) -> Result<Address, String> {
+    let need = |key: &str| get(key).ok_or_else(|| format!("The link has no {key}."));
+    let url = |key: &str, what: &str| -> Result<String, String> {
+        let value = need(key)?;
+        url::Url::parse(&value)
+            .ok()
+            .filter(|at| {
+                matches!(at.scheme(), "https" | "http")
+                    && at.host_str().is_some()
+                    && at.username().is_empty()
+                    && at.password().is_none()
+                    && at.query().is_none()
+                    && at.fragment().is_none()
+            })
+            .and_then(|_| graph_store::graph_list::canonical(&value))
+            .ok_or_else(|| format!("The link's {key} is not {what}."))
+    };
+    let at = match (get("server"), get("api")) {
+        (Some(_), Some(_)) => {
+            return Err("The link names both a server and a control plane.".into());
+        }
+        (Some(_), None) => At::Server(url("server", "a server's address")?),
+        (None, Some(_)) => {
+            let id = |key: &str| -> Result<String, String> {
+                let value = need(key)?;
+                let plain = value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if !plain || value.len() > ID_MAX {
+                    return Err(format!("The link's {key} is not an id."));
+                }
+                Ok(value)
+            };
+            At::Cluster(ClusterIdentity {
+                route: url("api", "a control plane's address")?,
+                organization: id("organization")?,
+                cluster_id: id("cluster")?,
+                incarnation: id("incarnation")?,
+            })
+        }
+        (None, None) => return Err("The link names no server or control plane.".into()),
+    };
+    Ok(Address::new(at, need("graph")?))
+}
+
 #[cfg(test)]
 mod tests {
     /// A link given as an argument, as Linux's desktop entry and Windows' URL protocol start
@@ -342,7 +295,7 @@ mod tests {
     #[test]
     fn a_link_is_read_from_the_arguments_studio_starts_with() {
         let args = [
-            "omnigraph-studio://open?target=dev&binding=sha256:00&home=sha256:11",
+            "omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A8787&graph=dev",
             "--verbose",
             "OMNIGRAPH-STUDIO://graph?server=http://127.0.0.1:8787&graph=knowledge",
             "https://example.com",
@@ -352,7 +305,7 @@ mod tests {
         assert_eq!(
             super::links_in_args(args),
             [
-                "omnigraph-studio://open?target=dev&binding=sha256:00&home=sha256:11",
+                "omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A8787&graph=dev",
                 "OMNIGRAPH-STUDIO://graph?server=http://127.0.0.1:8787&graph=knowledge",
             ]
         );
@@ -361,8 +314,7 @@ mod tests {
 
     fn target() -> Target {
         Target {
-            server: "http://127.0.0.1:8787".into(),
-            graph: "knowledge".into(),
+            address: Address::server("http://127.0.0.1:8787", "knowledge").unwrap(),
             branch: None,
         }
     }
@@ -372,8 +324,8 @@ mod tests {
     #[test]
     fn a_copied_link_opens_what_it_was_copied_from() {
         let at = Target {
-            server: "https://graphs.example.com:8443/omnigraph".into(),
-            graph: "knowledge".into(),
+            address: Address::server("https://graphs.example.com:8443/omnigraph", "knowledge")
+                .unwrap(),
             branch: Some("review/q4 & more".into()),
         };
         assert_eq!(parse(&link_to(&at, None)), Ok(DeepLink::Graph(at.clone())));
@@ -509,166 +461,105 @@ mod tests {
         );
     }
 
-    /// `omnigraph studio`'s link names a target and its two digests, and a graph when asked;
-    /// a digest that is not one, or a part missing, is refused with the reason.
+    /// The links `omnigraph studio --target NAME` sends (`protocols.studio` 2), byte for byte as
+    /// the CLI's own tests write them, name a server or a managed cluster by its control plane;
+    /// Copy Link writes the same form, so a copied link opens what the CLI's does.
     #[test]
-    fn an_open_link_names_a_target_and_its_digests() {
-        let hex = "a".repeat(64);
+    fn the_clis_links_name_a_server_or_a_cluster_by_its_control_plane() {
+        let server = parse(
+            "omnigraph-studio://graph?server=https%3A%2F%2Fgraph.example.com%2Fprefix&graph=knowledge",
+        )
+        .unwrap();
         assert_eq!(
-            parse(&format!(
-                "omnigraph-studio://open?target=law&binding=sha256:{hex}&home=sha256:{hex}&graph=law"
-            )),
-            Ok(DeepLink::Open(CliLink {
-                target: "law".into(),
-                binding: format!("sha256:{hex}"),
-                home: format!("sha256:{hex}"),
-                graph: Some("law".into()),
-            }))
+            server,
+            DeepLink::Graph(Target {
+                address: Address::server("https://graph.example.com/prefix", "knowledge").unwrap(),
+                branch: None,
+            })
         );
-        assert!(matches!(
-            parse(&format!(
-                "omnigraph-studio://open?target=law&binding=sha256:{hex}&home=sha256:{hex}"
-            )),
-            Ok(DeepLink::Open(CliLink { graph: None, .. }))
-        ));
+        let cluster = parse(
+            "omnigraph-studio://graph?api=https%3A%2F%2Fcontrol.acme.example%3A8443%2Fv1\
+             &organization=org_A1&cluster=cl-1&incarnation=inc_2&graph=notes",
+        )
+        .unwrap();
+        let managed = Target {
+            address: Address::new(
+                At::Cluster(ClusterIdentity {
+                    route: "https://control.acme.example:8443/v1".into(),
+                    organization: "org_A1".into(),
+                    cluster_id: "cl-1".into(),
+                    incarnation: "inc_2".into(),
+                }),
+                "notes",
+            ),
+            branch: None,
+        };
+        assert_eq!(cluster, DeepLink::Graph(managed.clone()));
+        // A route in another spelling is the same control plane.
         assert_eq!(
-            parse(&format!(
-                "omnigraph-studio://open?target=law&binding=sha256:{hex}"
-            )),
-            Err("The link has no home.".into())
+            parse(
+                "omnigraph-studio://graph?api=HTTPS://Control.Acme.Example:8443/v1/\
+                 &organization=org_A1&cluster=cl-1&incarnation=inc_2&graph=notes"
+            ),
+            Ok(DeepLink::Graph(managed.clone()))
         );
-        assert_eq!(
-            parse(&format!(
-                "omnigraph-studio://open?binding=sha256:{hex}&home=sha256:{hex}"
-            )),
-            Err("The link has no target.".into())
+        let node = Link::Thing {
+            thing: Thing::Node {
+                type_name: "Person".into(),
+                id: "p-17".into(),
+            },
+            view: None,
+            at_commit: None,
+        };
+        let copied = link_to(&managed, Some(&node));
+        assert!(
+            copied.starts_with(
+                "omnigraph-studio://node?api=https%3A%2F%2Fcontrol.acme.example%3A8443%2Fv1\
+                 &organization=org_A1&cluster=cl-1&incarnation=inc_2&graph=notes"
+            ),
+            "{copied}"
         );
-        assert_eq!(
-            parse(&format!(
-                "omnigraph-studio://open?target=law&binding=md5:abc&home=sha256:{hex}"
-            )),
-            Err("The link's binding is not a sha256 digest.".into())
-        );
+        assert!(matches!(parse(&copied), Ok(DeepLink::Thing { target, .. }) if target == managed));
     }
 
-    /// `omnigraph studio`'s link for a managed target names the cluster as its control plane
-    /// does, and no target; a part missing, or one that is no id or no address, is refused with
-    /// the reason. A link that names a target is the CLI target's, whatever else it names.
+    /// A link names one server or one control plane, each a URL with no credentials in it, and
+    /// ids that are ids; `open` and `open-cluster` are not Studio's links.
     #[test]
-    fn an_open_link_names_a_managed_cluster() {
-        let link = "omnigraph-studio://open-cluster?api=https://platform.omnigraph.dev\
-                    &organization=org_01M1&cluster=01M5C&incarnation=01M5I";
-        let cluster = graph_store::ClusterIdentity {
-            route: "https://platform.omnigraph.dev".into(),
-            organization: "org_01M1".into(),
-            cluster_id: "01M5C".into(),
-            incarnation: "01M5I".into(),
-        };
+    fn a_link_names_one_server_or_one_cluster() {
+        let both = "omnigraph-studio://graph?server=https://a.test&api=https://c.test\
+                    &organization=o&cluster=c&incarnation=i&graph=g";
         assert_eq!(
-            parse(link),
-            Ok(DeepLink::OpenCluster(ClusterLink {
-                cluster: cluster.clone(),
-                graph: None,
-            }))
+            parse(both),
+            Err("The link names both a server and a control plane.".into())
         );
         assert_eq!(
-            parse(&format!("{link}&graph=knowledge")),
-            Ok(DeepLink::OpenCluster(ClusterLink {
-                cluster,
-                graph: Some("knowledge".into()),
-            }))
+            parse("omnigraph-studio://graph?graph=g"),
+            Err("The link names no server or control plane.".into())
         );
-        // As the CLI writes it, the address percent-encoded, with the control plane's path.
         assert_eq!(
-            parse(
-                "omnigraph-studio://open-cluster?api=https:%2F%2Fcontrol.example.com%2Fprefix\
-                 &organization=org_work&cluster=01CLUSTER&incarnation=01INCARNATION&graph=knowledge"
-            ),
-            Ok(DeepLink::OpenCluster(ClusterLink {
-                cluster: graph_store::ClusterIdentity {
-                    route: "https://control.example.com/prefix".into(),
-                    organization: "org_work".into(),
-                    cluster_id: "01CLUSTER".into(),
-                    incarnation: "01INCARNATION".into(),
-                },
-                graph: Some("knowledge".into()),
-            }))
+            parse("omnigraph-studio://graph?server=https://me:secret@a.test&graph=g"),
+            Err("The link's server is not a server's address.".into())
         );
         assert_eq!(
             parse(
-                "omnigraph-studio://open-cluster?api=https://c.test&organization=org_1&cluster=01C"
+                "omnigraph-studio://graph?api=https://c.test&organization=o%2F..&cluster=c\
+                 &incarnation=i&graph=g"
             ),
-            Err("The link has no incarnation.".into())
+            Err("The link's organization is not an id.".into())
         );
         assert_eq!(
-            parse("omnigraph-studio://open-cluster?organization=org_1&cluster=01C&incarnation=01I"),
-            Err("The link has no api.".into())
-        );
-        // An id that could add to a path or a header is no id.
-        for (organization, cluster) in [("org_1%0D%0Ax:1", "01C"), ("org_1", "01C%2F..%2Fx")] {
-            let refused = parse(&format!(
-                "omnigraph-studio://open-cluster?api=https://c.test&organization={organization}\
-                 &cluster={cluster}&incarnation=01I"
-            ))
-            .unwrap_err();
-            assert!(refused.ends_with("is not an id."), "{refused}");
-        }
-        for api in [
-            "ftp://c.test",
-            "https://user:pw@c.test",
-            "https://c.test/?x=1",
-            "c.test",
-        ] {
-            assert_eq!(
-                parse(&format!(
-                    "omnigraph-studio://open-cluster?api={api}&organization=org_1&cluster=01C&incarnation=01I"
-                )),
-                Err("The link's api is not a control plane's address.".into()),
-                "{api}"
-            );
-        }
-        // A managed route always requires its full identity and cannot dispatch to a CLI target.
-        assert_eq!(
-            parse(
-                "omnigraph-studio://open-cluster?api=https://c.test&organization=org_1&incarnation=01I"
-            ),
+            parse("omnigraph-studio://graph?api=https://c.test&organization=o&graph=g"),
             Err("The link has no cluster.".into())
         );
-        assert_eq!(
-            parse(&format!("{link}&target=law")),
-            Err("A managed cluster link cannot name a CLI target.".into())
-        );
-
-        // Saved links in the earlier form dispatch to the same corrected receiver.
-        let legacy = link.replace("://open-cluster?", "://open?");
-        assert_eq!(parse(&legacy), parse(link));
-        // The original server route still validates the named target's digests.
-        assert_eq!(
-            parse(&format!("{legacy}&target=law")),
-            Err("The link has no binding.".into())
-        );
-    }
-
-    /// A link's digests must both be the CLI's; the refusal names the one that differs.
-    #[test]
-    fn an_open_link_is_verified_against_the_cli_digests() {
-        let link = CliLink {
-            target: "law".into(),
-            binding: "sha256:b".into(),
-            home: "sha256:h".into(),
-            graph: None,
-        };
-        assert_eq!(verify(&link, "sha256:b", "sha256:h"), Ok(()));
-        assert!(
-            verify(&link, "sha256:x", "sha256:h")
-                .unwrap_err()
-                .contains("binding digest differs")
-        );
-        assert!(
-            verify(&link, "sha256:b", "sha256:x")
-                .unwrap_err()
-                .contains("home digest differs")
-        );
+        for route in ["open", "open-cluster"] {
+            assert_eq!(
+                parse(&format!(
+                    "omnigraph-studio://{route}?api=https://c.test&organization=o&cluster=c\
+                     &incarnation=i&graph=g"
+                )),
+                Err(format!("Studio cannot open “{route}” links."))
+            );
+        }
     }
 
     #[test]

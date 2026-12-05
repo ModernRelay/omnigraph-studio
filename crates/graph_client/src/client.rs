@@ -889,7 +889,7 @@ impl GraphClient {
     }
 
     /// Replaces the server's transport for this client, every clone of it and every holder of
-    /// [`Self::transport`], as when the CLI target's proxy or certificate authority changed;
+    /// [`Self::transport`], as when a test changes how the server answers;
     /// requests sent after this go through it, and one under way finishes through the one it
     /// started with.
     pub fn set_http(&self, http: Arc<dyn HttpClient>) {
@@ -913,7 +913,7 @@ impl GraphClient {
         self.retired.get().map(String::as_str)
     }
 
-    /// Stops the client and every clone of it for good, as when its CLI target is gone or names
+    /// Stops the client and every clone of it for good, as when its server is let go or names
     /// a transport Studio cannot use: every request after fails with `why`, and nothing is sent,
     /// a request waiting for the next token, a read slot or out a 429 included, at once. What
     /// was read is read again, and fails so. The first reason given stands.

@@ -1,7 +1,10 @@
-//! "Open a graph" (spec 003): servers with their state, a server's graphs, a graph id field,
-//! and a form to add a server by URL and token (by URL alone on Windows, whose CLI gives Studio
-//! no token: the token field is disabled there and says why). ↑, ↓ and Tab (Zed's select
-//! actions) move through the servers, the chosen one's graphs and the id field; ↵ runs the row.
+//! "Open a graph" (spec 003, spec 053): the servers and clusters of the graph list and those the
+//! sources offer (the operator file's targets, the control planes' clusters), each server's
+//! graphs with those in the list marked, a graph id field, and Add by address, which takes a
+//! server's URL and a graph id, or a control plane's route. A graph opened here is added to the
+//! list. A server that refuses Studio and offers no sign-in asks for a token, which Studio keeps
+//! in its own keychain. ↑, ↓ and Tab (Zed's select actions) move through the servers, the chosen
+//! one's graphs and the id field; ↵ runs the row.
 
 use editor::{Editor, EditorEvent};
 use gpui::{
@@ -9,11 +12,12 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use graph_client::Unauthorized;
-use graph_store::cli_config::{self, ManagedTarget, NoCli, Platform};
+use graph_store::graph_list::{Address, Drift, Entry, Origin};
+use graph_store::operator_file::ManagedTarget;
 use graph_store::sign_in::{Kept, SignIn, left_in_keychain};
 use graph_store::{
     Connection, ConnectionEvent, ConnectionRegistry, ConnectionState, ConnectionWatch,
-    ControlPlane, GraphListing, HeldRefusal, ServerSource,
+    ControlPlane, Found, GraphListing, HeldRefusal, ServerSource,
 };
 use studio_ui::ds::Tipped;
 use studio_ui::ds::{self, MenuRow, size, space};
@@ -37,7 +41,7 @@ pub(crate) enum Place {
     /// clusters, and ↵ goes to the first.
     Organization(EntityId, String),
     /// A cluster of an organization's pane that opens from its control plane, or that chooses
-    /// the CLI target naming it: its organization and `cluster_id`.
+    /// the operator file's managed target naming it: its organization and `cluster_id`.
     Cluster(EntityId, String, String),
     Graph(String),
     /// The field for a new token, shown when the server refused the token.
@@ -67,7 +71,7 @@ struct Waiting {
 /// Get started's Omnigraph Cloud row while it offers the waitlist (spec 047): what Cloud is
 /// today, its waitlist link beside it (the row's own ↵ goes to Sign in).
 pub(crate) const CLOUD_PREVIEW_LINE: &str = "In private preview.";
-/// Get started's Omnigraph Cloud row with the `omnigraph_cloud` address empty.
+/// Get started's Omnigraph Cloud row with the `default_control_plane` address empty.
 pub(crate) const CLOUD_OFF_LINE: &str = "Turned off in Settings.";
 /// What choosing that row says, beside the link to the setting.
 pub(crate) const CLOUD_OFF: &str = "Omnigraph Cloud is off: its address is empty.";
@@ -83,7 +87,7 @@ pub(crate) enum Said {
     Pane,
     /// Under the graph id field and Open.
     GraphId,
-    /// Under the field for a new token and Update token.
+    /// Under the token question's field and Save token.
     Token,
     /// Under the add form's buttons: the add's refusal.
     Add,
@@ -115,18 +119,19 @@ pub struct OpenGraphModal {
     start: Option<Start>,
     /// The recipe's server, while the dialog waits for it to answer.
     waiting: Option<Waiting>,
-    new_name: Entity<Editor>,
     new_url: Entity<Editor>,
-    new_token: Entity<Editor>,
     /// The graph to open on the server added, for one that does not list its graphs (spec 029).
     new_graph: Entity<Editor>,
-    /// Whether the CLI gives Studio a token here, as the registry holds it: where it gives none
-    /// (Windows), the new server's token field is disabled and says why.
-    platform: Platform,
-    /// The server being added, while the CLI adds its target.
+    /// The address being added, while Studio finds what answers there.
     _adding: Option<Task<()>>,
-    /// A replacement for a token the selected server refused.
+    /// The token the token question asks for.
     replacement_token: Entity<Editor>,
+    /// The graph whose removal the pane asks about (spec 053, Removing), and the count of its
+    /// saved queries on this computer.
+    removing: Option<(Address, usize)>,
+    /// The graph the pane names (its label in the list), with the field the name is typed in.
+    naming: Option<Address>,
+    label: Entity<Editor>,
     error: Option<SharedString>,
     /// Where [`Self::error`] shows: beside the field or button it is about.
     error_at: Said,
@@ -134,8 +139,8 @@ pub struct OpenGraphModal {
     /// scrolled into view ([`Self::move_to`]).
     servers_scroll: ScrollHandle,
     graphs_scroll: ScrollHandle,
-    /// The control planes the CLI's profiles name, and the managed targets, as the registry
-    /// last held them (spec 021).
+    /// The control planes Studio holds, and the operator file's managed targets, as the registry
+    /// last held them (spec 021, spec 053).
     planes: Vec<Entity<ControlPlane>>,
     managed: Vec<ManagedTarget>,
     /// A subscription to each control plane shown, by its entity.
@@ -169,17 +174,22 @@ impl OpenGraphModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let registry = ConnectionRegistry::global(cx);
-        let connections = registry.read(cx).connections.clone();
-        let platform = registry.read(cx).platform();
-        // A reload of the operator's files can add, drop or replace servers: the dialog lists
-        // and follows what the registry holds now.
+        // The sources are read as the dialog opens (spec 053, Sources), and the servers it
+        // lists are checked.
+        registry.update(cx, |registry, cx| registry.read_sources_again(cx));
+        let connections = shown_connections(&registry, cx);
+        for connection in &connections {
+            connection.update(cx, |connection, cx| connection.connect_if_idle(cx));
+        }
+        // A new read of the operator file, or a graph added, can add or drop servers: the dialog
+        // lists and follows what the registry holds now.
         let observe = cx.observe_in(&registry, window, |this, registry, window, cx| {
-            this.follow(registry.read(cx).connections.clone(), window, cx);
+            this.follow(shown_connections(&registry, cx), window, cx);
             let (planes, managed) = {
                 let registry = registry.read(cx);
                 (
                     registry.control_planes.clone(),
-                    registry.managed_targets.clone(),
+                    registry.operator().managed(),
                 )
             };
             this.follow_planes(planes, managed, cx);
@@ -188,7 +198,7 @@ impl OpenGraphModal {
             let registry = registry.read(cx);
             (
                 registry.control_planes.clone(),
-                registry.managed_targets.clone(),
+                registry.operator().managed(),
             )
         };
         let mut this = Self::build(
@@ -196,7 +206,6 @@ impl OpenGraphModal {
             open_cloud_settings,
             connections,
             vec![observe],
-            platform,
             window,
             cx,
         );
@@ -204,52 +213,24 @@ impl OpenGraphModal {
         this
     }
 
-    /// A managed link with no graph opens the picker on its authenticated connection alone.
-    pub(crate) fn for_connection(
-        workspace: WeakEntity<Workspace>,
-        open_cloud_settings: OpenCloudSettings,
-        connection: Entity<Connection>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let platform = ConnectionRegistry::global(cx).read(cx).platform();
-        Self::build(
-            workspace,
-            open_cloud_settings,
-            vec![connection],
-            Vec::new(),
-            platform,
-            window,
-            cx,
-        )
-    }
-
-    /// The dialog over `connections`, kept in line with the registry by `subscriptions`, on
-    /// `platform`.
+    /// The dialog over `connections`, kept in line with the registry by `subscriptions`.
     fn build(
         workspace: WeakEntity<Workspace>,
         open_cloud_settings: OpenCloudSettings,
         connections: Vec<Entity<Connection>>,
         mut subscriptions: Vec<Subscription>,
-        platform: Platform,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let graph_id = input("Graph id, for example knowledge", window, cx);
-        let new_name = input("Name, for example dev", window, cx);
         let new_url = input(
-            "https://omnigraph.example.com or http://127.0.0.1:8787",
+            "A server's URL, or a control plane's https:// address",
             window,
             cx,
         );
-        let new_token = input("Token (kept by the Omnigraph CLI)", window, cx);
-        new_token.update(cx, |editor, cx| editor.set_masked(true, cx));
-        let new_graph = input(
-            "Graph id, if the server does not list its graphs",
-            window,
-            cx,
-        );
-        let replacement_token = input("New token", window, cx);
+        let new_graph = input("Graph id, for a server; empty lists its graphs", window, cx);
+        let replacement_token = input("Token", window, cx);
+        let label = input("A name, for example Knowledge (prod)", window, cx);
         replacement_token.update(cx, |editor, cx| editor.set_masked(true, cx));
         // An error is about what was typed: typing again clears it. Typing in a field puts the
         // keyboard there, so ↵ uses what was typed. A field the dialog clears while the
@@ -257,7 +238,6 @@ impl OpenGraphModal {
         for (editor, place) in [
             (&graph_id, Some(Place::GraphId)),
             (&new_url, None),
-            (&new_token, None),
             (&new_graph, None),
             (&replacement_token, Some(Place::Token)),
         ] {
@@ -280,7 +260,7 @@ impl OpenGraphModal {
         let selected = first_choice(&connections, cx);
         // A server the dialog shows first is connected, as one chosen in it is.
         if let Some(connection) = &selected {
-            crate::probe_listed(connection, cx);
+            connection.update(cx, |connection, cx| connection.connect_if_idle(cx));
         }
         // With no server listed the dialog starts on its choices, the first under the keyboard.
         let start = connections.is_empty().then_some(Start::Choices);
@@ -300,12 +280,12 @@ impl OpenGraphModal {
             adding: false,
             start,
             waiting: None,
-            new_name,
             new_url,
-            new_token,
             new_graph,
-            platform,
             replacement_token,
+            removing: None,
+            naming: None,
+            label,
             _adding: None,
             error: None,
             error_at: Said::Pane,
@@ -326,7 +306,7 @@ impl OpenGraphModal {
         this
     }
 
-    /// Shows `planes`, the control planes the registry holds now, with `managed`, the CLI's
+    /// Shows `planes`, the control planes the registry holds now, with `managed`, the operator file's
     /// managed targets. Each signed-in plane's clusters are read once as the dialog shows it, and
     /// once more when a sign-in lands while it is open; never on a timer (spec 021).
     fn follow_planes(
@@ -391,7 +371,7 @@ impl OpenGraphModal {
                 self.followed.push((id, subscription, watch));
             }
         }
-        // Opened before the CLI's targets were listed, it showed its start screen for want of
+        // Opened before the operator file was read, it showed its start screen for want of
         // one: the first listed is chosen once they land, as it would have been, unless a server
         // is being added, the form was typed in, or the recipe is shown.
         let first_listed = self.selected.is_none()
@@ -400,7 +380,7 @@ impl OpenGraphModal {
             && self._adding.is_none()
             && self.start != Some(Start::Local)
             && self.waiting.is_none()
-            && [&self.new_name, &self.new_url, &self.new_token]
+            && [&self.new_url, &self.new_graph]
                 .iter()
                 .all(|editor| editor.read(cx).text(cx).is_empty());
         if first_listed {
@@ -418,7 +398,7 @@ impl OpenGraphModal {
         {
             self.choose(first_choice(&connections, cx), window, cx);
             if let Some(connection) = &self.selected {
-                crate::probe_listed(connection, cx);
+                connection.update(cx, |connection, cx| connection.connect_if_idle(cx));
             }
             if matches!(self.cursor, Some(Place::Server(_))) {
                 self.cursor = self.selected.as_ref().map(|c| Place::Server(c.entity_id()));
@@ -444,13 +424,7 @@ impl OpenGraphModal {
         places.extend(planes::nav_places(&self.planes, cx));
         match self.start {
             Some(Start::Choices) => {
-                let no_cli = self.no_cli(cx);
-                places.extend(
-                    Choice::ALL
-                        .into_iter()
-                        .filter(|choice| !(no_cli && choice.needs_cli()))
-                        .map(Place::Choice),
-                );
+                places.extend(Choice::ALL.into_iter().map(Place::Choice));
                 return places;
             }
             // The recipe is one pane with one action (Connect, ↵): the keyboard stays on it, as
@@ -472,7 +446,11 @@ impl OpenGraphModal {
                     if connection.asks_token() {
                         places.push(Place::Token);
                     }
-                    places.extend(connection.graph_ids().into_iter().map(Place::Graph));
+                    places.extend(
+                        ordered_graph_ids(connection, cx)
+                            .into_iter()
+                            .map(Place::Graph),
+                    );
                     places.push(Place::GraphId);
                 }
             }
@@ -487,28 +465,11 @@ impl OpenGraphModal {
         Some((plane.clone(), organization.clone()))
     }
 
-    /// Why the new server's token field is disabled: where the CLI gives Studio no token
-    /// (Windows), Studio could not use a server that needs one. `None` where the field takes a
-    /// token. The registry refuses a token there too ([`ConnectionRegistry::add_target`]).
-    fn token_refusal(&self) -> Option<SharedString> {
-        (!self.platform.exports_tokens()).then(|| {
-            format!(
-                "Studio on Windows adds only servers that need no token: {}.",
-                cli_config::PIPE_ONLY
-            )
-            .into()
-        })
-    }
-
-    /// ↓ or Tab (`by` 1), ↑ or ⇧Tab (-1), wrapping around. While a server is added, through
-    /// that form's fields instead, past a token field that is disabled.
+    /// ↓ or Tab (`by` 1), ↑ or ⇧Tab (-1), wrapping around. While an address is added, through
+    /// that form's fields instead.
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         if self.adding {
-            let mut fields = vec![&self.new_url, &self.new_name];
-            if self.token_refusal().is_none() {
-                fields.push(&self.new_token);
-            }
-            fields.push(&self.new_graph);
+            let fields = [&self.new_url, &self.new_graph];
             let at = fields
                 .iter()
                 .position(|field| field.focus_handle(cx).is_focused(window));
@@ -655,6 +616,12 @@ impl OpenGraphModal {
             self.add_server(window, cx);
         } else if self.replacement_token.focus_handle(cx).is_focused(window) {
             self.update_token(window, cx);
+        } else if let Some(address) = self
+            .naming
+            .clone()
+            .filter(|_| self.label.focus_handle(cx).is_focused(window))
+        {
+            self.save_name(&address, window, cx);
         } else {
             match self.cursor.clone() {
                 Some(Place::Server(id)) if !self.graph_id.focus_handle(cx).is_focused(window) => {
@@ -695,11 +662,16 @@ impl OpenGraphModal {
                                 organizations::cluster(plane, &organization, &cluster_id, cx)
                                     .map(|cluster| (plane.clone(), cluster))
                             });
-                    if let Some((plane, cluster)) = found {
-                        match organizations::cluster_row(&cluster, &self.managed).target {
-                            Some(target) => self.select_target(&target, window, cx),
-                            None => self.open_cluster(&plane, &organization, &cluster, window, cx),
-                        }
+                    if let Some((plane, cluster)) = found
+                        && organizations::cluster_row(
+                            &cluster,
+                            &self.managed,
+                            &plane.read(cx).route,
+                            &organization,
+                        )
+                        .opens
+                    {
+                        self.open_cluster(&plane, &organization, &cluster, window, cx);
                     }
                 }
                 // A control plane's pane has no graph id field.
@@ -769,13 +741,6 @@ impl OpenGraphModal {
         cx.notify();
     }
 
-    /// Whether Studio found no Omnigraph CLI it can drive, which the start screen's choices that
-    /// add a CLI target need.
-    fn no_cli(&self, cx: &App) -> bool {
-        ConnectionRegistry::try_global(cx)
-            .is_some_and(|registry| registry.read(cx).no_cli().is_some())
-    }
-
     /// Leaves the recipe's pane, if it shows: its wait for the server stops with it, so an
     /// answer that comes later does not take the dialog from what the person went to.
     fn leave_recipe(&mut self) {
@@ -800,21 +765,18 @@ impl OpenGraphModal {
         cx.notify();
     }
 
-    /// Takes a choice of the start screen: Omnigraph Cloud's sign-in, the add form, or the
-    /// recipe. One that needs the CLI does nothing while there is none (its row says so).
+    /// Takes a choice of the start screen: Omnigraph Cloud's sign-in, Add by address, or the
+    /// recipe.
     pub(crate) fn take_choice(
         &mut self,
         choice: Choice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if choice.needs_cli() && self.no_cli(cx) {
-            return;
-        }
         match choice {
             Choice::Cloud => {
-                // Omnigraph Cloud's plane only, as the row's line reads it: a plane a CLI profile
-                // names is not Cloud, and stays in the sidebar under its own name.
+                // Omnigraph Cloud's plane only, as the row's line reads it: another control plane
+                // Studio holds is not Cloud, and stays in the sidebar under its own name.
                 let plane = self
                     .planes
                     .iter()
@@ -833,48 +795,25 @@ impl OpenGraphModal {
         }
     }
 
-    /// The recipe's Connect: adds its server as the anonymous CLI target `local` (one listed at
-    /// its address already is used as it is), then waits for it to answer.
+    /// The recipe's Connect: adds its graph, `server:http://127.0.0.1:8787/knowledge`, to the
+    /// list as one added by hand (spec 053), then waits for its server to answer.
     fn connect_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self._adding.is_some() || self.waiting.as_ref().is_some_and(|w| !w.gave_up) {
+        if self.waiting.as_ref().is_some_and(|w| !w.gave_up) {
             return;
         }
-        let listed = self
-            .connections
-            .iter()
-            .find(|connection| connection.read(cx).server.url == first_run::LOCAL_ADDRESS)
-            .cloned();
-        if let Some(connection) = listed {
-            self.wait_for(connection, window, cx);
+        let Some(address) = Address::server(first_run::LOCAL_ADDRESS, first_run::LOCAL_GRAPH)
+        else {
             return;
-        }
-        let adding = ConnectionRegistry::global(cx).update(cx, |registry, cx| {
-            registry.add_target(
-                first_run::LOCAL_TARGET.into(),
-                first_run::LOCAL_ADDRESS.into(),
-                None,
-                cx,
-            )
+        };
+        let registry = ConnectionRegistry::global(cx);
+        let connection = registry.update(cx, |registry, cx| {
+            registry.add_entry(Entry::new(address.clone(), Origin::Manual), cx);
+            registry.connection_for(&address, cx)
         });
-        self.say(Said::Adding, "Adding the server through the Omnigraph CLI…");
-        cx.notify();
-        self._adding = Some(cx.spawn_in(window, async move |this, cx| {
-            let added = adding.await;
-            this.update_in(cx, |this, window, cx| {
-                this._adding = None;
-                this.error = None;
-                match added {
-                    Ok(connection) => {
-                        let registry = ConnectionRegistry::global(cx);
-                        this.follow(registry.read(cx).connections.clone(), window, cx);
-                        this.wait_for(connection, window, cx);
-                    }
-                    Err(error) => this.say(Said::Add, format!("The server was not added: {error}")),
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
+        if let Some(connection) = connection {
+            self.follow(shown_connections(&registry, cx), window, cx);
+            self.wait_for(connection, window, cx);
+        }
     }
 
     /// Waits for `connection`, the recipe's server, to answer: it is connected again every
@@ -956,8 +895,8 @@ impl OpenGraphModal {
         cx.notify();
     }
 
-    /// Opens `cluster`, which no CLI target names, from its control plane, and chooses it
-    /// (spec 021). A window that opens one of its graphs reopens it at the next start.
+    /// Opens `cluster` from its control plane, and chooses it (spec 021). A graph opened on it
+    /// is added to the list, with the cluster's endpoint.
     pub(crate) fn open_cluster(
         &mut self,
         plane: &Entity<ControlPlane>,
@@ -971,7 +910,7 @@ impl OpenGraphModal {
         });
         match opened {
             Some(connection) => {
-                let connections = ConnectionRegistry::global(cx).read(cx).connections.clone();
+                let connections = shown_connections(&ConnectionRegistry::global(cx), cx);
                 self.follow(connections, window, cx);
                 self.select(connection, window, cx);
             }
@@ -983,36 +922,6 @@ impl OpenGraphModal {
                          first.",
                         cluster.name
                     ),
-                );
-                cx.notify();
-            }
-        }
-    }
-
-    /// Chooses the server of the CLI target `name`, as a cluster that target names was clicked.
-    pub(crate) fn select_target(
-        &mut self,
-        name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let found = self
-            .connections
-            .iter()
-            .find(|connection| {
-                let server = &connection.read(cx).server;
-                server.source == graph_store::ServerSource::Cli && server.name == name
-            })
-            .cloned();
-        match found {
-            Some(connection) => {
-                connection.update(cx, |c, cx| c.connect_if_idle(cx));
-                self.select(connection, window, cx);
-            }
-            None => {
-                self.say(
-                    Said::Pane,
-                    format!("Studio lists no CLI target named {name}."),
                 );
                 cx.notify();
             }
@@ -1045,7 +954,7 @@ impl OpenGraphModal {
 
     /// Makes `connection` the server chosen, by a click, the keyboard or the registry dropping
     /// the one chosen. A new token typed for another server is that server's alone: the field
-    /// and its error are cleared, so Update token never sends it to this server's address.
+    /// and its error are cleared, so Save token never sends it to this server's address.
     fn choose(
         &mut self,
         connection: Option<Entity<Connection>>,
@@ -1085,19 +994,12 @@ impl OpenGraphModal {
             cx.notify();
             return;
         }
-        // A graph id typed in is kept with its server, for a token that cannot list graphs. Where
-        // the server says which graphs the token reaches, none is kept: one it lists needs no
-        // keeping, and kept would be offered after its deletion; one it does not is a mistyped
-        // id, offered for good.
-        let says_which = matches!(
-            connection.read(cx).graphs,
-            GraphListing::Listed(_) | GraphListing::Discovered(_)
-        );
-        if !says_which {
-            connection.update(cx, |connection, _| connection.remember_graph(&graph_id));
-            if let Some(registry) = ConnectionRegistry::try_global(cx) {
-                registry.update(cx, |registry, cx| registry.save(cx));
-            }
+        // The graph joins the list (spec 053): a graph the server does not list is kept with
+        // its server this way, for a token that cannot list graphs.
+        if let Some(registry) = ConnectionRegistry::try_global(cx) {
+            registry.update(cx, |registry, cx| {
+                registry.add_graph(&connection, &graph_id, cx);
+            });
         }
         if let Some(workspace) = self.workspace.upgrade() {
             // A graph the window has open is shown as it is, on its own branch.
@@ -1119,8 +1021,12 @@ impl OpenGraphModal {
             match (open, elsewhere) {
                 (None, Some((handle, session))) => cx.defer(move |cx| {
                     handle
-                        .update(cx, |workspace, window, cx| {
-                            workspace.show_graph(session.entity_id(), window, cx);
+                        .update(cx, |root, window, cx| {
+                            if let Ok(workspace) = root.downcast::<Workspace>() {
+                                workspace.update(cx, |workspace, cx| {
+                                    workspace.show_graph(session.entity_id(), window, cx)
+                                });
+                            }
                             window.activate_window();
                         })
                         .ok();
@@ -1132,63 +1038,79 @@ impl OpenGraphModal {
         cx.emit(DismissEvent);
     }
 
-    /// Adds the server typed as a CLI target, through the CLI (`target add`, and `credentials
-    /// set` for a token, which the CLI keeps): Studio keeps no server of its own. The CLI's
-    /// refusal is shown as it said it.
+    /// Add by address: a server's URL with a graph id adds that graph to the list and opens it;
+    /// a URL alone is looked at first ([`ConnectionRegistry::probe_address`]): a server is
+    /// chosen, to pick one of its graphs, and a control plane is held and shown, to sign in to
+    /// and list its clusters (spec 053).
     fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self._adding.is_some() {
             return;
         }
-        let name = self.new_name.read(cx).text(cx);
-        let url = self.new_url.read(cx).text(cx);
-        let token = self.new_token.read(cx).text(cx);
+        let url = self.new_url.read(cx).text(cx).trim().to_owned();
         let graph = self.new_graph.read(cx).text(cx).trim().to_owned();
-        // What the fields held as the add began, to clear them once it lands.
-        let fields = [name.clone(), url.clone(), token.clone()];
-        let token = (!token.trim().is_empty()).then(|| token.trim().to_owned());
+        if url.is_empty() {
+            self.say(Said::Add, "Enter an address.");
+            cx.notify();
+            return;
+        }
         let registry = ConnectionRegistry::global(cx);
-        let listed: Vec<_> = registry
-            .read(cx)
-            .connections
-            .iter()
-            .map(|connection| connection.entity_id())
-            .collect();
-        let adding = registry.update(cx, |registry, cx| registry.add_target(name, url, token, cx));
-        self.say(Said::Adding, "Adding the target through the Omnigraph CLI…");
+        if !graph.is_empty() {
+            let Some(address) = Address::server(&url, &graph) else {
+                self.say(Said::Add, format!("“{url}” is not a server's address."));
+                cx.notify();
+                return;
+            };
+            let connection = registry.update(cx, |registry, cx| {
+                registry.add_entry(Entry::new(address.clone(), Origin::Manual), cx);
+                registry.connection_for(&address, cx)
+            });
+            if let Some(connection) = connection {
+                self.clear_added(window, cx);
+                self.follow(shown_connections(&registry, cx), window, cx);
+                connection.update(cx, |c, cx| c.connect_if_idle(cx));
+                self.select(connection, window, cx);
+                self.open(graph, window, cx);
+            }
+            return;
+        }
+        let probing = registry.read(cx).probe_address(&url, cx);
+        self.say(Said::Adding, format!("Looking at {url}…"));
         cx.notify();
         self._adding = Some(cx.spawn_in(window, async move |this, cx| {
-            let added = adding.await;
+            let found = probing.await;
             this.update_in(cx, |this, window, cx| {
                 this._adding = None;
                 this.error = None;
-                match added {
-                    // An address listed already is that server: it is selected, followed and
-                    // connected once, as it was.
-                    Ok(connection) if listed.contains(&connection.entity_id()) => {
-                        let name = connection.read(cx).server.name.clone();
-                        this.select(connection, window, cx);
-                        this.say(Said::Pane, format!("{name} has that address already."));
-                    }
-                    Ok(connection) => {
-                        // Followed now, before the registry's notice reaches the dialog.
-                        let registry = ConnectionRegistry::global(cx);
-                        this.follow(registry.read(cx).connections.clone(), window, cx);
-                        connection.update(cx, |c, cx| c.connect(cx));
-                        this.select(connection, window, cx);
-                        this.clear_added(&fields, window, cx);
-                        // A graph named with it is opened now: a server that lists none (one run
-                        // without a cluster policy, spec 012 E47) shows its graph this way.
-                        if !graph.is_empty() {
-                            this.new_graph
-                                .update(cx, |editor, cx| editor.set_text("", window, cx));
-                            this.open(graph.clone(), window, cx);
-                            return;
+                let registry = ConnectionRegistry::global(cx);
+                match found {
+                    Ok(Found::Server(url)) => {
+                        let connection =
+                            registry.update(cx, |registry, cx| registry.add_server(&url, cx));
+                        if let Some(connection) = connection {
+                            this.clear_added(window, cx);
+                            this.follow(shown_connections(&registry, cx), window, cx);
+                            connection.update(cx, |c, cx| c.connect_if_idle(cx));
+                            this.select(connection, window, cx);
+                            window.focus(&this.graph_id.focus_handle(cx), cx);
                         }
-                        window.focus(&this.graph_id.focus_handle(cx), cx);
                     }
-                    Err(error) => {
-                        this.say(Said::Add, format!("The server was not added: {error}"));
+                    Ok(Found::ControlPlane(route)) => {
+                        let plane = registry
+                            .update(cx, |registry, cx| registry.add_control_plane(&route, cx));
+                        if let Some(plane) = plane {
+                            this.clear_added(window, cx);
+                            let (planes, managed) = {
+                                let registry = registry.read(cx);
+                                (
+                                    registry.control_planes.clone(),
+                                    registry.operator().managed(),
+                                )
+                            };
+                            this.follow_planes(planes, managed, cx);
+                            this.move_to(Place::Plane(plane.entity_id()), window, cx);
+                        }
                     }
+                    Err(error) => this.say(Said::Add, error),
                 }
                 cx.notify();
             })
@@ -1196,62 +1118,148 @@ impl OpenGraphModal {
         }));
     }
 
-    /// Clears the fields a server was added from, so a second server is typed fresh, not
-    /// added again from them: those that still hold what was added (`added`). One typed in
-    /// while the add ran keeps what was typed.
-    fn clear_added(&mut self, added: &[String; 3], window: &mut Window, cx: &mut Context<Self>) {
-        for (editor, added) in [&self.new_name, &self.new_url, &self.new_token]
-            .into_iter()
-            .zip(added)
-        {
-            if editor.read(cx).text(cx) == *added {
-                editor.update(cx, |editor, cx| editor.set_text("", window, cx));
-            }
+    /// Clears Add by address's fields, so a second address is typed fresh.
+    fn clear_added(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for editor in [&self.new_url, &self.new_graph] {
+            editor.update(cx, |editor, cx| editor.set_text("", window, cx));
         }
+        self.adding = false;
     }
 
+    /// The token question's Save token: keeps the token in Studio's keychain for the server
+    /// chosen, and connects with it (spec 053, Credentials).
     fn update_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(connection) = self.selected.clone() else {
             return;
         };
         let token = self.replacement_token.read(cx).text(cx);
         if token.trim().is_empty() {
-            self.say(Said::Token, "Enter the new token.");
+            self.say(Said::Token, "Enter the token.");
             cx.notify();
             return;
         }
         let registry = ConnectionRegistry::global(cx);
-        registry.update(cx, |registry, cx| {
-            registry.update_token(&connection, token, cx)
+        let kept = registry.update(cx, |registry, cx| {
+            registry.keep_token(&connection, token, cx)
         });
         self.error = None;
         self.replacement_token
             .update(cx, |editor, cx| editor.set_text("", window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = kept.await {
+                this.update(cx, |this, cx| {
+                    this.say(Said::Token, error);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
         cx.notify();
     }
 
-    /// The sidebar: the CLI's servers, Add server…, then each control plane's organizations.
-    /// It scrolls within the dialog.
+    /// The sidebar: the servers and clusters of the graph list, then the operator file's
+    /// targets, then the others (one added by its address, the development server); Add by
+    /// address…; then each control plane's organizations. It scrolls within the dialog.
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let server_shown = self.plane_shown.is_none() && !self.adding && self.start.is_none();
-        let servers = self
-            .connections
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(index, connection)| {
-                let c = connection.read(cx);
-                let source = source_label(&c.server.source, c.login_profile().as_deref());
-                let tip = format!("{} · {source}", c.server.url);
-                ds::SidebarRow::new(("server", index), c.server.name.clone())
-                    .start(ds::dot(connection_color(&c.state)))
-                    .selected(server_shown && self.selected.as_ref() == Some(&connection))
-                    .tip(ds::tooltip(tip))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select(connection.clone(), window, cx)
-                    }))
+        let registry = ConnectionRegistry::try_global(cx);
+        let mut groups: Vec<(Group, Vec<AnyElement>)> = Vec::new();
+        for (index, connection) in self.connections.clone().into_iter().enumerate() {
+            let Some(group) = group_of(&connection, registry.as_ref(), cx) else {
+                continue;
+            };
+            let c = connection.read(cx);
+            let (label, tip) = match &group {
+                Group::Listed => (
+                    c.server.name.clone(),
+                    format!("{} · in your graphs", c.server.url),
+                ),
+                Group::Operator(target) => (
+                    target.clone(),
+                    format!(
+                        "{} · target {target} of the operator file. The CLI's `{}` adds one.",
+                        c.server.url,
+                        graph_store::operator_file::TARGET_ADD
+                    ),
+                ),
+                Group::Other => (
+                    c.server.name.clone(),
+                    format!("{} · {}", c.server.url, source_label(&c.server.source)),
+                ),
+            };
+            let marked = registry.as_ref().is_some_and(|registry| {
+                let registry = registry.read(cx);
+                registry
+                    .entries_on(&connection, cx)
+                    .iter()
+                    .any(|entry| registry.drift(&entry.address, cx).is_some())
+            });
+            let row = ds::SidebarRow::new(("server", index), label)
+                .start(ds::dot(connection_color(&c.state)))
+                .when(marked, |row| row.end(ds::dot(Color::Warning)))
+                .selected(server_shown && self.selected.as_ref() == Some(&connection))
+                .tip(ds::tooltip(tip))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select(connection.clone(), window, cx)
+                }))
+                .into_any_element();
+            match groups
+                .iter_mut()
+                .find(|(held, _)| held.title() == group.title())
+            {
+                Some((_, rows)) => rows.push(row),
+                None => groups.push((group, vec![row])),
+            }
+        }
+        let operator = registry
+            .as_ref()
+            .map(|registry| registry.read(cx).operator().clone())
+            .unwrap_or_default();
+        let operator_note = operator.read.says();
+        if operator_note.is_some()
+            && !groups
+                .iter()
+                .any(|(group, _)| group.title() == OPERATOR_FILE)
+        {
+            groups.push((Group::Operator(String::new()), Vec::new()));
+        }
+        let operator_tip = operator
+            .path
+            .as_ref()
+            .map(|path| {
+                format!(
+                    "{}. The CLI's `{}` adds a server target.",
+                    path.display(),
+                    graph_store::operator_file::TARGET_ADD
+                )
             })
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
+        let sections = groups.into_iter().map(|(group, rows)| {
+            let is_operator = group.title() == OPERATOR_FILE;
+            v_flex()
+                .gap(px(space::WITHIN))
+                .child(
+                    div()
+                        .id(group.title())
+                        .child(ds::section_label(group.title()).pt(px(space::LG)))
+                        .when(is_operator, |label| {
+                            label.tip(ds::tooltip(operator_tip.clone()))
+                        }),
+                )
+                .children(rows)
+                .when_some(
+                    operator_note.clone().filter(|_| is_operator),
+                    |section, note| {
+                        section.child(
+                            div()
+                                .px(px(space::MD))
+                                .debug_selector(|| "operator-file-version".into())
+                                .child(ds::text::muted(note)),
+                        )
+                    },
+                )
+        });
         v_flex()
             .id("server-list")
             .w(px(size::NAV))
@@ -1263,15 +1271,14 @@ impl OpenGraphModal {
             .track_scroll(&self.servers_scroll)
             .border_r_1()
             .border_color(ds::surface::floating_border(cx))
-            .child(ds::section_label("Servers").pt(px(space::LG)))
-            .children(servers)
+            .children(sections)
             .child(
-                ds::SidebarRow::new("add-server", "Add server…")
+                ds::SidebarRow::new("add-server", "Add by address…")
                     .icon(IconName::Plus)
                     .muted(!self.adding)
                     .selected(self.adding)
                     .tip(ds::tooltip(
-                        "Adds a server as a target of the Omnigraph CLI",
+                        "A server's URL and a graph id, or a control plane's https:// address",
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.show_add(true, window, cx))),
             )
@@ -1290,29 +1297,14 @@ impl OpenGraphModal {
             .children(self.render_planes(cx))
     }
 
-    /// While Studio finds no Omnigraph CLI it can drive, a band over the pane says so, with the
-    /// CLI's reason, how to install one, and Check again; it stays until one is found (spec 029),
-    /// where a toast would have gone by behind the dialog.
-    fn render_cli_band(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let registry = ConnectionRegistry::try_global(cx)?;
-        let (no_cli, checking) = {
-            let registry = registry.read(cx);
-            (registry.no_cli()?.clone(), registry.checking_cli())
-        };
-        Some(cli_band(&no_cli, checking, registry, cx))
-    }
-
-    /// The start screen's choices: a row each, ↑/↓ and ↵, one that needs the CLI disabled while
-    /// there is none, saying so (spec 029).
+    /// The start screen's choices: a row each, ↑/↓ and ↵ (spec 029).
     fn render_start(&self, cx: &mut Context<Self>) -> AnyElement {
-        let no_cli = self.no_cli(cx);
         let cloud = self
             .planes
             .iter()
             .find(|plane| plane.read(cx).is_default())
             .map(|plane| crate::waitlist::offered(plane.read(cx)));
         let rows = Choice::ALL.into_iter().enumerate().map(|(index, choice)| {
-            let disabled = no_cli && choice.needs_cli();
             let line = match (choice, cloud) {
                 (Choice::Cloud, None) => CLOUD_OFF_LINE,
                 (Choice::Cloud, Some(true)) => CLOUD_PREVIEW_LINE,
@@ -1335,7 +1327,6 @@ impl OpenGraphModal {
             };
             MenuRow::new(("start", index))
                 .height(size::ROW)
-                .disabled(disabled)
                 .toggle_state(self.cursor == Some(Place::Choice(choice)))
                 .start_slot(studio_ui::ds::icon::lead(icon))
                 .child(
@@ -1343,14 +1334,7 @@ impl OpenGraphModal {
                         .gap(px(space::MD))
                         .min_w_0()
                         .child(studio_ui::ds::text::body(choice.title()))
-                        .child(
-                            studio_ui::ds::text::meta(if disabled {
-                                "Needs the Omnigraph CLI"
-                            } else {
-                                line
-                            })
-                            .truncate(),
-                        ),
+                        .child(studio_ui::ds::text::meta(line).truncate()),
                 )
                 .when_some(waitlist, |row, link| row.end_slot(link))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1408,10 +1392,9 @@ impl OpenGraphModal {
                 .child(
                     ds::action_button("connect-local", "Connect")
                         .tip(studio_ui::ds::tooltip(format!(
-                            "Adds {} as the CLI target {}, and opens the graph {} once it answers",
+                            "Adds the graph {} at {} to your graphs, and opens it once it answers",
+                            first_run::LOCAL_GRAPH,
                             first_run::LOCAL_ADDRESS,
-                            first_run::LOCAL_TARGET,
-                            first_run::LOCAL_GRAPH
                         )))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.connect_local(window, cx)),
@@ -1467,16 +1450,31 @@ impl OpenGraphModal {
 
     fn render_graphs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(connection) = &self.selected else {
-            return v_flex().child(studio_ui::ds::text::state("Add a server to start."));
+            return v_flex().child(studio_ui::ds::text::state(
+                "Add a graph by its address to start.",
+            ));
         };
+        let registry = ConnectionRegistry::try_global(cx);
         let c = connection.read(cx);
-        let status = server_status(c);
+        // A cluster's credential is its control plane's sign-in, as on the graph's page
+        // (`open_failure::plane_failure`): the pane says so and offers it.
+        let plane_failure = studio_workspace::open_failure::plane_failure(
+            c,
+            c.state == ConnectionState::Unauthorized,
+            cx,
+        );
+        let plane = studio_workspace::open_failure::plane_of(c, cx);
+        let (status, actions) = match (&plane_failure, &plane) {
+            (Some(failure), Some(plane)) => (
+                plane_status(failure, &plane.read(cx).name()),
+                plane_actions(failure),
+            ),
+            _ => (server_status(c), line_actions(c)),
+        };
         let state = c.state.clone();
-        let actions = line_actions(c);
-        // A token typed in replaces one the server refused, or one the CLI would not give to a
-        // server that asks for one. A server that offers a sign-in is signed in to instead.
-        let asks_token = c.asks_token();
-        let token_tooltip = token_tooltip(c, self.platform);
+        // A server that refused Studio and offers no sign-in asks for a token (spec 053,
+        // Credentials, rule 3). One that offers a sign-in is signed in to instead.
+        let question = token_question(c, cx);
         let selected = connection.clone();
         let listing_note = match &c.graphs {
             GraphListing::NotAllowed => {
@@ -1485,28 +1483,56 @@ impl OpenGraphModal {
             GraphListing::Failed(_) => Some("The graph list could not be read. Enter a graph id."),
             _ => None,
         };
-        let graphs = c.graph_ids();
+        let graphs = ordered_graph_ids(c, cx);
         // An empty list says why, rather than leaving a blank pane.
         let listing_note =
             listing_note.or_else(|| graphs.is_empty().then_some(empty_list_note(&c.state)));
         // What each id's row says: a listed graph's state, nothing more for one the server
-        // named by discovery, and "remembered" for one only typed in before.
+        // named by discovery or the list holds, and "offered" for one a source names.
         let discovered =
             |id: &String| matches!(&c.graphs, GraphListing::Discovered(ids) if ids.contains(id));
-        let infos: Vec<_> = graphs
+        let at = c.server.at();
+        let rows: Vec<GraphRow> = graphs
             .iter()
-            .map(|id| match c.graph_info(id) {
-                Some(info) => Some(Some((info.state, info.write_available))),
-                None if discovered(id) => Some(None),
-                None => None,
+            .map(|id| {
+                let address = Address::new(at.clone(), id.clone());
+                let registry = registry.as_ref().map(|registry| registry.read(cx));
+                let entry = registry.and_then(|registry| registry.entry(&address).cloned());
+                let state = match c.graph_info(id) {
+                    Some(info) => format!(
+                        "{}{}",
+                        format!("{:?}", info.state).to_lowercase(),
+                        if info.write_available {
+                            ""
+                        } else {
+                            " · read only"
+                        }
+                    ),
+                    None if discovered(id) || entry.is_some() => String::new(),
+                    None => "offered".into(),
+                };
+                let detail = match (&entry, state.is_empty()) {
+                    (Some(_), true) => IN_YOUR_GRAPHS.to_owned(),
+                    (Some(_), false) => format!("{IN_YOUR_GRAPHS} · {state}"),
+                    (None, _) => state,
+                };
+                GraphRow {
+                    label: entry
+                        .as_ref()
+                        .and_then(|entry| entry.label.clone())
+                        .unwrap_or_else(|| id.clone()),
+                    detail,
+                    drift: registry.and_then(|registry| registry.drift(&address, cx)),
+                    listed: entry.is_some(),
+                    address,
+                }
             })
             .collect();
         let (name, address) = {
             let c = connection.read(cx);
-            let source = source_label(&c.server.source, c.login_profile().as_deref());
             (
                 c.server.name.clone(),
-                format!("{} · {source}", c.server.url),
+                format!("{} · {}", c.server.url, source_label(&c.server.source)),
             )
         };
         let head = pane_head(
@@ -1514,50 +1540,80 @@ impl OpenGraphModal {
             Some(ds::text::meta(address).truncate().into_any_element()),
             actions
                 .into_iter()
-                .map(|action| line_button(action, &selected).into_any_element())
+                .map(|action| match (&action, &plane) {
+                    (
+                        LineAction::PlaneSignIn
+                        | LineAction::PlaneSignInAgain
+                        | LineAction::CancelPlaneSignIn,
+                        Some(plane),
+                    ) => plane_button(action, plane).into_any_element(),
+                    _ => line_button(action, &selected).into_any_element(),
+                })
                 .collect(),
         );
+        let removing = self
+            .removing
+            .clone()
+            .filter(|(address, _)| rows.iter().any(|row| row.address == *address));
         v_flex()
             .size_full()
             .min_w_0()
             .min_h_0()
             .gap(px(space::LG))
             .child(head)
-            .child(
-                // Wraps, so the CLI's whole reason shows within the pane.
-                h_flex()
-                    .px(px(space::MD))
-                    .gap(px(space::MD))
-                    .items_start()
-                    .child(
-                        div()
-                            .pt(px(space::XS))
-                            .child(ds::dot(connection_color(&state))),
-                    )
-                    .child(div().flex_1().min_w_0().child(ds::text::muted(status))),
-            )
-            .when(asks_token, |pane| {
+            // While the token question asks, it says why, once: the status line waits.
+            .when(question.is_none(), |pane| {
                 pane.child(
+                    // Wraps, so the whole reason shows within the pane.
                     h_flex()
+                        .px(px(space::MD))
                         .gap(px(space::MD))
+                        .items_start()
                         .child(
-                            studio_ui::ds::field_frame(false, cx)
-                                .flex_1()
-                                .child(studio_ui::ds::field_input(self.replacement_token.clone())),
+                            div()
+                                .pt(px(space::XS))
+                                .child(ds::dot(connection_color(&state))),
                         )
+                        .child(div().flex_1().min_w_0().child(ds::text::muted(status))),
+                )
+            })
+            .when_some(question, |pane, question| {
+                pane.child(
+                    v_flex()
+                        .debug_selector(|| "token-question".into())
+                        .px(px(space::MD))
+                        .gap(px(space::SM))
+                        .children(question.into_iter().map(ds::text::body))
                         .child(
-                            studio_ui::ds::button("update-token", "Update token")
-                                .style(ButtonStyle::Filled)
-                                .tip(studio_ui::ds::tooltip(token_tooltip))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.update_token(window, cx)
-                                    }),
+                            h_flex()
+                                .gap(px(space::MD))
+                                .child(studio_ui::ds::field_frame(false, cx).flex_1().child(
+                                    studio_ui::ds::field_input(self.replacement_token.clone()),
+                                ))
+                                .child(
+                                    studio_ui::ds::button("update-token", "Save token")
+                                        .style(ButtonStyle::Filled)
+                                        .tip(studio_ui::ds::tooltip(
+                                            "Studio keeps it in its own keychain item for this \
+                                             server, and asks again if the server refuses it.",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.update_token(window, cx)
+                                        })),
                                 ),
                         ),
                 )
                 .children(self.said_at(Said::Token, cx))
             })
+            .when_some(removing, |pane, (address, queries)| {
+                pane.child(self.render_removal(&address, queries, &rows, cx))
+            })
+            .when_some(
+                self.naming
+                    .clone()
+                    .filter(|address| rows.iter().any(|row| row.address == *address)),
+                |pane, address| pane.child(self.render_naming(&address, cx)),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -1575,35 +1631,11 @@ impl OpenGraphModal {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.graphs_scroll)
-                            .children(graphs.into_iter().zip(infos).enumerate().map(
-                                |(index, (graph, info))| {
-                                    let detail = match info {
-                                        Some(Some((state, writable))) => format!(
-                                            "{}{}",
-                                            format!("{state:?}").to_lowercase(),
-                                            if writable { "" } else { " · read only" }
-                                        ),
-                                        Some(None) => String::new(),
-                                        None => "remembered".into(),
-                                    };
-                                    let id = graph.clone();
-                                    let at_cursor =
-                                        self.cursor.as_ref() == Some(&Place::Graph(graph.clone()));
-                                    MenuRow::new(("graph", index))
-                                        .height(size::ROW)
-                                        .toggle_state(at_cursor)
-                                        .start_slot(studio_ui::ds::icon::lead(IconName::Folder))
-                                        .child(
-                                            h_flex()
-                                                .gap(px(space::MD))
-                                                .child(studio_ui::ds::text::body(graph))
-                                                .child(studio_ui::ds::text::meta(detail)),
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open(id.clone(), window, cx)
-                                        }))
-                                },
-                            )),
+                            .children(
+                                rows.into_iter()
+                                    .enumerate()
+                                    .map(|(index, row)| self.render_graph_row(index, row, cx)),
+                            ),
                     ),
             )
             .child(
@@ -1627,6 +1659,285 @@ impl OpenGraphModal {
             .children(self.said_at(Said::GraphId, cx))
     }
 
+    /// One graph of the chosen server: its name (the list's label, else its id), whether it is
+    /// in the list, and what its source changed (spec 053, When a source changes) with the
+    /// choices that mark offers; a listed graph without one offers Remove.
+    fn render_graph_row(&self, index: usize, row: GraphRow, cx: &mut Context<Self>) -> AnyElement {
+        let id = row.address.graph.clone();
+        let at_cursor = self.cursor.as_ref() == Some(&Place::Graph(id.clone()));
+        let address = row.address.clone();
+        // A graph a window has open keeps its address: Remove and Update wait for it to close.
+        let held = open_in_window(&address, cx);
+        let guarded = |button: ds::Button, tip: &'static str| match &held {
+            Some(why) => button
+                .disabled(true)
+                .tip(studio_ui::ds::tooltip(why.clone())),
+            None => button.tip(studio_ui::ds::tooltip(tip)),
+        };
+        let end = match &row.drift {
+            Some(drift) => {
+                let mut buttons = h_flex()
+                    .gap(px(space::XS))
+                    .debug_selector(|| "drift-mark".into());
+                if matches!(drift, Drift::Moved(_)) {
+                    let address = address.clone();
+                    buttons = buttons.child(
+                        guarded(
+                            studio_ui::ds::button(("drift-update", index), "Update")
+                                .style(ButtonStyle::Subtle),
+                            "Moves it, with what Studio keeps of it, to the address its source \
+                             gives now",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.update_entry(&address, window, cx),
+                        )),
+                    );
+                }
+                if drift.keeps() {
+                    let address = address.clone();
+                    buttons = buttons.child(
+                        studio_ui::ds::button(("drift-keep", index), "Keep")
+                            .style(ButtonStyle::Subtle)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                ConnectionRegistry::global(cx)
+                                    .update(cx, |registry, cx| registry.keep_entry(&address, cx));
+                            })),
+                    );
+                }
+                {
+                    let address = address.clone();
+                    buttons = buttons.child(
+                        guarded(
+                            studio_ui::ds::button(("drift-remove", index), "Remove…")
+                                .style(ButtonStyle::Subtle),
+                            "Removes it from your graphs, with what Studio keeps of it here",
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.ask_removal(&address, cx)),
+                        ),
+                    );
+                }
+                Some(buttons.into_any_element())
+            }
+            None if row.listed => {
+                let named = address.clone();
+                Some(
+                    h_flex()
+                        .gap(px(space::XS))
+                        .child(
+                            studio_ui::ds::button(("name-graph", index), "Name…")
+                                .style(ButtonStyle::Subtle)
+                                .tip(studio_ui::ds::tooltip(
+                                    "Your name for it, shown in place of its id",
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.ask_name(&named, window, cx)
+                                })),
+                        )
+                        .child(
+                            guarded(
+                                studio_ui::ds::button(("remove-graph", index), "Remove…")
+                                    .style(ButtonStyle::Subtle),
+                                "Removes it from your graphs, with what Studio keeps of it here",
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.ask_removal(&address, cx)),
+                            ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            None => None,
+        };
+        MenuRow::new(("graph", index))
+            .height(size::ROW)
+            .toggle_state(at_cursor)
+            .start_slot(studio_ui::ds::icon::lead(IconName::Folder))
+            .child(
+                h_flex()
+                    .gap(px(space::MD))
+                    .min_w_0()
+                    // The graph's name is never cut: what is said beside it gives way first, and
+                    // the choices a mark offers stay whole at the end.
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(studio_ui::ds::text::body(row.label)),
+                    )
+                    .map(|line| match &row.drift {
+                        Some(drift) => line
+                            .child(div().flex_none().child(ds::dot(Color::Warning)))
+                            .child(ds::text::meta(drift.says()).truncate()),
+                        None => line.child(studio_ui::ds::text::meta(row.detail).truncate()),
+                    }),
+            )
+            .when_some(end, |item, end| item.end_slot(end))
+            .on_click(cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)))
+            .into_any_element()
+    }
+
+    /// The question before a graph leaves the list (spec 053, Removing; constitution IV): what
+    /// goes with it on this computer, and that the graph itself is not touched.
+    fn render_removal(
+        &self,
+        address: &Address,
+        queries: usize,
+        rows: &[GraphRow],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = rows
+            .iter()
+            .find(|row| row.address == *address)
+            .map(|row| row.label.clone())
+            .unwrap_or_else(|| address.graph.clone());
+        let confirmed = address.clone();
+        v_flex()
+            .debug_selector(|| "remove-question".into())
+            .px(px(space::MD))
+            .gap(px(space::SM))
+            .child(ds::text::body(removal_question(&name, queries)))
+            .child(
+                h_flex()
+                    .gap(px(space::MD))
+                    .justify_end()
+                    .child(ds::cancel_button("cancel-remove").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.removing = None;
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        ds::action_button("confirm-remove", "Remove").on_click(cx.listener(
+                            move |this, _, window, cx| this.remove_entry(&confirmed, window, cx),
+                        )),
+                    ),
+            )
+            .children(self.said_at(Said::Pane, cx))
+            .into_any_element()
+    }
+
+    /// The field that names a graph of the list: Save keeps the name, an empty one goes back
+    /// to the graph's id and server.
+    fn render_naming(&self, address: &Address, cx: &mut Context<Self>) -> AnyElement {
+        let named = address.clone();
+        h_flex()
+            .debug_selector(|| "name-graph".into())
+            .px(px(space::MD))
+            .gap(px(space::MD))
+            .child(
+                studio_ui::ds::field_frame(false, cx)
+                    .flex_1()
+                    .child(studio_ui::ds::field_input(self.label.clone())),
+            )
+            .child(
+                ds::cancel_button("cancel-name").on_click(cx.listener(|this, _, _, cx| {
+                    this.naming = None;
+                    cx.notify();
+                })),
+            )
+            .child(ds::action_button("save-name", "Save").on_click(
+                cx.listener(move |this, _, window, cx| this.save_name(&named, window, cx)),
+            ))
+            .into_any_element()
+    }
+
+    /// Keeps the name typed for the graph at `address`; an empty one is no name.
+    fn save_name(&mut self, address: &Address, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.label.read(cx).text(cx).trim().to_owned();
+        if let Some(registry) = ConnectionRegistry::try_global(cx) {
+            registry.update(cx, |registry, cx| {
+                registry.set_label(address, Some(label), cx)
+            });
+        }
+        self.naming = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Shows the field that names the graph at `address`, holding its name now.
+    fn ask_name(&mut self, address: &Address, window: &mut Window, cx: &mut Context<Self>) {
+        let label = ConnectionRegistry::try_global(cx)
+            .and_then(|registry| registry.read(cx).entry(address).cloned())
+            .and_then(|entry| entry.label)
+            .unwrap_or_default();
+        self.label
+            .update(cx, |editor, cx| editor.set_text(label, window, cx));
+        self.naming = Some(address.clone());
+        self.removing = None;
+        window.focus(&self.label.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Asks before the graph at `address` leaves the list, counting its saved queries here.
+    fn ask_removal(&mut self, address: &Address, cx: &mut Context<Self>) {
+        let queries = crate::graph_move::saved_query_count(
+            &crate::graph_move::Places::real(),
+            &address.key(),
+        );
+        self.removing = Some((address.clone(), queries));
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Removes the graph at `address` from the list and deletes what Studio kept of it here. A
+    /// graph a window has open is closed first by the person: its tabs would be written again.
+    fn remove_entry(&mut self, address: &Address, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(message) = self.open_elsewhere(address, cx) {
+            self.say(Said::Pane, message);
+            cx.notify();
+            return;
+        }
+        let registry = ConnectionRegistry::global(cx);
+        registry.update(cx, |registry, cx| registry.remove_entry(address, cx));
+        if let Err(error) = crate::graph_move::delete_saved_state(
+            &crate::graph_move::Places::real(),
+            &address.key(),
+        ) {
+            log::warn!("Studio could not delete what it kept of a graph removed: {error}");
+        }
+        self.removing = None;
+        self.follow(shown_connections(&registry, cx), window, cx);
+        cx.notify();
+    }
+
+    /// Update: the graph takes the address its operator-file target has now, and what Studio
+    /// keeps of it moves with it.
+    fn update_entry(&mut self, address: &Address, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(message) = self.open_elsewhere(address, cx) {
+            self.say(Said::Pane, message);
+            cx.notify();
+            return;
+        }
+        let registry = ConnectionRegistry::global(cx);
+        let moved = registry.update(cx, |registry, cx| registry.update_entry(address, cx));
+        if let Some((from, to)) = &moved
+            && let Err(error) = crate::graph_move::move_saved_state(
+                &crate::graph_move::Places::real(),
+                &from.key(),
+                &to.key(),
+            )
+        {
+            log::warn!("Studio could not move what it kept of a graph updated: {error}");
+        }
+        // The selection stays with the graph, at its new address.
+        if let Some((_, to)) = &moved {
+            let connection = registry.update(cx, |registry, cx| registry.connection_for(to, cx));
+            if let Some(connection) = connection {
+                self.choose(Some(connection.clone()), window, cx);
+                connection.update(cx, |connection, cx| connection.connect_if_idle(cx));
+                self.cursor = Some(Place::Graph(to.graph.clone()));
+            }
+        }
+        self.follow(shown_connections(&registry, cx), window, cx);
+        cx.notify();
+    }
+
+    /// Why the graph at `address` cannot leave its address now: a window has it open (spec 053,
+    /// Correction 8). Remove and Update say it, disabled, and refuse with it.
+    fn open_elsewhere(&self, address: &Address, cx: &App) -> Option<String> {
+        open_in_window(address, cx)
+    }
+
     fn render_add(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let field = |label: &'static str, editor: &Entity<Editor>| {
             v_flex()
@@ -1637,36 +1948,17 @@ impl OpenGraphModal {
                         .child(studio_ui::ds::field_input(editor.clone())),
                 )
         };
-        // Disabled where Studio could not use a token (Windows): it takes no text, Tab passes it
-        // by, and it says why.
-        let token_note = new_token_note(&self.new_url.read(cx).text(cx));
-        let token = match self.token_refusal() {
-            None => field("Bearer token", &self.new_token)
-                .children(token_note.map(studio_ui::ds::text::meta))
-                .into_any_element(),
-            Some(reason) => v_flex()
-                .gap(px(space::XS))
-                .child(studio_ui::ds::text::meta("Bearer token"))
-                .child(
-                    studio_ui::ds::field_frame(false, cx)
-                        .id("new-token-disabled")
-                        .debug_selector(|| "new-token-disabled".into())
-                        .opacity(studio_ui::ds::opacity::DIMMED)
-                        .cursor_not_allowed()
-                        .child(studio_ui::ds::text::muted("Not available on Windows"))
-                        .tip(studio_ui::ds::tooltip(reason)),
-                )
-                .into_any_element(),
-        };
         v_flex()
             .flex_1()
             .min_w_0()
             .gap(px(space::LG))
-            .child(studio_ui::ds::text::body("Add a server"))
+            .child(studio_ui::ds::text::body("Add by address"))
             .child(field("Address", &self.new_url))
-            .child(field("Name", &self.new_name))
-            .child(token)
-            .child(field("Graph (optional)", &self.new_graph))
+            .child(field("Graph", &self.new_graph))
+            .child(studio_ui::ds::text::meta(
+                "A server's graph joins your graphs. A control plane's address offers its \
+                 sign-in, then its clusters.",
+            ))
             .child(
                 h_flex()
                     .gap(px(space::MD))
@@ -1675,7 +1967,7 @@ impl OpenGraphModal {
                         cx.listener(|this, _, window, cx| this.show_add(false, window, cx)),
                     ))
                     .child(
-                        ds::action_button("add", "Add and connect").on_click(
+                        ds::action_button("add", "Add").on_click(
                             cx.listener(|this, _, window, cx| this.add_server(window, cx)),
                         ),
                     ),
@@ -1685,58 +1977,170 @@ impl OpenGraphModal {
     }
 }
 
-/// The band [`OpenGraphModal::render_cli_band`] draws for `no_cli`, its Check again acting on
-/// `registry`; "Looking for the CLI…" while a look it asked is under way.
-fn cli_band(
-    no_cli: &NoCli,
-    checking: bool,
-    registry: Entity<ConnectionRegistry>,
-    cx: &App,
-) -> AnyElement {
-    let title = if no_cli.unfit {
-        "Studio needs a newer Omnigraph CLI"
-    } else {
-        "Studio needs the Omnigraph CLI"
-    };
-    let check = studio_ui::ds::button("check-cli", "Check again")
-        .style(ButtonStyle::Subtle)
-        .disabled(checking)
-        .tip(studio_ui::ds::tooltip(
-            "Looks for the Omnigraph CLI again and lists its targets",
-        ))
-        .on_click(move |_, _, cx| registry.update(cx, |registry, cx| registry.check_cli_again(cx)));
-    studio_ui::ds::callout(ui::Severity::Warning, title)
-        .description_slot(
-            v_flex()
-                .gap(px(space::SM))
-                .child(ds::text::muted(if checking {
-                    "Looking for the CLI…".to_owned()
-                } else {
-                    format!("{} Install it, then Check again:", sentence(&no_cli.why))
-                }))
-                .child(studio_ui::ds::command_block(
-                    "copy-install",
-                    graph_store::cli::INSTALL,
-                    cx,
-                )),
-        )
-        .actions_slot(check)
-        .into_any_element()
+/// What the graph pane shows of one graph id on the chosen server.
+struct GraphRow {
+    address: Address,
+    label: String,
+    detail: String,
+    drift: Option<Drift>,
+    listed: bool,
 }
 
-/// `text` ending in a full stop.
-fn sentence(text: &str) -> String {
-    let text = text.trim_end();
-    if text.ends_with('.') {
-        text.to_owned()
-    } else {
-        format!("{text}.")
+/// What a graph in the list is marked with among a server's graphs.
+const IN_YOUR_GRAPHS: &str = "In your graphs";
+
+/// The sidebar's title for the operator file's targets.
+const OPERATOR_FILE: &str = "Operator file";
+
+/// Which part of the sidebar a server is listed in.
+enum Group {
+    /// A graph of the list is on it.
+    Listed,
+    /// The operator file's target of that name offers it.
+    Operator(String),
+    /// Added by its address, or the development server.
+    Other,
+}
+
+impl Group {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Listed => "Your graphs",
+            Self::Operator(_) => OPERATOR_FILE,
+            Self::Other => "Servers",
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Listed => 0,
+            Self::Operator(_) => 1,
+            Self::Other => 2,
+        }
     }
 }
 
-/// What the dialog says of `graph_id` on `c`'s server when the server says which graphs the
-/// token reaches and it is not one: the graphs it has instead. `None` for a server that lists
-/// none, whose 404 the window's page explains.
+/// Where `connection` is listed in the sidebar, if it is: a cluster none of whose graphs is in
+/// the list is not a row of its own, but its control plane's cluster row once signed in (an
+/// operator file's managed target and that row are one candidate, spec 053).
+fn group_of(
+    connection: &Entity<Connection>,
+    registry: Option<&Entity<ConnectionRegistry>>,
+    cx: &App,
+) -> Option<Group> {
+    let Some(registry) = registry else {
+        return Some(Group::Other);
+    };
+    let registry = registry.read(cx);
+    if !registry.entries_on(connection, cx).is_empty() {
+        return Some(Group::Listed);
+    }
+    let server = &connection.read(cx).server;
+    if server.source == ServerSource::ControlPlane {
+        return None;
+    }
+    Some(match registry.operator().target_at(&server.at()) {
+        Some(target) => Group::Operator(target),
+        None => Group::Other,
+    })
+}
+
+/// The question before `name` leaves the list: what goes with it on this computer, without what
+/// it has none of, and that the graph itself is not touched.
+fn removal_question(name: &str, queries: usize) -> String {
+    let goes = match queries {
+        0 => "Its tabs and drafts".to_owned(),
+        1 => "Its tabs, drafts and 1 saved query".to_owned(),
+        n => format!("Its tabs, drafts and {n} saved queries"),
+    };
+    format!(
+        "Remove {name} from your graphs? {goes} on this computer are deleted with it. The graph \
+         itself is not touched."
+    )
+}
+
+/// The graphs `c` offers, in the order of every list of graphs (`graph_list::order_key`): by
+/// name, the list's label else the id. The rows and the keyboard follow it alike.
+fn ordered_graph_ids(c: &Connection, cx: &App) -> Vec<String> {
+    let registry = ConnectionRegistry::try_global(cx);
+    let at = c.server.at();
+    let mut ids: Vec<(String, String)> = c
+        .graph_ids()
+        .into_iter()
+        .map(|id| {
+            let label = registry
+                .as_ref()
+                .and_then(|registry| {
+                    registry
+                        .read(cx)
+                        .entry(&Address::new(at.clone(), id.clone()))
+                        .and_then(|entry| entry.label.clone())
+                })
+                .unwrap_or_else(|| id.clone());
+            (graph_store::graph_list::order_key("", &label).1, id)
+        })
+        .collect();
+    ids.sort();
+    ids.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Why the graph at `address` cannot leave the list or its address now: a window has it open,
+/// and its tabs would be written again under the address it left (spec 053, Correction 8).
+pub(crate) fn open_in_window(address: &Address, cx: &App) -> Option<String> {
+    studio_workspace::window_with_graph(address, cx).map(|(_, session)| {
+        format!(
+            "Close {} in its window first: a graph open in a window stays at its address.",
+            session.read(cx).graph_id
+        )
+    })
+}
+
+/// The servers and clusters the dialog lists, in the sidebar's order: those of the graph list,
+/// then the operator file's servers, then the others.
+pub(crate) fn shown_connections(
+    registry: &Entity<ConnectionRegistry>,
+    cx: &App,
+) -> Vec<Entity<Connection>> {
+    let mut connections: Vec<(u8, Entity<Connection>)> = registry
+        .read(cx)
+        .connections
+        .iter()
+        .filter_map(|connection| {
+            group_of(connection, Some(registry), cx).map(|group| (group.rank(), connection.clone()))
+        })
+        .collect();
+    // By group, then by name: the order of every list of graphs (`graph_list::order_key`).
+    connections.sort_by_cached_key(|(rank, connection)| {
+        (
+            *rank,
+            graph_store::graph_list::order_key(&connection.read(cx).server.name, ""),
+        )
+    });
+    connections
+        .into_iter()
+        .map(|(_, connection)| connection)
+        .collect()
+}
+
+/// The token question for `c` (spec 053, Credentials, rule 3), when it asks: why, once (the
+/// server refused the token kept, the graph moved to an address Studio keeps no token for, or
+/// none is kept), then where a token comes from. The status line says nothing more meanwhile.
+fn token_question(c: &Connection, cx: &App) -> Option<Vec<String>> {
+    if !c.asks_token() {
+        return None;
+    }
+    let why = match (c.refusal, &c.readdressed_from) {
+        (Some(Unauthorized::TokenRefused), _) => graph_store::server_token::REFUSED.to_owned(),
+        (_, Some(_)) => graph_store::server_token::readdressed(&c.server.url),
+        _ => graph_store::server_token::asks(&c.server.url),
+    };
+    let hint = match ConnectionRegistry::try_global(cx) {
+        Some(registry) => registry.read(cx).token_hint(&c.server.url),
+        None => graph_store::server_token::hint(&c.server.url, None),
+    };
+    Some(vec![why, hint])
+}
+
 fn missing_graph(c: &Connection, graph_id: &str) -> Option<String> {
     let listed = match &c.graphs {
         GraphListing::Listed(infos) => infos.iter().map(|info| info.graph_id.clone()).collect(),
@@ -1788,6 +2192,53 @@ enum LineAction {
     Cancel,
     /// Connects again ([`retries_on_select`]).
     Retry,
+    /// Starts the cluster's control plane's sign-in.
+    PlaneSignIn,
+    /// Signs in to the cluster's control plane again, as another account.
+    PlaneSignInAgain,
+    /// Ends the control plane's sign-in waiting for the browser.
+    CancelPlaneSignIn,
+}
+
+/// What a cluster's pane says when its control plane, `plane`, gives it no token.
+fn plane_status(failure: &studio_workspace::open_failure::OpenFailure, plane: &str) -> String {
+    use studio_workspace::open_failure::OpenFailure;
+    match failure {
+        OpenFailure::PlaneSigningIn => format!("Finish signing in to {plane} in your browser."),
+        OpenFailure::NoAccess { .. } => format!(
+            "You don't have access to this cluster on {plane}. Sign in with another account, or \
+             ask an admin of its organization to grant you access."
+        ),
+        _ => format!("Studio reaches this cluster with your {plane} account. Sign in to open it."),
+    }
+}
+
+/// What a cluster's pane offers when its control plane gives it no token.
+fn plane_actions(failure: &studio_workspace::open_failure::OpenFailure) -> Vec<LineAction> {
+    use studio_workspace::open_failure::OpenFailure;
+    match failure {
+        OpenFailure::PlaneSigningIn => vec![LineAction::CancelPlaneSignIn],
+        OpenFailure::NoAccess { .. } => vec![LineAction::PlaneSignInAgain],
+        _ => vec![LineAction::PlaneSignIn],
+    }
+}
+
+/// The button for a control plane's sign-in on a cluster's pane.
+fn plane_button(action: LineAction, plane: &Entity<ControlPlane>) -> ds::Button {
+    let plane = plane.clone();
+    match action {
+        LineAction::CancelPlaneSignIn => studio_ui::ds::button("cancel-plane-sign-in", "Cancel")
+            .style(ButtonStyle::Subtle)
+            .on_click(move |_, _, cx| plane.update(cx, |plane, cx| plane.cancel_sign_in(cx))),
+        LineAction::PlaneSignInAgain => {
+            studio_ui::ds::button("plane-sign-in-again", "Sign in with another account")
+                .style(ButtonStyle::Subtle)
+                .on_click(move |_, _, cx| plane.update(cx, |plane, cx| plane.sign_in(cx)))
+        }
+        _ => studio_ui::ds::button("plane-sign-in", "Sign in")
+            .style(ButtonStyle::Filled)
+            .on_click(move |_, _, cx| plane.update(cx, |plane, cx| plane.sign_in(cx))),
+    }
 }
 
 /// The actions the chosen server's line offers, in order (spec 016). A sign-in being kept offers
@@ -1865,6 +2316,10 @@ fn line_button(action: LineAction, selected: &Entity<Connection>) -> ds::Button 
         LineAction::SignOut => sign_out_button(&selected),
         LineAction::Cancel => cancel_button(&selected),
         LineAction::Retry => retry_button(&selected),
+        // A control plane's buttons are drawn by `plane_button`; without the plane, Retry.
+        LineAction::PlaneSignIn | LineAction::PlaneSignInAgain | LineAction::CancelPlaneSignIn => {
+            retry_button(&selected)
+        }
     }
 }
 
@@ -1895,16 +2350,10 @@ fn retry_button(selected: &Entity<Connection>) -> ds::Button {
 }
 
 /// What the chosen server's line says of its state. A 401 says what it was an answer to: no
-/// token at all (a server Studio has none configured for asks for one), a token sent that never
-/// arrived, or the token sent. A
-/// CLI server the CLI gave no token is asked nothing, and says why. A server that offers a
+/// token at all, a token sent that never arrived, or the token sent. A server that offers a
 /// sign-in says where, and who is signed in (spec 016).
 fn server_status(c: &Connection) -> String {
-    let mut status = state_status(c);
-    // A token typed for a target the CLI keeps none for is Studio's alone, for this run.
-    if c.token_given() && c.server.source == ServerSource::Cli && !c.has_token_source() {
-        status.push_str(" Token kept until Studio quits.");
-    }
+    let status = state_status(c);
     // An item the keychain would not delete, which Studio may read again later, is said
     // whatever the state.
     match c.keychain_left() {
@@ -2043,15 +2492,16 @@ fn state_status(c: &Connection) -> String {
                 studio_ui::clause(error)
             )
         }
-        // A cluster opened from its control plane asks the control plane, not the CLI.
         (ConnectionState::Unauthorized, Some(reason))
             if c.server.source == ServerSource::ControlPlane =>
         {
             format!("The control plane gave no token for this cluster: {reason}")
         }
-        (ConnectionState::Unauthorized, Some(reason)) => {
-            format!("The Omnigraph CLI gave no token for this server: {reason}")
+        // The token question below says what to do.
+        (ConnectionState::Unauthorized, Some(_)) if c.asks_token() => {
+            "This server needs a token, and Studio keeps none for it.".into()
         }
+        (ConnectionState::Unauthorized, Some(reason)) => reason.clone(),
         // As a read or a write says it.
         (ConnectionState::Unauthorized, None) => c
             .refusal
@@ -2062,14 +2512,14 @@ fn state_status(c: &Connection) -> String {
     }
 }
 
-/// Whether the CLI gave this server no token: asked again, it may give one, once the person has
-/// signed in (`omnigraph login`) or put the target's credential right.
+/// Whether this server's token source gave no token: asked again, it may give one, once the
+/// person signed in to its control plane or the keychain answers.
 fn gave_no_token(c: &Connection) -> bool {
     c.state == ConnectionState::Unauthorized && c.token_unread.is_some()
 }
 
 /// Whether choosing this server, or its Retry, connects it again: one never connected or
-/// unreachable, one the CLI gave no token, one whose token never arrived (a proxy that drops it,
+/// unreachable, one its source gave no token, one whose token never arrived (a proxy that drops it,
 /// which may be put right), and one whose sign-in Studio could not use, whose details the
 /// connect reads again.
 fn retries_on_select(c: &Connection) -> bool {
@@ -2081,92 +2531,12 @@ fn retries_on_select(c: &Connection) -> bool {
         || matches!(c.sign_in, SignIn::Unavailable(_))
 }
 
-/// What Update token does with the token typed: it lasts until Studio quits or asks the CLI for
-/// the target's token again ([`ConnectionRegistry::update_token`]), and for a CLI server on Unix the CLI's own command
-/// keeps one for the CLI and Studio. Where the CLI exports no token (Windows), that command
-/// would make the target one that takes a token, which Studio there refuses
-/// ([`Platform::exports_tokens`]): a CLI server the dialog lists there is an anonymous target,
-/// and the token typed is the only one Studio can use for it. For a managed cluster reached on
-/// the CLI's login, which offers no sign-in of its own, it first says where that cluster's token
-/// comes from.
-fn token_tooltip(c: &Connection, platform: Platform) -> String {
-    // A CLI target added anonymous has no credential the CLI could keep a token in.
-    if c.server.source == ServerSource::Cli && !c.has_token_source() {
-        return ANONYMOUS_TOKEN.to_owned();
-    }
-    tooltip_for(
-        &c.server.source,
-        &c.server.name,
-        c.login_profile().as_deref(),
-        platform,
-    )
-}
-
-/// What a token typed for a CLI target that takes none does: the CLI keeps none for it.
-const ANONYMOUS_TOKEN: &str = "Used until Studio quits. The Omnigraph CLI keeps no token for a \
-                               server it reaches without one.";
-
-/// What the new server's token field says of a token for `url`: one at `http://` on this
-/// machine lasts until Studio quits, since the CLI keeps tokens only for `https://` servers.
-fn new_token_note(url: &str) -> Option<&'static str> {
-    let url = graph_client::server_root(url).ok()?;
-    (url.starts_with("http://") && graph_client::is_loopback(&url)).then_some(
-        "The Omnigraph CLI keeps tokens only for https:// servers. Studio keeps this one until \
-         it quits.",
-    )
-}
-
-/// [`token_tooltip`] for a server of `source` named `name` on `platform`, reached on the CLI's
-/// login of `profile` when there is one.
-fn tooltip_for(
-    source: &ServerSource,
-    name: &str,
-    profile: Option<&str>,
-    platform: Platform,
-) -> String {
-    if *source == ServerSource::ControlPlane {
-        let profile = profile
-            .map(|profile| format!(" --profile {profile}"))
-            .unwrap_or_default();
-        return format!(
-            "Studio asks the organization's control plane for this cluster's token, keeps it in \
-             memory and asks again before it ends. To use this cluster from the CLI too, add it \
-             as a target with `omnigraph target add {name} --cluster <id>{profile}`."
-        );
-    }
-    if let Some(profile) = profile {
-        return format!(
-            "Studio uses the token the Omnigraph CLI gives for this cluster from its profile \
-             {profile} (for a profile that signs in, your `omnigraph login --profile {profile}`). \
-             Studio keeps it in memory and asks the CLI again when the server refuses it; the CLI \
-             gives the same token while it holds and a new one once it lapses. A token typed \
-             here is used until Studio quits or asks the CLI for this target's token again. \
-             This cluster offers no sign-in of its own; one that does is signed in to instead."
-        );
-    }
+/// Where a server in the list comes from, after its address.
+fn source_label(source: &ServerSource) -> &'static str {
     match source {
-        ServerSource::Cli if platform.exports_tokens() => format!(
-            "Used until Studio quits or asks the CLI for this target's token again. To keep one \
-             for the CLI and Studio, pipe it to `omnigraph credentials set --target {name} \
-             --stdin`."
-        ),
-        ServerSource::Cli => format!(
-            "Used until Studio quits. Studio on Windows cannot use a target that needs a token \
-             yet ({}), so the CLI cannot keep this one for it.",
-            cli_config::PIPE_ONLY
-        ),
-        ServerSource::Environment | ServerSource::ControlPlane => "Used until Studio quits.".into(),
-    }
-}
-
-/// Where a server in the list comes from, after its address: a CLI target, naming the CLI
-/// profile whose managed token Studio uses when it does, or the environment.
-fn source_label(source: &ServerSource, profile: Option<&str>) -> String {
-    match (source, profile) {
-        (ServerSource::Cli, Some(profile)) => format!("CLI target, CLI profile {profile}"),
-        (ServerSource::Cli, None) => "CLI target".to_owned(),
-        (ServerSource::Environment, _) => "environment".to_owned(),
-        (ServerSource::ControlPlane, _) => "from the control plane".to_owned(),
+        ServerSource::Url => "reached at its address",
+        ServerSource::Environment => "environment",
+        ServerSource::ControlPlane => "from the control plane",
     }
 }
 
@@ -2212,7 +2582,6 @@ fn first_choice(connections: &[Entity<Connection>], cx: &App) -> Option<Entity<C
 impl Render for OpenGraphModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = self.render_nav(cx).into_any_element();
-        let cli_band = self.render_cli_band(cx);
         let body = match (self.adding, self.shown_plane()) {
             (true, _) => self.render_add(cx).into_any_element(),
             (false, _) if self.start == Some(Start::Choices) => self.render_start(cx),
@@ -2273,7 +2642,6 @@ impl Render for OpenGraphModal {
                             .pt(px(space::XL))
                             .pb(px(space::LG))
                             .gap(px(space::MD))
-                            .children(cli_band)
                             .child(div().flex_1().min_h_0().child(body))
                             .children(self.said_at(Said::Pane, cx))
                             .children(self.said_at(Said::CloudOff, cx)),
@@ -2378,15 +2746,6 @@ mod tests {
         connections: Vec<Entity<Connection>>,
         cx: &mut TestAppContext,
     ) -> (Entity<OpenGraphModal>, &mut VisualTestContext) {
-        dialog_on(connections, Platform::Unix, cx)
-    }
-
-    /// [`dialog`], on `platform`.
-    fn dialog_on(
-        connections: Vec<Entity<Connection>>,
-        platform: Platform,
-        cx: &mut TestAppContext,
-    ) -> (Entity<OpenGraphModal>, &mut VisualTestContext) {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             editor::init(cx);
@@ -2398,7 +2757,6 @@ mod tests {
                 |_, _, _| {},
                 connections,
                 Vec::new(),
-                platform,
                 window,
                 cx,
             )
@@ -2571,18 +2929,8 @@ mod tests {
         assert!(dismissed.get(), "its graph opens");
     }
 
-    /// A token for a server on this machine at `http://` is said to last until Studio quits,
-    /// before it is added; one for an `https://` server is the CLI's to keep.
-    #[test]
-    fn a_loopback_token_is_said_to_last_until_studio_quits() {
-        assert!(new_token_note("127.0.0.1:8787").is_some());
-        assert!(new_token_note("http://localhost:8080").is_some());
-        assert!(new_token_note("https://graph.example.com").is_none());
-        assert!(new_token_note("").is_none());
-    }
-
     /// What the dialog says shows beside what it is about: an id not entered under the id field,
-    /// a token not entered under Update token.
+    /// a token not entered under Save token.
     #[gpui::test]
     fn an_error_shows_beside_its_field(cx: &mut TestAppContext) {
         let alpha = server(&["one"], cx);
@@ -2599,7 +2947,7 @@ mod tests {
         });
         assert_eq!(said(cx), (Said::GraphId, Some("Enter a graph id.".into())));
         modal.update_in(cx, |modal, window, cx| modal.update_token(window, cx));
-        assert_eq!(said(cx), (Said::Token, Some("Enter the new token.".into())));
+        assert_eq!(said(cx), (Said::Token, Some("Enter the token.".into())));
     }
 
     #[gpui::test]
@@ -2622,7 +2970,8 @@ mod tests {
             "↓ chooses the next server"
         );
         cx.dispatch_action(menu::SelectNext);
-        assert_eq!(at(cx).0, Some(Place::Graph("two".into())));
+        // Its graphs in the order of every list of graphs: by name.
+        assert_eq!(at(cx).0, Some(Place::Graph("three".into())));
         cx.dispatch_action(menu::SelectPrevious);
         cx.dispatch_action(menu::SelectPrevious);
         assert_eq!(at(cx), (on(&alpha), Some(alpha.clone())));
@@ -2653,7 +3002,7 @@ mod tests {
     }
 
     /// A new token typed for one refused server is gone once another is chosen, by a click, by
-    /// the keyboard or by the registry dropping the first: Update token then asks for one
+    /// the keyboard or by the registry dropping the first: Save token then asks for one
     /// rather than sending the first server's to the second's address.
     #[gpui::test]
     fn a_token_typed_for_one_server_is_cleared_when_another_is_chosen(cx: &mut TestAppContext) {
@@ -2690,7 +3039,7 @@ mod tests {
         modal.update_in(cx, |modal, window, cx| modal.update_token(window, cx));
         assert_eq!(
             modal.read_with(cx, |modal, _| modal.error.clone()),
-            Some("Enter the new token.".into()),
+            Some("Enter the token.".into()),
             "nothing is sent"
         );
         assert!(!cx.update(|window, cx| field.focus_handle(cx).is_focused(window)));
@@ -3026,8 +3375,8 @@ mod tests {
     }
 
     /// A 401 to a request that carried no token says the server asks for one, not that it
-    /// refused one; a CLI server the CLI gave no token says why; Update token names the CLI's
-    /// own command, and no command the CLI lacks.
+    /// refused one; a server Studio keeps no token for says so, and the token question names
+    /// where a token comes from.
     #[gpui::test]
     fn a_server_sent_no_token_is_said_to_ask_for_one(cx: &mut TestAppContext) {
         let connection = server(&[], cx);
@@ -3063,65 +3412,41 @@ mod tests {
                 "Token refused".to_owned()
             )
         );
+        // With no token kept, the token question says what to do (spec 053, Credentials).
         connection.update(cx, |connection, _| {
-            connection.token_unread = Some("No credential is configured for 'cloud'".into());
+            connection.token_unread = Some(graph_store::server_token::asks(&connection.server.url));
         });
         assert_eq!(
             said(Unauthorized::TokenNeeded, cx),
             (
-                "The Omnigraph CLI gave no token for this server: No credential is configured \
-                 for 'cloud'"
-                    .to_owned(),
-                "No token from the CLI".to_owned()
+                "This server needs a token, and Studio keeps none for it.".to_owned(),
+                "Asks for a token".to_owned()
             )
         );
-        let tooltip = |source: ServerSource, platform: Platform, cx: &mut TestAppContext| {
-            connection.update(cx, |connection, _| {
-                connection.server.source = source;
-                connection.server.name = "cloud".into();
-                token_tooltip(connection, platform)
-            })
-        };
-        let cli = tooltip(ServerSource::Cli, Platform::Unix, cx);
-        assert!(
-            cli.contains("`omnigraph credentials set --target cloud --stdin`"),
-            "{cli}"
-        );
-        assert!(!cli.contains("login"), "{cli}");
-        // A target the CLI gives tokens for asks it again over a typed token (Refresh, a change
-        // to the target or to the CLI), so the token is not said to last the run.
-        assert!(
-            cli.starts_with("Used until Studio quits or asks the CLI for this target's token"),
-            "{cli}"
-        );
-        // Where the CLI exports no token, its command would make a target Studio refuses: the
-        // tooltip says the token lasts this run, and names no command.
+        let question = connection.read_with(cx, token_question);
+        let host = connection.read_with(cx, |connection, _| {
+            graph_store::graph_list::server_name(&connection.server.url)
+        });
         assert_eq!(
-            tooltip(ServerSource::Cli, Platform::Other, cx),
-            "Used until Studio quits. Studio on Windows cannot use a target that needs a token \
-             yet (the Omnigraph CLI gives a token only through a Unix pipe), so the CLI cannot \
-             keep this one for it."
+            question,
+            Some(vec![
+                format!("{host} needs a token."),
+                "Ask its operator for a token.".to_owned()
+            ]),
+            "said once, and no CLI command without a target naming the server"
         );
-        assert_eq!(
-            tooltip(ServerSource::Environment, Platform::Other, cx),
-            "Used until Studio quits."
-        );
-        assert_eq!(source_label(&ServerSource::Cli, None), "CLI target");
+        // Moved here by Update: a token is kept per address, so it asks again, and says so.
+        connection.update(cx, |connection, _| {
+            connection.readdressed_from = Some("http://127.0.0.1:9797".into());
+        });
+        let question = connection.read_with(cx, token_question);
+        assert!(question.unwrap()[0].starts_with(&format!(
+            "This graph moved to {host}, and Studio \
+                 keeps a token for each address"
+        )),);
+        assert_eq!(source_label(&ServerSource::Url), "reached at its address");
 
-        // A managed cluster reached with the CLI's token names its profile and how it signs in.
-        let login = tooltip_for(&ServerSource::Cli, "cloud", Some("work"), Platform::Unix);
-        assert!(
-            login.contains("from its profile work")
-                && login.contains("`omnigraph login --profile work`")
-                && login.contains("used until Studio quits or asks the CLI"),
-            "{login}"
-        );
-        assert_eq!(
-            source_label(&ServerSource::Cli, Some("work")),
-            "CLI target, CLI profile work"
-        );
-
-        // A server the CLI gave no token is asked again when chosen, as its Retry does: the
+        // A server its source gave no token is asked again when chosen, as its Retry does: the
         // person may have signed in since. A token the server refused is not asked again by a
         // click.
         let gave_none = |reason: Option<&str>, cx: &mut TestAppContext| {
@@ -3229,78 +3554,248 @@ mod tests {
         });
     }
 
-    /// A graph id typed in is remembered only where the server does not say which graphs the
-    /// token reaches: one it does not list is a mistyped id, which would be offered for good.
+    /// A graph opened here joins the graph list, added by hand (spec 053); an id the server
+    /// says it does not have is said beside the field and added to nothing.
     #[gpui::test]
-    fn a_graph_id_is_remembered_only_where_the_server_lists_none(cx: &mut TestAppContext) {
-        for (graphs, remembered) in [
+    fn a_graph_opened_here_joins_the_list(cx: &mut TestAppContext) {
+        cx.update(studio_settings::init_test);
+        let (registry, _) = cx.update(ConnectionRegistry::init_for_tests);
+        let connection = registry
+            .update(cx, |registry, cx| {
+                registry.server_connection("https://Graphs.test/", cx)
+            })
+            .unwrap();
+        for (graphs, listed) in [
             (GraphListing::Discovered(vec!["knowledge".into()]), false),
             (GraphListing::NotAllowed, true),
         ] {
-            let connection = server(&[], cx);
             connection.update(cx, |connection, _| connection.graphs = graphs.clone());
             let (modal, cx) = dialog(vec![connection.clone()], cx);
             modal.update_in(cx, |modal, window, cx| {
                 modal.open("knowlege".into(), window, cx)
             });
-            connection.read_with(cx, |connection, _| {
-                assert_eq!(
-                    connection
-                        .server
-                        .known_graphs
-                        .contains(&"knowlege".to_owned()),
-                    remembered,
-                    "{graphs:?}"
-                );
+            let address = Address::server("https://graphs.test", "knowlege").unwrap();
+            registry.read_with(cx, |registry, _| {
+                assert_eq!(registry.lists(&address), listed, "{graphs:?}");
+                if listed {
+                    assert_eq!(registry.entry(&address).unwrap().origin, Origin::Manual);
+                }
             });
         }
     }
 
-    /// A server added clears the fields it was added from, so a second is typed fresh; a field
-    /// typed in while the add ran keeps what was typed. Before, every field was cleared.
+    /// A graph of the list on the chosen server is named in place of its id, marked when its
+    /// operator-file target moved, with Update moving it to the new address, and removed only
+    /// after the question that says what goes with it (spec 053; constitution IV, V).
     #[gpui::test]
-    fn a_field_typed_in_while_a_server_is_added_keeps_its_text(cx: &mut TestAppContext) {
-        let (registry, _) = cx.update(ConnectionRegistry::init_for_tests);
-        registry.update(cx, |registry, _| {
-            // Where the CLI gives a token, so the token typed is taken (not on Windows).
-            registry.set_platform_for_tests(Platform::Unix);
-            registry.add_targets_in_memory_for_tests();
+    fn a_listed_graph_is_named_marked_and_removed_after_its_question(cx: &mut TestAppContext) {
+        cx.update(studio_settings::init_test);
+        // Absolute on every system, as the reader requires.
+        let file = std::env::temp_dir()
+            .join("omnigraph-home")
+            .join("config.yaml");
+        let operator = |port: u16| {
+            graph_store::operator_file::OperatorFile::parse(
+                file.clone(),
+                &format!(
+                    "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: \
+                     http://127.0.0.1:{port}\n    auth: {{provider: anonymous}}\n"
+                ),
+            )
+        };
+        let address = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
+        let mut list = graph_store::graph_list::GraphList::new();
+        list.add(Entry::new(
+            address.clone(),
+            Origin::Config {
+                key: "local".into(),
+                file: file.clone(),
+            },
+        ));
+        let http = http_client::FakeHttpClient::with_404_response();
+        let registry = cx.update(|cx| {
+            ConnectionRegistry::init_with_for_tests(
+                http,
+                std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                list,
+                operator(8787),
+                cx,
+            )
         });
-        let (modal, cx) = dialog(Vec::new(), cx);
+        let connection = registry
+            .update(cx, |registry, cx| registry.connection_for(&address, cx))
+            .unwrap();
+        let (modal, cx) = dialog(vec![connection.clone()], cx);
+        let rows = |cx: &mut VisualTestContext| {
+            modal.update_in(cx, |modal, window, cx| {
+                modal.render(window, cx);
+                let registry = ConnectionRegistry::global(cx);
+                let registry = registry.read(cx);
+                (
+                    registry
+                        .entry(&address)
+                        .and_then(|entry| entry.label.clone()),
+                    registry.drift(&address, cx),
+                    registry.lists(&address),
+                )
+            })
+        };
+        modal.update_in(cx, |modal, window, cx| modal.ask_name(&address, window, cx));
+        cx.simulate_input("Knowledge (local)");
+        cx.dispatch_action(menu::Confirm);
+        assert_eq!(rows(cx), (Some("Knowledge (local)".into()), None, true));
+
+        registry.update(cx, |registry, cx| {
+            registry.set_operator_for_tests(operator(9797), cx)
+        });
+        let moved = Address::server("http://127.0.0.1:9797", "knowledge").unwrap();
+        assert_eq!(rows(cx).1, Some(Drift::Moved(moved.clone())), "marked");
+        assert!(
+            registry.read_with(cx, |registry, _| registry.lists(&address)),
+            "unchanged"
+        );
         modal.update_in(cx, |modal, window, cx| {
-            let typed = |editor: &Entity<Editor>, text: &str, window: &mut Window, cx: &mut App| {
-                editor.update(cx, |editor, cx| editor.set_text(text, window, cx))
-            };
-            typed(&modal.new_name, "work", window, cx);
-            typed(&modal.new_url, "https://graph.test", window, cx);
-            typed(&modal.new_token, "secret", window, cx);
-            modal.add_server(window, cx);
-            // The next server's address, typed while the first is added.
-            typed(&modal.new_url, "https://next.test", window, cx);
+            modal.update_entry(&address, window, cx)
         });
-        cx.run_until_parked();
+        registry.read_with(cx, |registry, _| {
+            assert!(registry.lists(&moved) && !registry.lists(&address));
+            assert_eq!(
+                registry.entry(&moved).unwrap().label.as_deref(),
+                Some("Knowledge (local)"),
+                "the entry moved, its name with it"
+            );
+        });
         modal.read_with(cx, |modal, cx| {
-            assert_eq!(modal.error, None, "added");
-            let text = |editor: &Entity<Editor>| editor.read(cx).text(cx);
-            assert_eq!(text(&modal.new_name), "");
-            assert_eq!(text(&modal.new_url), "https://next.test");
-            assert_eq!(text(&modal.new_token), "");
+            let selected = modal.selected.as_ref().expect("still selected");
+            assert_eq!(selected.read(cx).server.url, "http://127.0.0.1:9797");
+            assert_eq!(modal.cursor, Some(Place::Graph("knowledge".into())));
         });
+
+        // Open in a window, it keeps its address: Remove says why and does nothing.
+        let held = registry
+            .update(cx, |registry, cx| registry.connection_for(&moved, cx))
+            .unwrap();
+        let session = cx.new(|cx| {
+            graph_store::GraphSession::parked(held, "knowledge".into(), "main".into(), cx)
+        });
+        let window = cx.update(|_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Workspace::new(window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.set_session(session.clone(), window, cx)
+            })
+            .unwrap();
+        let why = cx.update(|_, cx| open_in_window(&moved, cx));
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "Close knowledge in its window first: a graph open in a window stays at its address."
+            )
+        );
+        modal.update_in(cx, |modal, window, cx| {
+            modal.remove_entry(&moved, window, cx)
+        });
+        assert!(
+            registry.read_with(cx, |registry, _| registry.lists(&moved)),
+            "refused while open"
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        drop(session);
+        cx.run_until_parked();
+
+        modal.update(cx, |modal, cx| modal.ask_removal(&moved, cx));
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(modal.removing, Some((moved.clone(), 0)));
+        });
+        assert_eq!(
+            removal_question("Knowledge (local)", 0),
+            "Remove Knowledge (local) from your graphs? Its tabs and drafts on this computer are \
+             deleted with it. The graph itself is not touched."
+        );
+        assert!(removal_question("k", 2).contains("Its tabs, drafts and 2 saved queries"));
+        assert!(
+            registry.read_with(cx, |registry, _| registry.lists(&moved)),
+            "only asked"
+        );
+        modal.update_in(cx, |modal, window, cx| {
+            modal.remove_entry(&moved, window, cx)
+        });
+        assert!(!registry.read_with(cx, |registry, _| registry.lists(&moved)));
     }
 
-    /// Which of Add server's fields has the keyboard.
+    /// The sidebar holds what spec 053 says: the graph list, the operator file's servers, the
+    /// control planes. An operator file's managed target is not a row of its own, named by its
+    /// target or its profile: it is its control plane's cluster row once signed in, and a row of
+    /// "Your graphs" once one of its graphs is in the list.
+    #[gpui::test]
+    fn a_managed_target_is_its_control_planes_cluster_not_a_row(cx: &mut TestAppContext) {
+        cx.update(studio_settings::init_test);
+        let file = std::env::temp_dir()
+            .join("omnigraph-home")
+            .join("config.yaml");
+        let operator = graph_store::operator_file::OperatorFile::parse(
+            file,
+            "version: 1\nprofiles:\n  work:\n    api: https://control.test\n    \
+             organization_id: org_1\n    auth: {provider: omnigraph}\ntargets:\n  prod:\n    \
+             kind: managed\n    profile: work\n    cluster_id: cl-1\n    cluster_incarnation: \
+             inc-1\n    endpoint: https://cl-1.data.test\n  local:\n    kind: server\n    \
+             endpoint: http://127.0.0.1:8787\n    auth: {provider: anonymous}\n",
+        );
+        let registry = cx.update(|cx| {
+            ConnectionRegistry::init_with_for_tests(
+                http_client::FakeHttpClient::with_404_response(),
+                std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                operator,
+                cx,
+            )
+        });
+        let names = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                shown_connections(&registry, cx)
+                    .iter()
+                    .map(|connection| connection.read(cx).server.url.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            names(cx),
+            ["http://127.0.0.1:8787"],
+            "the server target only"
+        );
+        let cluster = graph_store::ClusterIdentity {
+            route: "https://control.test".into(),
+            organization: "org_1".into(),
+            cluster_id: "cl-1".into(),
+            incarnation: "inc-1".into(),
+        };
+        let mut entry = Entry::new(
+            Address::new(graph_store::graph_list::At::Cluster(cluster), "notes"),
+            Origin::ControlPlane,
+        );
+        entry.endpoint = Some("https://cl-1.data.test".into());
+        registry.update(cx, |registry, cx| registry.add_entry(entry, cx));
+        assert_eq!(
+            names(cx),
+            ["https://cl-1.data.test", "http://127.0.0.1:8787"],
+            "listed, under Your graphs"
+        );
+    }
+
+    /// Which of Add by address's fields has the keyboard.
     fn add_field_focused(
         modal: &Entity<OpenGraphModal>,
         cx: &mut VisualTestContext,
     ) -> &'static str {
         cx.update(|window, cx| {
             let modal = modal.read(cx);
-            let fields = [
-                ("address", &modal.new_url),
-                ("name", &modal.new_name),
-                ("token", &modal.new_token),
-                ("graph", &modal.new_graph),
-            ];
+            let fields = [("address", &modal.new_url), ("graph", &modal.new_graph)];
             fields
                 .into_iter()
                 .find(|(_, editor)| editor.focus_handle(cx).is_focused(window))
@@ -3315,77 +3810,26 @@ mod tests {
     ) -> Vec<&'static str> {
         modal.update_in(cx, |modal, window, cx| modal.show_add(true, window, cx));
         let mut visited = vec![add_field_focused(modal, cx)];
-        for _ in 0..4 {
+        for _ in 0..2 {
             cx.dispatch_action(menu::SelectNext);
             visited.push(add_field_focused(modal, cx));
         }
         visited
     }
 
-    /// Where the CLI gives Studio no token (Windows), Add server's token field is disabled and
-    /// says why: it is drawn without an editor, Tab passes it by, and its reason names the Unix
-    /// pipe. A token that reaches Add server anyway is refused by the registry, and said, with
-    /// nothing added and nothing sent.
+    /// Add by address takes an address and a graph id, and Tab goes round the two.
     #[gpui::test]
-    fn without_token_export_the_new_servers_token_field_is_disabled(cx: &mut TestAppContext) {
-        let (registry, asked) = cx.update(ConnectionRegistry::init_for_tests);
-        registry.update(cx, |registry, _| {
-            registry.set_platform_for_tests(Platform::Other)
-        });
-        let (modal, cx) = dialog_on(Vec::new(), Platform::Other, cx);
-        assert_eq!(
-            modal
-                .read_with(cx, |modal, _| modal.token_refusal())
-                .as_deref(),
-            Some(
-                "Studio on Windows adds only servers that need no token: the Omnigraph CLI \
-                 gives a token only through a Unix pipe."
-            )
-        );
-        assert_eq!(
-            add_tab_order(&modal, cx),
-            ["address", "name", "graph", "address", "name"]
-        );
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("new-token-disabled").is_some(),
-            "drawn disabled"
-        );
-
-        modal.update_in(cx, |modal, window, cx| {
-            for (editor, text) in [
-                (&modal.new_url, "https://new.test"),
-                (&modal.new_token, "secret-typed"),
-            ] {
-                editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
-            }
-            modal.add_server(window, cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            modal
-                .read_with(cx, |modal, _| modal.error.clone())
-                .as_deref(),
-            Some(
-                "The server was not added: the Omnigraph CLI gives a token only through a Unix \
-                 pipe, so Studio on Windows cannot use a server that needs a token yet; leave \
-                 the token empty to add one that needs none"
-            )
-        );
-        assert!(registry.read_with(cx, |registry, _| registry.connections.is_empty()));
-        assert!(asked.lock().unwrap().is_empty(), "nothing sent");
+    fn add_by_address_tabs_through_its_fields(cx: &mut TestAppContext) {
+        let (modal, cx) = dialog(vec![server(&["knowledge"], cx)], cx);
+        assert_eq!(add_tab_order(&modal, cx), ["address", "graph", "address"]);
     }
 
-    /// A profile's control plane is shown under the servers with its sign-in, and lists no
+    /// A control plane Studio holds is shown under the servers with its sign-in, and lists no
     /// clusters, nor sends anything, before a sign-in is held (spec 021).
     #[gpui::test]
     fn a_control_plane_without_a_sign_in_offers_one(cx: &mut TestAppContext) {
         let (modal, cx) = dialog(vec![server(&["knowledge"], cx)], cx);
-        let plane = cx.new(|cx| {
-            let mut plane = ControlPlane::new("https://control.test".into(), None, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
-            plane
-        });
+        let plane = cx.new(|cx| ControlPlane::new("https://control.test".into(), None, cx));
         modal.update(cx, |modal, cx| {
             modal.follow_planes(vec![plane.clone()], Vec::new(), cx)
         });
@@ -3401,11 +3845,7 @@ mod tests {
     fn the_keyboard_reaches_a_control_plane(cx: &mut TestAppContext) {
         let alpha = server(&["one"], cx);
         let (modal, cx) = dialog(vec![alpha.clone()], cx);
-        let plane = cx.new(|cx| {
-            let mut plane = ControlPlane::new("https://control.test".into(), None, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
-            plane
-        });
+        let plane = cx.new(|cx| ControlPlane::new("https://control.test".into(), None, cx));
         modal.update(cx, |modal, cx| {
             modal.follow_planes(vec![plane.clone()], Vec::new(), cx)
         });
@@ -3491,8 +3931,12 @@ mod tests {
         vec![ManagedTarget {
             name: target.into(),
             profile: "work".into(),
-            cluster_id: "01C".into(),
-            cluster_incarnation: "01I".into(),
+            cluster: graph_store::ClusterIdentity {
+                route: "https://control.test".into(),
+                organization: "org_1".into(),
+                cluster_id: "01C".into(),
+                incarnation: "01I".into(),
+            },
             endpoint: None,
             default_graph: None,
         }]
@@ -3535,61 +3979,6 @@ mod tests {
         );
     }
 
-    /// ↵ on a cluster a CLI target names chooses that target's server, and the pane shows its
-    /// graphs again.
-    #[gpui::test]
-    fn a_cluster_a_target_names_chooses_its_server(cx: &mut TestAppContext) {
-        let from_plane = server(&["one"], cx);
-        let environment = server(&["local"], cx);
-        let cli_target = server(&["two"], cx);
-        // A plane-owned connection may have the same display name and endpoint as the CLI target.
-        from_plane.update(cx, |c, _| {
-            c.server.name = "prod".into();
-            c.server.source = graph_store::ServerSource::ControlPlane;
-        });
-        cli_target.update(cx, |c, _| {
-            c.server.name = "prod".into();
-            c.server.source = graph_store::ServerSource::Cli;
-        });
-        let (modal, cx) = dialog(
-            vec![from_plane, environment.clone(), cli_target.clone()],
-            cx,
-        );
-        // Environment servers are still opened through their own row.
-        modal.update_in(cx, |modal, window, cx| {
-            modal.move_to(Place::Server(environment.entity_id()), window, cx);
-        });
-        assert_eq!(
-            modal.read_with(cx, |modal, _| modal.selected.clone()),
-            Some(environment)
-        );
-        let target = "prod".to_owned();
-        let plane = signed_in_plane(cx);
-        modal.update(cx, |modal, cx| {
-            modal.follow_planes(vec![plane.clone()], managed(&target), cx)
-        });
-        let acme = Place::Cluster(plane.entity_id(), "org_1".into(), "01C".into());
-        modal.update_in(cx, |modal, window, cx| {
-            modal.move_to(
-                Place::Organization(plane.entity_id(), "org_1".into()),
-                window,
-                cx,
-            );
-            modal.move_to(acme, window, cx);
-        });
-        cx.dispatch_action(menu::Confirm);
-        cx.run_until_parked();
-        let (selected, shown) = modal.read_with(cx, |modal, _| {
-            (modal.selected.clone(), modal.plane_shown.clone())
-        });
-        assert_eq!(
-            selected.map(|c| c.entity_id()),
-            Some(cli_target.entity_id())
-        );
-        assert_eq!(shown, None);
-        assert!(cx.debug_bounds("open-graph").is_some());
-    }
-
     /// A server with more graphs than the dialog holds scrolls them within it: the id field and
     /// Open stay in the dialog, and the row the keyboard moves to is scrolled into view.
     #[gpui::test]
@@ -3610,23 +3999,7 @@ mod tests {
         assert!(scrolled < px(0.), "{scrolled:?}");
     }
 
-    /// Where the CLI gives Studio a token (Unix), Add server's token field is a field like the
-    /// others, in Tab's way.
-    #[gpui::test]
-    fn the_new_servers_token_field_takes_a_token_where_the_cli_exports_one(
-        cx: &mut TestAppContext,
-    ) {
-        let (modal, cx) = dialog_on(Vec::new(), Platform::Unix, cx);
-        assert_eq!(modal.read_with(cx, |modal, _| modal.token_refusal()), None);
-        assert_eq!(
-            add_tab_order(&modal, cx),
-            ["address", "name", "token", "graph", "address"]
-        );
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("new-token-disabled").is_none());
-    }
-
-    /// Omnigraph Cloud's plane, as the `omnigraph_cloud` setting makes it, signed out.
+    /// Omnigraph Cloud's plane, as the `default_control_plane` setting makes it, signed out.
     fn cloud_plane(cx: &mut VisualTestContext) -> Entity<ControlPlane> {
         cx.new(|cx| {
             let mut plane = ControlPlane::new(studio_settings::OMNIGRAPH_CLOUD.into(), None, cx);
@@ -3757,8 +4130,8 @@ mod tests {
         assert!(!words(&elsewhere, cx).1.contains("waitlist"));
     }
 
-    /// An organization with no clusters says how one is made, with the CLI command that makes it
-    /// in the organization's profile; a member of an organization sees no waitlist.
+    /// An organization with no clusters says how one is made, with the CLI command that makes it;
+    /// a member of an organization sees no waitlist.
     #[gpui::test]
     fn no_clusters_gives_the_command_that_makes_one(cx: &mut TestAppContext) {
         let (modal, cx) = dialog(Vec::new(), cx);
@@ -3772,7 +4145,6 @@ mod tests {
         let plane = cx.new(|cx| {
             let mut plane = ControlPlane::new(studio_settings::OMNIGRAPH_CLOUD.into(), None, cx);
             plane.set_default_for_test(true, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
             plane.signed_in_for_test(
                 vec![control_client::OrganizationSummary {
                     organization_id: "org_1".into(),
@@ -3802,14 +4174,10 @@ mod tests {
         );
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("omnigraph cluster create <NAME> --profile work".to_owned())
+            Some("omnigraph cluster create <NAME> --profile <PROFILE>".to_owned())
         );
         assert!(cx.debug_bounds("waitlist-sign-in").is_none());
         assert!(cx.debug_bounds("waitlist-no-organizations").is_none());
-        assert_eq!(
-            organizations::create_command(None),
-            "omnigraph cluster create <NAME> --profile <PROFILE>"
-        );
 
         // Get started, with that sign-in held, offers no waitlist either.
         modal.update_in(cx, |modal, window, cx| {
@@ -3843,12 +4211,8 @@ mod tests {
     #[gpui::test]
     fn cloud_off_links_to_its_setting_and_offers_no_waitlist(cx: &mut TestAppContext) {
         let (modal, cx) = dialog(Vec::new(), cx);
-        // A plane a CLI profile names stays, and is not taken for Omnigraph Cloud.
-        let elsewhere = cx.new(|cx| {
-            let mut plane = ControlPlane::new("https://control.test".into(), None, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
-            plane
-        });
+        // Another control plane Studio holds stays, and is not taken for Omnigraph Cloud.
+        let elsewhere = cx.new(|cx| ControlPlane::new("https://control.test".into(), None, cx));
         modal.update(cx, |modal, cx| {
             modal.follow_planes(vec![elsewhere.clone()], Vec::new(), cx)
         });
@@ -3879,16 +4243,12 @@ mod tests {
         assert!(cx.opened_url().is_none(), "nothing opened in the browser");
     }
 
-    /// A control plane only a CLI profile names is not Omnigraph Cloud: its pane offers no
+    /// Another control plane Studio holds is not Omnigraph Cloud: its pane offers no
     /// waitlist, signed out or in no organization.
     #[gpui::test]
     fn another_control_plane_offers_no_waitlist(cx: &mut TestAppContext) {
         let (modal, cx) = dialog(vec![server(&["knowledge"], cx)], cx);
-        let plane = cx.new(|cx| {
-            let mut plane = ControlPlane::new("https://control.test".into(), None, cx);
-            plane.profiles = vec![("work".into(), Some("org_1".into()))];
-            plane
-        });
+        let plane = cx.new(|cx| ControlPlane::new("https://control.test".into(), None, cx));
         modal.update(cx, |modal, cx| {
             modal.follow_planes(vec![plane.clone()], Vec::new(), cx)
         });

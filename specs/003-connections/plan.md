@@ -8,6 +8,11 @@ bounded reads; and replacing a refused token (validation log). A managed cluster
 the CLI's login, an interim since 2026-10-25; OIDC servers, and managed clusters without the
 CLI, wait for Studio's own sign-in (Deferred; spec 016).
 
+Superseded in part by [spec 053](../053-graph-list/plan.md): Studio keeps its own list of graphs
+and reads the operator file with `omnigraph-config`; servers from the CLI's targets, a server
+added through the CLI, tokens from `credentials export` and "Links from the CLI" below no longer
+describe Studio.
+
 ## Problem
 
 Studio has to find Omnigraph servers, authenticate, confirm it speaks the server's contract,

@@ -1286,11 +1286,11 @@ mod tests {
         );
     }
 
-    fn cli_field(view: &SettingsView) -> usize {
+    fn plane_field(view: &SettingsView) -> usize {
         view.text_inputs
             .iter()
-            .position(|input| input.field.path.join(".") == "omnigraph_cli")
-            .expect("the CLI path is a text setting")
+            .position(|input| input.field.path.join(".") == "default_control_plane")
+            .expect("the control plane's address is a text setting")
     }
 
     /// A value drawn again while a field holds typing not yet written (a control pressed
@@ -1306,15 +1306,15 @@ mod tests {
         let (view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
             SettingsView::new(Some(("k".into(), "Graph".into())), crate::tell, window, cx)
         });
-        let index = view.read_with(cx, |view, _| cli_field(view));
+        let index = view.read_with(cx, |view, _| plane_field(view));
         let editor = view.read_with(cx, |view, _| view.text_inputs[index].editor.clone());
         let section = view.read_with(cx, |view, _| view.text_inputs[index].field.section.clone());
-        assert_eq!(section, "Connection");
-        // The Connection section of an active window, where the field is drawn and hears its
-        // focus come and go.
+        assert_eq!(section, CLOUD);
+        // The Omnigraph Cloud section of an active window, where the field is drawn and hears
+        // its focus come and go.
         cx.update(|window, _| window.activate_window());
         view.update(cx, |view, cx| {
-            view.section = Some("Connection");
+            view.section = Some(CLOUD);
             cx.notify();
         });
         cx.run_until_parked();
@@ -1323,12 +1323,12 @@ mod tests {
         // Focused without typing: a change elsewhere shows.
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
         let settings = StudioSettings {
-            omnigraph_cli: Some("/usr/local/bin/omnigraph".into()),
+            default_control_plane: "https://control.example".into(),
             ..StudioSettings::default()
         };
         cx.update(|_, cx| cx.set_global(settings));
         cx.run_until_parked();
-        assert_eq!(text(cx), "/usr/local/bin/omnigraph");
+        assert_eq!(text(cx), "https://control.example");
 
         // Typing; then a control is pressed, which moves the focus and draws the values before
         // the field hears it lost focus.
@@ -1343,11 +1343,11 @@ mod tests {
             view.update(cx, |view, cx| view.show_text_values(window, cx));
             editor.read(cx).text(cx)
         });
-        assert_eq!(kept, "/usr/local/bin/omnigraph2", "the typing stays");
+        assert_eq!(kept, "https://control.example2", "the typing stays");
         // The field then writes; this test's settings refuse every write, so it shows the
         // value they hold.
         cx.run_until_parked();
-        assert_eq!(text(cx), "/usr/local/bin/omnigraph");
+        assert_eq!(text(cx), "https://control.example");
     }
 
     /// A key stored while a test of the key before is out drops that test: its answer, about
@@ -1422,10 +1422,10 @@ mod tests {
             let writes = writes.clone();
             cx.observe_global::<StudioSettings>(move |_| writes.set(writes.get() + 1))
         });
-        let index = view.read_with(cx, |view, _| cli_field(view));
+        let index = view.read_with(cx, |view, _| plane_field(view));
         let editor = view.read_with(cx, |view, _| view.text_inputs[index].editor.clone());
         editor.update_in(cx, |editor, window, cx| {
-            editor.set_text("/opt/omnigraph", window, cx)
+            editor.set_text("https://control.example", window, cx)
         });
         cx.run_until_parked();
         assert_eq!(writes.get(), 0, "typing alone writes nothing");

@@ -22,8 +22,7 @@
     "show_performance": true,
     "auto_update": true
   },
-  "omnigraph_cli": null,
-  "omnigraph_cloud": "https://platform.omnigraph.dev",
+  "default_control_plane": "https://platform.omnigraph.dev",
   "models": {
     "fast": "anthropic/claude-haiku-5.5",
     "filter": "google/gemini-3.8-flash",

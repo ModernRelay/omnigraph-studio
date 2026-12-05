@@ -741,6 +741,63 @@ impl Render for DesignGallery {
             .child(ds::menu_separator(cx))
             .child(ds::MenuRow::new("g-menu-delete").child(text::plain("Delete row")));
 
+        // A graph that cannot be read: spec 053's credential pages, from the one value the
+        // window draws them from.
+        let pages = {
+            use studio_workspace::open_failure::{Holder, OpenFailure, Place, page, specimen};
+            let cloud = Place::Cluster {
+                plane: "Omnigraph Cloud".into(),
+                route: "https://platform.omnigraph.dev".into(),
+                organization: "until-labs".into(),
+                organization_id: "org_01".into(),
+                cluster: "01M5MD5TK0BBQHX7FPTXD8RQX7".into(),
+            };
+            let server = Place::Server {
+                host: "127.0.0.1:8443".into(),
+                url: "http://127.0.0.1:8443".into(),
+            };
+            let cell = |failure: OpenFailure, place: &Place| {
+                div()
+                    .debug_selector(|| "graph-page-specimen".into())
+                    .w(px(size::STATE_DETAIL_WIDTH + 2. * space::XL))
+                    .p(px(space::XL))
+                    .rounded(px(radii(cx).md))
+                    .border_1()
+                    .border_color(surface::rule(cx))
+                    .child(specimen(&page(&failure, "gtm", place), cx))
+            };
+            let row = || h_flex().gap(px(space::XL)).items_start();
+            let hint = || graph_store::server_token::hint("http://127.0.0.1:8443", Some("local"));
+            v_flex()
+                .gap(px(space::XL))
+                .child(
+                    row()
+                        .child(cell(OpenFailure::PlaneSignedOut, &cloud))
+                        .child(cell(
+                            OpenFailure::NoAccess {
+                                holder: Holder::Person {
+                                    name: Some("ada@example.com".into()),
+                                },
+                                principal: None,
+                                readable: vec!["strategy".into(), "notes".into()],
+                            },
+                            &cloud,
+                        )),
+                )
+                .child(
+                    row()
+                        .child(cell(OpenFailure::TokenNeeded { hint: hint() }, &server))
+                        .child(cell(OpenFailure::TokenRefused { hint: hint() }, &server)),
+                )
+                .child(row().child(cell(
+                    OpenFailure::NoAccess {
+                        holder: Holder::Token,
+                        principal: None,
+                        readable: Vec::new(),
+                    },
+                    &server,
+                )))
+        };
         v_flex()
             .id("design-gallery")
             .track_focus(&self.focus_handle)
@@ -748,6 +805,10 @@ impl Render for DesignGallery {
             .overflow_y_scroll()
             .p(px(space::PAGE))
             .gap(px(space::XXXL))
+            .child(section(
+                "A graph that cannot be read · one page per reason",
+                pages,
+            ))
             .child(
                 h_flex()
                     .gap(px(space::XXXL))

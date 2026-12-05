@@ -130,7 +130,7 @@ impl std::fmt::Debug for ControlClient {
 }
 
 impl ControlClient {
-    /// A client for the control plane at `route` (a profile's `owner.route`), sending
+    /// A client for the control plane at `route` (one Studio holds), sending
     /// `access_token`, a control-plane token and never a graph token. The route must be HTTPS,
     /// or HTTP on this machine, with no user, password, query or fragment.
     pub fn new(

@@ -2,6 +2,10 @@
 
 Status: built; not yet checked against the live control plane · 2026-11-10
 
+Superseded in part by [spec 053](../053-graph-list/plan.md): a window saves `{address, branch}`,
+and a graph reopens while it is in the graph list, not by `target`, `url`, `cluster` and
+`plane_owned`.
+
 Amends [the plan](plan.md): Listing clusters, Omnigraph Cloud by default ("Without the CLI"),
 and the decision "A cluster without a CLI target opens for this run only".
 

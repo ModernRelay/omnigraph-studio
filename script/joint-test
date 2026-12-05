@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# The joint test of Studio's graph list with the Omnigraph CLI that sends its links (spec 053):
+# builds Studio and an Omnigraph checkout's `omnigraph` and `omnigraph-server`, checks that the CLI
+# speaks `protocols.studio` 2, and runs Studio's joint tests (`crates/studio/src/joint_tests.rs`)
+# with them: the operator file the CLI writes, the links `omnigraph studio` prints, a local server
+# that asks for a token, and the one-time move.
+#
+#   script/joint-test                      # builds the CLI in $OMNIGRAPH_SRC (default ../omnigraph)
+#   OMNIGRAPH_BIN=… OMNIGRAPH_SERVER_BIN=… script/joint-test   # with builds made elsewhere
+#
+# The CLI is built in its own checkout with that repository's settings (`cargo build --locked -p
+# omnigraph-cli -p omnigraph-server`), into $OMNIGRAPH_TARGET_DIR (default its own target/).
+# The server listens on 127.0.0.1:$OMNIGRAPH_JOINT_PORT (default 18797) while its test runs.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SRC=${OMNIGRAPH_SRC:-$ROOT/../omnigraph}
+
+if [[ -z "${OMNIGRAPH_BIN:-}" || -z "${OMNIGRAPH_SERVER_BIN:-}" ]]; then
+  if [[ ! -f "$SRC/Cargo.toml" ]]; then
+    echo "joint-test: no Omnigraph checkout at $SRC; set OMNIGRAPH_SRC, or OMNIGRAPH_BIN and OMNIGRAPH_SERVER_BIN" >&2
+    exit 1
+  fi
+  echo "== Omnigraph at $(git -C "$SRC" rev-parse --short HEAD) ($SRC)"
+  target=${OMNIGRAPH_TARGET_DIR:-$SRC/target}
+  (cd "$SRC" && CARGO_TARGET_DIR=$target cargo build --locked -p omnigraph-cli -p omnigraph-server)
+  OMNIGRAPH_BIN=$target/debug/omnigraph
+  OMNIGRAPH_SERVER_BIN=$target/debug/omnigraph-server
+fi
+
+echo "== the CLI: $OMNIGRAPH_BIN"
+"$OMNIGRAPH_BIN" version --json
+studio=$("$OMNIGRAPH_BIN" version --json | python3 -c 'import json, sys; print(json.load(sys.stdin).get("protocols", {}).get("studio"))')
+if [[ "$studio" != 2 ]]; then
+  echo "joint-test: $OMNIGRAPH_BIN reports protocols.studio $studio; the joint test needs 2, the CLI that sends spec 053's links" >&2
+  exit 1
+fi
+
+echo "== Studio at $(git -C "$ROOT" rev-parse --short HEAD)"
+(cd "$ROOT" && cargo build -p studio)
+
+echo "== the joint tests"
+cd "$ROOT"
+OMNIGRAPH_JOINT_CLI=$OMNIGRAPH_BIN OMNIGRAPH_JOINT_SERVER=$OMNIGRAPH_SERVER_BIN \
+  cargo test -p studio --lib joint_tests -- --test-threads=1 --nocapture

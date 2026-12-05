@@ -1651,6 +1651,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection =
@@ -2048,6 +2049,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection =

@@ -1,4 +1,5 @@
-//! A managed control plane (spec 021): Omnigraph Cloud, or one a CLI profile names. Studio signs
+//! A managed control plane (spec 021): the default one (Omnigraph Cloud), or another Studio
+//! holds (spec 053). Studio signs
 //! in once, as its own OAuth client with the control plane as the resource, and lists every
 //! organization the person is a member of, each with its clusters, while something shows them.
 //!
@@ -22,18 +23,16 @@ use http_client::HttpClient;
 use oauth_client::{Clients, Refusal};
 use serde::{Deserialize, Serialize};
 
-use crate::cli_tokens::TokenSource as _;
 use crate::control_token::PlaneHandle;
 use crate::sign_in::{self, End, Kept, OAuthSource, Service, SignIn, SignInContext};
+use crate::token::TokenSource as _;
 
 /// A managed cluster as its control plane names it: the plane's route, the organization the
-/// cluster is in, and the cluster's id and incarnation. It is what a saved window keeps of a
-/// cluster's server besides its name and address (spec 021, Reopening a cluster), and what an
-/// `omnigraph-studio://open` link from `omnigraph studio` names for a managed target: a CLI
-/// target's name is the CLI's, and a cluster needs none to be opened.
+/// cluster is in, and the cluster's id and incarnation. With a graph id it is a managed graph's
+/// address (spec 053, `graph_list::At::Cluster`), which a window, the graph list and a link name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClusterIdentity {
-    /// The control plane's origin ([`ControlPlane::route`]).
+    /// The control plane's route ([`ControlPlane::route`]), in canonical form.
     pub route: String,
     pub organization: String,
     pub cluster_id: String,
@@ -42,7 +41,7 @@ pub struct ClusterIdentity {
 
 impl ClusterIdentity {
     /// Whether `other` names the same incarnation of the same cluster, in the same organization
-    /// of the same control plane: a route with and without its last `/` is one route.
+    /// of the same control plane, its route compared in canonical form.
     pub fn is(&self, other: &ClusterIdentity) -> bool {
         same_route(&self.route, &other.route)
             && self.organization == other.organization
@@ -51,9 +50,30 @@ impl ClusterIdentity {
     }
 }
 
-/// Whether two control-plane routes are one: a last `/` does not tell them apart.
-pub(crate) fn same_route(a: &str, b: &str) -> bool {
-    a.trim_end_matches('/') == b.trim_end_matches('/')
+/// Whether two control-plane routes are one, compared in canonical form
+/// ([`crate::graph_list::canonical`]): `https://Platform.omnigraph.dev/` is
+/// `https://platform.omnigraph.dev`.
+pub fn same_route(a: &str, b: &str) -> bool {
+    match (
+        crate::graph_list::canonical(a),
+        crate::graph_list::canonical(b),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim_end_matches('/') == b.trim_end_matches('/'),
+    }
+}
+
+/// What Studio calls the control plane at `route`: Omnigraph Cloud for the default one
+/// (`default_control_plane`), else its host.
+pub fn plane_name(route: &str, is_default: bool) -> String {
+    if is_default {
+        "Omnigraph Cloud".to_owned()
+    } else {
+        url::Url::parse(route)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| route.to_owned())
+    }
 }
 
 /// What the control plane last answered for an organization's clusters.
@@ -99,12 +119,12 @@ pub(crate) struct PlaneSignInChanged;
 impl gpui::EventEmitter<PlaneSignInChanged> for ControlPlane {}
 
 pub struct ControlPlane {
-    /// Its origin: `owner.route` as the CLI says it, or the `omnigraph_cloud` setting.
+    /// Its route, in canonical form: the `default_control_plane` setting's, a profile's `api` in
+    /// the operator file, a graph's in the list, or one added by its address (spec 053).
     pub route: String,
-    /// Omnigraph Cloud, offered whether or not a CLI profile names it (`omnigraph_cloud`).
+    /// The default control plane (`default_control_plane`), shown as Omnigraph Cloud at its
+    /// default address.
     is_default: bool,
-    /// The CLI profiles that name it, each with the organization it is in.
-    pub profiles: Vec<(String, Option<String>)>,
     context: Option<SignInContext>,
     service: Option<Service>,
     sign_in: SignIn,
@@ -134,7 +154,6 @@ impl ControlPlane {
             },
             route,
             is_default: false,
-            profiles: Vec::new(),
             context,
             service: None,
             oauth: None,
@@ -172,7 +191,7 @@ impl ControlPlane {
         cx.notify();
     }
 
-    /// Makes it Omnigraph Cloud's plane, or not, as the `omnigraph_cloud` setting would: what a
+    /// Makes it the default control plane, or not, as the `default_control_plane` setting would: what a
     /// view that words Omnigraph Cloud apart from other planes is tested with, without a registry.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_default_for_test(&mut self, is_default: bool, cx: &mut Context<Self>) {
@@ -207,6 +226,11 @@ impl ControlPlane {
         cx.emit(PlaneSignInChanged);
     }
 
+    /// What Studio calls it ([`plane_name`]).
+    pub fn name(&self) -> String {
+        plane_name(&self.route, self.is_default)
+    }
+
     /// Whether it is Omnigraph Cloud's default.
     pub fn is_default(&self) -> bool {
         self.is_default
@@ -217,14 +241,6 @@ impl ControlPlane {
             self.is_default = is_default;
             cx.notify();
         }
-    }
-
-    /// The organization the CLI profile `profile` names here.
-    pub fn organization_of(&self, profile: &str) -> Option<String> {
-        self.profiles
-            .iter()
-            .find(|(name, _)| name == profile)
-            .and_then(|(_, organization)| organization.clone())
     }
 
     /// The keychain item of its sign-in: one per route (spec 021, Signing in).
@@ -243,6 +259,24 @@ impl ControlPlane {
     /// The person's organizations as last read, while something shows them.
     pub fn organizations(&self) -> Option<&Organizations> {
         self.organizations.as_ref()
+    }
+
+    /// What the person calls `organization`: its name, as this control plane last listed it,
+    /// else its id.
+    pub fn organization_name(&self, organization: &str) -> String {
+        match &self.organizations {
+            Some(Organizations::Listed(listed)) => listed
+                .iter()
+                .find(|summary| summary.organization_id == organization)
+                .and_then(|summary| summary.name.clone()),
+            _ => None,
+        }
+        .unwrap_or_else(|| organization.to_owned())
+    }
+
+    /// What the person signed in is called, when the sign-in says ([`OAuthSource::name`]).
+    pub fn account_name(&self) -> Option<String> {
+        self.oauth.as_ref().and_then(OAuthSource::name)
     }
 
     /// An organization's clusters as last read, while something shows them.
@@ -344,7 +378,7 @@ impl ControlPlane {
         }));
     }
 
-    /// Signs in through the person's browser, as they asked (Sign in on the profile's row):
+    /// Signs in through the person's browser, as they asked (Sign in on its row):
     /// reads the control plane's sign-in details first when none are held.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
         if matches!(
@@ -774,6 +808,43 @@ impl ControlPlane {
     }
 }
 
+impl ControlPlane {
+    /// What the person calls `organization`, read from the control plane when its list of the
+    /// person's organizations is not held: a question that names the organization names it as
+    /// the person knows it. `None` without a sign-in held, so nothing is sent; the task answers
+    /// `None` when the control plane gives no name.
+    pub fn read_organization_name(
+        &self,
+        organization: &str,
+        cx: &App,
+    ) -> Option<Task<Option<String>>> {
+        if let Some(Organizations::Listed(listed)) = &self.organizations {
+            let name = listed
+                .iter()
+                .find(|summary| summary.organization_id == organization)
+                .and_then(|summary| summary.name.clone());
+            return Some(Task::ready(name));
+        }
+        let source = self.oauth.clone()?;
+        let http = self.context.as_ref()?.elsewhere.clone();
+        let route = self.route.clone();
+        let organization = organization.to_owned();
+        Some(cx.background_executor().spawn(async move {
+            let listed = with_access(&http, &route, &source, None, |client| async move {
+                client.organizations().await
+            })
+            .await
+            .ok()?;
+            listed
+                .data
+                .organizations
+                .into_iter()
+                .find(|summary| summary.organization_id == organization)
+                .and_then(|summary| summary.name)
+        }))
+    }
+}
+
 /// One request with the sign-in's access token, and one silent refresh after a 401.
 async fn with_access<T, F, Fut>(
     http: &Arc<dyn HttpClient>,
@@ -1134,11 +1205,7 @@ mod tests {
     }
 
     fn plane(context: SignInContext, cx: &mut TestAppContext) -> Entity<ControlPlane> {
-        cx.new(|cx| {
-            let mut plane = ControlPlane::new(ROUTE.into(), Some(context), cx);
-            plane.profiles = vec![("other".into(), Some(OTHER.into()))];
-            plane
-        })
+        cx.new(|cx| ControlPlane::new(ROUTE.into(), Some(context), cx))
     }
 
     /// A plane whose keychain holds a sign-in that `served` honours: launch takes it up.
@@ -1400,25 +1467,8 @@ mod tests {
         });
     }
 
-    /// The CLI's export, as a managed target's login.
-    struct Cli;
-
-    impl crate::cli_tokens::TokenSource for Cli {
-        fn token(
-            &self,
-            _: Arc<AtomicBool>,
-        ) -> futures::future::BoxFuture<
-            'static,
-            Result<crate::cli_tokens::Token, crate::cli_tokens::NoToken>,
-        > {
-            use futures::FutureExt as _;
-            futures::future::ready(Ok(crate::cli_tokens::Token::typed("from-the-cli".into())))
-                .boxed()
-        }
-    }
-
-    /// A target in another organization than the consent's gets its data token there: the
-    /// request names the target's organization.
+    /// A cluster in another organization than the consent's gets its data token there: the
+    /// request names the cluster's organization.
     #[gpui::test]
     fn a_data_token_is_asked_for_in_the_targets_organization(cx: &mut TestAppContext) {
         use crate::control_token::ControlTokenSource;
@@ -1426,10 +1476,9 @@ mod tests {
         let served = Arc::new(Mutex::new(Served::default()));
         let (plane, _) = kept(&served, cx);
         let handle = plane.read_with(cx, |p, _| p.handle()).unwrap();
-        let source = ControlTokenSource::new(
-            Arc::new(Cli),
+        let source = ControlTokenSource::of_plane(
+            OTHER.into(),
             handle.clone(),
-            Some(OTHER.into()),
             "02C".into(),
             "01I".into(),
             "https://beta.graphs.test".into(),
@@ -1444,10 +1493,9 @@ mod tests {
         )));
 
         // A token for another endpoint than the cluster's is dropped.
-        let elsewhere = ControlTokenSource::new(
-            Arc::new(Cli),
+        let elsewhere = ControlTokenSource::of_plane(
+            OTHER.into(),
             handle.clone(),
-            Some(OTHER.into()),
             "02C".into(),
             "01I".into(),
             "https://other.graphs.test".into(),
@@ -1457,7 +1505,6 @@ mod tests {
 
         // A shared endpoint cannot distinguish two clusters that name the same incarnation.
         let other_cluster = ControlTokenSource::of_plane(
-            None,
             OTHER.into(),
             handle.clone(),
             "another".into(),
@@ -1468,10 +1515,9 @@ mod tests {
         assert!(refused.why.contains("different cluster"), "{}", refused.why);
 
         // So is a token for another incarnation: the cluster deleted and made again under its
-        // id is not the one a saved window or a CLI target named. Without the check the
+        // id is not the one a saved window or the graph list named. Without the check the
         // source hands out its token.
         let remade = ControlTokenSource::of_plane(
-            None,
             OTHER.into(),
             handle.clone(),
             "02C".into(),
@@ -1487,12 +1533,13 @@ mod tests {
         let paused = smol::block_on(source.token(Arc::default())).unwrap_err();
         assert!(paused.passing);
 
-        // Signed out, the CLI's export is the source again.
+        // Signed out, the control plane gives no token, and nothing is held back for the
+        // cluster's own sign-in.
         plane.update(cx, |p, cx| p.sign_out(cx));
         cx.run_until_parked();
-        let token = smol::block_on(source.token(Arc::default())).unwrap();
-        assert_eq!(token.into_string(), "from-the-cli");
-        assert!(source.waits_for_server_sign_in());
+        let refused = smol::block_on(source.token(Arc::default())).unwrap_err();
+        assert!(refused.why.contains("Sign in"), "{}", refused.why);
+        assert!(!source.waits_for_server_sign_in());
     }
 
     /// The data connection and any link response it may still receive belong to the same

@@ -96,8 +96,8 @@ pub(crate) fn url(surface: Surface) -> String {
 }
 
 /// Whether `plane` offers the waitlist, the one rule every place follows: it is Omnigraph Cloud
-/// (the plane at the `omnigraph_cloud` address) at Omnigraph Cloud's own address, not another
-/// control plane the setting or a CLI profile names, and the person holds no sign-in there that
+/// (the plane at the `default_control_plane` address) at Omnigraph Cloud's own address, not
+/// another control plane Studio holds, and the person holds no sign-in there that
 /// is a member of an organization. A plane signed in to whose organizations are not read yet
 /// offers none, so the link never comes and goes while they are read.
 pub(crate) fn offered(plane: &ControlPlane) -> bool {
@@ -256,7 +256,7 @@ mod tests {
 
     /// Omnigraph Cloud offers the waitlist while signed out, and while signed in to no
     /// organization; not once signed in to one, nor while its organizations are read; never on
-    /// another address, or on a plane only a CLI profile names.
+    /// another address, or on another control plane Studio holds.
     #[gpui::test]
     fn the_waitlist_is_offered_only_where_it_answers(cx: &mut TestAppContext) {
         let cloud = plane(studio_settings::OMNIGRAPH_CLOUD, true, cx);
@@ -293,10 +293,10 @@ mod tests {
             !elsewhere.read_with(cx, |p, _| offered(p)),
             "the setting at another address"
         );
-        let profile = plane(studio_settings::OMNIGRAPH_CLOUD, false, cx);
+        let held = plane(studio_settings::OMNIGRAPH_CLOUD, false, cx);
         assert!(
-            !profile.read_with(cx, |p, _| offered(p)),
-            "a plane a CLI profile names"
+            !held.read_with(cx, |p, _| offered(p)),
+            "a plane held for another reason, not the default"
         );
     }
 }

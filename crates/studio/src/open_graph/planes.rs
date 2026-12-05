@@ -1,11 +1,11 @@
-//! The control planes in the Open dialog (spec 021): Omnigraph Cloud, and any other a CLI
-//! profile names. The dialog's sidebar lists their organizations by name under their plane, and
-//! its pane shows the one chosen with its clusters as the control plane answered them. Studio
-//! keeps no list of its own: the answers are let go when the dialog closes. What a plane and a
+//! The control planes in the Open dialog (spec 021, spec 053): the ones Studio holds, Omnigraph
+//! Cloud among them. A plane signed out shows its sign-in; signed in, the sidebar lists the
+//! person's organizations by name under it, and its pane shows the one chosen with its clusters
+//! as the control plane answered them. The answers are let go when the dialog closes. What a plane and a
 //! cluster say is in `organizations`, which the Cloud settings pages show too.
 
 use gpui::{AnyElement, Context, Entity, EntityId};
-use graph_store::cli_config::ManagedTarget;
+use graph_store::operator_file::ManagedTarget;
 use graph_store::sign_in::SignIn;
 use graph_store::{ControlPlane, Listing, Organizations};
 use studio_ui::ds::Tipped as _;
@@ -15,8 +15,8 @@ use ui::prelude::*;
 use super::{OpenGraphModal, Place, pane_head, pane_label};
 use crate::organizations::{
     NO_CLUSTERS, add_command, cluster_row, create_command, failure, is_purged, missing_targets,
-    no_organizations, oauth_host, plane_name, plane_words, profile_note, purged_note,
-    signed_out_words, state_color,
+    no_organizations, oauth_host, plane_name, plane_words, purged_note, signed_out_words,
+    state_color,
 };
 
 /// The places the keyboard reaches in the sidebar's control planes, in order: each plane's
@@ -41,7 +41,7 @@ pub(super) fn nav_places(planes: &[Entity<ControlPlane>], cx: &App) -> Vec<Place
 }
 
 /// The clusters of `organization` on `plane` the keyboard reaches in its pane: those that open
-/// from the control plane, and those a CLI target names, which choose that server.
+/// from the control plane, an operator file's managed target naming one or not.
 pub(super) fn pane_places(
     plane: &Entity<ControlPlane>,
     organization: &str,
@@ -56,8 +56,7 @@ pub(super) fn pane_places(
             .iter()
             .filter(|cluster| !is_purged(cluster))
             .filter(|cluster| {
-                let row = cluster_row(cluster, managed);
-                row.opens || row.target.is_some()
+                cluster_row(cluster, managed, &plane.read(cx).route, organization).opens
             })
             .map(|cluster| Place::Cluster(id, organization.to_owned(), cluster.cluster_id.clone()))
             .collect(),
@@ -78,13 +77,12 @@ impl OpenGraphModal {
         let mut rows = Vec::new();
         for (index, plane) in self.planes.iter().enumerate() {
             let id = plane.entity_id();
-            let (route, cloud, state, profiles, organizations) = {
+            let (route, cloud, state, organizations) = {
                 let p = plane.read(cx);
                 (
                     p.route.clone(),
                     p.is_default(),
                     p.sign_in_state().clone(),
-                    p.profiles.clone(),
                     p.organizations().cloned(),
                 )
             };
@@ -163,32 +161,9 @@ impl OpenGraphModal {
                     .when_some(count, |row, count| {
                         row.end(ds::sidebar_count(count.to_string()))
                     })
-                    .tip(ds::tooltip(profile_note(&profiles, &org)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.move_to(Place::Organization(id, org.clone()), window, cx)
                     }))
-                    .into_any_element(),
-                );
-            }
-            // A profile in an organization the person is not a member of.
-            for (at, (profile, of)) in profiles.iter().enumerate() {
-                let Some(of) = of else { continue };
-                if list
-                    .iter()
-                    .any(|organization| &organization.organization_id == of)
-                {
-                    continue;
-                }
-                rows.push(
-                    ds::SidebarRow::new(
-                        SharedString::from(format!("plane-{index}-elsewhere-{at}")),
-                        profile.clone(),
-                    )
-                    .icon(IconName::UserGroup)
-                    .muted(true)
-                    .tip(ds::tooltip(format!(
-                        "CLI profile {profile} names {of}, an organization you are not a member of."
-                    )))
                     .into_any_element(),
                 );
             }
@@ -220,7 +195,7 @@ impl OpenGraphModal {
         let managed: &[ManagedTarget] = &self.managed;
         let cursor = self.cursor.as_ref();
         let plane_id = plane.entity_id();
-        let (name, profiles, listing) = {
+        let (name, route, listing) = {
             let p = plane.read(cx);
             let name = match p.organizations() {
                 Some(Organizations::Listed(list)) => list
@@ -230,18 +205,13 @@ impl OpenGraphModal {
                 _ => None,
             }
             .unwrap_or_else(|| organization.to_owned());
-            (name, p.profiles.clone(), p.listing(organization).cloned())
+            (name, p.route.clone(), p.listing(organization).cloned())
         };
-        let named: Vec<String> = profiles
-            .iter()
-            .filter(|(_, of)| of.as_deref() == Some(organization))
-            .map(|(profile, _)| profile.clone())
-            .collect();
         let refresh = plane.clone();
         let sign_out = plane.clone();
         let head = pane_head(
             name.clone(),
-            Some(ds::text::meta(profile_note(&profiles, organization)).into_any_element()),
+            Some(ds::text::meta(organization.to_owned()).into_any_element()),
             vec![
                 ds::button("plane-refresh", "Refresh")
                     .style(ButtonStyle::Subtle)
@@ -271,7 +241,7 @@ impl OpenGraphModal {
                 let clusters = &listed.data.clusters;
                 // A purged cluster is gone for good: counted, not listed.
                 let purged = clusters.iter().filter(|c| is_purged(c)).count();
-                let missing = missing_targets(clusters, managed, &named);
+                let missing = missing_targets(clusters, managed, &route, organization);
                 if clusters.len() == purged && missing.is_empty() {
                     ds::empty_state(IconName::Server, "No clusters")
                         .debug_selector(|| "no-clusters".into())
@@ -288,11 +258,7 @@ impl OpenGraphModal {
                             div()
                                 .debug_selector(|| "create-cluster".into())
                                 .w(px(size::STATE_DETAIL_WIDTH))
-                                .child(ds::command_block(
-                                    "create-cluster",
-                                    create_command(named.first().map(String::as_str)),
-                                    cx,
-                                )),
+                                .child(ds::command_block("create-cluster", create_command(), cx)),
                         )
                         .into_any_element()
                 } else {
@@ -301,7 +267,7 @@ impl OpenGraphModal {
                         if is_purged(cluster) {
                             continue;
                         }
-                        let shown = cluster_row(cluster, managed);
+                        let shown = cluster_row(cluster, managed, &route, organization);
                         let place = Place::Cluster(
                             plane_id,
                             organization.to_owned(),
@@ -321,7 +287,7 @@ impl OpenGraphModal {
                             let plane = plane.clone();
                             let cluster = cluster.clone();
                             let organization = organization.to_owned();
-                            let command = add_command(&cluster, named.first().map(String::as_str));
+                            let command = add_command(&cluster);
                             item = item
                                 .toggle_state(cursor == Some(&place))
                                 .aria_label(format!(
@@ -330,12 +296,6 @@ impl OpenGraphModal {
                                 ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_cluster(&plane, &organization, &cluster, window, cx)
-                                }));
-                        } else if let Some(target) = shown.target.clone() {
-                            item = item
-                                .toggle_state(cursor == Some(&place))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_target(&target, window, cx)
                                 }));
                         }
                         rows.push(if shown.dimmed {
@@ -359,8 +319,10 @@ impl OpenGraphModal {
                                         .gap(px(space::MD))
                                         .child(ds::text::body(target.name.clone()))
                                         .child(
-                                            ds::text::meta(format!("CLI target, not in {name}"))
-                                                .truncate(),
+                                            ds::text::meta(format!(
+                                                "Operator file target, not in {name}"
+                                            ))
+                                            .truncate(),
                                         ),
                                 )
                                 .into_any_element(),
@@ -420,13 +382,12 @@ fn plane_row_label(state: &SignIn, organizations: Option<&Organizations>) -> &'s
 /// A control plane with no organizations listed: its sign-in, as an empty state with the one
 /// action that moves it on.
 fn sign_in_pane(plane: &Entity<ControlPlane>, cx: &App) -> AnyElement {
-    let (route, cloud, state, profiles, organizations) = {
+    let (route, cloud, state, organizations) = {
         let p = plane.read(cx);
         (
             p.route.clone(),
             p.is_default(),
             p.sign_in_state().clone(),
-            p.profiles.clone(),
             p.organizations().cloned(),
         )
     };
@@ -522,25 +483,12 @@ fn sign_in_pane(plane: &Entity<ControlPlane>, cx: &App) -> AnyElement {
         ),
         (SignIn::NotOffered, _) => (format!("{host} offers no sign-in Studio can use."), None),
     };
-    let named = (!profiles.is_empty()).then(|| {
-        let named = profiles
-            .iter()
-            .map(|(profile, _)| profile.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        ds::state_detail(if profiles.len() == 1 {
-            format!("Used by CLI profile {named}")
-        } else {
-            format!("Used by CLI profiles {named}")
-        })
-    });
     ds::empty_state(IconName::Public, plane_name(&route, cloud))
         .child(
             v_flex()
                 .items_center()
                 .gap(px(space::XS))
-                .child(ds::state_detail(detail))
-                .children(named),
+                .child(ds::state_detail(detail)),
         )
         .children(button)
         .into_any_element()

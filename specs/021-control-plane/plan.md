@@ -8,6 +8,11 @@ card; Omnigraph Cloud as a default control plane, which reaches clusters without
 so on Windows · 2026-11-05. A cluster reopened at the next start by the window that had it
 open, and opened from `omnigraph studio`'s link: [the amendment](reopening.md) · 2026-11-10
 
+Superseded in part by [spec 053](../053-graph-list/plan.md): a managed graph is an entry of
+Studio's graph list, under its control plane's route, so "Studio keeps no list" and the
+`open-cluster` link no longer describe Studio; the control planes Studio holds are derived from
+the `default_control_plane` setting, the operator file's profiles, the list and Add by address.
+
 ## Problem
 
 Studio reaches a managed cluster only through the Omnigraph CLI. It knows the clusters the CLI

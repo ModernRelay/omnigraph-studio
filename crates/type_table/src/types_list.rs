@@ -24,6 +24,9 @@ use ui::right_click_menu;
 
 use crate::table::TypeTable;
 
+/// What the Data panel says while the graph's page says why it did not open.
+const UNOPENED: &str = "Types show once the graph opens.";
+
 /// What the rows were made from: the schema's text and the views' ids and names.
 type RowsFor = (Arc<str>, Vec<ViewEntry>);
 
@@ -307,16 +310,13 @@ impl Render for TypesList {
             return v_flex().into_any_element();
         };
         let s = session.read(cx);
-        // The window's tab says where to sign in and offers it; this says why there are no
-        // types, rather than the refused read's 401 and a Try again that would be refused too.
+        // The window's page says why the graph did not open and offers what helps: said once,
+        // there. This repeats neither its words nor the server's, nor offers a Try again a
+        // refusal would refuse too.
         if !matches!(s.schema, Loadable::Loaded(_))
-            && let Some(prompt) = s.connection.read(cx).sign_in_prompt()
+            && studio_workspace::open_failure::open_failure_of(s, cx).is_some()
         {
-            return studio_ui::ds::sidebar_note(format!(
-                "Sign in to {} to see its types.",
-                prompt.server
-            ))
-            .into_any_element();
+            return studio_ui::ds::sidebar_note(UNOPENED).into_any_element();
         }
         let schema = match &s.schema {
             Loadable::Loaded(schema) => schema.clone(),

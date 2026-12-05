@@ -10,12 +10,11 @@
 mod confirm;
 mod item;
 pub mod models;
-mod open_failure;
+pub mod open_failure;
 mod pane;
 mod panels;
 mod persistence;
 mod process_stats;
-mod sign_in_prompt;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -23,10 +22,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Action, AnimationExt as _, AnyView, App, Bounds, ClickEvent, Context, DismissEvent, Div,
-    DragMoveEvent, ElementId, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext,
-    MouseButton, Pixels, Point, Render, ScrollHandle, SharedString, Stateful, Subscription, Task,
-    WeakEntity, Window, WindowControlArea, WindowHandle, deferred, div, point,
+    Action, AnimationExt as _, AnyView, AnyWindowHandle, App, Bounds, ClickEvent, Context,
+    DismissEvent, Div, DragMoveEvent, ElementId, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, KeyContext, MouseButton, Pixels, Point, Render, ScrollHandle, SharedString,
+    Stateful, Subscription, Task, WeakEntity, Window, WindowControlArea, WindowHandle, deferred,
+    div, point,
 };
 use graph_store::{
     AccessAction, AccessScope, ConnectionRegistry, ConnectionState, ControlPlane, GraphSession,
@@ -59,15 +59,14 @@ pub use item::{
     Inspected, InspectedNode, Item, ItemEvent, ItemHandle, ItemStatus, KeyHint, NodeInspector,
     register_node_inspector,
 };
-pub use open_failure::open_failure;
 use pane::{Member, Pane, PaneId, Place, SplitAxis, SplitDirection, Step, Tab};
 pub use panels::PanelPosition;
 use panels::{Dock, PanelEntry};
+pub use persistence::workspace_file;
 pub use persistence::{
     SavedGraph, SavedItem, SavedPane, SavedSession, SavedWindow, SavedWorkspace,
     keep_saved_windows, load_windows, saved_window_bounds,
 };
-pub use sign_in_prompt::sign_in_prompt;
 
 /// A modal: dismissing it emits [`DismissEvent`]. Following Zed's modal layer, the workspace
 /// asks [`ModalView::on_before_dismiss`] before every close.
@@ -361,6 +360,9 @@ struct StatusItem {
 
 pub struct Workspace {
     session: Option<Entity<GraphSession>>,
+    /// The page the shown graph draws while it cannot be read ([`open_failure`]), made for the
+    /// session shown.
+    open_failure: Option<Entity<open_failure::OpenFailureView>>,
     /// The other graphs open in this window, and every open graph's session in the order they
     /// were opened (the switcher's order).
     parked: Vec<ParkedGraph>,
@@ -672,6 +674,7 @@ impl Workspace {
         let performance_subscription =
             cx.observe_global::<StudioSettings>(|this, cx| this.watch_performance(cx));
         let window_slot = persistence::window_opened(window, cx);
+        Workspaces::add(cx.entity().downgrade(), window.window_handle(), cx);
         // A window with a write still running stays open until the write ends; one with unsaved
         // tabs asks first.
         let this = cx.entity().downgrade();
@@ -687,8 +690,8 @@ impl Workspace {
                 this.update(cx, |this, cx| this.save_bounds(cx)).ok();
             }));
         });
-        // So is each notice about the servers: the CLI's targets that cannot be listed or used
-        // (servers read before stand meanwhile), the environment's server not added.
+        // So is each notice about the servers: a graph list this Studio does not read, the
+        // environment's server not added.
         let registry = ConnectionRegistry::try_global(cx);
         let registry_subscription = registry.as_ref().map(|registry| {
             cx.observe(registry, |this, registry, cx| {
@@ -713,9 +716,15 @@ impl Workspace {
             for session in sessions {
                 session.update(cx, |session, cx| session.window_activated(cx));
             }
+            // A token handed to Studio from a terminal meanwhile (`omnigraph-studio token set`)
+            // is taken up as the person comes back.
+            if let Some(registry) = ConnectionRegistry::try_global(cx) {
+                registry.update(cx, |registry, cx| registry.ask_kept_tokens_again(cx));
+            }
         });
         let mut this = Self {
             session: None,
+            open_failure: None,
             parked: Vec::new(),
             graph_order: Vec::new(),
             saved_session: None,
@@ -952,27 +961,18 @@ impl Workspace {
         }
     }
 
-    /// The open graphs as Studio reopens them at its next start: each by its server's name and
-    /// address, and a managed cluster's by what its control plane names it too.
+    /// The open graphs as Studio reopens them at its next start: each by its address and branch.
     pub fn session_snapshot(&self, cx: &App) -> SavedSession {
         let open = self.open_graphs();
         let shown = open.iter().position(|(_, shown)| *shown).unwrap_or(0);
-        let registry = graph_store::ConnectionRegistry::try_global(cx);
         SavedSession {
             graphs: open
                 .iter()
                 .map(|(session, _)| {
                     let session = session.read(cx);
-                    let server = &session.connection.read(cx).server;
                     SavedGraph {
-                        target: server.name.clone(),
-                        url: server.url.clone(),
-                        graph: session.graph_id.clone(),
+                        address: session.address.clone(),
                         branch: session.branch.clone(),
-                        plane_owned: server.source == graph_store::ServerSource::ControlPlane,
-                        cluster: registry.as_ref().and_then(|registry| {
-                            registry.read(cx).cluster_identity(&session.connection, cx)
-                        }),
                     }
                 })
                 .collect(),
@@ -2927,8 +2927,8 @@ impl Workspace {
     ) {
         let notices = registry.read(cx).notices().to_vec();
         for notice in &notices {
-            // A server Studio could not take from the CLI's configuration stops no work: it is
-            // said once and goes by itself, where a refused connection says so in place.
+            // A notice about the servers stops no work: it is said once and goes by itself, where
+            // a refused connection says so in place.
             if !self.server_notices.contains(notice) {
                 self.show_toast(ToastKind::Info, notice.clone(), cx);
             }
@@ -3424,7 +3424,11 @@ impl Workspace {
             })
             .child(self.render_graph_switcher(cx))
             .children(self.render_branch(cx))
-            .children(environment.map(|environment| self.render_environment(environment, cx)))
+            .children(environment.map(|environment| {
+                div()
+                    .debug_selector(|| "top-bar-environment".into())
+                    .child(self.render_environment(environment, cx))
+            }))
             .child(div().flex_1())
             .when(shown, |bar| {
                 bar.child(self.render_panel_buttons(PanelPosition::Bottom, cx))
@@ -3453,11 +3457,20 @@ impl Workspace {
             .children(right)
     }
 
-    /// What the shown graph's server is, by its address; none without a graph.
+    /// What the shown graph's server is, by its address; none without a graph, and none for one
+    /// that has not opened: its page says why, and no mark beside it says where it would write.
     fn server_environment(&self, cx: &App) -> Option<ServerEnvironment> {
-        let session = self.session.as_ref()?;
+        let session = self.shown_opened(cx)?;
         let url = &session.read(cx).connection.read(cx).server.url;
         Some(environment_of(url, cx))
+    }
+
+    /// The shown graph, once it has opened: its schema read. The top bar's branch and
+    /// environment are a graph's that opened; one that did not has no branch to read.
+    fn shown_opened(&self, cx: &App) -> Option<&Entity<GraphSession>> {
+        self.session
+            .as_ref()
+            .filter(|session| matches!(session.read(cx).schema, Loadable::Loaded(_)))
     }
 
     /// The top bar's mark of what the server is, and the menu that says so. One not set reads as
@@ -3919,21 +3932,9 @@ impl Workspace {
                 });
                 let connection = s.connection.read(cx);
                 let ready = connection.state == ConnectionState::Ready;
-                // The server's round trip from the last health check, beside its state.
-                let state = match (&connection.state, connection.latency) {
-                    (ConnectionState::Ready, Some(latency)) => {
-                        format!(
-                            "{} · contract {} · {} · {}",
-                            connection.label(),
-                            graph_client::CONTRACT,
-                            connection.features.standing_text(),
-                            studio_ui::format_elapsed(latency)
-                        )
-                    }
-                    _ => connection.label(),
-                };
+                let (color, state) = graph_state(s, cx);
                 (
-                    connection_color(&connection.state),
+                    color,
                     connection.server.name.clone(),
                     connection.server.url.clone(),
                     state,
@@ -3954,20 +3955,43 @@ impl Workspace {
                 None,
             ),
         };
-        let open = self.open_graphs();
+        // The window's graphs as the graph list has them: what the list does not hold (none,
+        // while a graph open in a window cannot leave it) is not counted, and each is named and
+        // ordered as the list names and orders it.
+        let registry = ConnectionRegistry::try_global(cx);
+        let open: Vec<_> = self
+            .open_graphs()
+            .into_iter()
+            .filter(|(session, _)| {
+                let s = session.read(cx);
+                let environment =
+                    s.connection.read(cx).server.source == graph_store::ServerSource::Environment;
+                environment
+                    || registry
+                        .as_ref()
+                        .is_none_or(|registry| registry.read(cx).lists(&s.address))
+            })
+            .collect();
         let others = open.len().saturating_sub(1);
         let workspace = cx.entity().downgrade();
-        let entries: Vec<(EntityId, String, bool)> = open
+        let mut entries: Vec<((String, String), EntityId, String, bool)> = open
             .iter()
             .map(|(session, shown)| {
                 let s = session.read(cx);
-                let server = s.connection.read(cx).server.name.clone();
+                let place = s.connection.read(cx).server.name.clone();
+                let graph = open_failure::graph_name(s, cx);
                 (
+                    graph_store::graph_list::order_key(&place, &graph),
                     session.entity_id(),
-                    format!("{server} / {}", s.graph_id),
+                    format!("{place} / {graph}"),
                     *shown,
                 )
             })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let entries: Vec<(EntityId, String, bool)> = entries
+            .into_iter()
+            .map(|(_, id, label, shown)| (id, label, shown))
             .collect();
         // The chip says only that the server did not answer; its tooltip says why, and its
         // menu connects again.
@@ -4003,16 +4027,32 @@ impl Workspace {
                 .control_cluster(&connection, cx)
         });
         let trigger = ButtonLike::new("graph-switcher");
+        let cluster_name = server.clone();
+        // Its organization as the person knows it, as the list and the control plane name it.
+        let organization_name = self.session.as_ref().and_then(|session| {
+            let identity = session
+                .read(cx)
+                .connection
+                .read(cx)
+                .server
+                .cluster
+                .clone()?;
+            Some(
+                ConnectionRegistry::try_global(cx)?
+                    .read(cx)
+                    .organization_name(&identity, cx),
+            )
+        });
+        let organization_name = organization_name.unwrap_or_default();
         let trigger = match cluster {
             Some((plane, organization, cluster_id)) => trigger.tip_fn(move |_, cx| {
-                // A card's title truncates to its width: the address is the title, and the
-                // state and actor the line under it.
-                let rest = tooltip
-                    .strip_prefix(&format!("{url} · "))
-                    .unwrap_or(&tooltip)
-                    .to_owned();
-                let content = studio_ui::ds::tooltip(url.clone()).meta(rest);
-                match ControlPlane::card(&plane, organization.clone(), cluster_id.clone(), cx) {
+                // The card leads with what the person calls the cluster: its name and its
+                // organization's, as the control plane gives them; the data address, the
+                // state and the actor are the line under it.
+                let title = format!("{cluster_name} · {organization_name}");
+                let content = studio_ui::ds::tooltip(title).meta(tooltip.clone());
+                match ControlPlane::card(&plane, Some(organization.clone()), cluster_id.clone(), cx)
+                {
                     Some(card) => content
                         .detail(move |cx| {
                             v_flex()
@@ -4577,18 +4617,14 @@ impl Workspace {
             .and_then(|pane| pane.active_item())
             .is_some();
         let active = self.pane(pane_id).and_then(|pane| pane.active_item());
-        // A tab that reads the graph shows the sign-in its server asks for instead of the 401s
-        // its reads would get.
-        let prompt = active
-            .filter(|item| item.reads_graph(cx))
-            .and_then(|_| sign_in_prompt(&self.session.as_ref()?.read(cx).connection, cx));
-        // A graph that would not open says why where the centre would be empty (spec 029); a
-        // tab open there stays, showing what it can.
-        let prompt = prompt.or_else(|| {
-            active
-                .is_none()
-                .then(|| open_failure(self.session.as_ref()?, cx))
-                .flatten()
+        // A graph that cannot be read says why on one page (spec 029, spec 053): a credential it
+        // lacks in place of every tab that reads it, anything else where the centre is empty.
+        let prompt = self.open_failure.clone().filter(|view| {
+            let session = view.read(cx).session().read(cx);
+            match active {
+                Some(item) => item.reads_graph(cx) && open_failure::shows_page(session, true, cx),
+                None => open_failure::shows_page(session, false, cx),
+            }
         });
         let body = match active {
             _ if prompt.is_some() => div()
@@ -4918,7 +4954,7 @@ impl Workspace {
     /// The breadcrumb's last part, after the graph switcher: the branch the window reads and
     /// edits, its menu switching it, and "read only" when the credential may not change it.
     fn render_branch(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let session = self.session.as_ref()?;
+        let session = self.shown_opened(cx)?;
         let s = session.read(cx);
         let branch = s.branch.clone();
         // The access route refused changes on the window's branch: its edits are disabled, so
@@ -4935,6 +4971,7 @@ impl Workspace {
         let session_for_menu = session.clone();
         Some(
             h_flex()
+                .debug_selector(|| "top-bar-branch".into())
                 .gap(px(studio_ui::ds::space::XS))
                 .items_center()
                 .flex_none()
@@ -5477,9 +5514,8 @@ fn address_of(session: &Entity<GraphSession>, cx: &App) -> (String, String) {
     (url, session.graph_id.clone())
 }
 
-/// The key a graph's tabs and drafts are saved under: the graph's one key, its CLI target's
-/// name and address and its id (`GraphSession::overrides_key`), as the saved windows name the
-/// graph and its settings, and saved queries are filed (spec 002).
+/// The key a graph's tabs and drafts are saved under: the graph's one key, its address's
+/// (`GraphSession::overrides_key`), as its settings and saved queries are filed (spec 053).
 fn saved_key_of(session: &Entity<GraphSession>, cx: &App) -> String {
     session.read(cx).overrides_key()
 }
@@ -5558,6 +5594,17 @@ impl Render for Workspace {
         // hover), so the state is compared at most every `SAVE_CHECK`, not on every frame.
         // The connection dot beats while its server is ready and someone can see it; render
         // runs when either changes (a connection's state, the window's activation).
+        // The shown graph's page, made with the window for its token field.
+        let stale = match (&self.session, &self.open_failure) {
+            (Some(session), Some(view)) => view.read(cx).session() != session,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if stale {
+            self.open_failure = self.session.clone().map(|session| {
+                cx.new(|cx| open_failure::OpenFailureView::new(session, window, cx))
+            });
+        }
         let live =
             self.server_ready(cx) && window.is_window_active() && studio_ui::motion::enabled(cx);
         self.count_beats(live, cx);
@@ -6488,11 +6535,96 @@ pub fn property_icon(property: &gq_language::Property) -> IconName {
 
 /// What the connection chip's tooltip says: the server, its state, and the actor the
 /// credential resolves to once the access route has named it.
+/// The shown graph's state, as the graph switcher's dot and tooltip say it: its server's, or,
+/// when the server answered and the graph did not open, that it answered and why the graph did
+/// not open, in the words of the graph's page. A server is never said to be connected as the
+/// state of a graph it refused.
+fn graph_state(s: &GraphSession, cx: &App) -> (Color, String) {
+    let connection = s.connection.read(cx);
+    let failed = open_failure::open_failure_of(s, cx).map(|failure| {
+        open_failure::page(
+            &failure,
+            &open_failure::graph_name(s, cx),
+            &open_failure::place_of(s, cx),
+        )
+        .title
+    });
+    match (&connection.state, connection.latency, failed) {
+        (ConnectionState::Ready, latency, Some(failed)) => (
+            Color::Warning,
+            match latency {
+                Some(latency) => format!(
+                    "The server answered in {} · {failed}",
+                    studio_ui::format_elapsed(latency)
+                ),
+                None => format!("The server answered · {failed}"),
+            },
+        ),
+        // The server's round trip from the last health check, beside its state.
+        (ConnectionState::Ready, Some(latency), None) => (
+            Color::Success,
+            format!(
+                "{} · contract {} · {} · {}",
+                connection.label(),
+                graph_client::CONTRACT,
+                connection.features.standing_text(),
+                studio_ui::format_elapsed(latency)
+            ),
+        ),
+        (state, _, _) => (connection_color(state), connection.label()),
+    }
+}
+
 fn connection_tooltip(url: &str, state: &str, actor: Option<&str>) -> String {
     match actor {
         Some(actor) => format!("{url} · {state} · as {actor} · Switch graph"),
         None => format!("{url} · {state} · Switch graph"),
     }
+}
+
+/// Every workspace alive, each with its window. What asks which window has a graph open reads
+/// the workspaces, never their windows: a window cannot be read while it handles an event, so
+/// asked from a dialog its own window would seem to hold nothing.
+#[derive(Default)]
+struct Workspaces(Vec<(WeakEntity<Workspace>, AnyWindowHandle)>);
+
+impl gpui::Global for Workspaces {}
+
+impl Workspaces {
+    fn add(workspace: WeakEntity<Workspace>, window: AnyWindowHandle, cx: &mut App) {
+        let all = &mut cx.default_global::<Workspaces>().0;
+        all.retain(|(workspace, _)| workspace.upgrade().is_some());
+        all.push((workspace, window));
+    }
+}
+
+/// Every workspace alive and its window, in the order they were made.
+pub fn workspaces(cx: &App) -> Vec<(Entity<Workspace>, AnyWindowHandle)> {
+    cx.try_global::<Workspaces>()
+        .map(|all| {
+            all.0
+                .iter()
+                .filter_map(|(workspace, window)| Some((workspace.upgrade()?, *window)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The window that has the graph at `address` open, and its session there: a graph is open in
+/// one window at a time, since its tabs and drafts are saved by graph.
+pub fn window_with_graph(
+    address: &graph_store::graph_list::Address,
+    cx: &App,
+) -> Option<(AnyWindowHandle, Entity<GraphSession>)> {
+    workspaces(cx).into_iter().find_map(|(workspace, window)| {
+        let session = workspace
+            .read(cx)
+            .open_graphs()
+            .into_iter()
+            .map(|(session, _)| session)
+            .find(|session| session.read(cx).address == *address)?;
+        Some((window, session))
+    })
 }
 
 /// The workspace that owns a window, if any.
@@ -6736,6 +6868,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -6937,8 +7070,8 @@ mod tests {
         }
     }
 
-    /// While the graph's server asks for a sign-in nobody holds, a tab that reads the graph says
-    /// who asks and where, and offers Sign in, in place of its refused reads; a tab that reads
+    /// While the graph's server asks for a sign-in nobody holds, a tab that reads the graph shows
+    /// the graph's page, which says who asks and offers Sign in, in place of its refused reads; a tab that reads
     /// nothing from the server is drawn as it is. Once the server stops asking, the tab is drawn
     /// again: the pane read the connection when it drew, so the connection's change redraws it.
     #[gpui::test]
@@ -6959,6 +7092,7 @@ mod tests {
             name: "until-labs".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -6999,7 +7133,7 @@ mod tests {
             cx.run_until_parked();
         };
         asks(true, cx);
-        assert!(cx.debug_bounds("sign-in-prompt").is_some());
+        assert!(cx.debug_bounds("open-failure").is_some());
         assert!(cx.debug_bounds("graph-probe").is_none());
 
         workspace.update_in(cx, |workspace, window, cx| {
@@ -7007,15 +7141,15 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("local-probe").is_some());
-        assert!(cx.debug_bounds("sign-in-prompt").is_none());
+        assert!(cx.debug_bounds("open-failure").is_none());
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.activate_item(1, window, cx)
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("sign-in-prompt").is_some());
+        assert!(cx.debug_bounds("open-failure").is_some());
         asks(false, cx);
-        assert!(cx.debug_bounds("sign-in-prompt").is_none());
+        assert!(cx.debug_bounds("open-failure").is_none());
         assert!(cx.debug_bounds("graph-probe").is_some());
     }
 
@@ -7071,6 +7205,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -7123,6 +7258,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -7256,6 +7392,13 @@ mod tests {
                             ),
                         )
                     }
+                    _ if path.ends_with("/schema") => (
+                        200,
+                        serde_json::json!({
+                            "schema_source": include_str!("../../../dev/cluster/knowledge.pg")
+                        })
+                        .to_string(),
+                    ),
                     _ => (200, r#"{"branches":["main","fix"]}"#.to_owned()),
                 };
                 Ok(http_client::http::Response::builder()
@@ -7269,6 +7412,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection =
@@ -7298,6 +7442,77 @@ mod tests {
             connection_tooltip("http://studio.test", "ready", actor.as_deref()),
             "http://studio.test · ready · as act-ada · Switch graph"
         );
+    }
+
+    /// A graph that did not open shows no branch and no environment in the top bar, and its
+    /// server, which answered, is not said to be connected: the switcher says the server
+    /// answered and why the graph did not open, as its page does. Once it opens, both show.
+    #[gpui::test]
+    fn a_graph_that_did_not_open_has_no_branch_and_is_not_said_connected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            editor::init(cx);
+        });
+        let server = graph_store::ServerEntry {
+            name: "test".into(),
+            url: "http://studio.test".into(),
+            source: graph_store::ServerSource::Environment,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let http = http_client::FakeHttpClient::with_404_response();
+        let connection =
+            cx.new(|_| graph_store::Connection::new(server, Some("t".into()), http).unwrap());
+        let session = cx
+            .new(|cx| GraphSession::parked(connection.clone(), "notes".into(), "main".into(), cx));
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update(cx, |workspace, cx| {
+            workspace.graph_order.push(session.entity_id());
+            workspace.subscribe_session(session.clone(), cx);
+        });
+        cx.run_until_parked();
+        connection.update(cx, |connection, cx| {
+            connection.state = ConnectionState::Ready;
+            connection.latency = Some(std::time::Duration::from_millis(361));
+            cx.notify();
+        });
+        session.update(cx, |session, cx| {
+            session.schema = Loadable::Failed("forbidden".into());
+            session.schema_failure = Some(graph_store::SchemaFailure::Forbidden);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("open-failure").is_some(),
+            "the page says why"
+        );
+        assert!(cx.debug_bounds("top-bar-branch").is_none());
+        assert!(cx.debug_bounds("top-bar-environment").is_none());
+        let (color, state) = cx.update(|_, cx| graph_state(session.read(cx), cx));
+        assert_eq!(color, Color::Warning);
+        assert_eq!(
+            state,
+            "The server answered in 361 ms · This token doesn't have access to notes"
+        );
+        assert!(!state.contains("Connected"));
+
+        session.update(cx, |session, cx| {
+            session.schema = Loadable::Loaded(std::sync::Arc::new(
+                gq_language::SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg"))
+                    .unwrap(),
+            ));
+            session.schema_failure = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("top-bar-branch").is_some());
+        assert!(cx.debug_bounds("top-bar-environment").is_some());
+        let (color, state) = cx.update(|_, cx| graph_state(session.read(cx), cx));
+        assert_eq!(color, Color::Success);
+        assert!(state.starts_with("Connected"), "{state}");
     }
 
     /// The tab strip and its tabs are the header strip's height, under which every column's
@@ -8305,6 +8520,7 @@ mod tests {
             name: "test".into(),
             url: url.into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
@@ -8499,6 +8715,7 @@ mod tests {
             name: "test".into(),
             url: "http://studio.test".into(),
             source: graph_store::ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         // One server under two names, each its own connection: one the registry replaced,
