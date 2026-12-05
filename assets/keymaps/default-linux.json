@@ -422,25 +422,36 @@
     }
   },
   {
-    "context": "Review && !searching",
+    "context": "Review && !searching && !finishing",
     "bindings": {
       "enter": "studio_review::EditChange",
       "j": "studio_review::NextChange",
       "down": "studio_review::NextChange",
       "k": "studio_review::PreviousChange",
       "up": "studio_review::PreviousChange",
-      "space": "studio_review::ToggleChange"
+      "n": "studio_review::NextOpen",
+      "a": "studio_review::Accept",
+      "x": "studio_review::Reject",
+      "u": "studio_review::ClearDecision",
+      "shift-a": "studio_review::AcceptType",
+      "shift-x": "studio_review::RejectType",
+      "alt-a": "studio_review::AcceptBranch",
+      "alt-x": "studio_review::RejectBranch",
+      "o": "studio_changes::OpenChanged"
     }
   },
   {
     "context": "Review",
     "bindings": {
-      "ctrl-enter": "studio_changes::OpenChanged",
-      "ctrl-y": "studio_review::AcceptAndNext",
-      "alt-ctrl-z": "studio_review::RevertAndNext",
-      "ctrl-shift-enter": "studio_review::Merge",
-      "ctrl-shift-m": "studio_review::Summarize",
-      "ctrl-shift-v": "studio_review::SwitchLayout"
+      "ctrl-enter": "studio_review::Finish",
+      "ctrl-shift-m": "studio_review::Summarize"
+    }
+  },
+  {
+    "context": "Review && finishing",
+    "bindings": {
+      "enter": "studio_review::ConfirmFinish",
+      "escape": "studio_review::CancelFinish"
     }
   },
   {

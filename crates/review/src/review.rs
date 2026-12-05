@@ -1,10 +1,13 @@
-//! Branches, review and merge (spec 008): the branch list, change summary, entity cards by
-//! type, fixes bound to the reviewed head, merge outcomes and conflicts.
+//! Branches, review and merge (spec 008): the branch list, a branch's changes as an outline of
+//! types and entities beside each entity's whole record, decisions on them that undo what was
+//! rejected and merge the rest (spec 054), merge outcomes and conflicts.
 //!
-//! Layer 5 (`docs/architecture.md`). Plan: `specs/008-branches-review-merge/plan.md`.
+//! Layer 5 (`docs/architecture.md`). Plans: `specs/008-branches-review-merge/plan.md`,
+//! `specs/054-review-decisions/plan.md`.
 
 mod branches;
 mod conflicts;
+mod decisions;
 mod edit;
 mod scope_menu;
 mod summary;
