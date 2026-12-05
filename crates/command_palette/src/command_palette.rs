@@ -1168,16 +1168,19 @@ impl CommandPalette {
         let include =
             |candidate: &Candidate| scope.is_none_or(|scope| scope.includes(candidate.group));
         let fixed = &self.candidates[..self.fixed];
-        let by_cluster = self.graphs.as_ref().is_some_and(|graphs| graphs.by_cluster)
-            && self.mode == Mode::Picker(Scope::Graphs);
-        self.matches = if by_cluster {
-            // Clusters keep their control planes' order, each under its organization with its
-            // graphs after it: matched, never ranked.
+        let by_cluster = self.graphs.as_ref().is_some_and(|graphs| graphs.by_cluster);
+        let in_order = self.mode == Mode::Picker(Scope::Graphs) && (by_cluster || query.is_empty());
+        self.matches = if in_order {
+            // The graphs keep the one order of every list of graphs until text is typed, and the
+            // clusters their control planes' order, each under its organization with its graphs
+            // after it: matched, not ranked.
             let pattern = Pattern::new(&normalize_query(&query));
             fixed
                 .iter()
                 .enumerate()
-                .filter(|(_, candidate)| candidate.group == Group::Cluster)
+                .filter(|(_, candidate)| {
+                    include(candidate) && (candidate.group == Group::Cluster) == by_cluster
+                })
                 .filter_map(|(index, candidate)| {
                     let found = pattern.find(&candidate.label)?;
                     Some(Ranked {

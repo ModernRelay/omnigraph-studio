@@ -430,6 +430,12 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
             candidate,
         ));
     }
+    // Every list of graphs takes one order: by place, then by graph (spec 053).
+    out.sort_by_cached_key(|(row, _)| match row {
+        GraphRow::Listed { place, name, .. } => graph_list::order_key(&place_words(place), name),
+        _ => Default::default(),
+    });
+    let listed_rows = out.len();
     let mut offered: Vec<(Entry, String)> = Vec::new();
     let operator = registry.operator();
     for target in operator.servers() {
@@ -502,6 +508,16 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
             },
         ));
     }
+    out[listed_rows..].sort_by_cached_key(|(row, candidate)| match row {
+        GraphRow::Offered { entry, .. } => graph_list::order_key(
+            candidate
+                .label
+                .rsplit_once(" · ")
+                .map_or("", |(_, place)| place),
+            &entry.address.graph,
+        ),
+        _ => Default::default(),
+    });
     let mut any_signed_in = false;
     for plane in &registry.control_planes {
         let p = plane.read(cx);
