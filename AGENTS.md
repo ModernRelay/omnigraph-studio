@@ -28,8 +28,8 @@ intelligence. See `README.md`.
 |---|---|---|
 | Zed crates | tag `v1.27.0` (`c84af5b99cbc`) | `Cargo.toml` `[workspace.dependencies]` |
 | Rust | `1.98.1`, Zed's toolchain at that tag | `rust-toolchain.toml` |
-| Omnigraph HTTP contract | `0.14`, as the `v0.17.1` release documents it (`v0.14.0` is the oldest server, `graph_store::compat::FLOOR`) | `crates/graph_client/openapi/omnigraph-0.17.1.json` |
-| `omnigraph-compiler` | tag `v0.17.1`, the one source of the release Studio reads (`script/check-pins.py`) | `Cargo.toml` |
+| Omnigraph HTTP contract | `0.14`, as the `v0.18.0` release documents it (`v0.14.0` is the oldest server, `graph_store::compat::FLOOR`) | `crates/graph_client/openapi/omnigraph-0.18.0.json` |
+| `omnigraph-compiler` | tag `v0.18.0`, the one source of the release Studio reads (`script/check-pins.py`) | `Cargo.toml` |
 
 Bump Zed only with [the procedure](docs/zed-pin.md). Copy Zed's `[patch.crates-io]` entries
 when you bump: patches do not carry over from a dependency's workspace.
