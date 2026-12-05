@@ -133,8 +133,9 @@ How Studio uses the Omnigraph API, in full (the README has the short form):
   as `snapshot` on every later read. When the branch head moves, the view shows "Newer data ·
   Refresh" and keeps its data until refreshed.
 - **Bound writes.** A cell edit or bulk set is `update T set { p: $new } where @id = $id and
-  p = $old`, so a row changed by someone else is left alone and reported. Row deletes and
-  reverts from a review use `POST /mutate/if-graph-commit` with the commit the view read.
+  p = $old`, so a row changed by someone else is left alone and reported. Row deletes and a
+  review's undo of what was rejected use `POST /mutate/if-graph-commit` with the commit the view
+  read.
 - **Three outcomes, no retries.** A write is committed, refused, or unknown (the response was
   lost). Studio never resends a write; an unknown outcome is settled by reading history, and the
   draft is kept until then.
