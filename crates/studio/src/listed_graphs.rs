@@ -2,26 +2,40 @@
 //! address its source names now. The palette's Graphs scope offers them by an address's key;
 //! Studio runs them here, where its windows and what it saves of a graph are known.
 
-use gpui::{App, Context, Window};
+use gpui::{App, Entity, Window};
 use graph_store::ConnectionRegistry;
 use graph_store::graph_list::Address;
 use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
 use studio_workspace::{ToastKind, Workspace};
 
-/// Registers the actions with every new workspace.
+/// Registers the actions with every new workspace. Each reads every window's workspace, this
+/// one's included, which cannot be read while an action updates it: so a handler only names its
+/// workspace and runs once that update has ended.
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
-        workspace.register_action(|workspace, action: &OpenListedGraph, window, cx| {
-            open_listed(workspace, action, window, cx)
+        workspace.register_action(|_, action: &OpenListedGraph, window, cx| {
+            let (this, action) = (cx.entity(), action.clone());
+            window.defer(cx, move |window, cx| {
+                open_listed(&this, &action, window, cx)
+            });
         });
-        workspace.register_action(|workspace, action: &RemoveListedGraph, _, cx| {
-            remove_listed(workspace, &action.key, cx)
+        workspace.register_action(|_, action: &RemoveListedGraph, window, cx| {
+            let (this, key) = (cx.entity(), action.key.clone());
+            window.defer(cx, move |_, cx| remove_listed(&this, &key, cx));
         });
-        workspace.register_action(|workspace, action: &UpdateListedGraph, _, cx| {
-            update_listed(workspace, &action.key, cx)
+        workspace.register_action(|_, action: &UpdateListedGraph, window, cx| {
+            let (this, key) = (cx.entity(), action.key.clone());
+            window.defer(cx, move |_, cx| update_listed(&this, &key, cx));
         });
     })
     .detach();
+}
+
+/// Shows `message` as an error in `workspace`'s window.
+fn refuse(workspace: &Entity<Workspace>, message: String, cx: &mut App) {
+    workspace.update(cx, |workspace, cx| {
+        workspace.show_toast(ToastKind::Error, message, cx)
+    });
 }
 
 /// The address of the list's graph whose key is `key`.
@@ -34,13 +48,13 @@ fn listed(key: &str, cx: &App) -> Option<Address> {
         .map(|entry| entry.address.clone())
 }
 
-/// Opens the list's graph `action` names: shown where a window has it open, else opened in this
-/// window, or with `new_window` in a window of its own.
+/// Opens the list's graph `action` names: shown where a window has it open, else opened in
+/// `workspace`'s window, or with `new_window` in a window of its own.
 fn open_listed(
-    workspace: &mut Workspace,
+    workspace: &Entity<Workspace>,
     action: &OpenListedGraph,
     window: &mut Window,
-    cx: &mut Context<Workspace>,
+    cx: &mut App,
 ) {
     let Some(address) = listed(&action.key, cx) else {
         return;
@@ -49,19 +63,15 @@ fn open_listed(
     let Some(connection) =
         registry.update(cx, |registry, cx| registry.connection_for(&address, cx))
     else {
-        workspace.show_toast(
-            ToastKind::Error,
-            format!(
-                "Studio cannot reach {}: sign in to its control plane first.",
-                address.graph
-            ),
-            cx,
+        let message = format!(
+            "Studio cannot reach {}: sign in to its control plane first.",
+            address.graph
         );
-        return;
+        return refuse(workspace, message, cx);
     };
     let graph = address.graph.clone();
     let url = connection.read(cx).server.url.clone();
-    let here = workspace.open_session_for(&url, &graph, cx);
+    let here = workspace.read(cx).open_session_for(&url, &graph, cx);
     let elsewhere = here
         .is_none()
         .then(|| crate::window_holding(&connection, &graph, cx))
@@ -71,12 +81,9 @@ fn open_listed(
         .or_else(|| elsewhere.as_ref().map(|(_, session)| session))
         && let Err(message) = crate::check_graph_connection(&connection, session, cx)
     {
-        workspace.show_toast(ToastKind::Error, message, cx);
-        return;
+        return refuse(workspace, message, cx);
     }
-    let this = cx.entity();
-    let new_window = action.new_window;
-    window.defer(cx, move |window, cx| match (here, elsewhere) {
+    match (here, elsewhere) {
         (None, Some((handle, session))) => {
             handle
                 .update(cx, |root, window, cx| {
@@ -89,7 +96,7 @@ fn open_listed(
                 })
                 .ok();
         }
-        (None, None) if new_window => {
+        (None, None) if action.new_window => {
             cx.open_window(crate::window_options(None, cx), move |window, cx| {
                 let workspace = crate::new_workspace(window, cx);
                 crate::show_graph_in(&workspace, connection, graph, None, window, cx);
@@ -97,8 +104,8 @@ fn open_listed(
             })
             .ok();
         }
-        _ => crate::show_graph_in(&this, connection, graph, None, window, cx),
-    });
+        _ => crate::show_graph_in(workspace, connection, graph, None, window, cx),
+    }
 }
 
 /// Why the graph at `address` cannot leave its address now: a window has it open, whose tabs
@@ -110,13 +117,12 @@ fn open_in_a_window(address: &Address, cx: &App) -> Option<String> {
 
 /// Takes the graph at `key` out of the list and deletes what Studio keeps of it here. A graph a
 /// window has open is closed first by the person.
-fn remove_listed(workspace: &mut Workspace, key: &str, cx: &mut Context<Workspace>) {
+fn remove_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
     let Some(address) = listed(key, cx) else {
         return;
     };
     if let Some(message) = open_in_a_window(&address, cx) {
-        workspace.show_toast(ToastKind::Error, message, cx);
-        return;
+        return refuse(workspace, message, cx);
     }
     ConnectionRegistry::global(cx).update(cx, |registry, cx| registry.remove_entry(&address, cx));
     if let Err(error) =
@@ -128,13 +134,12 @@ fn remove_listed(workspace: &mut Workspace, key: &str, cx: &mut Context<Workspac
 
 /// Gives the graph at `key` the address its operator-file target has now; what Studio keeps of
 /// it moves with it. A graph a window has open is closed first by the person.
-fn update_listed(workspace: &mut Workspace, key: &str, cx: &mut Context<Workspace>) {
+fn update_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
     let Some(address) = listed(key, cx) else {
         return;
     };
     if let Some(message) = open_in_a_window(&address, cx) {
-        workspace.show_toast(ToastKind::Error, message, cx);
-        return;
+        return refuse(workspace, message, cx);
     }
     let moved = ConnectionRegistry::global(cx)
         .update(cx, |registry, cx| registry.update_entry(&address, cx));

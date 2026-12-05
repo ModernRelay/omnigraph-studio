@@ -2212,6 +2212,63 @@ mod start_tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
     }
+
+    /// `graph` on `server`, put in the list by hand.
+    fn listed(server: &Entity<Connection>, graph: &str, cx: &mut TestAppContext) -> Address {
+        let registry = cx.update(|cx| ConnectionRegistry::global(cx));
+        registry.update(cx, |registry, cx| {
+            let address = Address::new(server.read(cx).server.at(), graph);
+            let entry = graph_store::graph_list::Entry::new(
+                address.clone(),
+                graph_store::graph_list::Origin::Manual,
+            );
+            registry.add_entry(entry, cx);
+            address
+        })
+    }
+
+    /// The list's actions run from a window, as the palette dispatches them: each reads every
+    /// window's workspace, the one dispatching included, so none may run inside its update.
+    /// Opening a graph no window holds, removing one, and refusing to remove the one shown.
+    #[gpui::test]
+    fn the_lists_actions_run_from_a_window(cx: &mut TestAppContext) {
+        let (registry, servers, _asked) = studio_with_servers(cx);
+        cx.update(listed_graphs::init);
+        let shown = listed(&servers[0], "notes", cx);
+        let other = listed(&servers[1], "people", cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        let open = |address: &Address| studio_actions::workspace::OpenListedGraph {
+            key: address.key(),
+            new_window: false,
+        };
+
+        cx.dispatch_action(open(&shown));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.session().unwrap().read(cx).graph_id, "notes");
+        });
+
+        cx.dispatch_action(studio_actions::workspace::RemoveListedGraph { key: other.key() });
+        cx.run_until_parked();
+        cx.dispatch_action(studio_actions::workspace::RemoveListedGraph { key: shown.key() });
+        cx.run_until_parked();
+        let left: Vec<Address> = registry.read_with(cx, |registry, _| {
+            registry
+                .entries()
+                .iter()
+                .map(|entry| entry.address.clone())
+                .collect()
+        });
+        assert_eq!(
+            left,
+            [shown],
+            "the graph shown stays until its window closes it"
+        );
+    }
 }
 
 #[cfg(test)]
