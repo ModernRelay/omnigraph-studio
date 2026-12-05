@@ -1,7 +1,10 @@
 # 008: Branches, review and merge
 
 Status: built on 0.13 · 2026-10-12 (`crates/review`, shared logic in `graph_store::changes` and
-`graph_store::fixes`, cards in `studio_ui`). Approvals and comments are deferred (below).
+`graph_store::fixes`, cards in `studio_ui`). Approvals and comments are deferred (below). Since
+2026-12-05 the review's layouts (Feed and Split), Mark reviewed and per-change Revert are
+superseded by [spec 054](../054-review-decisions/plan.md): one outline and record, decisions as a
+draft, and one action that undoes what was rejected and merges the rest.
 
 ## Problem
 

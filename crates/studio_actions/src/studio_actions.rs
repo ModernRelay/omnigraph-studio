@@ -1255,24 +1255,37 @@ pub mod review {
     actions!(
         studio_review,
         [
-            /// Go to the next card: a node or relationship that changed.
+            /// Go to the next entity the branch changed.
             NextChange,
-            /// Go to the previous card.
+            /// Go to the previous entity.
             PreviousChange,
-            /// Mark the current card reviewed, every change on it, and go to the next.
-            AcceptAndNext,
-            /// Revert the current change and go to the next.
-            RevertAndNext,
+            /// Go to the next conflict, else the next change not decided.
+            NextOpen,
+            /// Accept the selected entity's changes: they land with the merge.
+            Accept,
+            /// Reject the selected entity's changes: they are undone on the branch before the
+            /// merge.
+            Reject,
+            /// Clear the decisions on the selected entity's changes.
+            ClearDecision,
+            /// Accept every change of the selected entity's type.
+            AcceptType,
+            /// Reject every change of the selected entity's type.
+            RejectType,
+            /// Accept every change on the branch.
+            AcceptBranch,
+            /// Reject every change on the branch.
+            RejectBranch,
+            /// See what the decisions come to, the undo, merge or deletion, before it runs.
+            Finish,
+            /// Run what the summary says.
+            ConfirmFinish,
+            /// Close the summary without running it.
+            CancelFinish,
             /// Edit the current change's node on the reviewed branch.
             EditChange,
-            /// Merge the reviewed branch.
-            Merge,
             /// Summarize the branch's changes with a model, for the reviewer.
             Summarize,
-            /// Unfold the selected change to what it holds, or fold it back to its line.
-            ToggleChange,
-            /// Switch the review between its feed of types and one record at a time.
-            SwitchLayout,
         ]
     );
 }

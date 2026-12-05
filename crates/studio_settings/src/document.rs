@@ -30,7 +30,7 @@ const MOST_PROBLEMS: usize = 100;
 /// Settings Studio once had, by their keys from the document's root, and all that is under them.
 /// A person's file may still name them, and nothing they could do there is worth an error at
 /// every start, so they are not reported. Their text stays, as any other key's.
-const RETIRED: [&[&str]; 7] = [
+const RETIRED: [&[&str]; 8] = [
     &["agent"],
     &["models"],
     &["panels"],
@@ -39,6 +39,8 @@ const RETIRED: [&[&str]; 7] = [
     &["studio", "bottom_dock_layout"],
     // 0.4.5's two telemetry choices (spec 018), which the status bar and Settings wrote here.
     &["studio", "telemetry"],
+    // The review's Feed and Split layouts, one layout since spec 054.
+    &["studio", "review_layout"],
 ];
 
 /// Whether a key that does nothing is, or is under, a setting Studio once had.
