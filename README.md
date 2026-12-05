@@ -60,8 +60,6 @@ The server needs to run Omnigraph 0.14 or later.
 - **Review and merge.** See what a branch adds, changes and removes, revert single changes,
   and merge into main. Conflicts are listed when the server refuses a merge.
 - **Go back in time.** Open any table, query or node as it was at an older commit.
-- **Work with an agent.** Claude or Codex in a side panel. The agent writes only to a branch
-  Studio makes for it, and never sees your token.
 
 ⌘K opens the command palette, ⌘P goes to any type or node, and `?` lists every shortcut.
 
@@ -76,8 +74,7 @@ web view in between. On an M5 Pro a table frame takes about 4.4 ms
 If you use Zed, a lot will feel familiar: `keymap.json` takes Zed's keymap format, and
 `settings.json` reloads when you save it. The query editor links `omnigraph-compiler`, the same
 parser and type checker the server runs, so you get the server's errors before you run
-anything. The agent panel runs Claude or Codex over the Agent Client Protocol, the protocol Zed
-uses for its agents.
+anything.
 
 To build it and run it against a sample graph, see [docs/development.md](docs/development.md).
 

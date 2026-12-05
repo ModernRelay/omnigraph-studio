@@ -13,7 +13,6 @@ on:
       - crates/graph_client/**
       - crates/graph_store/**
       - crates/gq_language/**
-      - crates/agent_panel/**
       - script/dev-server
       - script/fetch-omnigraph
       - Cargo.lock
@@ -53,7 +52,6 @@ jobs:
           key: compat-${{ hashFiles('Cargo.lock') }}
           restore-keys: compat-
       - run: cargo test -p graph_store --test live_compat --no-run
-      - run: cargo test -p agent_panel --lib --no-run
 
   release:
     name: ${{ matrix.tag }}
@@ -66,11 +64,11 @@ jobs:
       matrix:
         include:
           # The floor, every release since, and the managed pin (v0.17.1 also).
-          - { tag: v0.14.0, agent_cli: false }
-          - { tag: v0.15.0, agent_cli: true }
-          - { tag: v0.16.0, agent_cli: true }
-          - { tag: v0.17.0, agent_cli: true }
-          - { tag: v0.17.1, agent_cli: true }
+          - { tag: v0.14.0 }
+          - { tag: v0.15.0 }
+          - { tag: v0.16.0 }
+          - { tag: v0.17.0 }
+          - { tag: v0.17.1 }
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -99,13 +97,6 @@ jobs:
           STUDIO_COMPAT_EXPECT=${{ matrix.tag }}
           STUDIO_COMPAT_EXPECT=${STUDIO_COMPAT_EXPECT#v} \
             cargo test -p graph_store --test live_compat -- --ignored --nocapture
-      # v0.14.0's CLI does not read the version-1 operator configuration Studio writes for the
-      # agent's CLI (found by this job, 2026-12-02), so the agent panel needs 0.15.0 or later.
-      - name: The agent panel's gateway with this release's CLI
-        if: matrix.agent_cli
-        env:
-          OMNIGRAPH_STUDIO_LIVE_CLI: ${{ runner.temp }}/omnigraph/omnigraph
-        run: cargo test -p agent_panel --lib a_live_cli -- --ignored
 
   # A release the rows do not list yet is a finding, and so is a managed pin that has no row.
   newest:
@@ -119,7 +110,7 @@ jobs:
           latest=$(gh release view -R ModernRelay/omnigraph --json tagName -q .tagName)
           echo "newest Omnigraph release: $latest; managed pin (recorded): $MANAGED_PIN"
           for tag in "$latest" "$MANAGED_PIN"; do
-            grep -q "tag: $tag," .github/workflows/compat.yml \
+            grep -q "tag: $tag }" .github/workflows/compat.yml \
               || { echo "::warning::Omnigraph $tag is not a compatibility row"; missing=1; }
           done
           exit "${missing:-0}"

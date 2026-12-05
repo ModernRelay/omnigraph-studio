@@ -12,7 +12,6 @@
       "cmd-k": "studio::ToggleCommandPalette",
       "cmd-p": "studio::GoTo",
       "cmd-,": "studio::OpenSettings",
-      "cmd-alt-,": "studio::OpenAgentSettings",
       "cmd-shift-b": "studio::SwitchBranch",
       "cmd-shift-n": "studio::NewWindow",
       "cmd-[": "studio::GoBack",
@@ -80,11 +79,6 @@
     }
   },
   {
-    "bindings": {
-      "cmd-shift-a": "studio_agent::OpenAgent"
-    }
-  },
-  {
     "context": "BlobView",
     "bindings": {
       "0": "studio_canvas::FitToWindow",
@@ -128,25 +122,6 @@
     "context": "TextEditor > Editor",
     "bindings": {
       "cmd-shift-enter": "studio::ToggleFocusMode"
-    }
-  },
-  {
-    "context": "AgentComposer > Editor",
-    "bindings": {
-      "enter": "studio_agent::Send",
-      "shift-enter": "editor::Newline",
-      "cmd-shift-enter": "studio_agent::SendNow"
-    }
-  },
-  {
-    "context": "AgentPanel",
-    "bindings": {
-      "cmd-n": "studio_agent::NewConversation",
-      "cmd-enter": "studio_agent::Send",
-      "cmd-shift-.": "studio_agent::Stop",
-      "cmd-y": "studio_agent::Allow",
-      "cmd-alt-y": "studio_agent::AllowAlways",
-      "cmd-alt-n": "studio_agent::Reject"
     }
   },
   {
@@ -553,8 +528,7 @@
   {
     "context": "CommandPalette > Editor",
     "bindings": {
-      "cmd-enter": "menu::SecondaryConfirm",
-      "tab": "studio_palette::AskAgent"
+      "cmd-enter": "menu::SecondaryConfirm"
     }
   }
 ]

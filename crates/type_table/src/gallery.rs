@@ -2737,22 +2737,6 @@ impl Item for TypeGallery {
         }
     }
 
-    fn selected_ids(&self, _cx: &App) -> Option<studio_workspace::SelectedIds> {
-        let ids: Vec<String> = if self.picks.is_empty() {
-            self.selected_row_id()
-                .map(str::to_owned)
-                .into_iter()
-                .collect()
-        } else {
-            self.picks.iter().cloned().collect()
-        };
-        (!ids.is_empty()).then(|| studio_workspace::SelectedIds {
-            type_name: Some(self.type_name.clone()),
-            ids,
-            root: None,
-        })
-    }
-
     /// The tile under the cursor's row, with the values the gallery read of it, as the table's
     /// peek shows a row.
     fn inspected(&mut self, cx: &mut Context<Self>) -> Option<Inspected> {

@@ -6,14 +6,6 @@
 use gpui::App;
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let command = args.next();
-    // On Windows the agent starts through this executable, which runs it without Omnigraph's
-    // credentials in its environment (spec 013).
-    if command.as_deref() == Some(std::ffi::OsStr::new(agent_panel::LAUNCH_COMMAND)) {
-        std::process::exit(agent_panel::launch_agent(args));
-    }
-
     studio::logging::init();
     let app = gpui_platform::application().with_assets(studio_theme::Assets);
     // `omnigraph-studio://` links arrive outside the app's context, at a start or later; each

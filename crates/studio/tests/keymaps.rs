@@ -30,7 +30,7 @@ const KEYMAPS: [(&str, &str); 3] = [
 
 /// The actions without a default key, as in Zed: rare, or destructive enough that a key would
 /// be reached by accident. Each is in the command palette, and most in a menu as well.
-const PALETTE_ONLY: [&str; 33] = [
+const PALETTE_ONLY: [&str; 28] = [
     "studio_graph::OpenAsReview",
     "studio_graph::OpenAsHistory",
     "studio_graph::OpenAsTable",
@@ -51,9 +51,6 @@ const PALETTE_ONLY: [&str; 33] = [
     "studio_graph::OpenHistory",
     "studio_graph::CreateBranch",
     "studio_graph::DeleteBranch",
-    "studio_agent::ClearQueue",
-    "studio_agent::Restart",
-    "studio_agent::ShowConversations",
     "studio_ontology::ShowDomains",
     // Rare: a view becomes a stored query once, when it is worth sharing (spec 024).
     "studio_table::CopyAsStoredQuery",
@@ -62,12 +59,8 @@ const PALETTE_ONLY: [&str; 33] = [
     "studio_update::RestartToUpdate",
     "studio_update::DownloadUpdate",
     "studio_update::ViewReleaseNotes",
-    // Rare: the switch is in Settings, and a new token makes every outside agent copy its
-    // command again (spec 032).
-    "studio::ToggleMcpServer",
-    "studio::ReplaceMcpToken",
-    // What a click, a chip's menu or ⌘-click does on a canvas or in a tree, as an action an
-    // agent calls too (spec 032): rare by key, each in the palette.
+    // What a click, a chip's menu or ⌘-click does on a canvas or in a tree, as an action:
+    // rare by key, each in the palette.
     "studio_canvas::ShowHidden",
     "studio_canvas::RerootHere",
 ];

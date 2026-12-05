@@ -782,7 +782,7 @@ impl Item for QueryEditor {
         true
     }
 
-    /// The commit a query tab opened at a commit reads (spec 032).
+    /// The commit a query tab opened at a commit reads.
     fn held_at(&self, _cx: &App) -> Option<String> {
         self.at_commit.clone()
     }
@@ -991,7 +991,7 @@ impl QueryEditor {
         Self::build(number, session, None, None, window, cx)
     }
 
-    /// A query with `text` given by whoever opens it (a remembered tab, a link, the agent):
+    /// A query with `text` given by whoever opens it (a remembered tab, a link):
     /// kept as it is, even empty, never replaced by the example.
     pub fn with_text(
         number: usize,

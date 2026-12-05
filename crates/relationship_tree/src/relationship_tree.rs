@@ -294,27 +294,6 @@ impl Focusable for RelationshipTree {
 impl EventEmitter<ItemEvent> for RelationshipTree {}
 
 impl Item for RelationshipTree {
-    fn outline(&self, cx: &App) -> Option<studio_workspace::ViewOutline> {
-        self.outline_of(cx)
-    }
-
-    fn settling(&self, cx: &App) -> bool {
-        self.settling_now(cx)
-    }
-
-    fn catch_up(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.catch_up_now(cx);
-    }
-
-    fn refuses(
-        &self,
-        action: &dyn gpui::Action,
-        on: Option<&studio_actions::NodeId>,
-        cx: &App,
-    ) -> Option<studio_workspace::Refusal> {
-        self.refusal_of(action, on, cx)
-    }
-
     /// The selected row's node, read as the tree reads: held at its commit, or at the commit
     /// it shows, which may be behind the head ("Newer data").
     fn inspected(&mut self, cx: &mut Context<Self>) -> Option<Inspected> {
@@ -353,23 +332,6 @@ impl Item for RelationshipTree {
 
     fn held_at(&self, _cx: &App) -> Option<String> {
         self.at_commit.clone()
-    }
-
-    /// The selected row's node and the node the tree walks from (spec 032).
-    fn selected_ids(&self, _cx: &App) -> Option<studio_workspace::SelectedIds> {
-        let selected = self.selected_node();
-        let root = match &self.subject {
-            Subject::Node(root) => Some((root.type_name.clone(), root.id.clone())),
-            Subject::Set(_) => None,
-        };
-        if selected.is_none() && root.is_none() {
-            return None;
-        }
-        Some(studio_workspace::SelectedIds {
-            type_name: selected.as_ref().map(|node| node.type_name.clone()),
-            ids: selected.map(|node| node.id).into_iter().collect(),
-            root,
-        })
     }
 
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
@@ -2066,43 +2028,6 @@ mod tests {
         assert_eq!(same, tree.read_with(cx, |tree, _| tree.exploration.clone()));
         let held = cx.update(|cx| Exploration::for_walk(&session, ada, Some("c0".into()), cx));
         assert_ne!(held, same);
-    }
-
-    /// A tree nobody draws (its window is minimized or covered) still answers a reader that
-    /// waits for it: asked to catch up, it makes the rows it left for a draw, and has settled.
-    #[gpui::test]
-    async fn a_tree_not_drawn_catches_up_when_asked(cx: &mut gpui::TestAppContext) {
-        cx.update(studio_theme::init_test);
-        let (session, _served) = followed_session(
-            "node Person {\n  slug: String @key\n  name: String\n}\nedge Knows: Person -> Person\n",
-            |_| serde_json::json!([{ "id": "p1", "label": "Ada", "n": 0 }]),
-            cx,
-        );
-        cx.run_until_parked();
-        let ada = NodeRef::new("Person", "p1");
-        let tree = cx.new(|cx| RelationshipTree::new(session, Subject::Node(ada), None, cx));
-        let before = tree.read_with(cx, |tree, _| tree.entries.clone());
-        cx.run_until_parked();
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(10));
-        cx.run_until_parked();
-        tree.read_with(cx, |tree, cx| {
-            assert!(tree.rebuild_owed, "the answers are owed to the next draw");
-            assert!(tree.settling_now(cx), "so the tree has not settled");
-        });
-        // No draw comes. The reader asks, as often as it looks.
-        for _ in 0..10 {
-            tree.update(cx, |tree, cx| tree.catch_up_now(cx));
-            cx.run_until_parked();
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(40));
-            cx.run_until_parked();
-        }
-        tree.read_with(cx, |tree, cx| {
-            assert!(!tree.rebuild_owed);
-            assert!(!tree.settling_now(cx), "settled without a draw");
-            assert!(!Arc::ptr_eq(&tree.entries, &before), "the rows were made");
-        });
     }
 
     fn person_set(select: Option<&str>) -> ShowSetInTree {

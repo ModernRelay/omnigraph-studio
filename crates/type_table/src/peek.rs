@@ -5438,7 +5438,7 @@ fn editor_inset(window: &Window, cx: &App) -> gpui::Pixels {
     -text.descent(text.resolve_font(&font), size)
 }
 
-/// A text value rendered as markdown as an agent reply is, with headings near the body's size,
+/// A text value rendered as markdown, with headings near the body's size,
 /// at the size of the labels beside it and its soft line breaks kept, so plain lines stay lines
 /// (spec 014).
 fn value_style(window: &Window, cx: &App) -> MarkdownStyle {

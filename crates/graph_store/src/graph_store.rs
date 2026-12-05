@@ -41,8 +41,8 @@ pub use changes::{
     REVIEW_CHANGE_CAP, TypeCounts, contains_merge_of, summary_sentence,
 };
 pub use compat::{
-    AGENT_CLI_FIRST_RELEASE, CLI_FIRST_RELEASE, CLI_PROTOCOLS, FEATURES, FLOOR, Served,
-    ServerFeature, ServerFeatures, TESTED, legacy_capabilities,
+    CLI_FIRST_RELEASE, CLI_PROTOCOLS, FEATURES, FLOOR, Served, ServerFeature, ServerFeatures,
+    TESTED, legacy_capabilities,
 };
 pub use connection::{
     Connection, ConnectionEvent, ConnectionState, ConnectionWatch, GraphListing, HeldRefusal,
@@ -60,23 +60,15 @@ pub use graph_client::api::{AccessAction, EntityKind};
 pub use refusal::CardViolation;
 pub use registry::ConnectionRegistry;
 
-/// The Omnigraph CLI as Studio finds, checks and runs it, for its own servers and tokens
-/// (spec 003) and for the agent's CLI (spec 013): where Studio looks ([`cli::candidates`]),
-/// which program it runs ([`cli::probe`]), how it runs one, one sequence at a time
-/// ([`cli::take_turn`], [`cli::run`]), and which variables none of them inherits
-/// ([`cli::omnigraph_variables`]).
+/// The Omnigraph CLI as Studio finds, checks and runs it for its servers and tokens
+/// (spec 003): what a window needs of it outside this crate.
 pub mod cli {
-    pub use crate::cli_tokens::{
-        FoundCli, Held, INSTALL, MAX_ANSWER_BYTES, READ_TIMEOUT, Ran, TargetDigests, Unrun,
-        VARIABLE_PREFIX, candidates, configured, installed, omnigraph_variables, probe, run,
-        take_turn,
-    };
+    pub use crate::cli_tokens::{INSTALL, TargetDigests};
 }
 pub use session::{
-    BranchStart, DraftEntry, DraftKey, ExternalWrite, FollowUp, GraphSession, HeadWatch, HeldAs,
-    LastChange, Loadable, MergeEntry, MergeSent, MergeSettled, NAME_LIMIT, OutcomeEntry,
-    OutcomeKind, SchemaFailure, SessionEvent, Wrote, nothing_sent, open_session,
-    open_session_behind,
+    BranchStart, DraftEntry, DraftKey, FollowUp, GraphSession, HeadWatch, HeldAs, LastChange,
+    Loadable, MergeEntry, MergeSent, MergeSettled, NAME_LIMIT, OutcomeEntry, OutcomeKind,
+    SchemaFailure, SessionEvent, Wrote, nothing_sent, open_session, open_session_behind,
 };
 
 /// The user agent of Studio's requests.

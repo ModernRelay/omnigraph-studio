@@ -506,8 +506,8 @@ impl Default for NodeIndexes {
 }
 
 impl NodeIndexes {
-    /// `id`'s name as a held index of `type_name` says it, at any commit: what an agent's
-    /// answer names a page or canvas by before the node itself is read (spec 032). Reads
+    /// `id`'s name as a held index of `type_name` says it, at any commit: what a tab
+    /// names a page or canvas by before the node itself is read. Reads
     /// nothing.
     pub(crate) fn known_label(&self, type_name: &str, id: &str) -> Option<String> {
         self.held

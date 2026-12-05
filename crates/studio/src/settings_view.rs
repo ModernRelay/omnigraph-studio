@@ -234,7 +234,7 @@ impl SettingsView {
         this
     }
 
-    /// Shows one section, clearing a search: what `OpenAgentSettings` opens at.
+    /// Shows one section, clearing a search.
     pub fn show_section(
         &mut self,
         section: &'static str,
@@ -783,48 +783,6 @@ fn fonts_being_read(current: &Value) -> Options {
         .collect()
 }
 
-/// The agent's presets as a segmented choice, with the command it runs underneath.
-fn agent_control(target: &Target, current: Value, cx: &App) -> AnyElement {
-    let command: Vec<String> = serde_json::from_value(current).unwrap_or_default();
-    let mut options: Vec<(&str, Vec<String>)> = vec![("None", Vec::new())];
-    options.extend(
-        agent_panel::PRESETS
-            .iter()
-            .map(|(name, preset)| (*name, preset.iter().map(|s| (*s).to_owned()).collect())),
-    );
-    let known = options.iter().any(|(_, preset)| *preset == command);
-    let mut segments = ds::segmented(cx);
-    for (index, (name, preset)) in options.into_iter().enumerate() {
-        let target = target.clone();
-        let selected = preset == command;
-        segments = segments.child(
-            ds::segment(target.id(&index.to_string()), name, selected, cx)
-                .on_click(move |_, _, cx| target.set(Value::from(preset.clone()), cx)),
-        );
-    }
-    if !known {
-        segments = segments.child(ds::segment(target.id("custom"), "Custom", true, cx));
-    }
-    v_flex()
-        .items_end()
-        .gap(px(space::XS))
-        .child(segments)
-        .when(!command.is_empty(), |control| {
-            control.child(
-                div()
-                    .max_w(px(ds::size::FIELD_WIDE))
-                    .overflow_hidden()
-                    .child(
-                        ds::text::code(command.join(" "), cx)
-                            .color(Color::Muted)
-                            .single_line()
-                            .truncate(),
-                    ),
-            )
-        })
-        .into_any_element()
-}
-
 fn control(
     target: &Target,
     values: &SettingsValues,
@@ -894,7 +852,6 @@ fn control(
             let options = fonts.cloned().unwrap_or_else(|| fonts_being_read(&current));
             dropdown(target, current, options)
         }
-        FieldKind::Custom(kind) if kind == "agent" => agent_control(target, current, cx),
         FieldKind::Custom(_) | FieldKind::Text { .. } => {
             let shown = match &current {
                 Value::Null => "Not set".to_owned(),
@@ -1126,12 +1083,7 @@ impl Render for SettingsView {
                                 control,
                                 reset,
                             );
-                            // The outside-agent switch, when on, shows how to add Studio to
-                            // each agent (spec 032, Outside agents).
-                            let row = match outside_agents(field, values, cx) {
-                                Some(commands) => v_flex().child(row).child(commands),
-                                None => v_flex().child(row),
-                            };
+                            let row = v_flex().child(row);
                             if index + 1 < count {
                                 row.border_b_1().dotted(cx)
                             } else {
@@ -1219,17 +1171,6 @@ impl Render for SettingsView {
                     .child(body),
             )
     }
-}
-
-/// Under the outside-agent switch, while it is on: the address and the commands that add
-/// Studio to an agent ([`crate::ui_tools::outside_agents_row`]).
-fn outside_agents(field: &SettingField, values: &SettingsValues, cx: &App) -> Option<AnyElement> {
-    if field.path.join(".") != "agent.outside_agents"
-        || values.at(&field.path) != &Value::Bool(true)
-    {
-        return None;
-    }
-    Some(crate::ui_tools::outside_agents_row(cx))
 }
 
 /// Whether the scope switch shows: where it changes something, a section with a setting a graph
@@ -1368,7 +1309,7 @@ mod tests {
         let index = view.read_with(cx, |view, _| cli_field(view));
         let editor = view.read_with(cx, |view, _| view.text_inputs[index].editor.clone());
         let section = view.read_with(cx, |view, _| view.text_inputs[index].field.section.clone());
-        assert_eq!(section, "Connection", "one CLI, for Studio and the agent");
+        assert_eq!(section, "Connection");
         // The Connection section of an active window, where the field is drawn and hears its
         // focus come and go.
         cx.update(|window, _| window.activate_window());

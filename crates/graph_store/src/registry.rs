@@ -568,7 +568,7 @@ impl ConnectionRegistry {
     }
 
     /// Takes the CLI the settings name (`omnigraph_cli`) as the one Studio looks for first, for
-    /// its servers and for the agent ([`cli_tokens::candidates`]), now and whenever the
+    /// its servers ([`cli_tokens::candidates`]), now and whenever the
     /// settings change. A change moves the places Studio looks, which the next check of the
     /// CLI's files sees: it lists the targets with that CLI and asks every token again.
     fn follow_cli_setting(&mut self, cx: &mut Context<Self>) {
@@ -3162,7 +3162,7 @@ mod tests {
     }
 
     /// The CLI the settings name (`omnigraph_cli`) is where Studio looks first, its `~` taken
-    /// as the home folder, for its servers and for the agent alike (`cli_tokens::candidates`).
+    /// as the home folder, for its servers (`cli_tokens::candidates`).
     /// Naming another lists the targets again at the next check; an empty setting names none.
     #[gpui::test]
     async fn the_cli_setting_is_where_studio_looks_first(cx: &mut TestAppContext) {

@@ -234,7 +234,7 @@ impl Challenge {
 }
 
 /// What a 401 says of the token its request carried, judged from its `Bearer` challenge and
-/// whether the request carried one ([`Self::judge`]). A read's, a write's, the agent's and a
+/// whether the request carried one ([`Self::judge`]). A read's, a write's and a
 /// probe's 401 are judged, and said, alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unauthorized {
@@ -532,8 +532,7 @@ fn check_root(url: &Url) -> Result<(), String> {
 }
 
 /// A path segment with its `%XX` escapes read, as the server reads a graph id from it: the
-/// client escapes each segment it sends, and a forwarded request names its graph as its sender
-/// wrote it, escaped or not. A `%` not followed by two hex digits stays as it is.
+/// client escapes each segment it sends. A `%` not followed by two hex digits stays as it is.
 fn decode_segment(segment: &str) -> String {
     let bytes = segment.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -651,7 +650,7 @@ struct HeldToken {
 pub struct GraphClient {
     base: Url,
     /// Shared by every clone, as the connection's one token: a token replaced after the server
-    /// refused the old one reaches every holder, a running agent's gateway among them.
+    /// refused the old one reaches every holder.
     token: Arc<std::sync::RwLock<HeldToken>>,
     /// The holder told when a request finds the token held ended, once one listens
     /// ([`Self::token_ended`]). Shared by every clone.
@@ -699,27 +698,6 @@ impl std::fmt::Debug for GraphClient {
     }
 }
 
-/// A request for [`GraphClient::forward`]. The caller drops the incoming request's own
-/// `authorization`, contract and hop-by-hop headers; this client adds its own.
-pub struct ForwardRequest {
-    pub method: Method,
-    pub path_and_query: String,
-    pub headers: Vec<(String, String)>,
-    pub body: AsyncBody,
-}
-
-/// What [`GraphClient::forward`] got back, with the body still streaming.
-pub struct ForwardResponse {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub body: AsyncBody,
-    /// The token the request carried was replaced before its answer came: a 401 says nothing of
-    /// the one held now.
-    pub token_replaced: bool,
-    /// What a 401 says of the token the request carried; `None` for any other status.
-    pub unauthorized: Option<Unauthorized>,
-}
-
 impl GraphClient {
     /// `base` is the server root, for example `http://127.0.0.1:8787`.
     pub fn new(
@@ -757,7 +735,7 @@ impl GraphClient {
     /// The credential generation ([`Self::credential_changes`]) whose refusal the token source
     /// was last asked about: another refusal under it asks nothing more, that one more try
     /// spent, until the server takes a request of a graph's own routes with the token held (a
-    /// read, a write, the agent's), so a token that lapses later is asked about again.
+    /// read or a write), so a token that lapses later is asked about again.
     pub fn refusal_asked(&self) -> Option<u64> {
         *self
             .refusal_asked
@@ -775,8 +753,8 @@ impl GraphClient {
     }
 
     /// The server answered a request to `url` that carried `carried` with `status`, in
-    /// `contract`'s words: a success or a 403 to a graph's own route (a read, a write, the
-    /// agent's) took that token, so when it is the token held, the one more try after a refusal
+    /// `contract`'s words: a success or a 403 to a graph's own route (a read or a write) took
+    /// that token, so when it is the token held, the one more try after a refusal
     /// ends ([`Self::refusal_asked`]). A 404 does not count, as the server checks no token on a
     /// path it does not route; nor do the server-level listing and health: a server that refused
     /// a graph's reads but answered its listing would be asked in a loop.
@@ -1700,66 +1678,6 @@ impl GraphClient {
 
     // ---- public reads ----
 
-    /// Sends a request on as it came (spec 013): the agent's CLI speaks to Studio's gateway,
-    /// which forwards here with this client's token and contract header. Bodies stream both
-    /// ways and there is no total timeout, as the CLI sets none; a write is sent once and never
-    /// retried (constitution III). `path_and_query` is below the server root, without a leading
-    /// slash; a path that would leave the root is refused.
-    pub async fn forward(&self, request: ForwardRequest) -> Result<ForwardResponse, NoAnswer> {
-        let path = request
-            .path_and_query
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("");
-        if request.path_and_query.starts_with('/')
-            || request.path_and_query.contains("://")
-            || path
-                .split('/')
-                .any(|segment| segment == ".." || segment == ".")
-            || path.contains('\\')
-        {
-            return Err(NoAnswer::Unsendable(format!(
-                "refused path {:?}",
-                request.path_and_query
-            )));
-        }
-        let url = self
-            .base
-            .join(&request.path_and_query)
-            .map_err(|error| NoAnswer::Unsendable(error.to_string()))?;
-        // The server receives exactly the path judged here: a join that resolves `%2e%2e`,
-        // drops a tab or encodes a byte would send another.
-        if !url.as_str().starts_with(self.base.as_str())
-            || url.path() != format!("{}{path}", self.base.path())
-        {
-            return Err(NoAnswer::Unsendable(format!(
-                "refused path {:?}",
-                request.path_and_query
-            )));
-        }
-        self.fresh_token().await;
-        let (mut builder, carried) = self.request(request.method, &url, Carry::Token);
-        for (name, value) in &request.headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let request = builder
-            .body(request.body)
-            .map_err(|error| NoAnswer::Unsendable(error.to_string()))?;
-        let response = self.dispatch(&url, request).await?;
-        let contract = response
-            .headers()
-            .get(CONTRACT_HEADER)
-            .and_then(|value: &HeaderValue| value.to_str().ok());
-        self.note_answer(&url, &carried, response.status(), contract);
-        Ok(ForwardResponse {
-            status: response.status(),
-            unauthorized: unauthorized_of(response.status(), response.headers(), carried.is_some()),
-            headers: response.headers().clone(),
-            token_replaced: carried != self.token(),
-            body: response.into_body(),
-        })
-    }
-
     /// `GET /healthz`. Public; used to discover the server's contract, so a success is returned
     /// with whatever contract it names, for the caller to judge.
     pub async fn health(&self) -> Result<ServerHealth, ReadError> {
@@ -2225,7 +2143,7 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
 }
 
 /// What a write's answer says happened (constitution III, spec 003), its success body not yet
-/// read as any type: Studio's own writes and the agent's, forwarded by its gateway, are judged
+/// read as any type: Studio's own writes are judged
 /// alike.
 ///
 /// - 2xx with the contract header: committed, with the body.
@@ -2574,7 +2492,7 @@ mod tests {
         r#"{"branch":"main","query_name":"u","affected_nodes":1,"affected_edges":0,"commit":null}"#;
 
     /// A 403 on a graph's route counts as a refusal of that graph on every clone, read or
-    /// write, from the gateway too, by the id its path names, escaped or not; one on another
+    /// write, by the id its path names, escaped or not; one on another
     /// graph does not count for it. One on the server's own routes (listing and discovering
     /// graphs, which most tokens may not), or one without the contract Studio speaks, does not
     /// count. Neither moves the credential count.
@@ -2599,7 +2517,6 @@ mod tests {
             }),
         )
         .unwrap();
-        let gateway = held.clone();
         block_on(held.graphs()).ok();
         block_on(held.discover_graphs()).ok();
         block_on(held.schema("plain")).ok();
@@ -2624,25 +2541,12 @@ mod tests {
             branch: Some("main".into()),
         };
         block_on(held.mutate("knowledge", &change, None));
-        block_on(gateway.forward(ForwardRequest {
-            method: Method::GET,
-            path_and_query: "graphs/knowledge/branches".into(),
-            headers: Vec::new(),
-            body: AsyncBody::empty(),
-        }))
-        .unwrap();
-        assert_eq!(gateway.refusals("knowledge"), 2, "a write and a forward");
+        block_on(held.schema("knowledge")).ok();
+        assert_eq!(held.refusals("knowledge"), 2, "a write and a read");
         assert_eq!(held.refusals("discovery"), 1, "another graph's refusals");
-        // An id the client escapes, and one a forwarded request escaped otherwise: one graph.
+        // An id the client escapes: one graph.
         block_on(held.schema("a b")).ok();
-        block_on(gateway.forward(ForwardRequest {
-            method: Method::GET,
-            path_and_query: "graphs/a%20b/branches".into(),
-            headers: Vec::new(),
-            body: AsyncBody::empty(),
-        }))
-        .unwrap();
-        assert_eq!(held.refusals("a b"), 2);
+        assert_eq!(held.refusals("a b"), 1);
         assert_eq!(held.refusals("knowledge"), 2);
         assert_eq!(held.credential_changes(), 0);
     }
@@ -2724,7 +2628,7 @@ mod tests {
     /// Every route the client calls is one the contract serves, with that method: each public
     /// call is made once, a conditional write both ways, against a server that records what it
     /// was sent, and each request's path is matched to the contract's paths, a `{…}` standing for
-    /// one segment. The agent's forwarded requests are the CLI's own and not counted here.
+    /// one segment.
     /// Every request carries the token but the public routes', which take none.
     #[test]
     fn every_route_the_client_calls_is_in_the_contract() {
@@ -2926,8 +2830,8 @@ mod tests {
         }
     }
 
-    /// A token replaced on the client reaches every clone, as the one a running agent's gateway
-    /// holds: its next forwarded request and its next read send the new token. Only a token that
+    /// A token replaced on the client reaches every clone, as the one another holder
+    /// keeps: its next read sends the new token. Only a token that
     /// differs from the one held counts as a credential change.
     #[test]
     fn a_replaced_token_reaches_every_clone() {
@@ -2951,20 +2855,13 @@ mod tests {
             }
         });
         let held = client(http);
-        let gateway = held.clone();
+        let other = held.clone();
         assert!(!held.set_token(Some("t".into())), "the token held");
-        assert_eq!(gateway.credential_changes(), 0);
+        assert_eq!(other.credential_changes(), 0);
         assert!(held.set_token(Some("new".into())));
-        assert_eq!(gateway.credential_changes(), 1);
-        block_on(gateway.forward(ForwardRequest {
-            method: Method::GET,
-            path_and_query: "graphs".into(),
-            headers: Vec::new(),
-            body: AsyncBody::empty(),
-        }))
-        .unwrap();
-        block_on(gateway.schema("g")).ok();
-        assert_eq!(*sent.lock().unwrap(), ["Bearer new", "Bearer new"]);
+        assert_eq!(other.credential_changes(), 1);
+        block_on(other.schema("g")).ok();
+        assert_eq!(*sent.lock().unwrap(), ["Bearer new"]);
     }
 
     /// A request that would send a token its lease says has ended waits for the next, telling
@@ -3452,7 +3349,7 @@ mod tests {
         };
         let seen: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
         let held = client(answering("old", seen.clone()));
-        let gateway = held.clone();
+        let other = held.clone();
         let sign_in = held.transport();
         let to_service = || {
             let request = Request::builder()
@@ -3461,22 +3358,22 @@ mod tests {
                 .unwrap();
             block_on(sign_in.send(request)).is_ok()
         };
-        block_on(gateway.schema("g")).ok();
+        block_on(other.schema("g")).ok();
         assert!(to_service());
         let changes = held.credential_changes();
         held.set_http(answering("new", seen.clone()));
-        assert_eq!(gateway.credential_changes(), changes + 1);
-        block_on(gateway.schema("g")).ok();
+        assert_eq!(other.credential_changes(), changes + 1);
+        block_on(other.schema("g")).ok();
         block_on(held.schema("g")).ok();
         assert!(to_service());
         assert_eq!(*seen.lock().unwrap(), ["old", "old", "new", "new", "new"]);
 
         held.retire("the target is gone".into());
-        assert_eq!(gateway.credential_changes(), changes + 2);
-        let refused = block_on(gateway.schema("g")).unwrap_err();
+        assert_eq!(other.credential_changes(), changes + 2);
+        let refused = block_on(other.schema("g")).unwrap_err();
         // A write is not sent either, and says so: nothing was written.
         assert!(matches!(
-            block_on(gateway.mutate("g", &ChangeRequest::default(), None)),
+            block_on(other.mutate("g", &ChangeRequest::default(), None)),
             WriteOutcome::NotSent { reason } if reason == "the target is gone"
         ));
         assert!(
@@ -3492,8 +3389,8 @@ mod tests {
     }
 
     /// The one more try after a refusal ends when the server takes a request of a graph's own
-    /// routes with the token held: a success or a 403, under the contract header, by a read or
-    /// the agent's forward alike. The server-level listing, an answer without the contract
+    /// routes with the token held: a success or a 403, under the contract header, by a read.
+    /// The server-level listing, an answer without the contract
     /// header (from something in between) and a 404 (a path the server may not check the token
     /// on) end nothing.
     #[test]
@@ -3507,25 +3404,22 @@ mod tests {
                 Ok(response.body(AsyncBody::from(r#"{"graphs":[]}"#)).unwrap())
             }))
         };
-        let forwarded = |client: &GraphClient, path: &str| {
+        let taken = |client: &GraphClient, graph: &str| {
             client.note_refusal_asked(Some(7));
-            let request = ForwardRequest {
-                method: Method::GET,
-                path_and_query: path.into(),
-                headers: Vec::new(),
-                body: AsyncBody::empty(),
-            };
-            block_on(client.forward(request)).ok();
+            block_on(client.schema(graph)).ok();
             client.refusal_asked().is_none()
         };
-        assert!(forwarded(&answering(200, true), "graphs/g/schema"));
-        assert!(forwarded(&answering(403, true), "graphs/g/schema"));
-        assert!(!forwarded(&answering(200, true), "graphs"), "the listing");
+        assert!(taken(&answering(200, true), "g"));
+        assert!(taken(&answering(403, true), "g"));
+        let listing = answering(200, true);
+        listing.note_refusal_asked(Some(7));
+        block_on(listing.graphs()).ok();
+        assert!(listing.refusal_asked().is_some(), "the listing");
         assert!(
-            !forwarded(&answering(200, false), "graphs/g/schema"),
+            !taken(&answering(200, false), "g"),
             "without the contract header"
         );
-        assert!(!forwarded(&answering(404, true), "graphs/g/nope"), "a 404");
+        assert!(!taken(&answering(404, true), "g"), "a 404");
         // A success to a token replaced while the request was out took the old token, not the
         // one held.
         let held: Arc<std::sync::OnceLock<GraphClient>> = Arc::default();
@@ -3543,21 +3437,10 @@ mod tests {
             }
         }));
         held.set(replaced.clone()).ok();
-        assert!(
-            !forwarded(&replaced, "graphs/g/schema"),
-            "a token replaced in flight"
-        );
-        // A read, through the same door.
-        let read = answering(200, true);
-        read.note_refusal_asked(Some(7));
-        block_on(read.graphs()).ok();
-        assert!(read.refusal_asked().is_some(), "the listing, read");
-        block_on(read.schema("g")).ok();
-        assert!(read.refusal_asked().is_none(), "a graph's read");
+        assert!(!taken(&replaced, "g"), "a token replaced in flight");
     }
 
-    /// A 401 to a token replaced while the request was out says so, for a write and a forwarded
-    /// request alike: it says nothing of the token held now, which is not asked about.
+    /// A 401 to a token replaced while the request was out says so, for a write: it says nothing of the token held now, which is not asked about.
     #[test]
     fn a_401_to_a_token_replaced_meanwhile_says_so() {
         let held: Arc<std::sync::OnceLock<GraphClient>> = Arc::default();
@@ -3588,18 +3471,10 @@ mod tests {
                 ..
             })
         ));
-        client.set_token(Some("t".into()));
-        let request = ForwardRequest {
-            method: Method::GET,
-            path_and_query: "graphs/g/schema".into(),
-            headers: Vec::new(),
-            body: AsyncBody::empty(),
-        };
-        assert!(block_on(client.forward(request)).is_ok_and(|response| response.token_replaced));
     }
 
     /// A 401 says what became of the token its request carried, from its challenge and whether
-    /// it carried one, alike for a read, a write and a forwarded request: refused
+    /// it carried one, alike for a read and a write: refused
     /// (`invalid_token`), never received (a bare `Bearer` though one was sent: a proxy dropped
     /// it), or none sent. A write's reason says it in Studio's words; any other refusal keeps
     /// the server's. Before, a read's hint said every 401 refused the token, and a write's said
@@ -3634,15 +3509,7 @@ mod tests {
             else {
                 panic!("the write was not refused");
             };
-            let request = ForwardRequest {
-                method: Method::GET,
-                path_and_query: "graphs/g/schema".into(),
-                headers: Vec::new(),
-                body: AsyncBody::empty(),
-            };
-            let forwarded = block_on(client.forward(request)).unwrap().unauthorized;
             assert_eq!(write.unauthorized, read);
-            assert_eq!(forwarded, read);
             let reason = write.reason().to_owned();
             (read, reason)
         };
@@ -3865,95 +3732,6 @@ mod tests {
             sent[2].3,
             serde_json::json!({ "params": { "name": "Ada" }, "branch": "main", "expect_mutation": true })
         );
-    }
-
-    /// The gateway's forward goes to the same root with Studio's token and contract, keeps the
-    /// caller's other headers and body, streams the answer back, and never leaves the root.
-    #[test]
-    fn a_forward_carries_studios_credentials_and_stays_under_the_root() {
-        type Sent = (String, String, Vec<(String, String)>, String);
-        let seen: Arc<std::sync::Mutex<Vec<Sent>>> = Arc::default();
-        let log = seen.clone();
-        let http = FakeHttpClient::create(move |request| {
-            let log = log.clone();
-            async move {
-                let uri = request.uri().to_string();
-                let method = request.method().to_string();
-                let headers = request
-                    .headers()
-                    .iter()
-                    .filter(|(name, _)| {
-                        matches!(
-                            name.as_str(),
-                            "authorization" | "omnigraph-http-api" | "content-type"
-                        )
-                    })
-                    .map(|(name, value)| {
-                        (name.to_string(), value.to_str().unwrap_or("").to_owned())
-                    })
-                    .collect();
-                let mut body = String::new();
-                request.into_body().read_to_string(&mut body).await.unwrap();
-                log.lock().unwrap().push((method, uri, headers, body));
-                Ok(Response::builder()
-                    .status(201)
-                    .header(CONTRACT_HEADER, CONTRACT)
-                    .body(AsyncBody::from("{\"ok\":true}"))
-                    .unwrap())
-            }
-        });
-        let client =
-            GraphClient::new("http://127.0.0.1:8787/prefix", Some("t".into()), http).unwrap();
-        let mut response = block_on(client.forward(ForwardRequest {
-            method: Method::POST,
-            path_and_query: "graphs/g/load/ndjson?branch=agent%2Fx&mode=append".into(),
-            headers: vec![("content-type".into(), "application/x-ndjson".into())],
-            body: AsyncBody::from_reader(futures::io::Cursor::new(b"{}\n".to_vec())),
-        }))
-        .unwrap();
-        assert_eq!(response.status, StatusCode::CREATED);
-        let mut body = String::new();
-        block_on(response.body.read_to_string(&mut body)).unwrap();
-        assert_eq!(body, "{\"ok\":true}");
-        let (method, uri, mut headers, sent) = seen.lock().unwrap().remove(0);
-        headers.sort();
-        assert_eq!(method, "POST");
-        assert_eq!(
-            uri,
-            "http://127.0.0.1:8787/prefix/graphs/g/load/ndjson?branch=agent%2Fx&mode=append"
-        );
-        assert_eq!(
-            headers,
-            vec![
-                ("authorization".into(), "Bearer t".into()),
-                ("content-type".into(), "application/x-ndjson".into()),
-                ("omnigraph-http-api".into(), CONTRACT.into()),
-            ]
-        );
-        assert_eq!(sent, "{}\n");
-
-        for path in [
-            "/graphs/g/query",
-            "../graphs/g/query",
-            "graphs/../../etc",
-            "graphs/%2e%2e/query",
-            "graphs/g/%2E./query",
-            "graphs/g\t/query",
-            "http://elsewhere/graphs",
-            "graphs\\g",
-        ] {
-            let refused = block_on(client.forward(ForwardRequest {
-                method: Method::GET,
-                path_and_query: path.into(),
-                headers: Vec::new(),
-                body: AsyncBody::empty(),
-            }));
-            assert!(
-                matches!(refused, Err(NoAnswer::Unsendable(_))),
-                "{path} was sent"
-            );
-        }
-        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

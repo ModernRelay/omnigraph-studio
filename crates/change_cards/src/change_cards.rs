@@ -379,7 +379,7 @@ pub enum CommitCounts {
 }
 
 impl CommitCounts {
-    /// The words a commit's counts read as in a tooltip or for an agent.
+    /// The words a commit's counts read as in a tooltip.
     pub fn words(&self) -> String {
         match self {
             CommitCounts::Counted {

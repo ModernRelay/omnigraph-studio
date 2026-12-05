@@ -482,7 +482,7 @@ pub(crate) struct GraphCanvas {
     chips: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// A single-target relationship being followed hop after hop ([`FollowRelationship`]).
     follow: Option<Follow>,
-    /// Nodes hidden from the canvas, with what hangs off them (spec 032, `HideNodes`), until
+    /// Nodes hidden from the canvas, with what hangs off them (`HideNodes`), until
     /// Show hidden.
     hidden: HashSet<NodeRef>,
     /// How many times the canvas was drawn, for the drawing-cost guards (docs/drawing.md).
@@ -545,27 +545,6 @@ impl Item for GraphCanvas {
             Mode::Schema => None,
             Mode::Explore | Mode::Results => Some(ViewKind::Canvas),
         }
-    }
-
-    fn outline(&self, cx: &App) -> Option<studio_workspace::ViewOutline> {
-        self.outline_of(cx)
-    }
-
-    fn settling(&self, cx: &App) -> bool {
-        self.settling_now(cx)
-    }
-
-    fn catch_up(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.catch_up_now(cx);
-    }
-
-    fn refuses(
-        &self,
-        action: &dyn gpui::Action,
-        _on: Option<&studio_actions::NodeId>,
-        cx: &App,
-    ) -> Option<studio_workspace::Refusal> {
-        self.refusal_of(action, cx)
     }
 
     /// The selected chip's node, read as the canvas reads: held at its commit, or at the commit
@@ -646,45 +625,6 @@ impl Item for GraphCanvas {
 
     fn held_at(&self, _cx: &App) -> Option<String> {
         GraphCanvas::held_at(self)
-    }
-
-    /// The marked chips' nodes, or else the selected one, and the node the walk is from (spec
-    /// 032). A schema canvas selects types, not nodes.
-    fn selected_ids(&self, _cx: &App) -> Option<studio_workspace::SelectedIds> {
-        if self.schema_walk.is_some() {
-            return None;
-        }
-        let mut nodes: Vec<&NodeRef> = self
-            .marked
-            .iter()
-            .filter_map(|id| match id {
-                SceneId::Node(node) => Some(node),
-                _ => None,
-            })
-            .collect();
-        nodes.sort_by(|a, b| (&a.type_name, &a.id).cmp(&(&b.type_name, &b.id)));
-        let selected = self.inspected_node();
-        if nodes.is_empty()
-            && let Some(node) = &selected
-        {
-            nodes.push(node);
-        }
-        let root = self
-            .walk
-            .as_ref()
-            .map(|(root, _)| (root.type_name.clone(), root.id.clone()));
-        if nodes.is_empty() && root.is_none() {
-            return None;
-        }
-        let first = nodes.first().map(|node| node.type_name.clone());
-        let shared = nodes
-            .iter()
-            .all(|node| Some(&node.type_name) == first.as_ref());
-        Some(studio_workspace::SelectedIds {
-            type_name: first.filter(|_| shared),
-            ids: nodes.iter().map(|node| node.id.clone()).collect(),
-            root,
-        })
     }
 
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
@@ -4345,49 +4285,6 @@ mod tests {
         cx.dispatch_action(Refresh);
         settle(cx);
         assert!(!exploration.read_with(cx, |exploration, _| exploration.newer_available()));
-    }
-
-    /// A canvas nobody draws (its window is minimized or covered) still answers a reader that
-    /// waits for it: asked to catch up, it lays out what it left for a draw, and has settled.
-    #[gpui::test]
-    async fn a_canvas_not_drawn_catches_up_when_asked(cx: &mut gpui::TestAppContext) {
-        cx.update(studio_theme::init_test);
-        let (session, _served) = graph_store::test_server::followed_session(
-            "node Person {\n  slug: String @key\n  name: String\n}\nedge Knows: Person -> Person\n",
-            |_| serde_json::json!([{ "id": "p1", "label": "Ada", "n": 1 }]),
-            cx,
-        );
-        cx.run_until_parked();
-        let canvas = cx.new(|cx| GraphCanvas::new(session, NodeRef::new("Person", "p1"), None, cx));
-        cx.run_until_parked();
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        cx.run_until_parked();
-        let drawn = canvas.read_with(cx, |canvas, cx| {
-            assert!(
-                canvas.layout_owed,
-                "what was read is owed a layout at the next draw"
-            );
-            assert!(canvas.settling_now(cx), "so the canvas has not settled");
-            canvas.scene.nodes.len()
-        });
-        // No draw comes. The reader asks, as often as it looks.
-        for _ in 0..10 {
-            canvas.update(cx, |canvas, cx| canvas.catch_up_now(cx));
-            cx.run_until_parked();
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(40));
-            cx.run_until_parked();
-        }
-        canvas.read_with(cx, |canvas, cx| {
-            assert!(!canvas.layout_owed);
-            assert!(!canvas.settling_now(cx), "settled without a draw");
-            assert!(
-                canvas.scene.nodes.len() > drawn,
-                "what was read is laid out: {} chips, {drawn} before",
-                canvas.scene.nodes.len()
-            );
-        });
     }
 
     /// A walk's change that leaves its scene as drawn lays out nothing: the chips stay put, and
