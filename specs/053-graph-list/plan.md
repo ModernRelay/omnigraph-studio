@@ -151,7 +151,8 @@ Studio keeps its list in `graphs.json` in its data directory:
   `cluster:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>` or
   `server:<url>/<graph>`. A window saves `{address, branch}`; `target`, `url` and
   `plane_owned` go.
-- **Adding**: from a source in the Open dialog, or by URL and graph id ("Add by address"). The
+- **Adding**: from a source in Open a graph (the palette's Graphs scope), or by an address
+  typed there ("Add by address"). The
   first run adds `server:http://127.0.0.1:8787/<graph>` as a `manual` entry.
 - **Removing** asks: "Remove Knowledge (prod) from your graphs? Its tabs, drafts and 3 saved
   queries on this computer are deleted with it. The graph itself is not touched." · Remove ·
@@ -181,8 +182,8 @@ the list.
 
 | Source | Offers | Read |
 |---|---|---|
-| Operator file | Each `server` target, and each `managed` target with an `endpoint`, read with `omnigraph-config` | When the Open dialog opens and when the file changes |
-| Control planes | For each control plane Studio holds and is signed in to, its ready clusters; picking one lists its graphs from the cluster's server | When the Open dialog opens and on Refresh, 10 s and 2 MiB per control plane (as 021) |
+| Operator file | Each `server` target, and each `managed` target with an `endpoint`, read with `omnigraph-config` | When Open a graph opens and when the file changes |
+| Control planes | For each control plane Studio holds and is signed in to, its ready clusters; picking one lists its graphs from the cluster's server | When Open a graph opens and on Refresh, 10 s and 2 MiB per control plane (as 021) |
 | Link | The graph a link names | When a link arrives (Links, below) |
 
 - A `direct` target is not offered: Studio reaches graphs only over HTTP (I).
@@ -213,6 +214,28 @@ compared with it:
 | The cluster has another incarnation | The 021 amendment's message, with Remove |
 
 Nothing changes until the person chooses. Keep clears the mark until the source changes again.
+
+### Open a graph
+
+Open a graph is the command palette's Graphs scope (⌥⌘O; ⌘2 in an open palette), one picker
+in place of a dialog of its own. Its rows are the palette's rows and its keys the palette's
+keys: ↵ opens the chosen graph here, ⌘↵ in a window of its own, and All finds graphs too.
+
+| Group | Rows | ↵ |
+|---|---|---|
+| Your graphs | Each entry, named by its label or id and by where it lives ("Organization · cluster", or a server's host and port), marked only when it needs the person: Sign in, Needs a token, Token refused, No access, Not answering, Address changed, Gone from config, Cluster made again | Opens it |
+| Available to add | What a source offers that the list does not hold (an operator-file target, the other graphs of a server or cluster Studio reaches), with its source; a control plane to sign in to; Browse clusters by organization; the text typed, as an address; while the list is empty, the recipe for a graph on this computer (spec 029) | Adds it and opens it; signs in; looks at the address |
+
+Under the list, the chosen row's panel holds what the graph's page would offer, from the same
+decision (`open_failure::connection_failure`, `page`): the sign-in, the token field and
+Connect with the command that hands Studio a token, Copy access request, Try again; for a
+changed source Use the new address, Keep and Remove…; for a graph that needs nothing, where
+it came from, Rename… and Remove…, which asks first. A graph open in a window keeps its address
+and its place until it is closed (Correction 18). Browse clusters lists each signed-in control
+plane's organizations and their clusters in its order; ↵ on a cluster shows its graphs, and its
+panel copies its MCP link, endpoint and id. The app runs opening, removing and updating by the
+address's key (`OpenListedGraph`, `RemoveListedGraph`, `UpdateListedGraph`), where windows and
+what is saved of a graph are known.
 
 ### Credentials
 
@@ -487,3 +510,11 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     row never cuts the graph's name, and offers Remove whatever the drift; after Update the
     dialog stays on the graph at its new address; Settings › Omnigraph Cloud names the account
     when the sign-in names it.
+22. **Open a graph is the palette's Graphs scope** (2026-12-05). The dialog was a second picker
+    beside ⌘K, with its own list, keys and panes; its rows and fixes are now the palette's
+    (Design, Open a graph), on the palette's design and keys, and the dialog, its control-plane
+    panes and the helpers only it used are gone. The first run's recipe is a row of the empty
+    list whose Open it adds and opens the graph, which says Not answering, with Try again, until
+    the server runs: the recipe no longer waits for the server itself. Settings keeps its
+    Clusters page: its Manage section (a cluster's state and latest delivery, and the commands
+    for what Studio does not change itself) has no place in the picker yet.
