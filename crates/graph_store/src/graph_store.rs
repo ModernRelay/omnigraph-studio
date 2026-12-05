@@ -55,7 +55,7 @@ pub use entity_groups::{
     RelationshipEntry, RelationshipLines, entity_name, relationship_words,
 };
 pub use exploration::*;
-pub use fixes::{RevertUnavailable, revert_query};
+pub use fixes::{RevertUnavailable, Undo, UndoPart, UndoWrite, revert_query, undo_queries};
 pub use graph_client::api::{AccessAction, EntityKind};
 pub use refusal::CardViolation;
 pub use registry::ConnectionRegistry;

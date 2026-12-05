@@ -6,7 +6,8 @@
 //! parameter names are renamed.
 
 use gq_language::builder::{
-    RowEdit, delete_edge, delete_node, insert_edge, insert_node, update_rows,
+    RowEdit, delete_edge, delete_edges, delete_node, delete_nodes, insert_edge, insert_node,
+    update_rows,
 };
 use gq_language::{BuiltQuery, Property, SchemaModel};
 use serde_json::{Map, Value};
@@ -163,6 +164,220 @@ fn revert_edge(
                 .into(),
         )),
     }
+}
+
+/// What of one change a review's undo puts back (spec 054): the whole entity, or some of a
+/// changed node's properties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoPart {
+    Whole,
+    Properties(Vec<String>),
+}
+
+/// One write of an undo, and what it must affect to have undone everything it names: a write
+/// bound to values changed since affects fewer (spec 054).
+#[derive(Debug, Clone)]
+pub struct UndoWrite {
+    pub query: BuiltQuery,
+    pub nodes: usize,
+    pub edges: usize,
+    /// A delete of nodes takes their relationships with it, which it counts too.
+    pub edges_at_least: bool,
+}
+
+impl UndoWrite {
+    /// Whether a write that affected `nodes` and `edges` undid all it names.
+    pub fn undid_all(&self, nodes: usize, edges: usize) -> bool {
+        nodes == self.nodes
+            && if self.edges_at_least {
+                edges >= self.edges
+            } else {
+                edges == self.edges
+            }
+    }
+}
+
+/// A review's rejected changes put back to their merge-base images on the branch (spec 054):
+/// at most two mutations, since one cannot mix deletes with inserts and updates (E25). The
+/// deletes go first: a relationship moved back on a `@card(..1)` edge is removed before the old
+/// one returns.
+#[derive(Debug, Clone, Default)]
+pub struct Undo {
+    /// Added nodes and relationships, and the newer half of a changed relationship.
+    pub deletes: Option<UndoWrite>,
+    /// Removed nodes and relationships inserted again, the older half of a changed
+    /// relationship, and changed properties set back.
+    pub restores: Option<UndoWrite>,
+}
+
+impl Undo {
+    /// The writes in the order they are sent.
+    pub fn writes(&self) -> impl Iterator<Item = &UndoWrite> {
+        self.deletes.iter().chain(self.restores.iter())
+    }
+}
+
+/// The writes that put `parts` back to their merge-base images, or why one of them cannot be:
+/// a removed node without a key would return under a new id, a value the review cannot restore
+/// (a Blob, a Vector), a type the current schema lacks. Each update is bound to every value the
+/// review read, as [`revert_query`]'s is.
+pub fn undo_queries(
+    schema: &SchemaModel,
+    parts: &[(&FoldedChange, UndoPart)],
+) -> Result<Undo, RevertUnavailable> {
+    use std::collections::BTreeMap;
+    fn unavailable(
+        change: &FoldedChange,
+    ) -> impl Fn(gq_language::BuildError) -> RevertUnavailable + '_ {
+        move |error| RevertUnavailable(format!("{} {}: {error}", change.type_name, change.id))
+    }
+    let named = |change: &FoldedChange, why: RevertUnavailable| {
+        RevertUnavailable(format!("{} {}: {}", change.type_name, change.id, why.0))
+    };
+    // Deletes by type, so each type is one statement.
+    let mut node_deletes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut edge_deletes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut restores = Vec::new();
+    let (mut restored_nodes, mut restored_edges) = (0, 0);
+    let mut updates: BTreeMap<String, Vec<RowEdit>> = BTreeMap::new();
+    for (change, part) in parts {
+        let Some(net) = change.net() else { continue };
+        if change.is_edge() {
+            let Some(edge) = schema.edge(&change.type_name) else {
+                return Err(RevertUnavailable(format!(
+                    "The current schema has no relationship {}.",
+                    change.type_name
+                )));
+            };
+            if matches!(net, NetChange::Added | NetChange::Changed) {
+                edge_deletes
+                    .entry(edge.name.clone())
+                    .or_default()
+                    .push(change.id.clone());
+            }
+            if matches!(net, NetChange::Removed | NetChange::Changed) {
+                let before = change
+                    .before
+                    .as_ref()
+                    .expect("a removed or changed entity has a before image");
+                let Some((from, to)) = before.endpoints.as_ref().and_then(endpoints_of) else {
+                    return Err(named(
+                        change,
+                        RevertUnavailable(
+                            "the change feed did not say which nodes it joined".into(),
+                        ),
+                    ));
+                };
+                let values = restorable(&edge.properties, &before.properties)
+                    .map_err(|e| named(change, e))?;
+                restores.push(
+                    insert_edge(schema, &edge.name, &from, &to, &values)
+                        .map_err(unavailable(change))?,
+                );
+                restored_edges += 1;
+            }
+            continue;
+        }
+        let Some(node) = schema.node(&change.type_name) else {
+            return Err(RevertUnavailable(format!(
+                "The current schema has no type {}.",
+                change.type_name
+            )));
+        };
+        match net {
+            NetChange::Added => node_deletes
+                .entry(node.name.clone())
+                .or_default()
+                .push(change.id.clone()),
+            NetChange::Removed if node.key.is_none() => {
+                return Err(RevertUnavailable(format!(
+                    "{} {}: {} has no key, so it would come back under a new id.",
+                    change.type_name, change.id, node.name
+                )));
+            }
+            NetChange::Removed => {
+                let before = change
+                    .before
+                    .as_ref()
+                    .expect("a removed entity has a before image");
+                let values = restorable(&node.properties, &before.properties)
+                    .map_err(|e| named(change, e))?;
+                restores
+                    .push(insert_node(schema, &node.name, &values).map_err(unavailable(change))?);
+                restored_nodes += 1;
+            }
+            NetChange::Changed => {
+                let order: Vec<String> = node.properties.iter().map(|p| p.name.clone()).collect();
+                let mut cells = Vec::new();
+                for diff in change.property_diffs(&order) {
+                    if let UndoPart::Properties(names) = part
+                        && !names.contains(&diff.name)
+                    {
+                        continue;
+                    }
+                    // A property the before image lacks was outside that commit's schema.
+                    let Some(before) = diff.before else { continue };
+                    let Some(property) = node.property(&diff.name) else {
+                        continue;
+                    };
+                    if !property.editable_in_cell() {
+                        return Err(RevertUnavailable(format!(
+                            "{} {}: {} cannot be set from the review.",
+                            change.type_name, change.id, property.name
+                        )));
+                    }
+                    cells.push((
+                        property.name.clone(),
+                        diff.after.unwrap_or(Value::Null),
+                        before,
+                    ));
+                }
+                if !cells.is_empty() {
+                    updates.entry(node.name.clone()).or_default().push(RowEdit {
+                        id: change.id.clone(),
+                        cells,
+                    });
+                }
+            }
+        }
+    }
+    for (type_name, rows) in &updates {
+        restored_nodes += rows.len();
+        restores.push(
+            update_rows(schema, type_name, rows)
+                .map_err(|error| RevertUnavailable(format!("{type_name}: {error}")))?,
+        );
+    }
+    let mut deletes = Vec::new();
+    let deleted_nodes: usize = node_deletes.values().map(Vec::len).sum();
+    let deleted_edges: usize = edge_deletes.values().map(Vec::len).sum();
+    for (type_name, ids) in &node_deletes {
+        deletes.push(
+            delete_nodes(schema, type_name, ids)
+                .map_err(|error| RevertUnavailable(format!("{type_name}: {error}")))?,
+        );
+    }
+    for (type_name, ids) in &edge_deletes {
+        deletes.push(
+            delete_edges(schema, type_name, ids)
+                .map_err(|error| RevertUnavailable(format!("{type_name}: {error}")))?,
+        );
+    }
+    Ok(Undo {
+        deletes: (!deletes.is_empty()).then(|| UndoWrite {
+            query: compose("studio_undo_deletes", deletes),
+            nodes: deleted_nodes,
+            edges: deleted_edges,
+            // A node's delete takes its relationships too, counted with the edges.
+            edges_at_least: deleted_nodes > 0,
+        }),
+        restores: (!restores.is_empty()).then(|| UndoWrite {
+            query: compose("studio_undo_restores", restores),
+            nodes: restored_nodes,
+            edges: restored_edges,
+            edges_at_least: false,
+        }),
+    })
 }
 
 /// Joins mutations into one, renaming each part's parameters `$name` to `$name_<i>` so they
@@ -469,5 +684,133 @@ mod tests {
         let (sig, body) = split_query("query q($a: String) {\n  delete T where @id = $a\n}\n");
         assert_eq!(sig, "$a: String");
         assert_eq!(body, "  delete T where @id = $a");
+    }
+
+    /// A review's rejections undo in at most two commits (spec 054): the deletes, then the
+    /// restores and the properties set back, each type one statement, each update bound to
+    /// every value the review read; the counts say what each must affect.
+    #[test]
+    fn an_undo_is_the_deletes_then_the_restores() {
+        let mut added = change(
+            EntityKind::Node,
+            "Person",
+            None,
+            Some(json!({"slug": "person-900000", "name": "Theo"})),
+        );
+        added.id = "person-900000".into();
+        let mut added_too = added.clone();
+        added_too.id = "person-900001".into();
+        let changed = change(
+            EntityKind::Node,
+            "Person",
+            Some(
+                json!({"slug": "person-000001", "name": "Ada", "title": "Researcher", "email": null}),
+            ),
+            Some(
+                json!({"slug": "person-000001", "name": "Ada", "title": "Principal", "email": "a@b"}),
+            ),
+        );
+        let mut removed = change(
+            EntityKind::Node,
+            "Company",
+            Some(json!({"slug": "company-00009", "name": "Gone", "city": "Oslo"})),
+            None,
+        );
+        removed.id = "company-00009".into();
+        let mut new_edge = change(
+            EntityKind::Edge,
+            "WorksAt",
+            None,
+            Some(json!({"role": "cto"})),
+        );
+        new_edge.id = "e-new".into();
+        let mut old_edge = change(
+            EntityKind::Edge,
+            "WorksAt",
+            Some(json!({"role": "lead", "since": null})),
+            None,
+        );
+        old_edge.id = "e-old".into();
+        let parts = [
+            (&added, UndoPart::Whole),
+            (&added_too, UndoPart::Whole),
+            // Only the title is rejected: the email stays as the branch set it.
+            (&changed, UndoPart::Properties(vec!["title".into()])),
+            (&removed, UndoPart::Whole),
+            (&new_edge, UndoPart::Whole),
+            (&old_edge, UndoPart::Whole),
+        ];
+        let undo = undo_queries(&schema(), &parts).unwrap();
+        let deletes = undo.deletes.as_ref().unwrap();
+        assert_compiles(&deletes.query);
+        assert_eq!(
+            deletes.query.text.matches("delete Person").count(),
+            1,
+            "{}",
+            deletes.query.text
+        );
+        assert!(deletes.query.text.contains("delete WorksAt"));
+        assert_eq!((deletes.nodes, deletes.edges), (2, 1));
+        // Two people deleted take their relationships with them.
+        assert!(deletes.undid_all(2, 3));
+        assert!(!deletes.undid_all(1, 3));
+        let restores = undo.restores.as_ref().unwrap();
+        assert_compiles(&restores.query);
+        assert!(restores.query.text.contains("insert Company"));
+        assert!(restores.query.text.contains("insert WorksAt"));
+        assert!(restores.query.text.contains("update Person set { title:"));
+        assert!(
+            !restores.query.text.contains("email"),
+            "{}",
+            restores.query.text
+        );
+        assert!(!restores.query.text.contains("delete"));
+        assert_eq!((restores.nodes, restores.edges), (2, 1));
+        assert!(restores.undid_all(2, 1));
+        // An update bound to a value changed since affects one node fewer.
+        assert!(!restores.undid_all(1, 1));
+        assert_eq!(undo.writes().count(), 2);
+    }
+
+    /// A changed relationship goes back as its newer half deleted and its older inserted, in
+    /// the two writes; only deletes make one write, and nothing rejected makes none.
+    #[test]
+    fn a_changed_relationship_undoes_as_a_delete_and_an_insert() {
+        let mut moved = change(
+            EntityKind::Edge,
+            "WorksAt",
+            Some(json!({"role": "lead", "since": null})),
+            Some(json!({"role": "cto", "since": null})),
+        );
+        moved.id = "e-1".into();
+        let undo = undo_queries(&schema(), &[(&moved, UndoPart::Whole)]).unwrap();
+        assert!(
+            undo.deletes
+                .as_ref()
+                .unwrap()
+                .query
+                .text
+                .contains("delete WorksAt")
+        );
+        assert!(
+            undo.restores
+                .as_ref()
+                .unwrap()
+                .query
+                .text
+                .contains("insert WorksAt")
+        );
+        let mut added = change(EntityKind::Edge, "Knows", None, Some(json!({})));
+        added.id = "k-1".into();
+        let undo = undo_queries(&schema(), &[(&added, UndoPart::Whole)]).unwrap();
+        assert!(undo.restores.is_none());
+        assert_eq!(undo.writes().count(), 1);
+        assert_eq!(undo_queries(&schema(), &[]).unwrap().writes().count(), 0);
+        // A removed node without a key cannot come back under its id.
+        let keyless = SchemaModel::parse("node Note {\n  text: String\n}\n").unwrap();
+        let removed = change(EntityKind::Node, "Note", Some(json!({"text": "x"})), None);
+        let error = undo_queries(&keyless, &[(&removed, UndoPart::Whole)]).unwrap_err();
+        assert!(error.0.contains("no key"), "{}", error.0);
+        assert!(error.0.starts_with("Note person-000001"), "{}", error.0);
     }
 }
