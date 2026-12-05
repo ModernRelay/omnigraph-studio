@@ -1,0 +1,335 @@
+<title>Branch Review Prototype</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: Studio's window frame — outline of the branch's changes on the left, the selected
+   entity as a whole record on the right, one decision strip at the bottom.
+   Tokens are Studio Light / Studio Dark from assets/themes/studio/studio-theme.json;
+   spacing is studio_ui::ds::space (4 6 8 12 16), rows 28px, system UI font as Studio. */
+:root{
+  --bg:#fcfcfc; --surface:#ffffff; --fg:#202020; --muted:#646464; --faint:#bbbbbb;
+  --border:#e8e8e8; --border2:#f0f0f0; --hover:#2020200f; --selected:#20202014;
+  --created:#1e754f; --created-bg:#1e754f1f; --created-strong:#1e754f40;
+  --deleted:#ab5959; --deleted-bg:#ab59591c; --deleted-strong:#ab595940;
+  --modified:#296aa3; --conflict:#a65e2b; --conflict-bg:#a65e2b17;
+  --btn:#202020; --btn-fg:#ffffff;
+  --tint-task:#a4524b; --tint-artifact:#5b6fa8; --tint-person:#3f8a6a;
+  --xs:4px; --sm:6px; --md:8px; --lg:12px; --xl:16px; --row:28px;
+  --ui:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#101010; --surface:#0b0b0b; --fg:#eeeeee; --muted:#b5b5b5; --faint:#606060;
+  --border:#252525; --border2:#222222; --hover:#eeeeee0f; --selected:#eeeeee14;
+  --created:#4d9375; --created-bg:#4d937522; --created-strong:#4d937550;
+  --deleted:#cb7676; --deleted-bg:#cb767620; --deleted-strong:#cb767650;
+  --modified:#6394bf; --conflict:#d4976c; --conflict-bg:#d4976c1c;
+  --btn:#eeeeee; --btn-fg:#101010;
+  --tint-task:#cf7a72; --tint-artifact:#8396d1; --tint-person:#6bb895; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#101010; --surface:#0b0b0b; --fg:#eeeeee; --muted:#b5b5b5; --faint:#606060;
+  --border:#252525; --border2:#222222; --hover:#eeeeee0f; --selected:#eeeeee14;
+  --created:#4d9375; --created-bg:#4d937522; --created-strong:#4d937550;
+  --deleted:#cb7676; --deleted-bg:#cb767620; --deleted-strong:#cb767650;
+  --modified:#6394bf; --conflict:#d4976c; --conflict-bg:#d4976c1c;
+  --btn:#eeeeee; --btn-fg:#101010;
+  --tint-task:#cf7a72; --tint-artifact:#8396d1; --tint-person:#6bb895; color-scheme:dark}
+html,body{height:100%}
+body{background:var(--bg);color:var(--fg);font:13px/1.45 var(--ui);
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:16px;box-sizing:border-box}
+*{box-sizing:border-box}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+button:focus-visible,input:focus-visible,.ent:focus-visible{outline:2px solid var(--modified);outline-offset:1px;border-radius:5px}
+.note{max-width:1180px;margin:0 auto var(--lg);color:var(--muted);font-size:12px;display:flex;gap:var(--md);flex-wrap:wrap;align-items:baseline}
+.note b{color:var(--fg);font-weight:600}
+.win{max-width:1180px;margin:0 auto;border:1px solid var(--border);border-radius:10px;background:var(--bg);overflow:hidden;
+  display:flex;flex-direction:column;height:min(860px,calc(100% - 40px));min-height:560px;box-shadow:0 8px 30px #0000000f}
+.top{display:flex;align-items:center;gap:var(--md);height:38px;padding:0 var(--lg);border-bottom:1px solid var(--border);color:var(--muted);flex:none}
+.lights{display:flex;gap:6px;margin-right:var(--md)}.lights i{width:11px;height:11px;border-radius:50%;background:var(--border)}
+.top .g{color:var(--fg)} .dot{width:7px;height:7px;border-radius:50%;background:var(--created);display:inline-block}
+.head{padding:var(--lg) var(--xl) var(--md);border-bottom:1px solid var(--border);flex:none;display:flex;gap:var(--lg);align-items:flex-start}
+.head h1{font-size:17px;font-weight:600;margin:0 0 2px;text-wrap:balance;overflow-wrap:anywhere}
+.meta{color:var(--muted);font-size:12px;display:flex;gap:var(--sm);flex-wrap:wrap}
+.meta code{font:11.5px var(--mono)}
+.sum{margin-top:6px;color:var(--fg);font-size:13px;max-width:70ch}
+.head .grow{flex:1;min-width:0}
+.ghost{height:26px;padding:0 var(--md);border-radius:6px;color:var(--muted);display:inline-flex;align-items:center;gap:4px}
+.ghost:hover{background:var(--hover);color:var(--fg)}
+.body{flex:1;display:grid;grid-template-columns:300px minmax(0,1fr);min-height:0}
+.outline{border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
+.filter{margin:var(--md);height:28px;border:1px solid var(--border);border-radius:6px;background:var(--surface);padding:0 var(--md);color:var(--fg);font:inherit;width:calc(100% - 16px)}
+.tree{overflow:auto;padding:0 var(--xs) var(--md);flex:1}
+.row{display:flex;align-items:center;gap:var(--sm);height:var(--row);padding:0 var(--sm);border-radius:6px;cursor:pointer;position:relative;user-select:none}
+.row:hover{background:var(--hover)} .row.sel{background:var(--selected)}
+.row .lbl{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row.type .lbl{font-weight:600} .row.branch .lbl{font-weight:600}
+.row.ent{padding-left:28px}
+.chip{width:16px;height:16px;border-radius:4px;color:#fff;font-size:10px;font-weight:700;display:inline-grid;place-items:center;flex:none}
+.kind{width:12px;text-align:center;font:600 12px var(--mono);flex:none}
+.k-add{color:var(--created)} .k-chg{color:var(--modified)} .k-del{color:var(--deleted)} .k-con{color:var(--conflict)}
+.cnt{color:var(--muted);font-size:11.5px;font-variant-numeric:tabular-nums}
+.mark{width:16px;text-align:center;flex:none;font-size:12px}
+.m-a{color:var(--created)} .m-r{color:var(--deleted)} .m-o{color:var(--faint)} .m-x{color:var(--muted)} .m-c{color:var(--conflict)}
+.acts{display:none;gap:2px;flex:none}
+.row:hover .acts,.row.sel .acts{display:flex} .row:hover .mark,.row.sel .mark{display:none}
+.ib{width:22px;height:22px;border-radius:5px;display:grid;place-items:center;color:var(--muted);font-size:12px}
+.ib:hover{background:var(--hover)} .ib.a:hover,.ib.a.on{color:var(--created)} .ib.r:hover,.ib.r.on{color:var(--deleted)}
+.rec{overflow:auto;min-width:0;padding:var(--xl) var(--xl) 40px}
+.rech{display:flex;gap:var(--lg);align-items:flex-start;margin-bottom:var(--lg)}
+.rech h2{font-size:16px;font-weight:600;margin:0;text-wrap:balance}
+.rech .sub{color:var(--muted);font-size:12px;display:flex;gap:var(--sm);align-items:center;margin-top:3px;flex-wrap:wrap}
+.rech .sub code{font:11.5px var(--mono)}
+.pill{font-size:11px;padding:1px 7px;border-radius:9px;border:1px solid currentColor}
+.decide{display:flex;gap:var(--sm);flex:none;margin-left:auto}
+.btn{height:28px;padding:0 var(--md);border-radius:6px;border:1px solid var(--border);display:inline-flex;align-items:center;gap:6px;background:var(--surface);white-space:nowrap}
+.btn:hover{background:var(--hover)} .btn kbd{font:11px var(--mono);color:var(--muted)}
+.btn.on-a{border-color:var(--created);color:var(--created);background:var(--created-bg)}
+.btn.on-r{border-color:var(--deleted);color:var(--deleted);background:var(--deleted-bg)}
+.primary{height:30px;padding:0 var(--lg);border-radius:7px;background:var(--btn);color:var(--btn-fg);display:inline-flex;align-items:center;gap:var(--sm);font-weight:500;white-space:nowrap}
+.primary kbd{font:11px var(--mono);opacity:.65}
+.primary.quiet{background:var(--surface);color:var(--fg);border:1px solid var(--border)}
+.section{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:var(--xl) 0 var(--sm)}
+.props{border:1px solid var(--border);border-radius:8px;background:var(--surface);overflow:hidden}
+.p{display:grid;grid-template-columns:140px minmax(0,1fr) 52px;gap:var(--lg);padding:7px var(--lg);border-top:1px solid var(--border2);align-items:start}
+.p:first-child{border-top:0}
+.p .k{color:var(--muted);overflow-wrap:anywhere;display:flex;gap:6px;align-items:baseline}
+.p.changed .k{color:var(--fg)}
+.p.changed .k::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--modified);flex:none;transform:translateY(-1px)}
+.p.added .k::before{background:var(--created)} .p.conf .k::before{background:var(--conflict)}
+.p .v{min-width:0;overflow-wrap:anywhere}
+.p.same .v{color:var(--muted)}
+.p.rej{background:var(--deleted-bg)} .p.acc .k::after{content:"✓";color:var(--created);font-size:11px}
+.p .pa{display:flex;gap:2px;justify-content:flex-end;opacity:0}
+.p:hover .pa,.p .pa.show{opacity:1}
+.old{text-decoration:line-through;color:var(--deleted);background:var(--deleted-bg);padding:0 4px;border-radius:3px}
+.new{color:var(--created);background:var(--created-bg);padding:0 4px;border-radius:3px}
+.arrow{color:var(--faint);margin:0 4px}
+.tl{display:flex;gap:6px;padding:2px 6px;border-radius:4px;margin:2px 0}
+.tl.m{background:var(--deleted-bg)} .tl.pl{background:var(--created-bg)}
+.tl .s{font:12px var(--mono);color:var(--muted);flex:none;width:8px}
+.tl.m del{background:var(--deleted-strong);text-decoration:none;border-radius:2px}
+.tl.pl ins{background:var(--created-strong);text-decoration:none;border-radius:2px}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sm)}
+.three div{border:1px solid var(--border);border-radius:6px;padding:6px 8px}
+.three small{display:block;color:var(--muted);font-size:11px}
+.three .mn{border-color:var(--conflict);background:var(--conflict-bg)}
+.three .br{border-color:var(--modified)}
+.confnote{color:var(--conflict);font-size:12px;margin-top:6px}
+.fold{display:flex;gap:6px;color:var(--muted);padding:7px var(--lg);border-top:1px solid var(--border2);cursor:pointer;font-size:12px}
+.fold:hover{color:var(--fg)}
+.rels .p{grid-template-columns:140px minmax(0,1fr) 52px}
+.rels .new-tag{font-size:11px;color:var(--created);margin-left:6px}
+.rels .gone-tag{font-size:11px;color:var(--deleted);margin-left:6px}
+.tchip{font-size:11px;color:var(--muted);margin-left:6px}
+.foot{flex:none;border-top:1px solid var(--border);display:flex;align-items:center;gap:var(--lg);padding:var(--md) var(--xl);flex-wrap:wrap}
+.prog{display:flex;align-items:center;gap:var(--md);color:var(--muted);font-variant-numeric:tabular-nums}
+.bar{width:120px;height:4px;border-radius:2px;background:var(--border);overflow:hidden;display:flex}
+.bar i{display:block;height:100%}
+.foot .grow{flex:1}
+.check{display:flex;gap:6px;align-items:center;color:var(--muted)}
+.sheet{border-top:1px solid var(--border);background:var(--surface);padding:var(--lg) var(--xl);flex:none}
+.sheet ol{margin:6px 0 10px;padding-left:20px}
+.sheet .row2{display:flex;gap:var(--md);justify-content:flex-end;flex-wrap:wrap}
+.keys{color:var(--muted);font-size:11.5px}
+.keys kbd{font:11px var(--mono);border:1px solid var(--border);border-radius:4px;padding:0 4px;background:var(--surface)}
+@media (max-width:760px){
+  .body{grid-template-columns:1fr;grid-template-rows:220px minmax(0,1fr)}
+  .outline{border-right:0;border-bottom:1px solid var(--border)}
+  .p,.rels .p{grid-template-columns:96px minmax(0,1fr) 48px}
+  .three{grid-template-columns:1fr}
+  .win{height:auto;min-height:0}.rec{overflow:visible}
+  .rech{flex-wrap:wrap}.decide{margin-left:0}
+}
+@media (prefers-reduced-motion:no-preference){.row,.btn,.ib,.p{transition:background .12s}}
+</style>
+
+<div class="note"><b>Branch review prototype</b><span>Sample data shaped like a real branch. Decisions are staged; nothing is written.</span><span class="keys"><kbd>J</kbd>/<kbd>K</kbd> move · <kbd>N</kbd> next undecided · <kbd>A</kbd> accept · <kbd>X</kbd> reject · <kbd>U</kbd> clear</span></div>
+
+<div class="win" id="win">
+  <div class="top"><span class="lights"><i></i><i></i><i></i></span><span class="dot"></span><span>personal</span><span>/</span><span class="g">personal</span><span>/</span><span>⑂ main</span></div>
+  <div class="head">
+    <div class="grow">
+      <h1>ops/update-action-items → main</h1>
+      <div class="meta"><span>3 commits</span><span>·</span><span>Ragnor's workflow agent</span><span>·</span><span>from main at <code>FNAMHAFS</code></span><span>·</span><span>1 day ago</span></div>
+      <div class="sum">Closes two tasks and records the verification the first one rests on. Also updates Maya Okafor's address.</div>
+    </div>
+    <button class="ghost" title="Scope: since the fork, or one commit · History · Layout">Since the fork ▾</button>
+  </div>
+  <div class="body">
+    <div class="outline">
+      <input class="filter" id="filter" placeholder="Filter changes" aria-label="Filter changes">
+      <div class="tree" id="tree" role="tree"></div>
+    </div>
+    <div class="rec" id="rec"></div>
+  </div>
+  <div id="sheet" class="sheet" hidden></div>
+  <div class="foot">
+    <div class="prog" id="prog"></div>
+    <div class="grow"></div>
+    <label class="check"><input type="checkbox" id="del" checked> Delete the branch after merging</label>
+    <button class="primary" id="final"></button>
+  </div>
+</div>
+
+<script>
+const T = {Task:'--tint-task', Artifact:'--tint-artifact', Person:'--tint-person'};
+const DATA = [
+ {type:'Task', ents:[
+  {id:'task-collect-maya-ny-it-2104-20261119', label:"Collect Maya's NY IT-2104 and confirm her NY address", kind:'changed', props:[
+    {k:'status', b:'next', a:'done'},
+    {k:'resolved_at', b:null, a:'2026-12-03 22:27'},
+    {k:'brief', text:true,
+      b:"Collect New York Form IT-2104 (Employee's Withholding Allowance Certificate) from Maya Okafor and confirm her New York address change in Central. She is moving to NYC 10034 in late December 2026.",
+      a:"Collect New York Form IT-2104 from Maya and confirm her NY address in Central. Completed evidence verified December 3, 2026: Central shows IT-2104 submitted November 19 and the new address. NY employer registration and payroll withholding remain separate open tasks."},
+    {k:'priority', v:'high'}, {k:'due_on', v:'2026-12-15'}, {k:'area', v:'Payroll'},
+    {k:'created_at', v:'2026-11-19 21:45', book:true},
+    {k:'updatedAt', b:'2026-11-19 21:45', a:'2026-12-03 22:27', book:true}],
+   rels:[
+    {verb:'from', other:'Maya Central verification, December 3', ot:'Artifact', ch:'added'},
+    {verb:'about', other:'Maya Okafor', ot:'Person'},
+    {verb:'part of', other:'NY payroll setup', ot:'Project'}]},
+  {id:'task-send-fynn-merch-suppliers-20261124', label:'Send Fynn the merch supplier list', kind:'changed', props:[
+    {k:'status', b:'next', a:'done', main:'cancelled'},
+    {k:'resolved_at', b:null, a:'2026-12-03 22:31'},
+    {k:'brief', v:'Send Fynn the shortlist of three merch suppliers with unit prices and lead times.'},
+    {k:'channel', v:'WhatsApp'}, {k:'due_on', v:'2026-11-28'},
+    {k:'updatedAt', b:'2026-11-24 10:02', a:'2026-12-03 22:31', book:true}],
+   rels:[{verb:'for', other:'Fynn', ot:'Person'}, {verb:'part of', other:'Merch launch', ot:'Project'}]}
+ ]},
+ {type:'Artifact', ents:[
+  {id:'artifact-maya-central-verification-20261203', label:'Maya Central verification, December 3', kind:'added', props:[
+    {k:'kind', a:'verification'}, {k:'captured_on', a:'2026-12-03'},
+    {k:'summary', a:'Central profile shows New York IT-2104 submitted November 19, 2026 and the new home address in New York, NY 10034.'},
+    {k:'source', a:'Central → Employee profile'}],
+   rels:[{verb:'about', other:'Maya Okafor', ot:'Person', ch:'added'}]}
+ ]},
+ {type:'Person', ents:[
+  {id:'person-maya-okafor', label:'Maya Okafor', kind:'changed', props:[
+    {k:'name', v:'Maya Okafor'},
+    {k:'city', b:'Jersey City, NJ', a:'New York, NY'},
+    {k:'postal_code', b:'07302', a:'10034'},
+    {k:'email', v:'maya@example.com'}, {k:'role', v:'Operations lead'},
+    {k:'updatedAt', b:'2026-10-02 09:12', a:'2026-12-03 22:27', book:true}],
+   rels:[{verb:'works at', other:'ModernRelay', ot:'Organization'}, {verb:'reports to', other:'Ragnor', ot:'Person'},
+         {verb:'lives in', other:'Jersey City', ot:'Place', ch:'removed'}, {verb:'lives in', other:'New York', ot:'Place', ch:'added'}]}
+ ]}
+];
+// Leaves: every change a person can decide. Bookkeeping fields follow their entity.
+const ENTS=[]; DATA.forEach(g=>g.ents.forEach(e=>{e.type=g.type;ENTS.push(e)}));
+function isChanged(p){return !p.book && ('a' in p) && ('b' in p ? p.b!==p.a : true)}
+function leaves(e){
+  const L=[];
+  if(e.kind==='added'){L.push(e.id+'|node')} else e.props.forEach(p=>{if(isChanged(p))L.push(e.id+'|p|'+p.k)});
+  e.rels.forEach((r,i)=>{if(r.ch && !(e.kind==='added'))L.push(e.id+'|r|'+i); else if(r.ch && e.kind==='added') L.push(e.id+'|r|'+i)});
+  return L;
+}
+const conflictLeaf = new Set(); ENTS.forEach(e=>e.props.forEach(p=>{if(p.main!==undefined)conflictLeaf.add(e.id+'|p|'+p.k)}));
+const D = {}; // leaf -> 'a' | 'r'
+let sel = 0, filter = '', sheetOpen=false, done=false;
+const ALL = ()=>ENTS.flatMap(leaves);
+function state(L){const a=L.filter(l=>D[l]==='a').length,r=L.filter(l=>D[l]==='r').length;
+  if(!L.length)return'none'; if(a===L.length)return'a'; if(r===L.length)return'r'; if(a+r===0)return'o'; return'x'}
+function decide(L,v){const open=L.filter(l=>!D[l]); const tgt=open.length?open:L;
+  const same=tgt.every(l=>D[l]===v)&&!open.length; tgt.forEach(l=>{ if(same) delete D[l]; else D[l]=v}); done=false; render()}
+const MARK={a:['✓','m-a','Accepted'],r:['✕','m-r','Rejected'],o:['○','m-o','Undecided'],x:['◐','m-x','Partly decided'],none:['','','']};
+function markEl(L){const s=state(L); const open=L.some(l=>conflictLeaf.has(l)&&!D[l]);
+  if(open && s!=='a' && s!=='r') return `<span class="mark m-c" title="A conflict with main is undecided">⚠</span>`;
+  const [c,k,t]=MARK[s]; return `<span class="mark ${k}" title="${t}">${c}</span>`}
+function acts(key,L){const s=state(L);return `<span class="acts"><button class="ib a ${s==='a'?'on':''}" data-d="a" data-key="${key}" title="Accept (A)" aria-label="Accept">✓</button><button class="ib r ${s==='r'?'on':''}" data-d="r" data-key="${key}" title="Reject (X)" aria-label="Reject">✕</button></span>`}
+const KSYM={added:['+','k-add'],changed:['~','k-chg'],removed:['−','k-del']};
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function chip(t){return `<span class="chip" style="background:var(${T[t]||'--muted'})">${t[0]}</span>`}
+function keyLeaves(key){if(key==='branch')return ALL(); if(key.startsWith('type:'))return ENTS.filter(e=>e.type===key.slice(5)).flatMap(leaves);
+  if(key.startsWith('ent:'))return leaves(ENTS[+key.slice(4)]); return [key]}
+
+function renderTree(){
+  const f=filter.toLowerCase(); let h='';
+  h+=`<div class="row branch" data-key="branch"><span class="kind">⑂</span><span class="lbl">Whole branch</span><span class="cnt">${ALL().length}</span>${markEl(ALL())}${acts('branch',ALL())}</div>`;
+  DATA.forEach(g=>{
+    const idx=ENTS.map((e,i)=>[e,i]).filter(([e])=>e.type===g.type && (!f||e.label.toLowerCase().includes(f)||e.id.includes(f)||g.type.toLowerCase().includes(f)));
+    if(!idx.length)return; const L=g.ents.flatMap(leaves);
+    const c={}; g.ents.forEach(e=>c[e.kind]=(c[e.kind]||0)+1);
+    const counts=Object.entries(c).map(([k,n])=>`${KSYM[k][0]}${n}`).join(' ');
+    h+=`<div class="row type" data-key="type:${g.type}">${chip(g.type)}<span class="lbl">${g.type}</span><span class="cnt">${counts}</span>${markEl(L)}${acts('type:'+g.type,L)}</div>`;
+    idx.forEach(([e,i])=>{const conf=e.props.some(p=>p.main!==undefined);
+      h+=`<div class="row ent ${i===sel?'sel':''}" data-ent="${i}" role="treeitem" tabindex="-1" aria-selected="${i===sel}"><span class="kind ${conf?'k-con':KSYM[e.kind][1]}">${conf?'!':KSYM[e.kind][0]}</span><span class="lbl" title="${esc(e.label)}">${esc(e.label)}</span>${markEl(leaves(e))}${acts('ent:'+i,leaves(e))}</div>`});
+  });
+  document.getElementById('tree').innerHTML=h;
+}
+function words(s){return s.split(/(\s+)/).filter(x=>x!=='')}
+function wdiff(a,b){const A=words(a),B=words(b),n=A.length,m=B.length,L=Array.from({length:n+1},()=>new Int16Array(m+1));
+  for(let i=n-1;i>=0;i--)for(let j=m-1;j>=0;j--)L[i][j]=A[i]===B[j]?L[i+1][j+1]+1:Math.max(L[i+1][j],L[i][j+1]);
+  let i=0,j=0,o='',p='';while(i<n&&j<m){if(A[i]===B[j]){o+=esc(A[i]);p+=esc(B[j]);i++;j++}else if(L[i+1][j]>=L[i][j+1]){o+=`<del>${esc(A[i++])}</del>`}else{p+=`<ins>${esc(B[j++])}</ins>`}}
+  while(i<n)o+=`<del>${esc(A[i++])}</del>`;while(j<m)p+=`<ins>${esc(B[j++])}</ins>`;
+  return `<div class="tl m"><span class="s">−</span><span>${o}</span></div><div class="tl pl"><span class="s">+</span><span>${p}</span></div>`}
+function pacts(leaf){const s=D[leaf];return `<div class="pa ${s?'show':''}"><button class="ib a ${s==='a'?'on':''}" data-d="a" data-key="${leaf}" title="Accept this change" aria-label="Accept">✓</button><button class="ib r ${s==='r'?'on':''}" data-d="r" data-key="${leaf}" title="Reject this change" aria-label="Reject">✕</button></div>`}
+let showBook=false;
+function renderRec(){
+  const e=ENTS[sel]; const L=leaves(e); const s=state(L);
+  let h=`<div class="rech">${chip(e.type)}<div><h2>${esc(e.label)}</h2><div class="sub"><span>${e.type}</span>
+   <span class="pill ${KSYM[e.kind][1]}">${e.kind==='added'?'New on this branch':e.kind==='removed'?'Removed on this branch':'Changed on this branch'}</span><code>${esc(e.id)}</code></div></div>
+   <div class="decide"><button class="btn ${s==='r'?'on-r':''}" data-d="r" data-key="ent:${sel}">✕ Reject <kbd>X</kbd></button><button class="btn ${s==='a'?'on-a':''}" data-d="a" data-key="ent:${sel}">✓ Accept <kbd>A</kbd></button></div></div>`;
+  h+=`<div class="section">Properties</div><div class="props">`;
+  const book=e.props.filter(p=>p.book&&('a' in p)&&p.b!==p.a);
+  e.props.forEach(p=>{
+    if(p.book && !showBook) return;
+    const leaf=e.id+'|p|'+p.k; const dec=D[leaf]; let cls='p', v='', act='<div></div>';
+    if(e.kind==='added'){cls+=' changed added'; v=`<span>${esc(p.a)}</span>`; if(D[e.id+'|node']==='r')cls+=' rej'}
+    else if(p.main!==undefined){cls+=' changed conf'+(dec==='r'?'':dec==='a'?' acc':'');
+      v=`<div class="three"><div><small>Before the fork</small>${esc(p.b)}</div><div class="mn"><small>main now</small>${esc(p.main)}</div><div class="br"><small>This branch</small>${esc(p.a)}</div></div>
+         <div class="confnote">${dec==='a'?'Keeps this branch\'s value: '+esc(p.a):dec==='r'?'Keeps main\'s value: '+esc(p.main):'Changed on both branches. Accept keeps this branch\'s value; Reject keeps main\'s.'}</div>`; act=pacts(leaf)}
+    else if('a' in p && p.b!==p.a){cls+=' changed'+(dec==='r'?' rej':dec==='a'?' acc':'');
+      v=p.text?wdiff(p.b,p.a):`${p.b==null?'<span class="old">—</span>':`<span class="old">${esc(p.b)}</span>`}<span class="arrow">→</span><span class="new">${esc(p.a)}</span>`;
+      act=p.book?'<div></div>':pacts(leaf)}
+    else {cls+=' same'; v=esc(p.v)}
+    h+=`<div class="${cls}"><div class="k">${esc(p.k)}</div><div class="v">${v}</div>${act}</div>`;
+  });
+  if(book.length) h+=`<div class="fold" data-fold>${showBook?'▾ Hide':'▸'} ${book.map(p=>p.k).join(', ')} changed with the edit</div>`;
+  h+=`</div><div class="section">Relationships</div><div class="props rels">`;
+  e.rels.forEach((r,i)=>{const leaf=e.id+'|r|'+i, dec=D[leaf];
+    const cls='p'+(r.ch?' changed'+(r.ch==='added'?' added':'')+(dec==='r'?' rej':dec==='a'?' acc':''):' same');
+    h+=`<div class="${cls}"><div class="k">${esc(r.verb)}</div><div class="v">→ ${r.ch==='removed'?`<span class="old">${esc(r.other)}</span>`:esc(r.other)}<span class="tchip">${r.ot}</span>${r.ch==='added'?'<span class="new-tag">new</span>':r.ch==='removed'?'<span class="gone-tag">removed</span>':''}</div>${r.ch?pacts(leaf):'<div></div>'}</div>`});
+  h+=`</div>`;
+  document.getElementById('rec').innerHTML=h;
+}
+function renderFoot(){
+  const L=ALL(), a=L.filter(l=>D[l]==='a').length, r=L.filter(l=>D[l]==='r').length, open=L.length-a-r;
+  const oc=[...conflictLeaf].filter(l=>!D[l]).length;
+  document.getElementById('prog').innerHTML=`<span class="bar"><i style="width:${a/L.length*100}%;background:var(--created)"></i><i style="width:${r/L.length*100}%;background:var(--deleted)"></i></span><span>${a+r} of ${L.length} decided${oc?` · <span style="color:var(--conflict)">${oc} conflict</span>`:''}</span>`;
+  const b=document.getElementById('final'); b.classList.remove('quiet');
+  if(done){b.textContent='Prototype: nothing was written';b.classList.add('quiet');b.dataset.act='';return}
+  if(oc){b.innerHTML=`Resolve ${oc} conflict <kbd>N</kbd>`;b.dataset.act='next'}
+  else if(open){b.innerHTML=`Decide ${open} more <kbd>N</kbd>`;b.dataset.act='next';b.classList.add('quiet')}
+  else if(!a){b.innerHTML=`Delete branch`;b.dataset.act='sheet'}
+  else {b.innerHTML=r?`Merge ${a} accepted · undo ${r} rejected <kbd>⌘↵</kbd>`:`Merge into main <kbd>⌘↵</kbd>`;b.dataset.act='sheet'}
+  document.getElementById('del').closest('label').hidden=(!open&&!a);
+}
+function renderSheet(){const s=document.getElementById('sheet'); s.hidden=!sheetOpen; if(!sheetOpen)return;
+  const L=ALL(), a=L.filter(l=>D[l]==='a').length, r=L.filter(l=>D[l]==='r').length, del=document.getElementById('del').checked;
+  const steps = !a ? ['Delete ops/update-action-items. Its 3 commits are not in main and are lost.'] :
+    [...(r?[`Undo ${r} rejected change${r>1?'s':''} on ops/update-action-items, in one commit tied to the reviewed head.`]:[]),
+     `Merge ops/update-action-items into main (${a} change${a>1?'s':''}).`, ...(del?['Delete ops/update-action-items.']:[])];
+  s.innerHTML=`<strong>${a?'Merge into main':'Delete the branch'}</strong><ol>${steps.map(x=>`<li>${x}</li>`).join('')}</ol>
+   <div class="row2"><button class="btn" data-sheet="cancel">Cancel</button><button class="primary" data-sheet="go">${a?'Merge':'Delete'} <kbd>↵</kbd></button></div>`}
+function render(){renderTree();renderRec();renderFoot();renderSheet()}
+function nextUndecided(){const conf=ENTS.findIndex(e=>leaves(e).some(l=>conflictLeaf.has(l)&&!D[l]));
+  if(conf>=0){sel=conf;return render()}
+  for(let k=1;k<=ENTS.length;k++){const i=(sel+k)%ENTS.length;if(leaves(ENTS[i]).some(l=>!D[l])){sel=i;return render()}}}
+document.addEventListener('click',ev=>{
+  const d=ev.target.closest('[data-d]'); if(d){ev.stopPropagation();decide(keyLeaves(d.dataset.key),d.dataset.d);return}
+  const r=ev.target.closest('[data-ent]'); if(r){sel=+r.dataset.ent;render();return}
+  if(ev.target.closest('[data-fold]')){showBook=!showBook;renderRec();return}
+  const f=ev.target.closest('#final'); if(f){if(f.dataset.act==='next')nextUndecided();else if(f.dataset.act==='sheet'){sheetOpen=true;renderSheet()}return}
+  const s=ev.target.closest('[data-sheet]'); if(s){sheetOpen=false;if(s.dataset.sheet==='go')done=true;render()}
+});
+document.getElementById('filter').addEventListener('input',e=>{filter=e.target.value;renderTree()});
+document.addEventListener('keydown',e=>{
+  if(e.target.tagName==='INPUT')return; const k=e.key.toLowerCase();
+  if(k==='j'){sel=Math.min(ENTS.length-1,sel+1);render()} else if(k==='k'){sel=Math.max(0,sel-1);render()}
+  else if(k==='a')decide(leaves(ENTS[sel]),'a'); else if(k==='x')decide(leaves(ENTS[sel]),'r');
+  else if(k==='u'){leaves(ENTS[sel]).forEach(l=>delete D[l]);done=false;render()}
+  else if(k==='n')nextUndecided();
+  else if(e.key==='Enter'&&(e.metaKey||sheetOpen)){if(sheetOpen){sheetOpen=false;done=true;render()}else if(document.getElementById('final').dataset.act==='sheet'){sheetOpen=true;renderSheet()}}
+  else if(e.key==='Escape'&&sheetOpen){sheetOpen=false;renderSheet()}
+});
+render();
+</script>
