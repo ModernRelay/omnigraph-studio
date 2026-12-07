@@ -5827,22 +5827,27 @@ impl Render for Workspace {
         }
         self.follow_focus_mode(window, cx);
         // A focused view gone (an inspector replaced, a panel removed, while it held the
-        // keyboard) leaves keys dispatched from the window's root, where no tab hears them; the
-        // keyboard given back to the workspace itself (a dialog closed over a view since gone)
-        // reaches its own actions only. Either way the active tab takes it once the frame is out.
-        let unplaced = |this: &Self, window: &Window, cx: &App| {
+        // keyboard) leaves keys dispatched from the window's root, where neither a tab nor the
+        // workspace hears them; the keyboard given back to the workspace itself (a dialog closed
+        // over a view since gone) reaches its own actions only. Once the frame is out the active
+        // tab takes it, or with no tab the workspace, so its keys (Open a graph) always work.
+        let holds_tab = |this: &Self| {
+            this.pane(this.active_pane)
+                .and_then(|pane| pane.active_item())
+                .is_some()
+        };
+        let unplaced = move |this: &Self, window: &Window, cx: &App| {
             window.focused(cx).is_none()
-                || (this.focus_handle.is_focused(window)
-                    && this.modal.is_none()
-                    && this
-                        .pane(this.active_pane)
-                        .and_then(|p| p.active_item())
-                        .is_some())
+                || (this.focus_handle.is_focused(window) && this.modal.is_none() && holds_tab(this))
         };
         if unplaced(self, window, cx) {
             cx.defer_in(window, move |this, window, cx| {
                 if unplaced(this, window, cx) {
-                    this.focus_active_tab(window, cx);
+                    if holds_tab(this) {
+                        this.focus_active_tab(window, cx);
+                    } else {
+                        window.focus(&this.focus_handle, cx);
+                    }
                 }
             });
         }
@@ -7169,6 +7174,30 @@ mod tests {
         });
         cx.dispatch_action(studio_actions::workspace::OpenGraph);
         assert_eq!(heard.get(), 1, "the window heard the action");
+    }
+
+    /// An empty window, with nothing focused, hears its own keys: the workspace takes the
+    /// keyboard when there is no tab to. Before, Open a graph's keys and menu item did nothing
+    /// in a window that had not focused anything yet.
+    #[gpui::test]
+    fn an_empty_window_hears_its_keys(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        let heard = std::rc::Rc::new(std::cell::Cell::new(0));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let counted = heard.clone();
+            workspace.register_action(move |_, _: &studio_actions::workspace::OpenGraph, _, _| {
+                counted.set(counted.get() + 1)
+            });
+            window.blur(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(studio_actions::workspace::OpenGraph);
+        assert_eq!(heard.get(), 1, "the window heard Open a graph");
     }
 
     /// Where the system draws no buttons for the window, the top bar does (spec 002, "The
