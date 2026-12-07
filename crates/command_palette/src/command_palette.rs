@@ -148,7 +148,7 @@ pub fn open_graphs(
     };
     palette.update(cx, |palette, cx| match at {
         GraphsAt::Graphs => {}
-        GraphsAt::Clusters => palette.run_graph_row(graphs::GraphRow::ByCluster, false, window, cx),
+        GraphsAt::Clusters => palette.show_view(graphs::View::Clusters, window, cx),
         GraphsAt::SignIn(plane) => palette.select_key(Some(format!("sign-in:{plane}")), cx),
     });
 }
@@ -253,7 +253,7 @@ impl Mode {
             Mode::Picker(Scope::All) => {
                 "Search commands, graphs, types, nodes, queries and branches…"
             }
-            Mode::Picker(Scope::Graphs) => "Open a graph, or type an address to add…",
+            Mode::Picker(Scope::Graphs) => "Open a graph…",
             Mode::Picker(Scope::Types) => "Open a type…",
             Mode::Picker(Scope::Nodes) => "Find a node by id or name…",
             Mode::Picker(Scope::Queries) => "Go to a query…",
@@ -473,8 +473,9 @@ fn heading(group: Group) -> &'static str {
         Group::Node => "Nodes",
         Group::Branch => "Branches",
         Group::Graph => "Your graphs",
-        // The ways to add more follow what is offered, under the same name.
-        Group::Offer | Group::Way => "Available to add",
+        // Each offered graph is titled by its source; these name only what has none.
+        Group::Offer => "Add a graph",
+        Group::Way => "More graphs",
         Group::Cluster => "Clusters",
         Group::Other => "Other commands",
     }
@@ -1187,8 +1188,13 @@ impl CommandPalette {
         let include =
             |candidate: &Candidate| scope.is_none_or(|scope| scope.includes(candidate.group));
         let fixed = &self.candidates[..self.fixed];
-        let by_cluster = self.graphs.as_ref().is_some_and(|graphs| graphs.by_cluster);
-        let in_order = self.mode == Mode::Picker(Scope::Graphs) && (by_cluster || query.is_empty());
+        let view = self
+            .graphs
+            .as_ref()
+            .map_or(graphs::View::Graphs, |graphs| graphs.view);
+        let by_cluster = view == graphs::View::Clusters;
+        let in_order = self.mode == Mode::Picker(Scope::Graphs)
+            && (view != graphs::View::Graphs || query.is_empty());
         self.matches = if in_order {
             // The graphs keep the one order of every list of graphs until text is typed, and the
             // clusters their control planes' order, each under its organization with its graphs
@@ -1296,13 +1302,16 @@ impl CommandPalette {
             }
         } else {
             let recent = recent::keys(cx);
+            let view = self
+                .graphs
+                .as_ref()
+                .map_or(graphs::View::Graphs, |graphs| graphs.view);
             for (at, ranked) in self.matches.iter().enumerate() {
                 let candidate = &self.candidates[ranked.index];
                 let title: SharedString = match &self.rows[ranked.index] {
-                    // A cluster is listed under its organization.
-                    Row::Graph(row) if row.organization_title().is_some() => {
-                        row.organization_title().unwrap_or_default()
-                    }
+                    // A cluster is listed under its organization, an offered graph under its
+                    // source.
+                    Row::Graph(row) if let Some(title) = row.title(view, cx) => title,
                     _ if recent.contains(&candidate.key) => "Recent".into(),
                     _ => heading(candidate.group).into(),
                 };
@@ -3012,32 +3021,53 @@ mod tests {
         connection
     }
 
-    /// The Graphs scope lists the list's graph by where it lives, offers the server's other
-    /// graph to add, and offers the text typed as an address.
+    /// Graphs lists the list's graph by where it lives and one way to add more; Add lists the
+    /// server's other graph under its source, and an address typed in Graphs is carried there.
     #[gpui::test]
-    async fn the_graphs_scope_lists_your_graphs_and_offers_the_others(cx: &mut TestAppContext) {
+    async fn graphs_lists_your_graphs_and_add_what_the_sources_offer(cx: &mut TestAppContext) {
         listed_server(false, cx);
         let session = session(cx);
         let (palette, cx) = palette(Scope::Graphs, session, cx);
         assert_eq!(
             listed(&palette, cx),
-            vec![
-                "graph:server:http://server.test/knowledge",
-                "offer:server:http://server.test/notes",
-                "add-address",
-            ]
+            vec!["graph:server:http://server.test/knowledge", "show:add"]
         );
         let label = palette.read_with(cx, |palette, _| {
             palette.candidates[palette.matches[0].index].label.clone()
         });
         assert_eq!(label, "knowledge · server.test");
-        type_text(&palette, "https://graphs.example.com", cx);
-        let rows = listed(&palette, cx);
-        assert_eq!(rows, vec!["add-address"]);
-        let label = palette.read_with(cx, |palette, _| {
-            palette.candidates[palette.matches[0].index].label.clone()
+        palette.update_in(cx, |palette, window, cx| {
+            palette.show_view(graphs::View::Add, window, cx)
         });
-        assert_eq!(label, "Add https://graphs.example.com");
+        cx.run_until_parked();
+        assert_eq!(
+            listed(&palette, cx),
+            vec!["show:graphs", "offer:server:http://server.test/notes"]
+        );
+        let title = palette.read_with(cx, |palette, cx| {
+            palette.layout(cx).iter().find_map(|shown| match shown {
+                Shown::Label { text, .. } if text.starts_with("From") => Some(text.clone()),
+                _ => None,
+            })
+        });
+        assert_eq!(title.as_deref(), Some("From server.test"));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.show_view(graphs::View::Graphs, window, cx)
+        });
+        type_text(&palette, "https://graphs.example.com", cx);
+        assert_eq!(listed(&palette, cx), vec!["show:add"]);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_selected(false, window, cx)
+        });
+        let text = palette.read_with(cx, |palette, cx| palette.query.read(cx).text(cx));
+        assert_eq!(
+            text, "https://graphs.example.com",
+            "the address goes to Add"
+        );
+        assert_eq!(
+            listed(&palette, cx).first().map(String::as_str),
+            Some("add-address")
+        );
     }
 
     /// ↵ on a graph offered adds it to the list and opens it.
@@ -3046,6 +3076,9 @@ mod tests {
         listed_server(false, cx);
         let session = session(cx);
         let (palette, cx) = palette(Scope::Graphs, session, cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.show_view(graphs::View::Add, window, cx)
+        });
         type_text(&palette, "notes", cx);
         assert_eq!(
             listed(&palette, cx).first().map(String::as_str),
@@ -3197,12 +3230,12 @@ mod tests {
         let session = session(cx);
         let (palette, cx) = palette(Scope::Graphs, session, cx);
         palette.update_in(cx, |palette, window, cx| {
-            palette.run_graph_row(graphs::GraphRow::ByCluster, false, window, cx)
+            palette.show_view(graphs::View::Clusters, window, cx)
         });
         cx.run_until_parked();
         let rows = listed(&palette, cx);
         assert_eq!(rows.len(), 3, "{rows:?}");
-        assert_eq!(rows[0], "all-graphs");
+        assert_eq!(rows[0], "show:graphs");
         assert!(
             rows[1].starts_with("cluster:") && rows[1].ends_with("/org_1/01C"),
             "{rows:?}"

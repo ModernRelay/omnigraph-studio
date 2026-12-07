@@ -151,8 +151,8 @@ Studio keeps its list in `graphs.json` in its data directory:
   `cluster:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>` or
   `server:<url>/<graph>`. A window saves `{address, branch}`; `target`, `url` and
   `plane_owned` go.
-- **Adding**: from a source in Open a graph (the palette's Graphs scope), or by an address
-  typed there ("Add by address"). The
+- **Adding**: from a source in Open a graph's Add view (the palette's Graphs scope), or by an
+  address typed there ("Add by address"). The
   first run adds `server:http://127.0.0.1:8787/<graph>` as a `manual` entry.
 - **Removing** asks: "Remove Knowledge (prod) from your graphs? Its tabs, drafts and 3 saved
   queries on this computer are deleted with it. The graph itself is not touched." · Remove ·
@@ -221,10 +221,16 @@ Open a graph is the command palette's Graphs scope (⌥⌘O; ⌘2 in an open pal
 in place of a dialog of its own. Its rows are the palette's rows and its keys the palette's
 keys: ↵ opens the chosen graph here, ⌘↵ in a window of its own, and All finds graphs too.
 
-| Group | Rows | ↵ |
+The scope shows one of three views (`graphs::View`), each reached by a row of the others
+(`GraphRow::Show`): Graphs, where it opens; Add; and Clusters. Opening a graph and adding one
+are separate places, so the search field filters the list in Graphs and takes an address only
+in Add.
+
+| View | Rows | ↵ |
 |---|---|---|
-| Your graphs | Each entry, named by its label or id and by where it lives ("Organization · cluster", or a server's host and port), marked only when it needs the person: Sign in, Needs a token, Token refused, No access, Not answering, Address changed, Gone from config, Cluster made again | Opens it |
-| Available to add | What a source offers that the list does not hold (an operator-file target, the other graphs of a server or cluster Studio reaches), with its source; a control plane to sign in to; Browse clusters by organization; the text typed, as an address; while the list is empty, the recipe for a graph on this computer (spec 029) | Adds it and opens it; signs in; looks at the address |
+| Graphs | Your graphs: each entry, named by its label or id and by where it lives ("Organization · cluster", or a server's host and port), marked only when it needs the person: Sign in, Needs a token, Token refused, No access, Not answering, Address changed, Gone from config, Cluster made again. Then a control plane to sign in to, Browse clusters by organization, while the list is empty the recipe for a graph on this computer (spec 029), and Add a graph… ("Add <address>…" when the text typed reads as one) | Opens it; signs in; shows the view, carrying an address typed to Add, which looks at it at once |
+| Add | All graphs (back); the text typed when it reads as an address; under each source ("From Omnigraph Cloud", "From your config file", "From <server>") what it offers that the list does not hold; under its control plane, a sign-in that lists more | Goes back; looks at the address, then lists a server's graphs under it or asks to sign in to a control plane; adds a graph and opens it; signs in |
+| Clusters | All graphs (back); each signed-in control plane's organizations and their clusters | See below |
 
 Under the list, the chosen row's panel holds what the graph's page would offer, from the same
 decision (`open_failure::connection_failure`, `page`): the sign-in, the token field and
@@ -553,3 +559,10 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     aborted; a page drawn in place of a tab left the keyboard in the hidden tab, so neither the
     Graphs keys nor the page's "Open a graph…" reached the window; and the palette gave the
     keyboard back to a view no longer drawn, so the graph chosen never opened.
+24. **Adding a graph is a view of its own** (2026-12-07). Graphs listed "Available to add"
+    under the person's graphs, and an address was added by typing it into the field that
+    searched them, so opening and adding shared one list and one field and neither was clear.
+    The scope now has three views (`View`: Graphs, Add, Clusters), and one row kind shows each
+    (`GraphRow::Show`), replacing By cluster and All graphs. Graphs ends with Add a graph…; Add
+    lists what each source offers under the source's name and takes an address typed, which
+    Graphs carries to it.
