@@ -17,8 +17,8 @@ Studio is and how to install it: the [README](../README.md). Rules every change 
   libraries, and `nix build` for `result/bin/omnigraph-studio` (`flake.nix`).
 - An Omnigraph server of `v0.14.0` or later (HTTP contract 0.14). Studio refuses a server
   that speaks another contract, such as Omnigraph 0.13, and its query checks follow `v0.17.1`.
-- For the agent panel, the `omnigraph` CLI of `v0.15.0` or later (`graph_store::compat`); for
-  the sample graph, `v0.14.0` or later. Omnigraph's installer puts it in `~/.local/bin`:
+- For the sample graph, the `omnigraph` CLI of `v0.14.0` or later (`graph_store::compat`).
+  Omnigraph's installer puts it in `~/.local/bin`:
 
   ```bash
   curl -fsSL https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/install.sh | bash

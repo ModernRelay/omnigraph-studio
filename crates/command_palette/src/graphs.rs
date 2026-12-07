@@ -310,7 +310,7 @@ impl GraphsState {
 }
 
 /// Whether a window has the graph at `address` open: it keeps its address, and its place in the
-/// list, until it is closed (spec 053, Correction 18). Read from the workspaces themselves, so the
+/// list, until it is closed (spec 053, Correction 16). Read from the workspaces themselves, so the
 /// window handling the event counts too.
 pub fn open_in_a_window(address: &Address, cx: &App) -> bool {
     studio_workspace::workspaces(cx)
@@ -1374,7 +1374,7 @@ impl CommandPalette {
                 ..
             } => {
                 // A graph open in a window keeps its address and its place in the list until it
-                // is closed (spec 053, Correction 18).
+                // is closed (spec 053, Correction 16).
                 let open = open_in_a_window(address, cx);
                 if open && need.is_none() {
                     status = Some("Open in a window".into());

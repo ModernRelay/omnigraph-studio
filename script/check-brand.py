@@ -15,8 +15,6 @@ import sys
 
 WRONG = re.compile(r"Omni[ -]?Graph|Omni[ -]graph")
 UPSTREAM = (
-    "crates/agent_panel/fixtures/omnigraph-operator-config.schema.json",
-    "crates/agent_panel/skill/upstream/",
     "crates/graph_client/openapi/",
     "crates/control_client/openapi/",
 )

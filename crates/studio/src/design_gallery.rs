@@ -5,7 +5,6 @@
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, Hsla, Render, SharedString, Window,
 };
-use studio_actions::agent::{Allow, AllowAlways, OpenAgent, Reject};
 use studio_ui::ds::Tipped;
 use studio_ui::ds::{
     self, ActivityRow, Dotted as _, SidebarRow, radii, size, space, surface, text,
@@ -255,7 +254,7 @@ impl Render for DesignGallery {
             ("person-000001", "Donald Dijkstra", "Researcher"),
             ("person-000002", "Grace Allen", "—"),
         ];
-        // A grid card, as an agent's record cards draw one; the type table draws the same cells
+        // A grid card; the type table draws the same cells
         // with no card, flush in its document under its toolbar: header cells of the kind's
         // icon and a muted name (the first ordering the rows, in ink, its menu shown as under
         // the pointer), then data cells, every cell's rule on its right but the last's; the
@@ -355,22 +354,15 @@ impl Render for DesignGallery {
             )
             .child(ds::inset_label("Recent", size::PALETTE_ROW))
             .child(
-                ds::inset_panel(cx)
-                    .child(palette_row(
-                        "g-palette-agent",
-                        ds::icon_tile(IconName::ZedAssistant, cx),
-                        "Agent: open agent",
-                        ds::KeyCaps::for_action_in(&OpenAgent, &focus).into_any_element(),
-                    ))
-                    .child(
-                        palette_row(
-                            "g-palette-person",
-                            ds::tile(cx).child(ds::type_dot("Person", &demo_tints())),
-                            "Person",
-                            text::muted("node · 200 rows").into_any_element(),
-                        )
-                        .toggle_state(true),
-                    ),
+                ds::inset_panel(cx).child(
+                    palette_row(
+                        "g-palette-person",
+                        ds::tile(cx).child(ds::type_dot("Person", &demo_tints())),
+                        "Person",
+                        text::muted("node · 200 rows").into_any_element(),
+                    )
+                    .toggle_state(true),
+                ),
             )
             .child(
                 h_flex()
@@ -534,78 +526,25 @@ impl Render for DesignGallery {
                 cx,
             ));
 
-        let card = ds::card(cx)
-            .child(
-                ds::card_header(cx)
-                    .child(studio_ui::ds::icon::meta(IconName::Pencil))
-                    .child(text::body("Retitle person-000000"))
-                    .child(div().flex_1())
-                    .child(ds::meta(IconName::GitBranch, "agent/20261012-095049"))
-                    .child(studio_ui::ds::tag("new", cx)),
-            )
-            .child(
-                ds::card_body()
-                    .child(ds::code_block(
-                        "query retitle($id: String, $title: String) {\n  update Person set { title: $title } where @id = $id\n}",
-                        cx,
-                    ))
-                    .child(
-                        ds::fields()
-                            .child(ds::field("$id", text::code("person-000000", cx)))
-                            .child(ds::field("$title", text::code("Retitled by the agent", cx))),
-                    ),
-            )
-            .child(
-                ds::card_footer(cx)
-                    .child(
-                        studio_ui::ds::button("g-allow", "Allow")
-                            .start_icon(
-                                Icon::new(IconName::Check),
-                            )
-                            .key_binding(ui::KeyBinding::for_action_in(&Allow, &focus, cx)),
-                    )
-                    .child(
-                        studio_ui::ds::button("g-always", "Always on this branch")
-                            .start_icon(
-                                Icon::new(IconName::CheckDouble),
-                            )
-                            .key_binding(ui::KeyBinding::for_action_in(&AllowAlways, &focus, cx)),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        studio_ui::ds::button("g-reject", "Reject")
-                            .start_icon(
-                                Icon::new(IconName::Close),
-                            )
-                            .key_binding(ui::KeyBinding::for_action_in(&Reject, &focus, cx)),
-                    ),
-            );
-
         let feed_rows = vec![
             ActivityRow::new(
                 "f1",
-                IconName::ZedAssistant,
-                "Studio agent",
+                IconName::Person,
+                "act-dev",
                 "failed to change",
                 "3m ago",
             )
             .status(ds::Status::Failed)
             .object("person-000014")
-            .place("on", IconName::GitBranch, "agent/20261012-095049"),
-            ActivityRow::new(
-                "f2",
-                IconName::ZedAssistant,
-                "Studio agent",
-                "is proposing",
-                "31m ago",
-            )
-            .status(ds::Status::Running)
-            .object("Retitle person-000000"),
+            .place("on", IconName::GitBranch, "ops/retitle"),
+            ActivityRow::new("f2", IconName::Person, "act-dev", "is proposing", "31m ago")
+                .status(ds::Status::Running)
+                .object("Retitle person-000000"),
             ActivityRow::new("f3", IconName::Person, "act-dev", "committed", "1h ago")
-                .object("Agent change")
-                .place("to", IconName::GitBranch, "agent/20261012-084228"),
+                .object("Retitle person-000000")
+                .place("to", IconName::GitBranch, "ops/retitle"),
             ActivityRow::new("f4", IconName::Person, "act-dev", "created", "2h ago")
-                .object("agent/20261012-084228")
+                .object("ops/retitle")
                 .place("from", IconName::GitBranch, "main"),
             ActivityRow::new("f5", IconName::Person, "act-dev", "merged", "3h ago")
                 .object("review")
@@ -652,56 +591,6 @@ impl Render for DesignGallery {
                     )
                     .child(ds::button("g-retry", "Refresh").style(ButtonStyle::Outlined)),
                 ),
-            );
-
-        // The agent's composer, after the reference chat's: a notice strip attached to the top
-        // of a composer card, the message then its controls, and what the agent reaches under
-        // it; the reply's actions above, and the Conversations panel's launcher.
-        let composer = v_flex()
-            .gap(px(space::SM))
-            .child(
-                h_flex()
-                    .gap(px(space::SM))
-                    .items_center()
-                    .child(ds::row_icon_button("g-copy-reply", IconName::Copy))
-                    .child(text::meta("3 tool calls")),
-            )
-            .child(ds::attach_notice(
-                ds::notice_strip(cx).child(
-                    ds::notice_line()
-                        .child(ds::meta(IconName::GitBranch, "agent/20261021-122659"))
-                        .child(ds::meta(IconName::Pencil, "1"))
-                        .child(div().flex_1())
-                        .child(
-                            ds::button("g-review", "Review").start_icon(Icon::new(IconName::Eye)),
-                        ),
-                ),
-                ds::composer_card(cx)
-                    .child(text::muted("Ask about the graph, or ask for a change…"))
-                    .child(
-                        ds::composer_controls()
-                            // The model picker, as the agent panel draws it: a ghost button,
-                            // a pill since it is labelled.
-                            .child(
-                                ds::button("g-agent", "Claude Opus")
-                                    .style(ButtonStyle::Subtle)
-                                    .color(Color::Muted)
-                                    .start_icon(Icon::new(IconName::ZedAssistant)),
-                            )
-                            .child(ds::composer_button("g-send", IconName::ArrowUp, true, cx)),
-                    ),
-                cx,
-            ))
-            .child(div().w_full().flex().justify_center().child(ds::meta_row([
-                text::meta("Reads knowledge at main").into_any_element(),
-                text::meta("writes only to a branch of its own").into_any_element(),
-            ])))
-            .child(
-                ds::button("g-ask", "Ask the agent")
-                    .style(ButtonStyle::Outlined)
-                    .full_width()
-                    .start_icon(Icon::new(IconName::ZedAssistant))
-                    .key_caps(ds::KeyCaps::for_action_in(&OpenAgent, &focus)),
             );
 
         let settings_rows = ds::card(cx)
@@ -955,16 +844,10 @@ impl Render for DesignGallery {
                         div().w(px(size::READING_WIDTH)).child(table),
                     )),
             )
-            .child(
-                h_flex()
-                    .gap(px(space::XXXL))
-                    .items_start()
-                    .child(section("Card", div().w(px(size::MODAL_WIDTH)).child(card)))
-                    .child(section(
-                        "Empty state",
-                        div().w(px(size::STATE_DETAIL_WIDTH)).child(empty),
-                    )),
-            )
+            .child(section(
+                "Empty state",
+                div().w(px(size::STATE_DETAIL_WIDTH)).child(empty),
+            ))
             .child(section(
                 "Command palette · tray, inset groups, tiles, key caps",
                 palette,
@@ -991,17 +874,13 @@ impl Render for DesignGallery {
                 div().w(px(size::READING_WIDTH)).child(settings_rows),
             ))
             .child(section(
-                "Agent composer · notice strip, reply actions, launcher",
-                div().w(px(size::MODAL_WIDTH)).child(composer),
-            ))
-            .child(section(
                 "Activity",
                 div().w(px(size::READING_WIDTH)).child(feed),
             ))
             .child(section(
                 "Callout",
                 div().w(px(size::MODAL_WIDTH)).child(
-                    studio_ui::ds::callout(Severity::Error, "The agent stopped")
+                    studio_ui::ds::callout(Severity::Error, "The query failed")
                         .description("Errors are the one place for a sentence."),
                 ),
             ))

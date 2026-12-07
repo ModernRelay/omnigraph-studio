@@ -4,7 +4,7 @@
 //! extensions:
 //!
 //! - `x-section`: the left-nav section; a field without one takes its parent's.
-//! - `x-control`: a control whose options come from the running app (`theme`, `font`, `agent`).
+//! - `x-control`: a control whose options come from the running app (`theme`, `font`).
 //! - `x-step`: the stepper increment of a number.
 //! - `x-hidden`: edited in `settings.json` only.
 //! - `x-per-graph`: a graph may override it under `graphs` ([`Scope::Graph`]).
@@ -435,20 +435,13 @@ mod tests {
                 "studio.health_check_seconds",
                 "studio.show_performance",
                 "studio.auto_update",
-                "omnigraph_cli",
                 "default_control_plane",
-                "agent.command",
-                "agent.ask_before_writes",
-                "agent.outside_agents",
-                "agent.keep_address",
-                "agent.panel_ui_tools",
-                "agent.raise_window",
                 "models.fast",
                 "models.filter",
                 "models.careful",
                 "models.key_stored",
             ],
-            "agent.env, a map, and panels are edited in settings.json or elsewhere"
+            "maps and panels are edited in settings.json or elsewhere"
         );
         assert_eq!(
             sections(),
@@ -458,7 +451,6 @@ mod tests {
                 "Connection",
                 "Updates",
                 "Omnigraph Cloud",
-                "Agent",
                 "Models"
             ]
         );
@@ -499,18 +491,9 @@ mod tests {
             field("ui_font_family").kind,
             FieldKind::Custom("font".into())
         );
-        assert_eq!(field("agent.command").section, "Agent");
-        assert_eq!(field("agent.ask_before_writes").kind, FieldKind::Toggle);
         // A doc comment's lines are one paragraph.
-        assert!(!field("agent.ask_before_writes").description.contains('\n'));
+        assert!(!field("default_control_plane").description.contains('\n'));
         assert_eq!(field("studio.auto_update").title, "Update automatically");
-        let cli = field("omnigraph_cli");
-        assert_eq!(cli.title, "Omnigraph CLI");
-        assert_eq!(cli.kind, FieldKind::Text { nullable: true });
-        assert_eq!(
-            cli.section, "Connection",
-            "the agent's CLI, beside the servers it reaches"
-        );
     }
 
     #[test]

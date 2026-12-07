@@ -19,11 +19,6 @@ pub mod logging;
 mod menus;
 mod reduce_motion;
 mod settings_view;
-mod ui_tools;
-#[cfg(test)]
-mod ui_tools_canvas_tests;
-#[cfg(test)]
-mod ui_tools_tests;
 mod update_status;
 
 use std::collections::HashSet;
@@ -73,9 +68,6 @@ pub fn init(cx: &mut App) {
     query_editor::init(cx);
     review::init(cx);
     history::init(cx);
-    agent_panel::init(cx);
-    // The UI tools and their server (spec 032). Nothing starts here.
-    ui_tools::init(cx);
 
     #[cfg(debug_assertions)]
     studio_workspace::register_item_kind(cx, "design-system", |_, workspace, window, cx| {
@@ -216,23 +208,6 @@ pub fn init(cx: &mut App) {
                 cx.open_url(&waitlist::url(waitlist::Surface::named(
                     action.from.as_deref(),
                 )))
-            },
-        );
-        workspace.register_action(|_, _: &studio_actions::workspace::ToggleMcpServer, _, cx| {
-            studio_settings::update(cx, |settings| {
-                settings.agent.outside_agents = !settings.agent.outside_agents
-            });
-        });
-        workspace.register_action(
-            |_, _: &studio_actions::workspace::ReplaceMcpToken, window, cx| {
-                ui_tools::replace_agent_token(window, cx);
-            },
-        );
-        workspace.register_action(
-            |workspace, _: &studio_actions::workspace::OpenAgentSettings, window, cx| {
-                if let Some(view) = open_settings(workspace, window, cx) {
-                    view.update(cx, |view, cx| view.show_section("Agent", window, cx));
-                }
             },
         );
         if let Some(updater) = Updater::global(cx) {
@@ -2193,7 +2168,7 @@ mod start_tests {
 
     /// A window opens with every feature's part of the workspace made and drawn. Each feature
     /// makes its part while the workspace is being made (`observe_new`), when reading the
-    /// workspace panics: the Conversations panel's read of the shown tab there aborted every
+    /// workspace panics: a panel's read of the shown tab there aborted every
     /// launch before a window showed.
     #[gpui::test]
     fn a_window_opens_with_every_feature(cx: &mut TestAppContext) {
@@ -2206,7 +2181,6 @@ mod start_tests {
             query_editor::init(cx);
             review::init(cx);
             history::init(cx);
-            agent_panel::init(cx);
         });
         let (_workspace, cx) = cx.add_window_view(Workspace::new);
         cx.update(|window, _| window.refresh());

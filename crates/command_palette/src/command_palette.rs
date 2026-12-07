@@ -3,7 +3,7 @@
 //! those the sources offer (spec 053), the graph's types, nodes found by id or name in every type
 //! (spec 031), queries (open tabs, saved files and stored queries) and branches.
 //! Scope tabs narrow it (All ⌘1, Graphs ⌘2, Types ⌘3, Nodes ⌘4, Queries ⌘5, Branches ⌘6,
-//! Commands ⌘7); Tab hands the text to the agent. ⌘K opens All, ⌥⌘O Graphs, ⌘P Nodes, ⌘⇧B
+//! Commands ⌘7); Tab and ⇧Tab move to the next and previous scope. ⌘K opens All, ⌥⌘O Graphs, ⌘P Nodes, ⌘⇧B
 //! Branches, and in an open palette ⌘P and ⌘⇧B change the scope and keep the text; `?` opens
 //! the keyboard shortcuts available where the person is.
 //!
@@ -38,9 +38,8 @@ use graph_store::node_search::{MatchRank, NodeHit, TypeHits, hit_matches};
 use graph_store::scope::ReadScope;
 use graph_store::{EntityKind, GraphSession, Loadable, SessionEvent};
 use serde_json::Value;
-use studio_actions::agent::Ask;
 use studio_actions::graph::{OpenQueryFile, OpenSavedView, OpenStoredQuery, OpenType};
-use studio_actions::palette::{AskAgent, ShowScope};
+use studio_actions::palette::{NextScope, PreviousScope, ShowScope};
 use studio_actions::workspace::{
     GoTo, OpenGraph, ShowKeyBindings, SwitchBranch, ToggleCommandPalette,
 };
@@ -494,7 +493,6 @@ fn command_icon(name: &str) -> IconName {
         "studio_review" => IconName::GitBranch,
         "studio_canvas" => IconName::Crosshair,
         "studio_ontology" => IconName::GitGraph,
-        "studio_agent" => IconName::ZedAssistant,
         "studio_tree" => IconName::ListTree,
         "studio_graph" => IconName::Blocks,
         name if name.starts_with("studio") => IconName::BoltOutlined,
@@ -1164,8 +1162,21 @@ impl CommandPalette {
         window.dispatch_action(action, cx);
     }
 
-    /// Tab: the text goes to the agent as a question (spec 011's Ask).
-    fn ask_agent(&mut self, _: &AskAgent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Tab: the next scope, after the last the first. A panel field keeps its Tab.
+    fn next_scope(&mut self, _: &NextScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_scope(1, window, cx);
+    }
+
+    /// ⇧Tab: the previous scope, before the first the last.
+    fn previous_scope(&mut self, _: &PreviousScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_scope(Scope::TABS.len() - 1, window, cx);
+    }
+
+    /// Shows the scope `by` places on from the one shown, round the tabs.
+    fn step_scope(&mut self, by: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.mode.scope() else {
+            return;
+        };
         if self
             .graphs
             .as_ref()
@@ -1173,13 +1184,11 @@ impl CommandPalette {
         {
             return;
         }
-        let text = self.query.read(cx).text(cx).trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        self.give_back_focus(window, cx);
-        cx.emit(DismissEvent);
-        window.dispatch_action(Box::new(Ask { text }), cx);
+        let at = Scope::TABS
+            .iter()
+            .position(|tab| *tab == scope)
+            .unwrap_or(0);
+        self.set_scope(Scope::TABS[(at + by) % Scope::TABS.len()], window, cx);
     }
 
     fn update_matches(&mut self, cx: &mut Context<Self>) {
@@ -1937,7 +1946,6 @@ impl Render for CommandPalette {
         };
         let description = self.selected_description();
         let graph_panel = self.render_graph_panel(window, cx);
-        let typed = !self.query.read(cx).is_empty(cx);
         let focus = self.query.focus_handle(cx);
         // The scope tabs, as text tabs; each carries its ⌘ number in the tooltip.
         let tabs = self.mode.scope().map(|current| {
@@ -1966,8 +1974,7 @@ impl Render for CommandPalette {
             }
             h_flex().child(tabs)
         });
-        // The keys that work here, as caps on the tray: the list's, then Tab once there is
-        // text to hand the agent.
+        // The keys that work here, as caps on the tray: the list's,
         let hint = |action: &dyn Action, label: &'static str| {
             studio_ui::ds::key_hint(action, label, &focus, cx).raised()
         };
@@ -1985,10 +1992,7 @@ impl Render for CommandPalette {
             .when(new_window, |hints| {
                 hints.child(hint(&menu::SecondaryConfirm, "New window"))
             })
-            .child(hint(&menu::Cancel, "Close"))
-            .when(typed && self.mode != Mode::Keys, |hints| {
-                hints.child(hint(&AskAgent, "Ask"))
-            });
+            .child(hint(&menu::Cancel, "Close"));
         v_flex()
             .key_context("CommandPalette Picker")
             .on_action(cx.listener(Self::select_next))
@@ -1999,9 +2003,10 @@ impl Render for CommandPalette {
             .on_action(cx.listener(Self::secondary_confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::show_scope))
+            .on_action(cx.listener(Self::next_scope))
+            .on_action(cx.listener(Self::previous_scope))
             .on_action(cx.listener(Self::go_to))
             .on_action(cx.listener(Self::switch_branch))
-            .on_action(cx.listener(Self::ask_agent))
             // The reference palette, on Tower's corners: a grey tray holding white inset
             // panels, the search in one and each group of results in its own under its name,
             // the scope tabs between them, and the keys along the foot.
@@ -3161,6 +3166,30 @@ mod tests {
             cx.debug_bounds("palette-graph-panel").is_some(),
             "the chosen graph's panel is drawn"
         );
+    }
+
+    /// Tab shows the next scope and ⇧Tab the previous, round the tabs.
+    #[gpui::test]
+    async fn tab_steps_through_the_scopes(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::All, session, cx);
+        let mode = |palette: &Entity<CommandPalette>, cx: &mut VisualTestContext| {
+            palette.read_with(cx, |palette, _| palette.mode)
+        };
+        palette.update_in(cx, |palette, window, cx| {
+            palette.next_scope(&NextScope, window, cx)
+        });
+        assert_eq!(mode(&palette, cx), Mode::Picker(Scope::Graphs));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.previous_scope(&PreviousScope, window, cx);
+            palette.previous_scope(&PreviousScope, window, cx)
+        });
+        assert_eq!(mode(&palette, cx), Mode::Picker(Scope::Commands));
+        palette.update_in(cx, |palette, window, cx| {
+            palette.next_scope(&NextScope, window, cx)
+        });
+        assert_eq!(mode(&palette, cx), Mode::Picker(Scope::All));
     }
 
     /// Graphs is the second scope, so ⌘2 shows it and the others follow it in order.

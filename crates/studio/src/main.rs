@@ -7,15 +7,9 @@ use gpui::App;
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    let command = args.next();
-    // On Windows the agent starts through this executable, which runs it without Omnigraph's
-    // credentials in its environment (spec 013).
-    if command.as_deref() == Some(std::ffi::OsStr::new(agent_panel::LAUNCH_COMMAND)) {
-        std::process::exit(agent_panel::launch_agent(args));
-    }
     // `omnigraph-studio token set|forget <server-url>`: hands Studio a server's token from
     // another program, on standard input (spec 053, Credentials).
-    if command.as_deref() == Some(std::ffi::OsStr::new("token")) {
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("token")) {
         token(args.map(|arg| arg.to_string_lossy().into_owned()).collect());
     }
 

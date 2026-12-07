@@ -1,6 +1,6 @@
 # Omnigraph Studio privacy notice
 
-Last updated: 21 November 2026
+Last updated: 3 December 2026
 
 This notice covers the Omnigraph Studio desktop app ("Studio"). It says where your graphs go;
 what Studio sends to us, which from version 0.4.7 is no report of any kind; which requests
@@ -56,8 +56,8 @@ Versions after 0.4.10 read the list only once you have stored an OpenRouter key,
 
 ## Features you set up yourself
 
-Two features send what they work on to a company other than us. Neither sends anything until
-you set it up, and we receive nothing from either.
+One feature sends what it works on to a company other than us. It sends nothing until you set
+it up, and we receive nothing from it.
 
 **AI features, with your own OpenRouter key.** Once you store an OpenRouter key in Settings, an
 AI feature you use sends its input to OpenRouter and the model named in Settings, under your
@@ -81,11 +81,6 @@ user agent (`Omnigraph-Studio/<version>`).
 
 Without a key, no AI feature sends anything and, in versions after 0.4.10, Studio sends
 nothing to OpenRouter at all. Removing the key in Settings stops all of it.
-
-**The agent panel, with an agent you choose.** The agent panel runs the agent program you name
-in Settings, such as Claude Code or Codex, on your computer. What you write to it and what it
-reads from your graph go where that agent sends them: for those two, to the agent's provider,
-under your account with them. Studio runs no agent until you choose one.
 
 ## The builds that sent reports
 

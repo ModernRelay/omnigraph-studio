@@ -255,7 +255,7 @@ impl ViewLink {
     }
 }
 
-/// A node by its type and id, as an action that names nodes takes it (spec 032).
+/// A node by its type and id, as an action that names nodes takes it.
 #[derive(
     Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
 )]
@@ -264,7 +264,7 @@ pub struct NodeId {
     pub id: String,
 }
 
-/// An expansion of several nodes' neighbourhoods (spec 032), as the canvas and the tree take it:
+/// An expansion of several nodes' neighbourhoods, as the canvas and the tree take it:
 /// the nodes (none: the marked nodes, else the selected one), the relationships to open
 /// (`out:WorksAt`, `in:Knows`; none: every one), how deep, and how many of each relationship's
 /// neighbours a second level opens and a canvas draws.
@@ -331,14 +331,6 @@ pub mod workspace {
             About,
             /// Open Studio's settings.
             OpenSettings,
-            /// Open Studio's settings at Agent: the agent the panel runs, and Studio's MCP server
-            /// for external agents.
-            OpenAgentSettings,
-            /// Start or stop Studio's MCP server for external agents.
-            ToggleMcpServer,
-            /// Replace the MCP server's token: every external agent holding the old one is
-            /// refused from then on, until its command is copied again.
-            ReplaceMcpToken,
             /// Switch the window's graph to another branch.
             SwitchBranch,
             /// Open a new window.
@@ -438,7 +430,7 @@ pub mod workspace {
     }
 
     /// Show a panel in its dock and give it the keyboard: `types`, `queries`, `branches`,
-    /// `commits`, `agent-conversations`, `inspector`, `activity`.
+    /// `commits`, `inspector`, `activity`.
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
     #[action(namespace = studio)]
     pub struct ActivatePanel {
@@ -500,8 +492,10 @@ pub mod palette {
     actions!(
         studio_palette,
         [
-            /// Hand the palette's text to the agent as a question.
-            AskAgent,
+            /// Show the palette's next scope.
+            NextScope,
+            /// Show the palette's previous scope.
+            PreviousScope,
         ]
     );
 
@@ -1467,58 +1461,6 @@ pub mod ontology {
             Open,
         ]
     );
-}
-
-pub mod agent {
-    use gpui::{Action, actions};
-    use schemars::JsonSchema;
-    use serde::Deserialize;
-
-    actions!(
-        studio_agent,
-        [
-            /// Open the agent: its open tab, else the graph's last conversation, else a new
-            /// one.
-            OpenAgent,
-            /// Send the message in the agent composer; while the agent works, queue it.
-            Send,
-            /// Stop the agent's turn and send the message in the composer at once.
-            SendNow,
-            /// Drop every message waiting in the agent's queue.
-            ClearQueue,
-            /// Stop the agent's current turn.
-            Stop,
-            /// Allow the change or request the agent is waiting on.
-            Allow,
-            /// Allow this and every later change on the agent's branch in this session.
-            AllowAlways,
-            /// Reject the change or request the agent is waiting on.
-            Reject,
-            /// Start the agent again on this conversation after it stopped.
-            Restart,
-            /// Start a new conversation with the agent in a tab of its own.
-            NewConversation,
-            /// Show the graph's agent conversations in the sidebar.
-            ShowConversations,
-        ]
-    );
-
-    /// Ask the agent a question about the graph.
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_agent)]
-    pub struct Ask {
-        pub text: String,
-    }
-
-    /// Open one of the graph's agent conversations.
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_agent)]
-    pub struct OpenConversation {
-        pub session: String,
-        /// Open as the pane's preview tab, which the next preview replaces.
-        #[serde(default)]
-        pub preview: bool,
-    }
 }
 
 pub mod update {

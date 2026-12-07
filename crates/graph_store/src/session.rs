@@ -127,13 +127,15 @@ impl OutcomeKind {
     }
 }
 
-/// A write [`GraphSession::external_write`] counts while it runs. It can travel to the task that
-/// sends it, off the main thread.
+/// A write [`GraphSession::external_write`] counts while it runs, to let a test decide when its
+/// outcome arrives.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use = "a write dropped without its outcome is recorded as unknown"]
 pub struct ExternalWrite {
     done: oneshot::Sender<OutcomeKind>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ExternalWrite {
     /// Records how the write ended.
     pub fn finish(self, outcome: OutcomeKind) {
@@ -423,7 +425,7 @@ struct DegreeAt {
 /// How many nodes' counts a session keeps.
 const DEGREE_COUNTS: usize = 16_384;
 
-/// How many writes' outcomes the activity log keeps: an agent can write thousands of times in
+/// How many writes' outcomes the activity log keeps: a script can write thousands of times in
 /// one session.
 const OUTCOMES: usize = 1_000;
 /// The most deleted branches remembered so a late save keeps no draft on them.
@@ -1333,15 +1335,8 @@ impl GraphSession {
         self.connection.read(cx).client().base_url().to_owned()
     }
 
-    /// The client the agent gateway forwards the agent CLI's own requests through, inside the
-    /// sandbox the gateway enforces. The one client a crate outside `graph_store` holds: the
-    /// CLI's reads are its own, not the session's.
-    pub fn gateway_client(&self, cx: &App) -> GraphClient {
-        self.client(cx)
-    }
-
     /// A node's name when the session already holds it, from a node-search index (spec 031),
-    /// without reading: an agent's answer names a tab by it (spec 032).
+    /// without reading: a tab is named by it before the node is read.
     pub fn known_label(&self, type_name: &str, id: &str) -> Option<String> {
         self.node_indexes.known_label(type_name, id)
     }
@@ -2080,8 +2075,7 @@ impl GraphSession {
     /// This graph's one key for what Studio saves of it: its address's
     /// ([`crate::graph_list::Address::key`]), `server:<url>/<graph>` or
     /// `cluster:<route host>/<organization>/<cluster_id>@<incarnation>/<graph>`. Its settings
-    /// (spec 002), its tabs and drafts, its saved queries' folder and its agent conversations
-    /// are filed under it.
+    /// (spec 002), its tabs and drafts and its saved queries' folder are filed under it.
     pub fn overrides_key(&self) -> String {
         self.address.key()
     }
@@ -2896,8 +2890,8 @@ impl GraphSession {
         self.read_access(branch, cx);
     }
 
-    /// The server refused the token a request of this graph carried (a read, a write, or the
-    /// agent's through its gateway; [`Unauthorized::TokenRefused`]): it may have lapsed, so the
+    /// The server refused the token a request of this graph carried (a read or a write;
+    /// [`Unauthorized::TokenRefused`]): it may have lapsed, so the
     /// connection asks its source again, once for the token held
     /// ([`Connection::request_refused`]). A 401 that refused no token (one that never arrived, as
     /// a proxy drops it) is not told here: the next token would fare no better.
@@ -4634,18 +4628,15 @@ impl GraphSession {
         )
     }
 
-    /// A write sent on the person's behalf outside this session's own calls, as the agent's
-    /// CLI writes through Studio's gateway (spec 013), from the moment it is sent: it counts
-    /// among the writes in flight until [`ExternalWrite::finish`] records its outcome with
-    /// Studio's own writes, and views of the branch learn of its commit. Dropped without an
-    /// outcome, as when Studio stops the write's task, it is recorded as unknown.
-    /// `moves_branches`, for a write that creates or deletes `branch`, reads the branch list
-    /// again once it went through.
+    /// For tests: a write in flight whose outcome the test chooses. It counts among the writes
+    /// in flight until [`ExternalWrite::finish`] records its outcome with the session's own
+    /// writes, and views of the branch learn of its commit. Dropped without an outcome, it is
+    /// recorded as unknown.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn external_write(
         &mut self,
         branch: String,
         description: String,
-        moves_branches: bool,
         cx: &mut Context<Self>,
     ) -> ExternalWrite {
         let (done, outcome) = oneshot::channel();
@@ -4657,15 +4648,7 @@ impl GraphSession {
                 reason: "Studio stopped before the server answered.".into(),
             });
             this.update(cx, |this, cx| {
-                let went_through = matches!(
-                    outcome,
-                    OutcomeKind::Committed { .. } | OutcomeKind::Held { .. }
-                );
-                let moved = (moves_branches && went_through).then(|| branch.clone());
                 this.finish_write(WriteLog::new(branch, description), outcome, None, cx);
-                if let Some(moved) = moved {
-                    this.read_branches(Some(moved), cx);
-                }
             })
             .ok();
         })
@@ -4707,7 +4690,7 @@ impl GraphSession {
     }
 
     /// What Studio wrote in commit `commit`, in its own words, when it made the commit this
-    /// session: one of its writes, or one it sent for the agent's CLI (spec 046, after #146).
+    /// session: one of its writes (spec 046, after #146).
     /// Omnigraph keeps no operation or message with a commit (E60), so another writer's commit
     /// has none.
     pub fn own_words(&self, commit: &str) -> Option<&str> {
@@ -5091,8 +5074,7 @@ fn outcome_kind<T>(
 }
 
 /// What a write never sent says of itself where its outcome is logged, a refusal in the
-/// constitution's sense (nothing was written): why, and that nothing was sent. The agent's
-/// gateway says the same of the requests it never sends.
+/// constitution's sense (nothing was written): why, and that nothing was sent.
 pub fn nothing_sent(why: &str) -> String {
     format!("{}, so nothing was sent.", studio_ui::clause(why))
 }
@@ -6063,7 +6045,7 @@ mod tests {
         };
         session.update(cx, |session, cx| {
             session
-                .external_write("agent/x".into(), "w".into(), false, cx)
+                .external_write("other/x".into(), "w".into(), cx)
                 .finish(committed("c2"));
         });
         cx.run_until_parked();
@@ -6074,7 +6056,7 @@ mod tests {
         );
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "w".into(), false, cx)
+                .external_write("main".into(), "w".into(), cx)
                 .finish(committed("c3"));
         });
         cx.run_until_parked();
@@ -6091,7 +6073,7 @@ mod tests {
         for commit in ["c4", "c5", "c6"] {
             session.update(cx, |session, cx| {
                 session
-                    .external_write("main".into(), "w".into(), false, cx)
+                    .external_write("main".into(), "w".into(), cx)
                     .finish(committed(commit));
             });
             cx.run_until_parked();
@@ -6113,7 +6095,7 @@ mod tests {
         failing.store(true, Ordering::SeqCst);
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "w".into(), false, cx)
+                .external_write("main".into(), "w".into(), cx)
                 .finish(committed("c7"));
         });
         cx.run_until_parked();
@@ -6233,10 +6215,10 @@ mod tests {
     ) {
         let session = listing_session(r#"{"branches":["main"]}"#, "main", cx);
         let first = session.update(cx, |session, cx| {
-            session.external_write("main".into(), "sent".into(), false, cx)
+            session.external_write("main".into(), "sent".into(), cx)
         });
         let second = session.update(cx, |session, cx| {
-            session.external_write("main".into(), "stopped".into(), false, cx)
+            session.external_write("main".into(), "stopped".into(), cx)
         });
         session.read_with(cx, |session, _| assert_eq!(session.writes_in_flight, 2));
         first.finish(OutcomeKind::Refused {
@@ -6321,7 +6303,7 @@ mod tests {
             };
             session.update(cx, |session, cx| {
                 session
-                    .external_write("main".into(), format!("write {n}"), false, cx)
+                    .external_write("main".into(), format!("write {n}"), cx)
                     .finish(refused);
             });
             cx.run_until_parked();
@@ -8094,7 +8076,7 @@ mod tests {
         // A commit on main: its head is read again.
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "w".into(), false, cx)
+                .external_write("main".into(), "w".into(), cx)
                 .finish(OutcomeKind::Committed {
                     commit: Some("c3".into()),
                 });
@@ -9341,8 +9323,7 @@ mod tests {
     /// 403), and is not sent again; once the server takes a write with the next token, its lapse
     /// in turn asks again, though no read took it; one whose token never arrived asks
     /// nothing. Before, only a read's 401 asked, and only a read taken let the next lapse ask,
-    /// so once a token lapsed writes and the agent's requests were refused until a read
-    /// happened to notice.
+    /// so once a token lapsed writes were refused until a read happened to notice.
     #[gpui::test]
     async fn a_write_refused_for_its_token_asks_the_source_again(cx: &mut TestAppContext) {
         /// Gives `t1`, `t2`, `t3` in turn, then `t3` again.
@@ -9632,7 +9613,7 @@ mod tests {
     /// What Studio saves of a graph is filed by its address (spec 053): a server's graph by the
     /// server's URL in canonical form, a managed cluster's by the cluster's identity, whatever the
     /// connection is called. Another server's graph of the same id is another key, so it inherits
-    /// none of the first one's settings, tabs, saved queries or conversations.
+    /// none of the first one's settings, tabs or saved queries.
     #[gpui::test]
     fn a_graphs_saved_state_is_filed_by_its_address(cx: &mut TestAppContext) {
         let http = FakeHttpClient::with_404_response();
@@ -9813,7 +9794,7 @@ mod tests {
         );
     }
 
-    /// One of Studio's own commits that names no parent (an agent's write) is placed by a head
+    /// One of Studio's own commits whose answer names no parent is placed by a head
     /// read; found at the head, it is not another writer's commit, and lands once.
     #[gpui::test]
     async fn an_own_commit_a_head_read_places_lands_once(cx: &mut TestAppContext) {
@@ -9838,7 +9819,7 @@ mod tests {
         served.lock().unwrap().commit("c2", Vec::new());
         session.update(cx, |session, cx| {
             session
-                .external_write("main".into(), "Agent write".into(), false, cx)
+                .external_write("main".into(), "Write".into(), cx)
                 .finish(OutcomeKind::Committed {
                     commit: Some("c2".into()),
                 });

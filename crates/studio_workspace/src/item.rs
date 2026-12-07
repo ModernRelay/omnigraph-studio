@@ -61,91 +61,6 @@ pub struct InspectedNode {
     pub snapshot: Option<String>,
 }
 
-/// What a tab has selected, as identifiers only: what a reader of the window is told (a UI
-/// tool, spec 032). It never holds a property value or a row.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SelectedIds {
-    /// The type of the nodes selected, when they share one.
-    pub type_name: Option<String>,
-    /// The nodes selected, by id: a table's marked rows or the row under its cursor, a canvas's
-    /// marked chips or its selected one, a tree's selected row, a page's node.
-    pub ids: Vec<String>,
-    /// The node a canvas or a tree walks from.
-    pub root: Option<(String, String)>,
-}
-
-/// A node in a view's outline: its type, its id, and the name the person sees, when known.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct OutlineNode {
-    pub type_name: String,
-    pub id: String,
-    pub label: Option<String>,
-}
-
-/// An edge drawn between two nodes, from the first's side: `out:WorksAt` from a person to a
-/// company. A query's result picture links nodes with no relationship named.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct OutlineEdge {
-    pub from: (String, String),
-    pub to: (String, String),
-    pub relationship: Option<String>,
-}
-
-/// One relationship of a node as a view shows it: open or not, how many it has when counted,
-/// and how many of them are shown.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutlineGroup {
-    pub node: (String, String),
-    pub relationship: String,
-    pub other_type: String,
-    pub count: Option<u64>,
-    pub expanded: bool,
-    pub shown: usize,
-}
-
-/// What a view that walks the graph shows, for a reader that does not draw it (a UI tool,
-/// spec 032; a test): identifiers, the names the person already sees, and how the view holds
-/// them. Never a property value beyond a name.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ViewOutline {
-    pub root: Option<OutlineNode>,
-    pub nodes: Vec<OutlineNode>,
-    pub edges: Vec<OutlineEdge>,
-    pub groups: Vec<OutlineGroup>,
-    /// What is selected, as JSON: a node, a relationship, or a "+K more".
-    pub selected: Option<serde_json::Value>,
-    /// The node cap left nodes out.
-    pub capped: bool,
-    /// The last expansion's second level was not opened for want of a confirmation: the nodes
-    /// and reads it would have asked about.
-    pub stopped: Option<(usize, usize)>,
-    /// What else the view says: its zoom, its history, nodes hidden.
-    pub facts: serde_json::Map<String, serde_json::Value>,
-}
-
-/// Why a view would not do what an action asks, as the view stands ([`Item::refuses`]). It
-/// states the fact; whoever asked words it for their reader (a UI tool for an agent, spec 032).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Refusal {
-    /// In the view's own words: what the action lacks or names that the view has not.
-    Says(String),
-    /// Nodes the action names that the view does not show, as "Type id" where the view lists
-    /// them.
-    NotShown(Vec<String>),
-    /// The view shows a query's result whole: it is not a walk, so nothing in it expands or
-    /// hides.
-    NotAWalk,
-    /// The relationship the action names is not open in the view.
-    RelationshipClosed,
-    /// It would open more than the view opens without asking the person: how many nodes (a
-    /// tree's rows) and reads. `confirms` says the action can carry the person's answer.
-    AsksFirst {
-        nodes: usize,
-        reads: usize,
-        confirms: bool,
-    },
-}
-
 /// What a tab adds to the status bar (spec 002): a few facts after the graph and branch, as
 /// Zed's status items, and the keys it answers, which the bar lists in a panel behind one
 /// button rather than spelling them out. A tab's controls belong in the tab.
@@ -227,7 +142,7 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
     /// What Copy Link carries for this tab: the thing, the view and the commit held, or a query's
     /// text. By default what [`Self::thing`], [`Self::view_kind`] and [`Self::held_at`] say, so a
     /// tab that can be named can be linked (navigation.md, R6); `None` is a tab that shows no
-    /// thing (settings, a conversation), which links to the graph.
+    /// thing (settings), which links to the graph.
     fn link(&self, cx: &App) -> Option<studio_actions::Link> {
         Some(studio_actions::Link::thing(
             self.thing(cx)?,
@@ -253,42 +168,6 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
     ) {
     }
 
-    /// What the tab has selected, as identifiers only: `None` when nothing is or the tab has no
-    /// selection to name. Read without making anything.
-    fn selected_ids(&self, _cx: &App) -> Option<SelectedIds> {
-        None
-    }
-
-    /// What the tab shows when it walks the graph (a canvas, a tree), for a reader that does
-    /// not draw it.
-    fn outline(&self, _cx: &App) -> Option<ViewOutline> {
-        None
-    }
-
-    /// The tab is still reading or laying out what the last action on it asked for: a reader
-    /// that wants what the action did waits while this holds.
-    fn settling(&self, _cx: &App) -> bool {
-        false
-    }
-
-    /// Does now what the tab leaves for its next draw (the reads and the layout a tab owes
-    /// while it is not drawn, `docs/drawing.md`), for a reader that waits on
-    /// [`Self::settling`] in a window the system is not drawing.
-    fn catch_up(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
-
-    /// Why the tab would not do what `action` asks, as it stands, or `None` when it would: a
-    /// node the action names that the tab does not show, nothing to act on, more than is
-    /// opened without asking. `on` is the node the action is to act on, when its caller
-    /// selects one first.
-    fn refuses(
-        &self,
-        _action: &dyn Action,
-        _on: Option<&studio_actions::NodeId>,
-        _cx: &App,
-    ) -> Option<Refusal> {
-        None
-    }
-
     /// The view this tab is (spec 020): by default the current entry of its view strip.
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind> {
         self.views(cx)
@@ -305,16 +184,11 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
         None
     }
 
-    /// The item has unsaved work; closing asks first.
+    /// The item has unsaved work; closing asks first, and the next preview does not take its
+    /// place (spec 020). Asked when a preview would replace the tab, and when the tab says its
+    /// state changed ([`ItemEvent::UpdateTab`]), which keeps it.
     fn is_dirty(&self, _cx: &App) -> bool {
         false
-    }
-
-    /// The item holds work that the next preview must not take the place of (spec 020): by
-    /// default its unsaved work. Asked when a preview would replace the tab, and when the tab
-    /// says its state changed ([`ItemEvent::UpdateTab`]), which keeps it.
-    fn keeps_preview(&self, cx: &App) -> bool {
-        self.is_dirty(cx)
     }
 
     /// The item reads an older commit than the branch head.
@@ -343,7 +217,7 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
 
     /// The tab shows what the window's graph reads from its server, so while a credential is
     /// missing its pane shows the graph's page instead ([`crate::open_failure`]).
-    /// A tab that reads nothing from it (settings, the agent) is drawn as it is.
+    /// A tab that reads nothing from it (settings) is drawn as it is.
     fn reads_graph(&self) -> bool {
         true
     }
@@ -367,20 +241,9 @@ pub trait ItemHandle: 'static {
     fn link(&self, cx: &App) -> Option<studio_actions::Link>;
     fn place_state(&self, cx: &App) -> Option<serde_json::Value>;
     fn restore_place(&self, state: &serde_json::Value, window: &mut Window, cx: &mut App);
-    fn selected_ids(&self, cx: &App) -> Option<SelectedIds>;
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind>;
-    fn outline(&self, cx: &App) -> Option<ViewOutline>;
-    fn settling(&self, cx: &App) -> bool;
-    fn catch_up(&self, window: &mut Window, cx: &mut App);
-    fn refuses(
-        &self,
-        action: &dyn Action,
-        on: Option<&studio_actions::NodeId>,
-        cx: &App,
-    ) -> Option<Refusal>;
     fn inspected(&self, cx: &mut App) -> Option<Inspected>;
     fn is_dirty(&self, cx: &App) -> bool;
-    fn keeps_preview(&self, cx: &App) -> bool;
     fn is_stale(&self, cx: &App) -> bool;
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn serialize(&self, cx: &App) -> Option<SavedItem>;
@@ -443,33 +306,8 @@ impl<T: Item> ItemHandle for Entity<T> {
         self.update(cx, |item, cx| item.restore_place(state, window, cx));
     }
 
-    fn selected_ids(&self, cx: &App) -> Option<SelectedIds> {
-        self.read(cx).selected_ids(cx)
-    }
-
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind> {
         self.read(cx).view_kind(cx)
-    }
-
-    fn outline(&self, cx: &App) -> Option<ViewOutline> {
-        self.read(cx).outline(cx)
-    }
-
-    fn settling(&self, cx: &App) -> bool {
-        self.read(cx).settling(cx)
-    }
-
-    fn catch_up(&self, window: &mut Window, cx: &mut App) {
-        self.update(cx, |item, cx| item.catch_up(window, cx));
-    }
-
-    fn refuses(
-        &self,
-        action: &dyn Action,
-        on: Option<&studio_actions::NodeId>,
-        cx: &App,
-    ) -> Option<Refusal> {
-        self.read(cx).refuses(action, on, cx)
     }
 
     fn inspected(&self, cx: &mut App) -> Option<Inspected> {
@@ -478,10 +316,6 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn is_dirty(&self, cx: &App) -> bool {
         self.read(cx).is_dirty(cx)
-    }
-
-    fn keeps_preview(&self, cx: &App) -> bool {
-        self.read(cx).keeps_preview(cx)
     }
 
     fn is_stale(&self, cx: &App) -> bool {

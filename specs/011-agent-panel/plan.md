@@ -1,6 +1,6 @@
 # 011: Agent panel
 
-Status: implemented · 2026-10-12. Since 2026-10-13 the agent reaches the graph only through the
+Status: **removed 2026-12-02** ("refactor!: remove the agents panel and ACP support"). This plan is kept as the record of what existed; no code, setting or dependency of it remains. Earlier status: implemented · 2026-10-12. Since 2026-10-13 the agent reaches the graph only through the
 `omnigraph` CLI and a Studio gateway ([spec 013](../013-agent-cli/plan.md)); the tools and
 proposal cards below are replaced by spec 013's write cards. Since 2026-10-28 Studio serves no
 MCP server: each conversation works in a folder of its own, where the agent runs `./omnigraph`

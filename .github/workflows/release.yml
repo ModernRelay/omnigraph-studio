@@ -417,7 +417,7 @@ jobs:
 
           On Windows, run the installer. It installs Studio for you alone, without administrator rights, into \`%LOCALAPPDATA%\\Programs\\Omnigraph Studio\`, with a Start menu entry; Installed apps uninstalls it, and leaves your settings in \`%APPDATA%\\Omnigraph Studio\`. Or unzip the zip anywhere and run \`omnigraph-studio.exe\`. Neither is signed, so SmartScreen may ask first: choose More info, then Run anyway.
 
-          Studio connects to an Omnigraph server of v0.14.0 or later (HTTP contract 0.14); see the README for connecting and for a sample graph. The agent panel needs the \`omnigraph\` CLI at v0.15.0 or later.
+          Studio connects to an Omnigraph server of v0.14.0 or later (HTTP contract 0.14); see the README for connecting and for a sample graph.
           NOTES
           # A full release, so `latest` names it: Studio's updater and the CLI read it there. A
           # pre-release (`v0.3.0-rc.1`), or a release whose macOS app is not signed with the

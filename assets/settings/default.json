@@ -22,18 +22,7 @@
     "show_performance": true,
     "auto_update": true
   },
-  "omnigraph_cli": null,
   "default_control_plane": "https://platform.omnigraph.dev",
-  "agent": {
-    "command": [],
-    "env": {},
-    "ask_before_writes": false,
-    "outside_agents": true,
-    "keep_address": true,
-    "ui_tools_port": 24187,
-    "panel_ui_tools": true,
-    "raise_window": false
-  },
   "models": {
     "fast": "anthropic/claude-haiku-5.5",
     "filter": "google/gemini-3.8-flash",

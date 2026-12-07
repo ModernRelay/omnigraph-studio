@@ -109,7 +109,7 @@ fn open_listed(
 }
 
 /// Why the graph at `address` cannot leave its address now: a window has it open, whose tabs
-/// would be written again (spec 053, Correction 18).
+/// would be written again (spec 053, Correction 16).
 fn open_in_a_window(address: &Address, cx: &App) -> Option<String> {
     command_palette::open_in_a_window(address, cx)
         .then(|| format!("Close {} in its window first.", address.graph))

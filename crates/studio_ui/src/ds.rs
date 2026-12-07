@@ -314,9 +314,8 @@ pub mod size {
     /// The widest a column of prose runs when the window gives it more (focus mode): about 80
     /// characters of the buffer font, a comfortable measure.
     pub const PROSE: f32 = 720.;
-    /// A small gauge or spinner beside small text, and its stroke.
+    /// A small gauge or spinner beside small text.
     pub const GAUGE: f32 = 14.;
-    pub const GAUGE_STROKE: f32 = 2.;
     /// A document's own navigation column (the settings' sections).
     pub const NAV: f32 = 200.;
     /// A stepper's value between its − and +: two controls wide.
@@ -500,7 +499,7 @@ pub mod surface {
     }
 
     /// A tray: the grey sheet that holds white inset panels and raised controls (the command
-    /// palette's frame, a notice strip on the composer's card). In a light theme the
+    /// palette's frame). In a light theme the
     /// document's white less 4 %, as the reference palette's `#f4f5f5` frame; in a dark one
     /// the elevated surface, lighter than the document panels it holds.
     pub fn tray(cx: &App) -> Hsla {
@@ -662,7 +661,7 @@ pub mod surface {
         cx.theme().colors().drop_target_background
     }
 
-    /// The edge of a checkbox, an outlined chip or a composer control: the [`divider`], as
+    /// The edge of a checkbox, or an outlined chip: the [`divider`], as
     /// interfaces.dev's checkbox (`border-gray-400`). A field or a button is a surface and has
     /// the [`outline`] instead.
     pub fn control_border(cx: &App) -> Hsla {
@@ -756,7 +755,7 @@ pub mod surface {
         cx.theme().colors().text.opacity(0.07)
     }
 
-    /// A bar that asks before something irreversible (a write the agent prepared): the theme's
+    /// A bar that asks before something irreversible: the theme's
     /// warning fill and hairline.
     pub fn warning(cx: &App) -> Hsla {
         cx.theme().status().warning_background
@@ -1230,8 +1229,8 @@ pub mod text {
         Label::new(text.into())
     }
 
-    /// The one line of an empty or waiting state ("No tab open", "Reading…", "Choose an
-    /// agent"): the default size, muted.
+    /// The one line of an empty or waiting state ("No tab open", "Reading…", "Choose a
+    /// type"): the default size, muted.
     pub fn state(text: impl Into<SharedString>) -> Label {
         Label::new(text.into()).color(Color::Muted)
     }
@@ -1305,31 +1304,6 @@ pub fn section_label(title: impl Into<SharedString>) -> Div {
         .pt(px(space::BETWEEN))
         .pb(px(space::SM))
         .child(text::meta(title))
-}
-
-/// A section label that folds the rows under it ("Archived 3 ›"), on the same edge as
-/// [`section_label`].
-pub fn section_disclosure(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    count: usize,
-    open: bool,
-) -> Stateful<Div> {
-    h_flex()
-        .id(id.into())
-        .px(px(space::LG))
-        .pt(px(space::BETWEEN))
-        .pb(px(space::SM))
-        .gap(px(space::XS))
-        .items_center()
-        .cursor_pointer()
-        .child(text::meta(title))
-        .child(text::meta(count.to_string()))
-        .child(icon::meta(if open {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        }))
 }
 
 /// A panel's title line: its quiet label, and its actions on the right (search, new) when it
@@ -1851,8 +1825,7 @@ pub fn sheet_close_button(id: impl Into<ElementId>) -> IconButton {
 
 /// A text field's frame: a hairline box at a control's height, so a field lines up with the
 /// buttons beside it, around an editor and an icon or a counter. `invalid` draws the error
-/// border. Every single-line field in Studio is one, but for a filter among a sidebar's rows
-/// ([`sidebar_search`]).
+/// border. Every single-line field in Studio is one.
 pub fn field_frame(invalid: bool, cx: &App) -> Div {
     h_flex()
         .h(px(size::CONTROL))
@@ -1935,20 +1908,6 @@ pub fn search_field(editor: impl IntoElement, cx: &App) -> Div {
                 .size(IconSize::XSmall)
                 .color(Color::Muted),
         )
-        .child(field_input(editor))
-}
-
-/// A filter at the top of a sidebar's list: a sunken row as tall as the rows under it, its
-/// text on their edge, as their titles are, with no border, since it is part of the list.
-pub fn sidebar_search(editor: impl IntoElement, cx: &App) -> Div {
-    h_flex()
-        .h(px(size::SIDEBAR_ROW))
-        .mx(px(space::SM))
-        .mb(px(space::XS))
-        .px(px(space::SM))
-        .items_center()
-        .rounded(px(radii(cx).sm))
-        .bg(surface::sunken(cx))
         .child(field_input(editor))
 }
 
@@ -3440,17 +3399,12 @@ pub fn dotted<E: Styled>(element: E, cx: &App) -> E {
     }
 }
 
-/// Text sizes for a container whose text a view does not set itself (a markdown reply, an
+/// Text sizes for a container whose text a view does not set itself (a markdown value, an
 /// editor, a run of text children), as [`text`] sets a label's.
 pub trait Prose: Styled + Sized {
-    /// Reading text: an agent's message, the composer: the default size, Tower's `text-sm`.
+    /// Reading text: the default size, Tower's `text-sm`.
     fn prose(self) -> Self {
         self.text_sm()
-    }
-
-    /// Quiet reading text (an agent's thoughts): the small size, muted.
-    fn quiet_prose(self, cx: &App) -> Self {
-        self.text_xs().text_color(Color::Muted.color(cx))
     }
 }
 
@@ -3617,48 +3571,10 @@ pub fn meta_row(items: impl IntoIterator<Item = AnyElement>) -> Div {
     row
 }
 
-/// A composer's icon action (send, stop): a control-sized square at the scale's corner, solid
-/// ink when it is the action to take. Pressing it leaves the keyboard in the composer: a press
-/// otherwise focuses the nearest focusable ancestor (the panel), and the next message typed
-/// would go nowhere.
-pub fn composer_button(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    filled: bool,
-    cx: &App,
-) -> Stateful<Div> {
-    let colors = cx.theme().colors();
-    let hover = surface::highlight(cx);
-    div()
-        .id(id.into())
-        .size(px(size::CONTROL))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(radii(cx).sm))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .map(|button| {
-            if filled {
-                button.bg(colors.text).child(
-                    Icon::new(icon)
-                        .size(IconSize::Small)
-                        .color(Color::Custom(surface::document(cx))),
-                )
-            } else {
-                lifted(button, cx)
-                    .hover(move |style| style.bg(hover))
-                    .child(icon::lead(icon))
-            }
-        })
-}
-
-// ---- trays, inset panels, tiles, grids and composers ----
+// ---- trays, inset panels, tiles and grids ----
 //
 // After the reference command palette (a grey tray of white inset panels, rows led by tiles,
-// keys as caps), the reference table (a rounded card of hairline cells) and the reference
-// agent chat (record cards in the table's cells, a notice strip on the composer's card).
+// keys as caps) and the reference table (a rounded card of hairline cells).
 
 /// A neutral icon tile: a [`size::ICON_TILE`] square of the extra-small corner on the
 /// [`surface::tile`] grey, holding a dark glyph, as the reference palette's "Quick actions"
@@ -3801,8 +3717,7 @@ pub fn cell_rule<E: Styled>(cell: E, cx: &App) -> E {
 /// A grid's header cell, after the reference table: the property's kind icon, then its name,
 /// muted, or in ink while it is `active` (the column the rows are ordered by), [`size::HEADER`]
 /// high and as inset as a [`data_cell`]. It sits in a [`header_row`], whose fill it shows. A
-/// trailing action ([`cell_action`]) goes at its end. Shared by the type table and an agent's
-/// record cards.
+/// trailing action ([`cell_action`]) goes at its end. Shared by the type table's tables.
 pub fn header_cell(icon: Option<IconName>, label: impl Into<SharedString>, active: bool) -> Div {
     h_flex()
         .h(px(size::HEADER))
@@ -3955,67 +3870,6 @@ pub fn card_title(
             )
             .chain(meta.map(|meta| text::muted(meta).single_line().into_any_element())),
         ))
-}
-
-/// A slim notice attached to the top of a card (the composer's): what holds the card's work up
-/// or follows from it, one [`notice_line`] each, on the tray's grey under the card's corner
-/// and hairline, its foot tucked under the card ([`attach_notice`]).
-pub fn notice_strip(cx: &App) -> Div {
-    let radius = radii(cx).md;
-    v_flex()
-        .w_full()
-        .px(px(space::LG))
-        // The card covers this much.
-        .pb(px(radius))
-        .rounded_t(px(radius))
-        .bg(surface::tray(cx))
-        .border_t_1()
-        .border_l_1()
-        .border_r_1()
-        .border_color(surface::outline(cx))
-}
-
-/// One line of a [`notice_strip`]: an icon or a gauge, what it says, and an action at its end.
-pub fn notice_line() -> Div {
-    h_flex().h(px(size::ROW)).gap(px(space::SM)).items_center()
-}
-
-/// A card with its [`notice_strip`] on top: the card is drawn over the strip's foot, so the
-/// strip reads as a tab of the card.
-pub fn attach_notice(strip: Div, card: Div, cx: &App) -> Div {
-    v_flex()
-        .w_full()
-        // The card's ring is drawn outside its box, the strip's hairline inside: the strip
-        // reaches a hairline further either side, so the two edges run on.
-        .child(strip.mx(px(-size::HAIRLINE)).w_auto())
-        .child(card.mt(px(-radii(cx).md)))
-}
-
-/// The composer, after the reference chat's: a card (the card's corner, fill and
-/// `shadow-custom`) holding the message being written, then its controls on one line under the
-/// text, at its end ([`composer_controls`]).
-pub fn composer_card(cx: &App) -> Div {
-    lifted(
-        v_flex()
-            .w_full()
-            .rounded(px(radii(cx).md))
-            .bg(surface::document(cx))
-            .pl(px(space::LG))
-            .pr(px(space::SM))
-            .pt(px(space::MD))
-            .pb(px(space::SM))
-            .gap(px(space::SM)),
-        cx,
-    )
-}
-
-/// A composer's controls under its text: close together, at its end.
-pub fn composer_controls() -> Div {
-    h_flex()
-        .w_full()
-        .justify_end()
-        .items_center()
-        .gap(px(space::XS))
 }
 
 #[cfg(test)]

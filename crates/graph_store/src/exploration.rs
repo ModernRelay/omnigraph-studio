@@ -1724,12 +1724,9 @@ pub struct Exploration {
     /// ([`Self::read_owed`]): a hidden tree, a results canvas or a background tab reads nothing
     /// for it.
     owed: bool,
-    /// The second level of an expansion asked for with a depth of 2 (spec 032): opened once
+    /// The second level of an expansion asked for with a depth of 2 (`depth: 2`): opened once
     /// what the first opened has been read.
     deeper: Option<Deeper>,
-    /// Why the second level of the last expansion was not opened: what it would open, past
-    /// what is opened without asking, with no confirmation given.
-    deeper_stopped: Option<Opening>,
     /// The look at the second level, after the change in hand ([`Self::owe_deeper`]).
     deeper_owed: Option<Task<()>>,
     /// How many neighbours of each relationship an expansion asked to be drawn.
@@ -1740,7 +1737,7 @@ pub struct Exploration {
 impl EventEmitter<ExplorationEvent> for Exploration {}
 
 /// A relationship group by name, with its direction from the node: `out:WorksAt`, `in:Knows`
-/// (spec 032). An expansion and a view's outline name relationships this way.
+/// An expansion names relationships this way.
 pub fn relationship_key(group: &RelationshipGroup) -> String {
     let direction = match group.direction {
         Direction::Outgoing => "out",
@@ -1749,7 +1746,7 @@ pub fn relationship_key(group: &RelationshipGroup) -> String {
     format!("{direction}:{}", group.edge)
 }
 
-/// What an expansion of several nodes opens (spec 032, `ExpandNeighbourhood`): each node's path and
+/// What an expansion of several nodes opens (`ExpandNeighbourhood`): each node's path and
 /// the paths of the relationships asked for, what that costs, and what could not be found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ExpandPlan {
@@ -1803,7 +1800,7 @@ impl Exploration {
             exploration.held = at_commit;
             exploration.pin = exploration.held.clone();
             // A name the session already holds names the walk until the root is read, so a tab
-            // and an agent's answer name the node, not its id (spec 032).
+            // names the node, not its id.
             let known = session.read(cx).known_label(&root.type_name, &root.id);
             if let Some(label) = known {
                 exploration.state.labels.insert(root.clone(), Some(label));
@@ -1936,7 +1933,6 @@ impl Exploration {
             naming: HashMap::new(),
             owed: false,
             deeper: None,
-            deeper_stopped: None,
             deeper_owed: None,
             expansion_limits: HashMap::new(),
             _subscription: subscription,
@@ -2672,23 +2668,7 @@ impl Exploration {
         self.owe_deeper(cx);
     }
 
-    /// How many reads are out: a view has not settled while any is.
-    pub fn reads_out(&self) -> usize {
-        self.tasks.len() + self.landed.len()
-    }
-
-    /// An expansion's second level is still to open.
-    pub fn expanding(&self) -> bool {
-        self.deeper.is_some()
-    }
-
-    /// What the last expansion's second level would have opened, when it was not opened for
-    /// want of a confirmation.
-    pub fn deeper_stopped(&self) -> Option<Opening> {
-        self.deeper_stopped
-    }
-
-    /// What expanding `nodes` would open (spec 032): each node shown, with the relationships
+    /// What expanding `nodes` would open: each node shown, with the relationships
     /// `relationships` names (`out:WorksAt`, `in:Knows`), or all of them. The paths are those
     /// the exploration shows the nodes at, the shallowest first, as the person's views open
     /// them.
@@ -2745,7 +2725,6 @@ impl Exploration {
         confirm: bool,
         cx: &mut Context<Self>,
     ) {
-        self.deeper_stopped = None;
         for key in &plan.groups {
             self.expansion_limits.insert(key.clone(), limit);
         }
@@ -2804,8 +2783,6 @@ impl Exploration {
         }
         let plan = self.plan_expand(&nodes, deeper.relationships.as_deref());
         if plan.opening.asks() && !deeper.confirm {
-            self.deeper_stopped = Some(plan.opening);
-            cx.notify();
             return;
         }
         for key in &plan.groups {
