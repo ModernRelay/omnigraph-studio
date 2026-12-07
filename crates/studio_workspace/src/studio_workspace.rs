@@ -4746,6 +4746,45 @@ impl Workspace {
             )
     }
 
+    /// The page `pane_id` draws in place of its active tab, when it draws one. A graph that
+    /// cannot be read says why on one page (spec 029, spec 053): a credential it lacks in place
+    /// of every tab that reads it, anything else where the centre is empty.
+    fn page_in(&self, pane_id: PaneId, cx: &App) -> Option<Entity<open_failure::OpenFailureView>> {
+        let active = self.pane(pane_id).and_then(|pane| pane.active_item());
+        self.open_failure.clone().filter(|view| {
+            let session = view.read(cx).session().read(cx);
+            match active {
+                Some(item) => item.reads_graph(cx) && open_failure::shows_page(session, true, cx),
+                None => open_failure::shows_page(session, false, cx),
+            }
+        })
+    }
+
+    /// Keys and the actions a button dispatches start from what has the keyboard, and reach the
+    /// workspace only when that is drawn: the page drawn in place of the active tab takes the
+    /// keyboard from it, and the tab takes it back once the page is gone.
+    fn keep_focus_drawn(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .pane(self.active_pane)
+            .and_then(|pane| pane.active_item())
+        else {
+            return;
+        };
+        let tab = item.focus_handle(cx);
+        let (hidden, drawn) = match (self.page_in(self.active_pane, cx), &self.open_failure) {
+            (Some(page), _) => (tab, page.focus_handle(cx)),
+            (None, Some(page)) => (page.focus_handle(cx), tab),
+            (None, None) => return,
+        };
+        if hidden.contains_focused(window, cx) {
+            window.defer(cx, move |window, cx| {
+                if hidden.contains_focused(window, cx) {
+                    window.focus(&drawn, cx);
+                }
+            });
+        }
+    }
+
     /// One pane: its header and its active tab. Pressing anywhere in it makes it the active
     /// pane.
     fn render_pane(
@@ -4759,15 +4798,7 @@ impl Workspace {
             .and_then(|pane| pane.active_item())
             .is_some();
         let active = self.pane(pane_id).and_then(|pane| pane.active_item());
-        // A graph that cannot be read says why on one page (spec 029, spec 053): a credential it
-        // lacks in place of every tab that reads it, anything else where the centre is empty.
-        let prompt = self.open_failure.clone().filter(|view| {
-            let session = view.read(cx).session().read(cx);
-            match active {
-                Some(item) => item.reads_graph(cx) && open_failure::shows_page(session, true, cx),
-                None => open_failure::shows_page(session, false, cx),
-            }
-        });
+        let prompt = self.page_in(pane_id, cx);
         let body = match active {
             _ if prompt.is_some() => div()
                 .flex_1()
@@ -5805,6 +5836,7 @@ impl Render for Workspace {
                 }
             });
         }
+        self.keep_focus_drawn(window, cx);
         // As Zed's workspace does: the window's rem size is the UI font size, which every `ui`
         // size is relative to, and the root carries the UI font.
         let ui_font = theme_settings::setup_ui_font(window, cx);
@@ -7076,6 +7108,57 @@ mod tests {
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.session().is_none(), "closed once confirmed");
         });
+    }
+
+    /// A graph that cannot be read draws its page in place of the tab, and the page takes the
+    /// keyboard from the tab it hides: keys, and what the page's buttons dispatch, reach the
+    /// window's handlers. Before, the hidden tab kept the keyboard, so neither the Graphs
+    /// shortcut nor the page's "Open a graph…" did anything.
+    #[gpui::test]
+    fn the_page_in_place_of_a_tab_takes_its_keyboard(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            editor::init(cx);
+        });
+        let server = graph_store::ServerEntry {
+            name: "test".into(),
+            url: "http://studio.test".into(),
+            source: graph_store::ServerSource::Environment,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let http = http_client::FakeHttpClient::with_404_response();
+        let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
+        let session =
+            cx.new(|cx| GraphSession::new(connection.clone(), "notes".into(), "main".into(), cx));
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        let heard = std::rc::Rc::new(std::cell::Cell::new(0));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let counted = heard.clone();
+            workspace.register_action(move |_, _: &studio_actions::workspace::OpenGraph, _, _| {
+                counted.set(counted.get() + 1)
+            });
+            workspace.set_session(session.clone(), window, cx);
+            let tab = workspace.open_item("draft".to_owned(), window, cx, |_, cx| Unsaved {
+                focus_handle: cx.focus_handle(),
+            });
+            window.focus(&tab.expect("the tab").read(cx).focus_handle.clone(), cx);
+        });
+        connection.update(cx, |connection, cx| {
+            connection.state = ConnectionState::Unauthorized;
+            connection.refusal = Some(graph_client::Unauthorized::TokenNeeded);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let page = workspace
+                .page_in(workspace.active_pane, cx)
+                .expect("the page");
+            assert!(page.focus_handle(cx).contains_focused(window, cx));
+        });
+        cx.dispatch_action(studio_actions::workspace::OpenGraph);
+        assert_eq!(heard.get(), 1, "the window heard the action");
     }
 
     /// Where the system draws no buttons for the window, the top bar does (spec 002, "The
