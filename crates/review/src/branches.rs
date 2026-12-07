@@ -137,15 +137,10 @@ impl BranchList {
 
     /// What the panel's button asks attention for: the shown graph has a branch besides
     /// [`TARGET`], from the branch list the session reads and keeps current. The list notifies
-    /// when that list changes or another graph is shown, which asks this again.
+    /// when that list changes or another graph is shown, which asks this again, and at each
+    /// head it reads, so the count costs nothing however many branches there are.
     pub fn attention(&self, cx: &App) -> Option<Attention> {
-        let session = self.session.as_ref()?.read(cx);
-        let others = session
-            .branches
-            .loaded()?
-            .iter()
-            .filter(|branch| branch.as_str() != TARGET)
-            .count();
+        let others = self.session.as_ref()?.read(cx).branches_besides_main()?;
         (others > 0).then(|| {
             Attention::new(format!(
                 "{} besides {TARGET}",

@@ -3598,15 +3598,11 @@ impl Workspace {
             PanelPosition::Right => &self.right,
             PanelPosition::Bottom => &self.bottom,
         };
-        let hide_label = match position {
-            PanelPosition::Left => "Hide sidebar",
-            PanelPosition::Right => "Hide inspector",
-            PanelPosition::Bottom => "Hide bottom panel",
-        };
         let workspace = cx.entity().downgrade();
-        // A panel asking for attention carries a dot in the accent, as an unread conversation
-        // does: Zed's error red and warning amber say something went wrong, and Studio's amber
-        // dot is unsaved work. Its ring is the bar's fill, where the bar has one.
+        // A panel asking for attention carries a dot in the accent, as a drafts bar's beside
+        // "2 changes not saved" does: something waits for the person. Zed's error red and
+        // warning amber say something went wrong, and a tab's amber dot is its unsaved work. Its
+        // ring is the bar's fill, where the bar has one.
         let ring = (!studio_ui::ds::is_glass(cx)).then(|| studio_ui::ds::surface::status_bar(cx));
         h_flex()
             .gap(px(studio_ui::ds::space::XS))
@@ -3619,6 +3615,12 @@ impl Workspace {
                     .attention
                     .as_ref()
                     .map(|attention| attention.reason.clone());
+                // What a screen reader names it: what pressing it does, as its tooltip's title.
+                let name: SharedString = if lit {
+                    hide_label(position).into()
+                } else {
+                    panel.title.clone()
+                };
                 let tooltip_id = id.clone();
                 let workspace = workspace.clone();
                 let this = cx.entity().downgrade();
@@ -3641,35 +3643,34 @@ impl Workspace {
                         let tooltip_id = tooltip_id.clone();
                         let id = button_id.clone();
                         let this = this.clone();
-                        let marked = reason.is_some();
+                        let follow = this.clone();
                         IconButton::new(
                             SharedString::from(format!("panel-button-{id}-{}", lit as u8)),
                             icon,
                         )
                         .toggle_state(lit)
-                        .indicator(marked.then_some(Color::Accent))
+                        .aria_label(name)
+                        .when_some(reason, |button, reason| {
+                            button.indicator(Color::Accent, reason)
+                        })
                         .indicator_border_color(ring)
                         .when(!menu_open, |button| {
                             button.tip_fn(move |_, cx| {
-                                let tip = if lit {
-                                    studio_ui::ds::tooltip_for_action(
-                                        hide_label,
-                                        toggle_action(position).as_ref(),
-                                    )
-                                } else {
-                                    studio_ui::ds::tooltip_for_action(
-                                        title.clone(),
-                                        &studio_actions::workspace::ActivatePanel {
-                                            id: tooltip_id.to_string(),
+                                // It says what the workspace holds now: a dot that goes or a
+                                // count that changes while it shows changes it too.
+                                match follow.upgrade() {
+                                    Some(workspace) => studio_ui::ds::tooltip_following(
+                                        &workspace,
+                                        {
+                                            let (id, title) = (tooltip_id.clone(), title.clone());
+                                            move |workspace, _| {
+                                                workspace.panel_button_tip(&id, &title, lit)
+                                            }
                                         },
-                                    )
-                                };
-                                // The dot says why it is there.
-                                match &reason {
-                                    Some(reason) => tip.meta(reason.clone()),
-                                    None => tip,
+                                        cx,
+                                    ),
+                                    None => studio_ui::ds::tooltip_view(title.clone(), cx),
                                 }
-                                .into_view(cx)
                             })
                         })
                         .on_click(move |_, window, cx| {
@@ -3707,6 +3708,36 @@ impl Workspace {
                         })
                     })
             }))
+    }
+
+    /// What a panel's status-bar button says in its tooltip: what pressing it does, with its
+    /// key, and while its panel asks for attention, why its dot is there.
+    fn panel_button_tip(
+        &self,
+        id: &str,
+        title: &SharedString,
+        lit: bool,
+    ) -> studio_ui::ds::TipContent {
+        let position = self.dock_of(id).unwrap_or(PanelPosition::Left);
+        let tip = if lit {
+            studio_ui::ds::tooltip_for_action(
+                hide_label(position),
+                toggle_action(position).as_ref(),
+            )
+        } else {
+            studio_ui::ds::tooltip_for_action(
+                title.clone(),
+                &studio_actions::workspace::ActivatePanel { id: id.to_owned() },
+            )
+        };
+        let reason = [&self.left, &self.right, &self.bottom]
+            .into_iter()
+            .find_map(|dock| dock.panels.iter().find(|panel| panel.id.as_ref() == id))
+            .and_then(|panel| panel.attention.as_ref());
+        match reason {
+            Some(attention) => tip.meta(attention.reason.clone()),
+            None => tip,
+        }
     }
 
     /// A panel's status-bar button: hides the dock when the panel is the one it shows, else
@@ -6082,6 +6113,15 @@ fn placed(id: &str, home: PanelPosition, cx: &App) -> PanelPosition {
 }
 
 /// The action that shows or hides a dock.
+/// What the lit panel button of a dock does, as its tooltip and a screen reader say it.
+fn hide_label(position: PanelPosition) -> &'static str {
+    match position {
+        PanelPosition::Left => "Hide sidebar",
+        PanelPosition::Right => "Hide inspector",
+        PanelPosition::Bottom => "Hide bottom panel",
+    }
+}
+
 fn toggle_action(position: PanelPosition) -> Box<dyn Action> {
     match position {
         PanelPosition::Left => Box::new(ToggleSidebar),
@@ -8163,11 +8203,28 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(attention(cx), [None, Some("2 waiting".into())]);
 
+        // Its tooltip, open while the count changes and the dot goes, says so as it does.
+        let dot = cx
+            .debug_bounds("panel-button-explore-1-indicator")
+            .expect("the dot");
+        cx.simulate_mouse_move(dot.center(), None, gpui::Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("tooltip-meta").is_some(),
+            "the reason, shown"
+        );
+
         set(0, cx);
         assert_eq!(attention(cx), [None, None], "nothing waiting again");
         assert!(
             cx.debug_bounds("panel-button-explore-1-indicator")
                 .is_none()
+        );
+        assert!(
+            cx.debug_bounds("tooltip-meta").is_none(),
+            "the open tooltip no longer gives a reason"
         );
     }
 

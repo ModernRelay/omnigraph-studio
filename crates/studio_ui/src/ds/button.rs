@@ -567,7 +567,8 @@ pub struct IconButton {
     icon_size: Option<IconSize>,
     icon_color: Option<Color>,
     selected_icon: Option<IconName>,
-    indicator: Option<Color>,
+    /// The dot's colour, and what it means said to a screen reader.
+    indicator: Option<(Color, SharedString)>,
     indicator_border_color: Option<Hsla>,
 }
 
@@ -596,9 +597,11 @@ impl IconButton {
     }
 
     /// A status dot ([`ds::dot`]) at the icon's lower right, as Zed's
-    /// `IconButton::indicator`: something here asks to be looked at.
-    pub fn indicator(mut self, color: impl Into<Option<Color>>) -> Self {
-        self.indicator = color.into();
+    /// `IconButton::indicator`: something here asks to be looked at. `description` says why,
+    /// as the button's accessible description, so a screen reader hears what the dot shows
+    /// (WCAG 1.1.1); the tooltip should say it too.
+    pub fn indicator(mut self, color: Color, description: impl Into<SharedString>) -> Self {
+        self.indicator = Some((color, description.into()));
         self
     }
 
@@ -726,7 +729,8 @@ impl RenderOnce for IconButton {
         let icon_size = self
             .icon_size
             .unwrap_or_else(|| icon_button_icon_size(self.base.size));
-        let indicator = self.indicator.map(|dot| {
+        let (dot, description) = self.indicator.unzip();
+        let indicator = dot.map(|dot| {
             let id = self.base.id.clone();
             div()
                 .debug_selector(move || format!("{id}-indicator"))
@@ -744,6 +748,9 @@ impl RenderOnce for IconButton {
         self.base
             .frame(paint, cx)
             .when_some(side, |this, side| this.w(px(side)))
+            .when_some(description, |this, description| {
+                this.aria_description(description)
+            })
             .child(
                 div()
                     .relative()

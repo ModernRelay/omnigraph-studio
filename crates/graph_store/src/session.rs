@@ -5100,6 +5100,21 @@ fn branch_order(mut branches: Vec<String>) -> Vec<String> {
     branches
 }
 
+/// How many of `listed`, in [`branch_order`], are not `main`: since `main` comes first when it
+/// is there, without reading the list, however long it is.
+fn besides_main(listed: &[String]) -> usize {
+    listed.len() - usize::from(listed.first().is_some_and(|branch| branch == "main"))
+}
+
+impl GraphSession {
+    /// How many branches the graph has besides `main`, from the branch list held (`None`
+    /// until one is), in constant time: a view may ask at every notify, on a graph of
+    /// thousands of branches.
+    pub fn branches_besides_main(&self) -> Option<usize> {
+        self.branches.loaded().map(|listed| besides_main(listed))
+    }
+}
+
 /// Opens a session on a graph a window shows.
 pub fn open_session(
     connection: Entity<Connection>,
@@ -5447,6 +5462,24 @@ mod tests {
     use super::*;
     use crate::cli_tokens::{NoToken, Token, TokenSource};
     use crate::connection::{ConnectionState, ServerEntry, ServerSource};
+
+    /// The branches besides `main` are counted from the ordered list's length and its first
+    /// name: with `main` listed anywhere, without it, alone, and with none.
+    #[test]
+    fn branches_besides_main_are_counted_from_the_ordered_list() {
+        let count = |names: &[&str]| {
+            let listed = branch_order(names.iter().map(|name| (*name).to_owned()).collect());
+            let scanned = listed.iter().filter(|branch| *branch != "main").count();
+            assert_eq!(besides_main(&listed), scanned, "{names:?}");
+            scanned
+        };
+        assert_eq!(count(&["main"]), 0);
+        assert_eq!(count(&[]), 0);
+        assert_eq!(count(&["feature", "main", "alpha"]), 2);
+        assert_eq!(count(&["alpha", "zeta", "main"]), 2, "main listed last");
+        assert_eq!(count(&["feature", "spike"]), 2, "a graph without main");
+        assert_eq!(count(&["Main", "mainline"]), 2, "names only like main");
+    }
 
     /// A write never sent is logged as refused, with why and that nothing was sent: nothing
     /// was written.
