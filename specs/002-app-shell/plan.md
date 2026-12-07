@@ -744,12 +744,12 @@ than styling one-off elements.
   (`ds::control_button`, a control's height and at least `size::CONTROL_BUTTON` wide, as the
   field is: `ds::field_row` puts a field and its buttons on one line of one height and corner,
   and `ds::command_field` is a command to copy drawn so), segments and tabs,
-  [a pill among controls that line up at a control's height, as a setting's, stays a pill at
-  that height: `ds::control_pill`, `ds::control_select`],
   the status bar's pickers and panel buttons, floating bars and the buttons set into them
   (`ds::bar_button`), chips, key caps and icon tiles (`xs`), inset panels
   (`Radii::inset_panel`, concentric in their tray) and their rows (`Radii::inset_row`), cards
-  and grid cards (`md`), drag previews. Dots and count badges stay round.
+  and grid cards (`md`), drag previews. Dots and count badges stay round. A pill among controls
+  that line up at a control's height, as a setting's do, stays a pill at that height
+  (`ds::control_pill`, `ds::control_select`).
 - **Trays, inset panels, tiles and key caps** (since 2026-10-21, after the reference command
   palette). A tray (`surface::tray`: white less 4 % in a light theme, the elevated surface in a
   dark one) holds white inset panels (`ds::inset_panel`: the document's fill inside the ring's
