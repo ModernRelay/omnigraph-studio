@@ -168,12 +168,11 @@ pub enum Shape {
     Rounded,
 }
 
-/// A labelled button's text: the body size at a control's height and larger (Tower's text-sm,
-/// 13 px at the default 15 px interface size), the small size in the header strips and dense
-/// rows.
+/// A labelled button's text: the body size (`ds::text::body`), as the words beside it, at every
+/// height but the large one, whose label is the interface size.
 fn label_size(size: ButtonSize) -> LabelSize {
     match size {
-        ButtonSize::Large | ButtonSize::Medium => LabelSize::Default,
+        ButtonSize::Large => LabelSize::Default,
         _ => LabelSize::Small,
     }
 }

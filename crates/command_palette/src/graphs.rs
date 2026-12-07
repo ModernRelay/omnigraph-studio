@@ -1879,10 +1879,15 @@ impl CommandPalette {
                 ds::text::meta(words).into_any_element()
             }
         });
-        // One height and one corner: every button is a control's, as the fields' are, and the
-        // panel keeps its own inset, so its corner stays concentric around them. Text sits on
-        // the fields' text edge.
-        let buttons: Vec<ds::Button> = buttons.into_iter().map(ds::control_button).collect();
+        // One height and one corner where a field is: a panel that holds a field row draws its
+        // buttons as the field's (`ds::control_button`), as a graph's page does; any other
+        // panel's are the design system's own pills. The panel keeps its own inset, so its
+        // corner stays concentric around them. Text sits on the fields' text edge.
+        let buttons: Vec<ds::Button> = if rows.is_empty() {
+            buttons
+        } else {
+            buttons.into_iter().map(ds::control_button).collect()
+        };
         let text_edge = px(space::CONTROL_INSET);
         let words = (status.is_some() || !lines.is_empty()).then(|| {
             v_flex()
