@@ -31,16 +31,16 @@ pub fn document() -> String {
         .unwrap_or_else(|e| panic!("openapi/omnigraph-{release}.json for the pinned tag: {e}"))
 }
 
-/// The oldest supported release's document, kept to check that Studio reads what that server
-/// still sends (`openapi/floor/`).
-pub fn floor_document() -> String {
+/// The oldest supported release's document, parsed, kept to check that Studio reads what that
+/// server still sends (`openapi/floor/`).
+pub fn floor_document() -> serde_json::Value {
     let text = std::fs::read_to_string(root().join("openapi/floor/omnigraph-0.14.0.json"))
         .expect("the floor release's document");
     // The file is named for the floor, and says it is: `graph_store::compat::FLOOR` owns the
     // number (the document's own version is checked against it by `script/check-compat-docs.py`).
     let document: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(document["info"]["version"], "0.14.0");
-    text
+    document
 }
 
 #[test]

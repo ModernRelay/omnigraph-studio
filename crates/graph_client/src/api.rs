@@ -1405,35 +1405,39 @@ mod contract_tests {
         ),
     ];
 
+    /// A document's schemas, taken out of it whole.
+    fn schemas_of(mut document: Value) -> serde_json::Map<String, Value> {
+        match document["components"]["schemas"].take() {
+            Value::Object(schemas) => schemas,
+            other => panic!("schemas is not an object: {other}"),
+        }
+    }
+
     fn schemas() -> serde_json::Map<String, Value> {
-        let contract: Value = serde_json::from_str(&contract()).expect("contract parses");
-        contract["components"]["schemas"]
-            .as_object()
-            .expect("schemas object")
-            .clone()
+        schemas_of(serde_json::from_str(&contract()).expect("contract parses"))
     }
 
     /// What the floor release's document names under `schema`: its fields, or its values. A
     /// field or value a later release took back is still sent by the servers before it, so
     /// Studio still declares it, and it is checked against the floor's document instead.
-    fn named_by_the_floor(schema: &str) -> BTreeSet<String> {
-        let schemas = floor_schemas();
-        let Some(schema) = schemas.get(schema) else {
+    fn named_by_the_floor<'a>(
+        floor: &'a serde_json::Map<String, Value>,
+        schema: &str,
+    ) -> BTreeSet<&'a str> {
+        let Some(schema) = floor.get(schema) else {
             return BTreeSet::new();
         };
         let fields = schema["properties"]
             .as_object()
             .into_iter()
-            .flat_map(|p| p.keys().cloned());
+            .flat_map(|p| p.keys().map(String::as_str));
         let values = schema["enum"].as_array().into_iter().flatten();
-        fields
-            .chain(values.filter_map(|v| v.as_str().map(str::to_owned)))
-            .collect()
+        fields.chain(values.filter_map(Value::as_str)).collect()
     }
 
     #[test]
     fn object_types_match_the_contract() {
-        let schemas = schemas();
+        let (schemas, floor) = (schemas(), floor_schemas());
         for (name, ours) in OBJECTS {
             let schema = schemas
                 .get(*name)
@@ -1449,7 +1453,7 @@ mod contract_tests {
                 .map(|r| r.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             let ours: BTreeSet<&str> = ours.iter().copied().collect();
-            let floor = named_by_the_floor(name);
+            let floor = named_by_the_floor(&floor, name);
             let unknown: Vec<_> = ours
                 .difference(&theirs)
                 .filter(|field| !floor.contains(**field))
@@ -1468,7 +1472,7 @@ mod contract_tests {
 
     #[test]
     fn enum_types_match_the_contract() {
-        let schemas = schemas();
+        let (schemas, floor) = (schemas(), floor_schemas());
         for (name, ours) in ENUMS {
             let schema = schemas
                 .get(*name)
@@ -1485,7 +1489,7 @@ mod contract_tests {
                 missing.is_empty(),
                 "{name}: variants not declared: {missing:?}"
             );
-            let floor = named_by_the_floor(name);
+            let floor = named_by_the_floor(&floor, name);
             let unknown: Vec<_> = ours
                 .difference(&theirs)
                 .filter(|value| !floor.contains(**value))
@@ -1498,11 +1502,7 @@ mod contract_tests {
     }
 
     fn floor_schemas() -> serde_json::Map<String, Value> {
-        let document: Value = serde_json::from_str(&crate::pinned::floor_document()).unwrap();
-        document["components"]["schemas"]
-            .as_object()
-            .unwrap()
-            .clone()
+        schemas_of(crate::pinned::floor_document())
     }
 
     /// The oldest supported server (`v0.14.0`) still sends what Studio reads: every field its
