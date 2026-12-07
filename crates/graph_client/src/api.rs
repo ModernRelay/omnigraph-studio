@@ -391,9 +391,10 @@ pub struct BranchDetailOutput {
     /// The commit the branch started at; a later merge does not move it.
     #[serde(default)]
     pub from_commit_id: Option<String>,
-    /// The branch's current writer epoch (Omnigraph 0.18.0 and later). Not read yet.
+    /// The branch's current writer epoch, `u64` on the server (Omnigraph 0.18.0 and later). Not
+    /// read yet.
     #[serde(default)]
-    pub writer_epoch: Option<i64>,
+    pub writer_epoch: Option<u64>,
     /// Whether the answering process holds that epoch (Omnigraph 0.18.0 and later). Not read
     /// yet.
     #[serde(default)]
@@ -1532,6 +1533,26 @@ mod contract_tests {
             let missing: Vec<_> = theirs.difference(&ours).collect();
             assert!(missing.is_empty(), "{name}: the floor sends {missing:?}");
         }
+    }
+
+    /// A writer epoch is read in the server's whole range, and an answer from a release before
+    /// 0.18.0, which sends none, still decodes.
+    #[test]
+    fn a_branch_detail_reads_any_writer_epoch_or_none() {
+        use super::BranchDetailOutput;
+        let head = r#""head":{"graph_commit_id":"c1","graph_manifest_version":1,"kind":"published","created_at":0}"#;
+        let detail: BranchDetailOutput = serde_json::from_str(&format!(
+            r#"{{"name":"f",{head},"updated_at":0,"writer_epoch":{},"held":true}}"#,
+            u64::MAX
+        ))
+        .unwrap();
+        assert_eq!(
+            (detail.writer_epoch, detail.held),
+            (Some(u64::MAX), Some(true))
+        );
+        let older: BranchDetailOutput =
+            serde_json::from_str(&format!(r#"{{"name":"f",{head},"updated_at":0}}"#)).unwrap();
+        assert_eq!((older.writer_epoch, older.held), (None, None));
     }
 
     /// Only what Studio uses of a health answer is required: a server that stops sending the
