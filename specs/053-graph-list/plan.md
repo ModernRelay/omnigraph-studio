@@ -544,8 +544,7 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     list whose Open it adds and opens the graph, which says Not answering, with Try again, until
     the server runs: the recipe no longer waits for the server itself. Settings' Clusters
     section goes with it: By cluster lists each organization's clusters, and a cluster's panel
-    holds its Manage section (its state and latest delivery, read while it shows, and the CLI
-    command for each change Studio does not make itself); an organization with no clusters, a
+    copies its MCP link, endpoint and id; an organization with no clusters, a
     sign-in in no organization, a failed read and purged clusters are a note row each (spec 021,
     Where clusters are shown). The wording both use (`organizations`, `waitlist`) is the
     palette's, which the app depends on. A row names the graph first and where it lives after it,
@@ -568,3 +567,7 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     (`GraphRow::Show`), replacing By cluster and All graphs. Graphs ends with Add a graph…; Add
     lists what each source offers under the source's name and takes an address typed, which
     Graphs carries to it.
+25. **A cluster's panel only copies** (2026-12-07). Its Manage button opened a section with the
+    cluster's state, latest delivery and the CLI command for each change, beside three Copy
+    buttons: one panel crowded with five buttons and a fold. The section is gone; the panel
+    copies the MCP link, endpoint and id. Changing a cluster is the CLI's (spec 021).

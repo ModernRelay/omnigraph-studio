@@ -1,6 +1,6 @@
 //! Settings › Omnigraph Cloud (spec 021, The settings pages): under its address, the sign-in
-//! Studio holds there, with Sign out. Each control plane's organizations and clusters, and a
-//! cluster's Manage section, are in Open a graph (the palette's Graphs scope, By cluster).
+//! Studio holds there, with Sign out. Each control plane's organizations and clusters are in
+//! Open a graph (the palette's Graphs scope, its Clusters view).
 
 use gpui::{AnyElement, Context, Entity, Subscription};
 use graph_store::sign_in::SignIn;

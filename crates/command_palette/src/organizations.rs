@@ -1,7 +1,7 @@
 //! The control planes' organizations and clusters in Studio's words (spec 021): Omnigraph
 //! Cloud, and any other Studio holds (spec 053). One sign-in each serves every organization the
 //! person is a member of. What a cluster's row shows, what a plane's sign-in and a failed read
-//! say, and the CLI commands offered beside them, which the Graphs scope's By cluster shows and
+//! say, which the Graphs scope's By cluster shows and
 //! Settings › Omnigraph Cloud words its sign-in with. Nothing here draws them.
 
 use control_client::{ClusterView, ControlError};
@@ -17,17 +17,6 @@ pub struct ClusterRow {
     pub dimmed: bool,
     /// Clicking it opens the cluster from its control plane: it has a data endpoint.
     pub opens: bool,
-    /// The operator file's managed target that names it: the same cluster, one candidate.
-    pub target: Option<String>,
-}
-
-/// The CLI command that makes `cluster` a target, for using it from the CLI too (constitution
-/// VI). Studio needs none to open it or to reopen it.
-fn add_command(cluster: &ClusterView) -> String {
-    format!(
-        "omnigraph target add {} --cluster {}",
-        cluster.name, cluster.cluster_id
-    )
 }
 
 /// The row for `cluster`, listed in `organization` of the control plane at `route`, given the
@@ -57,7 +46,6 @@ pub fn cluster_row(
         meta,
         dimmed: !opens,
         opens,
-        target: target.map(|target| target.name.clone()),
     }
 }
 
@@ -156,45 +144,6 @@ pub fn oauth_host(route: &str) -> String {
         .unwrap_or_else(|| route.to_owned())
 }
 
-/// The CLI commands that manage `cluster`, each with its label and key (constitution VI): through
-/// the operator file's target that names it, or, without one, the target `add_command` keeps it
-/// as, by its name. Placeholders in angle brackets are the person's to fill.
-///
-/// `revision`, the source revision the control plane last took for the cluster, when Studio has
-/// read it: push expects it and plan reads it, in place of the placeholder.
-pub fn commands(
-    cluster: &ClusterView,
-    target: Option<&str>,
-    revision: Option<&str>,
-) -> Vec<(&'static str, &'static str, String)> {
-    let named = target.unwrap_or(&cluster.name);
-    let revision = revision.unwrap_or("<REVISION>");
-    let mut commands = Vec::new();
-    if target.is_none() {
-        commands.push(("Keep as target", "add", add_command(cluster)));
-    }
-    let cli = |rest: String| format!("omnigraph cluster {rest} --target {named}");
-    commands.extend([
-        ("Status", "status", cli("status".to_owned())),
-        ("History", "history", cli("history".to_owned())),
-        (
-            "Push",
-            "push",
-            cli(format!(
-                "push --config <DIR> --expected-revision {revision} --message \"<MESSAGE>\""
-            )),
-        ),
-        ("Plan", "plan", cli(format!("plan --rev {revision}"))),
-        ("Apply", "apply", cli("apply --plan <PLAN>".to_owned())),
-        (
-            "Delete",
-            "delete",
-            cli(format!("delete --incarnation {}", cluster.incarnation)),
-        ),
-    ]);
-    commands
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -240,7 +189,6 @@ mod tests {
                 meta: "Operator file target prod · Ready".into(),
                 dimmed: false,
                 opens: true,
-                target: Some("prod".into()),
             }
         );
         // The same cluster id in another organization is another cluster.
@@ -258,10 +206,6 @@ mod tests {
         );
         assert!(cluster_row(&ready, &other, "https://control.test", "org_1").opens);
         assert_eq!(
-            add_command(&ready),
-            "omnigraph target add acme --cluster 01C"
-        );
-        assert_eq!(
             cluster_row(
                 &cluster("provisioning", None),
                 &[],
@@ -273,7 +217,6 @@ mod tests {
                 meta: "Provisioning".into(),
                 dimmed: true,
                 opens: false,
-                target: None,
             }
         );
         let off = cluster_row(
@@ -319,37 +262,5 @@ mod tests {
             ),
             "Control plane unreachable"
         );
-    }
-
-    /// A cluster a target names is managed through that target; one no target names first gets
-    /// the command that keeps it as one.
-    #[test]
-    fn each_command_names_the_clusters_target() {
-        let cluster: ClusterView = serde_json::from_value(serde_json::json!({
-            "cluster_id": "01C", "name": "acme", "incarnation": "01I",
-            "canonical_root": "s3://b/c", "binding": {"mode": "github", "repository": "a/g"},
-            "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
-            "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
-        }))
-        .unwrap();
-        let targeted = commands(&cluster, Some("prod"), None);
-        assert_eq!(
-            targeted.iter().map(|(_, key, _)| *key).collect::<Vec<_>>(),
-            ["status", "history", "push", "plan", "apply", "delete"]
-        );
-        assert_eq!(
-            targeted[5].2,
-            "omnigraph cluster delete --incarnation 01I --target prod"
-        );
-        let untargeted = commands(&cluster, None, None);
-        let read = commands(&cluster, Some("prod"), Some("r7"));
-        assert_eq!(read[3].2, "omnigraph cluster plan --rev r7 --target prod");
-        assert!(
-            read[2].2.contains("--expected-revision r7 "),
-            "{}",
-            read[2].2
-        );
-        assert_eq!(untargeted[0].2, "omnigraph target add acme --cluster 01C");
-        assert_eq!(untargeted[1].2, "omnigraph cluster status --target acme");
     }
 }

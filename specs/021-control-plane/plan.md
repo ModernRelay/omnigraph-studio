@@ -185,11 +185,7 @@ section of Settings):
   organization says why, with Omnigraph Cloud's waitlist where it is offered (spec 047).
 - **A cluster** shows its state and the operator file's target that names it; its panel copies
   its MCP link, data endpoint and id.
-- **Manage**, in a cluster's panel, one cluster at a time: its state and latest delivery, read as
-  the connection chip's card reads them while it shows, and the CLI command for each change
-  Studio does not make (VI): status, history, push, plan, apply and delete, through the CLI
-  target that names the cluster, or first the `omnigraph target add` that keeps it as one.
-  Making these changes in Studio is spec 022.
+- Changing a cluster is the CLI's, outside Studio; making those changes in Studio is spec 022.
 
 The lists are read when By cluster shows. Nothing is read on a timer.
 

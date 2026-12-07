@@ -3177,7 +3177,7 @@ mod tests {
     }
 
     /// By cluster lists each organization's clusters under its name, says why an organization
-    /// shows none, and opens one cluster's Manage section in its panel.
+    /// shows none, and draws a cluster's panel.
     #[gpui::test]
     async fn by_cluster_lists_clusters_and_manages_one(cx: &mut TestAppContext) {
         listed_server(false, cx);
@@ -3241,27 +3241,11 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(rows[2], "note:Quiet:No clusters yet");
-        // The cluster's panel opens its Manage section, which offers the CLI's commands.
-        palette.update_in(cx, |palette, window, cx| {
-            palette.select(1, cx);
-            let Some(graphs::GraphRow::Cluster {
-                plane,
-                organization,
-                cluster,
-                ..
-            }) = palette.selected_graph_row().cloned()
-            else {
-                panic!("a cluster is chosen");
-            };
-            let _ = window;
-            palette.toggle_manage(plane, organization, cluster.cluster_id, cx);
-        });
+        palette.update_in(cx, |palette, _, cx| palette.select(1, cx));
         cx.run_until_parked();
         assert!(
             cx.debug_bounds("palette-graph-panel").is_some(),
             "the cluster's panel is drawn"
         );
-        let managing = palette.read_with(cx, |palette, _| palette.manages());
-        assert!(managing, "Manage is open");
     }
 }

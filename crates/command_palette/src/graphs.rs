@@ -125,8 +125,7 @@ pub(crate) enum GraphRow {
     Show(View),
     /// The recipe for a graph on this computer, while the list is empty (spec 029).
     Local,
-    /// A cluster of an organization: ↵ shows or hides its graphs; its panel copies its links
-    /// and holds its Manage section.
+    /// A cluster of an organization: ↵ shows or hides its graphs; its panel copies its links.
     Cluster {
         plane: Entity<ControlPlane>,
         organization: String,
@@ -247,9 +246,6 @@ pub(crate) struct GraphsState {
     said: Option<(SharedString, bool)>,
     /// What answers at an address typed, while Studio looks.
     probing: Option<Task<()>>,
-    /// The cluster whose Manage section is open, at most one: its state and latest delivery are
-    /// read only while it shows (spec 021, Limits).
-    managing: Option<Managing>,
     /// Keeps the health of each server and cluster listed checked while the palette shows it.
     watches: Vec<ConnectionWatch>,
     _subscriptions: Vec<Subscription>,
@@ -301,7 +297,6 @@ impl GraphsState {
             naming: None,
             said: None,
             probing: None,
-            managing: None,
             watches,
             _subscriptions: subscriptions,
         }
@@ -339,40 +334,9 @@ fn signed_in(plane: &ControlPlane) -> bool {
         )
 }
 
-/// An open Manage section: its cluster's row key, and the card that reads the cluster's state
-/// while it is open (none without a sign-in).
-struct Managing {
-    key: String,
-    /// Its CLI commands are shown: they are folded under Commands until asked for.
-    commands: bool,
-    card: Option<Entity<graph_store::control_plane::ClusterCard>>,
-    _watch: Option<Subscription>,
-}
-
 /// The key of `cluster`'s row in `organization` of `plane`.
 fn cluster_key(plane: &ControlPlane, organization: &str, cluster_id: &str) -> String {
     format!("cluster:{}/{organization}/{cluster_id}", plane.key())
-}
-
-/// A labelled command, copied with a click (constitution VI): its label, then the command in a
-/// [`ds::command_field`].
-fn command_line(label: &'static str, key: &'static str, command: String, cx: &App) -> AnyElement {
-    h_flex()
-        .w_full()
-        .gap(px(space::MD))
-        .min_w_0()
-        .child(
-            div()
-                .w(px(ds::size::FIELD_LABEL))
-                .flex_none()
-                .child(ds::text::meta(label)),
-        )
-        .child(ds::command_field(
-            SharedString::from(format!("command-{key}")),
-            command,
-            cx,
-        ))
-        .into_any_element()
 }
 
 /// What the person calls `organization` on `plane`.
@@ -1279,51 +1243,6 @@ impl CommandPalette {
         cx.notify();
     }
 
-    /// Whether a cluster's Manage section is open.
-    #[cfg(test)]
-    pub(crate) fn manages(&self) -> bool {
-        self.graphs
-            .as_ref()
-            .is_some_and(|state| state.managing.is_some())
-    }
-
-    /// Opens the Manage section of the cluster `cluster_id`, closing any other, or closes it when
-    /// it is open: its state is read only while the section shows (spec 021, Limits).
-    pub(crate) fn toggle_manage(
-        &mut self,
-        plane: Entity<ControlPlane>,
-        organization: String,
-        cluster_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let key = cluster_key(plane.read(cx), &organization, &cluster_id);
-        if self
-            .graphs
-            .as_ref()
-            .and_then(|state| state.managing.as_ref())
-            .is_some_and(|managing| managing.key == key)
-        {
-            if let Some(state) = self.graphs.as_mut() {
-                state.managing = None;
-            }
-            cx.notify();
-            return;
-        }
-        let card = ControlPlane::card(&plane, Some(organization), cluster_id, cx);
-        let watch = card
-            .as_ref()
-            .map(|card| cx.observe(card, |_, _, cx| cx.notify()));
-        if let Some(state) = self.graphs.as_mut() {
-            state.managing = Some(Managing {
-                key,
-                commands: false,
-                card,
-                _watch: watch,
-            });
-        }
-        cx.notify();
-    }
-
     /// Asks before the chosen graph leaves the list, counting its saved queries here.
     fn ask_removal(&mut self, address: Address, cx: &mut Context<Self>) {
         let queries = studio_settings::saved_queries(&address.key()).len();
@@ -1445,8 +1364,6 @@ impl CommandPalette {
         let mut lines: Vec<AnyElement> = Vec::new();
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut buttons: Vec<ds::Button> = Vec::new();
-        // What follows the buttons: a cluster's Manage section, a note's command.
-        let mut after: Vec<AnyElement> = Vec::new();
         match &row {
             GraphRow::Listed {
                 address,
@@ -1722,13 +1639,7 @@ impl CommandPalette {
                     )),
                 );
             }
-            GraphRow::Cluster {
-                plane,
-                organization,
-                cluster,
-                shown,
-                ..
-            } => {
+            GraphRow::Cluster { cluster, .. } => {
                 if cluster.data_endpoint.is_none() {
                     lines.push(text(
                         "This cluster has no data endpoint yet, so it has no graphs to open."
@@ -1754,82 +1665,6 @@ impl CommandPalette {
                                 cx.notify();
                             })),
                     );
-                }
-                // Manage: the cluster's state and latest delivery, read while it shows, and the
-                // CLI command for each change Studio does not make itself (spec 021, VI).
-                let key = cluster_key(plane.read(cx), organization, &cluster.cluster_id);
-                let managing = state
-                    .managing
-                    .as_ref()
-                    .filter(|managing| managing.key == key);
-                let toggle = (
-                    plane.clone(),
-                    organization.clone(),
-                    cluster.cluster_id.clone(),
-                );
-                buttons.push(
-                    button("cluster-manage", "Manage", ButtonStyle::Subtle)
-                        .toggle_state(managing.is_some())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let (plane, organization, cluster_id) = toggle.clone();
-                            this.toggle_manage(plane, organization, cluster_id, cx)
-                        })),
-                );
-                if let Some(managing) = managing {
-                    // Its state and latest delivery first, in words; the commands folded.
-                    let (read, revision) = match &managing.card {
-                        Some(card) => {
-                            let card = card.read(cx);
-                            (card.lines(), card.revision().map(str::to_owned))
-                        }
-                        None => (
-                            vec!["Sign in to read the cluster's state.".to_owned()],
-                            None,
-                        ),
-                    };
-                    after.extend(read.into_iter().map(text));
-                    let shown_commands = managing.commands;
-                    after.push(
-                        h_flex()
-                            .child(
-                                button(
-                                    "cluster-commands",
-                                    if shown_commands {
-                                        "Hide commands"
-                                    } else {
-                                        "Commands"
-                                    },
-                                    ButtonStyle::Subtle,
-                                )
-                                .start_icon(Icon::new(if shown_commands {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                }))
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        if let Some(managing) = this
-                                            .graphs
-                                            .as_mut()
-                                            .and_then(|state| state.managing.as_mut())
-                                        {
-                                            managing.commands = !managing.commands;
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .into_any_element(),
-                    );
-                    if shown_commands {
-                        for (label, key, command) in crate::organizations::commands(
-                            cluster,
-                            shown.target.as_deref(),
-                            revision.as_deref(),
-                        ) {
-                            after.push(command_line(label, key, command, cx));
-                        }
-                    }
                 }
             }
             GraphRow::Note {
@@ -1932,11 +1767,6 @@ impl CommandPalette {
                 .when(!below.is_empty(), |panel| {
                     panel.child(h_flex().justify_end().gap(px(space::SM)).children(below))
                 })
-                .children(
-                    after
-                        .into_iter()
-                        .map(|part| div().px(text_edge).child(part)),
-                )
                 .children(said.map(|said| div().px(text_edge).py(px(space::XS)).child(said)))
                 .into_any_element(),
         )
