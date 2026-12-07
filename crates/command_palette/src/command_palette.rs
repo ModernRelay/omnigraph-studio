@@ -582,6 +582,28 @@ impl Focusable for CommandPalette {
 }
 
 impl CommandPalette {
+    /// Gives the keyboard back to where the person was, when that is still drawn; else to the
+    /// workspace. What the palette dispatches next starts from there, and a focus left on
+    /// something no longer drawn (a page gone while the palette was open) reaches none of the
+    /// window's handlers: the action would be lost.
+    pub(crate) fn give_back_focus(&self, window: &mut Window, cx: &mut App) {
+        let root = self
+            .workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).focus_handle(cx));
+        let to = match (&self.previous_focus, root) {
+            (Some(previous), Some(root)) if root.contains(previous, window) => {
+                Some(previous.clone())
+            }
+            (_, Some(root)) => Some(root),
+            (previous, None) => previous.clone(),
+        };
+        match to {
+            Some(focus) => window.focus(&focus, cx),
+            None => window.blur(cx),
+        }
+    }
+
     /// Builds the picker from what the focused element offers. Called before focus moves to
     /// the picker, so `available_actions` and the bindings are those of where the person was.
     fn new(
@@ -1136,10 +1158,7 @@ impl CommandPalette {
             self.set_scope(scope, window, cx);
             return;
         }
-        match &self.previous_focus {
-            Some(focus) => window.focus(focus, cx),
-            None => window.blur(cx),
-        }
+        self.give_back_focus(window, cx);
         cx.emit(DismissEvent);
         window.dispatch_action(action, cx);
     }
@@ -1157,10 +1176,7 @@ impl CommandPalette {
         if text.is_empty() {
             return;
         }
-        match &self.previous_focus {
-            Some(focus) => window.focus(focus, cx),
-            None => window.blur(cx),
-        }
+        self.give_back_focus(window, cx);
         cx.emit(DismissEvent);
         window.dispatch_action(Box::new(Ask { text }), cx);
     }
@@ -1406,10 +1422,7 @@ impl CommandPalette {
         if row.remembered() {
             recent::record(&self.candidates[ranked.index].key, cx);
         }
-        match &self.previous_focus {
-            Some(focus) => window.focus(focus, cx),
-            None => window.blur(cx),
-        }
+        self.give_back_focus(window, cx);
         cx.emit(DismissEvent);
         if let Some(action) = action {
             window.dispatch_action(action, cx);
@@ -3047,6 +3060,55 @@ mod tests {
             )
         });
         assert!(listed, "the graph offered joins the list");
+    }
+
+    /// ↵ on a listed graph reaches the window's handlers when what had the keyboard before the
+    /// palette is no longer drawn: a graph's sign-in page gone once signed in, say. Before, the
+    /// palette gave the keyboard back to it and dispatched from there, and the graph did not
+    /// open.
+    #[gpui::test]
+    async fn a_graph_opens_when_where_the_palette_came_from_is_gone(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let session = session(cx);
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        let heard = Rc::new(Cell::new(0));
+        let palette = workspace.update_in(cx, |workspace, window, cx| {
+            let counted = heard.clone();
+            workspace.register_action(
+                move |_, _: &studio_actions::workspace::OpenListedGraph, _, _| {
+                    counted.set(counted.get() + 1)
+                },
+            );
+            // Focus on a view no frame draws, as a page replaced while the palette was open.
+            let gone = cx.focus_handle();
+            window.focus(&gone, cx);
+            let weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                CommandPalette::new(
+                    Mode::Picker(Scope::Graphs),
+                    Some(session),
+                    weak,
+                    Vec::new(),
+                    SavedQueries::default(),
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            listed(&palette, cx).first().map(String::as_str),
+            Some("graph:server:http://server.test/knowledge")
+        );
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_selected(false, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(heard.get(), 1, "the window heard the graph asked for");
     }
 
     /// A graph whose server asks for a token is marked so, and its panel holds the token field

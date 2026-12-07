@@ -5827,11 +5827,21 @@ impl Render for Workspace {
         }
         self.follow_focus_mode(window, cx);
         // A focused view gone (an inspector replaced, a panel removed, while it held the
-        // keyboard) leaves keys dispatched from the window's root, where no tab hears them: the
-        // active tab takes them once the frame is out.
-        if window.focused(cx).is_none() {
-            cx.defer_in(window, |this, window, cx| {
-                if window.focused(cx).is_none() {
+        // keyboard) leaves keys dispatched from the window's root, where no tab hears them; the
+        // keyboard given back to the workspace itself (a dialog closed over a view since gone)
+        // reaches its own actions only. Either way the active tab takes it once the frame is out.
+        let unplaced = |this: &Self, window: &Window, cx: &App| {
+            window.focused(cx).is_none()
+                || (this.focus_handle.is_focused(window)
+                    && this.modal.is_none()
+                    && this
+                        .pane(this.active_pane)
+                        .and_then(|p| p.active_item())
+                        .is_some())
+        };
+        if unplaced(self, window, cx) {
+            cx.defer_in(window, move |this, window, cx| {
+                if unplaced(this, window, cx) {
                     this.focus_active_tab(window, cx);
                 }
             });

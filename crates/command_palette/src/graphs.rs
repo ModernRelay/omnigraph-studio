@@ -886,10 +886,7 @@ impl CommandPalette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match &self.previous_focus {
-            Some(focus) => window.focus(focus, cx),
-            None => window.blur(cx),
-        }
+        self.give_back_focus(window, cx);
         cx.emit(gpui::DismissEvent);
         window.dispatch_action(
             Box::new(OpenListedGraph {
