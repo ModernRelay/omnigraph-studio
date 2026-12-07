@@ -281,6 +281,12 @@ impl Mode {
             Mode::Picker(Scope::Nodes | Scope::All) if searching => "Searching nodes…",
             Mode::Picker(Scope::Nodes) if !typed => "Type an id or a name to find nodes.",
             Mode::Picker(Scope::Nodes) => "No node matches.",
+            // With nothing typed, nothing matched nothing: the graph has none yet.
+            Mode::Picker(Scope::Types) if !typed => "This graph has no types yet.",
+            Mode::Picker(Scope::Queries) if !typed => {
+                "No queries yet: open tabs, saved query files and the server's stored queries \
+                 show here."
+            }
             Mode::Picker(Scope::Graphs) => "No graph matches.",
             Mode::Picker(Scope::Types) => "No type matches.",
             Mode::Picker(Scope::Queries) => "No query matches.",
@@ -405,7 +411,11 @@ impl Opens {
 impl Row {
     /// Whether the row is a way on (more of a type, Retry) rather than a result.
     fn is_way_on(&self) -> bool {
-        matches!(self, Row::MoreIn { .. } | Row::Retry { .. })
+        match self {
+            Row::MoreIn { .. } | Row::Retry { .. } => true,
+            Row::Graph(row) => !row.is_result(),
+            _ => false,
+        }
     }
 }
 
@@ -1986,8 +1996,13 @@ impl Render for CommandPalette {
         } else {
             (Some("Select"), false)
         };
+        // With no row there is nothing to move to or run.
+        let rows = !self.matches.is_empty();
+        let enter = enter.filter(|_| rows);
         let hints = studio_ui::ds::key_hints()
-            .child(hint(&menu::SelectPrevious, "Navigate").and(&menu::SelectNext, &focus))
+            .when(rows, |hints| {
+                hints.child(hint(&menu::SelectPrevious, "Navigate").and(&menu::SelectNext, &focus))
+            })
             .when_some(enter, |hints, says| hints.child(hint(&menu::Confirm, says)))
             .when(new_window, |hints| {
                 hints.child(hint(&menu::SecondaryConfirm, "New window"))
@@ -3072,6 +3087,36 @@ mod tests {
         assert_eq!(
             listed(&palette, cx).first().map(String::as_str),
             Some("add-address")
+        );
+    }
+
+    /// A server that asks for a token before it lists its graphs is a row of Add, under its
+    /// source, marked so; its panel holds the token field and Connect, as a listed graph's does.
+    #[gpui::test]
+    async fn add_lists_a_server_that_asks_for_a_token(cx: &mut TestAppContext) {
+        listed_server(true, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.show_view(graphs::View::Add, window, cx)
+        });
+        cx.run_until_parked();
+        let rows = listed(&palette, cx);
+        let at = rows
+            .iter()
+            .position(|key| key == "server:http://server.test")
+            .unwrap_or_else(|| panic!("the server's row: {rows:?}"));
+        palette.update_in(cx, |palette, _, cx| palette.select(at, cx));
+        let mark = palette.read_with(cx, |palette, _| match palette.selected_graph_row() {
+            Some(graphs::GraphRow::Server { failure, .. }) => {
+                Some(graphs::Need::Failure(failure.clone()).mark())
+            }
+            _ => None,
+        });
+        assert_eq!(mark, Some("Needs a token"));
+        assert!(
+            cx.debug_bounds("palette-graph-panel").is_some(),
+            "its panel is drawn"
         );
     }
 

@@ -25,6 +25,37 @@ pub fn canonical(url: &str) -> Option<String> {
     omnigraph_config::canonical_url(url.trim())
 }
 
+/// What the person typed as a server's or a control plane's address, canonical
+/// ([`canonical`]): a URL, or a host with a dot or a port, given `http://` on this computer
+/// (`localhost`, a loopback address) and `https://` elsewhere. `None` for anything else, a word
+/// or a phrase, so typing a graph's name is never taken for an address.
+pub fn typed_address(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return None;
+    }
+    if text.contains("://") {
+        return canonical(text);
+    }
+    if !text.contains('.') && !text.contains(':') {
+        return None;
+    }
+    // The host, read as a URL would read it, decides the scheme.
+    let local = url::Url::parse(&format!("http://{text}"))
+        .ok()
+        .and_then(|parsed| {
+            Some(match parsed.host()? {
+                url::Host::Domain(domain) => domain == "localhost",
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            })
+        })?;
+    canonical(&format!(
+        "{}://{text}",
+        if local { "http" } else { "https" }
+    ))
+}
+
 /// The order every list of graphs takes, the Open dialog's and the window's graph menu alike:
 /// by place (a server's or cluster's name), then by graph (its label, else its id), ignoring
 /// case.
@@ -327,6 +358,32 @@ pub fn path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    /// An address is typed with or without its scheme; this computer's are reached over HTTP,
+    /// every other over HTTPS, and a word is never one.
+    #[test]
+    fn a_typed_address_gets_its_scheme() {
+        use super::typed_address;
+        assert_eq!(
+            typed_address("127.0.0.1:8787").as_deref(),
+            Some("http://127.0.0.1:8787")
+        );
+        assert_eq!(
+            typed_address(" localhost:8787 ").as_deref(),
+            Some("http://localhost:8787")
+        );
+        assert_eq!(
+            typed_address("graphs.example.com").as_deref(),
+            Some("https://graphs.example.com")
+        );
+        assert_eq!(
+            typed_address("http://graphs.example.com:9000").as_deref(),
+            Some("http://graphs.example.com:9000")
+        );
+        assert_eq!(typed_address("notes"), None);
+        assert_eq!(typed_address("knowledge graph"), None);
+        assert_eq!(typed_address(""), None);
+    }
+
     use super::*;
 
     fn cluster() -> ClusterIdentity {

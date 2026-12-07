@@ -231,7 +231,7 @@ in Add.
 | View | Rows | ↵ |
 |---|---|---|
 | Graphs | Your graphs: each entry, named by its label or id and by where it lives ("Organization · cluster", or a server's host and port), marked only when it needs the person: Sign in, Needs a token, Token refused, No access, Not answering, Address changed, Gone from config, Cluster made again. Then a control plane to sign in to, Browse clusters by organization, while the list is empty the recipe for a graph on this computer (spec 029), and Add a graph… ("Add <address>…" when the text typed reads as one) | Opens it; signs in; shows the view, carrying an address typed to Add, which looks at it at once |
-| Add | All graphs (back); the text typed when it reads as an address; under each source ("From Omnigraph Cloud", "From your config file", "From <server>") what it offers that the list does not hold; under its control plane, a sign-in that lists more | Goes back; looks at the address, then lists a server's graphs under it or asks to sign in to a control plane; adds a graph and opens it; signs in |
+| Add | All graphs (back); the text typed when it reads as an address; under each source, a server that asks for a token or a sign-in before it lists its graphs, then ("From Omnigraph Cloud", "From your config file", "From <server>") what it offers that the list does not hold; under its control plane, a sign-in that lists more | Goes back; looks at the address, then lists a server's graphs under it or asks to sign in to a control plane; adds a graph and opens it; signs in |
 | Clusters | All graphs (back); each signed-in control plane's organizations and their clusters | See below |
 
 Under the list, the chosen row's panel holds what the graph's page would offer, from the same
@@ -564,3 +564,13 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     cluster's state, latest delivery and the CLI command for each change, beside three Copy
     buttons: one panel crowded with five buttons and a fold. The section is gone; the panel
     copies the MCP link, endpoint and id. Changing a cluster is the CLI's (spec 021).
+24. **An address is typed as people type it, and a lookup always answers** (2026-12-07). The
+    palette offered "Look up 127.0.0.1:8787" and the lookup then said it was not an address:
+    the palette and the registry each had a rule. One rule now decides
+    (`graph_list::typed_address`): a URL, or a host with a dot or a port, over HTTP on this
+    computer and HTTPS elsewhere. A server that answered but asks for a token or a sign-in
+    before it lists its graphs showed nothing at all; it is now a row of Add under its source
+    (`GraphRow::Server`), whose panel is a listed graph's failure panel (one `Failing` view
+    serves both), and the lookup highlights what answered. What the last action said shows
+    under any row. A count of matches counts graphs and clusters, not the ways on, and the
+    keys to move and choose show only when there is a row.

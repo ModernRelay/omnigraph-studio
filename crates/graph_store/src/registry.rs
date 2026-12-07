@@ -1195,7 +1195,7 @@ impl ConnectionRegistry {
     /// else, at an `https://` address, a control plane, whose sign-in Studio offers next; else
     /// why neither.
     pub fn probe_address(&self, url: &str, cx: &App) -> Task<Result<Found, String>> {
-        let Some(url) = graph_list::canonical(url) else {
+        let Some(url) = graph_list::typed_address(url) else {
             return Task::ready(Err(format!("“{url}” is not an address.")));
         };
         let client = match graph_client::GraphClient::new(&url, None, self.http.clone()) {
