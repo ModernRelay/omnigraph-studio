@@ -155,7 +155,7 @@ pub fn init(cx: &mut App) {
                 .clone()
                 .and_then(|filters| serde_json::from_value(filters).ok())
                 .unwrap_or_default();
-            // A filtered table opened beside the type's own (an agent's, spec 032) has a key of
+            // A filtered table opened beside the type's own (a view's) has a key of
             // its own, so the type's table, as the person has it, is left alone.
             let own_key = (action.separate && filter.is_some()).then(|| {
                 format!(

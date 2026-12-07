@@ -6684,7 +6684,7 @@ pub(crate) mod tests {
         // Another writer's commit, seen by the session: the heads held no longer stand.
         session.update(cx, |session, cx| {
             session
-                .external_write("feature".into(), "Agent write".into(), false, cx)
+                .external_write("feature".into(), "Write".into(), cx)
                 .finish(graph_store::OutcomeKind::Committed {
                     commit: Some("f3".into()),
                 })
@@ -7087,7 +7087,7 @@ pub(crate) mod tests {
         // Another writer's commit f3, seen by the session; the review read again shows f2.
         session.update(cx, |session, cx| {
             session
-                .external_write("feature".into(), "Agent write".into(), false, cx)
+                .external_write("feature".into(), "Write".into(), cx)
                 .finish(graph_store::OutcomeKind::Committed {
                     commit: Some("f3".into()),
                 })

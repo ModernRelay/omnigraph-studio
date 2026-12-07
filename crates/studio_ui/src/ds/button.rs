@@ -338,7 +338,6 @@ pub struct Button {
     start_icon: Option<Icon>,
     end_icon: Option<Icon>,
     key_binding: Option<KeyBinding>,
-    key_caps: Option<ds::KeyCaps>,
     value: Option<SharedString>,
     label_hidden: bool,
 }
@@ -355,7 +354,6 @@ impl Button {
             start_icon: None,
             end_icon: None,
             key_binding: None,
-            key_caps: None,
             value: None,
             label_hidden: false,
         }
@@ -391,13 +389,6 @@ impl Button {
     /// The keys that do what the button does, after its label.
     pub fn key_binding(mut self, key_binding: impl Into<Option<KeyBinding>>) -> Self {
         self.key_binding = key_binding.into();
-        self
-    }
-
-    /// The keys as key caps, one box per key, after the label: for a launcher whose keys are
-    /// part of what it says (the Conversations panel's "Ask the agent ⌘⇧A").
-    pub fn key_caps(mut self, key_caps: ds::KeyCaps) -> Self {
-        self.key_caps = Some(key_caps);
         self
     }
 
@@ -523,8 +514,7 @@ impl RenderOnce for Button {
         let pad = inset(size);
         // A full-width button with keys reads as a launcher: its label at the start, its keys
         // at the end. Without keys its content stays centred.
-        let spread =
-            self.base.width.is_some() && (self.key_binding.is_some() || self.key_caps.is_some());
+        let spread = self.base.width.is_some() && self.key_binding.is_some();
         let label = (!(self.label_hidden && self.start_icon.is_some())).then(|| {
             Label::new(self.label)
                 .color(ink)
@@ -532,10 +522,7 @@ impl RenderOnce for Button {
                 .size(label_size(size))
         });
         // With its label left out and nothing set, the button is its icon alone.
-        let says = label.is_some()
-            || self.value.is_some()
-            || self.key_binding.is_some()
-            || self.key_caps.is_some();
+        let says = label.is_some() || self.value.is_some() || self.key_binding.is_some();
         self.base.frame(paint, cx).child(
             h_flex()
                 .when(spread, |content| content.w_full())
@@ -562,8 +549,7 @@ impl RenderOnce for Button {
                             .children(self.key_binding.map(|key| match key_ink {
                                 Some(ink) => key.color(ink),
                                 None => key,
-                            }))
-                            .children(self.key_caps),
+                            })),
                     )
                 })
                 .children(self.end_icon.map(end_icon)),

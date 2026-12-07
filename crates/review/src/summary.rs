@@ -221,7 +221,7 @@ mod tests {
                 removed: 0,
             },
         ];
-        let condensed = condense("agent/x", "main", &folded, &counts);
+        let condensed = condense("other/x", "main", &folded, &counts);
         let text = &condensed.text;
         assert!(text.contains("## Task (node: 1 added, 1 changed, 1 removed)"));
         assert!(text.contains("- changed t1 \"Pay the invoice\" changed: status"));

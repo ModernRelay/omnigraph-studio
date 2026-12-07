@@ -30,10 +30,8 @@ const MOST_PROBLEMS: usize = 100;
 /// Settings Studio once had, by their keys from the document's root, and all that is under them.
 /// A person's file may still name them, and nothing they could do there is worth an error at
 /// every start, so they are not reported. Their text stays, as any other key's.
-const RETIRED: [&[&str]; 9] = [
-    &["agent", "command"],
-    &["agent", "env"],
-    &["agent", "ask_before_writes"],
+const RETIRED: [&[&str]; 7] = [
+    &["agent"],
     &["models"],
     &["panels"],
     &["studio", "window_style"],
@@ -168,8 +166,8 @@ fn parse(text: &str) -> Result<Value, String> {
 /// What to set aside for a value that does not fit at `failed`. A list element with a part that
 /// does not fit (one saved view) is set aside alone, and so is one that is itself wrong in a
 /// list the schema makes of objects (a view that is `null`): the others apply, and a later save
-/// keeps them. A list of plain values whose element is wrong (a number, or an object, in the
-/// agent's command) is set aside whole, so no setting runs with part of its list missing.
+/// keeps them. A list of plain values whose element is wrong (a number, or an object, in a
+/// list of strings) is set aside whole, so no setting runs with part of its list missing.
 /// `None` when the failure is the document itself.
 fn drop_target(failed: &[Step]) -> Option<Vec<Step>> {
     match failed
@@ -331,7 +329,7 @@ fn ignored_steps(path: &serde_ignored::Path) -> Vec<Step> {
 }
 
 /// A path as the person would write it: `studio.tree_page_size`, `graphs."dev/knowledge"`,
-/// `agent.command[1]`.
+/// `graphs."dev/knowledge".views[0]`.
 fn display(path: &[Step]) -> String {
     let mut out = String::new();
     for step in path {
@@ -738,21 +736,22 @@ mod tests {
     use crate::{GraphOverrides, SavedView, ThemeMode};
 
     /// A key under a setting Studio once had says nothing, and stays in the text; a key beside
-    /// one is still told, as `agent.omnigraph_cli` is.
+    /// one is still told.
     #[test]
     fn a_retired_setting_is_not_a_problem_and_its_text_stays() {
         let text = "{\n  \"models\": {\"gone\": 1},\n  \"panels\": {\"nodes\": {\"gone\": 1}},\n  \
-                    \"agent\": {\"gone\": 1}\n}";
+                    \"agent\": {\"gone\": 1},\n  \"studio\": {\"gone\": 1}\n}";
         let reading = read(text).unwrap();
         assert_eq!(
             reading.problems,
-            ["`agent.gone` (line 4) is not a setting, so it does nothing."]
+            ["`studio.gone` (line 5) is not a setting, so it does nothing."]
         );
         let written = edited(text, |settings| settings.ui_font_size = 17.);
         assert!(written.contains("\"ui_font_size\": 17"), "{written}");
         for kept in [
             "\"models\": {\"gone\": 1}",
             "\"panels\": {\"nodes\": {\"gone\": 1}}",
+            "\"agent\": {\"gone\": 1}",
         ] {
             assert!(written.contains(kept), "{written}");
         }
@@ -786,7 +785,9 @@ mod tests {
         assert!(is_retired(&keys(&["studio", "telemetry", "usage"])));
         assert!(!is_retired(&keys(&["studio"])));
         assert!(!is_retired(&keys(&["studio", "window_styles"])));
-        assert!(!is_retired(&keys(&["agent", "omnigraph_cli"])));
+        assert!(is_retired(&keys(&["agent"])));
+        assert!(is_retired(&keys(&["agent", "omnigraph_cli"])));
+        assert!(!is_retired(&keys(&["agents"])));
         assert!(!is_retired(&keys(&["graphs", "models"])));
     }
 
@@ -832,7 +833,6 @@ mod tests {
   "theme": { "mode": "purple", "dark": "Ayu Dark" },
   "stuido": { "tree_page_size": 20 },
   "studio": { "tree_page_size": 20, "canvas_max_nodes": -1, "corner_radius": 50 },
-  "agent": { "command": ["claude", 3] },
   "graphs": { "dev/knowledge": { "tree_page_size": 100000, "canvas_max_nodes": 1000 } }
 }"#;
         let reading = read(text).unwrap();
@@ -847,16 +847,6 @@ mod tests {
             settings.studio.canvas_max_nodes,
             defaults.studio.canvas_max_nodes
         );
-        assert!(
-            settings.agent.command.is_empty(),
-            "no command runs with part of its list"
-        );
-        let stray = read(r#"{"agent": {"command": ["claude", {"x": 1}, "--flag"]}}"#).unwrap();
-        assert!(
-            stray.settings.agent.command.is_empty(),
-            "an object among plain values sets the list aside whole: {:?}",
-            stray.settings.agent.command
-        );
         let graph = &settings.graphs["dev/knowledge"];
         assert_eq!(
             graph.tree_page_size, None,
@@ -870,17 +860,15 @@ mod tests {
             "`theme.mode` (line 4) was not applied: unknown variant `purple`",
             "`studio.canvas_max_nodes` (line 6) was not applied: invalid value: integer `-1`, \
              expected a whole number, 0 or more.",
-            "`agent.command` (line 7) was not applied: `[1]`: invalid type: integer `3`, expected \
-             a string.",
             "`stuido` (line 5) is not a setting, so it does nothing.",
-            "`graphs.\"dev/knowledge\".tree_page_size` (line 8) was not applied: `100000` is out \
+            "`graphs.\"dev/knowledge\".tree_page_size` (line 7) was not applied: `100000` is out \
              of range, expected 10 to 500.",
             "`studio.corner_radius` (line 6) was not applied: `50` is out of range, expected 0 \
              to 20.",
         ] {
             assert!(problems.contains(expected), "{expected}\nin\n{problems}");
         }
-        assert_eq!(reading.problems.len(), 7, "{problems}");
+        assert_eq!(reading.problems.len(), 6, "{problems}");
         assert_eq!(settings.studio.corner_radius, defaults.studio.corner_radius);
     }
 
@@ -1194,29 +1182,6 @@ mod tests {
         let reading = read(&out).unwrap();
         assert!(reading.settings.graphs["dev/knowledge"].views.is_empty());
         assert_eq!(reading.problems.len(), 1, "the view set aside, still named");
-    }
-
-    /// Any list is edited entry by entry: a comment between its entries stays when an entry is
-    /// added, changed or removed.
-    #[test]
-    fn a_list_edit_keeps_the_comments_between_its_entries() {
-        let text = "{\n  \"agent\": {\n    \"command\": [\n      \"claude\", // the program\n      \"--acp\"\n    ]\n  }\n}\n";
-        let command = |text: &str| read(text).unwrap().settings.agent.command;
-        let out = edited(text, |s| s.agent.command.push("--verbose".into()));
-        assert!(out.contains("\"claude\", // the program"), "{out}");
-        assert!(
-            out.contains("      \"--acp\",\n      \"--verbose\"\n    ]\n"),
-            "an entry added at the list's own indent: {out}"
-        );
-        assert_eq!(command(&out), ["claude", "--acp", "--verbose"], "{out}");
-        let out = edited(&out, |s| s.agent.command[1] = "--stdio".into());
-        assert!(out.contains("\"claude\", // the program"), "{out}");
-        assert_eq!(command(&out), ["claude", "--stdio", "--verbose"], "{out}");
-        let out = edited(&out, |s| {
-            s.agent.command.pop();
-        });
-        assert!(out.contains("\"claude\", // the program"), "{out}");
-        assert_eq!(command(&out), ["claude", "--stdio"], "{out}");
     }
 
     /// Entries set aside before one that fits are counted where the text has them: each is

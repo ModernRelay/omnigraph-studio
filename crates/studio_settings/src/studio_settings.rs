@@ -447,76 +447,10 @@ impl TypeNaming {
 /// A graph's one key for everything Studio saves of it: its server's key and its id,
 /// `<server>/<graph id>`. The server's key is its CLI target's name and address,
 /// `<target>@<address>` (`graph_store::ServerEntry::saved_key`), and a graph id holds no `/`.
-/// Its `graphs` settings, its tabs and drafts, its saved queries' folder ([`queries_dir`]) and
-/// its agent conversations are kept under it, as the windows a start reopens name the graph.
+/// Its `graphs` settings, its tabs and drafts, and its saved queries' folder ([`queries_dir`])
+/// are kept under it, as the windows a start reopens name the graph.
 pub fn overrides_key(target: &str, graph: &str) -> String {
     format!("{target}/{graph}")
-}
-
-/// The agent the agent panel runs (spec 011): a program and its arguments, and extra
-/// environment variables. Empty until the person chooses one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct AgentSettings {
-    /// The program the agent panel runs over the Agent Client Protocol.
-    #[schemars(title = "Agent", extend("x-control" = "agent"))]
-    pub command: Vec<String>,
-    /// Extra environment for the agent; edited in `settings.json`.
-    #[schemars(extend("x-hidden" = true))]
-    pub env: BTreeMap<String, String>,
-    // Spec 013. The doc comments below are the settings tab's descriptions.
-    /// Hold each write the agent makes until you allow it. Off: writes to the agent's own branch
-    /// go through, each shown as a card.
-    #[schemars(title = "Ask before writes")]
-    pub ask_before_writes: bool,
-    // Spec 032.
-    /// Claude Code, Codex and other agents on this computer can connect to Studio over MCP to
-    /// open tables, pages, canvases and queries, walk a canvas or a tree, and read which tabs
-    /// are open. They can't change a graph.
-    #[schemars(title = "Run Studio's MCP server for external agents")]
-    pub outside_agents: bool,
-    /// The MCP server asks for the same port at each start and keeps its token in the system
-    /// keychain, so a copied command keeps working across restarts. Off: a new address and token
-    /// each start.
-    #[schemars(title = "Keep the server's address and token between starts")]
-    pub keep_address: bool,
-    /// The port Studio asks for first while it keeps its address; the nine after it are tried
-    /// when it is taken. Edited in `settings.json`.
-    #[schemars(extend("x-hidden" = true))]
-    pub ui_tools_port: u16,
-    /// The agent in Studio's panel can open and walk things in its conversation's window, as an
-    /// external agent can. Off: it has the omnigraph CLI only.
-    #[schemars(title = "Give the agent panel Studio's UI tools")]
-    pub panel_ui_tools: bool,
-    /// A window an agent opens or shows something in comes to the front. Off: it changes where
-    /// it is, and says "Opened by" in its status bar.
-    #[schemars(title = "Bring Studio to the front when an agent shows something")]
-    pub raise_window: bool,
-}
-
-/// The port the UI tool server asks for first while it keeps its address (spec 032, "The
-/// port"). 24187 is in the registered range 10000-49151, below Linux's ephemeral range
-/// (32768-60999), macOS's and Windows' (49152-65535) and Kubernetes' NodePorts (30000-32767),
-/// so the system never hands it out; IANA lists 24007-24241 as unassigned (registry of
-/// 2026-11-10); and no common development tool or database defaults to it or to the nine after
-/// it (3000-3999, 4000, 5000-5999, 8000-8999, 9000-9999, 5432, 6379, 11211, 27017, the MCP
-/// inspector's 6274 and 6277), nor does Studio itself (the dev server's 8787, the sign-in bed's
-/// 8791, OAuth's loopback callbacks and the agent gateway, which take system-chosen ports).
-pub const DEFAULT_UI_TOOLS_PORT: u16 = 24187;
-
-impl Default for AgentSettings {
-    fn default() -> Self {
-        Self {
-            command: Vec::new(),
-            env: BTreeMap::new(),
-            ask_before_writes: false,
-            outside_agents: true,
-            keep_address: true,
-            ui_tools_port: DEFAULT_UI_TOOLS_PORT,
-            panel_ui_tools: true,
-            raise_window: false,
-        }
-    }
 }
 
 /// Model calls through OpenRouter (spec 019): the model each kind of task runs on, whether a
@@ -537,8 +471,7 @@ pub struct ModelSettings {
     /// tried, in about 10 s.
     #[schemars(title = "Careful model", extend("x-control" = "model"))]
     pub careful: String,
-    /// For Studio's own model features, not the agent panel, which uses your Claude or Codex
-    /// sign-in. Studio sends a task's input to OpenRouter and the model named above, with your key,
+    /// Studio sends a task's input to OpenRouter and the model named above, with your key,
     /// which the system keychain holds: a table filter sends the type's property names and
     /// your sentence, a branch summary the changed records' titles and property names, a
     /// column fill the row's values in the columns you pick. Nothing is sent without a key.
@@ -611,8 +544,8 @@ pub struct StudioSettings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-hidden" = true))]
     pub servers: BTreeMap<String, ServerOverrides>,
-    /// The omnigraph program Studio runs to list its servers and read their tokens, and that the
-    /// agent runs to reach the graph. Studio tries it first, then each omnigraph on PATH and in
+    /// The omnigraph program Studio runs to list its servers and read their tokens. Studio tries
+    /// it first, then each omnigraph on PATH and in
     /// the usual install folders, and runs the first that fits.
     #[schemars(title = "Omnigraph CLI", extend("x-section" = "Connection"))]
     pub omnigraph_cli: Option<String>,
@@ -620,8 +553,6 @@ pub struct StudioSettings {
     /// besides those your CLI profiles name. Empty turns it off.
     #[schemars(title = "Address", extend("x-section" = "Omnigraph Cloud"))]
     pub omnigraph_cloud: String,
-    #[schemars(extend("x-section" = "Agent"))]
-    pub agent: AgentSettings,
     #[schemars(extend("x-section" = "Models"))]
     pub models: ModelSettings,
     /// Per-graph overrides, keyed by [`overrides_key`]; edited in the settings tab's graph
@@ -696,7 +627,6 @@ impl Default for StudioSettings {
             servers: BTreeMap::new(),
             omnigraph_cli: None,
             omnigraph_cloud: OMNIGRAPH_CLOUD.to_owned(),
-            agent: AgentSettings::default(),
             models: ModelSettings::default(),
             graphs: BTreeMap::new(),
             panels: BTreeMap::new(),
@@ -732,7 +662,7 @@ impl Global for SettingsFileState {}
 /// `~/Library/Application Support/Omnigraph Studio` on macOS, `%APPDATA%\Omnigraph Studio` on
 /// Windows, `$XDG_CONFIG_HOME/omnigraph-studio` elsewhere. A binary run from a Cargo build
 /// directory (`cargo run`, an example) uses a sibling directory ending in "Dev" instead, so a
-/// development run never rewrites the tabs, drafts and conversations of the app the person
+/// development run never rewrites the tabs and drafts of the app the person
 /// uses. A bundled app is not a development run, whichever profile built it. A test binary
 /// (Cargo's `deps`) has a directory of its own, so no crate's test reads or rewrites a
 /// development run's, nor the person's data, whatever `CARGO_TARGET_DIR` names the build
@@ -1414,7 +1344,7 @@ fn write_change(path: &Path, old: &StudioSettings, new: &StudioSettings) -> Writ
             };
         }
         let unchanged = || settings_text(path).is_ok_and(|now| now == text);
-        // Private: `agent.env` may hold a model provider's key.
+        // Private: a person may keep a key in their settings file.
         match files::write_atomic_unless_changed(
             path,
             edited.as_bytes(),
@@ -1780,21 +1710,33 @@ mod tests {
         assert_eq!(documented, actual, "default.json names every setting");
     }
 
-    /// Spec 032's settings: agents outside Studio, a kept address on the default port and the
-    /// panel's agent's tools are on; bringing the window to the front is off.
+    /// A file that holds a retired `agent` section, in any shape, loads as if it were not
+    /// there and reports nothing.
     #[test]
-    fn the_agents_window_settings_default_as_the_person_asked() {
-        let agent = StudioSettings::default().agent;
-        assert!(agent.outside_agents && agent.keep_address && agent.panel_ui_tools);
-        assert!(!agent.raise_window);
-        assert_eq!(agent.ui_tools_port, DEFAULT_UI_TOOLS_PORT);
-        assert!(
-            (10_000..32_768).contains(&DEFAULT_UI_TOOLS_PORT),
-            "registered, not ephemeral"
-        );
-        // An older file without them takes them as defaults.
-        let read = StudioSettings::read("{ \"agent\": { \"outside_agents\": false } }").unwrap();
-        assert!(!read.settings.agent.outside_agents && read.settings.agent.keep_address);
+    fn a_file_with_the_retired_agent_section_still_loads() {
+        let reading = StudioSettings::read(
+            r#"{
+  "ui_font_size": 13,
+  "agent": {
+    "command": ["claude", "--acp"],
+    "env": {"PATH": "/usr/bin"},
+    "ask_before_writes": true,
+    "outside_agents": false,
+    "keep_address": false,
+    "ui_tools_port": 24190,
+    "panel_ui_tools": false,
+    "raise_window": true,
+    "omnigraph_cli": "/opt/og"
+  }
+}"#,
+        )
+        .unwrap();
+        assert!(reading.problems.is_empty(), "{:?}", reading.problems);
+        let expected = StudioSettings {
+            ui_font_size: 13.,
+            ..StudioSettings::default()
+        };
+        assert_eq!(reading.settings, expected);
     }
 
     #[test]
@@ -1830,22 +1772,13 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::default());
     }
 
-    /// The CLI Studio and the agent run is one setting at the top of the document. A file that
-    /// still names it under `agent`, where it was, holds a key that does nothing, and is told so
-    /// as any other.
+    /// The CLI Studio runs is one setting at the top of the document.
     #[test]
-    fn the_cli_is_one_setting_and_its_old_place_is_not_a_setting() {
+    fn the_cli_is_one_setting() {
         let settings = read_clean(r#"{"omnigraph_cli": "/opt/omnigraph/bin/omnigraph"}"#);
         assert_eq!(
             settings.omnigraph_cli.as_deref(),
             Some("/opt/omnigraph/bin/omnigraph")
-        );
-        let reading =
-            StudioSettings::read("{\n  \"agent\": {\"omnigraph_cli\": \"/opt/og\"}\n}").unwrap();
-        assert_eq!(reading.settings, StudioSettings::default());
-        assert_eq!(
-            reading.problems,
-            ["`agent.omnigraph_cli` (line 2) is not a setting, so it does nothing."]
         );
     }
 

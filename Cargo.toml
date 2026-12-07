@@ -20,8 +20,6 @@ members = [
     "crates/query_editor",
     "crates/review",
     "crates/history",
-    "crates/agent_panel",
-    "crates/ui_tool_server",
     "crates/studio_update",
     "crates/oauth_client",
     "crates/model",
@@ -55,7 +53,6 @@ studio_settings = { path = "crates/studio_settings" }
 studio_theme = { path = "crates/studio_theme" }
 studio_ui = { path = "crates/studio_ui" }
 studio_workspace = { path = "crates/studio_workspace" }
-ui_tool_server = { path = "crates/ui_tool_server" }
 change_cards = { path = "crates/change_cards" }
 filter_words = { path = "crates/filter_words" }
 graph_client = { path = "crates/graph_client" }
@@ -72,7 +69,6 @@ graph_canvas = { path = "crates/graph_canvas" }
 query_editor = { path = "crates/query_editor" }
 review = { path = "crates/review" }
 history = { path = "crates/history" }
-agent_panel = { path = "crates/agent_panel" }
 
 # Zed, one release tag for every crate (docs/zed-pin.md). GPL-3.0-or-later and Apache-2.0.
 gpui = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
@@ -105,12 +101,8 @@ futures = "0.3"
 libc = "0.2"
 log = "0.4"
 getrandom = "0.3"
-httparse = "1"
-percent-encoding = "2"
-# Opening directories by handle, for files written into a directory an agent also writes.
+# Free-space and write-access checks and atomic path exchange for the updater.
 rustix = { version = "1.1", features = ["fs"] }
-# The Agent Client Protocol at the version Zed v1.23.2 pins; stable v1 only (spec 011).
-agent-client-protocol = "=2.2.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Studio's updater (spec 017): an update's minisign signature, checked against the update key.
 minisign-verify = "0.2"
@@ -122,12 +114,10 @@ sha2 = "0.10"
 flate2 = "1"
 tar = "0.4"
 tempfile = "3"
-# The agent's gateway serves HTTPS on loopback with a certificate it makes when it starts (spec
-# 013): rustls, which Studio's HTTP client already builds, over smol, with ring as its provider.
+# Tests make certificate authorities and serve TLS on loopback: rustls, which Studio's HTTP
+# client already builds, over smol, with ring as its provider.
 futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
-# The patterns of Omnigraph's operator-config schema, which the agent's CLI home is tested against.
-regex = "1"
 smol = "2"
 schemars = "1"
 semver = "1"
@@ -142,7 +132,6 @@ serde_path_to_error = "0.1"
 # libyaml port.
 serde_norway = "0.9"
 url = "2"
-# The agent's launcher on Windows; the version the ACP crate already uses.
 windows-sys = "0.61"
 
 # Zed patches crates.io crates in its own workspace. Patches do not carry over to a crate that

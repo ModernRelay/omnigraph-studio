@@ -1185,7 +1185,7 @@ impl Focusable for BlobView {
 }
 
 impl Item for BlobView {
-    /// The commit a held tab reads, read-only (spec 032).
+    /// The commit a held tab reads, read-only.
     fn held_at(&self, _cx: &App) -> Option<String> {
         self.held.then(|| self.snapshot.clone()).flatten()
     }

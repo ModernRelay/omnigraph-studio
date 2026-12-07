@@ -1,6 +1,5 @@
 //! The Omnigraph CLI, as Studio finds, checks and runs it: for the CLI's targets and their tokens
-//! (spec 003), and for the agent, whose CLI the agent panel chooses with the same finder, probe
-//! and runner, checking only the home it writes for the agent on top (spec 013).
+//! (spec 003).
 //!
 //! Studio parses no operator configuration and no credential source: what the person's CLI
 //! targets are comes from `omnigraph target list --json` and `target inspect NAME --json`, which
@@ -23,7 +22,7 @@
 //! (`omnigraph_cli`, [`configured`]), then on `PATH` and in the install folders. A program is the
 //! CLI Studio runs when what `version --json` reports is Studio's HTTP contract and
 //! [`CLI_PROTOCOLS`]; what a program was found
-//! to be is remembered across launches until its file changes ([`Probes`], [`probe`]). It runs
+//! to be is remembered across launches until its file changes ([`Probes`], [`probed`]). It runs
 //! off the main thread with a timeout, one sequence of commands at a time ([`TURN`]: the CLI
 //! refuses a second command on a home whose lock another holds; [`run`]), its standard input
 //! empty, and none of Omnigraph's variables ([`omnigraph_variables`]) but `OMNIGRAPH_HOME` and
@@ -62,8 +61,8 @@ pub const VARIABLE_PREFIX: &str = "OMNIGRAPH_";
 
 use crate::compat::{CLI_FIRST_RELEASE, CLI_PROTOCOLS};
 
-/// How to install the newest Omnigraph release, as its install guide gives it: what the agent's
-/// CLI and the Open dialog show for a missing or old CLI (spec 029).
+/// How to install the newest Omnigraph release, as its install guide gives it: what the Open
+/// dialog shows for a missing or old CLI (spec 029).
 pub const INSTALL: &str = if cfg!(windows) {
     "powershell -NoProfile -ExecutionPolicy Bypass -Command \"iwr -UseBasicParsing \
      https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/install.ps1 | iex\""
@@ -80,7 +79,7 @@ pub const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long a CLI may take to answer a command that reads only its configuration, and how long a
 /// listing waits for its turn at the CLI. In tests (this crate's, and those of a crate built with
-/// `test-support`, as the agent panel's are), an hour: a stand-in is a shell script written by
+/// `test-support`), an hour: a stand-in is a shell script written by
 /// the test, whose first run macOS scans before it starts (seconds while builds run, spec 013)
 /// and which waits for its turn behind every other test's, so no bound is reached by the machine
 /// being busy. Only a test that sets a short timeout of its own, on a stand-in that never
@@ -241,7 +240,7 @@ pub struct FoundCli {
 }
 
 /// The CLI Studio's settings name (`omnigraph_cli`), kept in step with them by the registry
-/// (`ConnectionRegistry`): where Studio looks first, for its servers and for the agent alike.
+/// (`ConnectionRegistry`): where Studio looks first, for its servers.
 static CONFIGURED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// The CLI Studio's settings name (`omnigraph_cli`), its `~` taken as the home folder; `None`
@@ -432,7 +431,7 @@ impl Unfit {
 }
 
 /// The first of `programs` that is an Omnigraph CLI Studio can drive for its servers
-/// ([`probe`]), on every system: only `credentials export` needs a Unix pipe, so where there is
+/// ([`probed`]), on every system: only `credentials export` needs a Unix pipe, so where there is
 /// none the CLI still lists its targets, and a target that takes a token is refused as it is
 /// listed ([`crate::cli_config::Platform`]). Otherwise why none is, naming each program found.
 pub(crate) async fn find_cli(programs: &[PathBuf], turn: &Held) -> Result<FoundCli, String> {
@@ -474,11 +473,7 @@ pub(crate) async fn found_cli(programs: &[PathBuf], turn: &Held) -> Result<Found
 /// and [`CLI_PROTOCOLS`]. Otherwise why not, in words that follow its path ("is
 /// 0.15.0, whose target protocol 3 Studio does not know"). What it was found to be is
 /// remembered while its file is unchanged ([`Probes`]); otherwise it is probed in the turn held.
-pub async fn probe(program: &Path, turn: &Held) -> Result<FoundCli, String> {
-    probed(program, turn).await.map_err(|unfit| unfit.why)
-}
-
-/// [`probe`], saying whether a failure stands: only those that do are remembered.
+/// A failure says whether it stands: only those that do are remembered.
 async fn probed(program: &Path, turn: &Held) -> Result<FoundCli, Unfit> {
     let stamp = crate::cli_config::stamp(&[program.to_owned()])
         .pop()
@@ -498,7 +493,7 @@ async fn probed(program: &Path, turn: &Held) -> Result<FoundCli, Unfit> {
     probed
 }
 
-/// [`probe`], run now: its commands run in the turn held.
+/// [`probed`], run now: its commands run in the turn held.
 async fn probe_now(program: &Path, turn: &Held) -> Result<FoundCli, Unfit> {
     let transient = |unrun: Unrun| Unfit {
         why: match unrun {
@@ -1192,7 +1187,7 @@ fn is_omnigraph_variable(name: &str) -> bool {
 /// The Omnigraph variables among `names` that a process Studio starts must not inherit, sorted
 /// and each once ([`is_omnigraph_variable`]): every one but those `kept`, matched in any ASCII
 /// case too, as Windows reads names. Studio's own CLI keeps its operator home and the variable a
-/// target's token source names; the agent keeps those its settings set. A name that is not
+/// target's token source names. A name that is not
 /// Unicode is left: it cannot be named on a command line here, and no program reads it by an
 /// Omnigraph name, which is.
 pub fn omnigraph_variables(
@@ -1437,8 +1432,7 @@ const LOCK_PAUSE: Duration = Duration::from_millis(250);
 /// its standard input empty and its output read from pipes, at most `limit` bytes of standard
 /// output and [`MAX_ANSWER_BYTES`] of standard error. Past `timeout` the process is stopped. A
 /// run refused for another program's lock is made again, [`LOCK_RETRIES`] times at most. Every
-/// command Studio runs to find, check or ask the CLI runs here; the agent's own commands
-/// (`omnigraph_run`) do not.
+/// command Studio runs to find, check or ask the CLI runs here.
 pub async fn run(
     turn: &Held,
     make: impl Fn() -> std::process::Command,
@@ -3509,8 +3503,7 @@ echo token
     }
 }
 
-/// The one rule for Omnigraph's variables, which Studio's CLI, the agent, the agent's
-/// `omnigraph_run` and its wrapper follow alike: on every system, as Windows reads names.
+/// The one rule for Omnigraph's variables, which Studio's CLI follows: on every system, as Windows reads names.
 #[cfg(test)]
 mod variable_tests {
     use super::*;

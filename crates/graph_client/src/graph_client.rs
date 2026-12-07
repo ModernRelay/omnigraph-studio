@@ -17,9 +17,8 @@ mod pinned;
 pub use api::{CommitChanges, ErrorOutput};
 pub use client::{
     ApiErrorSummary, BlobAt, BlobCell, BlobMeta, CHANGE_READ_TIMEOUT, Challenge, FeedAt,
-    ForwardRequest, ForwardResponse, GraphClient, HistoricalGap, MergePreview, NoAnswer,
-    PropertyThen, READ_CONCURRENCY, ReadError, ServerHealth, Unauthorized, is_loopback,
-    judge_write, server_root,
+    GraphClient, HistoricalGap, MergePreview, NoAnswer, PropertyThen, READ_CONCURRENCY, ReadError,
+    ServerHealth, Unauthorized, is_loopback, judge_write, server_root,
 };
 pub use http_client::{
     AsyncBody,

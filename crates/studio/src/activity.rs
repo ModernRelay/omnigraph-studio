@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(renders(&log, cx), before, "a read drew the log");
 
         let write = session.update(cx, |session, cx| {
-            session.external_write("main".into(), "Rename Ada".into(), false, cx)
+            session.external_write("main".into(), "Rename Ada".into(), cx)
         });
         write.finish(OutcomeKind::Refused {
             message: "policy denied".into(),
@@ -498,7 +498,7 @@ mod tests {
         ];
         for outcome in outcomes {
             let write = session.update(cx, |session, cx| {
-                session.external_write("fix".into(), "Rename Ada".into(), false, cx)
+                session.external_write("fix".into(), "Rename Ada".into(), cx)
             });
             write.finish(outcome);
         }
@@ -616,7 +616,7 @@ mod tests {
             cx.emit(SessionEvent::ActivityChanged);
         });
         let write = session.update(cx, |session, cx| {
-            session.external_write("fix".into(), "Rename Ada".into(), false, cx)
+            session.external_write("fix".into(), "Rename Ada".into(), cx)
         });
         write.finish(unknown());
         cx.dispatch_action(studio_actions::workspace::ActivatePanel {
