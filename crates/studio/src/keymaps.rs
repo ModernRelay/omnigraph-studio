@@ -282,6 +282,32 @@ mod tests {
         assert_eq!(binding_problems("Something else"), ["Something else"]);
     }
 
+    /// Tab in the palette's field shows the next scope: Zed's keymap binds it to the next row
+    /// with no context, which GPUI ranks with the deepest, so only a binding as deep wins.
+    #[gpui::test]
+    fn tab_in_the_palette_field_shows_the_next_scope(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            bind_defaults(cx);
+            let stack = ["Workspace", "CommandPalette Picker", "Editor"]
+                .map(|context| gpui::KeyContext::parse(context).unwrap());
+            for (key, action) in [
+                ("tab", "studio_palette::NextScope"),
+                ("shift-tab", "studio_palette::PreviousScope"),
+            ] {
+                let (bindings, _) = cx
+                    .key_bindings()
+                    .borrow()
+                    .bindings_for_input(&[gpui::Keystroke::parse(key).unwrap()], &stack);
+                assert_eq!(
+                    bindings.first().map(|binding| binding.action().name()),
+                    Some(action),
+                    "{key}"
+                );
+            }
+        });
+    }
+
     /// The file Studio writes for the person reads as it stands, binding nothing until a line
     /// is uncommented.
     #[test]

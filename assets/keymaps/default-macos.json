@@ -487,8 +487,6 @@
   {
     "context": "CommandPalette",
     "bindings": {
-      "tab": "studio_palette::NextScope",
-      "shift-tab": "studio_palette::PreviousScope",
       "cmd-1": [
         "studio_palette::ShowScope",
         {
@@ -536,6 +534,8 @@
   {
     "context": "CommandPalette > Editor",
     "bindings": {
+      "tab": "studio_palette::NextScope",
+      "shift-tab": "studio_palette::PreviousScope",
       "cmd-enter": "menu::SecondaryConfirm"
     }
   }
