@@ -3235,6 +3235,12 @@ pub fn value_select(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .end_icon(Icon::new(IconName::ChevronDown))
 }
 
+/// A [`value_select`] at a control's height, among controls that line up on one edge (a
+/// setting's segmented track, a stepper, a field).
+pub fn control_select(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    value_select(id, label).size(ButtonSize::Medium)
+}
+
 /// The × that removes a value (a neighbour's relationship): a row's icon button, quiet, shown
 /// over its row's end under the pointer ([`SidebarRow::actions`]).
 pub fn value_remove(id: impl Into<ElementId>) -> IconButton {

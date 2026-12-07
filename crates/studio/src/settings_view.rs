@@ -600,8 +600,10 @@ impl Target {
     }
 }
 
-/// A stepper within the field's range.
+/// A stepper within the field's range, in a segmented control's track, so it is as tall as the
+/// other settings' controls and shows the edge they line up on.
 fn stepper(
+    cx: &App,
     target: &Target,
     value: f64,
     min: f64,
@@ -622,8 +624,7 @@ fn stepper(
         }
     };
     let (down, up) = (target.clone(), target.clone());
-    h_flex()
-        .gap(px(space::XS))
+    ds::segmented_track(cx)
         .child(
             studio_ui::ds::icon_button(target.id("down"), IconName::Dash)
                 .disabled(value <= min)
@@ -657,11 +658,7 @@ fn dropdown(target: &Target, current: Value, options: Options) -> AnyElement {
         .unwrap_or_else(|| current.as_str().unwrap_or_default().to_owned().into());
     let target = target.clone();
     PopoverMenu::new(target.id("menu"))
-        .trigger(
-            studio_ui::ds::button(target.id("trigger"), shown)
-                .style(ButtonStyle::Outlined)
-                .end_icon(Icon::new(IconName::ChevronDown)),
-        )
+        .trigger(studio_ui::ds::control_select(target.id("trigger"), shown))
         .menu(move |window, cx| {
             let options = options.clone();
             let current = current.clone();
@@ -791,7 +788,7 @@ fn agent_control(target: &Target, current: Value, cx: &App) -> AnyElement {
             .map(|(name, preset)| (*name, preset.iter().map(|s| (*s).to_owned()).collect())),
     );
     let known = options.iter().any(|(_, preset)| *preset == command);
-    let mut segments = ds::segmented(cx);
+    let mut segments = ds::segmented_track(cx);
     for (index, (name, preset)) in options.into_iter().enumerate() {
         let target = target.clone();
         let selected = preset == command;
@@ -832,7 +829,7 @@ fn control(
     let current = values.value_in(&target.scope, target.field).clone();
     match &target.field.kind {
         FieldKind::Choice(choices) if choices.len() <= 4 => {
-            let mut segments = ds::segmented(cx);
+            let mut segments = ds::segmented_track(cx);
             for choice in choices {
                 let choice_target = target.clone();
                 let value = Value::from(choice.value.clone());
@@ -861,6 +858,7 @@ fn control(
             step,
             integer,
         } => stepper(
+            cx,
             target,
             current.as_f64().unwrap_or_default(),
             *min,
@@ -913,7 +911,7 @@ impl SettingsView {
         let (key, name) = self.graph.clone()?;
         let all = self.scope == Scope::All;
         Some(
-            ds::segmented(cx)
+            ds::segmented_track(cx)
                 .child(
                     ds::segment("scope-all", "All graphs", all, cx)
                         .tip(studio_ui::ds::tooltip("Settings for every graph"))
