@@ -224,7 +224,7 @@ impl Scope {
                 group,
                 Group::Graph | Group::Offer | Group::Way | Group::Cluster
             ),
-            Scope::Types => matches!(group, Group::Type | Group::View),
+            Scope::Types => matches!(group, Group::NodeType | Group::EdgeType | Group::View),
             Scope::Nodes => group == Group::Node,
             Scope::Queries => group == Group::Query,
             Scope::Branches => group == Group::Branch,
@@ -476,7 +476,8 @@ enum Shown {
 fn heading(group: Group) -> &'static str {
     match group {
         Group::Studio => "Commands",
-        Group::Type => "Types",
+        Group::NodeType => "Node types",
+        Group::EdgeType => "Edge types",
         Group::View => "Views",
         Group::Query => "Queries",
         Group::Node => "Nodes",
@@ -1898,7 +1899,10 @@ fn add_type_rows(
         candidates.push(Candidate {
             label: name.clone(),
             key: format!("type:{name}"),
-            group: Group::Type,
+            group: match entity {
+                graph_store::EntityKind::Node => Group::NodeType,
+                graph_store::EntityKind::Edge => Group::EdgeType,
+            },
         });
         rows.push(Row::Type {
             count: session.count_of(entity, &name),
@@ -1954,8 +1958,20 @@ impl Render for CommandPalette {
             .pb(px(LIST_PAD))
             .into_any_element()
         };
-        let description = self.selected_description();
-        let graph_panel = self.render_graph_panel(window, cx);
+        // The selected row's panel under the list, one for every scope: a graph's (what fixes
+        // it, its name and removal), or what any other row does.
+        let panel = self.render_graph_panel(window, cx).or_else(|| {
+            self.selected_description().map(|description| {
+                studio_ui::ds::inset_panel(cx)
+                    .child(
+                        div()
+                            .px(px(studio_ui::ds::space::CONTROL_INSET))
+                            .py(px(studio_ui::ds::space::XS))
+                            .child(studio_ui::ds::text::meta(description)),
+                    )
+                    .into_any_element()
+            })
+        });
         let focus = self.query.focus_handle(cx);
         // The scope tabs, as text tabs; each carries its ⌘ number in the tooltip.
         let tabs = self.mode.scope().map(|current| {
@@ -2055,18 +2071,12 @@ impl Render for CommandPalette {
             )
             .children(tabs)
             .child(list)
-            .children(graph_panel)
+            .children(panel)
             .child(
                 h_flex()
                     .px(px(space::SM))
                     .py(px(space::SM))
-                    .gap(px(space::LG))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .children(description.map(|d| studio_ui::ds::text::meta(d).truncate())),
-                    )
+                    .justify_end()
                     .child(hints),
             )
     }

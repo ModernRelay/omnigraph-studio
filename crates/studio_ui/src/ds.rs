@@ -3194,10 +3194,16 @@ pub fn value_select(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .end_icon(Icon::new(IconName::ChevronDown))
 }
 
-/// A [`value_select`] at a control's height, among controls that line up on one edge (a
-/// setting's segmented track, a stepper, a field).
+/// A labelled button at a control's height, still a pill: among controls that line up on one
+/// edge at one height, as a setting's are (a segmented track, a stepper, a field), where it is
+/// not beside a field ([`control_button`]).
+pub fn control_pill(button: Button) -> Button {
+    button.size(ButtonSize::Medium)
+}
+
+/// A [`value_select`] among controls that line up ([`control_pill`]).
 pub fn control_select(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    value_select(id, label).size(ButtonSize::Medium)
+    control_pill(value_select(id, label))
 }
 
 /// The × that removes a value (a neighbour's relationship): a row's icon button, quiet, shown

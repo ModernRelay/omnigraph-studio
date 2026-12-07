@@ -113,7 +113,7 @@ fn account_row(
                             })),
                     )
                     .child(
-                        ds::button(("cloud-sign-out", id), "Sign out")
+                        ds::control_pill(ds::button(("cloud-sign-out", id), "Sign out"))
                             .style(ButtonStyle::Outlined)
                             .tip(ds::tooltip(
                                 "Forgets this sign-in for every organization, and its clusters' \
@@ -130,7 +130,7 @@ fn account_row(
         }
         SignIn::Waiting { service } => (
             format!("Finish signing in at {service} in your browser."),
-            ds::button(("cloud-cancel", id), "Cancel")
+            ds::control_pill(ds::button(("cloud-cancel", id), "Cancel"))
                 .style(ButtonStyle::Outlined)
                 .on_click(
                     cx.listener(move |_, _, _, cx| p.update(cx, |p, cx| p.cancel_sign_in(cx))),
@@ -152,7 +152,7 @@ fn account_row(
             div()
                 .debug_selector(|| "cloud-sign-in-again".into())
                 .child(
-                    ds::button(("cloud-sign-in-again", id), "Try again")
+                    ds::control_pill(ds::button(("cloud-sign-in-again", id), "Try again"))
                         .style(ButtonStyle::Outlined)
                         .on_click(
                             cx.listener(move |_, _, _, cx| p.update(cx, |p, cx| p.sign_in(cx))),
@@ -178,15 +178,15 @@ fn account_row(
                     .gap(px(space::XS))
                     .when(waitlist, |row| {
                         row.child(div().debug_selector(|| "waitlist-settings".into()).child(
-                            command_palette::waitlist::link(
+                            ds::control_pill(command_palette::waitlist::link(
                                 ("cloud-waitlist", id),
                                 command_palette::waitlist::Surface::Settings,
                                 false,
-                            ),
+                            )),
                         ))
                     })
                     .child(
-                        ds::action_button(("cloud-sign-in", id), "Sign in")
+                        ds::control_pill(ds::action_button(("cloud-sign-in", id), "Sign in"))
                             .tip(ds::tooltip(format!("Opens {host} in your browser")))
                             .on_click(
                                 cx.listener(move |_, _, _, cx| p.update(cx, |p, cx| p.sign_in(cx))),

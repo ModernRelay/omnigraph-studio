@@ -4090,9 +4090,11 @@ impl Workspace {
                 .when(unavailable.is_some(), |row| {
                     row.child(studio_ui::ds::dot(Color::Warning))
                 })
-                // Ready, the dot says so; anything else is spelled out.
+                // Ready, the dot says so; anything else is spelled out, after a separator as
+                // every "name · detail" in Studio.
                 .when(!ready, |row| {
-                    row.child(studio_ui::ds::text::muted(state).single_line())
+                    row.child(studio_ui::ds::text::muted("·"))
+                        .child(studio_ui::ds::text::muted(state).single_line())
                 })
                 .when(others > 0, |row| {
                     row.child(studio_ui::ds::sidebar_count(format!(

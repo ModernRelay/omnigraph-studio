@@ -574,3 +574,10 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     serves both), and the lookup highlights what answered. What the last action said shows
     under any row. A count of matches counts graphs and clusters, not the ways on, and the
     keys to move and choose show only when there is a row.
+25. **One panel for every scope, and the graph this window shows is marked** (2026-12-07). The
+    Graphs scope explained its row in a panel under the list while every other scope wrote one
+    line in the footer; every scope now uses the panel, and the footer holds only keys. The
+    graph this window shows says "This window" on its row, and its panel "Open in this window"
+    (another window's, "Open in another window"). With nothing typed, All lists the kinds in
+    one order, the graphs and what is in the graph before the commands, and Types lists node
+    types, then edge types, under their names, as the sidebar does.

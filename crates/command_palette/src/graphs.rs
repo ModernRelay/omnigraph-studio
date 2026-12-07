@@ -113,6 +113,8 @@ pub(crate) enum GraphRow {
         connection: Option<Entity<Connection>>,
         /// Where it came from, as the panel says it.
         origin: String,
+        /// This window shows it.
+        here: bool,
     },
     /// A graph a source offers that the list does not hold, under its source ("From …"): ↵ adds
     /// it and opens it.
@@ -230,8 +232,9 @@ impl GraphRow {
     /// What its end says: a mark, a source, or what ↵ does.
     pub(crate) fn end(&self) -> (String, bool) {
         match self {
-            GraphRow::Listed { need, .. } => match need {
+            GraphRow::Listed { need, here, .. } => match need {
                 Some(need) => (need.mark().to_owned(), true),
+                None if *here => ("This window".into(), false),
                 None => (String::new(), false),
             },
             GraphRow::Offered { .. } => ("Add".into(), false),
@@ -518,7 +521,12 @@ fn looks_like_address(text: &str) -> bool {
 }
 
 /// The rows of the Graphs scope for the text typed, with their candidates.
-pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>, Vec<Candidate>) {
+pub(crate) fn rows(
+    state: &GraphsState,
+    text: &str,
+    here: Option<&Address>,
+    cx: &App,
+) -> (Vec<GraphRow>, Vec<Candidate>) {
     let mut out: Vec<(GraphRow, Candidate)> = Vec::new();
     let Some(registry) = ConnectionRegistry::try_global(cx) else {
         return (Vec::new(), Vec::new());
@@ -527,7 +535,7 @@ pub(crate) fn rows(state: &GraphsState, text: &str, cx: &App) -> (Vec<GraphRow>,
     let typed = text.trim();
     match state.view {
         View::Clusters => cluster_rows(state, registry, cx, &mut out),
-        View::Graphs => graph_rows(registry, typed, cx, &mut out),
+        View::Graphs => graph_rows(registry, typed, here, cx, &mut out),
         View::Add => add_rows(registry, typed, cx, &mut out),
     }
     out.into_iter().unzip()
@@ -571,6 +579,7 @@ fn sign_in_rows(registry: &ConnectionRegistry, cx: &App, out: &mut Vec<(GraphRow
 fn graph_rows(
     registry: &ConnectionRegistry,
     typed: &str,
+    here: Option<&Address>,
     cx: &App,
     out: &mut Vec<(GraphRow, Candidate)>,
 ) {
@@ -628,6 +637,7 @@ fn graph_rows(
                 need,
                 connection,
                 origin: origin_words(&entry.origin, plane_name),
+                here: here == Some(address),
             },
             candidate,
         ));
@@ -999,7 +1009,11 @@ impl CommandPalette {
             return;
         };
         let text = self.query.read(cx).text(cx);
-        let (rows, candidates) = rows(state, &text, cx);
+        let here = self
+            .session
+            .as_ref()
+            .map(|session| session.read(cx).address.clone());
+        let (rows, candidates) = rows(state, &text, here.as_ref(), cx);
         // The graph rows lead the fixed rows; the others keep their order after them.
         let mut kept_rows = Vec::new();
         let mut kept_candidates = Vec::new();
@@ -1584,13 +1598,18 @@ impl CommandPalette {
                 place,
                 need,
                 origin,
+                here,
                 ..
             } => {
                 // A graph open in a window keeps its address and its place in the list until it
                 // is closed (spec 053, Correction 16).
                 let open = open_in_a_window(address, cx);
                 if open && need.is_none() {
-                    status = Some("Open in a window".into());
+                    status = Some(if *here {
+                        "Open in this window".into()
+                    } else {
+                        "Open in another window".into()
+                    });
                 }
                 // Why a button that changes its address or list is off, on the button.
                 let held =
