@@ -377,7 +377,7 @@ impl Button {
         self
     }
 
-    /// The least width, in pixels.
+    /// The least width, in pixels. A ghost given one draws as an outline, so its frame shows.
     pub fn min_width(mut self, width: f32) -> Self {
         self.base.min_width = Some(width);
         self
@@ -508,7 +508,12 @@ impl VisibleOnHover for Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // A button wider than its label shows the frame it is aligned by: a ghost's label would
+        // float in an edge nobody sees.
+        if self.base.min_width.is_some() && self.base.variant == Variant::Ghost {
+            self.base.variant = Variant::Outline;
+        }
         let size = self.base.size;
         let paint = paint(self.base.variant, self.base.selected, cx);
         let painted = paint.ink;

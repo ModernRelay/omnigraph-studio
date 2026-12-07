@@ -254,8 +254,10 @@ repeats the row above it (its name and place):
 3. Field rows (`ds::field_row`): the token field with Connect, a name with Save, a command to
    copy (`ds::command_field`, cut in the middle on screen so its start and the address show).
 4. Buttons, at a control's height and corner (`ds::control_button`): on the state's line when no
-   field row comes between, else under the rows. A button that cannot act now is off and says
-   why on itself ("Close … in its window first").
+   field row comes between, centred on the words and as far in from the end as the words are
+   from the start; else under the rows. A control button always shows its frame: one with no
+   fill draws as an outline, so its label never floats in an edge nobody sees. A button that
+   cannot act now is off and says why on itself ("Close … in its window first").
 
 The panel keeps the inset panel's own inset, so its corner stays concentric around the controls
 in it, and its text sits on the fields' text edge. The ↵ hint says what ↵ does for the row

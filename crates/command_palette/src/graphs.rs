@@ -1904,10 +1904,12 @@ impl CommandPalette {
             ds::inset_panel(cx)
                 .debug_selector(|| "palette-graph-panel".into())
                 .gap(px(space::XS))
+                // Buttons on the words' line sit on the words' middle, as far in from the end
+                // as the words are from the start.
                 .child(
                     h_flex()
                         .w_full()
-                        .items_start()
+                        .items_center()
                         .gap(px(space::SM))
                         .children(words)
                         .when(!inline.is_empty(), |line| {
@@ -1915,6 +1917,7 @@ impl CommandPalette {
                                 h_flex()
                                     .flex_none()
                                     .ml_auto()
+                                    .mr(text_edge)
                                     .gap(px(space::SM))
                                     .children(inline),
                             )
