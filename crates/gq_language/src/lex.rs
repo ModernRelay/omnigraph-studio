@@ -2,10 +2,10 @@
 //! settings prefix and the byte range of each declaration), so the editor can run the
 //! declaration under the cursor.
 //!
-//! Lexical only. It follows the terminals of `query.pest` at Omnigraph `v0.15.0` (line and
+//! Lexical only. It follows the terminals of `query.pest` at Omnigraph `v0.18.0` (line and
 //! block comments, strings with escapes, `$variables`, `@meta` fields, `@Catalogue`
-//! types, identifiers, numbers) and never type-checks; `check` is the authority on what a source
-//! means.
+//! types, identifiers, numbers with an optional leading minus) and never type-checks; `check`
+//! is the authority on what a source means.
 
 use std::ops::Range;
 
@@ -186,7 +186,12 @@ pub fn tokenize(source: &str) -> Vec<Token> {
                 name if name.starts_with(|c: char| c.is_ascii_uppercase()) => TokenKind::Type,
                 _ => TokenKind::Property,
             }
-        } else if b.is_ascii_digit() {
+        } else if b.is_ascii_digit()
+            || (b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+        {
+            // A number, its leading minus included (`int_lit`, `float_lit`, Omnigraph 0.18.0):
+            // the language has no subtraction, so a minus before a digit is always a sign.
+            i += 1;
             while i < len && bytes[i].is_ascii_digit() {
                 i += 1;
             }
@@ -627,6 +632,18 @@ mod tests {
         assert!(tokens.contains(&(TokenKind::Number, "10")));
         assert_eq!(tokens.last(), Some(&(TokenKind::Punctuation, "}")));
         assert!(tokens.contains(&(TokenKind::Comment, "/* end */")));
+    }
+
+    /// A minus before a digit is the number's sign, as Omnigraph 0.18.0 reads it; an arrow's is
+    /// not.
+    #[test]
+    fn a_negative_number_is_one_token() {
+        let tokens =
+            kinds("query q() { match { $p.age > -1 $p.s < -0.5 } return { $p.n } limit 3 }");
+        assert!(tokens.contains(&(TokenKind::Number, "-1")), "{tokens:?}");
+        assert!(tokens.contains(&(TokenKind::Number, "-0.5")), "{tokens:?}");
+        assert!(tokens.contains(&(TokenKind::Number, "3")), "{tokens:?}");
+        assert!(!tokens.iter().any(|t| t.1 == "-"), "{tokens:?}");
     }
 
     #[test]
