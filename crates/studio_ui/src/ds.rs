@@ -205,6 +205,9 @@ pub mod size {
     pub const ROW_ICON: f32 = 16.;
     /// A control: a field, a segmented track, a floating bar, a tile.
     pub const CONTROL: f32 = 28.;
+    /// A [`super::control_button`]'s least width: field rows stacked in a panel (a token with
+    /// Connect over a command with Copy) end their fields on one edge.
+    pub const CONTROL_BUTTON: f32 = 80.;
     /// A button, a pill or not, and an icon button's square ([`super::button`]): Zed's default
     /// size, 3 px inside a floating bar's edge.
     pub const BAR_BUTTON: f32 = 22.;
@@ -1873,6 +1876,50 @@ pub fn field_frame(invalid: bool, cx: &App) -> Div {
                     .shadow(elevation::control(cx))
             }
         })
+}
+
+/// A field and the buttons that act on it, on one line: the field takes the room, and each
+/// button takes the field's height and corner (spec 002, "Corners"), so the line has one height
+/// and one corner by construction. Every field with buttons beside it is one.
+pub fn field_row(field: Div, buttons: impl IntoIterator<Item = Button>) -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(space::SM))
+        .child(field.flex_1().min_w_0())
+        .children(buttons.into_iter().map(control_button))
+}
+
+/// A labelled button at a control's height with the scale's `sm` corner, as a field's: beside a
+/// field ([`field_row`]), and among the buttons of a panel that holds one, so the panel has one
+/// height and one corner (spec 002, "Corners").
+pub fn control_button(button: Button) -> Button {
+    button
+        .size(ButtonSize::Medium)
+        .shape(Shape::Rounded)
+        .min_width(size::CONTROL_BUTTON)
+}
+
+/// A command to copy (constitution VI): read-only in a field's frame, in the code font, cut in
+/// the middle on screen so its start and its end both show, with Copy beside it, which copies
+/// all of it.
+pub fn command_field(id: impl Into<ElementId>, command: impl Into<SharedString>, cx: &App) -> Div {
+    let command = command.into();
+    let copied = command.clone();
+    field_row(
+        field_frame(false, cx).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(text::code(command, cx).truncate_middle()),
+        ),
+        [button(id, "Copy")
+            .style(ButtonStyle::Outlined)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.to_string()))
+            })],
+    )
 }
 
 /// A field's editor, filling what its [`field_frame`] leaves.

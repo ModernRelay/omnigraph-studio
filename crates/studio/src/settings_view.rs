@@ -445,33 +445,37 @@ impl SettingsView {
                     .gap(px(space::SM))
                     .items_center()
                     .child(ds::text::muted(status).color(color))
-                    .child(
-                        ds::field_frame(false, cx)
-                            .key_context("SettingsField")
-                            .w(px(ds::size::FIELD))
-                            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                                this.store_key(window, cx)
-                            }))
-                            .child(ds::field_input(self.key_editor.clone())),
-                    )
-                    .child(
-                        ds::button("store-key", "Store").disabled(!typing).on_click(
-                            cx.listener(|this, _, window, cx| this.store_key(window, cx)),
-                        ),
-                    )
-                    .when(stored, |row| {
-                        row.child(
-                            ds::button("test-key", "Test")
-                                .disabled(self.key_test.is_some())
-                                .tip(studio_ui::ds::tooltip(
-                                    "Ask the fast model for one word, with this key",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| this.test_key(cx))),
+                    .child({
+                        // The field and what acts on its key, one row of one height
+                        // (`ds::field_row`).
+                        let mut buttons =
+                            vec![ds::button("store-key", "Store").disabled(!typing).on_click(
+                                cx.listener(|this, _, window, cx| this.store_key(window, cx)),
+                            )];
+                        if stored {
+                            buttons.push(
+                                ds::button("test-key", "Test")
+                                    .disabled(self.key_test.is_some())
+                                    .tip(studio_ui::ds::tooltip(
+                                        "Ask the fast model for one word, with this key",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| this.test_key(cx))),
+                            );
+                            buttons.push(
+                                ds::button("remove-key", "Remove")
+                                    .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
+                            );
+                        }
+                        ds::field_row(
+                            ds::field_frame(false, cx)
+                                .key_context("SettingsField")
+                                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                                    this.store_key(window, cx)
+                                }))
+                                .child(ds::field_input(self.key_editor.clone())),
+                            buttons,
                         )
-                        .child(
-                            ds::button("remove-key", "Remove")
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
-                        )
+                        .w(px(ds::size::FIELD * 2.))
                     }),
             )
             .child(

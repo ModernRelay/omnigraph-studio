@@ -149,10 +149,10 @@ pub enum Offer {
     SignInToServer,
     /// Ends the server's sign-in waiting for the browser.
     CancelServerSignIn,
-    /// The token field, with the keyboard in it when `focused`.
-    TokenField { focused: bool },
-    /// Keeps the token typed and connects with it.
-    Connect,
+    /// The token field and Connect beside it, which keeps the token typed and connects with it:
+    /// one offer, so the two are one row ([`studio_ui::ds::field_row`]). The keyboard is in the
+    /// field when `focused`.
+    Token { focused: bool },
     /// Connects again, and reads the graph again.
     TryAgain,
     /// Another graph the server has.
@@ -172,6 +172,26 @@ pub struct Page {
     pub offers: Vec<Offer>,
 }
 
+impl Page {
+    /// Whether it holds a field row (the token with Connect, a command to copy): then its
+    /// buttons are a control's height and corner too, so the page has one of each.
+    pub fn holds_fields(&self) -> bool {
+        self.offers
+            .iter()
+            .any(|offer| matches!(offer, Offer::Token { .. } | Offer::CopyCommand(_)))
+    }
+}
+
+/// An offer's button on a page: a control button where the page holds a field row
+/// ([`Page::holds_fields`]), else the pill a labelled button is.
+fn offer_button(button: studio_ui::ds::Button, fields: bool) -> studio_ui::ds::Button {
+    if fields {
+        studio_ui::ds::control_button(button)
+    } else {
+        button
+    }
+}
+
 /// A token page's line, under its title: where Studio keeps the token, and, with no command
 /// that hands Studio the CLI's token, who has one.
 fn token_text(kept: &str, command: &Option<String>) -> String {
@@ -181,10 +201,10 @@ fn token_text(kept: &str, command: &Option<String>) -> String {
     }
 }
 
-/// A token page's offers: the field, Connect, then the command that hands Studio the CLI's token
-/// when there is one, on its own line.
+/// A token page's offers: the field with Connect, then the command that hands Studio the CLI's
+/// token when there is one, on its own line.
 fn token_offers(focused: bool, command: &Option<String>, open_graph: bool) -> Vec<Offer> {
-    let mut offers = vec![Offer::TokenField { focused }, Offer::Connect];
+    let mut offers = vec![Offer::Token { focused }];
     offers.extend(command.clone().map(Offer::CopyCommand));
     if open_graph {
         offers.push(Offer::OpenGraph);
@@ -739,7 +759,7 @@ impl OpenFailureView {
             }
             Offer::SignInToServer => connection.update(cx, |c, cx| c.sign_in(cx)),
             Offer::CancelServerSignIn => connection.update(cx, |c, cx| c.cancel_sign_in(cx)),
-            Offer::Connect => self.connect(window, cx),
+            Offer::Token { .. } => self.connect(window, cx),
             Offer::TryAgain => session.update(cx, |session, cx| {
                 session.connection.update(cx, |c, cx| c.connect(cx));
                 session.reload_schema(cx)
@@ -754,31 +774,43 @@ impl OpenFailureView {
             Offer::OpenGraph => {
                 window.dispatch_action(Box::new(studio_actions::workspace::OpenGraph), cx)
             }
-            Offer::TokenField { .. } | Offer::CopyCommand(_) => {}
+            Offer::CopyCommand(_) => {}
         }
     }
 
-    fn render_offer(&self, index: usize, offer: &Offer, cx: &mut Context<Self>) -> AnyElement {
+    fn render_offer(
+        &self,
+        index: usize,
+        offer: &Offer,
+        fields: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let run = {
             let offer = offer.clone();
             cx.listener(move |this, _, window, cx| this.run(&offer, window, cx))
         };
         match offer {
-            Offer::TokenField { .. } => studio_ui::ds::field_frame(self.error.is_some(), cx)
-                .w(px(studio_ui::ds::size::NAV * 1.5))
-                .debug_selector(|| "open-failure-token".into())
-                .child(studio_ui::ds::field_input(self.token.clone()))
-                .into_any_element(),
+            Offer::Token { .. } => studio_ui::ds::field_row(
+                studio_ui::ds::field_frame(self.error.is_some(), cx)
+                    .debug_selector(|| "open-failure-token".into())
+                    .child(studio_ui::ds::field_input(self.token.clone())),
+                [studio_ui::ds::button("open-failure-connect", "Connect")
+                    .style(ButtonStyle::Filled)
+                    .on_click(run)],
+            )
+            .into_any_element(),
             Offer::CopyCommand(command) => {
-                command_line(("open-failure-command", index), command, cx)
+                studio_ui::ds::command_field(("open-failure-command", index), command.clone(), cx)
+                    .into_any_element()
             }
-            Offer::OpenListed(graph) => {
+            Offer::OpenListed(graph) => offer_button(
                 studio_ui::ds::button(("open-listed-graph", index), graph.clone())
                     .style(ButtonStyle::Subtle)
                     .start_icon(Icon::new(IconName::Folder))
-                    .on_click(run)
-                    .into_any_element()
-            }
+                    .on_click(run),
+                fields,
+            )
+            .into_any_element(),
             other => {
                 let (mut label, style) = label_of(other);
                 let id: SharedString = match other {
@@ -792,13 +824,16 @@ impl OpenFailureView {
                 if copied {
                     label = "Copied";
                 }
-                studio_ui::ds::button(id, label)
-                    .style(style)
-                    .when(copied, |button| {
-                        button.start_icon(Icon::new(IconName::Check))
-                    })
-                    .on_click(run)
-                    .into_any_element()
+                offer_button(
+                    studio_ui::ds::button(id, label)
+                        .style(style)
+                        .when(copied, |button| {
+                            button.start_icon(Icon::new(IconName::Check))
+                        })
+                        .on_click(run),
+                    fields,
+                )
+                .into_any_element()
             }
         }
     }
@@ -819,28 +854,11 @@ impl Render for OpenFailureView {
         }
         let session = self.session.read(cx);
         let page = page(&failure, &graph_name(session, cx), &place_of(session, cx));
-        let listed: Vec<AnyElement> = page
-            .offers
-            .iter()
-            .enumerate()
-            .filter(|(_, offer)| matches!(offer, Offer::OpenListed(_)))
-            .map(|(index, offer)| self.render_offer(index, offer, cx))
-            .collect();
-        let actions: Vec<AnyElement> = page
-            .offers
-            .iter()
-            .enumerate()
-            .filter(|(_, offer)| !matches!(offer, Offer::OpenListed(_) | Offer::CopyCommand(_)))
-            .map(|(index, offer)| self.render_offer(index, offer, cx))
-            .collect();
-        let commands: Vec<AnyElement> = page
-            .offers
-            .iter()
-            .enumerate()
-            .filter(|(_, offer)| matches!(offer, Offer::CopyCommand(_)))
-            .map(|(index, offer)| self.render_offer(index, offer, cx))
-            .collect();
-        layout(&page, listed, actions, commands, self.error.clone())
+        let fields = page.holds_fields();
+        let drawn = Drawn::of(&page, |index, offer| {
+            self.render_offer(index, offer, fields, cx)
+        });
+        layout(&page, drawn, self.error.clone())
             .key_context("OpenFailure")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
@@ -852,15 +870,42 @@ impl Render for OpenFailureView {
     }
 }
 
-/// How a page is laid out: its icon and title, its line, the graphs it offers, then its actions
-/// and what the last one said. The page and its specimens share it.
-fn layout(
-    page: &Page,
+/// A page's offers drawn, by where they sit: the graphs it offers, its field rows (the token
+/// with Connect, a command to copy), each on a line of its own at a control's height, and its
+/// buttons, together on one line.
+struct Drawn {
     listed: Vec<AnyElement>,
+    rows: Vec<AnyElement>,
     actions: Vec<AnyElement>,
-    commands: Vec<AnyElement>,
-    error: Option<SharedString>,
-) -> Div {
+}
+
+impl Drawn {
+    fn of(page: &Page, mut draw: impl FnMut(usize, &Offer) -> AnyElement) -> Self {
+        let mut drawn = Self {
+            listed: Vec::new(),
+            rows: Vec::new(),
+            actions: Vec::new(),
+        };
+        for (index, offer) in page.offers.iter().enumerate() {
+            let element = draw(index, offer);
+            match offer {
+                Offer::OpenListed(_) => drawn.listed.push(element),
+                Offer::Token { .. } | Offer::CopyCommand(_) => drawn.rows.push(element),
+                _ => drawn.actions.push(element),
+            }
+        }
+        drawn
+    }
+}
+
+/// How a page is laid out: its icon and title, its line, the graphs it offers, its field rows,
+/// then its buttons and what the last one said. The page and its specimens share it.
+fn layout(page: &Page, drawn: Drawn, error: Option<SharedString>) -> Div {
+    let Drawn {
+        listed,
+        rows,
+        actions,
+    } = drawn;
     studio_ui::ds::empty_state(page.icon, page.title.clone())
         .debug_selector(|| "open-failure".into())
         .child(studio_ui::ds::state_detail(page.text.clone()))
@@ -871,6 +916,12 @@ fn layout(
                 .gap(px(studio_ui::ds::space::SM))
                 .children(listed)
         }))
+        .children((!rows.is_empty()).then(|| {
+            v_flex()
+                .w(px(studio_ui::ds::size::NAV * 2.))
+                .gap(px(studio_ui::ds::space::SM))
+                .children(rows)
+        }))
         .child(
             h_flex()
                 .flex_wrap()
@@ -878,75 +929,47 @@ fn layout(
                 .gap(px(studio_ui::ds::space::SM))
                 .children(actions),
         )
-        .children(commands)
         .children(error.map(studio_ui::ds::text::error))
-}
-
-/// A command to copy, on a line of its own: the whole command in the buffer font, cut off only on
-/// screen, and Copy, which copies all of it.
-pub fn command_line(id: impl Into<ElementId>, command: &str, cx: &App) -> AnyElement {
-    let copied = command.to_owned();
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .gap(px(studio_ui::ds::space::SM))
-        .px(px(studio_ui::ds::space::SM))
-        .py(px(studio_ui::ds::space::XS))
-        .rounded(px(studio_ui::ds::radii(cx).inset_row()))
-        .bg(studio_ui::ds::surface::tile(cx))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .child(studio_ui::ds::text::code(command.to_owned(), cx).truncate()),
-        )
-        .child(
-            studio_ui::ds::button(id, "Copy")
-                .style(ButtonStyle::Subtle)
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
-                }),
-        )
-        .into_any_element()
 }
 
 /// `page` as the design gallery shows it: laid out as a graph's page is, its offers drawn and
 /// inert.
 pub fn specimen(page: &Page, cx: &App) -> AnyElement {
-    let mut listed = Vec::new();
-    let mut actions = Vec::new();
-    let mut commands = Vec::new();
-    for (index, offer) in page.offers.iter().enumerate() {
-        let drawn = match offer {
-            Offer::TokenField { focused } => studio_ui::ds::field_frame(false, cx)
-                .w(px(studio_ui::ds::size::NAV * 1.5))
+    let fields = page.holds_fields();
+    let drawn = Drawn::of(page, |index, offer| match offer {
+        Offer::Token { focused } => studio_ui::ds::field_row(
+            studio_ui::ds::field_frame(false, cx)
                 .when(*focused, |field| {
                     field.border_color(studio_ui::ds::surface::accent(cx))
                 })
-                .child(studio_ui::ds::text::muted("Token"))
-                .into_any_element(),
-            Offer::CopyCommand(command) => command_line(("specimen-command", index), command, cx),
-            Offer::OpenListed(graph) => {
-                studio_ui::ds::button(("specimen-listed", index), graph.clone())
-                    .style(ButtonStyle::Subtle)
-                    .start_icon(Icon::new(IconName::Folder))
-                    .into_any_element()
-            }
-            other => {
-                let (label, style) = label_of(other);
-                studio_ui::ds::button(("specimen-offer", index), label)
-                    .style(style)
-                    .into_any_element()
-            }
-        };
-        match offer {
-            Offer::OpenListed(_) => listed.push(drawn),
-            Offer::CopyCommand(_) => commands.push(drawn),
-            _ => actions.push(drawn),
+                .child(studio_ui::ds::text::muted("Token")),
+            [
+                studio_ui::ds::button(("specimen-connect", index), "Connect")
+                    .style(ButtonStyle::Filled),
+            ],
+        )
+        .into_any_element(),
+        Offer::CopyCommand(command) => {
+            studio_ui::ds::command_field(("specimen-command", index), command.clone(), cx)
+                .into_any_element()
         }
-    }
-    layout(page, listed, actions, commands, None).into_any_element()
+        Offer::OpenListed(graph) => offer_button(
+            studio_ui::ds::button(("specimen-listed", index), graph.clone())
+                .style(ButtonStyle::Subtle)
+                .start_icon(Icon::new(IconName::Folder)),
+            fields,
+        )
+        .into_any_element(),
+        other => {
+            let (label, style) = label_of(other);
+            offer_button(
+                studio_ui::ds::button(("specimen-offer", index), label).style(style),
+                fields,
+            )
+            .into_any_element()
+        }
+    });
+    layout(page, drawn, None).into_any_element()
 }
 
 /// A button offer's label and style.
@@ -956,12 +979,10 @@ pub fn label_of(offer: &Offer) -> (&'static str, ButtonStyle) {
         Offer::SignInAsAnotherAccount => ("Sign in with another account", ButtonStyle::Outlined),
         Offer::CopyAccessRequest => ("Copy access request", ButtonStyle::Filled),
         Offer::CancelPlaneSignIn | Offer::CancelServerSignIn => ("Cancel", ButtonStyle::Outlined),
-        Offer::Connect => ("Connect", ButtonStyle::Filled),
+        Offer::Token { .. } => ("Connect", ButtonStyle::Filled),
         Offer::TryAgain => ("Try again", ButtonStyle::Filled),
         Offer::OpenGraph => ("Open a graph…", ButtonStyle::Outlined),
-        Offer::TokenField { .. } | Offer::OpenListed(_) | Offer::CopyCommand(_) => {
-            ("", ButtonStyle::Subtle)
-        }
+        Offer::OpenListed(_) | Offer::CopyCommand(_) => ("", ButtonStyle::Subtle),
     }
 }
 
@@ -1472,11 +1493,7 @@ mod page_tests {
         assert_eq!(page.title, "gtm on 127.0.0.1:8443 needs a token");
         assert_eq!(
             page.offers,
-            [
-                Offer::TokenField { focused: false },
-                Offer::Connect,
-                Offer::OpenGraph
-            ]
+            [Offer::Token { focused: false }, Offer::OpenGraph]
         );
         assert!(!page.text.contains("Update token"));
         assert!(!focused);
@@ -1497,10 +1514,7 @@ mod page_tests {
         assert_eq!(page.title, "The token for 127.0.0.1:8443 was refused");
         // The title says it was refused; the line says only what to do.
         assert_eq!(page.text, "Paste a new one, or ask its operator for one.");
-        assert_eq!(
-            page.offers,
-            [Offer::TokenField { focused: true }, Offer::Connect]
-        );
+        assert_eq!(page.offers, [Offer::Token { focused: true }]);
         assert!(focused, "the keyboard is in the field");
     }
 

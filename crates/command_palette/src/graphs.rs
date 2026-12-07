@@ -26,7 +26,7 @@ use graph_store::{
     Organizations, ServerSource,
 };
 use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
-use studio_ui::ds::{self, space};
+use studio_ui::ds::{self, Tipped as _, space};
 use studio_workspace::open_failure::{self, Offer, OpenFailure, Place};
 use ui::prelude::*;
 
@@ -316,8 +316,9 @@ fn cluster_key(plane: &ControlPlane, organization: &str, cluster_id: &str) -> St
     format!("cluster:{}/{organization}/{cluster_id}", plane.key())
 }
 
-/// A labelled command, copied with a click (constitution VI).
-fn command_line(label: &'static str, key: &'static str, command: String) -> AnyElement {
+/// A labelled command, copied with a click (constitution VI): its label, then the command in a
+/// [`ds::command_field`].
+fn command_line(label: &'static str, key: &'static str, command: String, cx: &App) -> AnyElement {
     h_flex()
         .w_full()
         .gap(px(space::MD))
@@ -328,15 +329,11 @@ fn command_line(label: &'static str, key: &'static str, command: String) -> AnyE
                 .flex_none()
                 .child(ds::text::meta(label)),
         )
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(studio_ui::CopyableValue::new(
-                    SharedString::from(format!("command-{key}")),
-                    Some(command),
-                )),
-        )
+        .child(ds::command_field(
+            SharedString::from(format!("command-{key}")),
+            command,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -897,6 +894,34 @@ impl CommandPalette {
         );
     }
 
+    /// What ↵ does in the Graphs scope now, for its key hint, with whether ⌘↵ opens it in a
+    /// window of its own: a panel field's own button while the field has the keyboard, else
+    /// what the selected row runs ([`Self::run_graph_row`]). None where ↵ does nothing.
+    pub(crate) fn enter_says(&self, window: &Window, cx: &App) -> Option<(&'static str, bool)> {
+        let state = self.graphs.as_ref()?;
+        if state.token.focus_handle(cx).is_focused(window) {
+            return Some(("Connect", false));
+        }
+        if state.label.focus_handle(cx).is_focused(window) {
+            return Some(("Save", false));
+        }
+        Some(match self.selected_graph_row()? {
+            GraphRow::Listed { .. } | GraphRow::ClusterGraph { listed: true, .. } => ("Open", true),
+            GraphRow::Offered { .. } | GraphRow::ClusterGraph { listed: false, .. } => {
+                ("Add and open", true)
+            }
+            GraphRow::AddAddress { url } if looks_like_address(url) => ("Look up", false),
+            GraphRow::AddAddress { .. } => return None,
+            GraphRow::SignIn { .. } => ("Sign in", false),
+            GraphRow::ByCluster | GraphRow::AllGraphs => ("Show", false),
+            GraphRow::Cluster { expanded: true, .. } => ("Hide graphs", false),
+            GraphRow::Cluster {
+                expanded: false, ..
+            } => ("Show graphs", false),
+            GraphRow::Local | GraphRow::Note { .. } => return None,
+        })
+    }
+
     /// Runs a Graphs scope row: ↵, or ⌘↵ with `keep` for a window of its own.
     pub(crate) fn run_graph_row(
         &mut self,
@@ -1271,7 +1296,7 @@ impl CommandPalette {
                     connection.update(cx, |c, cx| c.cancel_sign_in(cx));
                 }
             }
-            Offer::Connect => self.keep_token(window, cx),
+            Offer::Token { .. } => self.keep_token(window, cx),
             Offer::TryAgain => {
                 if let Some(connection) = connection {
                     connection.update(cx, |c, cx| c.connect(cx));
@@ -1309,10 +1334,7 @@ impl CommandPalette {
                 });
                 self.open_address(&other, false, window, cx);
             }
-            Offer::TokenField { .. }
-            | Offer::OpenGraph
-            | Offer::SignInToPlane
-            | Offer::CopyCommand(_) => {}
+            Offer::OpenGraph | Offer::SignInToPlane | Offer::CopyCommand(_) => {}
         }
     }
 
@@ -1329,8 +1351,13 @@ impl CommandPalette {
         let button = |id: &str, label: &str, style: ButtonStyle| {
             ds::button(SharedString::from(id.to_owned()), label.to_owned()).style(style)
         };
+        // The panel, in this order (spec 053, "The selected row's panel"): the row's state in a
+        // few words, when it has one to say; what to know; the field rows that fix it; the
+        // buttons. Nothing repeats the row above it.
+        let mut status: Option<SharedString> = None;
         let mut lines: Vec<AnyElement> = Vec::new();
-        let mut buttons: Vec<AnyElement> = Vec::new();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut buttons: Vec<ds::Button> = Vec::new();
         // What follows the buttons: a cluster's Manage section, a note's command.
         let mut after: Vec<AnyElement> = Vec::new();
         match &row {
@@ -1345,11 +1372,12 @@ impl CommandPalette {
                 // A graph open in a window keeps its address and its place in the list until it
                 // is closed (spec 053, Correction 18).
                 let open = open_in_a_window(address, cx);
-                if open {
-                    lines.push(text(format!(
-                        "Close {name} in its window first to remove it or change its address."
-                    )));
+                if open && need.is_none() {
+                    status = Some("Open in a window".into());
                 }
+                // Why a button that changes its address or list is off, on the button.
+                let held =
+                    format!("Close {name} in its window first: its tabs are saved by address");
                 if let Some((removing, queries)) = &state.removing
                     && removing == address
                 {
@@ -1364,8 +1392,8 @@ impl CommandPalette {
                     )));
                     let key = address.key();
                     buttons.push(
-                        button("graph-remove-yes", "Remove", ButtonStyle::Filled)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        button("graph-remove-yes", "Remove", ButtonStyle::Filled).on_click(
+                            cx.listener(move |this, _, window, cx| {
                                 if let Some(state) = this.graphs.as_mut() {
                                     state.removing = None;
                                 }
@@ -1374,61 +1402,85 @@ impl CommandPalette {
                                     cx,
                                 );
                                 this.refresh_graphs(cx);
-                            }))
-                            .into_any_element(),
+                            }),
+                        ),
                     );
                     buttons.push(
-                        button("graph-remove-no", "Cancel", ButtonStyle::Outlined)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        button("graph-remove-no", "Cancel", ButtonStyle::Outlined).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 if let Some(state) = this.graphs.as_mut() {
                                     state.removing = None;
                                 }
                                 cx.notify();
-                            }))
-                            .into_any_element(),
+                            }),
+                        ),
                     );
                 } else if state.naming.as_ref() == Some(address) {
                     lines.push(text(format!("A name for {} here.", address.graph)));
-                    buttons.push(
-                        ds::field_frame(false, cx)
-                            .w(px(ds::size::NAV))
-                            .child(ds::field_input(state.label.clone()))
-                            .into_any_element(),
-                    );
-                    buttons.push(
-                        button("graph-name-save", "Save", ButtonStyle::Filled)
-                            .on_click(cx.listener(|this, _, window, cx| this.save_name(window, cx)))
-                            .into_any_element(),
+                    rows.push(
+                        ds::field_row(
+                            ds::field_frame(false, cx).child(ds::field_input(state.label.clone())),
+                            [
+                                button("graph-name-save", "Save", ButtonStyle::Filled).on_click(
+                                    cx.listener(|this, _, window, cx| this.save_name(window, cx)),
+                                ),
+                            ],
+                        )
+                        .into_any_element(),
                     );
                 } else {
                     match need {
                         Some(Need::Failure(failure)) => {
-                            // The panel has no title: the page's title and line read as one.
+                            // The row above names the graph and its place, so the page's title
+                            // is not repeated: the row's mark says what is wrong, the page's
+                            // line what to know.
                             let page = open_failure::page(failure, name, place);
-                            lines.push(text(format!("{}. {}", page.title, page.text)));
+                            status = Some(need.as_ref().map_or("", Need::mark).into());
+                            lines.push(text(page.text.clone()));
                             for (index, offer) in page.offers.into_iter().enumerate() {
                                 match &offer {
                                     Offer::OpenGraph => continue,
                                     Offer::CopyCommand(command) => {
-                                        after.push(open_failure::command_line(
-                                            ("graph-command", index),
-                                            command,
-                                            cx,
-                                        ));
+                                        rows.push(
+                                            ds::command_field(
+                                                ("graph-command", index),
+                                                command.clone(),
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        );
                                         continue;
                                     }
-                                    Offer::TokenField { .. } => {
+                                    Offer::Token { .. } => {
                                         let focus =
                                             matches!(failure, OpenFailure::TokenRefused { .. })
                                                 && !state.field_focused(window, cx);
                                         if focus {
                                             window.focus(&state.token.focus_handle(cx), cx);
                                         }
-                                        buttons.push(
-                                            ds::field_frame(false, cx)
-                                                .w(px(ds::size::NAV))
-                                                .child(ds::field_input(state.token.clone()))
-                                                .into_any_element(),
+                                        let run = row.clone();
+                                        let connect = offer.clone();
+                                        rows.push(
+                                            ds::field_row(
+                                                ds::field_frame(false, cx)
+                                                    .child(ds::field_input(state.token.clone())),
+                                                [button(
+                                                    "graph-connect",
+                                                    "Connect",
+                                                    ButtonStyle::Filled,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.run_offer(
+                                                            connect.clone(),
+                                                            run.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                ))],
+                                            )
+                                            .into_any_element(),
                                         );
                                         continue;
                                     }
@@ -1446,12 +1498,12 @@ impl CommandPalette {
                                     button(&format!("graph-offer-{index}"), &label, style)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.run_offer(offer.clone(), run.clone(), window, cx)
-                                        }))
-                                        .into_any_element(),
+                                        })),
                                 );
                             }
                         }
                         Some(Need::Changed(drift)) => {
+                            status = Some(need.as_ref().map_or("", Need::mark).into());
                             lines.push(text(drift.says()));
                             if let Drift::Moved(_) = drift {
                                 let key = address.key();
@@ -1462,53 +1514,55 @@ impl CommandPalette {
                                         ButtonStyle::Filled,
                                     )
                                     .disabled(open)
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        window.dispatch_action(
-                                            Box::new(UpdateListedGraph { key: key.clone() }),
-                                            cx,
-                                        )
-                                    }))
-                                    .into_any_element(),
+                                    .when(open, |button| button.tip(ds::tooltip(held.clone())))
+                                    .on_click(cx.listener(
+                                        move |_, _, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(UpdateListedGraph { key: key.clone() }),
+                                                cx,
+                                            )
+                                        },
+                                    )),
                                 );
                             }
                             let kept = address.clone();
                             buttons.push(
-                                button("graph-keep", "Keep", ButtonStyle::Outlined)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                button("graph-keep", "Keep", ButtonStyle::Outlined).on_click(
+                                    cx.listener(move |_, _, _, cx| {
                                         ConnectionRegistry::global(cx).update(cx, |registry, cx| {
                                             registry.keep_entry(&kept, cx)
                                         })
-                                    }))
-                                    .into_any_element(),
+                                    }),
+                                ),
                             );
                             let removed = address.clone();
                             buttons.push(
                                 button("graph-remove", "Remove…", ButtonStyle::Outlined)
                                     .disabled(open)
+                                    .when(open, |button| button.tip(ds::tooltip(held.clone())))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.ask_removal(removed.clone(), cx)
-                                    }))
-                                    .into_any_element(),
+                                    })),
                             );
                         }
                         None => {
-                            lines.push(text(format!("{origin} · {}", place_words(place))));
+                            lines.push(text(origin.to_string()));
                             let named = address.clone();
                             buttons.push(
-                                button("graph-name", "Rename…", ButtonStyle::Subtle)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                button("graph-name", "Rename…", ButtonStyle::Subtle).on_click(
+                                    cx.listener(move |this, _, window, cx| {
                                         this.ask_name(named.clone(), window, cx)
-                                    }))
-                                    .into_any_element(),
+                                    }),
+                                ),
                             );
                             let removed = address.clone();
                             buttons.push(
                                 button("graph-remove", "Remove…", ButtonStyle::Subtle)
                                     .disabled(open)
+                                    .when(open, |button| button.tip(ds::tooltip(held.clone())))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.ask_removal(removed.clone(), cx)
-                                    }))
-                                    .into_any_element(),
+                                    })),
                             );
                         }
                     }
@@ -1563,8 +1617,8 @@ impl CommandPalette {
                     );
                 }
                 buttons.push(
-                    button("local-open", "Open it", ButtonStyle::Filled)
-                        .on_click(cx.listener(|this, _, window, cx| {
+                    button("local-open", "Open it", ButtonStyle::Filled).on_click(cx.listener(
+                        |this, _, window, cx| {
                             let Some(address) = Address::server(
                                 crate::first_run::LOCAL_ADDRESS,
                                 crate::first_run::LOCAL_GRAPH,
@@ -1575,8 +1629,8 @@ impl CommandPalette {
                                 registry.add_entry(Entry::new(address.clone(), Origin::Manual), cx)
                             });
                             this.open_address(&address, false, window, cx);
-                        }))
-                        .into_any_element(),
+                        },
+                    )),
                 );
             }
             GraphRow::Cluster {
@@ -1609,8 +1663,7 @@ impl CommandPalette {
                                     state.said = Some(("Copied.".into(), false));
                                 }
                                 cx.notify();
-                            }))
-                            .into_any_element(),
+                            })),
                     );
                 }
                 // Manage: the cluster's state and latest delivery, read while it shows, and the
@@ -1631,8 +1684,7 @@ impl CommandPalette {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let (plane, organization, cluster_id) = toggle.clone();
                             this.toggle_manage(plane, organization, cluster_id, cx)
-                        }))
-                        .into_any_element(),
+                        })),
                 );
                 if let Some(managing) = managing {
                     // Its state and latest delivery first, in words; the commands folded.
@@ -1686,7 +1738,7 @@ impl CommandPalette {
                             shown.target.as_deref(),
                             revision.as_deref(),
                         ) {
-                            after.push(command_line(label, key, command));
+                            after.push(command_line(label, key, command, cx));
                         }
                     }
                 }
@@ -1699,7 +1751,9 @@ impl CommandPalette {
             } => {
                 lines.push(text(says.clone()));
                 if let Some(command) = command {
-                    after.push(command_line("Command", "note", command.clone()));
+                    rows.push(
+                        ds::command_field("command-note", command.clone(), cx).into_any_element(),
+                    );
                 }
                 if *waitlist {
                     buttons.push(
@@ -1719,8 +1773,7 @@ impl CommandPalette {
                                 }),
                                 cx,
                             )
-                        })
-                        .into_any_element(),
+                        }),
                     );
                 }
             }
@@ -1737,18 +1790,57 @@ impl CommandPalette {
                 ds::text::meta(words).into_any_element()
             }
         });
+        // One height and one corner: every button is a control's, as the fields' are, and the
+        // panel keeps its own inset, so its corner stays concentric around them. Text sits on
+        // the fields' text edge.
+        let buttons: Vec<ds::Button> = buttons.into_iter().map(ds::control_button).collect();
+        let text_edge = px(space::CONTROL_INSET);
+        let words = (status.is_some() || !lines.is_empty()).then(|| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .py(px(space::XS))
+                .px(text_edge)
+                .gap(px(space::XXS))
+                .children(status.map(ds::text::body))
+                .children(lines)
+        });
+        // Buttons share the words' line when no field row comes between.
+        let (inline, below) = if rows.is_empty() {
+            (buttons, Vec::new())
+        } else {
+            (Vec::new(), buttons)
+        };
         Some(
             ds::inset_panel(cx)
                 .debug_selector(|| "palette-graph-panel".into())
-                .px(px(space::MD))
-                .py(px(space::SM))
-                .gap(px(space::SM))
-                .children(lines)
-                .when(!buttons.is_empty(), |panel| {
-                    panel.child(h_flex().flex_wrap().gap(px(space::SM)).children(buttons))
+                .gap(px(space::XS))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap(px(space::SM))
+                        .children(words)
+                        .when(!inline.is_empty(), |line| {
+                            line.child(
+                                h_flex()
+                                    .flex_none()
+                                    .ml_auto()
+                                    .gap(px(space::SM))
+                                    .children(inline),
+                            )
+                        }),
+                )
+                .children(rows)
+                .when(!below.is_empty(), |panel| {
+                    panel.child(h_flex().justify_end().gap(px(space::SM)).children(below))
                 })
-                .children(after)
-                .children(said)
+                .children(
+                    after
+                        .into_iter()
+                        .map(|part| div().px(text_edge).child(part)),
+                )
+                .children(said.map(|said| div().px(text_edge).py(px(space::XS)).child(said)))
                 .into_any_element(),
         )
     }

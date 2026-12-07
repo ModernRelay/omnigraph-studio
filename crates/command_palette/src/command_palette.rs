@@ -1962,17 +1962,18 @@ impl Render for CommandPalette {
         let hint = |action: &dyn Action, label: &'static str| {
             studio_ui::ds::key_hint(action, label, &focus, cx).raised()
         };
+        // ↵'s hint says what it does here: the Graphs scope's depends on the row and the
+        // panel's field ([`Self::enter_says`]).
+        let (enter, new_window) = if self.mode == Mode::Picker(Scope::Graphs) {
+            self.enter_says(window, cx)
+                .map_or((None, false), |(says, opens)| (Some(says), opens))
+        } else {
+            (Some("Select"), false)
+        };
         let hints = studio_ui::ds::key_hints()
             .child(hint(&menu::SelectPrevious, "Navigate").and(&menu::SelectNext, &focus))
-            .child(hint(
-                &menu::Confirm,
-                if self.mode == Mode::Picker(Scope::Graphs) {
-                    "Open"
-                } else {
-                    "Select"
-                },
-            ))
-            .when(self.mode == Mode::Picker(Scope::Graphs), |hints| {
+            .when_some(enter, |hints, says| hints.child(hint(&menu::Confirm, says)))
+            .when(new_window, |hints| {
                 hints.child(hint(&menu::SecondaryConfirm, "New window"))
             })
             .child(hint(&menu::Cancel, "Close"))

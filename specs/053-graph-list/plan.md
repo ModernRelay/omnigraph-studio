@@ -237,6 +237,25 @@ panel copies its MCP link, endpoint and id. The app runs opening, removing and u
 address's key (`OpenListedGraph`, `RemoveListedGraph`, `UpdateListedGraph`), where windows and
 what is saved of a graph are known.
 
+#### The selected row's panel
+
+Every panel is laid out the same way, each part only when it has something to say, and nothing
+repeats the row above it (its name and place):
+
+1. The row's state in a few words: its mark ("Needs a token", "Address changed"), or "Open in a
+   window". A healthy graph that no window has open says none.
+2. What to know: the page's line, a drift's words, where the graph came from.
+3. Field rows (`ds::field_row`): the token field with Connect, a name with Save, a command to
+   copy (`ds::command_field`, cut in the middle on screen so its start and the address show).
+4. Buttons, at a control's height and corner (`ds::control_button`): on the state's line when no
+   field row comes between, else under the rows. A button that cannot act now is off and says
+   why on itself ("Close … in its window first").
+
+The panel keeps the inset panel's own inset, so its corner stays concentric around the controls
+in it, and its text sits on the fields' text edge. The ↵ hint says what ↵ does for the row
+(Open, Add and open, Look up, Sign in, Show) and, while a panel field has the keyboard, the
+field's button (Connect, Save); ⌘↵'s hint shows only for a row that opens a graph.
+
 ### Credentials
 
 Credentials belong to a server (a URL's origin) or a managed cluster, not to an entry, since one
@@ -523,3 +542,14 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     Where clusters are shown). The wording both use (`organizations`, `waitlist`) is the
     palette's, which the app depends on. A row names the graph first and where it lives after it,
     muted.
+23. **The panel has one layout, one height and one corner** (2026-12-06). It stacked whatever
+    a row had: the page's title, which repeats the row, a token field 28 px tall beside a 22 px
+    pill, a grey command bar with a third corner, and a refusal ("Close … first") above a graph
+    that needs nothing, inside a panel whose padding was not the one its corner was made for.
+    It now follows The selected row's panel. The token field and Connect are one offer
+    (`Offer::Token`) and one row, on the graph's page too, where field rows stand on lines of
+    their own above the buttons. Three keyboard faults the walkthrough found are fixed with it:
+    the list's actions read every window while the dispatching one was being updated, and
+    aborted; a page drawn in place of a tab left the keyboard in the hidden tab, so neither the
+    Graphs keys nor the page's "Open a graph…" reached the window; and the palette gave the
+    keyboard back to a view no longer drawn, so the graph chosen never opened.

@@ -739,7 +739,11 @@ than styling one-off elements.
 - **Round ends only for buttons with a label.** A text button, a labelled menu trigger (a
   select, the composer's agent picker), a filter chip and a property's value, a button whose
   click edits, copies or opens it (an endpoint's node), are pills (`Shape::Pill`); everything
-  else takes the scale's corner: icon buttons (`Shape::Rounded`), fields, segments and tabs,
+  else takes the scale's corner: icon buttons (`Shape::Rounded`), fields, a labelled button
+  beside a field, or among the buttons of a panel or a graph's page that holds one
+  (`ds::control_button`, a control's height and at least `size::CONTROL_BUTTON` wide, as the
+  field is: `ds::field_row` puts a field and its buttons on one line of one height and corner,
+  and `ds::command_field` is a command to copy drawn so), segments and tabs,
   the status bar's pickers and panel buttons, floating bars and the buttons set into them
   (`ds::bar_button`), chips, key caps and icon tiles (`xs`), inset panels
   (`Radii::inset_panel`, concentric in their tray) and their rows (`Radii::inset_row`), cards

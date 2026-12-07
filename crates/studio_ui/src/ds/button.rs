@@ -216,6 +216,8 @@ struct Base {
     disabled: bool,
     selected: bool,
     width: Option<DefiniteLength>,
+    /// The least width, so buttons stacked in a column end on one edge ([`ds::control_button`]).
+    min_width: Option<f32>,
     on_click: Option<ClickHandler>,
     tooltip: Option<Tip>,
     tab_index: Option<isize>,
@@ -235,6 +237,7 @@ impl Base {
             disabled: false,
             selected: false,
             width: None,
+            min_width: None,
             on_click: None,
             tooltip: None,
             tab_index: None,
@@ -260,6 +263,7 @@ impl Base {
             .justify_center()
             .when_some(height(self.size), |this, h| this.h(px(h)))
             .when_some(self.width, |this, width| this.w(width))
+            .when_some(self.min_width, |this, width| this.min_w(px(width)))
             .map(|this| match self.shape {
                 Shape::Pill => this.rounded_full(),
                 Shape::Rounded => this.rounded(px(ds::radii(cx).sm)),
@@ -370,6 +374,12 @@ impl Button {
     /// The outline: a pill unless the button sits in a bar.
     pub fn shape(mut self, shape: Shape) -> Self {
         self.base.shape = shape;
+        self
+    }
+
+    /// The least width, in pixels.
+    pub fn min_width(mut self, width: f32) -> Self {
+        self.base.min_width = Some(width);
         self
     }
 
@@ -831,6 +841,33 @@ mod tests {
         ) -> impl gpui::IntoElement {
             use ui::prelude::*;
             div()
+                // A field's row: the field and a control button, and a command to copy.
+                .child(
+                    div().w(gpui::px(320.)).child(
+                        ds::field_row(
+                            ds::field_frame(false, cx).debug_selector(|| "row-field".into()),
+                            [ds::button("row-button", "Connect")],
+                        )
+                        .debug_selector(|| "field-row".into()),
+                    ),
+                )
+                .child(
+                    h_flex().child(
+                        div()
+                            .debug_selector(|| "control-button".into())
+                            .child(ds::control_button(ds::button("control-button", "Connect"))),
+                    ),
+                )
+                .child(
+                    div().w(gpui::px(320.)).child(
+                        ds::command_field(
+                            "probe-command",
+                            "omnigraph-studio token set http://127.0.0.1:8787",
+                            cx,
+                        )
+                        .debug_selector(|| "command-field".into()),
+                    ),
+                )
                 .child(
                     div().w(gpui::px(240.)).child(
                         ds::property_row(ui::IconName::Clock, "born", ds::size::FIELD_LABEL)
@@ -945,6 +982,14 @@ mod tests {
             f32::from(bounds(cx, "value-box").size.height),
             ds::size::VALUE
         );
+        // A field and its buttons are one height: a control's (spec 002, "Corners").
+        for part in ["field-row", "row-field", "control-button", "command-field"] {
+            assert_eq!(
+                f32::from(bounds(cx, part).size.height),
+                ds::size::CONTROL,
+                "{part} is a control's height"
+            );
+        }
         let chip = bounds(cx, "control-chip");
         let chip_button = bounds(cx, "chip-button");
         assert_eq!(f32::from(chip.size.height), ds::size::BAR_BUTTON);
