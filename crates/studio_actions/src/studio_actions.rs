@@ -1259,24 +1259,31 @@ pub mod review {
             NextChange,
             /// Go to the previous entity.
             PreviousChange,
-            /// Go to the next conflict, else the next change not decided.
+            /// Go to the next conflict, else the next change nobody looked at.
             NextOpen,
-            /// Accept the selected entity's changes: they land with the merge.
+            /// Select the record's next change, a property or a relationship, for the keys to
+            /// decide on alone.
+            NextLeaf,
+            /// Select the record's previous change.
+            PreviousLeaf,
+            /// Mark the selected change, or the entity's changes, looked at: they land with the
+            /// merge, as any change not rejected does.
             Accept,
-            /// Reject the selected entity's changes: they are undone on the branch before the
-            /// merge.
+            /// Reject the selected change, or the entity's changes: they are undone on the
+            /// branch before the merge.
             Reject,
-            /// Clear the decisions on the selected entity's changes.
+            /// Clear the decisions on the selected change, or the entity's changes.
             ClearDecision,
-            /// Accept every change of the selected entity's type.
+            /// Mark every change of the selected entity's type looked at.
             AcceptType,
             /// Reject every change of the selected entity's type.
             RejectType,
-            /// Accept every change on the branch.
+            /// Mark every change on the branch looked at.
             AcceptBranch,
             /// Reject every change on the branch.
             RejectBranch,
-            /// See what the decisions come to, the undo, merge or deletion, before it runs.
+            /// See what merging comes to, the undo of what was rejected, the merge or the
+            /// deletion, before it runs.
             Finish,
             /// Run what the summary says.
             ConfirmFinish,

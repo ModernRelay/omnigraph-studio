@@ -33,7 +33,11 @@ pub(crate) enum RelationsState {
     #[default]
     None,
     Reading,
-    Read(Rc<[RelationRead]>),
+    /// The groups read, and those that could not be, each its words and why.
+    Read {
+        groups: Rc<[RelationRead]>,
+        failed: Rc<[(String, String)]>,
+    },
     Failed(SharedString),
 }
 
@@ -44,6 +48,14 @@ pub(crate) struct Relations {
     key: Option<(String, String, String)>,
     pub state: RelationsState,
     _task: Option<Task<()>>,
+}
+
+impl Relations {
+    /// The node and commit read for, once a read was started.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> Option<&(String, String, String)> {
+        self.key.as_ref()
+    }
 }
 
 impl ReviewView {
@@ -99,6 +111,11 @@ impl ReviewView {
         if self.relations.key.as_ref() == Some(&key) {
             return;
         }
+        // Read only with a schema to read by: without one nothing is kept as read, and the
+        // schema's arrival draws the review again, which asks again.
+        if self.session.read(cx).schema_model().is_none() {
+            return;
+        }
         self.relations.key = Some(key.clone());
         self.relations.state = RelationsState::Reading;
         self.relations._task = None;
@@ -110,6 +127,7 @@ impl ReviewView {
             return;
         }
         let Some(schema) = self.session.read(cx).schema_model() else {
+            self.relations.key = None;
             self.relations.state = RelationsState::None;
             return;
         };
@@ -140,7 +158,7 @@ impl ReviewView {
         }
         self.relations._task = Some(cx.spawn(async move |this, cx| {
             let mut read = Vec::new();
-            let mut failed = None;
+            let mut failed = Vec::new();
             for (words, outgoing, other_type, task) in reads {
                 match task.await {
                     Ok(output) => {
@@ -166,16 +184,21 @@ impl ReviewView {
                             more,
                         });
                     }
-                    Err(error) => failed = Some(error.to_string()),
+                    Err(error) => failed.push((words, error.to_string())),
                 }
             }
             this.update(cx, |this, cx| {
                 if this.relations.key.as_ref() != Some(&key) {
                     return;
                 }
-                this.relations.state = match failed {
-                    Some(error) if read.is_empty() => RelationsState::Failed(error.into()),
-                    _ => RelationsState::Read(read.into()),
+                this.relations.state = match failed.first() {
+                    Some((_, error)) if read.is_empty() => {
+                        RelationsState::Failed(error.clone().into())
+                    }
+                    _ => RelationsState::Read {
+                        groups: read.into(),
+                        failed: failed.into(),
+                    },
                 };
                 cx.notify();
             })
@@ -249,7 +272,7 @@ impl ReviewView {
         if self.decides() {
             let leaves = data.leaves.of_group(group).to_vec();
             if !leaves.is_empty() {
-                let mark = self.draft.mark(&data.leaves, &self.conflicted, &leaves);
+                let mark = Draft::mark(&self.fates, &leaves);
                 let can_accept =
                     Draft::can(&data.leaves, &self.conflicted, &leaves, Verdict::Accept);
                 let focus = self.focus_handle.clone();
@@ -401,7 +424,7 @@ impl ReviewView {
         if leaves.is_empty() {
             return div().into_any_element();
         }
-        let mark = self.draft.mark(&data.leaves, &self.conflicted, &leaves);
+        let mark = Draft::mark(&self.fates, &leaves);
         let can_accept = Draft::can(&data.leaves, &self.conflicted, &leaves, Verdict::Accept);
         let button = |verdict: Verdict, cx: &mut Context<Self>| {
             let leaves = leaves.clone();
@@ -409,12 +432,12 @@ impl ReviewView {
                 Verdict::Accept => (
                     IconName::Check,
                     mark == Mark::Accepted,
-                    "Accept this change",
+                    "Looked at: it lands",
                 ),
                 Verdict::Reject => (
                     IconName::Close,
                     mark == Mark::Rejected,
-                    "Reject this change",
+                    "Reject: undo it before the merge",
                 ),
             };
             let blocked = verdict == Verdict::Accept && !can_accept;
@@ -456,11 +479,15 @@ impl ReviewView {
         folds: &TextFolds,
         cell: AnyElement,
         hover: SharedString,
+        selected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         h_flex()
             .id(("record-property", at))
             .group(hover)
+            .when(selected, |row| {
+                row.bg(studio_ui::ds::surface::selected_document(cx))
+            })
             .px(px(space::LG))
             .py(px(space::XS))
             .gap(px(space::SM))
@@ -542,7 +569,9 @@ impl ReviewView {
                         .find(|row| row.name().as_ref() == name.as_str())
                         .cloned()
                         .unwrap_or_else(|| studio_ui::PropertyRow::new(name.clone(), b, a));
-                    let cell = match data.leaves.leaf_of(own, Some(name)) {
+                    let leaf = data.leaves.leaf_of(own, Some(name));
+                    let selected = leaf.is_some() && leaf == self.selected_leaf;
+                    let cell = match leaf {
                         Some(leaf) => self.leaf_cell(
                             SharedString::from(format!("leaf-{own}-{at}")),
                             vec![leaf],
@@ -551,7 +580,17 @@ impl ReviewView {
                         ),
                         None => div().into_any_element(),
                     };
-                    self.property_line(at, &row, ChangeKind::Changed, true, &folds, cell, hover, cx)
+                    self.property_line(
+                        at,
+                        &row,
+                        ChangeKind::Changed,
+                        true,
+                        &folds,
+                        cell,
+                        hover,
+                        selected,
+                        cx,
+                    )
                 }
                 Some(NetChange::Added) if has_value(a) => {
                     let row = studio_ui::PropertyRow::new(name.clone(), None, a);
@@ -563,6 +602,7 @@ impl ReviewView {
                         &folds,
                         div().into_any_element(),
                         hover,
+                        false,
                         cx,
                     )
                 }
@@ -576,6 +616,7 @@ impl ReviewView {
                         &folds,
                         div().into_any_element(),
                         hover,
+                        false,
                         cx,
                     )
                 }
@@ -590,6 +631,7 @@ impl ReviewView {
                         &folds,
                         div().into_any_element(),
                         hover,
+                        false,
                         cx,
                     )
                 }
@@ -660,14 +702,10 @@ impl ReviewView {
         let lines = data
             .groups
             .lines(&data.folded, ix, schema, &self.names, shown);
-        let mut changed_edges: HashSet<&str> = HashSet::new();
+        let changed_edges = changed_edge_ids(data, ix);
         let mut rows: Vec<AnyElement> = Vec::new();
         for mut entry in lines.entries {
             let change = entry.change;
-            changed_edges.insert(data.folded.changes[change].id.as_str());
-            if let Some((removed, _)) = &entry.replaces {
-                changed_edges.insert(data.folded.changes[*removed].id.as_str());
-            }
             // A relationship reviewed at its other end is the same leaf here: decided either
             // way, it reads as its own change.
             if entry.net.is_none() {
@@ -677,6 +715,9 @@ impl ReviewView {
             if let Some((removed, _)) = &entry.replaces {
                 leaves.extend(data.leaves.of_change(*removed).iter().copied());
             }
+            let leaf_selected = self
+                .selected_leaf
+                .is_some_and(|leaf| leaves.contains(&leaf));
             let hover = SharedString::from(format!("record-relationship-{change}"));
             let cell = self.leaf_cell(
                 SharedString::from(format!("leaf-edge-{change}")),
@@ -686,7 +727,7 @@ impl ReviewView {
             );
             let line =
                 change_cards::relationship_line(entry, &data.folded, schema, &data.card_rows, "")
-                    .selected(self.selected == Some(change))
+                    .selected(self.selected == Some(change) || leaf_selected)
                     .hover_group(hover)
                     .action(cell)
                     .on_click(cx.listener(move |this, _, _, cx| this.select(change, cx)));
@@ -726,8 +767,25 @@ impl ReviewView {
                         )))
                         .into_any_element(),
                 ),
-                RelationsState::Read(read) => {
-                    for (g, relation) in read.iter().enumerate() {
+                RelationsState::Read { groups, failed } => {
+                    if !failed.is_empty() {
+                        let words: Vec<&str> = failed.iter().map(|(w, _)| w.as_str()).collect();
+                        rows.push(
+                            div()
+                                .px(px(space::LG))
+                                .py(px(space::XS))
+                                .child(
+                                    studio_ui::ds::text::meta(format!(
+                                        "Not all of what it kept could be read: {} ({}).",
+                                        words.join(", "),
+                                        studio_ui::clause(&failed[0].1)
+                                    ))
+                                    .color(Color::Warning),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    for (g, relation) in groups.iter().enumerate() {
                         for (r, (edge, other, label)) in relation.rows.iter().enumerate() {
                             if changed_edges.contains(edge.as_str()) {
                                 continue;
@@ -771,4 +829,27 @@ impl ReviewView {
         }
         Self::section("Relationships", rows, cx)
     }
+}
+
+/// The ids of every relationship change with an end at group `ix`'s entity: those reviewed
+/// on it, those reviewed at their other end, and both halves of a move, whatever the record
+/// shows of them now. None of them is shown among the relationships the branch left alone,
+/// however many "Show more" still folds away.
+pub(crate) fn changed_edge_ids(data: &ReviewData, ix: usize) -> HashSet<&str> {
+    let Some(group) = data.groups.groups.get(ix) else {
+        return HashSet::new();
+    };
+    let id = |change: usize| data.folded.changes[change].id.as_str();
+    group
+        .relationships
+        .iter()
+        .chain(&group.mirrors)
+        .map(|relationship| id(relationship.change))
+        .chain(
+            group
+                .repoints
+                .iter()
+                .flat_map(|&(removed, added)| [id(removed), id(added)]),
+        )
+        .collect()
 }

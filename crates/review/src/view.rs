@@ -32,7 +32,8 @@ use studio_actions::changes::OpenChanged;
 use studio_actions::graph::OpenNodePage;
 use studio_actions::review::{
     Accept, AcceptBranch, AcceptType, CancelFinish, ClearDecision, ConfirmFinish, EditChange,
-    Finish, NextChange, NextOpen, PreviousChange, Reject, RejectBranch, RejectType, Summarize,
+    Finish, NextChange, NextLeaf, NextOpen, PreviousChange, PreviousLeaf, Reject, RejectBranch,
+    RejectType, Summarize,
 };
 use studio_actions::workspace::Refresh;
 use studio_actions::{ViewKind, ViewLink};
@@ -47,7 +48,7 @@ use ui::prelude::*;
 use ui::{KeyBinding, PopoverMenu, Severity};
 
 use crate::conflicts::{conflict_wording, resolution_hint};
-use crate::decisions::{Conflicted, Draft, Leaves, Verdict};
+use crate::decisions::{Conflicted, Draft, Fate, Leaves, Verdict};
 use crate::scope_menu::{ReviewCommit, ScopeMenu};
 use crate::summary;
 
@@ -330,6 +331,21 @@ const BRANCH_DELETED: &str = "The merge deleted the branch: there is no branch t
 /// and its id.
 type GroupId = (bool, String, String);
 
+/// What an outline row is, whatever its place: the reader's place is kept by it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum RowKey {
+    Branch,
+    Type(bool, String),
+    Entity(GroupId),
+}
+
+/// Where the outline was scrolled to: the top row's place and how far into it, with what each
+/// row then was.
+pub(crate) struct OutlinePlace {
+    top: gpui::ListOffset,
+    keys: Vec<Option<RowKey>>,
+}
+
 fn group_id(group: &EntityGroup) -> GroupId {
     (group.is_edge, group.type_name.clone(), group.id.clone())
 }
@@ -484,6 +500,10 @@ pub struct ReviewView {
     draft: Draft,
     /// The changes a merge would stop on, from the conflicts shown, worked out once a frame.
     conflicted: Conflicted,
+    /// What each leaf comes to under the draft and the conflicts, worked out once a frame.
+    fates: Vec<Fate>,
+    /// The leaf of the record the keys act on, when one is selected (] and [).
+    selected_leaf: Option<usize>,
     /// The summary of what the footer's action does, open, running or done (spec 054).
     finishing: Option<finish::Finishing>,
     /// The selected node's relationships the branch did not change, read at the head.
@@ -729,6 +749,8 @@ impl ReviewView {
             types: Vec::new(),
             draft: Draft::default(),
             conflicted: Conflicted::default(),
+            fates: Vec::new(),
+            selected_leaf: None,
             finishing: None,
             relations: record::Relations::default(),
             selected: None,
@@ -897,6 +919,7 @@ impl ReviewView {
     /// are the person's and stay. A fix asked for and not back is still sent, bound to the
     /// head the one before it left, and the server judges it under the new token.
     fn credential_changed(&mut self, cx: &mut Context<Self>) {
+        self.close_finish_unstarted();
         self.data = None;
         self.cards.clear();
         self.rows.clear();
@@ -961,6 +984,8 @@ impl ReviewView {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                // The place in the outline, by what its rows are, before they are numbered anew.
+                let place = this.outline_place();
                 // Grouped for a review read again since: that one compares its own schema.
                 let Some(data) = this
                     .data
@@ -975,7 +1000,7 @@ impl ReviewView {
                 data.leaves = leaves;
                 let ends = data.groups.unnamed_ends();
                 let head = data.head.clone();
-                this.lay_out_in_place();
+                this.lay_out_at(place);
                 this.read_names(ends, head, cx);
                 cx.notify();
             })
@@ -1066,6 +1091,8 @@ impl ReviewView {
     ) {
         self.reading_slowly = false;
         self._slow_task = None;
+        // A summary not yet confirmed was made from the review shown until now.
+        self.close_finish_unstarted();
         match result {
             Ok(data) => {
                 self.cards = vec![
@@ -1296,6 +1323,9 @@ impl ReviewView {
     /// Selects a change, on its entity's card, and scrolls the card into view.
     fn select(&mut self, change: usize, cx: &mut Context<Self>) {
         if change < self.change_count() {
+            if self.group_of(change) != self.selected_group_ix() {
+                self.selected_leaf = None;
+            }
             self.selected = Some(change);
             if let Some(group) = self.group_of(change) {
                 // A change selected from elsewhere (a conflict's "Show change", a relationship
@@ -1443,12 +1473,65 @@ impl ReviewView {
         self.data.as_ref()?.groups.groups.get(group).map(group_id)
     }
 
-    /// [`Self::lay_out`] for the same changes grouped again, keeping the place the person
-    /// scrolled to.
+    /// [`Self::lay_out`] again, keeping the place the person scrolled to: the row at the top,
+    /// by what it is, and how far into it ([`Self::lay_out_at`]).
     fn lay_out_in_place(&mut self) {
-        let top = self.list_state.logical_scroll_top();
+        let place = self.outline_place();
+        self.lay_out_at(place);
+    }
+
+    /// What outline row `row` is, whatever its place: the branch, a type by kind and name, an
+    /// entity by what it is ([`group_id`]).
+    fn row_key(&self, row: outline::Row) -> Option<RowKey> {
+        Some(match row {
+            outline::Row::Branch => RowKey::Branch,
+            outline::Row::Type(at) => {
+                let t = self.types.get(at)?;
+                RowKey::Type(t.is_edge, t.type_name.clone())
+            }
+            outline::Row::Entity(group) => RowKey::Entity(self.group_id(group)?),
+        })
+    }
+
+    /// Where the outline is scrolled to, by its rows' identities: read before the rows are
+    /// numbered anew (a fold, a search, a regroup).
+    fn outline_place(&self) -> OutlinePlace {
+        OutlinePlace {
+            top: self.list_state.logical_scroll_top(),
+            keys: self.rows.iter().map(|&row| self.row_key(row)).collect(),
+        }
+    }
+
+    /// [`Self::lay_out`], then the row that was at the top back at the top, as far into it as
+    /// it was, wherever it is now: a fold or a decision above it leaves the reader where they
+    /// were. Gone, the nearest row before it that is still there takes its place, else the
+    /// nearest after it.
+    fn lay_out_at(&mut self, place: OutlinePlace) {
         self.lay_out();
-        self.list_state.scroll_to(top);
+        let now: HashMap<RowKey, usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, &row)| Some((self.row_key(row)?, ix)))
+            .collect();
+        let top = place.top.item_ix.min(place.keys.len().saturating_sub(1));
+        let before = (0..=top).rev();
+        let after = top + 1..place.keys.len();
+        let found = before.chain(after).find_map(|old| {
+            let key = place.keys.get(old)?.as_ref()?;
+            Some((old, *now.get(key)?))
+        });
+        if let Some((old, ix)) = found {
+            let offset_in_item = if old == place.top.item_ix {
+                place.top.offset_in_item
+            } else {
+                px(0.)
+            };
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item,
+            });
+        }
     }
 
     /// What the scope menu lists, the review's own commits shared, and the scope shown.
@@ -1504,11 +1587,53 @@ impl ReviewView {
                 .is_none_or(|group| self.row_of_group(group).is_some())
     }
 
-    /// Whether this review takes decisions (spec 054): it shows what the whole branch holds now,
-    /// read in full, and the branch is still there. A review of one commit, or one cut short,
-    /// shows a part read-only.
+    /// Whether this review takes decisions (spec 054): [`Self::decides_not`] says no reason.
     fn decides(&self) -> bool {
-        self.shows_head() && !self.branch_deleted
+        self.decides_not().is_none()
+    }
+
+    /// Why this review takes no decisions and opens no summary now, when it does not. A
+    /// decision is on the changes as read, so the review must show what the whole branch holds
+    /// at the head it was read at: not one commit, not a read cut short, not a branch since
+    /// deleted, nor a head another writer or this review's own writes (an undo, an edit) have
+    /// moved past. Those are read again first.
+    fn decides_not(&self) -> Option<String> {
+        let Some(data) = self
+            .data
+            .as_ref()
+            .filter(|_| matches!(self.load, LoadState::Ready))
+        else {
+            return Some("The review is not read yet".to_owned());
+        };
+        if self.scope.is_some() {
+            return Some(format!(
+                "Review all of {}'s commits to decide on them",
+                self.branch
+            ));
+        }
+        if self.branch_deleted {
+            return Some(format!("{} was deleted", self.branch));
+        }
+        if data.partial {
+            return Some(
+                "This review is partial: decide on a review that holds every change".to_owned(),
+            );
+        }
+        if self.newer {
+            return Some(format!(
+                "{} changed after this review was read: Refresh, then decide what is new",
+                self.branch
+            ));
+        }
+        match (&self.bound_head, &data.head) {
+            (Some(bound), Some(head)) if bound == head => None,
+            (Some(bound), Some(_)) => Some(format!(
+                "Your writes moved {} to {}: Refresh to decide on what it holds now",
+                self.branch,
+                short_commit_id(bound)
+            )),
+            _ => Some("The head this review was read at is not known: Refresh".to_owned()),
+        }
     }
 
     /// The group of the selected change.
@@ -1538,6 +1663,27 @@ impl ReviewView {
         }
     }
 
+    /// The leaves the record shows for `group`, in its order: its own change's properties, then
+    /// its relationships', those reviewed at their other end too. ] and [ step through them.
+    pub(crate) fn record_leaves(&self, group: usize) -> Vec<usize> {
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        let Some(g) = data.groups.groups.get(group) else {
+            return Vec::new();
+        };
+        let mut leaves: Vec<usize> = g
+            .change
+            .into_iter()
+            .flat_map(|own| data.leaves.of_change(own).iter().copied())
+            .collect();
+        for relationship in g.relationships.iter().chain(&g.mirrors) {
+            leaves.extend(data.leaves.of_change(relationship.change).iter().copied());
+        }
+        leaves.dedup();
+        leaves
+    }
+
     /// The level the keys act on: the selected entity, or its type.
     fn selected_level(&self, of_type: bool) -> Option<outline::Level> {
         let group = self.selected_group_ix()?;
@@ -1549,6 +1695,44 @@ impl ReviewView {
         }
     }
 
+    /// The leaves the keys act on: the leaf selected in the record, else the selected
+    /// entity's, or its type's.
+    fn selected_leaves(&self, of_type: bool) -> Vec<usize> {
+        if !of_type
+            && let Some(leaf) = self.selected_leaf
+            && self
+                .selected_group_ix()
+                .is_some_and(|group| self.record_leaves(group).contains(&leaf))
+        {
+            return vec![leaf];
+        }
+        self.selected_level(of_type)
+            .map(|level| self.level_leaves(level))
+            .unwrap_or_default()
+    }
+
+    /// ] and [: selects the record's next or previous leaf, so the keys decide on one
+    /// property or relationship; past either end, the entity is selected whole again.
+    fn step_leaf(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.cards_shown() {
+            return;
+        }
+        let Some(group) = self.selected_group_ix() else {
+            return;
+        };
+        let leaves = self.record_leaves(group);
+        let at = self
+            .selected_leaf
+            .and_then(|leaf| leaves.iter().position(|&l| l == leaf));
+        self.selected_leaf = match (at, forward) {
+            (None, true) => leaves.first().copied(),
+            (None, false) => leaves.last().copied(),
+            (Some(at), true) => leaves.get(at + 1).copied(),
+            (Some(at), false) => at.checked_sub(1).and_then(|at| leaves.get(at).copied()),
+        };
+        cx.notify();
+    }
+
     /// Decides `leaves` (spec 054, the prototype's toggle): nothing is written. A summary open
     /// and not started closes, since it said what the draft was.
     fn decide(&mut self, leaves: &[usize], verdict: Verdict, cx: &mut Context<Self>) {
@@ -1558,6 +1742,7 @@ impl ReviewView {
         let Some(data) = &self.data else { return };
         self.draft
             .decide(&data.leaves, &self.conflicted, leaves, verdict);
+        self.fates = self.current_fates();
         self.close_finish_unstarted();
         cx.notify();
     }
@@ -1567,38 +1752,37 @@ impl ReviewView {
         self.decide(&leaves, verdict, cx);
     }
 
-    /// The keys' decision: on the selected entity, or on its type.
+    /// The keys' decision: on the leaf selected in the record, the selected entity, or its
+    /// type.
     fn decide_selected(&mut self, of_type: bool, verdict: Verdict, cx: &mut Context<Self>) {
         if !self.cards_shown() {
             return;
         }
-        if let Some(level) = self.selected_level(of_type) {
-            self.decide_level(level, verdict, cx);
-        }
+        let leaves = self.selected_leaves(of_type);
+        self.decide(&leaves, verdict, cx);
     }
 
-    /// U: clears the selected entity's decisions.
+    /// U: clears the decisions on the selected leaf or entity; what it needs lands again.
     fn clear_selected(&mut self, cx: &mut Context<Self>) {
         if !self.cards_shown() || !self.decides() || self.finish_running() {
             return;
         }
-        let Some(level) = self.selected_level(false) else {
-            return;
-        };
-        let leaves = self.level_leaves(level);
+        let leaves = self.selected_leaves(false);
         if let Some(data) = &self.data {
-            self.draft.clear(&data.leaves, &leaves);
+            self.draft.clear(&data.leaves, &self.conflicted, &leaves);
         }
+        self.fates = self.current_fates();
         self.close_finish_unstarted();
         cx.notify();
     }
 
-    /// N: the next entity with an open conflict, else the next with an open leaf, after the
-    /// selected one and round again; a folded type it is in opens.
-    fn next_open(&mut self, cx: &mut Context<Self>) {
+    /// N: the next entity with a conflict not rejected, else the next with a change nobody
+    /// looked at, after the selected one and round again, through the whole branch: the
+    /// footer counts every one, so a filter that hides it is cleared, and a folded type opens.
+    fn next_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(data) = &self.data else { return };
-        let order: Vec<usize> = self
-            .types
+        let (_, types) = outline::rows(data, None, &HashSet::new());
+        let order: Vec<usize> = types
             .iter()
             .flat_map(|t| t.groups.iter().copied())
             .collect();
@@ -1609,24 +1793,29 @@ impl ReviewView {
             .selected_group_ix()
             .and_then(|g| order.iter().position(|&o| o == g))
             .map_or(0, |at| at + 1);
-        let open = |group: usize, conflicts_only: bool| {
-            let tally =
-                self.draft
-                    .tally(&data.leaves, &self.conflicted, data.leaves.of_group(group));
-            if conflicts_only {
-                tally.open_conflicts > 0
-            } else {
-                tally.open > 0
-            }
+        let unseen = |group: usize, conflicts: bool| {
+            data.leaves.of_group(group).iter().any(|&leaf| {
+                let decided = self.draft.of(&data.leaves, leaf).is_some();
+                let conflict = matches!(
+                    self.fates.get(leaf),
+                    Some(Fate::Undone(crate::decisions::Undone::Conflict))
+                );
+                if conflicts { conflict } else { !decided }
+            })
         };
-        let found = [true, false].into_iter().find_map(|conflicts_only| {
+        let found = [true, false].into_iter().find_map(|conflicts| {
             (0..order.len())
                 .map(|k| order[(from + k) % order.len()])
-                .find(|&group| open(group, conflicts_only))
+                .find(|&group| unseen(group, conflicts))
         });
-        if let Some(group) = found {
-            self.select_group(group, cx);
+        let Some(group) = found else { return };
+        if !self.visible_groups().contains(&group) && self.searched.matched.is_some() {
+            self.search
+                .update(cx, |search, cx| search.set_text("", window, cx));
+            self.searched = Searched::default();
+            self.lay_out_in_place();
         }
+        self.select_group(group, cx);
     }
 
     /// A merge is out: its check, its request, or the read of the target's history that settles
@@ -2166,6 +2355,8 @@ impl ReviewView {
     /// answer, shown or still to come, is not shown.
     fn mark_newer(&mut self, cx: &mut Context<Self>) {
         self.newer = true;
+        // Its confirmation describes the head the review was read at, which moved.
+        self.close_finish_unstarted();
         self.preview = Preview::Unread;
         self._preview_task = None;
         cx.emit(ItemEvent::UpdateTab);
@@ -2273,7 +2464,15 @@ impl ReviewView {
 
     /// Merges the branch into the target after checking the branch still sits at the head this
     /// review holds. The outcome is shown, then confirmed against the target's history.
+    #[cfg(test)]
     pub fn merge(&mut self, cx: &mut Context<Self>) {
+        let bound = self.bound_head.clone();
+        self.merge_at(bound, cx);
+    }
+
+    /// [`Self::merge`] of the branch only while its head is `bound`: a finish's plan passes
+    /// the head its own writes left (spec 054), never one a read since took in its place.
+    pub(crate) fn merge_at(&mut self, bound: Option<String>, cx: &mut Context<Self>) {
         if !self.mergeable(cx) || self.merge_refusal(cx).is_some() {
             return;
         }
@@ -2283,7 +2482,6 @@ impl ReviewView {
         let session = self.session.clone();
         let branch = self.branch.clone();
         let target = self.target.clone();
-        let bound = self.bound_head.clone();
         self._merge_task = Some(cx.spawn(async move |this, cx| {
             let read = session.update(cx, |session, cx| session.merge_base(&branch, &target, cx));
             let (head, before) = match read.await {
@@ -2668,6 +2866,29 @@ impl ReviewView {
                     self.branch
                 ),
                 Some(refresh("refresh-newer", cx)),
+            ));
+        }
+        // Conflicts the dry run found that no change here stands for: no decision resolves
+        // them, so they say so in the server's words (spec 054).
+        let unplaced = self.unplaced_conflicts();
+        if let Some(first) = unplaced.first()
+            && matches!(self.merge, MergeState::Idle)
+        {
+            let count = unplaced.len();
+            let words = format!(
+                "A merge into {} would stop on {} no change here stands for: {}",
+                self.target,
+                studio_ui::plural(count, "conflict", "conflicts"),
+                studio_ui::clause(&first.message)
+            );
+            notices.push(notice(
+                Severity::Warning,
+                words,
+                Some(
+                    studio_ui::ds::button("show-unplaced-conflicts", "Show conflicts")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_conflicts(cx)))
+                        .into_any_element(),
+                ),
             ));
         }
         if let Some(banner) = self.render_merge_banner(cx) {
@@ -3932,6 +4153,7 @@ impl Render for ReviewView {
             cx.defer_in(window, |this, _, cx| this.reload(cx));
         }
         self.conflicted = self.conflicted_changes();
+        self.fates = self.current_fates();
         self.want_relations(window, cx);
         let header = self.render_header(cx);
         let body = match (&self.load, &self.data) {
@@ -4011,7 +4233,9 @@ impl Render for ReviewView {
             .size_full()
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
-            .on_action(cx.listener(|this, _: &NextOpen, _, cx| this.next_open(cx)))
+            .on_action(cx.listener(|this, _: &NextOpen, window, cx| this.next_open(window, cx)))
+            .on_action(cx.listener(|this, _: &NextLeaf, _, cx| this.step_leaf(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousLeaf, _, cx| this.step_leaf(false, cx)))
             // Deciding writes nothing; it is offered wherever this review decides (spec 054).
             .when(decides, |view| {
                 view.on_action(cx.listener(|this, _: &Accept, _, cx| {
@@ -4479,6 +4703,7 @@ pub(crate) mod tests {
             let data = view.data.as_ref().expect("read");
             assert!(view.conflict_of(data, 0).is_some());
             view.conflicted = view.conflicted_changes();
+            view.fates = view.current_fates();
             let leaves = view.level_leaves(outline::Level::Entity(0));
             assert_eq!(
                 view.mark_of_leaves(&leaves),
@@ -4591,29 +4816,29 @@ pub(crate) mod tests {
                 leaf_of_id(view, "p2", Some("name")),
             ];
             view.decide(&rejected, Verdict::Reject, cx);
-            assert_eq!(view.plan(), Some(crate::decisions::Finish::Decide(1)));
-            assert!(view.finish_blocked(cx).is_some(), "not everything decided");
-            let accepted = [leaf_of_id(view, "p3", None)];
-            view.decide(&accepted, Verdict::Accept, cx);
-            assert_eq!(
-                view.plan(),
-                Some(crate::decisions::Finish::Merge {
-                    accepted: 1,
-                    rejected: 2
-                })
-            );
+            // p3 is not looked at: it lands all the same.
             assert_eq!(
                 view.plan().unwrap().label("main"),
-                "Merge 1 accepted · undo 2 rejected"
+                "Merge 1 · undo 2 rejected"
             );
             assert_eq!(view.finish_blocked(cx), None);
             view.finish(cx);
+            assert!(
+                view.finishing.as_ref().unwrap().building,
+                "made off the main thread"
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
             let finishing = view.finishing.as_ref().expect("the summary is open");
             let words: Vec<&str> = finishing.steps.iter().map(|s| s.words.as_str()).collect();
             assert_eq!(words.len(), 3, "{words:?}");
             assert!(words[0].contains("remove 1 entity"), "{words:?}");
             assert!(words[1].contains("put 1 entity back"), "{words:?}");
-            assert!(words[2].starts_with("Merge feature into main"), "{words:?}");
+            assert_eq!(
+                words[2],
+                "Merge 1 change into main, 1 of which you haven't looked at, then delete feature.",
+            );
         });
         cx.run_until_parked();
         assert!(
@@ -4674,7 +4899,7 @@ pub(crate) mod tests {
                 hide(view);
                 view.decide_selected(false, Verdict::Reject, cx);
                 view.decide_selected(true, Verdict::Accept, cx);
-                assert_eq!(view.plan(), Some(crate::decisions::Finish::Decide(2)));
+                assert_eq!(view.draft.len(), 0);
                 view.load = LoadState::Ready;
                 view.show_conflicts = false;
             });
@@ -4723,34 +4948,33 @@ pub(crate) mod tests {
         view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
         asked.lock().unwrap().clear();
         let plan = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |view, _| view.plan());
+        let label = |cx: &mut gpui::VisualTestContext| plan(cx).unwrap().label("main");
+        let looked = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let data = view.data.as_ref().unwrap();
+                view.draft.looked_at(&data.leaves, &data.leaves.all())
+            })
+        };
+        // Nothing decided merges everything.
+        assert_eq!(label(cx), "Merge into main · 2 changes");
         // p1 is selected as the review opens.
         cx.simulate_keystrokes("a");
-        assert_eq!(plan(cx), Some(Plan::Decide(1)));
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(looked(cx), 1);
         cx.simulate_keystrokes("j x");
-        assert_eq!(
-            plan(cx),
-            Some(Plan::Merge {
-                accepted: 1,
-                rejected: 1
-            })
-        );
+        assert_eq!(label(cx), "Merge 1 · undo 1 rejected");
         // The type: none open, so all of it takes the verdict.
         cx.simulate_keystrokes("shift-a");
-        assert_eq!(
-            plan(cx),
-            Some(Plan::Merge {
-                accepted: 2,
-                rejected: 0
-            })
-        );
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(looked(cx), 2);
         // Again: all of it was so, so it is cleared.
         cx.simulate_keystrokes("shift-a");
-        assert_eq!(plan(cx), Some(Plan::Decide(2)));
+        assert_eq!(looked(cx), 0);
         cx.simulate_keystrokes("alt-x");
         assert_eq!(plan(cx), Some(Plan::Delete));
-        // U clears the selected entity, p2, and N goes to it.
+        // U clears the selected entity, p2, and N goes to the one not looked at.
         cx.simulate_keystrokes("u n");
-        assert_eq!(plan(cx), Some(Plan::Decide(1)));
+        assert_eq!(label(cx), "Merge 1 · undo 1 rejected");
         view.read_with(cx, |view, _| {
             assert_eq!(view.selected_group_ix(), Some(1));
         });
@@ -4929,6 +5153,12 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>();
                 view.decide(&rest, Verdict::Accept, cx);
                 view.finish(cx);
+                // Not while the undo is being made.
+                view.confirm_finish(cx);
+                assert!(!view.finishing.as_ref().unwrap().started);
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
                 view.confirm_finish(cx);
                 // A second confirm, as a key held down, sends nothing more.
                 view.confirm_finish(cx);
@@ -4956,14 +5186,169 @@ pub(crate) mod tests {
                 assert_eq!(finishing.steps[1].state, finish::StepState::Waiting);
                 assert!(matches!(view.merge, MergeState::Idle));
                 assert_eq!(
-                    view.plan(),
-                    Some(crate::decisions::Finish::Merge {
-                        accepted: 2,
-                        rejected: 1
-                    }),
+                    view.plan().unwrap().label("main"),
+                    "Merge 2 · undo 1 rejected",
                     "the draft stays"
                 );
                 assert_eq!(view.fixes_running, 0);
+            });
+            // Review of #205, P1: an undo that committed (here, short) moved the branch past
+            // the changes as read. The draft stays for after a Refresh, but nothing is decided
+            // or finished on the old fold: accepting p1 now would merge a branch without it.
+            view.update(cx, |view, cx| {
+                view.cancel_finish(cx);
+                let p1 = leaf_of_id(view, "p1", None);
+                view.decide(&[p1], Verdict::Accept, cx);
+                let moved = status == 200;
+                assert_eq!(
+                    view.draft.of(&view.data.as_ref().unwrap().leaves, p1),
+                    Some(if moved {
+                        Verdict::Reject
+                    } else {
+                        Verdict::Accept
+                    })
+                );
+                let blocked = view.finish_blocked(cx);
+                if moved {
+                    assert!(
+                        blocked
+                            .as_deref()
+                            .is_some_and(|why| why.starts_with("Your writes moved")),
+                        "{blocked:?}"
+                    );
+                    view.finish(cx);
+                    assert!(view.finishing.is_none());
+                }
+            });
+        }
+    }
+
+    /// Review of #205, P1: a summary is one review's plan. Read again at another head (another
+    /// writer's commit) before it is confirmed, it closes, and nothing it said is sent; a new
+    /// credential, which leaves no head known, closes it too and opens none.
+    #[gpui::test]
+    async fn a_summary_closes_when_its_review_is_read_again(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, asked) = undo_server(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let p1 = leaf_of_id(view, "p1", None);
+            view.decide(&[p1], Verdict::Reject, cx);
+            view.finish(cx);
+        });
+        cx.run_until_parked();
+        asked.lock().unwrap().clear();
+        view.update(cx, |view, cx| {
+            assert!(view.finishing.is_some());
+            // The review read again lands.
+            let mut data = view.data.take().unwrap();
+            data.folded = Arc::new((*data.folded).clone());
+            view.finish_load(Ok(data), Searched::default(), cx);
+            assert!(
+                view.finishing.is_none(),
+                "the plan was of the review before"
+            );
+            view.confirm_finish(cx);
+        });
+        // Its dry run read again first.
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            // Opened again, it is of this review, bound to the head it was read at.
+            view.finish(cx);
+            assert_eq!(view.finishing.as_ref().map(|f| f.head.as_str()), Some("f3"));
+            // Another writer's head seen: it closes, and none opens until a Refresh.
+            view.mark_newer(cx);
+            assert!(view.finishing.is_none());
+            view.finish(cx);
+            assert!(view.finishing.is_none());
+            view.newer = false;
+            view.finish(cx);
+            assert!(view.finishing.is_some());
+            view.credential_changed(cx);
+            assert!(view.finishing.is_none());
+            assert!(view.finish_blocked(cx).is_some());
+        });
+        cx.run_until_parked();
+        assert!(
+            !asked.lock().unwrap().iter().any(|r| r.contains("/mutate")),
+            "nothing of the closed plan was sent"
+        );
+    }
+
+    /// Review of #205, P1: everything rejected deletes the branch only once its head, read
+    /// again, is the one reviewed: another writer's commit since is not deleted with it.
+    #[gpui::test]
+    async fn a_branch_is_deleted_only_at_the_head_reviewed(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        for (moved, deleted) in [(true, false), (false, true)] {
+            // Another writer commits f9 once the summary is open.
+            let now_moved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = now_moved.clone();
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let base = move |path: &str, _: &str, _: &str| {
+                let head = if seen.load(std::sync::atomic::Ordering::SeqCst) {
+                    "f9"
+                } else {
+                    "f2"
+                };
+                if path.ends_with("/branches/feature") {
+                    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Some((
+                        200,
+                        json!({ "uri": "memory://knowledge", "name": "feature" }),
+                    ));
+                }
+                if path.ends_with("/branches") && gone.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Some((200, json!({ "branches": ["main"] })));
+                }
+                path.ends_with("/branches/merge-base").then(|| {
+                    let commit = json!({ "graph_commit_id": "m1", "graph_manifest_version": 1, "kind": "published", "created_at": 0, "parent_commit_id": null });
+                    (200, json!({ "merge_base": commit, "source": "feature", "source_commit_id": head, "target": "main", "target_commit_id": "m2" }))
+                })
+            };
+            let (session, asked) =
+                review_server_with(None, false, None, "f2", |_| (500, json!({})), base, cx);
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                let all = view.data.as_ref().unwrap().leaves.all();
+                view.decide(&all, Verdict::Reject, cx);
+                assert_eq!(view.plan(), Some(crate::decisions::Finish::Delete));
+                view.finish(cx);
+                assert!(view.finishing.is_some(), "{:?}", view.finish_blocked(cx));
+                now_moved.store(moved, std::sync::atomic::Ordering::SeqCst);
+                view.confirm_finish(cx);
+            });
+            cx.run_until_parked();
+            let deletes = asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.contains("/branches/feature"))
+                .count();
+            assert_eq!(deletes, usize::from(deleted), "{:?}", asked.lock().unwrap());
+            view.read_with(cx, |view, _| {
+                let step = &view.finishing.as_ref().unwrap().steps[0];
+                if moved {
+                    assert!(
+                        matches!(&step.state, finish::StepState::Failed(why) if why.contains("moved to") && why.contains("nothing was deleted")),
+                        "{:?}",
+                        step.state
+                    );
+                } else {
+                    assert!(matches!(step.state, finish::StepState::Done(_)), "{:?}", step.state);
+                }
             });
         }
     }
@@ -5012,6 +5397,9 @@ pub(crate) mod tests {
             let all = view.data.as_ref().unwrap().leaves.all();
             view.decide(&all, Verdict::Accept, cx);
             view.finish(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
             view.confirm_finish(cx);
             assert_eq!(view.fixes_running, 1);
             // The review read again lands before the undo is back.
@@ -5972,9 +6360,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The footer's action is offered by key and in the palette only while it can run: not
-    /// before every change is decided, nor on a review of one commit, whose footer says to
-    /// review them all.
+    /// The footer's action is offered by key and in the palette only while it can run: with
+    /// nothing decided (an undecided change is merged), and not on a review of one commit,
+    /// whose footer says to review them all.
     #[gpui::test]
     async fn merge_is_offered_only_while_it_can_run(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -5987,12 +6375,6 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
-        cx.run_until_parked();
-        assert!(!cx.update(|window, cx| window.is_action_available(&Finish, cx)));
-        view.update(cx, |view, cx| {
-            let all = view.data.as_ref().unwrap().leaves.all();
-            view.decide(&all, Verdict::Accept, cx);
-        });
         cx.run_until_parked();
         assert!(cx.update(|window, cx| window.is_action_available(&Finish, cx)));
         view.update(cx, |view, cx| {
@@ -6705,6 +7087,432 @@ pub(crate) mod tests {
                 (200, json!({ "branches": ["main", "feature"] }))
             }
         }
+    }
+
+    /// A feed of one block per change, `changes` in order, each its own commit `f<n>` over the
+    /// one before, the last being the head the merge base names.
+    fn feed_of(changes: Vec<Value>) -> (Value, String) {
+        let block = |id: &str, parent: &str, change: Value| json!({ "cause": { "graph_commit_id": id, "parent_commit_id": parent, "authored_branch": "feature", "authored_at": 0, "actor_id": "act-dev" }, "changes": [change] });
+        let mut blocks = Vec::new();
+        let mut parent = "m1".to_owned();
+        for (n, change) in changes.into_iter().enumerate() {
+            let id = format!("f{}", n + 1);
+            blocks.push(block(&id, &parent, change));
+            parent = id;
+        }
+        (
+            json!({ "blocks": blocks, "cursor": "c", "caught_up": true }),
+            parent,
+        )
+    }
+
+    /// A server for a review of `changes` under `schema`, its merge base naming their head, and
+    /// `more` answering first where it has an answer.
+    fn server_of(
+        schema: &'static str,
+        changes: Vec<Value>,
+        more: impl Fn(&str, &str, &str) -> Option<(u16, Value)> + Send + Sync + 'static,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<GraphSession>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let (feed, head) = feed_of(changes);
+        let over = move |path: &str, query: &str, sent: &str| {
+            if let Some(answer) = more(path, query, sent) {
+                return Some(answer);
+            }
+            if path.ends_with("/schema") {
+                return Some((200, json!({ "schema_source": schema })));
+            }
+            path.ends_with("/branches/merge-base").then(|| {
+                let commit = json!({ "graph_commit_id": "m1", "graph_manifest_version": 1, "kind": "published", "created_at": 0, "parent_commit_id": null });
+                (200, json!({ "merge_base": commit, "source": "feature", "source_commit_id": head, "target": "main", "target_commit_id": "m2" }))
+            })
+        };
+        review_server_with(
+            None,
+            false,
+            Some(feed),
+            "f9",
+            |_| (500, json!({})),
+            over,
+            cx,
+        )
+    }
+
+    fn node_change(type_name: &str, id: &str, op: &str, before: Value, after: Value) -> Value {
+        json!({ "kind": "node", "type": { "id": type_name, "name": type_name }, "id": id, "op": op, "before": before, "after": after })
+    }
+
+    fn edge_change(type_name: &str, id: &str, op: &str, ends: (&str, &str)) -> Value {
+        let image = json!({ "properties": {}, "endpoints": { "from": ends.0, "to": ends.1 } });
+        let (before, after) = match op {
+            "insert" => (Value::Null, image),
+            _ => (image, Value::Null),
+        };
+        json!({ "kind": "edge", "type": { "id": type_name, "name": type_name }, "id": id, "op": op, "before": before, "after": after })
+    }
+
+    const PEOPLE: &str = "node Person {\n  slug: String @key\n  name: String?\n  title: String?\n}\nnode Company {\n  slug: String @key\n  name: String?\n}\nedge Knows: Person -> Person\nedge WorksAt: Person -> Company\n";
+
+    /// Review of #205, P2: a branch whose commits change nothing in the end still has history
+    /// to merge: its review offers the merge, which says it changes nothing.
+    #[gpui::test]
+    async fn a_branch_that_changes_nothing_in_the_end_still_merges(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let image = json!({ "properties": { "slug": "p1" } });
+        let (session, _) = server_of(
+            PEOPLE,
+            vec![
+                node_change("Person", "p1", "insert", Value::Null, image.clone()),
+                node_change("Person", "p1", "delete", image, Value::Null),
+            ],
+            |_, _, _| None,
+            cx,
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.change_count(), 0);
+            assert_eq!(
+                view.plan().map(|plan| plan.label("main")).as_deref(),
+                Some("Merge into main")
+            );
+            assert!(view.render_footer(cx).is_some(), "the footer offers it");
+            assert_eq!(view.finish_blocked(cx), None);
+            view.finish(cx);
+            let words = &view.finishing.as_ref().unwrap().steps[0].words;
+            assert_eq!(
+                words,
+                "Merge feature's history into main; it changes nothing, then delete feature."
+            );
+        });
+    }
+
+    /// Review of #205, P2: a conflict the dry run found that no change here stands for (a
+    /// `@card` bound names no entity) blocks Finish in the server's words, and shows as a
+    /// notice, rather than being left out of what the summary says.
+    #[gpui::test]
+    async fn a_conflict_no_change_stands_for_blocks_finish(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, _) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view._preview_task = None;
+            view.preview = Preview::Conflicts(Conflicts::new(vec![MergeConflictOutput {
+                entity_kind: graph_client::api::EntityKind::Edge,
+                type_name: "Mentor".into(),
+                kind: graph_client::api::MergeConflictKind::CardinalityViolation,
+                message: "@card violation on edge Mentor: source 'p1' has 2 edges".into(),
+                entity_id: None,
+            }]));
+            view.conflicted = view.conflicted_changes();
+            view.fates = view.current_fates();
+            assert_eq!(view.unplaced_conflicts().len(), 1);
+            let blocked = view.finish_blocked(cx).unwrap_or_default();
+            assert!(
+                blocked.contains("@card violation on edge Mentor"),
+                "{blocked}"
+            );
+            assert_eq!(view.render_notices(cx).len(), 1);
+            view.finish(cx);
+            assert!(view.finishing.is_none());
+        });
+    }
+
+    /// Review of #205, P2: ] and [ select one change of the record, a property or a
+    /// relationship, and the keys then decide that one alone, not its siblings.
+    #[gpui::test]
+    async fn the_keys_decide_one_property_of_an_entity(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            let context = Some("Review && !searching && !finishing");
+            cx.bind_keys([
+                gpui::KeyBinding::new("]", NextLeaf, context),
+                gpui::KeyBinding::new("[", PreviousLeaf, context),
+                gpui::KeyBinding::new("a", Accept, context),
+                gpui::KeyBinding::new("x", Reject, context),
+            ]);
+        });
+        let (session, _) = server_of(
+            PEOPLE,
+            vec![node_change(
+                "Person",
+                "p2",
+                "update",
+                json!({ "properties": { "slug": "p2", "name": "Ada", "title": "Researcher" } }),
+                json!({ "properties": { "slug": "p2", "name": "Ada Lovelace", "title": "Principal" } }),
+            )],
+            |_, _, _| None,
+            cx,
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        let verdicts = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let data = view.data.as_ref().unwrap();
+                let name = data.leaves.leaf_of(0, Some("name")).unwrap();
+                let title = data.leaves.leaf_of(0, Some("title")).unwrap();
+                (
+                    view.draft.of(&data.leaves, name),
+                    view.draft.of(&data.leaves, title),
+                )
+            })
+        };
+        cx.simulate_keystrokes("] x");
+        assert_eq!(verdicts(cx), (Some(Verdict::Reject), None));
+        cx.simulate_keystrokes("] a");
+        assert_eq!(verdicts(cx), (Some(Verdict::Reject), Some(Verdict::Accept)));
+        // Past the last, the entity is selected whole again.
+        cx.simulate_keystrokes("] a");
+        assert_eq!(verdicts(cx), (Some(Verdict::Accept), Some(Verdict::Accept)));
+        cx.simulate_keystrokes("[ x");
+        assert_eq!(verdicts(cx), (Some(Verdict::Accept), Some(Verdict::Reject)));
+    }
+
+    /// Review of #205, P2: N reaches a change the footer counts though a filter hides it: the
+    /// filter is cleared and the change selected, rather than N doing nothing.
+    #[gpui::test]
+    async fn next_unseen_reaches_a_change_the_filter_hides(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, _) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            let p1 = leaf_of_id(view, "p1", None);
+            view.searched = Searched {
+                query: "p1".into(),
+                matched: Some(vec![true, false]),
+            };
+            view.lay_out();
+            assert_eq!(view.visible_groups().len(), 1);
+            view.decide(&[p1], Verdict::Accept, cx);
+            view.next_open(window, cx);
+            let data = view.data.as_ref().unwrap();
+            let selected = view
+                .selected
+                .map(|change| data.folded.changes[change].id.clone());
+            assert_eq!(selected.as_deref(), Some("p2"));
+            assert!(view.searched.matched.is_none(), "the filter is cleared");
+            assert_eq!(view.visible_groups().len(), 2);
+        });
+    }
+
+    /// Review of #205, P2: the relationships the branch left alone leave out every one it
+    /// changed with an end at the entity, also those "Show more" still folds away.
+    #[gpui::test]
+    async fn every_changed_relationship_is_left_out_of_the_unchanged_ones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let mut changes = vec![node_change(
+            "Person",
+            "p1",
+            "update",
+            json!({ "properties": { "slug": "p1", "name": "Ada" } }),
+            json!({ "properties": { "slug": "p1", "name": "Ada L" } }),
+        )];
+        for n in 0..30 {
+            changes.push(edge_change(
+                "Knows",
+                &format!("k{n}"),
+                "insert",
+                ("p1", &format!("q{n}")),
+            ));
+        }
+        let (session, _) = server_of(PEOPLE, changes, |_, _, _| None, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let data = view.data.as_ref().unwrap();
+            let group = data.groups.home[0];
+            assert!(data.groups.line_count(group) > change_cards::CARD_LINES);
+            let ids = record::changed_edge_ids(data, group);
+            for n in 0..30 {
+                assert!(ids.contains(format!("k{n}").as_str()), "k{n}");
+            }
+        });
+    }
+
+    /// Review of #205, P2: a record's relationships are read only with a schema to read them
+    /// by, and nothing is kept as read without one, so they are read once it arrives; one group
+    /// that cannot be read says so beside those that could.
+    #[gpui::test]
+    async fn relationships_are_read_once_a_schema_is_there_and_a_partial_read_says_so(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let schema_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = schema_ready.clone();
+        let more = move |path: &str, _: &str, sent: &str| {
+            if path.ends_with("/schema") && !ready.load(std::sync::atomic::Ordering::SeqCst) {
+                return Some((503, json!({ "error": "not yet", "code": "unavailable" })));
+            }
+            if path.ends_with("/query") {
+                return Some(if sent.contains("orksAt") {
+                    (500, json!({ "error": "boom", "code": "internal" }))
+                } else {
+                    (
+                        200,
+                        json!({ "query_name": "q", "target": { "branch": null, "snapshot": "f1" }, "row_count": 0, "columns": ["id", "edge_id", "label"], "rows": [] }),
+                    )
+                });
+            }
+            None
+        };
+        let (session, _) = server_of(
+            PEOPLE,
+            vec![node_change(
+                "Person",
+                "p1",
+                "update",
+                json!({ "properties": { "slug": "p1", "name": "Ada" } }),
+                json!({ "properties": { "slug": "p1", "name": "Ada L" } }),
+            )],
+            more,
+            cx,
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session.clone(), "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.relations.key().is_none(),
+                "nothing kept as read without a schema"
+            );
+        });
+        schema_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        session.update(cx, |session, cx| session.reload(cx));
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| match &view.relations.state {
+            record::RelationsState::Read { groups, failed } => {
+                assert_eq!(groups.len(), 2, "Knows out and in");
+                assert_eq!(failed.len(), 1);
+                assert!(failed[0].0.contains("works at"), "{failed:?}");
+            }
+            other => panic!("{other:?}"),
+        });
+    }
+
+    /// Part 3 of the 2026-12-07 round: the outline keeps the reader's place by what its rows
+    /// are. A type folded above the top row, or a decision on a type or the whole branch,
+    /// leaves the same row at the top, as far into it as it was.
+    #[gpui::test]
+    async fn a_change_above_the_view_leaves_the_top_row_in_place(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let mut changes = Vec::new();
+        for n in 0..8 {
+            let id = format!("c{n}");
+            changes.push(node_change(
+                "Company",
+                &id,
+                "update",
+                json!({ "properties": { "slug": id, "name": "Old" } }),
+                json!({ "properties": { "slug": id, "name": "New" } }),
+            ));
+        }
+        for n in 0..40 {
+            let id = format!("p{n:02}");
+            changes.push(node_change(
+                "Person",
+                &id,
+                "insert",
+                Value::Null,
+                json!({ "properties": { "slug": id } }),
+            ));
+        }
+        let (session, _) = server_of(PEOPLE, changes, |_, _, _| None, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        let top = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let at = view.list_state.logical_scroll_top();
+                (view.row_key(view.rows[at.item_ix]), at.offset_in_item)
+            })
+        };
+        view.update(cx, |view, _| {
+            let ix = view
+                .rows
+                .iter()
+                .position(|&row| {
+                    matches!(view.row_key(row), Some(RowKey::Entity((_, _, id))) if id == "p05")
+                })
+                .unwrap();
+            view.list_state.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item: px(4.),
+            });
+        });
+        let before = top(cx);
+        assert!(matches!(&before.0, Some(RowKey::Entity((_, _, id))) if id == "p05"));
+        view.update(cx, |view, cx| {
+            let company = (false, "Company".to_owned());
+            view.toggle_type(company, cx);
+            view.decide_level(outline::Level::Branch, Verdict::Reject, cx);
+            view.decide_level(outline::Level::Type(0), Verdict::Accept, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(top(cx), before, "the same row, as far into it");
+        // A row that is gone: the nearest one before it that is still there takes its place.
+        view.update(cx, |view, cx| {
+            view.searched = Searched {
+                query: "x".into(),
+                matched: Some(
+                    view.data
+                        .as_ref()
+                        .unwrap()
+                        .folded
+                        .changes
+                        .iter()
+                        .map(|change| change.id != "p05")
+                        .collect(),
+                ),
+            };
+            view.lay_out_in_place();
+            cx.notify();
+        });
+        let (key, _) = top(cx);
+        assert!(
+            matches!(&key, Some(RowKey::Entity((_, _, id))) if id == "p04"),
+            "{key:?}"
+        );
     }
 
     /// An edit of the first change's name, as the record's Edit saves it: refused while a

@@ -1,11 +1,15 @@
 //! The footer's one action and its summary (spec 054): what the draft comes to, in a label;
-//! then, confirmed, the undo of what was rejected on the branch, the merge of the rest, or the
+//! then, confirmed, the undo of what does not land on the branch, the merge of the rest, or the
 //! branch's deletion, each step's outcome in order, never sent again by itself.
+//!
+//! A summary is a plan of one review: it holds the fold it was made from and the head it binds
+//! to, so it cannot run against a head it was not made from. A review read again closes a
+//! summary not yet confirmed; one running moves its head only by its own writes' receipts.
 
-use graph_store::{UndoWrite, undo_queries};
+use graph_store::{UndoPart, UndoWrite, undo_queries};
 
 use super::*;
-use crate::decisions::Finish as Plan;
+use crate::decisions::{Fate, Finish as Plan};
 
 /// One step of a confirmed finish.
 pub(crate) struct Step {
@@ -15,11 +19,11 @@ pub(crate) struct Step {
 }
 
 pub(crate) enum StepKind {
-    /// A write of the undo, on the branch, bound to the head the one before left.
+    /// A write of the undo, on the branch, bound to the head the plan's step before left.
     Undo(Box<UndoWrite>),
-    /// The merge, as spec 008's Merge sends it, deleting the branch when that is checked.
+    /// The merge of the head the plan's steps left, deleting the branch when that is checked.
     Merge,
-    /// The branch deleted, with nothing written to the target.
+    /// The branch deleted, once its head is read again and is still the one reviewed.
     Delete,
 }
 
@@ -31,12 +35,21 @@ pub(crate) enum StepState {
     Failed(String),
 }
 
-/// The summary of what the footer's action does: open, running, or done.
+/// The summary of what the footer's action does: being made, open, running, or done.
 pub(crate) struct Finishing {
     pub plan: Plan,
+    /// The fold the plan was made from.
+    folded: Arc<FoldedChanges>,
+    /// The branch head the plan's writes bind to: the head the review was read at, then each
+    /// of the plan's own writes' commits, and nothing else.
+    pub head: String,
+    /// How many changes land that nobody looked at, for the summary's line.
+    unseen: usize,
     pub steps: Vec<Step>,
-    /// Why it cannot start: a rejected change that cannot be undone.
+    /// Why it cannot start: a change that cannot be undone, or the undo not made.
     pub blocked: Option<String>,
+    /// The undo is being made, off the main thread.
+    pub building: bool,
     pub started: bool,
     _task: Option<Task<()>>,
 }
@@ -70,18 +83,44 @@ impl ReviewView {
             .collect()
     }
 
-    /// What the draft comes to.
+    /// The conflicts shown that no change of this review stands for: one with no entity (a
+    /// `@card` bound), or an entity only the target changed. No decision here resolves them.
+    pub(super) fn unplaced_conflicts(&self) -> Vec<&MergeConflictOutput> {
+        let (Some(conflicts), Some(data)) = (self.conflicts(), &self.data) else {
+            return Vec::new();
+        };
+        conflicts
+            .iter()
+            .filter(|conflict| {
+                conflict
+                    .entity_id
+                    .as_deref()
+                    .and_then(|id| data.change_to(&conflict.type_name, id))
+                    .is_none()
+            })
+            .collect()
+    }
+
+    /// What every leaf comes to under the draft and the conflicts shown.
+    pub(super) fn current_fates(&self) -> Vec<Fate> {
+        match &self.data {
+            Some(data) => self.draft.fates(&data.leaves, &self.conflicted),
+            None => Vec::new(),
+        }
+    }
+
+    /// What the draft comes to, for a review read whole; an empty one merges its history.
     pub(super) fn plan(&self) -> Option<Plan> {
         let data = self.data.as_ref()?;
-        let all = data.leaves.all();
-        (!all.is_empty()).then(|| Plan::of(self.draft.tally(&data.leaves, &self.conflicted, &all)))
+        Some(Plan::of(&data.leaves, &self.fates))
     }
 
     pub(super) fn finish_running(&self) -> bool {
         self.finishing.as_ref().is_some_and(Finishing::running)
     }
 
-    /// A summary open and not confirmed says what the draft was: a decision since closes it.
+    /// A summary open and not confirmed says what one review's draft was: a decision since, a
+    /// read of the review again, a new credential or another writer's head closes it.
     pub(super) fn close_finish_unstarted(&mut self) {
         if self.finishing.as_ref().is_some_and(|f| !f.started) {
             self.finishing = None;
@@ -91,45 +130,45 @@ impl ReviewView {
     /// Why the footer's action may not open its summary now (constitution VI); `None` when it
     /// may.
     pub(super) fn finish_blocked(&self, cx: &App) -> Option<String> {
-        if !self.decides() {
-            return Some(if self.scope.is_some() {
-                format!("Review all of {}'s commits to decide on them", self.branch)
-            } else if self.branch_deleted {
-                format!("{} was deleted", self.branch)
-            } else {
-                "This review is partial: decide on a review that holds every change".to_owned()
-            });
+        if let Some(why) = self.decides_not() {
+            return Some(why);
         }
         if self.finishing.is_some() {
             return Some("The summary is open".to_owned());
         }
         let plan = self.plan()?;
-        if !plan.writes() {
-            return Some(format!(
-                "{}: every change is accepted or rejected first",
-                plan.label(&self.target)
-            ));
-        }
-        if self.newer {
-            return Some(format!(
-                "{} changed after this review was read: Refresh, then decide what is new",
-                self.branch
-            ));
-        }
         if let Some(blocked) = self.merge_blocked(cx) {
             return Some(blocked);
+        }
+        if matches!(self.preview, Preview::Reading) {
+            return Some("Checking what a merge would do…".to_owned());
         }
         match plan {
             Plan::Delete if self.branch == "main" => Some("main is not deleted".to_owned()),
             Plan::Delete => self.delete_refusal(cx),
-            Plan::Merge { rejected, .. } => self
-                .merge_refusal(cx)
-                .or_else(|| (rejected > 0).then(|| self.change_refusal(cx)).flatten()),
-            _ => None,
+            Plan::Merge(counts) => {
+                let unplaced = self.unplaced_conflicts();
+                if let Some(first) = unplaced.first() {
+                    return Some(format!(
+                        "A merge would stop on {} no change here stands for ({}): fix {} on {}, \
+                         then Refresh",
+                        studio_ui::plural(unplaced.len(), "conflict", "conflicts"),
+                        studio_ui::clause(&first.message),
+                        if unplaced.len() == 1 { "it" } else { "them" },
+                        self.branch
+                    ));
+                }
+                self.merge_refusal(cx).or_else(|| {
+                    (counts.undone + counts.conflicts > 0)
+                        .then(|| self.change_refusal(cx))
+                        .flatten()
+                })
+            }
         }
     }
 
-    /// ⌘↵: opens the summary of what the action does; nothing is written until it is
+    /// ⌘↵: opens the summary of what the action does, made from this review and bound to the
+    /// head it was read at; the undo is made off the main thread. Nothing is written until it is
     /// confirmed.
     pub(super) fn finish(&mut self, cx: &mut Context<Self>) {
         if self.finish_blocked(cx).is_some() {
@@ -137,14 +176,13 @@ impl ReviewView {
         }
         let Some(plan) = self.plan() else { return };
         let Some(data) = &self.data else { return };
-        let head = self
-            .bound_head
-            .as_deref()
-            .map(short_commit_id)
-            .unwrap_or_default();
-        let (branch, target) = (&self.branch, &self.target);
+        let Some(head) = data.head.clone() else {
+            return;
+        };
+        let (branch, target) = (self.branch.clone(), self.target.clone());
         let mut steps = Vec::new();
-        let mut blocked = None;
+        let mut unseen = 0;
+        let mut parts = Vec::new();
         match plan {
             Plan::Delete => {
                 let lost = if data.commits_capped.is_some() {
@@ -159,86 +197,139 @@ impl ReviewView {
                 steps.push(Step {
                     kind: StepKind::Delete,
                     words: format!(
-                        "Delete {branch}. {lost} not in {target} and lost; this cannot be undone."
+                        "Delete {branch}, once it is checked still at the head you reviewed \
+                         ({}). {lost} not in {target} and lost; this cannot be undone.",
+                        short_commit_id(&head)
                     ),
                     state: StepState::Waiting,
                 });
             }
-            Plan::Merge { accepted, rejected } => {
-                if rejected > 0 {
-                    let parts = self.draft.undo_parts(&data.leaves);
-                    let parts: Vec<_> = parts
-                        .iter()
-                        .map(|(change, part)| (&data.folded.changes[*change], part.clone()))
-                        .collect();
-                    let undo = match self.session.read(cx).schema_model() {
-                        Some(schema) => undo_queries(&schema, &parts).map_err(|e| e.0),
-                        None => Err("the schema has not loaded yet".to_owned()),
-                    };
-                    match undo {
-                        Ok(undo) => {
-                            let two = undo.deletes.is_some() && undo.restores.is_some();
-                            for (first, write) in [(true, undo.deletes), (false, undo.restores)] {
-                                let Some(write) = write else { continue };
-                                let count = write.nodes + write.edges;
-                                let what = if first {
-                                    format!(
-                                        "remove {} the branch added",
-                                        studio_ui::plural(count, "entity", "entities")
-                                    )
-                                } else {
-                                    format!(
-                                        "put {} back as at the fork",
-                                        studio_ui::plural(count, "entity", "entities")
-                                    )
-                                };
-                                let bound = if first || !two {
-                                    format!("bound to the head you reviewed ({head})")
-                                } else {
-                                    "bound to the commit before".to_owned()
-                                };
-                                steps.push(Step {
-                                    kind: StepKind::Undo(Box::new(write)),
-                                    words: format!(
-                                        "Undo rejected changes on {branch}: {what}, {bound}."
-                                    ),
-                                    state: StepState::Waiting,
-                                });
-                            }
-                        }
-                        Err(reason) => {
-                            blocked = Some(format!(
-                                "A rejected change cannot be undone on {branch}: {}. Accept \
-                                 it, or reject everything to delete the branch.",
-                                studio_ui::clause(&reason)
-                            ));
-                        }
-                    }
-                }
-                let deletes = self.delete_after_merge(cx);
+            Plan::Merge(counts) => {
+                unseen = counts.unseen;
+                parts = Draft::undo_parts(&data.leaves, &self.fates);
+                let then = if self.delete_after_merge(cx) {
+                    format!(", then delete {branch}")
+                } else {
+                    String::new()
+                };
+                let what = match (counts.lands, counts.unseen) {
+                    (0, _) => format!("Merge {branch}'s history into {target}; it changes nothing"),
+                    (lands, 0) => format!(
+                        "Merge {} into {target}",
+                        studio_ui::plural(lands, "change", "changes")
+                    ),
+                    (lands, unseen) => format!(
+                        "Merge {} into {target}, {unseen} of which you haven't looked at",
+                        studio_ui::plural(lands, "change", "changes")
+                    ),
+                };
                 steps.push(Step {
                     kind: StepKind::Merge,
-                    words: format!(
-                        "Merge {branch} into {target}: {}{}.",
-                        studio_ui::plural(accepted, "accepted change", "accepted changes"),
-                        if deletes {
-                            format!(", then delete {branch}")
-                        } else {
-                            String::new()
-                        }
-                    ),
+                    words: format!("{what}{then}."),
                     state: StepState::Waiting,
                 });
             }
-            Plan::Resolve(_) | Plan::Decide(_) => return,
         }
-        self.finishing = Some(Finishing {
+        let building = !parts.is_empty();
+        let mut finishing = Finishing {
             plan,
+            folded: data.folded.clone(),
+            head,
+            unseen,
             steps,
-            blocked,
+            blocked: None,
+            building,
             started: false,
             _task: None,
+        };
+        if building {
+            let schema = self.session.read(cx).schema_model();
+            let folded = data.folded.clone();
+            let conflicts = match plan {
+                Plan::Merge(counts) => counts.conflicts,
+                Plan::Delete => 0,
+            };
+            finishing._task = Some(cx.spawn(async move |this, cx| {
+                let built = cx
+                    .background_executor()
+                    .spawn(async move { build_undo(schema, folded, parts) })
+                    .await;
+                this.update(cx, |this, cx| this.undo_built(built, conflicts, cx))
+                    .ok();
+            }));
+        }
+        self.finishing = Some(finishing);
+        cx.notify();
+    }
+
+    /// The undo is made: its writes go before the merge, or the summary says why it cannot run.
+    fn undo_built(
+        &mut self,
+        built: Result<graph_store::Undo, String>,
+        conflicts: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let (branch, target) = (self.branch.clone(), self.target.clone());
+        let Some(finishing) = &mut self.finishing else {
+            return;
+        };
+        finishing.building = false;
+        finishing._task = None;
+        let undo = match built {
+            Ok(undo) => undo,
+            Err(reason) => {
+                finishing.blocked = Some(format!(
+                    "A change that does not land cannot be undone on {branch}: {}. Let it \
+                     land, or reject everything to delete the branch.",
+                    studio_ui::clause(&reason)
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let head = short_commit_id(&finishing.head);
+        let two = undo.deletes.is_some() && undo.restores.is_some();
+        let kept = (conflicts > 0).then(|| {
+            format!(
+                ", so {target} keeps its version of {}",
+                studio_ui::plural(conflicts, "conflict", "conflicts")
+            )
         });
+        let mut undos = Vec::new();
+        for (first, write) in [(true, undo.deletes), (false, undo.restores)] {
+            let Some(write) = write else { continue };
+            let count = write.nodes + write.edges;
+            let what = if first {
+                format!(
+                    "remove {} the branch added",
+                    studio_ui::plural(count, "entity", "entities")
+                )
+            } else {
+                format!(
+                    "put {} back as at the fork",
+                    studio_ui::plural(count, "entity", "entities")
+                )
+            };
+            let bound = if first || !two {
+                format!("bound to the head you reviewed ({head})")
+            } else {
+                "bound to the commit before".to_owned()
+            };
+            let last = !first || !two;
+            undos.push(Step {
+                kind: StepKind::Undo(Box::new(write)),
+                words: format!(
+                    "Undo on {branch}: {what}, {bound}{}.",
+                    if last {
+                        kept.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                ),
+                state: StepState::Waiting,
+            });
+        }
+        finishing.steps.splice(0..0, undos);
         cx.notify();
     }
 
@@ -251,12 +342,21 @@ impl ReviewView {
         cx.notify();
     }
 
-    /// ↵ in the summary: runs its steps in order, once.
+    /// ↵ in the summary: runs its steps in order, once, while the review it was made from is
+    /// the one shown and still decides.
     pub(super) fn confirm_finish(&mut self, cx: &mut Context<Self>) {
+        let current = self.data.as_ref().map(|data| data.folded.clone());
+        let decides = self.decides_not().is_none();
         let Some(finishing) = &mut self.finishing else {
             return;
         };
-        if finishing.started || finishing.blocked.is_some() {
+        let same = current.is_some_and(|folded| Arc::ptr_eq(&folded, &finishing.folded));
+        if finishing.started
+            || finishing.building
+            || finishing.blocked.is_some()
+            || !same
+            || !decides
+        {
             return;
         }
         finishing.started = true;
@@ -280,6 +380,7 @@ impl ReviewView {
             return;
         };
         finishing.steps[at].state = StepState::Running;
+        let head = finishing.head.clone();
         match &finishing.steps[at].kind {
             StepKind::Undo(write) => {
                 let write = (**write).clone();
@@ -289,13 +390,12 @@ impl ReviewView {
                     params: write.query.params_value(),
                     branch: Some(self.branch.clone()),
                 };
-                let if_commit = self.bound_head.clone();
                 let description = format!("Undo rejected changes on {}", self.branch);
                 // Counted as a fix: the head it moves is this review's own, not another
                 // writer's, and Merge waits for it.
                 self.fixes_running += 1;
                 let task = self.session.update(cx, |session, cx| {
-                    session.write_request(request, if_commit, description, cx)
+                    session.write_request(request, Some(head), description, cx)
                 });
                 let task = cx.spawn(async move |this, cx| {
                     let outcome = task.await;
@@ -311,46 +411,76 @@ impl ReviewView {
                     self.step_done(at, StepState::Failed(blocked));
                     return;
                 }
-                self.merge(cx);
+                self.merge_at(Some(head), cx);
             }
-            StepKind::Delete => {
-                let branch = self.branch.clone();
-                let task = self
-                    .session
-                    .update(cx, |session, cx| session.delete_branch(branch.clone(), cx));
-                let task = cx.spawn(async move |this, cx| {
-                    let outcome = task.await;
-                    this.update(cx, |this, cx| {
-                        let state = match outcome {
-                            WriteOutcome::Committed(_) => {
-                                this._head_watch = None;
-                                this.branch_deleted = true;
-                                cx.emit(ItemEvent::UpdateTab);
-                                StepState::Done(format!("Deleted {branch}."))
-                            }
-                            WriteOutcome::Refused(error) => StepState::Failed(format!(
-                                "Refused: {}. Nothing was deleted.",
-                                studio_ui::clause(error.reason())
-                            )),
-                            WriteOutcome::NotSent { reason } => StepState::Failed(format!(
-                                "Not sent: {}. Nothing was deleted.",
-                                studio_ui::clause(&reason)
-                            )),
-                            WriteOutcome::Unknown { .. } => StepState::Failed(format!(
-                                "The outcome is unknown: Studio did not retry. Check the \
-                                 branch list for {branch} before deleting it again."
-                            )),
-                        };
-                        this.session.update(cx, |s, cx| s.reload_branches(cx));
-                        this.step_done(at, state);
-                        cx.notify();
-                    })
-                    .ok();
-                });
-                if let Some(finishing) = &mut self.finishing {
-                    finishing._task = Some(task);
-                }
+            StepKind::Delete => self.delete_reviewed(at, head, cx),
+        }
+    }
+
+    /// Deletes the branch once its head, read again, is the one reviewed: the summary said
+    /// what goes, and only that.
+    fn delete_reviewed(&mut self, at: usize, head: String, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let (branch, target) = (self.branch.clone(), self.target.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let read = session.update(cx, |session, cx| session.merge_base(&branch, &target, cx));
+            let moved = match read.await {
+                Ok(base) if base.source_commit_id == head => None,
+                Ok(base) => Some(format!(
+                    "{branch} moved to {} since you reviewed it, and nothing was deleted. \
+                     Refresh and review what is new.",
+                    short_commit_id(&base.source_commit_id)
+                )),
+                Err(error) => Some(format!(
+                    "Studio could not read {branch}'s head ({}), and nothing was deleted.",
+                    studio_ui::clause(&error.to_string())
+                )),
+            };
+            if let Some(why) = moved {
+                this.update(cx, |this, cx| {
+                    this.step_done(at, StepState::Failed(why));
+                    this.mark_newer(cx);
+                    cx.notify();
+                })
+                .ok();
+                return;
             }
+            let Ok(task) = this.update(cx, |this, cx| {
+                this.session
+                    .update(cx, |session, cx| session.delete_branch(branch.clone(), cx))
+            }) else {
+                return;
+            };
+            let outcome = task.await;
+            this.update(cx, |this, cx| {
+                let state = match outcome {
+                    WriteOutcome::Committed(_) => {
+                        this._head_watch = None;
+                        this.branch_deleted = true;
+                        cx.emit(ItemEvent::UpdateTab);
+                        StepState::Done(format!("Deleted {branch}."))
+                    }
+                    WriteOutcome::Refused(error) => StepState::Failed(format!(
+                        "Refused: {}. Nothing was deleted.",
+                        studio_ui::clause(error.reason())
+                    )),
+                    WriteOutcome::NotSent { reason } => StepState::Failed(format!(
+                        "Not sent: {}. Nothing was deleted.",
+                        studio_ui::clause(&reason)
+                    )),
+                    WriteOutcome::Unknown { .. } => StepState::Failed(format!(
+                        "The outcome is unknown: Studio did not retry. Check the branch list \
+                         for {branch} before deleting it again."
+                    )),
+                };
+                this.session.update(cx, |s, cx| s.reload_branches(cx));
+                this.step_done(at, state);
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(finishing) = &mut self.finishing {
+            finishing._task = Some(task);
         }
     }
 
@@ -364,8 +494,9 @@ impl ReviewView {
         }
     }
 
-    /// An undo write is back: it lands whole and the next step goes, or the run stops saying
-    /// why, with the draft kept.
+    /// An undo write is back: it lands whole and the plan's head moves to its commit, and the
+    /// next step goes; or the run stops saying why. Either way the review is then behind its
+    /// own writes and decides nothing until it is read again ([`Self::decides_not`]).
     fn finish_undo(
         &mut self,
         at: usize,
@@ -379,6 +510,9 @@ impl ReviewView {
             WriteOutcome::Committed(output) => {
                 if let Some(commit) = &output.commit {
                     self.bound_head = Some(commit.graph_commit_id.clone());
+                    if let Some(finishing) = &mut self.finishing {
+                        finishing.head = commit.graph_commit_id.clone();
+                    }
                     self.preview_again = true;
                 }
                 let (nodes, edges) = (
@@ -439,7 +573,7 @@ impl ReviewView {
                 None => format!("{target} already holds it."),
             }),
             MergeState::Moved { .. } => StepState::Failed(format!(
-                "{} moved after the undo: nothing was merged. Refresh.",
+                "{} moved since you reviewed it: nothing was merged. Refresh.",
                 self.branch
             )),
             MergeState::Conflicts(conflicts) => StepState::Failed(format!(
@@ -474,7 +608,7 @@ impl ReviewView {
         let focus = self.focus_handle.clone();
         let title = match finishing.plan {
             Plan::Delete => "Delete the branch".to_owned(),
-            _ => format!("Merge into {}", self.target),
+            Plan::Merge(_) => format!("Merge into {}", self.target),
         };
         let running = finishing.running();
         let over = finishing.started && !running;
@@ -520,16 +654,29 @@ impl ReviewView {
                         .children(note),
                 )
         });
+        let unseen = (finishing.unseen > 0 && !finishing.started).then(|| {
+            studio_ui::ds::text::meta(format!(
+                "Changes you haven't looked at go in as they are ({}): reject one to keep it out.",
+                group_digits(finishing.unseen)
+            ))
+        });
+        let building = finishing.building.then(|| {
+            h_flex()
+                .gap(px(space::SM))
+                .items_center()
+                .child(studio_ui::ds::spinner())
+                .child(studio_ui::ds::text::meta("Making the undo…"))
+        });
         let primary = (!finishing.started).then(|| {
             studio_ui::ds::button(
                 "finish-confirm",
                 match finishing.plan {
                     Plan::Delete => "Delete",
-                    _ => "Merge",
+                    Plan::Merge(_) => "Merge",
                 },
             )
             .style(ButtonStyle::Filled)
-            .disabled(finishing.blocked.is_some())
+            .disabled(finishing.blocked.is_some() || finishing.building)
             .key_binding(KeyBinding::for_action_in(&ConfirmFinish, &focus, cx))
             .on_click(cx.listener(|this, _, _, cx| this.confirm_finish(cx)))
         });
@@ -550,6 +697,8 @@ impl ReviewView {
                 .bg(studio_ui::ds::surface::document(cx))
                 .child(studio_ui::ds::text::title(title))
                 .children(steps)
+                .children(building)
+                .children(unseen)
                 .children(finishing.blocked.clone().map(|blocked| {
                     studio_ui::ds::callout(Severity::Error, blocked).into_any_element()
                 }))
@@ -564,11 +713,13 @@ impl ReviewView {
         )
     }
 
-    /// Under the changes: how much of the draft is decided, whether the merge deletes the
-    /// branch, and the one action, its label saying what it does.
+    /// Under the changes: how much was looked at, whether the merge deletes the branch, and the
+    /// one action, its label saying what it does.
     pub(super) fn render_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let data = self.data.as_ref()?;
-        if !matches!(self.load, LoadState::Ready) || data.folded.changes.is_empty() {
+        if !matches!(self.load, LoadState::Ready)
+            || (data.folded.changes.is_empty() && data.commits.is_empty())
+        {
             return None;
         }
         let focus = self.focus_handle.clone();
@@ -580,17 +731,24 @@ impl ReviewView {
             .items_center()
             .border_t_1()
             .border_color(studio_ui::ds::surface::rule(cx));
-        if !self.decides() {
-            let reason = self.finish_blocked(cx).unwrap_or_default();
+        if let Some(why) = self.decides_not() {
             return Some(
-                row.child(studio_ui::ds::text::muted(reason))
+                row.child(studio_ui::ds::text::muted(why))
                     .into_any_element(),
             );
         }
+        let plan = self.plan()?;
         let all = data.leaves.all();
-        let tally = self.draft.tally(&data.leaves, &self.conflicted, &all);
-        let plan = Plan::of(tally);
-        let total = tally.total().max(1) as f32;
+        let looked = self.draft.looked_at(&data.leaves, &all);
+        let total = all.len();
+        let fraction = |count: usize| count as f32 / total.max(1) as f32;
+        let (accepted, rejected) = all.iter().fold((0, 0), |(a, r), &leaf| {
+            match self.draft.of(&data.leaves, leaf) {
+                Some(Verdict::Accept) => (a + 1, r),
+                Some(Verdict::Reject) => (a, r + 1),
+                None => (a, r),
+            }
+        });
         let bar = h_flex()
             .w(px(studio_ui::ds::size::FIELD_LABEL))
             .h(px(space::XS))
@@ -601,27 +759,35 @@ impl ReviewView {
             .child(
                 div()
                     .h_full()
-                    .w(gpui::relative(tally.accepted as f32 / total))
+                    .w(gpui::relative(fraction(accepted)))
                     .bg(Color::Created.color(cx)),
             )
             .child(
                 div()
                     .h_full()
-                    .w(gpui::relative(tally.rejected as f32 / total))
+                    .w(gpui::relative(fraction(rejected)))
                     .bg(Color::Deleted.color(cx)),
             );
         let mut progress = format!(
-            "{} of {} decided",
-            group_digits(tally.accepted + tally.rejected),
-            group_digits(tally.total())
+            "{} of {} looked at",
+            group_digits(looked),
+            group_digits(total)
         );
-        // The conflicts still to resolve; one rejected is resolved.
-        if tally.conflicts_open > 0 {
+        if let Plan::Merge(counts) = plan
+            && counts.conflicts > 0
+        {
             progress.push_str(&format!(
-                " · {} open",
-                studio_ui::plural(tally.conflicts_open, "conflict", "conflicts")
+                " · {} keep {}'s version",
+                studio_ui::plural(counts.conflicts, "conflict", "conflicts"),
+                self.target
             ));
         }
+        let next = (looked < total).then(|| {
+            studio_ui::ds::button("next-unseen", "Next unseen")
+                .style(ButtonStyle::Subtle)
+                .key_binding(KeyBinding::for_action_in(&NextOpen, &focus, cx))
+                .on_click(cx.listener(|this, _, window, cx| this.next_open(window, cx)))
+        });
         // What the dry run read with the review says a merge would do now.
         let merges_cleanly = |words: String| {
             h_flex()
@@ -655,42 +821,24 @@ impl ReviewView {
             _ => None,
         };
         let blocked = self.finish_blocked(cx);
-        let writes = plan.writes();
-        let label = plan.label(&self.target);
-        let action = studio_ui::ds::button("finish", label)
-            .style(if writes {
-                ButtonStyle::Filled
-            } else {
-                ButtonStyle::Outlined
-            })
-            .when(writes && blocked.is_none(), |button| {
+        let action = studio_ui::ds::button("finish", plan.label(&self.target))
+            .style(ButtonStyle::Filled)
+            .when(blocked.is_none(), |button| {
                 button.key_binding(KeyBinding::for_action_in(&Finish, &focus, cx))
             })
-            .when(!writes, |button| {
-                button.key_binding(KeyBinding::for_action_in(&NextOpen, &focus, cx))
-            })
-            .disabled(writes && blocked.is_some())
+            .disabled(blocked.is_some())
             .tip_fn({
-                let title = match (&blocked, plan) {
-                    (Some(reason), _) if writes => reason.clone(),
-                    (_, Plan::Resolve(_)) => "Go to the next conflict".to_owned(),
-                    (_, Plan::Decide(_)) => "Go to the next change not decided".to_owned(),
-                    _ => "See what this does before it runs".to_owned(),
-                };
+                let title =
+                    blocked.unwrap_or_else(|| "See what this does before it runs".to_owned());
                 move |_, cx| studio_ui::ds::tooltip_view(title.clone(), cx)
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if writes {
-                    this.finish(cx)
-                } else {
-                    this.next_open(cx)
-                }
-            }));
-        let merges = matches!(plan, Plan::Merge { .. });
+            .on_click(cx.listener(|this, _, _, cx| this.finish(cx)));
+        let merges = matches!(plan, Plan::Merge(_));
         let delete_refused = self.delete_refusal(cx);
         Some(
             row.child(bar)
                 .child(studio_ui::ds::text::meta(progress))
+                .children(next)
                 .children(checking)
                 .child(div().flex_1())
                 .when(merges && self.branch != "main", |row| {
@@ -718,4 +866,19 @@ impl ReviewView {
                 .into_any_element(),
         )
     }
+}
+
+/// The undo of `parts` of `folded`, made off the main thread: a review holds up to 20,000
+/// changes, and each rejected row is a statement.
+fn build_undo(
+    schema: Option<Arc<gq_language::SchemaModel>>,
+    folded: Arc<FoldedChanges>,
+    parts: Vec<(usize, UndoPart)>,
+) -> Result<graph_store::Undo, String> {
+    let schema = schema.ok_or_else(|| "the schema has not loaded yet".to_owned())?;
+    let parts: Vec<_> = parts
+        .into_iter()
+        .map(|(change, part)| (&folded.changes[change], part))
+        .collect();
+    undo_queries(&schema, &parts).map_err(|e| e.0)
 }

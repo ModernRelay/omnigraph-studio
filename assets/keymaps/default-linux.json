@@ -430,6 +430,8 @@
       "k": "studio_review::PreviousChange",
       "up": "studio_review::PreviousChange",
       "n": "studio_review::NextOpen",
+      "]": "studio_review::NextLeaf",
+      "[": "studio_review::PreviousLeaf",
       "a": "studio_review::Accept",
       "x": "studio_review::Reject",
       "u": "studio_review::ClearDecision",

@@ -93,7 +93,7 @@ pub(crate) fn mark_element(id: impl Into<ElementId>, mark: Mark, cx: &App) -> An
                     .color(Color::Created)
                     .into_any_element(),
             ),
-            "Accepted",
+            "Looked at: it lands",
         ),
         Mark::Rejected => (
             Some(
@@ -101,7 +101,7 @@ pub(crate) fn mark_element(id: impl Into<ElementId>, mark: Mark, cx: &App) -> An
                     .color(Color::Deleted)
                     .into_any_element(),
             ),
-            "Rejected",
+            "Undone on the branch before the merge",
         ),
         Mark::Partly => (
             Some(
@@ -120,7 +120,7 @@ pub(crate) fn mark_element(id: impl Into<ElementId>, mark: Mark, cx: &App) -> An
                     .border_color(Color::Muted.color(cx))
                     .into_any_element(),
             ),
-            "Not decided",
+            "Not looked at: it lands with the merge",
         ),
         Mark::Conflict => (
             Some(
@@ -128,7 +128,7 @@ pub(crate) fn mark_element(id: impl Into<ElementId>, mark: Mark, cx: &App) -> An
                     .color(Color::Conflict)
                     .into_any_element(),
             ),
-            "A conflict here is not decided",
+            "A conflict: the target keeps its version unless you reject this",
         ),
     };
     h_flex()
@@ -147,7 +147,7 @@ impl ReviewView {
     /// The mark of `leaves` under the draft.
     pub(super) fn mark_of_leaves(&self, leaves: &[usize]) -> Mark {
         match &self.data {
-            Some(data) => self.draft.mark(&data.leaves, &self.conflicted, leaves),
+            Some(_) => Draft::mark(&self.fates, leaves),
             None => Mark::None,
         }
     }
@@ -171,7 +171,7 @@ impl ReviewView {
         if leaves.is_empty() {
             return None;
         }
-        let mark = self.draft.mark(&data.leaves, &self.conflicted, &leaves);
+        let mark = Draft::mark(&self.fates, &leaves);
         let focus = self.focus_handle.clone();
         let (accept_action, reject_action): (Box<dyn gpui::Action>, Box<dyn gpui::Action>) =
             match level {
@@ -185,7 +185,7 @@ impl ReviewView {
                 Verdict::Accept => (
                     IconName::Check,
                     mark == Mark::Accepted,
-                    "Accept: it lands with the merge",
+                    "Looked at: it lands with the merge, as anything not rejected does",
                     accept_action.boxed_clone(),
                 ),
                 Verdict::Reject => (
@@ -210,7 +210,11 @@ impl ReviewView {
                     studio_ui::ds::tooltip_for_action_in_view(title, action.as_ref(), &focus, cx)
                 }
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.decide_level(level, verdict, cx)));
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Decided, not folded: the row's own click does not follow.
+                cx.stop_propagation();
+                this.decide_level(level, verdict, cx)
+            }));
             if show {
                 button
             } else {
