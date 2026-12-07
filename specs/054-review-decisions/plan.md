@@ -1,7 +1,9 @@
 # 054: Deciding a branch's changes, in context
 
 Status: in progress · 2026-12-05 · step 1 built (`crates/review/src/decisions.rs`,
-`crates/review/src/view.rs`, `graph_store::fixes::undo_queries`); steps 2 and 3 open (Deferred).
+`crates/review/src/view.rs`, `graph_store::fixes::undo_queries`), and on 2026-12-07 changed so an
+undecided change is merged (Design, The rule) and fixed after an independent review (Validation
+log); steps 2 and 3 open (Deferred).
 Supersedes spec 008's Review layouts (Feed and Split), its Mark reviewed and its per-change
 Revert; spec 008's reading, fixing and merging stand.
 
@@ -102,8 +104,27 @@ and the only way to keep a change out is Revert, a write sent at once, one chang
   - a relationship added, removed or changed: the relationship, whole;
   - a node or relationship a merge would stop on (a **conflict**): the entity, whole, since the
     merge compares whole rows and a row decided in part still conflicts.
-- A **decision** is Accept (it lands) or Reject (it does not). A leaf with neither is **open**.
+- A **decision** is Reject (it does not land) or Accept (looked at; it lands). A leaf with
+  neither is **unseen**, and lands too.
 - The **draft** is every decision made, kept in the review. Nothing is written while deciding.
+
+### The rule: an undecided change is merged
+
+Since 2026-12-07 (the person who uses the review asked to merge without accepting or rejecting
+anything first): review is finding the exceptions. Reject what should not land; everything
+untouched goes in. Accept stays as a "looked at" mark: it fills the outline's mark and the
+progress bar ("9 of 21 looked at") and Next unseen skips it, but it never gates the merge.
+Each leaf's **fate** (`Draft::fates`) is worked out from the draft and the conflicts shown:
+
+- a leaf the person rejected is undone;
+- a leaf of a change a merge would stop on is undone, so the target keeps its version, unless
+  the person rejected it (step 2 adds keeping the branch's);
+- a leaf that needs an undone leaf (Partial acceptance, below) is undone with it;
+- every other leaf lands, seen when accepted.
+
+The footer, the summary and the undo all read the fates, so what the label says is what runs.
+The merge stays bound to the head the review was read at: a commit another writer adds during
+review is refused, not merged unseen.
 
 ### Bookkeeping follows its entity
 
@@ -137,7 +158,7 @@ rows into one line, "updatedAt changed with the edit", which opens them.
 │                              │ ● from       → Maya Central verification   Artifact  new ✓ ✕│
 │                              │   about      → Maya Okafor                 Person           │
 ├──────────────────────────────┴─────────────────────────────────────────────────────────────┤
-│ ▬▬▬▬▬▬░░░  5 of 9 decided · 1 conflict      ☑ Delete the branch after merging  [Resolve 1 conflict  N] │
+│ ▬▬▬░░░  5 of 9 looked at  [Next unseen N]   ☑ Delete the branch after merging  [Merge 7 · undo 2 rejected  ⌘↵] │
 └────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -158,11 +179,12 @@ rows into one line, "updatedAt changed with the edit", which opens them.
     standing only for its relationships), its name, and its mark. Spec 008's "existing first,
     then new" order holds inside each type; the sections themselves go, since the type rows
     carry the counts.
-  - **Marks**, at each row's end: accepted (check, Created colour), rejected (cross, Deleted
-    colour), partly decided (a dash, muted), open (a hollow ring, muted), and a conflict mark
-    (Conflict colour) while any conflict under the row is open. The word is the mark's tooltip,
-    so it never rests on colour alone. On hover or selection the mark gives way to two icon
-    buttons, Accept and Reject, with their keys in their tooltips.
+  - **Marks**, at each row's end, from the fates: looked at and landing (check, Created
+    colour), undone (cross, Deleted colour), mixed (a dash, muted), unseen and landing (a hollow
+    ring, muted), and a conflict mark (Conflict colour) while a conflict under the row keeps the
+    target's version. The word is the mark's tooltip, so it never rests on colour alone. On hover
+    or selection, Accept and Reject show beside the mark with their keys in their tooltips; a
+    click on one decides and does not fold the type row it is on.
 - **Record** (right): the selected entity, whole:
   - its type's swatch and name, its kind in words ("Changed on this branch", "New on this
     branch", "Removed on this branch", "Conflicts with main"), its name as the heading and its id;
@@ -184,87 +206,112 @@ rows into one line, "updatedAt changed with the edit", which opens them.
     fails says so and the changed ones still show.
   - A conflict says what each side did in a line under its header: "Changed on main too since
     the fork. Reject keeps main's version." (`conflicts::conflict_wording`).
-- **Footer**: a bar of accepted and rejected leaves over all leaves, "5 of 9 decided · 1
-  conflict open" (a conflict rejected is resolved), and what the dry run says ("Merges cleanly
-  into main"); "Delete the branch after merging" (spec 008) while a merge is what Finish does; and
-  **one action**, its label saying what will happen:
+- **Footer**: a bar of accepted and rejected leaves over all leaves, "5 of 9 looked at", and
+  when conflicts keep the target's version "· 2 conflicts keep main's version"; Next unseen (N)
+  while a leaf is unseen; what the dry run says ("Merges cleanly into main"); "Delete the branch
+  after merging" (spec 008) while a merge is what Finish does; and **one action**, ⌘↵, its label
+  saying what will happen (`decisions::Finish::label`):
 
-  | Draft | Label | Key | Does |
-  |---|---|---|---|
-  | a conflict is open (counted by entity) | Resolve 1 conflict | N | selects the next open conflict |
-  | a leaf is open | Decide 4 more | N | selects the next entity with an open leaf |
-  | every leaf rejected | Delete branch | ⌘↵ | opens the summary |
-  | every leaf accepted | Merge into main | ⌘↵ | opens the summary |
-  | some of each | Merge 6 accepted · undo 3 rejected | ⌘↵ | opens the summary |
+  | Fates | Label |
+  |---|---|
+  | nothing undone | Merge into main · 21 changes |
+  | some rejected | Merge 18 · undo 3 rejected |
+  | a conflict not rejected | Merge 18 · keep main's version of 2 conflicts |
+  | both | Merge 16 · undo 3 rejected · keep main's version of 2 conflicts |
+  | nothing lands | Delete branch |
+  | no change at all (commits that cancel out) | Merge into main |
 
-  It is disabled, saying why, whenever spec 008's Merge would be (a merge out or unsettled, a
-  fix out, a review not read, a review of one commit, the credential), and for Delete branch
-  when the credential may not delete it.
+  Nothing is to be decided first: there is no "Decide N more" or "Resolve N conflicts" state.
+  The action is disabled, saying why, when the review decides nothing (below), whenever spec
+  008's Merge would be (a merge out or unsettled, a fix out, the credential), while the dry run is
+  being read, when the dry run found a conflict no change here stands for (one naming no entity,
+  such as a `@card` bound, or an entity only the target changed: a notice under the header shows
+  it in the server's words with Show conflicts), and for Delete branch when the credential may
+  not delete it.
 - **Summary** (a strip above the footer, opened by ⌘↵ or the action): its title ("Merge into
   main" or "Delete the branch"), the numbered steps, Cancel (esc) and the primary button (↵):
-  1. "Undo 3 rejected changes on ops/update-action-items, in 2 commits bound to the head you
-     reviewed (FNAMHAFS)." (one commit when the undo holds only deletes or only restores)
-  2. "Merge ops/update-action-items into main: 6 accepted changes."
-  3. "Delete ops/update-action-items." (when checked)
+  1. "Undo on ops/update-action-items: remove 2 entities the branch added, bound to the head you
+     reviewed (FNAMHAFS)." and "… put 3 entities back as at the fork, bound to the commit before,
+     so main keeps its version of 2 conflicts." (one write when the undo holds only one kind)
+  2. "Merge 21 changes into main, 12 of which you haven't looked at, then delete
+     ops/update-action-items." (without the unseen clause when every one was looked at; "Merge
+     ops/update-action-items's history into main; it changes nothing" when no change remains)
 
-  or, for Delete branch: "Delete ops/update-action-items. Its 3 commits are not in main and
-  are lost; this cannot be undone." While it runs, each step shows its state (waiting, a
-  spinner, a check, or what went wrong), and the summary stays until the person closes it. The
-  draft stays after any step that does not land.
+  under them, while unseen changes go in: "Changes you haven't looked at go in as they are
+  (12): reject one to keep it out." For Delete branch: "Delete ops/update-action-items,
+  once it is checked still at the head you reviewed (FNAMHAFS). Its 3 commits are not in main
+  and lost; this cannot be undone." The undo is made off the main thread ("Making the undo…";
+  ↵ waits for it). While it runs, each step shows its state (waiting, a spinner, a check, or what
+  went wrong), and the summary stays until the person closes it. The draft stays after any step
+  that does not land.
+- **A summary is one review's plan.** It holds the fold it was made from and the head it binds
+  to (`finish::Finishing`): its undo binds to that head, then to each of its own writes'
+  commits; its merge checks the branch is at the head its own writes left (`merge_at`); its
+  delete reads the branch's head again and deletes only while it is the head reviewed. One not
+  yet confirmed closes when the review is read again, the credential changes, another writer's
+  head is seen, or a decision is made; ↵ runs only the summary of the review shown.
 
 ### What Accept and Reject write
 
-- **Accept** writes nothing of its own: an accepted change is on the branch and the merge takes
-  it.
-- **Reject** is an **undo on the branch before the merge**: the rejected leaves are put back to
+- **Accept** writes nothing: an accepted change is on the branch and the merge takes it, as it
+  takes an unseen one.
+- **Reject** is an **undo on the branch before the merge**: the undone leaves are put back to
   their merge-base image on the branch, in at most two commits bound to the reviewed head, and
   the merge that follows takes the rest. Because the merge compares rows to the merge base, an
   undone entity merges as the target holds it, including whatever the target changed meanwhile.
   `graph_store::fixes::undo_queries(schema, folded, rejected)` makes the writes:
-  - **Deletes**, one mutation: each rejected added node (`delete_nodes`, its relationships with
-    it), each rejected added relationship (`delete_edges`), and the old half of a rejected changed
-    relationship.
-  - **Restores**, one mutation after it: each rejected removed node inserted again with its
-    merge-base values (a node without a key cannot be: it would return under a new id, and the
-    summary says so and cannot be confirmed: "A rejected change cannot be undone on feature: …
-    Accept it, or reject everything to delete the branch."; a Blob or Vector value the same way), each rejected removed relationship inserted again between its
-    merge-base ends (an unkeyed one under a new id, as spec 008's Revert), each rejected changed
-    relationship's merge-base version, and every rejected property set back, one `update` per
-    node bound to every value the review read (`update_rows`), with the node's bookkeeping
-    properties too when every leaf of the node is rejected.
+  - **Deletes**, one mutation: each undone added node (`delete_nodes`, its relationships with
+    it) and each undone added relationship (`delete_edges`).
+  - **Restores**, one mutation after it: each undone removed node inserted again with its
+    merge-base values; each undone removed or changed keyed relationship inserted again with its
+    merge-base ends and values, an upsert by its derived id with no delete before it (Omnigraph
+    `docs/user/mutations/index.md`, "Inserting a node or edge with `@key` is an upsert"); and
+    every undone property set back, one `update` per node bound to every value the review read
+    (`update_rows`), with the node's bookkeeping properties too when every leaf of the node is
+    undone.
+  - What cannot be put back as the merge base held it is refused before anything is written, never
+    skipped: a removed node, or a removed or changed relationship, without a key (it would come
+    back under a new id, and the merge matches rows by id, so it would be another entity); a
+    property the fork's image lacks (outside the schema then) or the current schema lacks; a
+    Blob or Vector value. The summary then says so and cannot be confirmed: "A change that does
+    not land cannot be undone on feature: … Let it land, or reject everything to delete the
+    branch."
   - Each is a fix in spec 008's queue: sent once, bound by `/mutate/if-graph-commit` to the
     reviewed head and then to the commit the one before it left; the restores are sent only once
     the deletes land. A write that affects fewer entities than it names (a value changed since)
     stops the run: "Not everything was undone: the branch changed since it was read. Refresh."
 - **Merge** then runs as spec 008's Merge does, checking the branch head is the commit the undo
   left, with `delete_branch` as checked.
-- **Delete branch** (every leaf rejected) deletes the branch and writes nothing to the target,
-  as spec 008's delete does.
-- A **conflict** rejected is undone like any change: the branch's row goes back to the merge
-  base and the merge takes the target's. A conflict accepted would keep the branch's version; the
-  merge can do that only once the target holds the same row, which means a write to the target
-  before the merge (step 2, below). Until then Accept on a conflict is disabled: "Keeping this
-  branch's version needs it written to main before the merge, which Studio does not do yet.
-  Reject keeps main's, or edit the branch." Accept on a type or the branch leaves conflicts
-  open.
+- **Delete branch** (nothing lands) deletes the branch and writes nothing to the target, as
+  spec 008's delete does, once its head is read again and is the head reviewed.
+- A **conflict** is undone like a rejected change unless the person accepted a way to keep the
+  branch's (step 2): the branch's row goes back to the merge base and the merge takes the
+  target's. Merging never overwrites the target's version silently. Keeping the branch's version
+  needs the target to hold the same row first, a write to the target before the merge (step 2,
+  below); until then Accept on a conflict is disabled: "Keeping this branch's version of a
+  conflict needs it written to the target before the merge, which Studio does not do yet. Reject
+  keeps the target's, or edit the branch." A conflict accepted before the dry run found it (or
+  before the target moved) is a conflict again: its fate is the conflict's, whatever it was.
 
 ### Partial acceptance stays a graph
 
-Decisions are closed under the dependencies between leaves when they are made
-(`Draft::decide`), so the draft never holds a state whose undo or merge would leave a
-relationship without an end:
+Every dependency has one shape: rejecting one leaf rejects another, so for the second to land
+the first must land (`Leaves::rejects` and its reverse `needs`). They come from what each
+relationship's images name, across the whole fold, wherever the outline shows each change:
 
-| Leaf | Depends on | Rule |
+| Leaf | Needs to land | Rule |
 |---|---|---|
-| a relationship the branch added | each end the branch added | accepting it accepts those ends; rejecting an end rejects it |
-| a relationship the branch removed | each end the branch removed | rejecting it (restoring it) rejects those ends' removal; accepting an end's removal accepts it |
-| a relationship moved to another end (`@card(..1)`, spec 008) | its other half | rejecting the removal rejects the addition; accepting the addition accepts the removal |
+| a relationship that ends at a node the branch added now (added, or moved there under its id) | that node | rejecting the node rejects it; accepting or clearing it takes the node's rejection back |
+| a relationship that ended at a node the branch removed (removed, or moved away under its id) | that node's removal undone, for it to come back | rejecting it rejects the node's removal |
+| a one-target relationship (`@card(..1)`) the branch removed from a source | every one of that type the branch added from that source undone, for it to come back | rejecting it rejects those; accepting one of those takes its rejection back |
 | a conflicting entity's leaves | each other | decided together |
 
-Deciding a row decides its open leaves, or all of them when none is open; deciding a row whose
-leaves are all already so decided clears them (the prototype's toggle). U clears the selected
-entity. Clearing does not cascade: an open leaf never makes the draft invalid, and Finish waits
-for every leaf to be decided.
+Deciding a row decides its leaves without a verdict, or all of them when each has one; deciding
+a row whose leaves all hold that verdict clears them (the prototype's toggle). Rejecting closes
+forward (what needs a rejected leaf is rejected); accepting or clearing closes backward (a
+rejection a landing leaf needs is taken back). The fates close forward from every undone leaf,
+conflicts included, so no leaf lands without a leaf it needs. U clears the selected leaf or
+entity.
 
 ### Snapshot pins and keeping the draft
 
@@ -273,17 +320,27 @@ for every leaf to be decided.
   entity changed again since is open again. Decisions live in the review tab and go with it.
 - A review of one commit shows the commit read-only: no marks, no decision buttons, no footer
   action ("Review all of feature's commits to decide on them").
-- A review that is newer than its head (another writer moved the branch) keeps its draft; Finish
-  is disabled with "feature changed after this review was read: Refresh, then decide what is new"
-  until a Refresh reads it, after which only the new changes are open.
+- A review that is newer than its head (another writer moved the branch) keeps its draft; it
+  decides nothing and Finish is disabled with "feature changed after this review was read:
+  Refresh, then decide what is new" until a Refresh reads it, after which only the new changes are
+  unseen.
+- The same holds after this review's own writes moved the branch (an undo that landed before a
+  step after it failed, an Edit): "Your writes moved feature to R1B2C3D4: Refresh to decide on
+  what it holds now". The draft is kept for the read that follows, but no decision is changed and
+  no summary opened on the fold the writes left behind (`ReviewView::decides_not`).
+- The outline keeps the reader's place by what its rows are (the branch, a type by kind and
+  name, an entity by what it is) and how far into the top row they were scrolled: a type folded
+  above it, a search, a regroup or a decision leaves the same row at the top; a row that is gone
+  gives its place to the nearest one before it still there.
 
 ### Keys
 
 | Key | Action | Does |
 |---|---|---|
 | J, ↓ / K, ↑ | `NextChange` / `PreviousChange` | the next or previous entity |
-| N | `NextOpen` | the next conflict, else the next entity with an open leaf |
-| A / X / U | `Accept` / `Reject` / `ClearDecision` | decide the selected entity |
+| N | `NextOpen` | the next conflict not rejected, else the next entity with an unseen leaf, through the whole branch; a filter hiding it is cleared |
+| ] / [ | `NextLeaf` / `PreviousLeaf` | select the record's next or previous change (a property or a relationship), so A, X and U decide it alone; past either end, the entity again |
+| A / X / U | `Accept` / `Reject` / `ClearDecision` | decide the selected leaf, else the selected entity |
 | ⇧A / ⇧X | `AcceptType` / `RejectType` | decide its type |
 | ⌥A / ⌥X | `AcceptBranch` / `RejectBranch` | decide the whole branch |
 | ⌘↵ | `Finish` | open the summary of what the footer action does |
@@ -308,6 +365,11 @@ Removed: `AcceptAndNext` (⌘Y), `RevertAndNext` (⌥⌘Z), `SwitchLayout` (⇧�
 | Type rows without spec 033's Existing and New sections | Keep the sections | The type row's counts say "+1 ~2"; the sections split one type into two rows to decide |
 | Decisions live in the review tab | Persist them with the window; in the session's drafts | A first slice; persisting is step 3. The session's drafts are values to write, these are verdicts on someone else's writes |
 | One action whose label says what happens | Accept all and Merge as separate buttons | The person asked for one smooth path; the label is the summary in a line |
+| An undecided change is merged (2026-12-07) | Every change decided before merging (the first slice's "Decide N more"); unseen changes held back | The person asked to merge without deciding everything up front: review finds the exceptions. Held back, an unseen change would need a third fate the merge has no form for; merged, it is what the branch already holds. The summary says how many go in unseen |
+| An open conflict keeps the target's version | Block the merge until each is rejected | The person asked never to overwrite main silently and to merge without deciding first; keeping the target's version is the only side Studio can take today (step 2), and the label and summary say so |
+| A summary holds its fold and head | Check the head at each call site that sends | One place cannot drift: a read again, a credential or another writer cannot hand a plan a head it was not made from (review of #205) |
+| No decision after this review's own writes until it is read again | Let decisions go on over the old fold | An undo that landed before the merge failed changed what the fold describes; accepting a node it removed would merge a branch without it (review of #205) |
+| An unkeyed relationship's removal or change is not undone | Insert it again under a new id (spec 008's Revert) | A merge matches rows by id: the new one is another relationship to it, and the old one stays removed; a `.gq` insert cannot supply the id (review of #205) |
 
 ## Deferred
 
@@ -352,4 +414,25 @@ Engine changes ([spec 012](../012-omnigraph-engine-changes/plan.md),
 | 2026-12-05 | The keys decide at three levels and the footer's action is offered only when it can run | `review` `the_keys_decide_an_entity_its_type_and_the_branch`, `merge_is_offered_only_while_it_can_run`, `a_merge_the_credential_may_not_make_is_not_offered`, `a_change_the_credential_may_not_make_is_not_offered`, `a_review_of_one_commit_takes_no_decisions` | Pass |
 | 2026-12-05 | The whole flow against a real server | `script/dev-server` (Omnigraph `0.16.0`), branch `review-demo` made by a script: Person p-900000 and Company company-90000 added with `WorksAt` and `Knows`, person-000001 and person-000002 retitled, company-00004 moved city, a `WorksAt` of person-000000 removed, company-00024 removed with its 10 relationships; main retitling person-000002 and moving company-00004 after the fork (two `divergent_update` conflicts). Offscreen snapshots (`crates/studio/examples/snapshot.rs`, 1440×900): Reject both conflicts (N, X), Reject Lamport Group's removal, Accept the Company type (⇧A), Accept the rest (⌥A), ⌘↵, ↵ | The footer read "Resolve 2 conflicts", then "Decide 6 more", then "Merge 7 accepted · undo 14 rejected"; the summary "put 13 entities back as at the fork, bound to the head you reviewed"; confirmed, one undo commit, the merge confirmed in main's history, the branch deleted. Main then held company-00024 and its relationships (216 `WorksAt`, 40 `Owns`, as the seed), Grace Allen's and Turing AI's values as main had set them, and the accepted additions |
 
+| 2026-12-07 | An undecided change is merged; a rejection undoes; nothing landing deletes; an open conflict keeps the target's version | `review` `decisions::tests::an_undecided_change_is_merged`, `a_conflict_keeps_the_targets_version_whatever_was_accepted_before`; `the_keys_decide_an_entity_its_type_and_the_branch` (keys against the labels); `rejected_changes_are_undone_on_the_branch_then_the_rest_merges` (the summary's unseen clause) | Pass: "Merge into main · 7 changes" with nothing decided, "Merge 6 · undo 1 rejected", Delete when all is rejected, "Merge 3 · undo 1 rejected · keep main's version of 2 conflicts"; "Merge 1 change into main, 1 of which you haven't looked at, then delete feature." |
+| 2026-12-07 | A summary runs only as the plan of the review it was made from | `review` `a_summary_closes_when_its_review_is_read_again` (read again, another writer's head seen, a new credential), `a_branch_is_deleted_only_at_the_head_reviewed` (another writer's f9 after the summary opened), `an_undo_that_does_not_land_stops_the_merge` (after an undo that committed short, accepting p1 changes nothing and Finish is refused) | Pass. Before: a read again replaced the head the open summary's undo would bind to; a deletion went by name; after a partial run the old fold took decisions |
+| 2026-12-07 | Dependencies follow the ends each image names, across the fold | `review` `decisions::tests::a_moved_relationship_needs_the_ends_it_moved_between`, `a_one_target_move_pairs_across_the_outline` | Pass. Before, a relationship moved under its id to an added node could be accepted with the node rejected, and a one-target pair shown on two entities was not related |
+| 2026-12-07 | The undo refuses what it cannot put back as the fork held it, and puts a keyed relationship back in place | `graph_store` `fixes::tests::an_unkeyed_relationship_is_not_put_back_under_a_new_id`, `a_rejected_property_is_never_skipped`, `a_changed_keyed_relationship_is_put_back_in_place`, `renaming_respects_whole_names` (one-pass parameter renaming); Omnigraph `docs/user/mutations/index.md` at `v0.18.0` ("Inserting a node or edge with `@key` is an upsert by its derived id"; an unkeyed insert takes a generated or supplied id, which a `.gq` insert cannot supply) | Pass |
+| 2026-12-07 | What is shown and reached is what is counted | `review` `a_conflict_no_change_stands_for_blocks_finish`, `a_branch_that_changes_nothing_in_the_end_still_merges`, `next_unseen_reaches_a_change_the_filter_hides`, `the_keys_decide_one_property_of_an_entity`, `every_changed_relationship_is_left_out_of_the_unchanged_ones`, `relationships_are_read_once_a_schema_is_there_and_a_partial_read_says_so` | Pass |
+| 2026-12-07 | The reader's place is kept by row identity | `review` `a_change_above_the_view_leaves_the_top_row_in_place` (a type of 8 folded above the top row, a branch and a type decision; then the top row filtered out) | Pass: the same entity at the top, 4 px into it; gone, the one before it. Before, the index was kept, and folding the type above put another row there |
+
 ## Corrections
+
+- 2026-12-07 · The first slice merged only once every leaf was decided ("Decide N more",
+  "Resolve N conflicts"). The person asked to merge without deciding first; an undecided change
+  is now merged (Design, The rule). An independent review of #205 found: the open summary bound
+  its undo to whatever head the review held when confirmed, and a deletion went by name; after an
+  undo landed and the merge failed, the old fold took decisions; a relationship moved under its
+  id, and a one-target pair shown on two entities, were not related to their ends; an unkeyed
+  relationship was put back under a new id, and a rejected property the fork's image lacked was
+  skipped; a changed keyed relationship went back as a delete and an insert; a conflict accepted
+  before the dry run counted as decided; a conflict naming no entity, and a fold with no change,
+  were left out; one property could not be decided by key; N could not reach a filtered change;
+  the unchanged relationships left in changed ones folded away, read nothing when the schema came
+  late, and hid a group that failed; the undo was made on the main thread. Each is fixed (Design;
+  Validation log, 2026-12-07).
