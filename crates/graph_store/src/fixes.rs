@@ -218,9 +218,12 @@ impl Undo {
 }
 
 /// The writes that put `parts` back to their merge-base images, or why one of them cannot be:
-/// a removed node without a key would return under a new id, a value the review cannot restore
-/// (a Blob, a Vector), a type the current schema lacks. Each update is bound to every value the
-/// review read, as [`revert_query`]'s is.
+/// a removed node or relationship without a key would return under a new id, which a merge
+/// matches rows by, so it would not be the same entity; a property the fork's image or the
+/// current schema lacks; a value the review cannot restore (a Blob, a Vector); a type the
+/// current schema lacks. Nothing named is ever skipped. Each update is bound to every value the
+/// review read, as [`revert_query`]'s is, and a keyed relationship is put back by inserting its
+/// key again (an upsert by its derived id), with no delete before it.
 pub fn undo_queries(
     schema: &SchemaModel,
     parts: &[(&FoldedChange, UndoPart)],
@@ -249,7 +252,14 @@ pub fn undo_queries(
                     change.type_name
                 )));
             };
-            if matches!(net, NetChange::Added | NetChange::Changed) {
+            if matches!(net, NetChange::Removed | NetChange::Changed) && !edge.keyed {
+                return Err(RevertUnavailable(format!(
+                    "{} {}: {} has no key, so putting it back would give it a new id, and the \
+                     merge would take it for another relationship.",
+                    change.type_name, change.id, edge.name
+                )));
+            }
+            if net == NetChange::Added {
                 edge_deletes
                     .entry(edge.name.clone())
                     .or_default()
@@ -309,16 +319,36 @@ pub fn undo_queries(
             NetChange::Changed => {
                 let order: Vec<String> = node.properties.iter().map(|p| p.name.clone()).collect();
                 let mut cells = Vec::new();
-                for diff in change.property_diffs(&order) {
+                let diffs = change.property_diffs(&order);
+                if let UndoPart::Properties(names) = part
+                    && let Some(missing) = names
+                        .iter()
+                        .find(|name| !diffs.iter().any(|diff| &diff.name == *name))
+                {
+                    return Err(RevertUnavailable(format!(
+                        "{} {}: {missing} did not change",
+                        change.type_name, change.id
+                    )));
+                }
+                for diff in diffs {
                     if let UndoPart::Properties(names) = part
                         && !names.contains(&diff.name)
                     {
                         continue;
                     }
-                    // A property the before image lacks was outside that commit's schema.
-                    let Some(before) = diff.before else { continue };
+                    // A property the before image lacks was outside the fork's schema: what
+                    // it held there is not known, so it is not guessed.
+                    let Some(before) = diff.before else {
+                        return Err(RevertUnavailable(format!(
+                            "{} {}: {} was not in the schema at the fork",
+                            change.type_name, change.id, diff.name
+                        )));
+                    };
                     let Some(property) = node.property(&diff.name) else {
-                        continue;
+                        return Err(RevertUnavailable(format!(
+                            "{} {}: the current schema has no property {}",
+                            change.type_name, change.id, diff.name
+                        )));
                     };
                     if !property.editable_in_cell() {
                         return Err(RevertUnavailable(format!(
@@ -393,16 +423,8 @@ pub fn compose(name: &str, parts: Vec<BuiltQuery>) -> BuiltQuery {
     let mut params = Map::new();
     for (i, part) in parts.into_iter().enumerate() {
         let (sig, body) = split_query(&part.text);
-        let mut names: Vec<&String> = part.params.keys().collect();
-        // Longest first, so `$id` never rewrites part of `$id2`.
-        names.sort_by_key(|n| std::cmp::Reverse(n.len()));
-        let mut sig = sig.to_owned();
-        let mut body = body.to_owned();
-        for param in &names {
-            let renamed = format!("{param}_{i}");
-            sig = rename_param(&sig, param, &renamed);
-            body = rename_param(&body, param, &renamed);
-        }
+        let sig = rename_params(sig, &part.params, i);
+        let body = rename_params(body, &part.params, i);
         if !sig.trim().is_empty() {
             signature.push(sig);
         }
@@ -440,25 +462,26 @@ fn split_query(text: &str) -> (&str, &str) {
     )
 }
 
-/// Replaces `$from` with `$to` where `$from` is a whole parameter name.
-fn rename_param(text: &str, from: &str, to: &str) -> String {
-    let needle = format!("${from}");
-    let mut out = String::with_capacity(text.len());
+/// `text` with each whole parameter name of `params`, `$name`, written `$name_<i>`, in one pass:
+/// an undo of thousands of rows is a statement and parameters per row, and renaming one name at
+/// a time read the whole text once per parameter.
+fn rename_params(text: &str, params: &Map<String, Value>, i: usize) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
     let mut rest = text;
-    while let Some(at) = rest.find(&needle) {
-        let after = &rest[at + needle.len()..];
-        let whole = !after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    while let Some(at) = rest.find('$') {
         out.push_str(&rest[..at]);
-        if whole {
-            out.push('$');
-            out.push_str(to);
-        } else {
-            out.push_str(&needle);
+        let after = &rest[at + 1..];
+        let len = after
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let name = &after[..len];
+        out.push('$');
+        out.push_str(name);
+        if params.contains_key(name) {
+            out.push('_');
+            out.push_str(&i.to_string());
         }
-        rest = after;
+        rest = &after[len..];
     }
     out.push_str(rest);
     out
@@ -677,13 +700,29 @@ mod tests {
 
     #[test]
     fn renaming_respects_whole_names() {
+        let params: Map<String, Value> = [("id".to_owned(), Value::Null)].into_iter().collect();
         assert_eq!(
-            rename_param("$id = $id2 and $id", "id", "id_0"),
+            rename_params("$id = $id2 and $id", &params, 0),
             "$id_0 = $id2 and $id_0"
         );
+        let both: Map<String, Value> = [
+            ("id".to_owned(), Value::Null),
+            ("id2".to_owned(), Value::Null),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(rename_params("$id2, $id", &both, 3), "$id2_3, $id_3");
         let (sig, body) = split_query("query q($a: String) {\n  delete T where @id = $a\n}\n");
         assert_eq!(sig, "$a: String");
         assert_eq!(body, "  delete T where @id = $a");
+    }
+
+    /// The dev schema with a keyed relationship, which a merge matches by its derived id.
+    fn keyed_schema() -> SchemaModel {
+        SchemaModel::parse(&format!(
+            "{DEV_SCHEMA}\nedge Mentors: Person -> Person {{\n  @key(@src, @dst)\n  since: Date?\n}}\n"
+        ))
+        .expect("the keyed schema compiles")
     }
 
     /// A review's rejections undo in at most two commits (spec 054): the deletes, then the
@@ -691,6 +730,7 @@ mod tests {
     /// every value the review read; the counts say what each must affect.
     #[test]
     fn an_undo_is_the_deletes_then_the_restores() {
+        let schema = keyed_schema();
         let mut added = change(
             EntityKind::Node,
             "Person",
@@ -726,11 +766,11 @@ mod tests {
         new_edge.id = "e-new".into();
         let mut old_edge = change(
             EntityKind::Edge,
-            "WorksAt",
-            Some(json!({"role": "lead", "since": null})),
+            "Mentors",
+            Some(json!({"since": null})),
             None,
         );
-        old_edge.id = "e-old".into();
+        old_edge.id = "m-old".into();
         let parts = [
             (&added, UndoPart::Whole),
             (&added_too, UndoPart::Whole),
@@ -740,9 +780,9 @@ mod tests {
             (&new_edge, UndoPart::Whole),
             (&old_edge, UndoPart::Whole),
         ];
-        let undo = undo_queries(&schema(), &parts).unwrap();
+        let undo = undo_queries(&schema, &parts).unwrap();
         let deletes = undo.deletes.as_ref().unwrap();
-        assert_compiles(&deletes.query);
+        assert_eq!(check(&schema, &deletes.query.text).diagnostics, []);
         assert_eq!(
             deletes.query.text.matches("delete Person").count(),
             1,
@@ -755,9 +795,9 @@ mod tests {
         assert!(deletes.undid_all(2, 3));
         assert!(!deletes.undid_all(1, 3));
         let restores = undo.restores.as_ref().unwrap();
-        assert_compiles(&restores.query);
+        assert_eq!(check(&schema, &restores.query.text).diagnostics, []);
         assert!(restores.query.text.contains("insert Company"));
-        assert!(restores.query.text.contains("insert WorksAt"));
+        assert!(restores.query.text.contains("insert Mentors"));
         assert!(restores.query.text.contains("update Person set { title:"));
         assert!(
             !restores.query.text.contains("email"),
@@ -772,45 +812,97 @@ mod tests {
         assert_eq!(undo.writes().count(), 2);
     }
 
-    /// A changed relationship goes back as its newer half deleted and its older inserted, in
-    /// the two writes; only deletes make one write, and nothing rejected makes none.
+    /// Review of #205, P2: a keyed relationship whose values the branch changed goes back by
+    /// inserting its key again, an upsert by its derived id, with no delete first: a delete
+    /// would leave a source its `@card(1..1)` needs one of without it, and be refused.
     #[test]
-    fn a_changed_relationship_undoes_as_a_delete_and_an_insert() {
-        let mut moved = change(
+    fn a_changed_keyed_relationship_is_put_back_in_place() {
+        let mut changed = change(
             EntityKind::Edge,
-            "WorksAt",
-            Some(json!({"role": "lead", "since": null})),
-            Some(json!({"role": "cto", "since": null})),
+            "Mentors",
+            Some(json!({"since": "2020-01-01"})),
+            Some(json!({"since": "2024-01-01"})),
         );
-        moved.id = "e-1".into();
-        let undo = undo_queries(&schema(), &[(&moved, UndoPart::Whole)]).unwrap();
-        assert!(
-            undo.deletes
-                .as_ref()
-                .unwrap()
-                .query
-                .text
-                .contains("delete WorksAt")
-        );
-        assert!(
-            undo.restores
-                .as_ref()
-                .unwrap()
-                .query
-                .text
-                .contains("insert WorksAt")
-        );
+        changed.id = "m-1".into();
+        let undo = undo_queries(&keyed_schema(), &[(&changed, UndoPart::Whole)]).unwrap();
+        assert!(undo.deletes.is_none());
+        let restores = undo.restores.unwrap();
+        assert!(restores.query.text.contains("insert Mentors"));
+        assert_eq!((restores.nodes, restores.edges), (0, 1));
         let mut added = change(EntityKind::Edge, "Knows", None, Some(json!({})));
         added.id = "k-1".into();
         let undo = undo_queries(&schema(), &[(&added, UndoPart::Whole)]).unwrap();
         assert!(undo.restores.is_none());
         assert_eq!(undo.writes().count(), 1);
         assert_eq!(undo_queries(&schema(), &[]).unwrap().writes().count(), 0);
-        // A removed node without a key cannot come back under its id.
+    }
+
+    /// Review of #205, P1: an unkeyed relationship removed or changed cannot be put back under
+    /// its id (a `.gq` insert gives it a new one), and a merge matches rows by id, so it would
+    /// take the new one for another relationship and the old one as still removed. The undo is
+    /// refused before anything is written, as a keyless node's is.
+    #[test]
+    fn an_unkeyed_relationship_is_not_put_back_under_a_new_id() {
+        for (before, after) in [
+            (Some(json!({"role": "lead", "since": null})), None),
+            (
+                Some(json!({"role": "lead", "since": null})),
+                Some(json!({"role": "cto", "since": null})),
+            ),
+        ] {
+            let mut gone = change(EntityKind::Edge, "WorksAt", before, after);
+            gone.id = "w-1".into();
+            let error = undo_queries(&schema(), &[(&gone, UndoPart::Whole)]).unwrap_err();
+            assert!(
+                error.0.contains("WorksAt w-1") && error.0.contains("no key"),
+                "{}",
+                error.0
+            );
+        }
         let keyless = SchemaModel::parse("node Note {\n  text: String\n}\n").unwrap();
         let removed = change(EntityKind::Node, "Note", Some(json!({"text": "x"})), None);
         let error = undo_queries(&keyless, &[(&removed, UndoPart::Whole)]).unwrap_err();
         assert!(error.0.contains("no key"), "{}", error.0);
-        assert!(error.0.starts_with("Note person-000001"), "{}", error.0);
+    }
+
+    /// Review of #205, P1: a rejected property the undo cannot set back refuses the undo,
+    /// rather than being skipped while the rest is undone and merged: one the fork's image
+    /// lacks (outside its schema), one the current schema lacks, one that did not change.
+    #[test]
+    fn a_rejected_property_is_never_skipped() {
+        let added_later = change(
+            EntityKind::Node,
+            "Person",
+            Some(json!({"slug": "person-000001", "name": "Ada"})),
+            Some(json!({"slug": "person-000001", "name": "Ada", "title": "Principal"})),
+        );
+        let error = undo_queries(
+            &schema(),
+            &[(&added_later, UndoPart::Properties(vec!["title".into()]))],
+        )
+        .unwrap_err();
+        assert!(
+            error.0.contains("title was not in the schema at the fork"),
+            "{}",
+            error.0
+        );
+        let dropped = change(
+            EntityKind::Node,
+            "Person",
+            Some(json!({"slug": "person-000001", "nickname": "A"})),
+            Some(json!({"slug": "person-000001", "nickname": "Ada"})),
+        );
+        let error = undo_queries(
+            &schema(),
+            &[(&dropped, UndoPart::Properties(vec!["nickname".into()]))],
+        )
+        .unwrap_err();
+        assert!(error.0.contains("no property nickname"), "{}", error.0);
+        let error = undo_queries(
+            &schema(),
+            &[(&dropped, UndoPart::Properties(vec!["name".into()]))],
+        )
+        .unwrap_err();
+        assert!(error.0.contains("name did not change"), "{}", error.0);
     }
 }
