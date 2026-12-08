@@ -933,14 +933,38 @@ pub fn key(route: &str) -> String {
     format!("omnigraph-control:{route}")
 }
 
+/// Where the control plane at `route` describes itself (CP1.1: RFC 9728 metadata naming `route`
+/// as its resource).
+fn metadata_of(route: &str) -> String {
+    format!(
+        "{}/.well-known/oauth-protected-resource",
+        route.trim_end_matches('/')
+    )
+}
+
+/// Whether `resource`, as a control plane's metadata writes it, is `route` itself.
+fn names_itself(resource: &str, route: &str) -> bool {
+    resource.trim_end_matches('/') == route.trim_end_matches('/')
+}
+
+/// Whether the address `route` is a control plane by its own word: its protected-resource
+/// metadata names `route` as the resource. Nothing else makes an address one: a server that is
+/// down, or a site that is not Omnigraph's, says no such thing.
+pub(crate) async fn is_control_plane(http: Arc<dyn HttpClient>, route: &str) -> bool {
+    let Ok(at) = url::Url::parse(route) else {
+        return false;
+    };
+    let clients = Clients::new(at, http.clone(), http);
+    oauth_client::protected_resource(&clients, &metadata_of(route))
+        .await
+        .is_ok_and(|found| names_itself(&found.resource, route))
+}
+
 /// Reads the control plane's sign-in details (CP1.1: its protected-resource metadata, which names
 /// itself as the resource) and its sign-in service's, through Studio's own client.
 async fn discover(context: &SignInContext, route: &str) -> Result<Service, Refusal> {
     let at = url::Url::parse(route).map_err(|error| Refusal::lasting(error.to_string()))?;
-    let metadata = format!(
-        "{}/.well-known/oauth-protected-resource",
-        route.trim_end_matches('/')
-    );
+    let metadata = metadata_of(route);
     let clients = Clients::new(at, context.elsewhere.clone(), context.elsewhere.clone());
     let service = sign_in::discover(
         clients,
@@ -950,7 +974,7 @@ async fn discover(context: &SignInContext, route: &str) -> Result<Service, Refus
         None,
     )
     .await?;
-    if service.resource.resource.trim_end_matches('/') != route.trim_end_matches('/') {
+    if !names_itself(&service.resource.resource, route) {
         return Err(Refusal::lasting(format!(
             "The control plane at {} names another resource ({}), so Studio does not sign in there.",
             oauth_client::host_of(route),

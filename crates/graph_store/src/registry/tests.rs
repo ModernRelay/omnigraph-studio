@@ -387,27 +387,48 @@ fn a_moved_target_marks_its_graph_until_the_person_chooses(cx: &mut TestAppConte
 }
 
 /// What answers at an address added by hand: an Omnigraph server, by the contract header its
-/// `/healthz` carries, else a control plane at an `https://` address.
+/// `/healthz` carries, else a control plane by its own word, its protected-resource metadata
+/// naming that address. Any other site, or one whose metadata names another resource, is
+/// neither.
 #[gpui::test]
 async fn an_address_is_a_server_or_a_control_plane(cx: &mut TestAppContext) {
     let http = FakeHttpClient::create(|request| {
         let host = request.uri().host().unwrap_or_default().to_owned();
+        let path = request.uri().path().to_owned();
         async move {
             let response = Response::builder();
-            Ok(if host == "graphs.test" {
-                response
-                    .status(200)
-                    .header(graph_client::CONTRACT_HEADER, "0.14")
-                    .body(AsyncBody::from(
-                        r#"{"status":"ok","version":"0.17.1","internal_schema_version":18}"#,
-                    ))
-                    .unwrap()
-            } else {
-                response
-                    .status(404)
-                    .body(AsyncBody::from("not found"))
-                    .unwrap()
-            })
+            let metadata = |resource: &str| {
+                format!(
+                    r#"{{"resource":"{resource}","authorization_servers":["https://auth.example"]}}"#
+                )
+            };
+            Ok(
+                if path == "/.well-known/oauth-protected-resource" && host == "control.example" {
+                    response
+                        .status(200)
+                        .body(AsyncBody::from(metadata("https://control.example")))
+                        .unwrap()
+                } else if path == "/.well-known/oauth-protected-resource" && host == "other.example"
+                {
+                    response
+                        .status(200)
+                        .body(AsyncBody::from(metadata("https://elsewhere.example")))
+                        .unwrap()
+                } else if host == "graphs.test" {
+                    response
+                        .status(200)
+                        .header(graph_client::CONTRACT_HEADER, "0.14")
+                        .body(AsyncBody::from(
+                            r#"{"status":"ok","version":"0.17.1","internal_schema_version":18}"#,
+                        ))
+                        .unwrap()
+                } else {
+                    response
+                        .status(404)
+                        .body(AsyncBody::from("not found"))
+                        .unwrap()
+                },
+            )
         }
     });
     let registry = registry_with(
@@ -430,6 +451,8 @@ async fn an_address_is_a_server_or_a_control_plane(cx: &mut TestAppContext) {
         Ok(Found::ControlPlane("https://control.example".into()))
     );
     assert!(probe("http://nothing.test", cx).await.is_err());
+    assert!(probe("https://website.example", cx).await.is_err());
+    assert!(probe("https://other.example", cx).await.is_err());
 }
 
 /// The token question's hint names the CLI command for a server an operator-file target names

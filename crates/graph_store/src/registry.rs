@@ -20,7 +20,7 @@ use http_client::HttpClient;
 
 use crate::connection::{Connection, ServerEntry, ServerSource};
 use crate::control_plane::{
-    ClusterIdentity, ControlPlane, Listing, Organizations, PlaneSignInChanged,
+    self, ClusterIdentity, ControlPlane, Listing, Organizations, PlaneSignInChanged,
 };
 use crate::control_token::ControlTokenSource;
 use crate::graph_list::{self, Address, At, Drift, Entry, GraphList, Origin};
@@ -1221,12 +1221,15 @@ impl ConnectionRegistry {
                     | Err(graph_client::ReadError::ContractMismatch { served: Some(_) }) => {
                         return Ok(Found::Server(url.clone()));
                     }
-                    // An address with one way to read it: a guessed local one is a server that
-                    // did not answer, never a control plane.
-                    Err(_) if urls.len() == 1 && url.starts_with("https://") => {
-                        return Ok(Found::ControlPlane(url.clone()));
+                    Err(error) => {
+                        if control_plane::is_control_plane(http.clone(), url).await {
+                            return Ok(Found::ControlPlane(url.clone()));
+                        }
+                        why = format!(
+                            "Neither an Omnigraph server nor a control plane answers at {url}: \
+                             {error}"
+                        );
                     }
-                    Err(error) => why = format!("No Omnigraph server answers at {url}: {error}"),
                 }
             }
             Err(why)

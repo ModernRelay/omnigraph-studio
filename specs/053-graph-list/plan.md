@@ -448,9 +448,12 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
 6. **The development server stays.** `OMNIGRAPH_STUDIO_SERVER` and `OMNIGRAPH_STUDIO_TOKEN`,
    which Studio's scripts and snapshots use, open a server that is in no list and adds nothing to
    it. "Never reads a token from a variable" is about the operator file's token sources.
-7. **Add by address without a graph id** tells a server from a control plane by the server's
-   `/healthz`: one that answers with the contract header is a server, whose graphs are listed;
-   another `https://` address is held as a control plane for the run, offering its sign-in.
+7. **Add by address without a graph id** tells a server from a control plane by what each says
+   of itself: one whose `/healthz` answers with the contract header is a server, whose graphs are
+   listed; one whose protected-resource metadata (`/.well-known/oauth-protected-resource`) names
+   that address as its resource is a control plane, held for the run and offering its sign-in.
+   Any other address is neither, whatever its scheme: a server that is down, or a site that is
+   not Omnigraph's, is said to be so.
 8. **A graph a window has open** is neither removed nor updated until it is closed: its tabs
    would be written again under the old key.
 9. **Rule 2 waits for the sign-in.** A link to a cluster of a control plane Studio holds and is
@@ -569,7 +572,8 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     the palette and the registry each had a rule. One rule now decides
     (`graph_list::typed_address`): a URL, or a host with a dot or a port, over HTTP on this
     computer, then HTTPS there, as a local TLS front answers (issue #120), and HTTPS elsewhere;
-    a guessed local address that does not answer is a server down, never a control plane. A server that answered but asks for a token or a sign-in
+    an address is a control plane only by its own metadata (rule 7). A server that answered but
+    asks for a token or a sign-in
     before it lists its graphs showed nothing at all; it is now a row of Add under its source
     (`GraphRow::Server`), whose panel is a listed graph's failure panel (one `Failing` view
     serves both), and the lookup highlights what answered. What the last action said shows
