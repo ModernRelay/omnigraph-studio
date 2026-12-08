@@ -722,7 +722,13 @@ than styling one-off elements.
   tree's). A row in a list, tree, table or the inspector hovers on `surface::hover`; a
   control, a tab, a pill and a menu's or picker's highlighted row on `surface::highlight`.
   A selected row is `surface::selected_document` in a document and `selected_chrome` in a
-  sidebar. Work under way turns `ds::spinner()` (muted) wherever it shows, a running session
+  sidebar. Selection is the persistent state, so it is clearly darker than hover: the theme's
+  selection grey, about twice the hover fill (since 2026-12-08: it had been 80 % of the hover
+  grey, and a review's selected and hovered rows looked alike). A list's rows keep
+  `space::ROW_GAP` between their fills (`ds::list_row`, as Zed's list rows keep a little room),
+  so two highlighted rows never merge. A button draws its keys at `text::KEY_HINT`, muted,
+  whatever binding its caller passes: Zed's default is its 14 px size, which stood larger than a
+  button's 12 px label. Work under way turns `ds::spinner()` (muted) wherever it shows, a running session
   or proposal included.
 - **Notices, chips and checkboxes** (since 2026-10-19). Zed's `Banner`, `Callout`, `Chip`
   and `Checkbox` draw their own corners (4 px, 4 px, 2 px), tones and spacing, which the

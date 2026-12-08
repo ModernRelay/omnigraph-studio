@@ -559,9 +559,14 @@ impl RenderOnce for Button {
                                     .weight(ds::text::weight::BODY)
                                     .size(label_size(size))
                             }))
-                            .children(self.key_binding.map(|key| match key_ink {
-                                Some(ink) => key.color(ink),
-                                None => key,
+                            // One size for every button's keys, a step under its label,
+                            // muted; Zed's own default is its larger body size.
+                            .children(self.key_binding.map(|key| {
+                                let key = key.size(rems_from_px(ds::text::KEY_HINT));
+                                match key_ink {
+                                    Some(ink) => key.color(ink),
+                                    None => key,
+                                }
                             })),
                     )
                 })
@@ -1223,5 +1228,123 @@ mod tests {
             Variant::from(ButtonStyle::Tinted(TintColor::Error)),
             Variant::Destructive
         );
+    }
+
+    /// Rows a list highlights, and a property row led by a mark (spec 054's outline and record).
+    struct RowsProbe;
+
+    impl gpui::Render for RowsProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use ui::prelude::*;
+            let long = "A sentence long enough to wrap onto several lines in a narrow column, \
+                        and then some more words after it so that it wraps again.";
+            let row = crate::PropertyRow::new(
+                "brief",
+                Some(&serde_json::json!(long)),
+                Some(&serde_json::json!(format!("{long} Changed."))),
+            );
+            v_flex()
+                .w(px(320.))
+                .child(
+                    v_flex()
+                        .child(ds::list_row(
+                            div()
+                                .debug_selector(|| "row-selected".into())
+                                .id("selected")
+                                .h(px(ds::size::ROW)),
+                            true,
+                            cx,
+                        ))
+                        .child(ds::list_row(
+                            div()
+                                .debug_selector(|| "row-hovered".into())
+                                .id("hovered")
+                                .h(px(ds::size::ROW)),
+                            false,
+                            cx,
+                        )),
+                )
+                .child(
+                    crate::property_row_led(
+                        &row,
+                        crate::ChangeKind::Changed,
+                        None,
+                        Some(
+                            div()
+                                .debug_selector(|| "lead".into())
+                                .child(ds::dot(Color::Accent))
+                                .into_any_element(),
+                        ),
+                        cx,
+                    )
+                    .debug_selector(|| "led-row".into()),
+                )
+        }
+    }
+
+    /// Two rows of a list keep `space::ROW_GAP` between their fills, so a selected row and a
+    /// hovered one beside it never read as one; and a selected row is clearly darker than a
+    /// hovered one (spec 054: the outline's two looked alike).
+    #[gpui::test]
+    fn rows_keep_apart_and_selection_outweighs_hover(cx: &mut TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| RowsProbe);
+        cx.run_until_parked();
+        let selected = cx.debug_bounds("row-selected").expect("drawn");
+        let hovered = cx.debug_bounds("row-hovered").expect("drawn");
+        assert_eq!(f32::from(selected.size.height), ds::size::ROW);
+        assert_eq!(
+            f32::from(hovered.top() - selected.bottom()),
+            ds::space::ROW_GAP,
+            "the fills keep apart"
+        );
+        cx.update(|_, cx| {
+            let (selected, hover) = (ds::surface::selected_document(cx), ds::surface::hover(cx));
+            assert!(
+                selected.a >= 1.5 * hover.a,
+                "selection {} outweighs hover {}",
+                selected.a,
+                hover.a
+            );
+        });
+    }
+
+    /// A property row's lead (a changed property's dot) is centred on its name's line, at any
+    /// text size, and stays on the first line when the value wraps to several (spec 054: the
+    /// record's dot sat low, set by a fixed offset).
+    #[gpui::test]
+    fn a_lead_is_centred_on_the_first_line_of_its_name(cx: &mut TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| RowsProbe);
+        let mut heights = Vec::new();
+        for rem in [16., 22.] {
+            cx.update(|window, _| {
+                window.set_rem_size(gpui::px(rem));
+                window.refresh();
+            });
+            cx.run_until_parked();
+            let lead = cx.debug_bounds("lead").expect("drawn");
+            let name = cx.debug_bounds("property-name").expect("drawn");
+            let row = cx.debug_bounds("led-row").expect("drawn");
+            let middle = |b: gpui::Bounds<gpui::Pixels>| f32::from(b.top() + b.size.height / 2.);
+            assert!(
+                (middle(lead) - middle(name)).abs() <= 0.5,
+                "at {rem} px a rem, the lead's middle {} and the name's {}",
+                middle(lead),
+                middle(name)
+            );
+            assert!(
+                row.size.height > name.size.height * 2.,
+                "the value wraps: {:?} under a name {:?} tall",
+                row.size.height,
+                name.size.height
+            );
+            heights.push(name.size.height);
+        }
+        assert!(heights[1] > heights[0], "the text grew: {heights:?}");
     }
 }

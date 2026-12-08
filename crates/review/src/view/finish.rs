@@ -887,7 +887,7 @@ impl ReviewView {
                 .gap(px(space::SM))
                 .items_center()
                 .child(studio_ui::ds::icon::meta(IconName::Check).color(Color::Success))
-                .child(studio_ui::ds::text::meta(words))
+                .child(studio_ui::ds::text::muted(words))
                 .into_any_element()
         };
         let checking = match &self.preview {
@@ -896,7 +896,7 @@ impl ReviewView {
                     .gap(px(space::SM))
                     .items_center()
                     .child(studio_ui::ds::spinner())
-                    .child(studio_ui::ds::text::meta("Checking the merge…"))
+                    .child(studio_ui::ds::text::muted("Checking the merge…"))
                     .into_any_element(),
             ),
             Preview::Merges(BranchMergeOutcome::FastForward) => Some(merges_cleanly(format!(
@@ -931,7 +931,7 @@ impl ReviewView {
         let delete_refused = self.delete_refusal(cx);
         Some(
             row.child(bar)
-                .child(studio_ui::ds::text::meta(progress))
+                .child(studio_ui::ds::text::muted(progress))
                 .children(next)
                 .children(checking)
                 .child(div().flex_1())

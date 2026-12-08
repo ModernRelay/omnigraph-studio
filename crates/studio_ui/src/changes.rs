@@ -345,6 +345,19 @@ pub fn property_row(
     folds: Option<&TextFolds>,
     cx: &App,
 ) -> Div {
+    property_row_led(row, kind, folds, None, cx)
+}
+
+/// A [`property_row`] with `lead` before its name (a changed property's dot): in one row with
+/// the name, centred on the name's line box, so it sits on that line at any text size and stays
+/// on the first line however many the value below it wraps to.
+pub fn property_row_led(
+    row: &PropertyRow,
+    kind: ChangeKind,
+    folds: Option<&TextFolds>,
+    lead: Option<AnyElement>,
+    cx: &App,
+) -> Div {
     let name = crate::ds::text::muted(row.name.clone())
         .single_line()
         .truncate();
@@ -353,11 +366,19 @@ pub fn property_row(
         .min_w_0()
         .items_start()
         .child(
-            div()
-                .w(px(crate::ds::size::FIELD_LABEL))
+            h_flex()
                 .flex_none()
+                .gap(px(space::SM))
+                .items_center()
                 .pt(px(space::XXS))
-                .child(name),
+                .children(lead)
+                .child(
+                    div()
+                        .debug_selector(|| "property-name".into())
+                        .w(px(crate::ds::size::FIELD_LABEL))
+                        .flex_none()
+                        .child(name),
+                ),
         )
         .child(property_body(row, kind, folds, cx))
 }
@@ -973,12 +994,8 @@ impl RenderOnce for RelationshipLine {
             .min_w_0()
             .px(px(space::XS))
             .rounded(px(radii(cx).xs))
-            .when_some(self.hover_group, |d, group| d.group(group))
-            .when(self.selected, |d| d.bg(crate::ds::surface::pressed(cx)))
-            .when(!self.selected, |d| {
-                let hover = crate::ds::surface::highlight(cx);
-                d.hover(move |d| d.bg(hover))
-            })
+            .when_some(self.hover_group, |d, group| d.group(group));
+        let element = crate::ds::list_row(element, self.selected, cx)
             .when(self.hollow, |d| d.opacity(crate::ds::opacity::DIMMED))
             .child(line)
             .children(rows);

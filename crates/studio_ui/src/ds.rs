@@ -56,6 +56,9 @@ pub mod space {
     pub const CONTROLS: f32 = LG;
     /// Inside a group of rows.
     pub const WITHIN: f32 = XXS;
+    /// Clear between two rows' fills in a list ([`super::list_row`]), as Zed's list rows keep
+    /// a little room between their highlights, so a selected and a hovered row never meet.
+    pub const ROW_GAP: f32 = WITHIN;
     /// Between groups: at least twice the space within them.
     pub const BETWEEN: f32 = XXL;
     /// Horizontal inset of rows, toolbars and strips from their column's edge.
@@ -523,13 +526,15 @@ pub mod surface {
         }
     }
 
-    /// A selected row in a document (tables, lists): a light grey in both styles; white on a
-    /// white document would vanish.
+    /// A selected row in a document (tables, lists): the theme's selection grey in both
+    /// styles, the persistent state, so clearly darker than a hovered row ([`hover`]); white
+    /// on a white document would vanish.
     pub fn selected_document(cx: &App) -> Hsla {
-        cx.theme().colors().ghost_element_hover.opacity(0.8)
+        cx.theme().colors().ghost_element_selected
     }
 
-    /// A hovered row: half the selected fill.
+    /// A hovered row: the passing state, lighter than a selected one ([`selected_document`],
+    /// [`selected_chrome`]), about half of either.
     pub fn hover(cx: &App) -> Hsla {
         if is_glass(cx) {
             ink_in(HOVER_INK, cx)
@@ -1252,7 +1257,9 @@ pub mod text {
 
     /// A page's title, in px at Zed's 16 px rem: the one large heading a node's page carries.
     pub const PAGE_TITLE: f32 = 22.;
-    /// A key binding's glyphs in a hint, in px at Zed's 16 px rem: the meta size.
+    /// A key binding's glyphs in a hint, in px at Zed's 16 px rem, a step under a button's
+    /// label: every button draws its keys at this size ([`super::Button`]), whatever its caller
+    /// built the binding with, so a key reads the same beside every label.
     pub const KEY_HINT: f32 = 11.;
 
     /// A page's title size.
@@ -2259,6 +2266,22 @@ pub fn pill_button(
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+}
+
+/// A row of a list, tree or outline that can be selected or hovered (spec 002, "Hover and
+/// selection by kind"): selected on [`surface::selected_document`], the persistent state,
+/// else hovered on [`surface::hover`], lighter; and [`space::ROW_GAP`] clear of its
+/// neighbours' fills, half above and half below, so a selected row and a hovered one beside it
+/// read as two states, never one block. The caller gives the row its corner (a
+/// [`Radii`] role, concentric with what holds it), its height and its padding.
+pub fn list_row<E: Styled + InteractiveElement>(row: E, selected: bool, cx: &App) -> E {
+    let (selected_fill, hover_fill) = (surface::selected_document(cx), surface::hover(cx));
+    let row = row.my(px(space::ROW_GAP / 2.));
+    if selected {
+        row.bg(selected_fill)
+    } else {
+        row.hover(move |style| style.bg(hover_fill))
+    }
 }
 
 /// A padded list of rounded rows in a form or a dialog (a field's offers, what a delete takes
@@ -3317,9 +3340,9 @@ pub fn state_action(
     focus: &gpui::FocusHandle,
     cx: &App,
 ) -> Button {
-    button(id, label).style(ButtonStyle::Outlined).key_binding(
-        ui::KeyBinding::for_action_in(action, focus, cx).size(rems_from_px(text::KEY_HINT)),
-    )
+    button(id, label)
+        .style(ButtonStyle::Outlined)
+        .key_binding(ui::KeyBinding::for_action_in(action, focus, cx))
 }
 
 /// A raised glass sheet: a translucent fill over the wash, a light outline, and layered soft

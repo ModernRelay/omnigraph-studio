@@ -280,8 +280,8 @@ impl ReviewView {
                     "record-reject",
                     if rejected { "Rejected" } else { "Reject" },
                 )
+                // Its key says X; an icon of a cross beside it would say it twice.
                 .style(ButtonStyle::Outlined)
-                .start_icon(Icon::new(IconName::Close))
                 .toggle_state(rejected)
                 .key_binding(KeyBinding::for_action_in(&Reject, &focus, cx))
                 .tip_fn({
@@ -315,7 +315,9 @@ impl ReviewView {
             actions = actions.child(
                 studio_ui::ds::button("record-edit", "Edit")
                     .style(ButtonStyle::Subtle)
-                    .start_icon(Icon::new(IconName::Pencil))
+                    .when(!done && refused.is_none(), |button| {
+                        button.key_binding(KeyBinding::for_action_in(&EditChange, &focus, cx))
+                    })
                     .disabled(done || refused.is_some())
                     .tip_fn(move |_, cx| match &refused {
                         Some(reason) => studio_ui::ds::tooltip_view(reason.clone(), cx),
@@ -440,34 +442,34 @@ impl ReviewView {
         selected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        h_flex()
+        // The dot leads the name in the name's own line, so it is centred on it.
+        let dot = h_flex()
+            .w(px(space::MD))
+            .flex_none()
+            .justify_center()
+            .when(changed, |slot| slot.child(studio_ui::ds::dot(kind.color())))
+            .into_any_element();
+        let line = h_flex()
             .id(("record-property", at))
             .group(hover)
-            .when(selected, |row| {
-                row.bg(studio_ui::ds::surface::selected_document(cx))
-            })
-            .px(px(space::LG))
+            .mx(px(space::XS))
+            .px(px(space::LG - space::XS))
             .py(px(space::XS))
             .gap(px(space::SM))
             .items_start()
-            .child(
-                h_flex()
-                    .w(px(space::MD))
-                    .pt(px(space::SM))
-                    .flex_none()
-                    .when(changed, |slot| slot.child(studio_ui::ds::dot(kind.color()))),
-            )
-            .child(
-                div().flex_1().min_w_0().child(
-                    studio_ui::property_row(
-                        row,
-                        if changed { kind } else { ChangeKind::Removed },
-                        Some(folds),
-                        cx,
-                    )
-                    .when(changed, |line| line),
-                ),
-            )
+            // Concentric inside the section's card, its hairline and padding.
+            .rounded(px(studio_ui::ds::radius::within(
+                radii(cx).md,
+                space::XS + studio_ui::ds::size::HAIRLINE,
+            )));
+        studio_ui::ds::list_row(line, selected, cx)
+            .child(div().flex_1().min_w_0().child(studio_ui::property_row_led(
+                row,
+                if changed { kind } else { ChangeKind::Removed },
+                Some(folds),
+                Some(dot),
+                cx,
+            )))
             .child(cell)
             .into_any_element()
     }
