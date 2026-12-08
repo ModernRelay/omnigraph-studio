@@ -16,8 +16,8 @@ use gq_language::input::same_value;
 use gq_language::{BuiltQuery, NodeType, RelationshipGroup, SchemaModel, builder};
 use graph_client::api::{
     AccessAction, BranchCreateOutput, BranchCreateRequest, BranchDeleteOutput, BranchDetailOutput,
-    BranchListOutput, BranchMergeOutput, BranchMergeRequest, ChangeFeedOutput, ChangeOutput,
-    ChangeRequest, CommitKind, CommitOutput, DiffOutput, EntityKind, ErrorCode,
+    BranchListOutput, BranchMergeOutcome, BranchMergeOutput, BranchMergeRequest, ChangeFeedOutput,
+    ChangeOutput, ChangeRequest, CommitKind, CommitOutput, DiffOutput, EntityKind, ErrorCode,
     InvokeStoredQueryRequest, MergeBaseOutput, QueryCatalogEntry, QueryRequest, ReadOutput,
     ReadTargetOutput,
 };
@@ -167,7 +167,7 @@ pub struct OutcomeEntry {
     /// What the write did, in words, for display alone: no logic reads a fact out of it.
     pub description: String,
     pub outcome: OutcomeKind,
-    /// What a committed write's toast offers instead of opening the commit.
+    /// What the write's toast offers: once it commits, instead of opening the commit.
     pub follow_up: Option<FollowUp>,
     /// A merge Studio sent ([`GraphSession::merge`]): its source, the heads it was sent over and
     /// what the target's history showed of it since. Its target is [`Self::branch`] and how it
@@ -238,11 +238,13 @@ impl Wrote {
     }
 }
 
-/// A follow-up a write's outcome offers once it commits (spec 002, toasts).
+/// A follow-up a write's outcome offers in its toast (spec 002, toasts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowUp {
     /// The commit only removed rows, and Studio can put them back (spec 004).
     UndoDelete,
+    /// A merge was refused for its conflicts: the review of its source shows them (spec 008).
+    ReviewConflicts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4934,29 +4936,43 @@ impl GraphSession {
             |output: &BranchMergeOutput| output.commit.as_ref(),
             move |_, outcome, _| {
                 let (source, target) = (logged_source, logged_target);
-                let merged = format!("Merge {source} into {target}");
-                let description = match outcome {
-                    WriteOutcome::Committed(BranchMergeOutput {
-                        branch_deleted: Some(false),
-                        branch_delete_error_details,
-                        ..
-                    }) => match branch_delete_error_details {
-                        Some(details) => {
-                            format!("{merged}; {source} was not deleted: {}", details.error)
-                        }
-                        None => format!("{merged}; {source} was not deleted"),
-                    },
-                    WriteOutcome::Committed(BranchMergeOutput {
-                        branch_deleted: None,
-                        ..
-                    }) if delete_branch => {
-                        format!("{merged}; the server did not say whether {source} was deleted")
+                // What landed says what it did; what did not says what was asked.
+                let asked = match delete_branch {
+                    true => format!("Merge {source} into {target} and delete {source}"),
+                    false => format!("Merge {source} into {target}"),
+                };
+                let conflicts = match outcome {
+                    WriteOutcome::Refused(error) => {
+                        error.body.merge_conflicts.as_ref().map_or(0, Vec::len)
                     }
-                    // As it was asked for: done, refused or unknown.
-                    _ if delete_branch => format!("{merged} and delete {source}"),
-                    _ => merged,
+                    _ => 0,
+                };
+                let description = match outcome {
+                    WriteOutcome::Committed(output) => {
+                        let done = match output.outcome {
+                            BranchMergeOutcome::AlreadyUpToDate => {
+                                format!("{target} already had everything on {source}")
+                            }
+                            _ => format!("Merged {source} into {target}"),
+                        };
+                        match (output.branch_deleted, &output.branch_delete_error_details) {
+                            (Some(true), _) => format!("{done}; deleted {source}"),
+                            (Some(false), Some(details)) => {
+                                format!("{done}; {source} was not deleted: {}", details.error)
+                            }
+                            (Some(false), None) => format!("{done}; {source} was not deleted"),
+                            (None, _) if delete_branch => format!(
+                                "{done}; the server did not say whether {source} was deleted"
+                            ),
+                            (None, _) => done,
+                        }
+                    }
+                    _ if conflicts == 1 => format!("{asked} (1 conflict)"),
+                    _ if conflicts > 1 => format!("{asked} ({conflicts} conflicts)"),
+                    _ => asked,
                 };
                 WriteLog {
+                    follow_up: (conflicts > 0).then_some(FollowUp::ReviewConflicts),
                     merge: Some(MergeEntry {
                         source,
                         sent,
@@ -5927,7 +5943,8 @@ mod tests {
             merge(cx),
             (
                 "main".to_owned(),
-                "Merge feature into main; feature was not deleted: feature is protected".to_owned(),
+                "Merged feature into main; feature was not deleted: feature is protected"
+                    .to_owned(),
                 "feature".to_owned()
             )
         );
@@ -5935,7 +5952,7 @@ mod tests {
             merge(cx),
             (
                 "main".to_owned(),
-                "Merge feature into main and delete feature".to_owned(),
+                "Merged feature into main; deleted feature".to_owned(),
                 "main".to_owned()
             )
         );

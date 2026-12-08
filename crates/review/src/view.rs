@@ -7534,7 +7534,7 @@ pub(crate) mod tests {
     /// As [`fake_server`], a request whose path and query `held` gives a wait for answered only
     /// once that wait is over, or never answered when it ends in an error: the request fails
     /// with it, as one the client stopped waiting for does.
-    fn fake_server_held(
+    pub(crate) fn fake_server_held(
         answer: impl Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static,
         held: impl Fn(&str, &str) -> Option<futures::future::BoxFuture<'static, std::io::Result<()>>>
         + Send
