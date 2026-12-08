@@ -80,10 +80,11 @@ token. The control plane answers all of this over HTTP; Studio does not ask it.
   - `GET /v1/clusters/{id}` adds `service_observation`; `GET /v1/clusters/{id}/status` returns
     `source`, `requested`, `delivery` (the latest deployment) and `observed`, which the
     document leaves untyped.
-  - `POST /v1/clusters/{id}/tokens` with `{"version": 2, "ttl_seconds": 60–86400}` (default
-    3600) returns `{version, token, endpoint, expires_at, actor, kid}`. It needs the person's
-    explicit admission to the cluster, refuses an `Idempotency-Key`, and caps its body at
-    64 KiB. This is the exchange the CLI makes for Studio today.
+  - `POST /v1/clusters/{id}/tokens` with `{"version": 2, "ttl_seconds": 60–86400}`, default
+    and capped at 300 s for every principal (DEC-08-144), returns `{version, token, endpoint,
+    expires_at, actor, kid}`. A person is eligible by active membership of the organization; a
+    client such as Studio also needs `tokens` in the ceiling its operator allowed it, else 403
+    `cluster_admission_missing`. It refuses an `Idempotency-Key` and caps its body at 64 KiB. This is the exchange the CLI makes for Studio today.
   - The rest is configuration, deployments (plans, delivery, a 60 s event stream, cancel,
     history, the change lease), cluster lifecycle (create, adopt, delete, undo) and the
     organization's members and invitations.
@@ -154,7 +155,7 @@ typed (Deferred).
 While the control plane holds a sign-in, Studio asks it for a managed cluster's data token in
 place of `credentials export`, whether or not the cluster's 401 offers a sign-in of its own:
 
-- `POST /v1/clusters/{id}/tokens` with `{"version": 2, "ttl_seconds": 900}`, 15 s, at most
+- `POST /v1/clusters/{id}/tokens` with `{"version": 2, "ttl_seconds": 300}`, 15 s, at most
   64 KiB. The token is kept in memory only and sent only to the returned `endpoint`, which must
   equal the cluster's `data_endpoint`; any other is refused and the token dropped.
 - It is asked for again 60 s before `expires_at`, and on a 401 from the cluster once per
@@ -220,7 +221,7 @@ only to the endpoint it names." `docs/architecture.md`'s layer table gains the c
 | Auth config and metadata | 10 s, 64 KiB |
 | Cluster list | 10 s, 2 MiB, once per Open dialog and on Refresh |
 | Cluster status | 10 s, 2 MiB, every 30 s while its card is open |
-| Data token | 15 s, 64 KiB, TTL 900 s, renewed 60 s before expiry |
+| Data token | 15 s, 64 KiB, TTL 300 s (the control plane's cap), renewed 60 s before expiry |
 | Token after a cluster's 401 | Once a minute at most |
 
 ### Omnigraph Cloud by default
@@ -279,7 +280,7 @@ of the client, cluster sign-ins included.
 | The control plane found through `credentials status`'s `route` | Parse `~/.omnigraph/config.yaml` | Spec 003: Studio reads no operator file. The profile already names its route and organization, without a secret |
 | Omnigraph Cloud as a default control plane, besides the profiles' | Only the profiles' routes, as at first | Without the CLI, or on Windows, nobody could reach Omnigraph Cloud from Studio. One shipped address is a setting, not a server list, and the token names the organization |
 | A cluster without a CLI target opens from the control plane, and the window that has it open reopens it (amended 2026-11-10, [the amendment](reopening.md); at first it opened for the run only) | Register it as a target from Studio | Studio keeps no server list (spec 003); registering is the CLI's, and Studio shows its command. A window naming the cluster it had open is not a list |
-| Data tokens of 900 s | The 3600 s default, or 86400 s like a cached `cluster token` | Removing admission does not retract a data token; the shorter it lives, the sooner a removal holds |
+| Data tokens of 300 s | Longer, like a cached `cluster token` | The control plane caps every graph credential at 300 s (DEC-08-144): a token outlives the membership that issued it until it expires |
 | Read only, plus the data token, in the first slice | Deployments, members and cluster lifecycle | Each is a write with its own outcome rules, and the CLI already does them; reading first shows whether people want them here |
 
 ## Deferred
@@ -340,8 +341,9 @@ of the client, cluster sign-ins included.
 2. Settled (2026-11-03): the OAuth server signs with the same key as the control plane's own
    sign-in.
 3. How a person in several organizations signs in to the profile's (spec 016, question 4).
-4. Whether the list should show clusters the person may see but not open (no admission): the
-   control plane lists them; `POST /tokens` then answers 403.
+4. Settled by the control plane (2026-11-23): there is no per-cluster admission for a person;
+   membership makes every listed cluster openable, and a client also needs the `tokens`
+   ceiling. A person without `status` sees none listed rather than a refusal.
 5. Settled (2026-11-05): an account in several organizations does not choose at sign-in;
    each request names its organization (CP4), so one sign-in serves them all.
 

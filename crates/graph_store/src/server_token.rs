@@ -177,9 +177,9 @@ mod tests {
     #[test]
     fn the_command_names_the_target_and_this_server() {
         assert_eq!(
-            command("http://127.0.0.1:8787", "local"),
-            "omnigraph credentials export --target local | omnigraph-studio token set \
-             http://127.0.0.1:8787"
+            command("https://graphs.example", "prod"),
+            "omnigraph credentials export --target prod | omnigraph-studio token set \
+             https://graphs.example"
         );
         assert_eq!(
             asks("http://127.0.0.1:8787"),

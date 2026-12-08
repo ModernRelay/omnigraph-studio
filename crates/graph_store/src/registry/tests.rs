@@ -432,17 +432,19 @@ async fn an_address_is_a_server_or_a_control_plane(cx: &mut TestAppContext) {
     assert!(probe("http://nothing.test", cx).await.is_err());
 }
 
-/// The token question's hint names the CLI command for a server an operator-file target names,
-/// with that target and the server's address, and only its operator for any other.
+/// The token question's hint names the CLI command for a server an operator-file target names
+/// with a credential, with that target and the server's address, and only its operator for any
+/// other: an anonymous target has nothing to export.
 #[gpui::test]
-fn the_token_command_names_the_target_that_names_the_server(cx: &mut TestAppContext) {
+fn the_token_command_names_the_target_that_holds_a_credential(cx: &mut TestAppContext) {
     let file = std::env::temp_dir()
         .join("omnigraph-home")
         .join("config.yaml");
     let operator = OperatorFile::parse(
         file,
         "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: \
-         http://127.0.0.1:8787\n    auth: {provider: anonymous}\n",
+         http://127.0.0.1:8787\n    auth: {provider: anonymous}\n  prod:\n    kind: server\n    \
+         endpoint: https://graphs.example\n    auth: {provider: token, source: {env: T}}\n",
     );
     let registry = cx.update(|cx| {
         ConnectionRegistry::init_with_for_tests(
@@ -454,11 +456,14 @@ fn the_token_command_names_the_target_that_names_the_server(cx: &mut TestAppCont
         )
     });
     registry.read_with(cx, |registry, _| {
+        // An anonymous target has no credential to export: no command, rather than one that
+        // fails. A target with one is named, where the CLI can write into a pipe.
+        assert_eq!(registry.token_command("http://127.0.0.1:8787"), None);
         assert_eq!(
-            registry.token_command("http://127.0.0.1:8787").as_deref(),
-            Some(
-                "omnigraph credentials export --target local | omnigraph-studio token set \
-                 http://127.0.0.1:8787"
+            registry.token_command("https://graphs.example").as_deref(),
+            cfg!(unix).then_some(
+                "omnigraph credentials export --target prod | omnigraph-studio token set \
+                 https://graphs.example"
             )
         );
         assert_eq!(registry.token_command("http://127.0.0.1:9797"), None);

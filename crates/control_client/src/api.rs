@@ -507,7 +507,7 @@ mod contract_tests {
         }
     }
 
-    /// The token request is version 2 with a TTL Studio's 900 s is within.
+    /// The token request is version 2 with a TTL Studio's 300 s is within.
     #[test]
     fn the_token_request_is_within_the_document() {
         let contract = contract();

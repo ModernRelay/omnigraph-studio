@@ -1170,11 +1170,15 @@ impl ConnectionRegistry {
     }
 
     /// The command that hands Studio the CLI's token for the server at `url`, when an operator
-    /// file's target names the server ([`server_token::command`]); without one, only its
-    /// operator has a token for it.
+    /// file's target names the server with a credential ([`server_token::command`]); without
+    /// one, only its operator has a token for it. Unix only: `credentials export` writes only
+    /// into a pipe, which it can tell only there.
     pub fn token_command(&self, url: &str) -> Option<String> {
-        let target =
-            graph_list::canonical(url).and_then(|url| self.operator.target_at(&At::Server(url)))?;
+        if !cfg!(unix) {
+            return None;
+        }
+        let target = graph_list::canonical(url)
+            .and_then(|url| self.operator.credential_target_at(&At::Server(url)))?;
         Some(server_token::command(url, &target))
     }
 

@@ -106,14 +106,22 @@ fn state_label(state: &str) -> String {
 pub fn failure(error: &ControlError, organization: &str) -> String {
     match error {
         ControlError::Unauthenticated(_) => "Sign in needed".to_owned(),
-        ControlError::Forbidden(problem) => {
-            let detail = problem
-                .as_ref()
-                .and_then(|problem| problem.detail.as_deref())
-                .map(|detail| format!(": {detail}"))
-                .unwrap_or_default();
-            format!("Your role in {organization} does not allow this{detail}")
-        }
+        // The control plane's 403s are of kinds, and only one is about the person's role.
+        ControlError::Forbidden(problem) => match problem.as_ref().map(|p| p.r#type.as_str()) {
+            Some("membership_required") => format!("You are not a member of {organization}"),
+            Some("cluster_admission_missing") => "The control plane's operator has not let \
+                 Omnigraph Studio open its clusters"
+                .to_owned(),
+            Some("person_required") => "Only a person's sign-in can do this".to_owned(),
+            _ => {
+                let detail = problem
+                    .as_ref()
+                    .and_then(|problem| problem.detail.as_deref())
+                    .map(|detail| format!(": {detail}"))
+                    .unwrap_or_default();
+                format!("Your role in {organization} does not allow this{detail}")
+            }
+        },
         ControlError::Unavailable { .. } => "Control plane unreachable".to_owned(),
         other => other.to_string(),
     }
@@ -247,6 +255,24 @@ mod tests {
         assert_eq!(
             failure(&forbidden, "org_1"),
             "Your role in org_1 does not allow this: needs cluster_read"
+        );
+        // Only `scope_missing` is about the role; the other refusals say what they are.
+        let refused = |kind: &str| {
+            ControlError::Forbidden(Some(control_client::Problem {
+                r#type: kind.into(),
+                title: kind.replace('_', " "),
+                status: 403,
+                detail: None,
+                details_withheld: None,
+            }))
+        };
+        assert_eq!(
+            failure(&refused("membership_required"), "Acme"),
+            "You are not a member of Acme"
+        );
+        assert_eq!(
+            failure(&refused("cluster_admission_missing"), "Acme"),
+            "The control plane's operator has not let Omnigraph Studio open its clusters"
         );
         assert_eq!(
             failure(&ControlError::Unauthenticated(None), "org_1"),

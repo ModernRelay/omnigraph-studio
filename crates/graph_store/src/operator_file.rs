@@ -234,6 +234,24 @@ impl OperatorFile {
             .cloned()
     }
 
+    /// The server target at `at` whose token the CLI can hand over, by name: one that holds a
+    /// credential. An anonymous target has none (`credentials export` refuses it), and it is the
+    /// only kind the CLI lets name a plain `http://` server.
+    pub fn credential_target_at(&self, at: &At) -> Option<String> {
+        let config = self.read.config()?;
+        config
+            .targets
+            .iter()
+            .find(|(name, target)| {
+                matches!(
+                    target,
+                    Target::Server { auth, .. }
+                        if *auth != omnigraph_config::AuthProfile::Anonymous
+                ) && self.at(name).as_ref() == Some(at)
+            })
+            .map(|(name, _)| name.clone())
+    }
+
     /// What changed at this source for `entry`, when it came from this file (spec 053, When a
     /// source changes): its target at another address, or gone. Nothing while the file cannot
     /// be read, which says nothing of its targets.
@@ -333,6 +351,19 @@ targets:
         assert_eq!(operator.at("files"), None);
         assert_eq!(
             operator.target_at(&At::server("http://127.0.0.1:8787").unwrap()),
+            Some("local".into())
+        );
+        // An anonymous target holds no credential to hand over.
+        assert_eq!(
+            operator.credential_target_at(&At::server("http://127.0.0.1:8787").unwrap()),
+            None
+        );
+        let (_dir, tokened) = file(&FILE.replace(
+            "    endpoint: http://127.0.0.1:8787/\n    auth: {provider: anonymous}",
+            "    endpoint: https://graphs.example/\n    auth: {provider: token, source: {env: GRAPHS_TOKEN}}",
+        ));
+        assert_eq!(
+            tokened.credential_target_at(&At::server("https://graphs.example").unwrap()),
             Some("local".into())
         );
         assert_eq!(

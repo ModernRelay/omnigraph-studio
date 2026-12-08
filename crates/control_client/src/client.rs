@@ -18,9 +18,10 @@ use crate::api::{
 /// organization at a time, so a person's other organizations are named here.
 pub const ORGANIZATION_HEADER: &str = "omnigraph-organization";
 
-/// How long a data token Studio asks for lives, in seconds (spec 021, Decisions): removing a
-/// person's admission does not retract a token, so the shorter it lives the sooner it holds.
-pub const DATA_TOKEN_SECONDS: u32 = 900;
+/// How long a data token Studio asks for lives, in seconds: the control plane's default and cap
+/// for every graph credential (DEC-08-144), since a token outlives the membership that issued it
+/// until it expires. Studio renews by the answer's `expires_at`, never by this.
+pub const DATA_TOKEN_SECONDS: u32 = 300;
 
 /// How long a request may take and how much of its answer is read (spec 021, Limits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,7 +568,7 @@ mod tests {
             "https://control.example/v1/clusters/01CLUSTER/tokens"
         );
         let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
-        assert_eq!(body, json!({"version": 2, "ttl_seconds": 900}));
+        assert_eq!(body, json!({"version": 2, "ttl_seconds": 300}));
     }
 
     #[test]
