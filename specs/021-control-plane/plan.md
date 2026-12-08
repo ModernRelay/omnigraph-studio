@@ -155,8 +155,8 @@ typed (Deferred).
 While the control plane holds a sign-in, Studio asks it for a managed cluster's data token in
 place of `credentials export`, whether or not the cluster's 401 offers a sign-in of its own:
 
-- `POST /v1/clusters/{id}/tokens` with `{"version": 2, "ttl_seconds": 300}`, 15 s, at most
-  64 KiB. The token is kept in memory only and sent only to the returned `endpoint`, which must
+- `POST /v1/clusters/{id}/tokens` with `{"version": 2}`, 15 s, at most 64 KiB. It names no
+  lifetime: the control plane's policy decides it, and Studio renews by `expires_at`. The token is kept in memory only and sent only to the returned `endpoint`, which must
   equal the cluster's `data_endpoint`; any other is refused and the token dropped.
 - It is asked for again 60 s before `expires_at`, and on a 401 from the cluster once per
   minute at most. A request whose answer is lost is not re-sent on its own; the next read that
@@ -221,7 +221,7 @@ only to the endpoint it names." `docs/architecture.md`'s layer table gains the c
 | Auth config and metadata | 10 s, 64 KiB |
 | Cluster list | 10 s, 2 MiB, once per Open dialog and on Refresh |
 | Cluster status | 10 s, 2 MiB, every 30 s while its card is open |
-| Data token | 15 s, 64 KiB, TTL 300 s (the control plane's cap), renewed 60 s before expiry |
+| Data token | 15 s, 64 KiB; the lifetime is the control plane's (300 s today); renewed 60 s before `expires_at` |
 | Token after a cluster's 401 | Once a minute at most |
 
 ### Omnigraph Cloud by default
@@ -280,7 +280,7 @@ of the client, cluster sign-ins included.
 | The control plane found through `credentials status`'s `route` | Parse `~/.omnigraph/config.yaml` | Spec 003: Studio reads no operator file. The profile already names its route and organization, without a secret |
 | Omnigraph Cloud as a default control plane, besides the profiles' | Only the profiles' routes, as at first | Without the CLI, or on Windows, nobody could reach Omnigraph Cloud from Studio. One shipped address is a setting, not a server list, and the token names the organization |
 | A cluster without a CLI target opens from the control plane, and the window that has it open reopens it (amended 2026-11-10, [the amendment](reopening.md); at first it opened for the run only) | Register it as a target from Studio | Studio keeps no server list (spec 003); registering is the CLI's, and Studio shows its command. A window naming the cluster it had open is not a list |
-| Data tokens of 300 s | Longer, like a cached `cluster token` | The control plane caps every graph credential at 300 s (DEC-08-144): a token outlives the membership that issued it until it expires |
+| The request names no lifetime | Studio asks for one, such as 300 s | The lifetime is the control plane's policy (DEC-08-144, a token outlives the membership that issued it until it expires); a copy in Studio went stale once, from 3600 s to 300 s |
 | Read only, plus the data token, in the first slice | Deployments, members and cluster lifecycle | Each is a write with its own outcome rules, and the CLI already does them; reading first shows whether people want them here |
 
 ## Deferred

@@ -18,11 +18,6 @@ use crate::api::{
 /// organization at a time, so a person's other organizations are named here.
 pub const ORGANIZATION_HEADER: &str = "omnigraph-organization";
 
-/// How long a data token Studio asks for lives, in seconds: the control plane's default and cap
-/// for every graph credential (DEC-08-144), since a token outlives the membership that issued it
-/// until it expires. Studio renews by the answer's `expires_at`, never by this.
-pub const DATA_TOKEN_SECONDS: u32 = 300;
-
 /// How long a request may take and how much of its answer is read (spec 021, Limits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -199,18 +194,16 @@ impl ControlClient {
         .await
     }
 
-    /// `POST /v1/clusters/{id}/tokens`: a data token for the cluster, living
-    /// [`DATA_TOKEN_SECONDS`]. Sent once and never again here. The answer's `endpoint` must be
+    /// `POST /v1/clusters/{id}/tokens`: a data token for the cluster, living as long as the
+    /// control plane's policy decides; Studio renews by the answer's `expires_at`. Sent once and
+    /// never again here. The answer's `endpoint` must be
     /// `data_endpoint`, the cluster's as the list answered it; otherwise the token is dropped.
     pub async fn data_token(
         &self,
         cluster_id: &str,
         data_endpoint: &str,
     ) -> Result<Envelope<DataCredential>, ControlError> {
-        let body = serde_json::to_vec(&IdentityRequest {
-            version: 2,
-            ttl_seconds: Some(DATA_TOKEN_SECONDS.into()),
-        })
+        let body = serde_json::to_vec(&IdentityRequest { version: 2 })
         .map_err(|error| ControlError::Unreadable(error.to_string()))?;
         let answer: Envelope<DataCredential> = self
             .request(
@@ -568,7 +561,7 @@ mod tests {
             "https://control.example/v1/clusters/01CLUSTER/tokens"
         );
         let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
-        assert_eq!(body, json!({"version": 2, "ttl_seconds": 300}));
+        assert_eq!(body, json!({"version": 2}));
     }
 
     #[test]

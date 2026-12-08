@@ -1504,7 +1504,7 @@ mod tests {
         assert_eq!(token.lease().unwrap().holder, "user_1");
         assert_eq!(token.into_string(), "data-token");
         assert!(served.lock().unwrap().log.contains(&format!(
-            r#"data token in {OTHER} {{"version":2,"ttl_seconds":300}}"#
+            r#"data token in {OTHER} {{"version":2}}"#
         )));
 
         // A token for another endpoint than the cluster's is dropped.
