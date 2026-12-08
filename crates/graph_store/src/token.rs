@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use control_client::ControlError;
 use futures::future::BoxFuture;
 
 /// A token, kept in memory only: its `Debug` never shows it.
@@ -75,6 +76,9 @@ pub struct NoToken {
     /// (`Connection` keeps it while it lives). Otherwise the source answered that it has no
     /// token to give: none is configured, the target changed, the sign-in ended.
     pub passing: bool,
+    /// The control plane's refusal of a cluster's data token, as it came: what the page says,
+    /// and who can end it ([`ControlError::remedy`]).
+    pub refusal: Option<ControlError>,
 }
 
 impl NoToken {
@@ -83,6 +87,7 @@ impl NoToken {
         Self {
             why: why.into(),
             passing: false,
+            refusal: None,
         }
     }
 
@@ -91,6 +96,7 @@ impl NoToken {
         Self {
             why: why.into(),
             passing: true,
+            refusal: None,
         }
     }
 }

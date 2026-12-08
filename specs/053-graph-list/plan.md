@@ -578,3 +578,8 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     server was held as a control plane, so a server that was down, or a site that is not
     Omnigraph's, offered a sign-in. Rule 7 now asks the address's protected-resource metadata,
     which a control plane serves naming itself (spec 021, CP1.1).
+28. **A control plane's refusal is its own, not a guess** (2026-12-08). Every refused data token
+    showed "You don't have access" and "Ask an admin", though the cause might be the operator's
+    configuration, and a sign-in whose fresh token was refused said "Sign in needed", which
+    signed in again to the same refusal. The control plane's answer now reaches the page as it
+    came (`OpenFailure::PlaneRefused`), said and offered by its row of spec 021's Errors.

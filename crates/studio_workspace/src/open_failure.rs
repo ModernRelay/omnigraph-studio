@@ -10,6 +10,7 @@
 //! with a token pasted in; a server's with the sign-in its 401 offers, else with a token kept in
 //! Studio's keychain.
 
+use control_client::{ControlError, Remedy};
 use editor::Editor;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window};
 use graph_client::Unauthorized;
@@ -99,6 +100,13 @@ pub enum OpenFailure {
         principal: Option<String>,
         readable: Vec<String>,
     },
+    /// The cluster's control plane, holding a sign-in, refused it a data token: `refusal` as it
+    /// came, which says what it is and who can end it ([`ControlError::remedy`]). `holder`, the
+    /// signed-in person, for an access request.
+    PlaneRefused {
+        refusal: ControlError,
+        holder: Holder,
+    },
     /// The server offers a sign-in of its own (spec 016), not yet held: `says` is what the
     /// connection says of it, `waiting` while the browser is open.
     ServerSignIn { says: String, waiting: bool },
@@ -117,6 +125,18 @@ pub enum OpenFailure {
 }
 
 impl OpenFailure {
+    /// Whose access an admin would grant, and whom the server resolved them to: what an access
+    /// request names ([`access_request`]).
+    pub fn access_holder(&self) -> Option<(&Holder, Option<&str>)> {
+        match self {
+            Self::NoAccess {
+                holder, principal, ..
+            } => Some((holder, principal.as_deref())),
+            Self::PlaneRefused { holder, .. } => Some((holder, None)),
+            _ => None,
+        }
+    }
+
     /// Whether it refuses every read of the graph, so it shows in place of the tabs too.
     fn blocks_tabs(&self) -> bool {
         matches!(
@@ -124,6 +144,7 @@ impl OpenFailure {
             Self::PlaneSignedOut
                 | Self::PlaneSigningIn
                 | Self::NoAccess { .. }
+                | Self::PlaneRefused { .. }
                 | Self::ServerSignIn { .. }
                 | Self::TokenNeeded
                 | Self::TokenRefused
@@ -246,6 +267,32 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
             }
             offers.push(Offer::OpenGraph);
             page(IconName::UserCheck, title, text, offers)
+        }
+        OpenFailure::PlaneRefused { refusal, .. } => {
+            let organization = place.granter();
+            let says = refusal.says(organization);
+            let (who, offers) = match refusal.remedy() {
+                Remedy::SignIn => (String::new(), vec![Offer::SignInToPlane]),
+                Remedy::AnotherAccount => (String::new(), vec![Offer::SignInAsAnotherAccount]),
+                Remedy::OrganizationAdmin => (
+                    format!(" An admin of {organization} can grant it."),
+                    vec![Offer::CopyAccessRequest],
+                ),
+                Remedy::PlaneOperator => (
+                    format!(" Only {at}'s operator can change this."),
+                    vec![Offer::TryAgain],
+                ),
+                Remedy::TryAgain => (String::new(), vec![Offer::TryAgain]),
+                Remedy::Gone => (String::new(), Vec::new()),
+            };
+            let mut offers = offers;
+            offers.push(Offer::OpenGraph);
+            page(
+                IconName::UserCheck,
+                format!("{at} did not give Studio access to {graph}"),
+                format!("{says}.{who}"),
+                offers,
+            )
         }
         OpenFailure::ServerSignIn { says, waiting } => page(
             IconName::UserCheck,
@@ -408,7 +455,18 @@ pub fn plane_failure(connection: &Connection, refused: bool, cx: &App) -> Option
     }
     let plane = plane_of(connection, cx);
     let plane = plane.as_ref().map(|plane| plane.read(cx));
+    let refusal = connection
+        .token_unread
+        .as_ref()
+        .and_then(|no| no.refusal.clone());
     Some(match plane {
+        // The control plane refused the data token: its reason, not a guess at one.
+        Some(plane) if let Some(refusal) = refusal => OpenFailure::PlaneRefused {
+            refusal,
+            holder: Holder::Person {
+                name: plane.account_name(),
+            },
+        },
         Some(plane)
             if plane.holds_sign_in()
                 || matches!(plane.sign_in_state(), SignIn::SignedIn { .. }) =>
@@ -702,12 +760,9 @@ impl OpenFailureView {
             Offer::CopyAccessRequest => {
                 let s = session.read(cx);
                 if let Some(failure) = open_failure_of(s, cx)
-                    && let OpenFailure::NoAccess {
-                        holder, principal, ..
-                    } = &failure
+                    && let Some((holder, principal)) = failure.access_holder()
                 {
-                    let request =
-                        access_request(&s.graph_id, &place_of(s, cx), holder, principal.as_deref());
+                    let request = access_request(&s.graph_id, &place_of(s, cx), holder, principal);
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(request));
                     self.copied_for = Some(failure);
                     cx.notify();
@@ -1090,6 +1145,64 @@ mod tests {
              127.0.0.1:8443 to grant it access."
         );
         assert_eq!(token.offers, [Offer::CopyAccessRequest, Offer::OpenGraph]);
+    }
+
+    /// A data token the control plane refused shows its reason, and offers what its remedy
+    /// needs: the operator's setting is never sent to the organization's admin, and a refused
+    /// sign-in is never offered again as itself.
+    #[test]
+    fn a_control_planes_refusal_offers_what_ends_it() {
+        let refused = |refusal| OpenFailure::PlaneRefused {
+            refusal,
+            holder: Holder::Person { name: None },
+        };
+        let forbidden = |kind: &str| {
+            ControlError::Forbidden(Some(control_client::Problem {
+                r#type: kind.into(),
+                title: kind.into(),
+                status: 403,
+                detail: None,
+                details_withheld: None,
+            }))
+        };
+        let operator = page(
+            &refused(forbidden("cluster_admission_missing")),
+            "strategy",
+            &cloud(),
+        );
+        assert_eq!(
+            operator.text,
+            "The control plane's operator has not let Omnigraph Studio open its clusters. Only \
+             Omnigraph Cloud's operator can change this."
+        );
+        assert_eq!(operator.offers, [Offer::TryAgain, Offer::OpenGraph]);
+
+        let member = page(
+            &refused(forbidden("membership_required")),
+            "strategy",
+            &cloud(),
+        );
+        assert_eq!(
+            member.text,
+            "You are not a member of until-labs. An admin of until-labs can grant it."
+        );
+        assert_eq!(member.offers, [Offer::CopyAccessRequest, Offer::OpenGraph]);
+
+        let sign_in = page(
+            &refused(ControlError::SignInRefused(None)),
+            "strategy",
+            &cloud(),
+        );
+        assert_eq!(sign_in.text, "This control plane refused the sign-in.");
+        assert_eq!(
+            sign_in.offers,
+            [Offer::SignInAsAnotherAccount, Offer::OpenGraph]
+        );
+        assert!(
+            refused(ControlError::SignInRefused(None))
+                .access_holder()
+                .is_some()
+        );
     }
 
     /// The access request names the graph by id, where it is, and whom to grant, in plain text.

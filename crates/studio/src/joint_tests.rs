@@ -483,8 +483,8 @@ fn a_server_that_needs_a_token_is_asked_for_one(cx: &mut TestAppContext) {
         assert!(
             connection
                 .token_unread
-                .as_deref()
-                .is_some_and(|why| why.contains("needs a token")),
+                .as_ref()
+                .is_some_and(|no| no.why.contains("needs a token")),
             "{:?}",
             connection.token_unread
         );

@@ -9343,6 +9343,7 @@ dependencies = [
 name = "studio_workspace"
 version = "0.4.16"
 dependencies = [
+ "control_client",
  "editor",
  "futures",
  "gpui",

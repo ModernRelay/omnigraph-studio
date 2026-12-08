@@ -191,13 +191,22 @@ The lists are read when By cluster shows. Nothing is read on a timer.
 
 ### Errors
 
-| Answer | Shown |
-|---|---|
-| 401 (`unauthenticated`, an expired or refused token) | The control plane's row: "Sign in needed"; one silent refresh first |
-| 403 `scope_missing` | "Your role in <organization> does not allow this", with the problem's `detail` |
-| 404 on a cluster | "This cluster is no longer in <organization>" |
-| 503, 5xx, no answer | "Control plane unreachable · Retry"; graph reads to a cluster whose token is held go on |
-| A 2xx that is not `{data, meta}` | "The control plane answered in a form Studio does not read" |
+A refusal keeps the control plane's answer as it came (`ControlError`), from the request to the
+page that shows it: a cluster's page and the palette say what it is and offer what ends it, by
+who can (`Remedy`). The 403s Studio tells apart are rows of one table (`control_client::REFUSALS`),
+keyed by the problem's `type`; a new kind is a row.
+
+| Answer | Shown | Who ends it, and the offer |
+|---|---|---|
+| 401 (`unauthenticated`) | "Sign in needed", after one silent refresh | The person: Sign in |
+| 401 to the refreshed token | "This control plane refused the sign-in": the application or account is refused, not expired | The person: Sign in with another account |
+| 403 `membership_required` | "You are not a member of <organization>" | An admin of the organization: Copy access request |
+| 403 `cluster_admission_missing` | "The control plane's operator has not let Omnigraph Studio open its clusters" | The control plane's operator: Try again |
+| 403 `person_required` | "Only a person's sign-in can do this" | The person: Sign in with another account |
+| 403, any other `type` | "Your role in <organization> does not allow this", with the problem's `detail` | An admin of the organization: Copy access request |
+| 404 on a cluster | "This cluster is no longer in <organization>" | Nobody: Open a graph |
+| 503, 5xx, no answer | "Control plane unreachable"; graph reads to a cluster whose token is held go on | Nobody: Try again |
+| A 2xx that is not `{data, meta}`, another 4xx | "The control plane answered in a form Studio does not read", "The control plane refused this (<status>)" | The control plane's operator: Try again |
 
 ### The crate
 

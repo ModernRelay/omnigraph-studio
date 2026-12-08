@@ -105,7 +105,7 @@ async fn a_server_that_offers_no_sign_in_asks_for_a_token_and_keeps_it(cx: &mut 
     connection.read_with(cx, |connection, _| {
         assert!(connection.asks_token());
         assert_eq!(
-            connection.token_unread.as_deref(),
+            connection.token_unread.as_ref().map(|no| no.why.as_str()),
             Some(server_token::asks(SERVER).as_str())
         );
     });

@@ -108,12 +108,10 @@ impl TokenSource for ControlTokenSource {
                 && asked
                     .is_some_and(|at| now.duration_since(at).unwrap_or_default() < REFUSED_PAUSE)
             {
-                return futures::future::ready(Err(NoToken {
-                    why: "The cluster refused the control plane's token a moment ago; Studio asks \
-                          again in a minute"
-                        .into(),
-                    passing: true,
-                }))
+                return futures::future::ready(Err(NoToken::passing(
+                    "The cluster refused the control plane's token a moment ago; Studio asks \
+                     again in a minute",
+                )))
                 .boxed();
             }
             *asked = Some(now);
@@ -125,23 +123,31 @@ impl TokenSource for ControlTokenSource {
         let endpoint = self.endpoint.clone();
         async move {
             let organization = organization.as_deref();
-            let mut answer = issue(&plane, &source, organization, &cluster_id, &endpoint).await;
-            // One silent refresh of the control plane's own token (spec 021, Errors).
+            let token = access(&source).await?;
+            let mut answer = issue(&plane, token, organization, &cluster_id, &endpoint).await;
+            // One silent refresh of the control plane's own token (spec 021, Errors); a 401 to
+            // the refreshed one is the sign-in refused, not its age.
             if matches!(answer, Err(ControlError::Unauthenticated(_))) {
                 source.note_refused();
-                answer = issue(&plane, &source, organization, &cluster_id, &endpoint).await;
+                let token = access(&source).await?;
+                answer = match issue(&plane, token, organization, &cluster_id, &endpoint).await {
+                    Err(ControlError::Unauthenticated(problem)) => {
+                        Err(ControlError::SignInRefused(problem))
+                    }
+                    answer => answer,
+                };
             }
             let answer = answer.map_err(|error| NoToken {
                 why: format!("The control plane gave no data token: {error}"),
                 passing: error.is_passing(),
+                refusal: Some(error),
             })?;
             if let Some(answered) = &answer.meta.cluster_id
                 && *answered != cluster_id
             {
-                return Err(NoToken {
-                    why: "The control plane gave a data token for a different cluster".into(),
-                    passing: false,
-                });
+                return Err(NoToken::lasting(
+                    "The control plane gave a data token for a different cluster",
+                ));
             }
             // The answer names the incarnation its token is for. Another one is the cluster made
             // again under its id: not the one opened, so its token is dropped, as one for
@@ -166,10 +172,7 @@ impl TokenSource for ControlTokenSource {
 }
 
 fn no_sign_in() -> NoToken {
-    NoToken {
-        why: "Sign in to the organization's control plane to reach this cluster".into(),
-        passing: false,
-    }
+    NoToken::lasting("Sign in to the organization's control plane to reach this cluster")
 }
 
 /// What a cluster made again under its id says (the 021 amendment): its control plane's token
@@ -179,34 +182,23 @@ pub const REMADE: &str = "The control plane's token is for a newer cluster with 
                           organization's clusters";
 
 fn another_incarnation() -> NoToken {
-    NoToken {
-        why: REMADE.into(),
-        passing: false,
-    }
+    NoToken::lasting(REMADE)
+}
+
+/// The control plane's access token from its sign-in; the sign-in's own reason when it has none.
+async fn access(source: &OAuthSource) -> Result<Token, NoToken> {
+    source.token(Arc::new(AtomicBool::new(false))).await
 }
 
 /// One `POST /v1/clusters/{id}/tokens`, with the control plane's access token. Never retried
 /// here: a lost answer is asked for again only by the next read that needs a token.
 async fn issue(
     plane: &PlaneHandle,
-    source: &OAuthSource,
+    access: Token,
     organization: Option<&str>,
     cluster_id: &str,
     endpoint: &str,
 ) -> Result<Envelope<DataCredential>, ControlError> {
-    let access = source
-        .token(Arc::new(AtomicBool::new(false)))
-        .await
-        .map_err(|no| {
-            if no.passing {
-                ControlError::Unavailable {
-                    status: None,
-                    why: no.why,
-                }
-            } else {
-                ControlError::Unauthenticated(None)
-            }
-        })?;
     let mut client = ControlClient::new(plane.http.clone(), &plane.route, access.into_string())?;
     if let Some(organization) = organization {
         client = client.in_organization(organization);
@@ -218,9 +210,8 @@ async fn issue(
 fn leased(credential: DataCredential) -> Result<Token, NoToken> {
     let expires_at = chrono::DateTime::parse_from_rfc3339(&credential.expires_at)
         .map(SystemTime::from)
-        .map_err(|_| NoToken {
-            why: "The control plane gave a data token that does not say when it ends".into(),
-            passing: false,
+        .map_err(|_| {
+            NoToken::lasting("The control plane gave a data token that does not say when it ends")
         })?;
     let now = SystemTime::now();
     let lives = expires_at.duration_since(now).unwrap_or_default();

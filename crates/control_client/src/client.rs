@@ -43,9 +43,13 @@ impl Limits {
 pub enum ControlError {
     /// The route is not one Studio sends a token to.
     Route(String),
-    /// 401: the token is expired or refused; a sign-in is needed.
+    /// 401: the sign-in's token is expired; a sign-in is needed.
     Unauthenticated(Option<Problem>),
-    /// 403: the person's role does not allow this (`scope_missing`, …).
+    /// 401 to a token refreshed for this request: the control plane refuses the sign-in itself
+    /// (an application it does not accept, an account it admits to nothing), not its age. Signing
+    /// in again as the same account ends the same way.
+    SignInRefused(Option<Problem>),
+    /// 403: refused for a reason its `type` names ([`REFUSALS`]).
     Forbidden(Option<Problem>),
     /// 404: the cluster is not in the organization (any more).
     NotFound(Option<Problem>),
@@ -65,15 +69,81 @@ pub enum ControlError {
     EndpointMismatch { expected: String, answered: String },
 }
 
+/// Who can end a refusal, and so what Studio offers beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    /// The person, by signing in.
+    SignIn,
+    /// The person, by signing in as another account.
+    AnotherAccount,
+    /// An admin of the organization, by granting the person what is missing.
+    OrganizationAdmin,
+    /// The control plane's operator, by its configuration: nobody in the organization can.
+    PlaneOperator,
+    /// Nobody: it may pass, and asking again is all there is.
+    TryAgain,
+    /// Nobody: what was asked for is gone.
+    Gone,
+}
+
+/// The 403s Studio tells apart, by the `type` the control plane gives each: what it says, with
+/// `{organization}` for the organization's name, and who can end it. A `type` not here is a
+/// role's missing permission, said with the control plane's detail.
+pub const REFUSALS: &[(&str, &str, Remedy)] = &[
+    (
+        "membership_required",
+        "You are not a member of {organization}",
+        Remedy::OrganizationAdmin,
+    ),
+    (
+        "cluster_admission_missing",
+        "The control plane's operator has not let Omnigraph Studio open its clusters",
+        Remedy::PlaneOperator,
+    ),
+    (
+        "person_required",
+        "Only a person's sign-in can do this",
+        Remedy::AnotherAccount,
+    ),
+];
+
 impl ControlError {
     /// Asked again later, it may go on.
     pub fn is_passing(&self) -> bool {
         matches!(self, Self::Unavailable { .. })
     }
-}
 
-impl std::fmt::Display for ControlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    /// The 403's row of [`REFUSALS`], when it has one.
+    fn refusal(&self) -> Option<&'static (&'static str, &'static str, Remedy)> {
+        let Self::Forbidden(Some(problem)) = self else {
+            return None;
+        };
+        REFUSALS.iter().find(|(kind, ..)| *kind == problem.r#type)
+    }
+
+    /// Who can end it.
+    pub fn remedy(&self) -> Remedy {
+        if let Some((_, _, remedy)) = self.refusal() {
+            return *remedy;
+        }
+        match self {
+            Self::Unauthenticated(_) => Remedy::SignIn,
+            Self::SignInRefused(_) => Remedy::AnotherAccount,
+            Self::Forbidden(_) => Remedy::OrganizationAdmin,
+            Self::NotFound(_) => Remedy::Gone,
+            Self::Unavailable { .. } => Remedy::TryAgain,
+            Self::Route(_)
+            | Self::Refused { .. }
+            | Self::Unreadable(_)
+            | Self::EndpointMismatch { .. } => Remedy::PlaneOperator,
+        }
+    }
+
+    /// What it says, in `organization`'s words.
+    pub fn says(&self, organization: &str) -> String {
+        if let Some((_, says, _)) = self.refusal() {
+            return says.replace("{organization}", organization);
+        }
         let detail = |problem: &Option<Problem>| {
             problem
                 .as_ref()
@@ -82,24 +152,43 @@ impl std::fmt::Display for ControlError {
                 .unwrap_or_default()
         };
         match self {
-            Self::Route(why) => write!(f, "Studio does not send a sign-in to this control plane: {why}"),
-            Self::Unauthenticated(_) => f.write_str("Sign in needed"),
+            Self::Route(why) => {
+                format!("Studio does not send a sign-in to this control plane: {why}")
+            }
+            Self::Unauthenticated(_) => "Sign in needed".to_owned(),
+            Self::SignInRefused(problem) => {
+                format!("This control plane refused the sign-in{}", detail(problem))
+            }
             Self::Forbidden(problem) => {
-                write!(f, "Your role in this organization does not allow this{}", detail(problem))
+                format!(
+                    "Your role in {organization} does not allow this{}",
+                    detail(problem)
+                )
             }
-            Self::NotFound(_) => f.write_str("This cluster is no longer in the organization"),
+            Self::NotFound(_) => format!("This cluster is no longer in {organization}"),
             Self::Refused { status, problem } => match problem {
-                Some(problem) => write!(f, "The control plane refused this ({status}): {}", shown(&problem.title)),
-                None => write!(f, "The control plane refused this ({status})"),
+                Some(problem) => {
+                    format!(
+                        "The control plane refused this ({status}): {}",
+                        shown(&problem.title)
+                    )
+                }
+                None => format!("The control plane refused this ({status})"),
             },
-            Self::Unavailable { .. } => f.write_str("Control plane unreachable"),
+            Self::Unavailable { .. } => "Control plane unreachable".to_owned(),
             Self::Unreadable(_) => {
-                f.write_str("The control plane answered in a form Studio does not read")
+                "The control plane answered in a form Studio does not read".to_owned()
             }
-            Self::EndpointMismatch { .. } => f.write_str(
-                "The control plane gave a token for another address than the cluster's; Studio dropped it",
-            ),
+            Self::EndpointMismatch { .. } => "The control plane gave a token for another address \
+                                              than the cluster's; Studio dropped it"
+                .to_owned(),
         }
+    }
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.says("this organization"))
     }
 }
 
@@ -605,6 +694,71 @@ mod tests {
             error.to_string(),
             "Your role in this organization does not allow this: needs cluster_read"
         );
+    }
+
+    /// Each refusal says what it is and who can end it: only a role's missing permission is
+    /// the organization's admin's, a refused sign-in is never offered the same sign-in again, and
+    /// the operator's configuration is never sent to the organization.
+    #[test]
+    fn a_refusal_names_who_can_end_it() {
+        let forbidden = |kind: &str| {
+            ControlError::Forbidden(Some(Problem {
+                r#type: kind.into(),
+                title: kind.into(),
+                status: 403,
+                detail: None,
+                details_withheld: None,
+            }))
+        };
+        let cases = [
+            (
+                forbidden("scope_missing"),
+                Remedy::OrganizationAdmin,
+                "Your role in Acme does not allow this",
+            ),
+            (
+                forbidden("membership_required"),
+                Remedy::OrganizationAdmin,
+                "You are not a member of Acme",
+            ),
+            (
+                forbidden("cluster_admission_missing"),
+                Remedy::PlaneOperator,
+                "The control plane's operator has not let Omnigraph Studio open its clusters",
+            ),
+            (
+                forbidden("person_required"),
+                Remedy::AnotherAccount,
+                "Only a person's sign-in can do this",
+            ),
+            (
+                ControlError::Unauthenticated(None),
+                Remedy::SignIn,
+                "Sign in needed",
+            ),
+            (
+                ControlError::SignInRefused(None),
+                Remedy::AnotherAccount,
+                "This control plane refused the sign-in",
+            ),
+            (
+                ControlError::Unavailable {
+                    status: Some(503),
+                    why: "x".into(),
+                },
+                Remedy::TryAgain,
+                "Control plane unreachable",
+            ),
+            (
+                ControlError::NotFound(None),
+                Remedy::Gone,
+                "This cluster is no longer in Acme",
+            ),
+        ];
+        for (error, remedy, says) in cases {
+            assert_eq!(error.remedy(), remedy, "{error:?}");
+            assert_eq!(error.says("Acme"), says, "{error:?}");
+        }
     }
 
     #[test]

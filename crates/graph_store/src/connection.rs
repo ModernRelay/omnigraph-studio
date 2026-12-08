@@ -217,9 +217,10 @@ pub struct Connection {
     /// it. `None` until one answers, and after one fails.
     pub latency: Option<Duration>,
     pub graphs: GraphListing,
-    /// Why the token source gave no token (the Omnigraph CLI's reason, or why a sign-in's service
-    /// did not answer): Studio then sends the server nothing. `None` once a token is set.
-    pub token_unread: Option<String>,
+    /// Why the token source gave no token ([`NoToken::why`]), and the control plane's refusal
+    /// when it refused one ([`NoToken::refusal`]): Studio then sends the server nothing. `None`
+    /// once a token is set.
+    pub token_unread: Option<NoToken>,
     /// The source could not answer the last ask ([`NoToken::passing`]) and no token is held:
     /// [`Self::token_unread`] says why, a sign-in stands, and the next health check connects
     /// again, which asks again.
@@ -1082,7 +1083,7 @@ impl Connection {
         self.token_unanswered = no.passing;
         if no.passing {
             self.note_signed_in();
-            self.token_unread = Some(no.why);
+            self.token_unread = Some(no);
         } else if let Some(source) = self.oauth.take() {
             self.replace_source(None);
             self.token_unread = None;
@@ -1104,7 +1105,7 @@ impl Connection {
                 }
             }
         } else {
-            self.token_unread = Some(no.why);
+            self.token_unread = Some(no);
         }
         if connecting || self.state != ConnectionState::Idle {
             self._connect = None;

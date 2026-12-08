@@ -860,7 +860,8 @@ impl ControlPlane {
     }
 }
 
-/// One request with the sign-in's access token, and one silent refresh after a 401.
+/// One request with the sign-in's access token, and one silent refresh after a 401. A 401 to
+/// the refreshed token is the sign-in refused ([`ControlError::SignInRefused`]), not its age.
 async fn with_access<T, F, Fut>(
     http: &Arc<dyn HttpClient>,
     route: &str,
@@ -896,6 +897,9 @@ where
             Err(ControlError::Unauthenticated(_)) if !refreshed => {
                 refreshed = true;
                 source.note_refused();
+            }
+            Err(ControlError::Unauthenticated(problem)) => {
+                return Err(ControlError::SignInRefused(problem));
             }
             answer => return answer,
         }
@@ -1022,6 +1026,11 @@ mod tests {
         resource: String,
         /// The control plane predates `GET /v1/organizations`.
         no_organizations: bool,
+        /// The API refuses every token of the sign-in, however fresh (an application it does not
+        /// accept).
+        refuses_sign_in: bool,
+        /// The `type` of the 403 a data token request is refused with.
+        token_refusal: Option<&'static str>,
         requests: Vec<String>,
         log: Vec<String>,
     }
@@ -1127,6 +1136,18 @@ mod tests {
                 }
             }
             _ if !signed => (401, refused),
+            (_, u) if served.refuses_sign_in && u.starts_with(&format!("{ROUTE}/v1/")) => {
+                served.log.push(format!("refused {u}"));
+                (401, refused)
+            }
+            ("POST", u)
+                if served.token_refusal.is_some()
+                    && u.starts_with(&format!("{ROUTE}/v1/clusters/"))
+                    && u.ends_with("/tokens") =>
+            {
+                let kind = served.token_refusal.unwrap_or_default();
+                (403, json!({"type": kind, "title": kind, "status": 403}))
+            }
             ("GET", u) if u == format!("{ROUTE}/v1/organizations") && served.no_organizations => (
                 404,
                 json!({"type": "not_found", "title": "Not Found", "status": 404}),
@@ -1504,6 +1525,62 @@ mod tests {
                     .is_some_and(|why| why.ends_with("ended. Sign in again."))
             );
         });
+    }
+
+    /// A sign-in whose fresh token the control plane still refuses is a refusal, not an expiry:
+    /// the plane keeps the sign-in and says it was refused, rather than offering the same
+    /// sign-in, which would end the same way. One silent refresh, never a loop.
+    #[gpui::test]
+    fn a_sign_in_the_control_plane_refuses_is_said_to_be_refused(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let served = Arc::new(Mutex::new(Served::default()));
+        let (plane, _) = kept(&served, cx);
+        served.lock().unwrap().refuses_sign_in = true;
+        plane.update(cx, |p, cx| p.read_clusters(cx));
+        until(cx, "the list to fail", |cx| {
+            plane.read_with(cx, |p, _| {
+                matches!(p.organizations(), Some(Organizations::Failed(_)))
+            })
+        });
+        plane.read_with(cx, |p, _| {
+            let Some(Organizations::Failed(error)) = p.organizations() else {
+                unreachable!()
+            };
+            assert!(matches!(error, ControlError::SignInRefused(_)), "{error:?}");
+            assert_eq!(error.remedy(), control_client::Remedy::AnotherAccount);
+            assert!(p.holds_sign_in());
+        });
+        // Asked once, and once more with the refreshed token: then it stops.
+        let served = served.lock().unwrap();
+        let asked = served
+            .log
+            .iter()
+            .filter(|line| line.starts_with("refused"))
+            .count();
+        assert_eq!(asked, 2, "{:?}", served.log);
+    }
+
+    /// The control plane's refusal of a data token reaches the connection as it came, with who
+    /// can end it: an operator's setting is not said to be the organization's admin's.
+    #[gpui::test]
+    fn a_refused_data_token_keeps_the_control_planes_reason(cx: &mut TestAppContext) {
+        use crate::control_token::ControlTokenSource;
+        cx.executor().allow_parking();
+        let served = Arc::new(Mutex::new(Served::default()));
+        let (plane, _) = kept(&served, cx);
+        served.lock().unwrap().token_refusal = Some("cluster_admission_missing");
+        let handle = plane.read_with(cx, |p, _| p.handle()).unwrap();
+        let source = ControlTokenSource::of_plane(
+            ORG.into(),
+            handle,
+            "01C".into(),
+            "01I".into(),
+            "https://acme.graphs.test".into(),
+        );
+        let refused = smol::block_on(source.token(Arc::default())).unwrap_err();
+        let refusal = refused.refusal.expect("the control plane's refusal");
+        assert_eq!(refusal.remedy(), control_client::Remedy::PlaneOperator);
+        assert!(!refused.passing);
     }
 
     /// A cluster in another organization than the consent's gets its data token there: the

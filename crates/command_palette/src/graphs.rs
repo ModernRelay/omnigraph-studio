@@ -54,7 +54,7 @@ impl Need {
                     | OpenFailure::ServerSignIn { waiting: false, .. } => "Sign in",
                     OpenFailure::PlaneSigningIn
                     | OpenFailure::ServerSignIn { waiting: true, .. } => "Signing in",
-                    OpenFailure::NoAccess { .. } => "No access",
+                    OpenFailure::NoAccess { .. } | OpenFailure::PlaneRefused { .. } => "No access",
                     OpenFailure::TokenNeeded => "Needs a token",
                     OpenFailure::TokenRefused => "Token refused",
                     OpenFailure::TokenNotReceived => "Token not received",
@@ -1458,15 +1458,13 @@ impl CommandPalette {
                 }
             }
             Offer::CopyAccessRequest => {
-                if let Some(OpenFailure::NoAccess {
-                    holder, principal, ..
-                }) = failure
+                if let Some((holder, principal)) =
+                    failure.as_ref().and_then(OpenFailure::access_holder)
                 {
                     let graph = address
                         .as_ref()
                         .map_or_else(|| place_words(&place), |address| address.graph.clone());
-                    let request =
-                        open_failure::access_request(&graph, &place, &holder, principal.as_deref());
+                    let request = open_failure::access_request(&graph, &place, holder, principal);
                     cx.write_to_clipboard(ClipboardItem::new_string(request));
                     if let Some(state) = self.graphs.as_mut() {
                         state.said = Some(("Copied the access request.".into(), false));
