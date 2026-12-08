@@ -223,6 +223,8 @@ struct Base {
     cursor_style: CursorStyle,
     visible_on_hover: Option<SharedString>,
     aria_label: Option<SharedString>,
+    /// More than the name, read after it: what a short label leaves to the text around it.
+    aria_description: Option<SharedString>,
 }
 
 impl Base {
@@ -242,6 +244,7 @@ impl Base {
             cursor_style: CursorStyle::PointingHand,
             visible_on_hover: None,
             aria_label: None,
+            aria_description: None,
         }
     }
 
@@ -254,6 +257,9 @@ impl Base {
             .id(self.id)
             .role(Role::Button)
             .when_some(self.aria_label, |this, label| this.aria_label(label))
+            .when_some(self.aria_description, |this, description| {
+                this.aria_description(description)
+            })
             .flex()
             .flex_none()
             .items_center()
@@ -404,6 +410,13 @@ impl Button {
     /// names it. A button with no start icon keeps its label, which is all it has.
     pub fn label_hidden(mut self, hidden: bool) -> Self {
         self.label_hidden = hidden;
+        self
+    }
+
+    /// What a screen reader says after the label: the whole of what a short label leaves to
+    /// the text beside it (WCAG 1.3.1), such as what else a merge undoes.
+    pub fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.base.aria_description = Some(description.into());
         self
     }
 }
@@ -567,8 +580,8 @@ pub struct IconButton {
     icon_size: Option<IconSize>,
     icon_color: Option<Color>,
     selected_icon: Option<IconName>,
-    /// The dot's colour, and what it means said to a screen reader.
-    indicator: Option<(Color, SharedString)>,
+    /// The dot's colour; what it means is the button's accessible description.
+    indicator: Option<Color>,
     indicator_border_color: Option<Hsla>,
 }
 
@@ -601,7 +614,8 @@ impl IconButton {
     /// as the button's accessible description, so a screen reader hears what the dot shows
     /// (WCAG 1.1.1); the tooltip should say it too.
     pub fn indicator(mut self, color: Color, description: impl Into<SharedString>) -> Self {
-        self.indicator = Some((color, description.into()));
+        self.indicator = Some(color);
+        self.base.aria_description = Some(description.into());
         self
     }
 
@@ -729,8 +743,7 @@ impl RenderOnce for IconButton {
         let icon_size = self
             .icon_size
             .unwrap_or_else(|| icon_button_icon_size(self.base.size));
-        let (dot, description) = self.indicator.unzip();
-        let indicator = dot.map(|dot| {
+        let indicator = self.indicator.map(|dot| {
             let id = self.base.id.clone();
             div()
                 .debug_selector(move || format!("{id}-indicator"))
@@ -748,9 +761,6 @@ impl RenderOnce for IconButton {
         self.base
             .frame(paint, cx)
             .when_some(side, |this, side| this.w(px(side)))
-            .when_some(description, |this, description| {
-                this.aria_description(description)
-            })
             .child(
                 div()
                     .relative()
