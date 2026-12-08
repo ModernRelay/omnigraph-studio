@@ -4964,14 +4964,11 @@ pub(crate) mod tests {
                 ("Take the rejection back".into(), true)
             );
             assert_eq!(
-                view.plan().unwrap().label("main"),
-                "Merge 1 · undo 1 rejected"
+                view.plan().unwrap().description("main"),
+                "Merge 1 change into main and undo 1 rejected"
             );
             view.run(Command::Reject(Level::Entity(1)), cx);
-            assert_eq!(
-                view.plan().unwrap().label("main"),
-                "Merge into main · 2 changes"
-            );
+            assert_eq!(view.plan().unwrap().label("main"), "Merge 2 changes");
             // The type: every one of it, and its fold.
             assert_eq!(
                 labels(view.type_menu(0)),
@@ -4998,7 +4995,7 @@ pub(crate) mod tests {
                 ]
             );
             view.run(view.branch_menu()[0].command.clone(), cx);
-            assert_eq!(view.plan(), Some(Plan::Delete));
+            assert!(matches!(view.plan(), Some(Plan::Delete(_))));
             assert_eq!(view.branch_menu()[0].label, "Take back every rejection");
             view.run(view.branch_menu()[0].command.clone(), cx);
             view.run(Command::Look(Level::Branch, false), cx);
@@ -5192,8 +5189,8 @@ pub(crate) mod tests {
             view.reject(&rejected, cx);
             // p3 is not looked at: it lands all the same.
             assert_eq!(
-                view.plan().unwrap().label("main"),
-                "Merge 1 · undo 2 rejected"
+                view.plan().unwrap().description("main"),
+                "Merge 1 change into main and undo 2 rejected"
             );
             assert_eq!(view.finish_blocked(cx), None);
             view.finish(cx);
@@ -5343,7 +5340,7 @@ pub(crate) mod tests {
             view.read_with(cx, |view, _| view.selected_group_ix())
         };
         // Nothing done merges everything; p1, which the review opens on, is looked at.
-        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(label(cx), "Merge 2 changes");
         assert_eq!(selected(cx), Some(0));
         assert_eq!(looked(cx), 1);
         // Opened, a change is looked at: J opens p2, K p1 again.
@@ -5354,23 +5351,36 @@ pub(crate) mod tests {
         // U marks p1 not looked at; nothing else moves.
         cx.simulate_keystrokes("u");
         assert_eq!(looked(cx), 1);
-        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(label(cx), "Merge 2 changes");
         // X rejects p1, and again takes it back: a rejection is a look while it stands.
         cx.simulate_keystrokes("x");
-        assert_eq!(label(cx), "Merge 1 · undo 1 rejected");
+        assert_eq!(label(cx), "Merge 1 change");
+        assert_eq!(
+            plan(cx).unwrap().description("main"),
+            "Merge 1 change into main and undo 1 rejected"
+        );
+        // The label leaves the rejection to the progress beside it.
+        assert_eq!(
+            view.read_with(cx, |view, _| view.progress(view.plan().unwrap())),
+            "2 of 2 looked at · 1 rejected"
+        );
         assert_eq!(looked(cx), 2);
         cx.simulate_keystrokes("x");
-        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(label(cx), "Merge 2 changes");
         assert_eq!(looked(cx), 1);
         // ⇧X the type, ⌥X the branch, each a toggle.
         cx.simulate_keystrokes("shift-x");
-        assert_eq!(plan(cx), Some(Plan::Delete));
+        assert!(matches!(plan(cx), Some(Plan::Delete(_))));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.progress(view.plan().unwrap())),
+            "2 of 2 looked at · 2 rejected"
+        );
         cx.simulate_keystrokes("shift-x");
-        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(label(cx), "Merge 2 changes");
         cx.simulate_keystrokes("alt-x");
-        assert_eq!(plan(cx), Some(Plan::Delete));
+        assert!(matches!(plan(cx), Some(Plan::Delete(_))));
         cx.simulate_keystrokes("alt-x");
-        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(label(cx), "Merge 2 changes");
         // N goes to the change not looked at, p1, round from p1 itself, and opens it.
         cx.simulate_keystrokes("j n");
         assert_eq!(selected(cx), Some(0));
@@ -5590,8 +5600,8 @@ pub(crate) mod tests {
                 assert_eq!(finishing.steps[1].state, finish::StepState::Waiting);
                 assert!(matches!(view.merge, MergeState::Idle));
                 assert_eq!(
-                    view.plan().unwrap().label("main"),
-                    "Merge 2 · undo 1 rejected",
+                    view.plan().unwrap().description("main"),
+                    "Merge 2 changes into main and undo 1 rejected",
                     "the draft stays"
                 );
                 assert_eq!(view.fixes_running, 0);
@@ -5726,7 +5736,10 @@ pub(crate) mod tests {
             view.update(cx, |view, cx| {
                 let all = view.data.as_ref().unwrap().leaves.all();
                 view.reject(&all, cx);
-                assert_eq!(view.plan(), Some(crate::decisions::Finish::Delete));
+                assert!(matches!(
+                    view.plan(),
+                    Some(crate::decisions::Finish::Delete(_))
+                ));
                 view.finish(cx);
                 assert!(view.finishing.is_some(), "{:?}", view.finish_blocked(cx));
                 now_moved.store(moved, std::sync::atomic::Ordering::SeqCst);

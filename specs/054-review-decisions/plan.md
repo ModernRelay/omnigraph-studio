@@ -160,7 +160,7 @@ rows into one line, "updatedAt changed with the edit", which opens them.
 │                              │ RELATIONSHIPS                                               │
 │                              │ ● from       → Maya Central verification   Artifact  new    │
 ├──────────────────────────────┴─────────────────────────────────────────────────────────────┤
-│ ▬▬▬░░░  5 of 9 looked at  [Next unseen N]   ☑ Delete the branch after merging  [Merge 7 · undo 2 rejected  ⌘↵] │
+│ ▬▬▬░░░  5 of 9 looked at · 2 rejected  [Next unseen N]   ☑ Delete the branch after merging  [Merge 7 changes  ⌘↵] │
 └────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -229,20 +229,28 @@ on its row, a kind's glyph only where its type mixes kinds.
   - A conflict says what each side did in a line under its header: "Changed on main too since
     the fork. Reject keeps main's version." (`conflicts::conflict_wording`).
 - **Footer**: a bar of the leaves looked at (muted) and rejected (red) over all leaves, "5 of 9
-  looked at", and
-  when conflicts keep the target's version "· 2 conflicts keep main's version"; Next unseen (N)
+  looked at", then while changes are undone "· 3 rejected" (rejected, or following a rejection),
+  and when conflicts keep the target's version "· 2 conflicts keep main's version"; Next unseen (N)
   while a leaf is unseen; what the dry run says ("Merges cleanly into main"); "Delete the branch
   after merging" (spec 008) while a merge is what Finish does; and **one action**, ⌘↵, its label
-  saying what will happen (`decisions::Finish::label`):
+  naming the act and what goes into the target, nothing more (`decisions::Finish::label`). What
+  is undone and what keeps the target's version the progress beside it says, and the summary
+  again before anything is written; the label does not repeat them. The button's accessible
+  description is the whole sentence (`decisions::Finish::description`), since a screen reader
+  reaches the button without the progress:
 
-  | Fates | Label |
-  |---|---|
-  | nothing undone | Merge into main · 21 changes |
-  | some rejected | Merge 18 · undo 3 rejected |
-  | a conflict not rejected | Merge 18 · keep main's version of 2 conflicts |
-  | both | Merge 16 · undo 3 rejected · keep main's version of 2 conflicts |
-  | nothing lands | Delete branch |
-  | no change at all (commits that cancel out) | Merge into main |
+  | Fates | Progress | Label | Accessible description |
+  |---|---|---|---|
+  | nothing undone | 5 of 21 looked at | Merge 21 changes | Merge 21 changes into main |
+  | one lands | 4 of 4 looked at · 3 rejected | Merge 1 change | Merge 1 change into main and undo 3 rejected |
+  | some rejected | 5 of 21 looked at · 3 rejected | Merge 18 changes | Merge 18 changes into main and undo 3 rejected |
+  | a conflict not rejected | 5 of 21 looked at · 2 conflicts keep main's version | Merge 18 changes | Merge 18 changes into main and keep main's version of 2 conflicts |
+  | both | 5 of 21 looked at · 3 rejected · 2 conflicts keep main's version | Merge 16 changes | Merge 16 changes into main, undo 3 rejected, and keep main's version of 2 conflicts |
+  | nothing lands | 21 of 21 looked at · 21 rejected | Delete branch | Delete the branch; nothing goes into main |
+  | no change at all (commits that cancel out) | 0 of 0 looked at | Merge into main | Merge into main; it changes nothing |
+
+  Until 2026-12-08 the label also said what was undone and kept ("Merge 4 · undo 14 rejected ·
+  keep main's version of 2 conflicts"), which repeated the progress beside it and the summary.
 
   Nothing is to be decided first: there is no "Decide N more" or "Resolve N conflicts" state.
   The action is disabled, saying why, when the review decides nothing (below), whenever spec
@@ -495,6 +503,7 @@ Engine changes ([spec 012](../012-omnigraph-engine-changes/plan.md),
 | 2026-12-08 | Round 4: a key that looks at a change draws the outline no more often than one that does not | `review` `a_key_that_looks_at_a_change_draws_the_outline_once` (`docs/drawing.md`) | Pass: the digest follows the look in place, none worked out again |
 | 2026-12-08 | Round 4 keeps the big-branch numbers | `big-50k` (77,983 changes as the footer counts them), the round-3 build (79550b0) and this one, each twice on the same box, the scenario with J twice added; `big_branch_instrument`, `big_outline_instrument` | Whole-branch reject (second press) 14–16 ms (26–31 ms with round 3's on the same box); Mark all looked at 9–13 ms (Accept all 26–30 ms); a type 0.4–0.5 ms (26–27 ms); Finish 7–15 ms (21–22 ms); J 10–15 ms (12–18 ms); scroll frame median 6.4 ms (6.7–7.8 ms); memory after open 556–558 MB (556–558 MB); open's combined work 297–351 ms (352–430 ms). In process at 50k: reject all 2.5 ms (8.6), look at all 1.4 ms, a fold over 50,002 open rows 6–7 ms (10). One probe of each of the draft's two sets a leaf, hashed with Fx |
 | 2026-12-08 | Round 4 frames | `crates/studio/examples/snapshot.rs` against `script/dev-server` (Omnigraph `0.17.1`): `review-uniform` (4 Companies changed, 3 Persons added), `review-demo` (mixed types, two conflicts; Lamport Group and Theo Brandt rejected, a conflict row hovered), the header's ⋯ menu, a type's and an entity's context menu; the same with the round-3 build | As the Outline section says |
+| 2026-12-08 | The footer's action names only the act and what goes in; the progress beside it says what is rejected and what keeps main's version, and the accessible description all of it | `review` `decisions::tests::an_undecided_change_is_merged`, `a_conflict_keeps_the_targets_version_whatever_was_looked_at_before`, `a_label_groups_its_counts`, `a_label_names_only_what_goes_in`; `the_keys_look_and_reject_at_each_level` (the progress with one and with every change rejected). Offscreen snapshots (`crates/studio/examples/snapshot.rs`, 1440×900) against `script/dev-server` (Omnigraph `0.16.0`): `review-clean` (3 Companies moved city, 4 Persons retitled, 2 added) and `review-conflicts` (the same, with main retitling person-000002 and moving company-00004 after the fork), before and after | Pass: "Merge 9 changes" with nothing decided; "2 of 9 looked at · 2 rejected" beside "Merge 7 changes"; "4 of 9 looked at · 1 rejected · 2 conflicts keep main's version" beside "Merge 6 changes"; "9 of 9 looked at · 9 rejected" beside "Delete branch" |
 
 ## Corrections
 
