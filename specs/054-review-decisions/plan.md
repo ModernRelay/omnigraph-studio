@@ -256,19 +256,23 @@ rows into one line, "updatedAt changed with the edit", which opens them.
 - **Accept** writes nothing: an accepted change is on the branch and the merge takes it, as it
   takes an unseen one.
 - **Reject** is an **undo on the branch before the merge**: the undone leaves are put back to
-  their merge-base image on the branch, in at most two commits bound to the reviewed head, and
-  the merge that follows takes the rest. Because the merge compares rows to the merge base, an
+  their merge-base image on the branch, in a chain of commits the first of which is bound to the
+  reviewed head (Big branches), and the merge that follows takes the rest. Because the merge compares rows to the merge base, an
   undone entity merges as the target holds it, including whatever the target changed meanwhile.
   `graph_store::fixes::undo_queries(schema, folded, rejected)` makes the writes:
-  - **Deletes**, one mutation: each undone added node (`delete_nodes`, its relationships with
-    it) and each undone added relationship (`delete_edges`).
-  - **Restores**, one mutation after it: each undone removed node inserted again with its
-    merge-base values; each undone removed or changed keyed relationship inserted again with its
+  - **Deletes** first: each undone added relationship (`delete_edges`), then each undone added
+    node (`delete_nodes`, its relationships with it), by type in chunks of ids.
+  - **Restores** after them: each undone removed node inserted again with its merge-base
+    values; each undone removed or changed keyed relationship inserted again with its
     merge-base ends and values, an upsert by its derived id with no delete before it (Omnigraph
     `docs/user/mutations/index.md`, "Inserting a node or edge with `@key` is an upsert"); and
-    every undone property set back, one `update` per node bound to every value the review read
-    (`update_rows`), with the node's bookkeeping properties too when every leaf of the node is
-    undone.
+    each changed node set back: of a keyed type whose properties are all plain values, by an
+    upsert of its whole row (its branch values with the undone properties at their merge-base
+    values, and its bookkeeping properties too when every leaf of the node is undone); otherwise
+    by one `update` bound to every value the review read (`update_rows`).
+  - Each kind is packed into as few writes as fit the server's bounds
+    (`graph_store::WriteBounds::SERVER`, Big branches); a small undo is two writes, deletes then
+    restores, as before.
   - What cannot be put back as the merge base held it is refused before anything is written, never
     skipped: a removed node, or a removed or changed relationship, without a key (it would come
     back under a new id, and the merge matches rows by id, so it would be another entity); a
@@ -277,8 +281,9 @@ rows into one line, "updatedAt changed with the edit", which opens them.
     not land cannot be undone on feature: … Let it land, or reject everything to delete the
     branch."
   - Each is a fix in spec 008's queue: sent once, bound by `/mutate/if-graph-commit` to the
-    reviewed head and then to the commit the one before it left; the restores are sent only once
-    the deletes land. A write that affects fewer entities than it names (a value changed since)
+    reviewed head and then to the commit the one before it left; each write is sent only once the
+    one before it landed. A failure part way says how many landed: "12 of 39 commits of the undo
+    landed first. …"; the review takes no decision until it is read again. A write that affects fewer entities than it names (a value changed since)
     stops the run: "Not everything was undone: the branch changed since it was read. Refresh."
 - **Merge** then runs as spec 008's Merge does, checking the branch head is the commit the undo
   left, with `delete_branch` as checked.
@@ -333,6 +338,35 @@ entity.
   above it, a search, a regroup or a decision leaves the same row at the top; a row that is gone
   gives its place to the nearest one before it still there.
 
+### Big branches
+
+A review holds up to 50,000 changes (`graph_store::REVIEW_CHANGE_CAP`; 20,000 before
+2026-12-08). Measured on the dense graph with branches of wide updates, added nodes and
+relationships, removed nodes and conflicts (Validation log, 2026-12-08), the rules are:
+
+- **Per-frame and per-key work is bounded by what is on screen.** What the draft comes to (each
+  leaf's fate, what a conflict blocks, the plan, the branch's mark) is the `Digest`, worked out
+  when the draft, the conflicts or the changes change, never in a frame. A type's mark is worked
+  out when its row is drawn and kept until the next decision.
+- **Opening does its sorting off the main thread.** The outline's index of types and their
+  entities (`outline::index`) is made with the groups in the background; the main thread lays
+  the outline out once, with large types already folded.
+- **A decision is linear in the leaves it touches.** What a conflict blocks is one reach over
+  `rejects`; a leaf's key is a hash (`LeafKey = u64`), not a copy of its names.
+- **The reader's place is kept by hashed row identity**, so a fold or regroup copies no names
+  (`RowKey::id`).
+- **The undo fits the server.** Omnigraph `0.17.1` takes a body of at most 1 MiB, a query whose
+  expression is at most 256 levels deep (about 254 `and`, `or` and `not`), at most 8,192
+  entities of one type for a keyed insert, and each `update` statement scans its type, so many
+  statements in one write slow it more than linearly. `WriteBounds::SERVER` keeps each write to
+  768 KiB, 200 operators, 4,000 entities of a type and 250 statements; a changed node goes back
+  by a whole-row upsert when it can, which needs no `where` per row. The writes are a chain:
+  the first bound to the reviewed head, each other to the commit the one before left, so another
+  writer cannot come between them. The undo is no longer at most two commits; E25 alone would not
+  make it one.
+- **Undo (Data) stays at 20,000** (`graph_store::UNDO_CAP`): it puts a whole commit back in one
+  write, which the bounds above do not split.
+
 ### Keys
 
 | Key | Action | Does |
@@ -356,7 +390,7 @@ Removed: `AcceptAndNext` (⌘Y), `RevertAndNext` (⌥⌘Z), `SwitchLayout` (⇧�
 | Decision | Rejected alternatives | Why |
 |---|---|---|
 | Reject writes an undo on the branch, then merges | (a) A merge that leaves changes out; (b) merge everything, then revert on the target; (c) replay the accepted changes on a new branch from the target and merge that; (d) undo on a scratch branch forked from the reviewed head, leaving the author's branch alone | (a) the engine has none (E64). (b) writes the rejected changes into the target's history, for every reader to see, and its undo can fail after the merge landed. (c) loses each change's commit and author, gives unkeyed relationships new ids, and is a second copy of every write. (d) is atomic for the author's branch but adds a branch per review and a second merge source, and still two commits; spec 008 already fixes in place on the reviewed branch. The undo relies on the engine's row comparison, which is checked (What exists today) |
-| An undo is at most two commits, deletes first | One commit; one commit per change | A mutation cannot mix deletes with inserts and updates (E25). Deletes first is the order a `@card(..1)` move back needs. One commit per change would publish as many commits as rejections and stop part way more often |
+| An undo is deletes first, then restores, each packed into as few writes as the server's bounds take, in one bound chain (2026-12-08; two commits before) | One commit; one commit per change; refuse an undo past one write | A mutation cannot mix deletes with inserts and updates (E25). Deletes first is the order a `@card(..1)` move back needs. One commit per change would publish as many commits as rejections and stop part way more often. One write per kind failed at 308 rows (an expression deeper than 256 levels) and could not be sent at 50,000 (25 MB against a 1 MiB body); refusing would leave big branches with no Reject. The chain keeps the head binding: no other writer comes between its commits |
 | Decisions closed under dependencies when made | Check at Finish and refuse; let the server refuse the write | The illegal state (an accepted relationship whose new end is rejected) is never held, so the footer's counts are what will happen; the server's refusal would come after the deletes landed |
 | A conflict is one leaf | Per property, as a changed node is | The merge compares whole rows: a row with any change of the branch's left still conflicts |
 | Accept on a conflict waits for step 2 | Write the branch's row to the target before the merge now | It is a write to the target outside the merge, two commits on main that are not atomic with the merge; it needs the target's values read to bind it (E53 would give them) and its own confirmation. Reject resolves every conflict today |
@@ -420,8 +454,24 @@ Engine changes ([spec 012](../012-omnigraph-engine-changes/plan.md),
 | 2026-12-07 | The undo refuses what it cannot put back as the fork held it, and puts a keyed relationship back in place | `graph_store` `fixes::tests::an_unkeyed_relationship_is_not_put_back_under_a_new_id`, `a_rejected_property_is_never_skipped`, `a_changed_keyed_relationship_is_put_back_in_place`, `renaming_respects_whole_names` (one-pass parameter renaming); Omnigraph `docs/user/mutations/index.md` at `v0.18.0` ("Inserting a node or edge with `@key` is an upsert by its derived id"; an unkeyed insert takes a generated or supplied id, which a `.gq` insert cannot supply) | Pass |
 | 2026-12-07 | What is shown and reached is what is counted | `review` `a_conflict_no_change_stands_for_blocks_finish`, `a_branch_that_changes_nothing_in_the_end_still_merges`, `next_unseen_reaches_a_change_the_filter_hides`, `the_keys_decide_one_property_of_an_entity`, `every_changed_relationship_is_left_out_of_the_unchanged_ones`, `relationships_are_read_once_a_schema_is_there_and_a_partial_read_says_so` | Pass |
 | 2026-12-07 | The reader's place is kept by row identity | `review` `a_change_above_the_view_leaves_the_top_row_in_place` (a type of 8 folded above the top row, a branch and a type decision; then the top row filtered out) | Pass: the same entity at the top, 4 px into it; gone, the one before it. Before, the index was kept, and folding the type above put another row there |
+| 2026-12-08 | A review of up to 50,000 changes stays within a frame or two on the main thread | Dense graph (`script/dense-server` with `--as act-dev` for Omnigraph `0.17.1`), branches made by a script of wide updates (three properties, one 60 words), added Mentions with `FoundIn`, added `Cites`, removed Mentions and 10 Persons renamed on main: `big-1k`, `big-10k`, `big-18k` and `big-50k`, whose footers count 1,726, 16,851, 30,259 and 77,983 changes (the last about 47,000 folded changes, under the cap). `crates/studio/examples/snapshot.rs` `block:` and `measure:` steps, release-fast build, 1440×900, on a 2-core box; `finish_load` traced by hand at 18k and 47k | Open: the main thread's part 6.2 ms at 18k and 5.2 ms at 47k (12 and 32–38 ms with the order and the second layout on the main thread). Whole-branch reject, second time: 6.4 / 11.0 / 12.2 / 15.8 ms (7.0 / 43.8 / 121.7 ms, and refused at 47k as partial, before). Accept all: 9.0 / 10.0 / 11.1 / 14.6 ms (8.3 / 50.3 / 137.5 ms). A type: 6.9–11.8 ms. N: 16.8–24.1 ms, of which the review's own 1.6 ms at 47k; the rest is GPUI's dispatch, 10–16 ms at 1k too. Scroll frame median 5.8–6.2 ms and at rest 4.3–4.6 ms at every size. Memory after open 417 / 441 / 466 / 556 MB, peak 639 MB at 47k |
+| 2026-12-08 | Deciding is linear | `review` `big_branch_instrument` (ignored; `cargo test --profile release-fast -p review --lib big_branch_instrument -- --ignored --nocapture`), a dense-shaped fold of 1k–50k | At 50k (43,500 changes, 78,500 leaves): groups 158 ms, leaves 75 ms (both off the main thread), reject all 8.6 ms, accept all 7.5 ms (918 ms before the one reach), a type 1.4 ms |
+| 2026-12-08 | A fold above the top row costs no copy of the names | `review` `big_outline_instrument` (ignored), every type open | 50,003 rows: 10 ms (32 ms keyed by owned names); 10,004 rows: 1.1 ms |
+| 2026-12-08 | The undo fits the server and stays bound | Probes against Omnigraph `0.17.1` (body, depth, per-type and statement bounds above); `graph_store` `fixes::tests::a_big_undo_is_split_into_writes_the_server_takes` (10,000 updates, 3,000 added nodes, 3,000 relationships, every write within `WriteBounds::SERVER`, and within tight bounds); `big_branch_instrument` | At 50k: 80 writes, the largest 165 KB, no `and`, built in 215 ms off the main thread. Before: one write per kind, refused by the server at 308 rows ("deeper than 256 levels"), 25 MB at 50k |
+| 2026-12-08 | A big undo and merge land on a real server | Dense server, branches `undo-10k` (14,491 changes) and `undo-30k` (43,494 changes) made without removed Mentions; snapshot steps: N, reject the whole branch, accept the Topic type, Finish, confirm | 10k: deletes in 1 commit bound to the reviewed head, restores in 13 each bound to the one before, merged; main's merge commit changed 308 Topic rows and nothing else. 30k: 3 + 39 commits, merged; main gained 926 Topic updates only. The 10 conflicting Persons kept main's names |
+| 2026-12-08 | A type table on a 47k branch | Snapshot `block:studio_graph::OpenType` Mention on `big-50k`, `measure:60,scroll=40` | Its diff is now read whole (50,000 cap, with the review's): scroll median 5.7 ms as before, 508 MB after open (475 MB reading 20,000) |
 
 ## Corrections
+
+- 2026-12-08 · Big branches. A branch past 20,000 changes was read-only: its review partial,
+  every decision refused with "decide on a review that holds every change". At 18,000 a
+  whole-branch decision held the main thread 120–140 ms, the draft's fates were worked out at
+  every frame, and the undo was one write per kind, which the server refused at 308 rows. The
+  cap is 50,000; what the draft comes to is worked out per decision; the outline's index is made
+  off the main thread; the undo is split within measured server bounds in one bound chain; a
+  partial review names the CLI merge and splitting the branch (Big branches; Validation log,
+  2026-12-08). The summary and the footer wrote counts past 999 ungrouped ("Merge 1696",
+  "4500 of which"); they group them, as Studio writes every count.
 
 - 2026-12-07 · The first slice merged only once every leaf was decided ("Decide N more",
   "Resolve N conflicts"). The person asked to merge without deciding first; an undecided change
