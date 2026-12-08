@@ -8245,6 +8245,7 @@ mod tests {
                 "https://prod.example".into(),
                 studio_settings::ServerOverrides {
                     environment: ServerEnvironment::Production,
+                    ..Default::default()
                 },
             );
             cx.set_global(settings);
