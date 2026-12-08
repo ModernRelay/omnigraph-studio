@@ -2,7 +2,7 @@
 # Download an Omnigraph release's `omnigraph` and `omnigraph-server` into a directory, checked
 # against the release's own SHA-256 file. Used by the compatibility workflow and by hand:
 #
-#   script/fetch-omnigraph v0.17.1 /tmp/og-0.17.1    # then OMNIGRAPH_BIN=/tmp/og-0.17.1/omnigraph …
+#   script/fetch-omnigraph v0.18.0 /tmp/og-0.18.0    # then OMNIGRAPH_BIN=/tmp/og-0.18.0/omnigraph …
 #
 # The platform is this machine's (Linux or macOS, x86_64 or arm64). Needs `gh`, signed in.
 set -euo pipefail

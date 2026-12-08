@@ -3,10 +3,10 @@
 Tree-sitter grammars for Omnigraph's languages, used by the query editor for highlighting,
 folding and outline (spec 007):
 
-- `tree-sitter-gq`: queries, mutations and statements (`.gq`) at Omnigraph `v0.15.0`, the
-  `omnigraph-compiler` tag Studio pins; its `query.pest` is unchanged from
-  `edge-20261020-7fd9cc9`, where the corpus below was checked. Built: the query editor's buffer
-  parses with it (`query_editor::syntax`).
+- `tree-sitter-gq`: queries, mutations and statements (`.gq`) at Omnigraph `v0.18.0`, the
+  `omnigraph-compiler` tag Studio pins, where the corpus below was checked; 0.18.0's
+  `query.pest` added a leading minus to number literals (`int_lit`, `float_lit`). Built: the
+  query editor's buffer parses with it (`query_editor::syntax`).
 - `tree-sitter-pg`: schemas (`.pg`) at Omnigraph v0.13.0. Built: the read-only schema view
   parses with it (`query_editor::schema_view`).
 
@@ -40,7 +40,9 @@ These grammars live here until Omnigraph takes ownership of them together with a
   `--- query` and `--- mutate` steps of `crates/omnigraph-gqt/cases/**/*.gqt` at the pinned tag
   (leaving out steps whose next `--- expect` is an error) and run `tree-sitter parse --quiet
   --stat` over them with the repository's fixture queries (`crates/omnigraph/tests/fixtures/*.gq`
-  at the tag); at `edge-20261020-7fd9cc9` all 1,636 parse without an error node.
+  at the tag); at `v0.18.0` all 2,712 parse without an error node (the grammar before signed
+  literals failed 10, the negative-literal cases). The CLI caches the compiled parser in
+  `~/.cache/tree-sitter/lib/gq.so`: delete it before comparing two versions of the grammar.
 
 ## tree-sitter-pg
 
