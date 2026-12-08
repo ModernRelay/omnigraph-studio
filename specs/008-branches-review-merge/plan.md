@@ -1,7 +1,10 @@
 # 008: Branches, review and merge
 
 Status: built on 0.13 · 2026-10-12 (`crates/review`, shared logic in `graph_store::changes` and
-`graph_store::fixes`, cards in `studio_ui`). Approvals and comments are deferred (below).
+`graph_store::fixes`, cards in `studio_ui`). Approvals and comments are deferred (below). Since
+2026-12-05 the review's layouts (Feed and Split), Mark reviewed and per-change Revert are
+superseded by [spec 054](../054-review-decisions/plan.md): one outline and record, decisions as a
+draft, and one action that undoes what was rejected and merges the rest.
 
 ## Problem
 
@@ -188,7 +191,8 @@ place), X (designed on 0.13; the better routes are deferred).
   outcome finds its card by the change's key, also after a Refresh. A reviewed mark is kept by
   the change and its last commit: changed again since, it is reviewed again.
 - Data: change feed from the fork, folded per entity (first before, last after), capped at
-  20,000 changes with "Partial: showing the first 20,000 changes" when capped.
+  50,000 changes (20,000 until spec 054's big-branch measurements, 2026-12-08) with "Partial:
+  showing the first 50,000 changes" when capped.
 - A read of changes (a page of the feed, of a diff, of one commit's changes, and the dry run)
   waits up to five minutes, every other read one (`graph_client::CHANGE_READ_TIMEOUT`, since
   2026-10-26): the server works a page out whole before it answers, which on a large graph takes
@@ -275,7 +279,8 @@ place), X (designed on 0.13; the better routes are deferred).
   - E6 paged branch-to-branch diff: `GET /diff` since 0.14. A review folds the change feed
     after the merge base, for each commit's author and the reviewed marks; a branch its target
     was merged into, whose base the feed refuses as a start, folds the net diff from the merge
-    base to the reviewed head instead (both pinned), capped at 20,000 changes either way.
+    base to the reviewed head instead (both pinned), capped at 50,000 changes either way (20,000
+    until 2026-12-08).
   - E7 merge base: `GET /branches/merge-base` since 0.14 (fork, head, and a merge's
     confirmation). A review of one commit reads the branch's history a page at a time down to
     the merge base. A branch its target was merged into, whose merge base is off its own

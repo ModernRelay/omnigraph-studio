@@ -1,12 +1,14 @@
-//! The review tab (spec 008): what a branch changed since it forked from its target, folded per
-//! entity, with fixes bound to the reviewed head and a merge that checks the head first.
+//! The review tab (spec 008, spec 054): what a branch changed since it forked from its target,
+//! folded per entity, as an outline beside the selected entity's whole record; decisions as a
+//! draft, and one action that undoes what was rejected, bound to the reviewed head, and merges
+//! the rest after checking the head.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use change_cards::{CardLines, CardRows, Row};
+use change_cards::{CardLines, CardRows};
 use editor::{Editor, EditorEvent};
 use gpui::{
     AnyElement, AnyView, App, AsyncApp, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -19,29 +21,25 @@ use graph_client::api::{
     ChangeRequest, CommitListOutput, CommitOutput, MergeConflictOutput,
 };
 use graph_client::{ReadError, WriteOutcome};
-use graph_store::fixes::revert_deletes;
 use graph_store::{
     AccessAction, AccessScope, ChangeFold, EntityGroup, EntityGroups, FoldedChange, FoldedChanges,
-    ForkSearch, GraphSession, GroupRun, GroupSection, HeadWatch, MergeSent, MergeSettled,
-    NodeNames, OutcomeEntry, OutcomeKind, REVIEW_CHANGE_CAP, SessionEvent, TypeCounts,
-    contains_merge_of, revert_query, summary_sentence,
+    ForkSearch, GraphSession, HeadWatch, MergeSent, MergeSettled, NetChange, NodeNames,
+    OutcomeEntry, OutcomeKind, REVIEW_CHANGE_CAP, SessionEvent, TypeCounts, contains_merge_of,
+    summary_sentence,
 };
 use serde_json::Value;
 use studio_actions::changes::OpenChanged;
 use studio_actions::graph::OpenNodePage;
 use studio_actions::review::{
-    AcceptAndNext, EditChange, Merge, NextChange, PreviousChange, RevertAndNext, Summarize,
-    SwitchLayout, ToggleChange,
+    CancelFinish, ConfirmFinish, EditChange, Finish, MarkBranchLookedAt, MarkNotLookedAt,
+    MarkTypeLookedAt, NextChange, NextLeaf, NextOpen, PreviousChange, PreviousLeaf, Reject,
+    RejectBranch, RejectType, Summarize,
 };
 use studio_actions::workspace::Refresh;
 use studio_actions::{ViewKind, ViewLink};
-use studio_settings::{ReviewLayout, StudioSettings};
 use studio_ui::ds::Tipped;
 use studio_ui::ds::{radii, space};
-use studio_ui::{
-    ChangeKind, RelationshipLine, TextFolds, change_counts, group_digits, short_commit_id,
-    type_swatch,
-};
+use studio_ui::{ChangeKind, TextFolds, group_digits, short_commit_id, type_swatch};
 use studio_workspace::models::{self, Error as ModelError, Models, Request as ModelRequest};
 use studio_workspace::{
     Inspected, InspectedNode, Item, ItemEvent, SavedItem, Workspace, workspace_for,
@@ -50,8 +48,13 @@ use ui::prelude::*;
 use ui::{KeyBinding, PopoverMenu, Severity};
 
 use crate::conflicts::{conflict_wording, resolution_hint};
+use crate::decisions::{Conflicted, Draft, Fate, Leaves};
 use crate::scope_menu::{ReviewCommit, ScopeMenu};
 use crate::summary;
+
+mod finish;
+mod outline;
+mod record;
 
 /// How long typing in the search pauses before the cards are filtered.
 const SEARCH_DELAY: Duration = Duration::from_millis(80);
@@ -108,12 +111,10 @@ impl FixState {
     }
 }
 
+/// What a change's last fix did: an edit made from the record (spec 008).
 #[derive(Debug, Clone)]
 struct CardState {
-    reviewed: bool,
     fix: FixState,
-    /// Why Revert is unavailable, when it is.
-    revert_blocked: Option<String>,
 }
 
 /// What reading a merge's target showed of the merge.
@@ -266,12 +267,14 @@ struct ReviewData {
     folded: Arc<FoldedChanges>,
     /// The changes by entity: each node with the relationship changes reviewed on its card.
     groups: EntityGroups,
+    /// Each type the outline lists, with all its groups, made with the groups
+    /// ([`outline::index`]).
+    outline: Arc<[outline::OutlineType]>,
     /// Each change's search text ([`SearchIndex`]).
     search: SearchIndex,
     counts: Vec<TypeCounts>,
-    /// Why each change cannot be reverted, when it cannot: worked out with the fold, off the
-    /// main thread, since a review holds up to 20,000 changes.
-    revert_blocked: Vec<Option<String>>,
+    /// The leaves a person decides (spec 054), made with the groups, off the main thread.
+    leaves: Leaves,
     /// The changes' indexes in order of type and id, sorted with the fold: a conflict finds its
     /// entity's change by a search, not a walk of every change at each frame.
     by_entity: Vec<usize>,
@@ -280,9 +283,9 @@ struct ReviewData {
     by_key: HashMap<String, usize>,
     /// The cards' property rows, made as they are first drawn.
     card_rows: CardRows,
-    /// Each change's reviewed mark ([`mark_of`]), made with the fold.
+    /// What each change's decisions are kept by ([`mark_of`]), made with the fold.
     marks: Vec<u64>,
-    /// The schema the groups, the revert checks and the cards' rows were made with: one with
+    /// The schema the groups, the leaves and the cards' rows were made with: one with
     /// another text, loaded since or applied, or naming nodes otherwise, makes them again.
     schema: Option<Arc<SchemaModel>>,
     partial: bool,
@@ -320,8 +323,6 @@ struct Fix {
     request: ChangeRequest,
     description: String,
     edited: bool,
-    /// The fix this one is the second half of: it is sent only once that one lands.
-    after: Option<String>,
 }
 
 /// Why a fix is not sent while a merge is out, or its lost response is being settled.
@@ -333,6 +334,34 @@ const BRANCH_DELETED: &str = "The merge deleted the branch: there is no branch t
 /// and its id.
 type GroupId = (bool, String, String);
 
+/// What an outline row is, whatever its place, read from the review it is in: the branch, a
+/// type by kind and name, an entity by kind, type and id. The reader's place is kept by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RowKey<'a> {
+    Type(bool, &'a str),
+    Entity(bool, &'a str, &'a str),
+}
+
+impl RowKey<'_> {
+    /// The key as a number, which outlives the review it was read from (a regroup replaces
+    /// it) and costs no copy of its names: an outline of 50,000 rows is keyed in about 3 ms,
+    /// where copying the names took 15 (`big_outline_instrument`). Two rows rarely share one,
+    /// and the cost of that is a place kept at the wrong row.
+    fn id(self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = collections::FxHasher::default();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// Where the outline was scrolled to: the top row's place and how far into it, with what each
+/// row then was ([`RowKey::id`]).
+pub(crate) struct OutlinePlace {
+    top: gpui::ListOffset,
+    keys: Vec<Option<u64>>,
+}
+
 fn group_id(group: &EntityGroup) -> GroupId {
     (group.is_edge, group.type_name.clone(), group.id.clone())
 }
@@ -340,7 +369,7 @@ fn group_id(group: &EntityGroup) -> GroupId {
 /// What a reviewed mark is kept by: the entity and what its change does, so the mark holds
 /// until the entity changes again, whichever commits the review reads the change from. A review
 /// since a merge reads every change at the reviewed head, which a fix moves. Made with the fold,
-/// off the main thread: a review holds up to 20,000 changes, and their values can be long.
+/// off the main thread: a review holds up to 50,000 changes, and their values can be long.
 fn mark_of(change: &FoldedChange) -> u64 {
     use std::fmt::Write as _;
     use std::hash::{DefaultHasher, Hash as _, Hasher};
@@ -409,15 +438,9 @@ enum LoadState {
     Ready,
 }
 
-/// Why a list is not fixed from a review that does not show what the branch holds now.
+/// Why a list is not edited from a review that does not show what the branch holds now.
 const LIST_NEEDS_HEAD: &str = "A list is checked only against what the branch holds now, which \
-     this review does not show: fix it from the review of all the branch's changes.";
-
-/// Why an addition is not reverted from a review that does not show what the branch holds now
-/// ([`revert_deletes`]).
-const ADDITION_NEEDS_HEAD: &str = "Reverting an addition deletes it with whatever later commits \
-     changed, and this review does not show what the branch holds now: revert it from the \
-     review of all the branch's changes.";
+     this review does not show: edit it from the review of all the branch's changes.";
 
 /// The changes a search leaves, found off the main thread: each change's match for `query`,
 /// none for an empty search, which leaves every card.
@@ -466,30 +489,6 @@ impl SearchIndex {
     }
 }
 
-/// Why each change cannot be reverted under `schema`, when it cannot; nothing is said without
-/// a schema, since a revert is made under the one loaded when it is asked for. A review that
-/// does not show what the branch holds now (`shows_head`) reverts no addition.
-fn revert_checks(
-    folded: &FoldedChanges,
-    schema: Option<&SchemaModel>,
-    shows_head: bool,
-) -> Vec<Option<String>> {
-    folded
-        .changes
-        .iter()
-        .map(|change| {
-            let schema = schema?;
-            match revert_query(schema, change) {
-                Err(reason) => Some(reason.0),
-                Ok(_) if !shows_head && revert_deletes(change) => {
-                    Some(ADDITION_NEEDS_HEAD.to_owned())
-                }
-                Ok(_) => None,
-            }
-        })
-        .collect()
-}
-
 /// A branch's review against its target (spec 008): its changes as cards, fixed and merged
 /// from here.
 pub struct ReviewView {
@@ -508,9 +507,27 @@ pub struct ReviewView {
     /// Each change's state, by its index in the fold: a card's own change and each
     /// relationship line have one.
     cards: Vec<CardState>,
-    rows: Vec<Row>,
-    /// The runs of one type the rows show, each under its header.
-    headers: Vec<GroupRun>,
+    /// The outline's rows, as the search and the folds leave them (spec 054).
+    rows: Vec<outline::Row>,
+    /// The types the outline lists, each with its entities' groups.
+    types: Vec<outline::OutlineType>,
+    /// The person's verdicts, kept by leaf across reads (spec 054). Nothing is written until
+    /// the footer's action is confirmed.
+    draft: Draft,
+    /// The changes a merge would stop on, from the conflicts shown, worked out once a frame.
+    conflicted: Conflicted,
+    /// What the draft comes to, worked out when it, the conflicts, the changes or the outline
+    /// change ([`outline::Digest`]), never in a frame.
+    digest: outline::Digest,
+    /// How many times the digest was worked out, for the test that a frame does not.
+    #[cfg(test)]
+    digests_made: usize,
+    /// The leaf of the record the keys act on, when one is selected (] and [).
+    selected_leaf: Option<usize>,
+    /// The summary of what the footer's action does, open, running or done (spec 054).
+    finishing: Option<finish::Finishing>,
+    /// The selected node's relationships the branch did not change, read at the head.
+    relations: record::Relations,
     /// The selected change: an entity's own, or one relationship on its card.
     selected: Option<usize>,
     /// The node whose card holds the selected change, as the workspace was last told of it
@@ -534,29 +551,20 @@ pub struct ReviewView {
     /// Who made the reviewed commits and how many, for the header beside the summary line
     /// ("5 commits by act-dev"); empty when the commits are not all known.
     made_by: String,
-    /// The large runs were folded once, when the review was first read (spec 033).
+    /// The large types were folded once, when the review was first read (spec 033).
     folded_large: bool,
     /// The changes' list, a view of its own drawn cached (`docs/drawing.md`): typing in the
     /// search, a field of this view, leaves it as it was until the search lands.
     list_view: Entity<ReviewRows>,
     /// A model's summary of the branch (spec 019), kept until the head moves.
     ai_summary: SummaryState,
-    /// Runs folded to their header, by section, kind and type: a review is read by type, and
-    /// a type looked through is folded away.
-    collapsed_runs: HashSet<(GroupSection, bool, String)>,
-    /// Groups unfolded to their changes, by what each is ([`group_id`]); the rest show one line
-    /// each. Not by place: a read again (a Refresh, a revert, another scope) numbers the groups
-    /// anew, and would open another entity's.
-    expanded: HashSet<GroupId>,
-    /// The feed of types, or the changes beside one record (spec 008).
-    layout: ReviewLayout,
+    /// Types folded to their row in the outline, by kind and name: a type looked through is
+    /// folded away.
+    collapsed_types: HashSet<(bool, String)>,
     /// Long texts shown whole, by group ([`group_id`]) and property.
     whole_texts: HashSet<(GroupId, SharedString)>,
-    /// What each run's feed row says beyond its counts, made with the rows.
-    run_facts: Vec<RunFacts>,
-    /// Reviewed marks, by entity and what its change does ([`mark_of`]), kept across Refresh:
-    /// an entity changed again since is reviewed again.
-    reviewed_keys: HashSet<u64>,
+    /// The record's bookkeeping rows shown, by group ([`group_id`]).
+    shown_bookkeeping: HashSet<GroupId>,
     merge: MergeState,
     /// Whether the session's log held a merge of these branches that may still land at the
     /// session's last event ([`Self::logged_merge_may_land`]): a hint to draw Merge and the fixes
@@ -701,7 +709,7 @@ impl ReviewView {
     ) -> Self {
         let search = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Find a change by id, type or value", window, cx);
+            editor.set_placeholder_text("Filter changes", window, cx);
             editor
         });
         let search_subscription = cx.subscribe(&search, |this, _, event: &EditorEvent, cx| {
@@ -758,7 +766,15 @@ impl ReviewView {
             data: None,
             cards: Vec::new(),
             rows: Vec::new(),
-            headers: Vec::new(),
+            types: Vec::new(),
+            draft: Draft::default(),
+            conflicted: Conflicted::default(),
+            digest: outline::Digest::default(),
+            #[cfg(test)]
+            digests_made: 0,
+            selected_leaf: None,
+            finishing: None,
+            relations: record::Relations::default(),
             selected: None,
             inspected: None,
             names: NodeNames::default(),
@@ -772,16 +788,9 @@ impl ReviewView {
             folded_large: false,
             list_view: Self::rows_view(cx),
             ai_summary: SummaryState::None,
-            collapsed_runs: HashSet::new(),
-            expanded: HashSet::new(),
-            layout: cx
-                .try_global::<StudioSettings>()
-                .map_or_else(ReviewLayout::default, |settings| {
-                    settings.studio.review_layout
-                }),
+            collapsed_types: HashSet::new(),
             whole_texts: HashSet::new(),
-            run_facts: Vec::new(),
-            reviewed_keys: HashSet::new(),
+            shown_bookkeeping: HashSet::new(),
             merge: MergeState::Idle,
             logged_merge_held: false,
             branch_deleted: false,
@@ -895,18 +904,15 @@ impl ReviewView {
                 self.branch_deleted = false;
                 self.merge = MergeState::Idle;
                 // Nothing of the deleted branch's review holds for this one: not a commit it was
-                // scoped to, which this branch may not hold, nor the marks made on its changes.
-                // Its cards stay shown while this one is read, so their marks go too, or the next
-                // read under way would keep them again.
+                // scoped to, which this branch may not hold, nor the decisions made on its
+                // changes.
                 self.scope = None;
-                for card in &mut self.cards {
-                    card.reviewed = false;
-                }
-                self.reviewed_keys.clear();
-                self.expanded.clear();
+                self.draft = Draft::default();
+                self.finishing = None;
                 self.whole_texts.clear();
-                // Its folds are the deleted branch's: this branch's long runs fold at first again.
-                self.collapsed_runs.clear();
+                self.shown_bookkeeping.clear();
+                // Its folds are the deleted branch's: this branch's long types fold at first again.
+                self.collapsed_types.clear();
                 self.folded_large = false;
                 self.reload(cx);
             }
@@ -931,15 +937,17 @@ impl ReviewView {
     ///
     /// Everything the old token read goes: the cards, the counts, the banners and the scope
     /// menu's commits with the review it read, and the merge base and commits since the fork a
-    /// scope change would take. A read the new token is refused leaves none of it. Reviewed
-    /// marks are the person's and stay. A fix asked for and not back is still sent, bound to the
+    /// scope change would take. A read the new token is refused leaves none of it. Decisions
+    /// are the person's and stay. A fix asked for and not back is still sent, bound to the
     /// head the one before it left, and the server judges it under the new token.
     fn credential_changed(&mut self, cx: &mut Context<Self>) {
-        self.keep_marks();
+        self.close_finish_unstarted();
         self.data = None;
+        self.refresh_digest();
         self.cards.clear();
         self.rows.clear();
-        self.headers.clear();
+        self.types.clear();
+        self.relations = record::Relations::default();
         self.list_state.reset(0);
         self.selected = None;
         self.searched = Searched::default();
@@ -980,7 +988,6 @@ impl ReviewView {
     /// they are grouped, not what the branch changed.
     fn regroup(&mut self, cx: &mut Context<Self>) {
         let schema = self.session.read(cx).schema_model();
-        let shows_head = self.shows_head();
         let Some(data) = &self.data else { return };
         if SchemaModel::same_held(data.schema.as_ref(), schema.as_ref()) {
             // Grouped as the session's schema groups: a regroup under way is for one since gone.
@@ -988,17 +995,22 @@ impl ReviewView {
             return;
         }
         let folded = data.folded.clone();
+        let marks = data.marks.clone();
         self._regroup_task = Some(cx.spawn(async move |this, cx| {
             let (grouping, made_with) = (folded.clone(), schema.clone());
-            let (groups, revert_blocked) = cx
+            let (groups, leaves, index) = cx
                 .background_executor()
                 .spawn(async move {
                     let groups = EntityGroups::new(&grouping, schema.as_deref());
-                    let blocked = revert_checks(&grouping, schema.as_deref(), shows_head);
-                    (groups, blocked)
+                    let leaves = Leaves::new(&grouping, &groups, schema.as_deref(), &marks);
+                    let index: Arc<[outline::OutlineType]> =
+                        outline::index(&grouping, &groups).into();
+                    (groups, leaves, index)
                 })
                 .await;
             this.update(cx, |this, cx| {
+                // The place in the outline, by what its rows are, before they are numbered anew.
+                let place = this.outline_place();
                 // Grouped for a review read again since: that one compares its own schema.
                 let Some(data) = this
                     .data
@@ -1010,13 +1022,12 @@ impl ReviewView {
                 data.groups = groups;
                 data.schema = made_with;
                 data.card_rows = CardRows::default();
-                for (card, blocked) in this.cards.iter_mut().zip(&revert_blocked) {
-                    card.revert_blocked = blocked.clone();
-                }
-                data.revert_blocked = revert_blocked;
+                data.leaves = leaves;
+                data.outline = index;
                 let ends = data.groups.unnamed_ends();
                 let head = data.head.clone();
-                this.lay_out_in_place();
+                this.lay_out_at(place);
+                this.refresh_digest();
                 this.read_names(ends, head, cx);
                 cx.notify();
             })
@@ -1028,22 +1039,7 @@ impl ReviewView {
         self.data.as_ref().and_then(|d| d.head.clone())
     }
 
-    /// Keeps the cards' reviewed marks for the review read next ([`mark_of`]).
-    fn keep_marks(&mut self) {
-        for (state, mark) in self
-            .cards
-            .iter()
-            .zip(self.data.iter().flat_map(|d| d.marks.iter()))
-        {
-            if state.reviewed {
-                self.reviewed_keys.insert(*mark);
-            } else {
-                self.reviewed_keys.remove(mark);
-            }
-        }
-    }
-
-    /// Reads the review again from the branch head. Reviewed marks are kept.
+    /// Reads the review again from the branch head. Decisions are kept, by leaf.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.read_again(None, cx);
     }
@@ -1051,7 +1047,6 @@ impl ReviewView {
     /// Reads the review again: from the merge base and the commits since the fork in `held`,
     /// read for heads the branch and its target still stand at, else from the branch head.
     fn read_again(&mut self, held: Option<ForkRead>, cx: &mut Context<Self>) {
-        self.keep_marks();
         self.load = LoadState::Loading { folded: 0 };
         self.reading_slowly = false;
         self._slow_task = Some(cx.spawn(async move |this, cx| {
@@ -1123,18 +1118,16 @@ impl ReviewView {
     ) {
         self.reading_slowly = false;
         self._slow_task = None;
+        // A summary not yet confirmed was made from the review shown until now.
+        self.close_finish_unstarted();
         match result {
             Ok(data) => {
-                self.cards = data
-                    .revert_blocked
-                    .iter()
-                    .zip(&data.marks)
-                    .map(|(blocked, mark)| CardState {
-                        reviewed: self.reviewed_keys.contains(mark),
-                        fix: FixState::Idle,
-                        revert_blocked: blocked.clone(),
-                    })
-                    .collect();
+                self.cards = vec![
+                    CardState {
+                        fix: FixState::Idle
+                    };
+                    data.folded.changes.len()
+                ];
                 // A fix still out keeps its card showing it, so it is not asked for again.
                 for (key, fix) in &self.fixes_in_flight {
                     if let Some(&ix) = data.by_key.get(key) {
@@ -1158,8 +1151,11 @@ impl ReviewView {
                 self.data = Some(data);
                 self.load = LoadState::Ready;
                 self.selected = None;
-                self.lay_out();
+                // Folded before the first layout, so the outline is laid out once.
                 self.fold_large_once();
+                self.lay_out();
+                // The changes are new: what the draft comes to is worked out again.
+                self.refresh_digest();
                 if typed_since {
                     self.search_after(None, cx);
                 }
@@ -1310,7 +1306,7 @@ impl ReviewView {
     fn row_of_group(&self, group: usize) -> Option<usize> {
         self.rows
             .iter()
-            .position(|row| matches!(row, Row::Entity(ix) if *ix == group))
+            .position(|row| matches!(row, outline::Row::Entity { group: g, .. } if *g == group))
     }
 
     /// The node whose card holds the selected change, as the inspector shows it (spec 020): a
@@ -1354,21 +1350,23 @@ impl ReviewView {
         }
     }
 
-    /// Selects a change, on its entity's card, and scrolls the card into view.
+    /// Selects a change, on its entity's card, and scrolls the card into view. Shown in the
+    /// record, its entity's changes are looked at, as a message read is (spec 054).
     fn select(&mut self, change: usize, cx: &mut Context<Self>) {
+        if let Some(group) = self.group_of(change) {
+            let leaves = self.level_leaves(outline::Level::Entity(group));
+            self.look(&leaves, true, cx);
+        }
         if change < self.change_count() {
+            if self.group_of(change) != self.selected_group_ix() {
+                self.selected_leaf = None;
+            }
             self.selected = Some(change);
             if let Some(group) = self.group_of(change) {
-                // The feed unfolds what is selected, so J and K read change by change.
-                if self.layout == ReviewLayout::Feed
-                    && let Some(id) = self.group_id(group)
-                {
-                    self.expanded.insert(id);
-                }
-                // A change selected from elsewhere (a conflict's "Show change", a mirror line)
-                // whose type's run is folded shows: the run opens. One a search hides stays
+                // A change selected from elsewhere (a conflict's "Show change", a relationship
+                // line, N) whose type is folded shows: the type opens. One a search hides stays
                 // hidden, and the keys do not act on it ([`Self::cards_shown`]).
-                if self.row_of_group(group).is_none() && self.unfold_run_of(group) {
+                if self.row_of_group(group).is_none() && self.unfold_type_of(group) {
                     self.lay_out_in_place();
                     // Laid out with the card still hidden (a search hides it), the selection
                     // would move to the first card shown, and the keys act on that one: the
@@ -1383,8 +1381,8 @@ impl ReviewView {
         }
     }
 
-    /// Opens the folded run `group` is in; whether it was folded.
-    fn unfold_run_of(&mut self, group: usize) -> bool {
+    /// Opens the folded type `group` is in; whether it was folded.
+    fn unfold_type_of(&mut self, group: usize) -> bool {
         let Some(group) = self
             .data
             .as_ref()
@@ -1392,8 +1390,8 @@ impl ReviewView {
         else {
             return false;
         };
-        let key = (group.section, group.is_edge, group.type_name.clone());
-        self.collapsed_runs.remove(&key)
+        let key = (group.is_edge, group.type_name.clone());
+        self.collapsed_types.remove(&key)
     }
 
     /// The groups the search leaves, in list order.
@@ -1401,8 +1399,8 @@ impl ReviewView {
         self.rows
             .iter()
             .filter_map(|row| match row {
-                Row::Entity(ix) => Some(*ix),
-                Row::Header(_) => None,
+                outline::Row::Entity { group, .. } => Some(*group),
+                outline::Row::Type(_) => None,
             })
             .collect()
     }
@@ -1442,7 +1440,7 @@ impl ReviewView {
     }
 
     /// Shows only the cards matching the search, once typing has paused for `delay`: the
-    /// changes' texts are gone through off the main thread, since a review holds up to 20,000
+    /// changes' texts are gone through off the main thread, since a review holds up to 50,000
     /// changes. The latest search wins, and one made for a review read again since is let go.
     fn search_after(&mut self, delay: Option<Duration>, cx: &mut Context<Self>) {
         self._search_task = Some(cx.spawn(async move |this, cx| {
@@ -1475,33 +1473,18 @@ impl ReviewView {
         }));
     }
 
-    /// Lays the cards out as the search leaves them, keeping the selection while its card
-    /// shows, else selecting the first card shown.
+    /// Lays the outline out as the search and the folds leave it, keeping the selection while
+    /// its entity shows, else selecting the first shown.
     fn lay_out(&mut self) {
         let Some(data) = &self.data else { return };
-        (self.rows, self.headers) = build_rows(data, self.searched.matched.as_deref());
-        // Each commit's time, found once: looked up by a scan per commit of each run, a branch
-        // of many one-change commits took a quadratic walk at every fold and search.
-        let created: HashMap<&str, i64> = data
-            .commits
-            .iter()
-            .map(|commit| (commit.id.as_str(), commit.created_at))
-            .collect();
-        self.run_facts = self
-            .headers
-            .iter()
-            .map(|run| run_facts(data, run, &created))
-            .collect();
-        // A folded run keeps its header and hides its rows.
-        let mut hidden = false;
-        self.rows.retain(|row| match row {
-            Row::Header(ix) => {
-                let run = &self.headers[*ix];
-                hidden = self.collapsed_runs.contains(&run_key(run, data));
-                true
-            }
-            Row::Entity(_) => !hidden,
-        });
+        (self.rows, self.types) = outline::rows(
+            data,
+            self.searched.matched.as_deref(),
+            &self.collapsed_types,
+        );
+        // The types' marks are by the types shown: worked out again as their rows are drawn.
+        self.digest.types.borrow_mut().clear();
+        let Some(data) = &self.data else { return };
         self.list_state.reset(self.rows.len());
         let visible = self.visible_groups();
         let shown = self
@@ -1511,51 +1494,20 @@ impl ReviewView {
         if !shown {
             let first = visible.first().copied();
             self.selected = first.and_then(|group| data.groups.groups[group].primary());
-            // The feed opens with its first change unfolded.
-            if let (ReviewLayout::Feed, Some(group)) = (self.layout, first) {
-                self.expanded.insert(group_id(&data.groups.groups[group]));
+            // Shown in the record, it is looked at, as the first message a mailbox opens on is.
+            if let Some(group) = first {
+                let leaves = self.level_leaves(outline::Level::Entity(group));
+                self.note_looked(&leaves, true);
             }
         }
     }
 
-    /// Folds a run to its header, or unfolds it.
-    fn toggle_run(&mut self, key: (GroupSection, bool, String), cx: &mut Context<Self>) {
-        if !self.collapsed_runs.remove(&key) {
-            self.collapsed_runs.insert(key);
+    /// Folds a type to its row in the outline, or unfolds it.
+    fn toggle_type(&mut self, key: (bool, String), cx: &mut Context<Self>) {
+        if !self.collapsed_types.remove(&key) {
+            self.collapsed_types.insert(key);
         }
         self.lay_out_in_place();
-        cx.notify();
-    }
-
-    /// Space: the selected change's row unfolds, or folds back.
-    fn toggle_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(data) = &self.data else {
-            return;
-        };
-        if let Some(group) = self.selected.and_then(|s| data.groups.home.get(s).copied()) {
-            self.toggle_expanded(group, cx);
-        }
-    }
-
-    /// A click on a group's row: selects it, which unfolds it, or folds it when it was open.
-    fn click_group(&mut self, group: usize, cx: &mut Context<Self>) {
-        // Selecting unfolds the row (`select`), so only an open row is folded.
-        let open = self
-            .group_id(group)
-            .is_some_and(|id| self.expanded.contains(&id));
-        self.select_group(group, cx);
-        if open {
-            self.toggle_expanded(group, cx);
-        }
-    }
-
-    /// Unfolds a group's row to its changes, or folds it to its line.
-    fn toggle_expanded(&mut self, group: usize, cx: &mut Context<Self>) {
-        if let Some(id) = self.group_id(group)
-            && !self.expanded.remove(&id)
-        {
-            self.expanded.insert(id);
-        }
         cx.notify();
     }
 
@@ -1564,12 +1516,71 @@ impl ReviewView {
         self.data.as_ref()?.groups.groups.get(group).map(group_id)
     }
 
-    /// [`Self::lay_out`] for the same changes grouped again, keeping the place the person
-    /// scrolled to.
+    /// [`Self::lay_out`] again, keeping the place the person scrolled to: the row at the top,
+    /// by what it is, and how far into it ([`Self::lay_out_at`]).
     fn lay_out_in_place(&mut self) {
-        let top = self.list_state.logical_scroll_top();
+        let place = self.outline_place();
+        self.lay_out_at(place);
+    }
+
+    /// What outline row `row` is, whatever its place: the branch, a type by kind and name, an
+    /// entity by what it is ([`group_id`]).
+    fn row_key(&self, row: outline::Row) -> Option<RowKey<'_>> {
+        Some(match row {
+            outline::Row::Type(at) => {
+                let t = self.types.get(at)?;
+                RowKey::Type(t.is_edge, &t.type_name)
+            }
+            outline::Row::Entity { group, .. } => {
+                let group = self.data.as_ref()?.groups.groups.get(group)?;
+                RowKey::Entity(group.is_edge, &group.type_name, &group.id)
+            }
+        })
+    }
+
+    /// Where the outline is scrolled to, by its rows' identities: read before the rows are
+    /// numbered anew (a fold, a search, a regroup).
+    fn outline_place(&self) -> OutlinePlace {
+        OutlinePlace {
+            top: self.list_state.logical_scroll_top(),
+            keys: self
+                .rows
+                .iter()
+                .map(|&row| self.row_key(row).map(RowKey::id))
+                .collect(),
+        }
+    }
+
+    /// [`Self::lay_out`], then the row that was at the top back at the top, as far into it as
+    /// it was, wherever it is now: a fold or a decision above it leaves the reader where they
+    /// were. Gone, the nearest row before it that is still there takes its place, else the
+    /// nearest after it.
+    fn lay_out_at(&mut self, place: OutlinePlace) {
         self.lay_out();
-        self.list_state.scroll_to(top);
+        let now: collections::FxHashMap<u64, usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, &row)| Some((self.row_key(row)?.id(), ix)))
+            .collect();
+        let top = place.top.item_ix.min(place.keys.len().saturating_sub(1));
+        let before = (0..=top).rev();
+        let after = top + 1..place.keys.len();
+        let found = before.chain(after).find_map(|old| {
+            let key = (*place.keys.get(old)?)?;
+            Some((old, *now.get(&key)?))
+        });
+        if let Some((old, ix)) = found {
+            let offset_in_item = if old == place.top.item_ix {
+                place.top.offset_in_item
+            } else {
+                px(0.)
+            };
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item,
+            });
+        }
     }
 
     /// What the scope menu lists, the review's own commits shared, and the scope shown.
@@ -1611,175 +1622,249 @@ impl ReviewView {
         stands.then(|| read.clone())
     }
 
-    /// Whether the keys may act on the cards: they are on screen. A review being read again
-    /// keeps the cards it read before, under "Reading changes…", an error or the conflicts list,
-    /// and a key there would revert or mark a card nobody sees.
+    /// Whether the keys may act on the entities: they are on screen. A review being read again
+    /// keeps what it read before, under "Reading changes…", an error or the conflicts list, and
+    /// a key there would decide on an entity nobody sees.
     fn cards_shown(&self) -> bool {
         matches!(self.load, LoadState::Ready)
             && !self.show_conflicts
-            // The selected change's card among them: one a search or a folded run hides is not
-            // acted on.
+            // The selected change's entity among them: one a search or a folded type hides is
+            // not acted on.
             && self
                 .selected
                 .and_then(|change| self.group_of(change))
                 .is_none_or(|group| self.row_of_group(group).is_some())
     }
 
-    /// Marks the selected entity's card reviewed, every change on it, and moves to the next.
-    fn accept_and_next(&mut self, _: &AcceptAndNext, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether this review takes decisions (spec 054): [`Self::decides_not`] says no reason.
+    fn decides(&self) -> bool {
+        self.decides_not().is_none()
+    }
+
+    /// Why this review takes no decisions and opens no summary now, when it does not. A
+    /// decision is on the changes as read, so the review must show what the whole branch holds
+    /// at the head it was read at: not one commit, not a read cut short, not a branch since
+    /// deleted, nor a head another writer or this review's own writes (an undo, an edit) have
+    /// moved past. Those are read again first.
+    fn decides_not(&self) -> Option<String> {
+        let Some(data) = self
+            .data
+            .as_ref()
+            .filter(|_| matches!(self.load, LoadState::Ready))
+        else {
+            return Some("The review is not read yet".to_owned());
+        };
+        if self.scope.is_some() {
+            return Some(format!(
+                "Review all of {}'s commits to decide on them",
+                self.branch
+            ));
+        }
+        if self.branch_deleted {
+            return Some(format!("{} was deleted", self.branch));
+        }
+        if data.partial {
+            return Some(format!(
+                "{} holds more than {} changes, the most a review reads: merge it whole with \
+                 `omnigraph branch merge {} --into {}`, or split it into smaller branches",
+                self.branch,
+                group_digits(REVIEW_CHANGE_CAP),
+                self.branch,
+                self.target
+            ));
+        }
+        if self.newer {
+            return Some(format!(
+                "{} changed after this review was read: Refresh, then decide what is new",
+                self.branch
+            ));
+        }
+        match (&self.bound_head, &data.head) {
+            (Some(bound), Some(head)) if bound == head => None,
+            (Some(bound), Some(_)) => Some(format!(
+                "Your writes moved {} to {}: Refresh to decide on what it holds now",
+                self.branch,
+                short_commit_id(bound)
+            )),
+            _ => Some("The head this review was read at is not known: Refresh".to_owned()),
+        }
+    }
+
+    /// The group of the selected change.
+    fn selected_group_ix(&self) -> Option<usize> {
+        self.group_of(self.selected?)
+    }
+
+    /// The leaves a level selects: the selected entity's, its type's as the outline lists it,
+    /// or the whole branch's.
+    fn level_leaves(&self, level: outline::Level) -> Vec<usize> {
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        match level {
+            outline::Level::Branch => data.leaves.all(),
+            outline::Level::Type(at) => self
+                .types
+                .get(at)
+                .map(|t| {
+                    t.groups
+                        .iter()
+                        .flat_map(|&g| data.leaves.of_group(g).iter().copied())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            outline::Level::Entity(group) => data.leaves.of_group(group).to_vec(),
+        }
+    }
+
+    /// The leaves the record shows for `group`, in its order: its own change's properties, then
+    /// its relationships', those reviewed at their other end too. ] and [ step through them.
+    pub(crate) fn record_leaves(&self, group: usize) -> Vec<usize> {
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        let Some(g) = data.groups.groups.get(group) else {
+            return Vec::new();
+        };
+        let mut leaves: Vec<usize> = g
+            .change
+            .into_iter()
+            .flat_map(|own| data.leaves.of_change(own).iter().copied())
+            .collect();
+        for relationship in g.relationships.iter().chain(&g.mirrors) {
+            leaves.extend(data.leaves.of_change(relationship.change).iter().copied());
+        }
+        leaves.dedup();
+        leaves
+    }
+
+    /// The level the keys act on: the selected entity, or its type.
+    fn selected_level(&self, of_type: bool) -> Option<outline::Level> {
+        let group = self.selected_group_ix()?;
+        if of_type {
+            let at = self.types.iter().position(|t| t.groups.contains(&group))?;
+            Some(outline::Level::Type(at))
+        } else {
+            Some(outline::Level::Entity(group))
+        }
+    }
+
+    /// The leaves the keys act on: the leaf selected in the record, else the selected
+    /// entity's, or its type's.
+    fn selected_leaves(&self, of_type: bool) -> Vec<usize> {
+        if !of_type
+            && let Some(leaf) = self.selected_leaf
+            && self
+                .selected_group_ix()
+                .is_some_and(|group| self.record_leaves(group).contains(&leaf))
+        {
+            return vec![leaf];
+        }
+        self.selected_level(of_type)
+            .map(|level| self.level_leaves(level))
+            .unwrap_or_default()
+    }
+
+    /// ] and [: selects the record's next or previous leaf, so the keys decide on one
+    /// property or relationship; past either end, the entity is selected whole again.
+    fn step_leaf(&mut self, forward: bool, cx: &mut Context<Self>) {
         if !self.cards_shown() {
             return;
         }
-        if let Some(group) = self.selected.and_then(|s| self.group_of(s)) {
-            self.set_group_reviewed(group, true);
-            self.select_next(&NextChange, window, cx);
-        }
-    }
-
-    fn revert_and_next(&mut self, _: &RevertAndNext, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.cards_shown() {
+        let Some(group) = self.selected_group_ix() else {
             return;
-        }
-        if let Some(ix) = self.selected {
-            self.revert_line(ix, cx);
-            self.select_next(&NextChange, window, cx);
-        }
-    }
-
-    /// Reverts a change as its card shows it: a relationship moved to another end
-    /// ([`EntityGroup::repoints`]) moves back, the new edge removed before the old one returns,
-    /// since an edge type with one target per source holds one at a time. Fixes go one at a
-    /// time, so the second waits for the first, and is sent only once the first lands: both are
-    /// made before either is sent, so the new edge is never removed with the old one not coming
-    /// back.
-    fn revert_line(&mut self, change: usize, cx: &mut Context<Self>) {
-        let pair = self.group_of(change).and_then(|group| {
-            let data = self.data.as_ref()?;
-            data.groups.groups[group]
-                .repoints
-                .iter()
-                .copied()
-                .find(|&(removed, added)| removed == change || added == change)
-        });
-        match pair {
-            Some((removed, added)) => {
-                let (Some(remove), Some(mut restore)) =
-                    (self.revert_fix(added, cx), self.revert_fix(removed, cx))
-                else {
-                    return;
-                };
-                restore.after = Some(remove.key.clone());
-                for (ix, fix) in [(added, remove), (removed, restore)] {
-                    self.cards[ix].fix = FixState::Running;
-                    self.queue_fix(fix, cx);
-                }
-            }
-            None => self.revert(change, cx),
-        }
-    }
-
-    /// How many changes on a group's card are not reviewed.
-    fn group_unreviewed(&self, group: &EntityGroup) -> usize {
-        group
-            .changes()
-            .filter(|&c| !self.cards.get(c).is_some_and(|card| card.reviewed))
-            .count()
-    }
-
-    fn set_group_reviewed(&mut self, group: usize, reviewed: bool) {
-        let Some(data) = &self.data else { return };
-        for change in data.groups.groups[group].changes() {
-            if let Some(card) = self.cards.get_mut(change) {
-                card.reviewed = reviewed;
-            }
-        }
-    }
-
-    /// Marks a card reviewed, or not: every change on it at once.
-    fn toggle_reviewed(&mut self, group: usize, cx: &mut Context<Self>) {
-        let Some(data) = &self.data else { return };
-        let all = self.group_unreviewed(&data.groups.groups[group]) == 0;
-        self.set_group_reviewed(group, !all);
+        };
+        let leaves = self.record_leaves(group);
+        let at = self
+            .selected_leaf
+            .and_then(|leaf| leaves.iter().position(|&l| l == leaf));
+        self.selected_leaf = match (at, forward) {
+            (None, true) => leaves.first().copied(),
+            (None, false) => leaves.last().copied(),
+            (Some(at), true) => leaves.get(at + 1).copied(),
+            (Some(at), false) => at.checked_sub(1).and_then(|at| leaves.get(at).copied()),
+        };
         cx.notify();
     }
 
-    /// Restores a change's before image on the branch, bound to the head this review holds.
-    /// Never retried; the card shows the outcome.
-    fn revert(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(fix) = self.revert_fix(ix, cx) {
-            self.cards[ix].fix = FixState::Running;
-            self.queue_fix(fix, cx);
+    /// Rejects `leaves`, or takes their rejection back when every one is rejected (spec 054):
+    /// nothing is written. A summary open and not started closes, since it said what the draft
+    /// was.
+    fn reject(&mut self, leaves: &[usize], cx: &mut Context<Self>) {
+        if !self.decides() || self.finish_running() {
+            return;
         }
+        let Some(data) = &self.data else { return };
+        self.draft.reject(&data.leaves, &self.conflicted, leaves);
+        self.refresh_digest();
+        self.close_finish_unstarted();
+        cx.notify();
     }
 
-    /// The fix that restores change `ix`'s before image, not sent yet; `None` when it cannot be
-    /// made, with the card saying why.
-    fn revert_fix(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<Fix> {
-        let data = self.data.as_ref()?;
-        let change = data.folded.changes.get(ix)?;
-        // As the buttons are: disabled, saying why, while the credential may not change the
-        // branch.
-        if self.cards.get(ix)?.fix.done() || self.change_refusal(cx).is_some() {
-            return None;
+    fn reject_level(&mut self, level: outline::Level, cx: &mut Context<Self>) {
+        let leaves = self.level_leaves(level);
+        self.reject(&leaves, cx);
+    }
+
+    /// X and ⇧X: rejects the leaf selected in the record, the selected entity, or its type.
+    fn reject_selected(&mut self, of_type: bool, cx: &mut Context<Self>) {
+        if !self.cards_shown() {
+            return;
         }
-        if self.merge_may_land(cx) || self.branch_deleted {
-            let reason = if self.branch_deleted {
-                BRANCH_DELETED
-            } else {
-                MERGE_RUNNING
-            };
-            self.cards[ix].fix = FixState::Refused(reason.into());
-            cx.notify();
-            return None;
+        let leaves = self.selected_leaves(of_type);
+        self.reject(&leaves, cx);
+    }
+
+    /// U and ⇧A: marks the leaf selected in the record or the selected entity not looked at,
+    /// or the selected entity's type looked at.
+    fn look_selected(&mut self, of_type: bool, seen: bool, cx: &mut Context<Self>) {
+        if !self.cards_shown() {
+            return;
         }
-        let Some(schema) = self.session.read(cx).schema_model() else {
-            self.cards[ix].fix = FixState::Refused("The schema has not loaded yet.".into());
-            cx.notify();
-            return None;
-        };
-        let query = match revert_query(&schema, change) {
-            Ok(query) => query,
-            Err(reason) => {
-                self.cards[ix].revert_blocked = Some(reason.0);
-                cx.notify();
-                return None;
-            }
-        };
-        let lists = change.after.as_ref().is_some_and(|after| {
-            schema.node(&change.type_name).is_some_and(|node| {
-                node.properties.iter().any(|property| {
-                    property.list
-                        && change
-                            .before
-                            .as_ref()
-                            .and_then(|before| before.properties.get(&property.name))
-                            != after.properties.get(&property.name)
-                })
+        let leaves = self.selected_leaves(of_type);
+        self.look(&leaves, seen, cx);
+    }
+
+    /// N: the next entity with a conflict not rejected, else the next with a change nobody
+    /// looked at, after the selected one and round again, through the whole branch: the
+    /// footer counts every one, so a filter that hides it is cleared, and a folded type opens.
+    fn next_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(data) = &self.data else { return };
+        let order: Vec<usize> = data
+            .outline
+            .iter()
+            .flat_map(|t| t.groups.iter().copied())
+            .collect();
+        if order.is_empty() {
+            return;
+        }
+        let from = self
+            .selected_group_ix()
+            .and_then(|g| order.iter().position(|&o| o == g))
+            .map_or(0, |at| at + 1);
+        let unseen = |group: usize, conflicts: bool| {
+            data.leaves.of_group(group).iter().any(|&leaf| {
+                let decided = self.draft.looked_at(&data.leaves, leaf);
+                let conflict = matches!(
+                    self.digest.fates.get(leaf),
+                    Some(Fate::Undone(crate::decisions::Undone::Conflict))
+                );
+                if conflicts { conflict } else { !decided }
             })
-        });
-        if lists && !self.shows_head() {
-            self.cards[ix].revert_blocked = Some(LIST_NEEDS_HEAD.into());
-            cx.notify();
-            return None;
-        }
-        if revert_deletes(change) && !self.shows_head() {
-            self.cards[ix].revert_blocked = Some(ADDITION_NEEDS_HEAD.into());
-            cx.notify();
-            return None;
-        }
-        let request = ChangeRequest {
-            query: query.text.clone(),
-            name: Some(query.name.clone()),
-            params: query.params_value(),
-            branch: Some(self.branch.clone()),
         };
-        Some(Fix {
-            key: change.key(),
-            request,
-            description: format!("Revert {} {}", change.type_name, change.id),
-            edited: false,
-            after: None,
-        })
+        let found = [true, false].into_iter().find_map(|conflicts| {
+            (0..order.len())
+                .map(|k| order[(from + k) % order.len()])
+                .find(|&group| unseen(group, conflicts))
+        });
+        let Some(group) = found else { return };
+        if !self.visible_groups().contains(&group) && self.searched.matched.is_some() {
+            self.search
+                .update(cx, |search, cx| search.set_text("", window, cx));
+            self.searched = Searched::default();
+            self.lay_out_in_place();
+        }
+        self.select_group(group, cx);
     }
 
     /// A merge is out: its check, its request, or the read of the target's history that settles
@@ -2104,7 +2189,6 @@ impl ReviewView {
             request,
             description: format!("Edit {} {}", change.type_name, change.id),
             edited: true,
-            after: None,
         };
         self.cards[ix].fix = FixState::Saving;
         self.queue_fix(fix, cx);
@@ -2151,48 +2235,14 @@ impl ReviewView {
             WriteOutcome::NotSent { reason } => FixState::NotSent(reason),
             WriteOutcome::Unknown { .. } => FixState::Unknown,
         };
-        let landed = matches!(
-            fix,
-            FixState::Reverted { .. } | FixState::Edited { .. } | FixState::Unchanged
-        );
-        let unknown = matches!(fix, FixState::Unknown);
         // Found by the change's key: a Refresh while the fix was out may have moved its card.
         if let Some(card) = self.card_of(key).and_then(|ix| self.cards.get_mut(ix)) {
-            if matches!(fix, FixState::Reverted { .. }) {
-                card.reviewed = true;
-            }
             card.fix = fix;
-        }
-        if !landed {
-            self.drop_fixes_after(key, unknown);
         }
         self.send_next_fix(cx);
         self.writes_settled(cx);
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
-    }
-
-    /// Drops the queued fixes that wait for the fix with `key`, which did not land, or whose
-    /// outcome is `unknown`: the old relationship of a move is not restored with the new one
-    /// perhaps still there.
-    fn drop_fixes_after(&mut self, key: &str, unknown: bool) {
-        let why = if unknown {
-            "whether the relationship that replaced it was removed is not known; check History \
-             before moving it back"
-        } else {
-            "the relationship that replaced it was not removed first"
-        };
-        let (dropped, kept): (Vec<Fix>, Vec<Fix>) = std::mem::take(&mut self.fix_queue)
-            .into_iter()
-            .partition(|fix| fix.after.as_deref() == Some(key));
-        self.fix_queue = kept.into();
-        for fix in dropped {
-            self.fixes_running = self.fixes_running.saturating_sub(1);
-            self.fixes_in_flight.remove(&fix.key);
-            if let Some(card) = self.card_of(&fix.key).and_then(|ix| self.cards.get_mut(ix)) {
-                card.fix = FixState::NotSent(why.into());
-            }
-        }
     }
 
     /// The review in a sentence: what changed, in how many commits, by whom.
@@ -2240,8 +2290,8 @@ impl ReviewView {
         }
     }
 
-    /// Folds the runs too long to read row by row the first time the review is shown, when it
-    /// holds others ([`change_cards::starts_folded`]); a review read again keeps the person's
+    /// Folds the types too long to read row by row the first time the review is shown, when
+    /// it holds others ([`change_cards::FOLD_PAST`]); a review read again keeps the person's
     /// folds.
     fn fold_large_once(&mut self) {
         if self.folded_large {
@@ -2252,13 +2302,16 @@ impl ReviewView {
             return;
         }
         self.folded_large = true;
-        let keys: Vec<_> = change_cards::starts_folded(&self.headers)
-            .map(|run| run_key(run, data))
-            .collect();
-        if !keys.is_empty() {
-            self.collapsed_runs.extend(keys);
-            self.lay_out();
+        if data.outline.len() < 2 {
+            return;
         }
+        let keys: Vec<_> = data
+            .outline
+            .iter()
+            .filter(|t| t.groups.len() > change_cards::FOLD_PAST)
+            .map(|t| (t.is_edge, t.type_name.clone()))
+            .collect();
+        self.collapsed_types.extend(keys);
     }
 
     /// The conflict a merge would stop on at the entity of `group`'s own change, by the dry
@@ -2311,11 +2364,11 @@ impl ReviewView {
     fn render_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         list(
             self.list_state.clone(),
-            cx.processor(|this, row, window, cx| this.render_row(row, window, cx)),
+            cx.processor(|this, row, _window, cx| this.render_outline_row(row, cx)),
         )
         .flex_1()
         .min_h_0()
-        .py(px(space::MD))
+        .py(px(space::SM))
         .into_any_element()
     }
 
@@ -2348,6 +2401,8 @@ impl ReviewView {
     /// answer, shown or still to come, is not shown.
     fn mark_newer(&mut self, cx: &mut Context<Self>) {
         self.newer = true;
+        // Its confirmation describes the head the review was read at, which moved.
+        self.close_finish_unstarted();
         self.preview = Preview::Unread;
         self._preview_task = None;
         cx.emit(ItemEvent::UpdateTab);
@@ -2455,7 +2510,15 @@ impl ReviewView {
 
     /// Merges the branch into the target after checking the branch still sits at the head this
     /// review holds. The outcome is shown, then confirmed against the target's history.
+    #[cfg(test)]
     pub fn merge(&mut self, cx: &mut Context<Self>) {
+        let bound = self.bound_head.clone();
+        self.merge_at(bound, cx);
+    }
+
+    /// [`Self::merge`] of the branch only while its head is `bound`: a finish's plan passes
+    /// the head its own writes left (spec 054), never one a read since took in its place.
+    pub(crate) fn merge_at(&mut self, bound: Option<String>, cx: &mut Context<Self>) {
         if !self.mergeable(cx) || self.merge_refusal(cx).is_some() {
             return;
         }
@@ -2465,7 +2528,6 @@ impl ReviewView {
         let session = self.session.clone();
         let branch = self.branch.clone();
         let target = self.target.clone();
-        let bound = self.bound_head.clone();
         self._merge_task = Some(cx.spawn(async move |this, cx| {
             let read = session.update(cx, |session, cx| session.merge_base(&branch, &target, cx));
             let (head, before) = match read.await {
@@ -2658,7 +2720,6 @@ impl ReviewView {
     // ---- rendering ----
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let focus = self.focus_handle.clone();
         let sentence = match (&self.load, &self.data) {
             (LoadState::Ready, Some(_)) => self.summary.clone(),
             (LoadState::Loading { folded }, _) => {
@@ -2681,8 +2742,7 @@ impl ReviewView {
             _ => String::new(),
         };
 
-        // What is reviewed (everything since the fork, or one commit) and a search over the
-        // changes.
+        // What is reviewed: everything since the fork, or one commit.
         let scope_label = match &self.scope {
             None => "Since the fork".to_owned(),
             Some(id) => format!("Commit {}", short_commit_id(id)),
@@ -2709,54 +2769,31 @@ impl ReviewView {
                 };
                 Some(cx.new(|cx| ScopeMenu::new(commits, scope, choose, cx)))
             });
-        // The search and the layout switch are pills too, so the row is one height and shape.
-        let search = studio_ui::ds::pill_search("review-search", self.search.clone(), cx)
-            .w(px(studio_ui::ds::size::FIELD));
-        let layout = self.layout;
-        let segment =
-            |id: &'static str, label: &'static str, this: ReviewLayout, tip: &'static str| {
-                let focus = focus.clone();
-                studio_ui::ds::pill_segment(id, label, layout == this, cx)
-                    .tip_fn(move |_, cx| {
-                        studio_ui::ds::tooltip_for_action_in_view(tip, &SwitchLayout, &focus, cx)
-                    })
-                    .on_click(cx.listener(move |view, _, _, cx| view.set_layout(this, cx)))
-            };
-        let layouts = studio_ui::ds::pill_segments("review-layout", cx)
-            .child(segment(
-                "layout-feed",
-                "Feed",
-                ReviewLayout::Feed,
-                "One row per type changed, its entities under it",
-            ))
-            .child(segment(
-                "layout-split",
-                "Split",
-                ReviewLayout::Split,
-                "The changes listed beside one record at a time",
-            ));
         let ready = self.data.is_some() && matches!(self.load, LoadState::Ready);
 
-        // The facts under the heading, as the commit view's: what changed, then where the
-        // branch forked from its target.
+        // The facts under the heading, as the commit view's: who made it, then where the
+        // branch forked from its target. What changed, by type, is the outline's (spec 054).
         let mut facts: Vec<AnyElement> = Vec::new();
-        // Once read, what changed is the summary line under the heading (spec 033); the facts
-        // say who made it and where it forked.
-        let summary = self.data.as_ref().filter(|_| ready).and_then(|data| {
-            data.counts
-                .iter()
-                .any(|c| c.added + c.changed + c.removed > 0)
-                .then(|| {
-                    change_cards::summary_line(&data.counts, self.session.read(cx).type_tints(), cx)
-                })
-        });
+        let changed = self
+            .data
+            .as_ref()
+            .is_some_and(|data| !data.folded.changes.is_empty());
         if ready {
-            if summary.is_none() {
+            if !changed || self.made_by.is_empty() {
                 facts.push(studio_ui::ds::text::meta(sentence).into_any_element());
-            } else if !self.made_by.is_empty() {
+            } else {
+                // The totals, said once here: the outline's rows say only the exceptions.
+                let changes = self.data.as_ref().map_or(0, |data| data.leaves.len());
                 facts.push(
-                    studio_ui::ds::meta(IconName::GitCommit, self.made_by.clone())
-                        .into_any_element(),
+                    studio_ui::ds::meta(
+                        IconName::GitCommit,
+                        format!(
+                            "{} · {}",
+                            studio_ui::plural(changes, "change", "changes"),
+                            self.made_by
+                        ),
+                    )
+                    .into_any_element(),
                 );
             }
         } else if !sentence.is_empty() {
@@ -2809,13 +2846,14 @@ impl ReviewView {
                                 h_flex()
                                     .gap(px(space::CONTROLS))
                                     .items_center()
-                                    .child(search)
                                     .child(studio_ui::ds::control_chip(
                                         "review-scope-chip",
                                         scope_menu,
                                     ))
                                     .when(ready, |row| row.child(self.render_summarize_button(cx)))
-                                    .child(layouts),
+                                    .when(ready && changed, |row| {
+                                        row.child(self.render_decisions_menu(cx))
+                                    }),
                             ),
                     )
                     .child(studio_ui::ds::text::heading(format!(
@@ -2824,11 +2862,33 @@ impl ReviewView {
                     )))
                     .when(!facts.is_empty(), |header| {
                         header.child(studio_ui::ds::meta_row(facts).flex_wrap())
-                    })
-                    .children(summary),
+                    }),
             )
             .children(self.render_ai_summary(cx))
             .children(self.render_notices(cx))
+            .into_any_element()
+    }
+
+    /// The header's … menu: what is done to every change at once, Reject all and Mark all looked
+    /// at, each with its key (spec 054). The outline has no row for the whole branch.
+    fn render_decisions_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        PopoverMenu::new("review-decisions")
+            // The tooltip is the menu's: shown only while the menu is closed.
+            .trigger_with_tooltip(
+                studio_ui::ds::icon_button("review-decisions-button", IconName::Ellipsis)
+                    .aria_label("Every change"),
+                |_, cx| studio_ui::ds::tooltip_view("Every change", cx),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| {
+                Some(outline::menu_for(
+                    &view,
+                    ReviewView::branch_menu,
+                    window,
+                    cx,
+                ))
+            })
             .into_any_element()
     }
 
@@ -2889,159 +2949,33 @@ impl ReviewView {
                 Some(refresh("refresh-newer", cx)),
             ));
         }
+        // Conflicts the dry run found that no change here stands for: no decision resolves
+        // them, so they say so in the server's words (spec 054).
+        let unplaced = self.unplaced_conflicts();
+        if let Some(first) = unplaced.first()
+            && matches!(self.merge, MergeState::Idle)
+        {
+            let count = unplaced.len();
+            let words = format!(
+                "A merge into {} would stop on {} no change here stands for: {}",
+                self.target,
+                studio_ui::plural(count, "conflict", "conflicts"),
+                studio_ui::clause(&first.message)
+            );
+            notices.push(notice(
+                Severity::Warning,
+                words,
+                Some(
+                    studio_ui::ds::button("show-unplaced-conflicts", "Show conflicts")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_conflicts(cx)))
+                        .into_any_element(),
+                ),
+            ));
+        }
         if let Some(banner) = self.render_merge_banner(cx) {
             notices.push(banner);
         }
         notices
-    }
-
-    /// Under the changes, the merge: what it would do now, by the dry run read with the
-    /// review, whether it deletes the branch, and the button.
-    fn render_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.data.is_none() || !matches!(self.load, LoadState::Ready) {
-            return None;
-        }
-        let focus = self.focus_handle.clone();
-        let mergeable = self.mergeable(cx);
-        let merge_refused = self.merge_refusal(cx);
-        let merge_button = studio_ui::ds::button("merge", format!("Merge into {}", self.target))
-            .style(ButtonStyle::Filled)
-            // A key the credential may not use is not shown, as it is not registered.
-            .when(merge_refused.is_none(), |button| {
-                button.key_binding(KeyBinding::for_action_in(&Merge, &focus, cx))
-            })
-            .disabled(!mergeable || merge_refused.is_some())
-            .tip_fn({
-                let cli = format!(
-                    "omnigraph branch merge {} --into {}{}",
-                    self.branch,
-                    self.target,
-                    if self.delete_after_merge(cx) {
-                        " --delete-branch"
-                    } else {
-                        ""
-                    }
-                );
-                // A disabled Merge says why (constitution VI).
-                let title = merge_refused
-                    .clone()
-                    .or_else(|| self.merge_blocked(cx))
-                    .unwrap_or_else(|| "Merge after checking the branch has not moved".to_owned());
-                move |_, cx| studio_ui::ds::tooltip_with_meta(title.clone(), None, cli.clone(), cx)
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.merge(cx)));
-
-        let mark = |name: IconName, color: Color| {
-            studio_ui::ds::icon::meta(name)
-                .color(color)
-                .into_any_element()
-        };
-        let (status, icon): (String, Option<AnyElement>) = match &self.preview {
-            Preview::Reading => (
-                "Checking the merge…".to_owned(),
-                Some(studio_ui::ds::spinner().into_any_element()),
-            ),
-            Preview::Merges(BranchMergeOutcome::FastForward) => (
-                format!("Merges cleanly into {} as a fast-forward", self.target),
-                Some(mark(IconName::Check, Color::Success)),
-            ),
-            Preview::Merges(BranchMergeOutcome::AlreadyUpToDate) => (
-                format!("Already merged into {}", self.target),
-                Some(mark(IconName::Check, Color::Muted)),
-            ),
-            Preview::Merges(_) => (
-                format!("Merges cleanly into {}", self.target),
-                Some(mark(IconName::Check, Color::Success)),
-            ),
-            Preview::Conflicts(conflicts) => (
-                format!(
-                    "{} {} a merge into {}. Fix each on the branch, then merge.",
-                    studio_ui::plural(conflicts.len(), "conflict", "conflicts"),
-                    if conflicts.len() == 1 {
-                        "stops"
-                    } else {
-                        "stop"
-                    },
-                    self.target
-                ),
-                Some(mark(IconName::Warning, Color::Warning)),
-            ),
-            Preview::Unread => (String::new(), None),
-        };
-        let show_conflicts = matches!(self.preview, Preview::Conflicts(_)).then(|| {
-            studio_ui::ds::button(
-                "toggle-preview-conflicts",
-                if self.show_conflicts {
-                    "Show changes"
-                } else {
-                    "Show conflicts"
-                },
-            )
-            .style(ButtonStyle::Outlined)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_conflicts(cx)))
-        });
-        let delete_refused = self.delete_refusal(cx);
-        // The checkbox is off while Merge is, saying why as Merge does (constitution VI).
-        let delete_blocked = delete_refused.clone().or_else(|| self.merge_blocked(cx));
-        Some(
-            h_flex()
-                .flex_none()
-                .px(px(space::EDGE))
-                .py(px(space::LG))
-                .gap(px(space::CONTROLS))
-                .items_center()
-                .border_t_1()
-                .border_color(studio_ui::ds::surface::rule(cx))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(space::INLINE))
-                        .items_center()
-                        .children(icon)
-                        .when(!status.is_empty(), |row| {
-                            row.child(div().min_w_0().child(studio_ui::ds::text::body(status)))
-                        }),
-                )
-                .children(show_conflicts)
-                .when(self.branch != "main", |row| {
-                    // A branch the credential may not delete stays, unchecked, saying why.
-                    let deletable = mergeable && delete_refused.is_none();
-                    row.child(
-                        studio_ui::ds::checkbox(
-                            "delete-after-merge",
-                            self.delete_branch && delete_refused.is_none(),
-                            "Delete the branch after merging",
-                            !deletable,
-                            cx,
-                        )
-                        .when_some(delete_blocked, |checkbox, reason| {
-                            checkbox.tip(studio_ui::ds::tooltip(reason))
-                        })
-                        .when(deletable, |checkbox| {
-                            checkbox.on_click(cx.listener(|this, _, _, cx| {
-                                this.delete_branch = !this.delete_branch;
-                                cx.notify();
-                            }))
-                        }),
-                    )
-                })
-                .child(merge_button)
-                .into_any_element(),
-        )
-    }
-
-    /// Switches between the feed and one record at a time, and remembers it.
-    fn set_layout(&mut self, layout: ReviewLayout, cx: &mut Context<Self>) {
-        if self.layout == layout {
-            return;
-        }
-        self.layout = layout;
-        if cx.has_global::<StudioSettings>() {
-            studio_settings::update(cx, |settings| settings.studio.review_layout = layout);
-        }
-        self.lay_out_in_place();
-        cx.notify();
     }
 
     // ---- a model's summary (spec 019) ----
@@ -3396,583 +3330,6 @@ impl ReviewView {
             .into_any_element()
     }
 
-    fn render_row(
-        &mut self,
-        row: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.data.is_none() {
-            return div().into_any_element();
-        }
-        let Some(kind) = self.rows.get(row).copied() else {
-            return div().into_any_element();
-        };
-        match (self.layout, kind) {
-            (ReviewLayout::Feed, Row::Header(ix)) => self.feed_section_row(ix, cx),
-            (ReviewLayout::Feed, Row::Entity(group)) => {
-                let first = row == 0 || matches!(self.rows[row - 1], Row::Header(_));
-                let last = self
-                    .rows
-                    .get(row + 1)
-                    .is_none_or(|next| matches!(next, Row::Header(_)));
-                self.feed_entity_row(group, first, last, cx)
-            }
-            (ReviewLayout::Split, Row::Header(ix)) => self.split_group_row(ix, cx),
-            (ReviewLayout::Split, Row::Entity(group)) => self.split_item_row(group, cx),
-        }
-    }
-
-    /// The section a run opens, in the view's words, above the run's row.
-    fn section_title(&self, run: &GroupRun) -> Option<String> {
-        run.section
-            .map(|section| change_cards::section_words(section).to_owned())
-    }
-
-    /// The feed's row for a run of one type: a status dot, "1 changed in Task", and when; it
-    /// folds the run's entities away and back. Which properties changed is each entity's row's
-    /// to say.
-    fn feed_section_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(data) = &self.data else {
-            return div().into_any_element();
-        };
-        let run = &self.headers[ix];
-        let key = run_key(run, data);
-        let folded = self.collapsed_runs.contains(&key);
-        let facts = self.run_facts.get(ix).cloned().unwrap_or_default();
-        let detail = change_cards::run_detail(run);
-        let when = facts.latest.map(|at| {
-            let ago = studio_ui::relative_time(at, studio_ui::now_micros());
-            if facts.commits > 1 {
-                format!(
-                    "{} · {ago}",
-                    studio_ui::plural(facts.commits, "commit", "commits")
-                )
-            } else {
-                ago
-            }
-        });
-        change_cards::run_row(
-            ("run", ix),
-            run,
-            change_cards::RunWords {
-                section: self.section_title(run),
-                detail,
-                when,
-            },
-            folded,
-            cx.listener(move |this, _, _, cx| this.toggle_run(key.clone(), cx)),
-            self.session.read(cx).type_tints(),
-            cx,
-        )
-    }
-
-    /// What a group's row names: what happened to its entity, the entity's name (a
-    /// relationship's ends), and its id when the name is not it.
-    fn group_identity(
-        &self,
-        data: &ReviewData,
-        group: usize,
-    ) -> (ChangeKind, String, Option<String>) {
-        change_cards::identity(
-            &data.groups,
-            &data.folded,
-            group,
-            data.schema.as_deref(),
-            &self.names,
-        )
-    }
-
-    /// What a group's row says of its review: a fix's state, how many of its changes are not
-    /// reviewed, or that it is.
-    fn group_status(&self, data: &ReviewData, group: usize) -> Option<(String, Color)> {
-        let g = &data.groups.groups[group];
-        let unreviewed = self.group_unreviewed(g);
-        let total = usize::from(g.change.is_some()) + g.relationships.len();
-        if let Some(status) = g.change.and_then(|own| fix_status(&self.cards[own].fix)) {
-            Some(status)
-        } else if self.conflict_of(data, group).is_some() {
-            Some((format!("Conflicts with {}", self.target), Color::Conflict))
-        } else if unreviewed == 0 {
-            Some(("Reviewed".to_owned(), Color::Muted))
-        } else if unreviewed < total {
-            Some((
-                format!("{unreviewed} of {total} not reviewed"),
-                Color::Muted,
-            ))
-        } else {
-            None
-        }
-    }
-
-    fn selected_group(&self, data: &ReviewData) -> Option<usize> {
-        self.selected.and_then(|s| data.groups.home.get(s).copied())
-    }
-
-    /// One entity's row in the feed's table under its type: a chevron, its name, what changed
-    /// in a few words, its state and its id; unfolded, what changed in full. The table is
-    /// drawn row by row: the first and last rows carry its rounded ends.
-    fn feed_entity_row(
-        &self,
-        group: usize,
-        first: bool,
-        last: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(data) = &self.data else {
-            return div().into_any_element();
-        };
-        let selected = self.selected_group(data) == Some(group);
-        let open = self
-            .expanded
-            .contains(&group_id(&data.groups.groups[group]));
-        let reviewed = self.group_unreviewed(&data.groups.groups[group]) == 0;
-        let (kind, name, id) = self.group_identity(data, group);
-        let status = self.group_status(data, group);
-        let summary = change_cards::entity_summary(&data.folded, &data.groups.groups[group]);
-        let body = open.then(|| self.entity_body(data, group, cx));
-        // A node's page opens where the review holds it; a relationship's ends have theirs.
-        let open_button = (!data.groups.groups[group].is_edge).then(|| {
-            change_cards::open_button(
-                ("open-change", group),
-                &self.focus_handle,
-                cx.listener(move |this, _, window, cx| {
-                    this.select_group(group, cx);
-                    this.open_selected_page(window, cx);
-                }),
-            )
-        });
-        change_cards::entity_row(
-            change_cards::EntityRow {
-                id: ("change-head", group).into(),
-                kind,
-                name,
-                entity_id: id,
-                summary,
-                status,
-                first,
-                last,
-                open,
-                selected,
-                dimmed: reviewed,
-                open_button,
-            },
-            body,
-            cx.listener(move |this, _, _, cx| this.click_group(group, cx)),
-            cx,
-        )
-    }
-
-    /// The split's label for a run of one type: the type with its counts, folding its items.
-    fn split_group_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(data) = &self.data else {
-            return div().into_any_element();
-        };
-        let run = &self.headers[ix];
-        let key = run_key(run, data);
-        v_flex()
-            .w_full()
-            .children(self.section_title(run).map(|title| {
-                div()
-                    .px(px(space::XL))
-                    .pt(px(space::LG))
-                    .child(studio_ui::ds::text::meta(title))
-            }))
-            .child(
-                h_flex()
-                    .id(("run", ix))
-                    .px(px(space::XL))
-                    .pt(px(space::MD))
-                    .pb(px(space::XS))
-                    .gap(px(space::SM))
-                    .items_center()
-                    .cursor_pointer()
-                    .child(studio_ui::kind_swatch(
-                        &run.type_name,
-                        run.is_edge,
-                        self.session.read(cx).type_tints(),
-                        cx,
-                    ))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            studio_ui::ds::text::muted(run.type_name.clone())
-                                .single_line()
-                                .truncate(),
-                        ),
-                    )
-                    .child(change_counts(run.added, run.changed, run.removed))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_run(key.clone(), cx))),
-            )
-            .into_any_element()
-    }
-
-    /// One change in the split's list: a dot of its kind, its name, and a check once reviewed.
-    fn split_item_row(&self, group: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(data) = &self.data else {
-            return div().into_any_element();
-        };
-        let selected = self.selected_group(data) == Some(group);
-        let reviewed = self.group_unreviewed(&data.groups.groups[group]) == 0;
-        let (kind, name, _) = self.group_identity(data, group);
-        let hover = studio_ui::ds::surface::hover(cx);
-        div()
-            .w_full()
-            .px(px(space::MD))
-            .child(
-                h_flex()
-                    .id(("item", group))
-                    .h(px(studio_ui::ds::size::ROW))
-                    .px(px(space::MD))
-                    .gap(px(space::MD))
-                    .items_center()
-                    .rounded(px(radii(cx).sm))
-                    .cursor_pointer()
-                    .when(selected, |row| {
-                        row.bg(studio_ui::ds::surface::selected_document(cx))
-                    })
-                    .when(!selected, |row| row.hover(move |style| style.bg(hover)))
-                    .child(change_cards::kind_mark(("item-kind", group), kind))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            studio_ui::ds::text::body(name)
-                                .color(if reviewed {
-                                    Color::Muted
-                                } else {
-                                    Color::Default
-                                })
-                                .when(kind == ChangeKind::Removed, |name| name.strikethrough())
-                                .single_line()
-                                .truncate(),
-                        ),
-                    )
-                    .when(self.conflict_of(data, group).is_some(), |row| {
-                        row.child(
-                            studio_ui::ds::icon::meta(IconName::GitMergeConflict)
-                                .color(Color::Conflict),
-                        )
-                    })
-                    .when(reviewed, |row| {
-                        row.child(studio_ui::ds::icon::meta(IconName::Check).color(Color::Created))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_group(group, cx))),
-            )
-            .into_any_element()
-    }
-
-    /// The split's record: the selected group in full, with what can be done to it.
-    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(data) = &self.data else {
-            return div().into_any_element();
-        };
-        let Some(group) = self.selected_group(data) else {
-            return studio_ui::ds::empty_state(IconName::ListTree, "Choose a change")
-                .child(studio_ui::ds::state_detail(
-                    "Its record shows here, with what changed in it.",
-                ))
-                .into_any_element();
-        };
-        let g = &data.groups.groups[group];
-        let (kind, name, id) = self.group_identity(data, group);
-        let reviewed = self.group_unreviewed(g) == 0;
-        let next = self
-            .visible_groups()
-            .into_iter()
-            .skip_while(|&v| v != group)
-            .nth(1)
-            .map(|next| self.group_identity(data, next).1);
-        let crumb = h_flex()
-            .gap(px(space::SM))
-            .items_center()
-            .child(studio_ui::kind_swatch(
-                &g.type_name,
-                g.is_edge,
-                self.session.read(cx).type_tints(),
-                cx,
-            ))
-            .child(studio_ui::ds::text::muted(g.type_name.clone()))
-            .child(studio_ui::ds::text::meta(format!("· {}", kind.label())));
-        let sub = id.map(|id| studio_ui::ds::text::meta(id).buffer_font(cx));
-        let focus = self.focus_handle.clone();
-        let next_line = h_flex()
-            .pt(px(space::LG))
-            .gap(px(space::MD))
-            .items_center()
-            .child(
-                studio_ui::ds::button(
-                    "reviewed-next",
-                    if reviewed {
-                        "Next change"
-                    } else {
-                        "Reviewed, next"
-                    },
-                )
-                .style(ButtonStyle::Filled)
-                .key_binding(KeyBinding::for_action_in(&AcceptAndNext, &focus, cx))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.accept_and_next(&AcceptAndNext, window, cx)
-                })),
-            )
-            .children(next.map(|next| studio_ui::ds::text::muted(format!("Next: {next}"))));
-        div()
-            .id("review-detail")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .px(px(space::XXL))
-                    .pt(px(space::XL))
-                    .pb(px(space::XXL))
-                    .gap(px(space::SM))
-                    .child(crumb)
-                    .child(studio_ui::ds::text::heading(name))
-                    .children(sub)
-                    .child(
-                        div()
-                            .pt(px(space::MD))
-                            .child(self.entity_actions(data, group, cx)),
-                    )
-                    .child(self.entity_body(data, group, cx))
-                    .child(next_line),
-            )
-            .into_any_element()
-    }
-
-    /// Which of a group's long texts show whole, and what a fold's click does.
-    fn text_folds(&self, group: usize, cx: &mut Context<Self>) -> TextFolds {
-        // Drawn, the group is one of the review read.
-        let id = self.group_id(group).unwrap_or_default();
-        let whole: HashSet<SharedString> = self
-            .whole_texts
-            .iter()
-            .filter(|(g, _)| *g == id)
-            .map(|(_, name)| name.clone())
-            .collect();
-        let on_toggle = cx.listener(move |this, name: &SharedString, _, cx| {
-            let key = (id.clone(), name.clone());
-            if !this.whole_texts.remove(&key) {
-                this.whole_texts.insert(key);
-            }
-            cx.notify();
-        });
-        TextFolds {
-            whole: Rc::new(move |name| whole.contains(name)),
-            on_toggle: Rc::new(on_toggle),
-        }
-    }
-
-    /// What changed in a group, in full: its entity's property rows, then each relationship
-    /// change reviewed on it, each with its own Revert, then the relationships reviewed on
-    /// another entity that it is an end of. In the feed it ends with what can be done to it.
-    fn entity_body(&self, data: &ReviewData, ix: usize, cx: &mut Context<Self>) -> Div {
-        let group = &data.groups.groups[ix];
-        let schema = data.schema.as_deref();
-        let folds = self.text_folds(ix, cx);
-        let kind = self.group_identity(data, ix).0;
-        let rows = group
-            .change
-            .map(|own| change_cards::change_rows(&data.folded, own, schema, &data.card_rows));
-        // A group of many relationships shows its first few and more as they are asked for,
-        // and grows by itself through a relationship selected below them (from a mirror, or
-        // a change of a fix). Only the lines it shows are made.
-        let refused = self.change_refusal(cx);
-        let card_key = (group.type_name.clone(), group.id.clone());
-        let total = data.groups.line_count(ix);
-        let selected_group = self.selected_group(data);
-        // Looked for on the group the selection is reviewed on only, not through every
-        // group's lines at every frame.
-        let selected_at = self
-            .selected
-            .filter(|_| selected_group == Some(ix))
-            .and_then(|s| data.groups.line_of(ix, s));
-        let shown = self.card_lines.shown(&card_key, total, selected_at);
-        let left_out = total - shown;
-        let card_lines = data
-            .groups
-            .lines(&data.folded, ix, schema, &self.names, shown);
-        let (added, changed, removed) = (card_lines.added, card_lines.changed, card_lines.removed);
-        let lines: Vec<RelationshipLine> = card_lines
-            .entries
-            .into_iter()
-            .map(|entry| {
-                let change = entry.change;
-                let mirror = entry.net.is_none();
-                let moved_from = entry.replaces.as_ref().map(|(removed, _)| *removed);
-                // A mirror's other end is the group it is reviewed on.
-                let mut line = change_cards::relationship_line(
-                    entry,
-                    &data.folded,
-                    schema,
-                    &data.card_rows,
-                    "reviewed there",
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.select(change, cx)));
-                if mirror {
-                    return line;
-                }
-                let state = &self.cards[change];
-                let was = moved_from.map(|removed| &self.cards[removed]);
-                let hover = SharedString::from(format!("relationship-{change}"));
-                let blocked = refused
-                    .clone()
-                    .or_else(|| state.revert_blocked.clone())
-                    .or_else(|| was.and_then(|was| was.revert_blocked.clone()));
-                let done = state.fix.done()
-                    || was.is_some_and(|was| was.fix.done())
-                    || self.merge_may_land(cx);
-                let reviewed = state.reviewed && was.is_none_or(|was| was.reviewed);
-                let fix = match was {
-                    Some(was) if state.fix == FixState::Idle => was.fix.clone(),
-                    _ => state.fix.clone(),
-                };
-                let branch = self.branch.clone();
-                let revert =
-                    studio_ui::ds::row_icon_button(("revert-relationship", change), IconName::Undo)
-                        .style(ButtonStyle::Subtle)
-                        .visible_on_hover(hover.clone())
-                        .disabled(blocked.is_some() || done)
-                        .tip_fn(move |_, cx| match &blocked {
-                            Some(reason) => studio_ui::ds::tooltip_view(reason.clone(), cx),
-                            None => studio_ui::ds::tooltip_with_meta(
-                                if moved_from.is_some() {
-                                    "Move this relationship back"
-                                } else {
-                                    "Revert this relationship change"
-                                },
-                                Some(&RevertAndNext),
-                                format!("Writes to {branch}, bound to the reviewed head"),
-                                cx,
-                            ),
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| this.revert_line(change, cx)));
-                // The selected change is what ⌥⌘Z reverts: a group without its own change
-                // selects its first relationship, which shows it.
-                line = line
-                    .selected(
-                        self.selected
-                            .is_some_and(|s| s == change || Some(s) == moved_from),
-                    )
-                    .hollow(reviewed)
-                    .hover_group(hover)
-                    .action(revert);
-                if let Some((text, color)) = fix_status(&fix) {
-                    line = line.status(text, color);
-                }
-                line
-            })
-            .collect();
-        let more = (left_out > 0).then(|| {
-            change_cards::more_lines_button(
-                ix,
-                left_out,
-                cx.listener(move |this, _, _, cx| {
-                    this.card_lines.show_more(card_key.clone(), shown);
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
-        });
-        let actions = (self.layout == ReviewLayout::Feed).then(|| {
-            div()
-                .pt(px(space::MD))
-                .child(self.entity_actions(data, ix, cx))
-        });
-        change_cards::entity_body(
-            rows,
-            kind,
-            Some(&folds),
-            lines,
-            (added, changed, removed),
-            more,
-            cx,
-        )
-        .when(self.layout == ReviewLayout::Feed, |body| {
-            body.px(px(space::LG)).pb(px(space::LG))
-        })
-        .children(actions)
-    }
-
-    /// What can be done to a group: mark it reviewed, edit its node on the branch, revert
-    /// its change. A credential the access route refused changes on the branch writes
-    /// nothing here: Edit and Revert are disabled with that reason (spec 002).
-    fn entity_actions(&self, data: &ReviewData, ix: usize, cx: &mut Context<Self>) -> Div {
-        let group = &data.groups.groups[ix];
-        let focus = self.focus_handle.clone();
-        let reviewed = self.group_unreviewed(group) == 0;
-        let review_button = studio_ui::ds::button(
-            ("reviewed", ix),
-            if reviewed {
-                "Reviewed"
-            } else {
-                "Mark reviewed"
-            },
-        )
-        .style(ButtonStyle::Outlined)
-        .toggle_state(reviewed)
-        .start_icon(Icon::new(IconName::Check))
-        .tip_fn({
-            let focus = focus.clone();
-            move |_, cx| {
-                studio_ui::ds::tooltip_for_action_in_view(
-                    "Mark this change reviewed and go to the next",
-                    &AcceptAndNext,
-                    &focus,
-                    cx,
-                )
-            }
-        })
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_reviewed(ix, cx)));
-        let mut actions = h_flex().gap(px(space::SM)).flex_wrap().child(review_button);
-        let refused = self.change_refusal(cx);
-        if let Some(own) = group.change {
-            let state = &self.cards[own];
-            let done = state.fix.done() || self.merge_may_land(cx);
-            if self.editable(own, cx) {
-                let branch = self.branch.clone();
-                let focus = focus.clone();
-                let refused = refused.clone();
-                actions = actions.child(
-                    studio_ui::ds::button(("edit", ix), "Edit")
-                        .style(ButtonStyle::Outlined)
-                        .start_icon(Icon::new(IconName::Pencil))
-                        .disabled(done || refused.is_some())
-                        .tip_fn(move |_, cx| match &refused {
-                            Some(reason) => studio_ui::ds::tooltip_view(reason.clone(), cx),
-                            None => studio_ui::ds::tooltip_for_action_in_view(
-                                format!("Change what {branch} holds now"),
-                                &EditChange,
-                                &focus,
-                                cx,
-                            ),
-                        })
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.open_edit(own, window, cx)),
-                        ),
-                );
-            }
-            let blocked = refused.clone().or_else(|| state.revert_blocked.clone());
-            let branch = self.branch.clone();
-            actions = actions.child(
-                studio_ui::ds::button(("revert", ix), "Revert")
-                    .style(ButtonStyle::Outlined)
-                    .start_icon(Icon::new(IconName::Undo))
-                    .disabled(blocked.is_some() || done)
-                    .tip_fn(move |_, cx| match &blocked {
-                        Some(reason) => studio_ui::ds::tooltip_view(reason.clone(), cx),
-                        None => studio_ui::ds::tooltip_with_meta(
-                            "Restore the value before this branch changed it",
-                            Some(&RevertAndNext),
-                            format!("Writes to {branch}, bound to the reviewed head"),
-                            cx,
-                        ),
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.revert(own, cx))),
-            );
-        }
-        actions
-    }
-
     /// Selects a group: its own change, or its first relationship's.
     fn select_group(&mut self, group: usize, cx: &mut Context<Self>) {
         let primary = self
@@ -4010,37 +3367,6 @@ fn notice(severity: Severity, text: String, action: Option<AnyElement>) -> AnyEl
         callout = callout.actions_slot(action);
     }
     callout.into_any_element()
-}
-
-/// What a feed's row says of a run beyond its type: how many commits made its changes, and the
-/// latest commit's time.
-#[derive(Debug, Clone, Default)]
-struct RunFacts {
-    commits: usize,
-    latest: Option<i64>,
-}
-
-fn run_facts(data: &ReviewData, run: &GroupRun, created: &HashMap<&str, i64>) -> RunFacts {
-    let mut commits: HashSet<&str> = HashSet::new();
-    for &g in &run.groups {
-        for change in data.groups.groups[g].changes() {
-            commits.extend(
-                data.folded.changes[change]
-                    .commits
-                    .iter()
-                    .map(String::as_str),
-            );
-        }
-    }
-    let latest = commits
-        .iter()
-        .filter_map(|id| created.get(id))
-        .copied()
-        .max();
-    RunFacts {
-        commits: commits.len(),
-        latest,
-    }
 }
 
 /// What the merge banner says the target's history showed of a merge that committed.
@@ -4180,26 +3506,6 @@ fn search_text_of(change: &FoldedChange) -> String {
 }
 
 /// A run's fold key: its section, whether it is of edges, and its type.
-fn run_key(run: &GroupRun, data: &ReviewData) -> (GroupSection, bool, String) {
-    let section = run
-        .groups
-        .first()
-        .map_or(GroupSection::Added, |&g| data.groups.groups[g].section);
-    (section, run.is_edge, run.type_name.clone())
-}
-
-/// The list's rows: each card the search leaves (`matched`, each change's match; every card
-/// without one), under a header for each run of one type, the first of a section carrying its
-/// title. A card matches when its own change or a relationship reviewed on it does. The headers
-/// count what the run shows.
-fn build_rows(data: &ReviewData, matched: Option<&[bool]>) -> (Vec<Row>, Vec<GroupRun>) {
-    let matches =
-        |change: usize| matched.is_none_or(|matched| matched.get(change).copied().unwrap_or(false));
-    change_cards::rows(&data.folded, &data.groups, |group| {
-        group.changes().any(matches)
-    })
-}
-
 /// Reads what the branch changed since its merge base with the target: the base and the head
 /// from `branches/merge-base`, then the branch's change feed after the base, folded up to the
 /// head and the change cap. A review of one commit, and a base the feed refuses as a start
@@ -4240,9 +3546,10 @@ async fn read_review(
                 fork_read: Some(read),
                 folded: Arc::new(ChangeFold::new().finish()),
                 groups: EntityGroups::default(),
+                outline: Arc::from([]),
                 search: SearchIndex::default(),
                 counts: Vec::new(),
-                revert_blocked: Vec::new(),
+                leaves: Leaves::default(),
                 by_entity: Vec::new(),
                 by_key: HashMap::new(),
                 card_rows: CardRows::default(),
@@ -4257,9 +3564,7 @@ async fn read_review(
         let start = format!("after:{fork}");
         return match fold_feed(&session, &branch, start, &head, folded, cx).await {
             Ok(fed) => {
-                let mut data = fed
-                    .into_review(&session, Some(fork), Some(head), false, cx)
-                    .await;
+                let mut data = fed.into_review(&session, Some(fork), Some(head), cx).await;
                 data.fork_read = Some(read);
                 Ok(data)
             }
@@ -4282,28 +3587,26 @@ struct Fed {
 }
 
 impl Fed {
-    /// The review of what was folded. A review of one commit (`one_commit`), like one the
-    /// change cap cut short, does not show what the branch holds now.
+    /// The review of what was folded.
     async fn into_review(
         self,
         session: &Entity<GraphSession>,
         fork: Option<String>,
         head: Option<String>,
-        one_commit: bool,
         cx: &mut AsyncApp,
     ) -> ReviewData {
         let fold = self.fold;
-        let shows_head = !one_commit && !self.partial;
         let schema = session.read_with(cx, |session, _| session.schema_model());
         let made_with = schema.clone();
-        let (folded, groups, search, revert_blocked, by_entity, by_key, marks) = cx
+        let (folded, (groups, outline), search, leaves, by_entity, by_key, marks) = cx
             .background_executor()
             .spawn(async move {
                 let folded = Arc::new(fold.finish());
                 let groups = EntityGroups::new(&folded, schema.as_deref());
                 let search = SearchIndex::new(folded.clone());
-                let marks = folded.changes.iter().map(mark_of).collect();
-                let revert_blocked = revert_checks(&folded, schema.as_deref(), shows_head);
+                let marks: Vec<u64> = folded.changes.iter().map(mark_of).collect();
+                let leaves = Leaves::new(&folded, &groups, schema.as_deref(), &marks);
+                let outline: Arc<[outline::OutlineType]> = outline::index(&folded, &groups).into();
                 let by_entity = entity_order(&folded.changes);
                 let by_key: HashMap<String, usize> = folded
                     .changes
@@ -4313,9 +3616,9 @@ impl Fed {
                     .collect();
                 (
                     folded,
-                    groups,
+                    (groups, outline),
                     search,
-                    revert_blocked,
+                    leaves,
                     by_entity,
                     by_key,
                     marks,
@@ -4332,9 +3635,10 @@ impl Fed {
             fork_read: None,
             folded,
             groups,
+            outline,
             search,
             counts,
-            revert_blocked,
+            leaves,
             by_entity,
             by_key,
             card_rows: CardRows::default(),
@@ -4778,9 +4082,7 @@ async fn read_review_since_merge(
         partial,
         moved_while_reading: false,
     };
-    let mut data = fed
-        .into_review(&session, Some(base), Some(head), false, cx)
-        .await;
+    let mut data = fed.into_review(&session, Some(base), Some(head), cx).await;
     data.merged_in = true;
     data.commits_capped = since.capped.clone();
     read.keep_since(true, since);
@@ -4848,7 +4150,7 @@ async fn read_commit_review(
         since.fork.clone()
     };
     let mut data = fed
-        .into_review(&session, fork, Some(since.head.clone()), true, cx)
+        .into_review(&session, fork, Some(since.head.clone()), cx)
         .await;
     data.merged_in = since.merged_in;
     data.commits_capped = since.capped.clone();
@@ -4942,6 +4244,13 @@ impl Render for ReviewView {
         if std::mem::take(&mut self.read_owed) {
             cx.defer_in(window, |this, _, cx| this.reload(cx));
         }
+        // The conflicts shown change with a dry run or a merge read: the digest follows.
+        let conflicted = self.conflicted_changes();
+        if conflicted != self.conflicted {
+            self.conflicted = conflicted;
+            self.refresh_digest();
+        }
+        self.want_relations(window, cx);
         let header = self.render_header(cx);
         let body = match (&self.load, &self.data) {
             (LoadState::Ready, Some(_)) if self.show_conflicts => self.render_conflicts(cx),
@@ -4959,24 +4268,31 @@ impl Render for ReviewView {
             (LoadState::Ready, Some(_)) => {
                 let rows = AnyView::from(self.list_view.clone())
                     .cached(StyleRefinement::default().size_full());
-                match self.layout {
-                    ReviewLayout::Feed => rows.into_any_element(),
-                    ReviewLayout::Split => h_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .items_stretch()
-                        .child(
-                            v_flex()
-                                .w(px(SPLIT_LIST_WIDTH))
-                                .flex_none()
-                                .min_h_0()
-                                .border_r_1()
-                                .border_color(studio_ui::ds::surface::rule(cx))
-                                .child(rows),
-                        )
-                        .child(self.render_detail(cx))
-                        .into_any_element(),
-                }
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .child(
+                        v_flex()
+                            .w(px(OUTLINE_WIDTH))
+                            .flex_none()
+                            .min_h_0()
+                            .border_r_1()
+                            .border_color(studio_ui::ds::surface::rule(cx))
+                            .child(
+                                div().px(px(space::MD)).pt(px(space::MD)).child(
+                                    studio_ui::ds::pill_search(
+                                        "review-search",
+                                        self.search.clone(),
+                                        cx,
+                                    )
+                                    .w_full(),
+                                ),
+                            )
+                            .child(rows),
+                    )
+                    .child(self.render_record(cx))
+                    .into_any_element()
             }
             (LoadState::Failed(error), _) => {
                 studio_ui::ds::error_state("The review could not be read", error.clone())
@@ -4999,45 +4315,72 @@ impl Render for ReviewView {
             .into_any_element(),
             _ => change_cards::reading_state(None).into_any_element(),
         };
-        // Typing in the search box must not move between cards.
-        let context =
+        // Typing in the search box must not move between entities, nor decide on them; the
+        // summary takes ↵ and Esc while it is open.
+        let mut context =
             studio_ui::ds::search_key_context("Review", &self.search.focus_handle(cx), window, cx);
+        if self.finishing.is_some() {
+            context.add("finishing");
+        }
+        let decides = self.decides() && self.data.is_some();
         v_flex()
             .key_context(context)
             .track_focus(&self.focus_handle)
             .size_full()
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
-            .on_action(cx.listener(Self::accept_and_next))
-            // Revert and Edit are registered only while the credential may change the branch,
-            // as their buttons are enabled (constitution VIII).
-            .when(self.change_refusal(cx).is_none(), |view| {
-                view.on_action(cx.listener(Self::revert_and_next))
-                    .on_action(cx.listener(|this, _: &EditChange, window, cx| {
-                        if this.cards_shown()
-                            && let Some(ix) = this.selected
-                        {
-                            this.open_edit(ix, window, cx);
-                        }
-                    }))
+            .on_action(cx.listener(|this, _: &NextOpen, window, cx| this.next_open(window, cx)))
+            .on_action(cx.listener(|this, _: &NextLeaf, _, cx| this.step_leaf(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousLeaf, _, cx| this.step_leaf(false, cx)))
+            // Deciding writes nothing; it is offered wherever this review decides (spec 054).
+            // Looking writes nothing and decides nothing: it is offered on any review read.
+            .when(self.data.is_some(), |view| {
+                view.on_action(cx.listener(|this, _: &MarkNotLookedAt, _, cx| {
+                    this.look_selected(false, false, cx)
+                }))
+                .on_action(cx.listener(|this, _: &MarkTypeLookedAt, _, cx| {
+                    this.look_selected(true, true, cx)
+                }))
+                .on_action(cx.listener(|this, _: &MarkBranchLookedAt, _, cx| {
+                    this.look_level(outline::Level::Branch, true, cx)
+                }))
             })
-            // Merge is registered only while the credential may merge and nothing blocks it,
-            // as its button says (constitution VIII).
-            .when(
-                self.merge_refusal(cx).is_none() && self.mergeable(cx),
-                |view| view.on_action(cx.listener(|this, _: &Merge, _, cx| this.merge(cx))),
-            )
-            // Unfolding a change and summarizing the review write nothing: they work whatever
-            // the credential may merge, as their buttons and row clicks do.
+            .when(decides, |view| {
+                view.on_action(
+                    cx.listener(|this, _: &Reject, _, cx| this.reject_selected(false, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &RejectType, _, cx| this.reject_selected(true, cx)),
+                )
+                .on_action(cx.listener(|this, _: &RejectBranch, _, cx| {
+                    this.reject_level(outline::Level::Branch, cx)
+                }))
+            })
+            // The footer's action is registered only while it can run, as its button says
+            // (constitution VIII).
+            .when(self.finish_blocked(cx).is_none(), |view| {
+                view.on_action(cx.listener(|this, _: &Finish, _, cx| this.finish(cx)))
+            })
+            .when(self.finishing.is_some(), |view| {
+                view.on_action(
+                    cx.listener(|this, _: &ConfirmFinish, _, cx| this.confirm_finish(cx)),
+                )
+                .on_action(cx.listener(|this, _: &CancelFinish, _, cx| this.cancel_finish(cx)))
+            })
+            // Edit is registered only while the credential may change the branch, as its
+            // button is enabled (constitution VIII).
+            .when(self.change_refusal(cx).is_none(), |view| {
+                view.on_action(cx.listener(|this, _: &EditChange, window, cx| {
+                    if this.cards_shown()
+                        && this.finishing.is_none()
+                        && let Some(ix) = this.selected
+                    {
+                        this.open_edit(ix, window, cx);
+                    }
+                }))
+            })
+            // Summarizing the review writes nothing: it works whatever the credential may do.
             .on_action(cx.listener(|this, _: &Summarize, _, cx| this.summarize(cx)))
-            .on_action(cx.listener(|this, _: &ToggleChange, _, cx| this.toggle_selected(cx)))
-            // The shared name a commit's tab answers to works here too, so one binding of it
-            // unfolds a change in both (spec 033).
-            .on_action(
-                cx.listener(|this, _: &studio_actions::changes::ToggleChange, _, cx| {
-                    this.toggle_selected(cx)
-                }),
-            )
             .when(self.selected_node().is_some(), |view| {
                 view.on_action(cx.listener(|this, _: &OpenChanged, window, cx| {
                     this.open_selected_page(window, cx)
@@ -5049,19 +4392,15 @@ impl Render for ReviewView {
                 this.reload(cx);
                 cx.propagate();
             }))
-            .on_action(
-                cx.listener(|this, _: &SwitchLayout, _, cx| {
-                    this.set_layout(this.layout.other(), cx)
-                }),
-            )
             .child(header)
             .child(body)
+            .children(self.render_finishing(cx))
             .children(self.render_footer(cx))
     }
 }
 
-/// The split's list of changes, beside its record.
-const SPLIT_LIST_WIDTH: f32 = 300.;
+/// The outline's width, beside the record.
+const OUTLINE_WIDTH: f32 = 300.;
 
 /// A review's list of changes as a view of its own, drawn cached and again when the review
 /// notifies (it observes it), as History's rows are (`docs/drawing.md`): a key typed in the
@@ -5185,10 +4524,10 @@ pub(crate) mod tests {
         assert!(!text.contains("lovelace"));
     }
 
-    /// A card shows when its own change or a relationship on it matches the search, the first
-    /// run of a section carries its title, and each header counts what its run shows.
+    /// An entity shows in the outline when its own change or a relationship on it matches the
+    /// search, under its type, which counts what it shows (spec 054).
     #[test]
-    fn a_search_keeps_the_cards_whose_changes_match_and_headers_count_what_shows() {
+    fn a_search_keeps_the_entities_whose_changes_match_and_types_count_what_shows() {
         let schema = SchemaModel::parse(
             "node Person {\n    slug: String @key\n    name: String?\n}\n\
              node Note {\n    slug: String @key\n    title: String?\n}\n\
@@ -5213,14 +4552,16 @@ pub(crate) mod tests {
         };
         let groups = EntityGroups::new(&folded, Some(&schema));
         let folded = Arc::new(folded);
+        let index: Arc<[outline::OutlineType]> = outline::index(&folded, &groups).into();
         let data = ReviewData {
             fork: None,
             head: None,
             commits: Vec::new().into(),
             fork_read: None,
+            outline: index,
             search: SearchIndex::new(folded.clone()),
             counts: folded.counts(),
-            revert_blocked: vec![None; 3],
+            leaves: Leaves::default(),
             by_entity: entity_order(&folded.changes),
             by_key: HashMap::new(),
             card_rows: CardRows::default(),
@@ -5235,32 +4576,26 @@ pub(crate) mod tests {
         };
         let shown = |query: &str| {
             let matched = data.search.matches(query);
-            let (rows, headers) = build_rows(&data, matched.as_deref());
+            let (rows, types) = outline::rows(&data, matched.as_deref(), &HashSet::new());
+            assert!(matches!(rows.first(), Some(outline::Row::Type(0)) | None));
             rows.iter()
                 .map(|row| match row {
-                    Row::Header(ix) => {
-                        let h = &headers[*ix];
-                        format!(
-                            "{}{} +{} r{}",
-                            if h.section.is_some() { "§ " } else { "" },
-                            h.type_name,
-                            h.added,
-                            h.relationships
-                        )
+                    outline::Row::Type(ix) => {
+                        format!("{} +{}", types[*ix].type_name, types[*ix].added)
                     }
-                    Row::Entity(ix) => data.groups.groups[*ix].id.clone(),
+                    outline::Row::Entity { group, .. } => data.groups.groups[*group].id.clone(),
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(shown(""), ["§ Person +1 r0", "maya", "Note +1 r1", "lunch"]);
-        assert_eq!(shown("ada"), ["§ Person +1 r0", "maya"]);
-        // A section's title goes with its first run that shows.
-        assert_eq!(shown("lunch notes"), ["§ Note +1 r1", "lunch"]);
-        // An end of a relationship finds the card it is reviewed on.
-        assert_eq!(
-            shown("maya"),
-            ["§ Person +1 r0", "maya", "Note +1 r1", "lunch"]
-        );
+        assert_eq!(shown(""), ["Person +1", "maya", "Note +1", "lunch"]);
+        assert_eq!(shown("ada"), ["Person +1", "maya"]);
+        assert_eq!(shown("lunch notes"), ["Note +1", "lunch"]);
+        // An end of a relationship finds the entity it is reviewed on.
+        assert_eq!(shown("maya"), ["Person +1", "maya", "Note +1", "lunch"]);
+        // A folded type keeps its row and hides its entities.
+        let folded_types: HashSet<(bool, String)> = [(false, "Note".to_owned())].into();
+        let (rows, _) = outline::rows(&data, None, &folded_types);
+        assert_eq!(rows.len(), 2 + 1);
         // A conflict finds its entity's change by type and id.
         assert_eq!(data.change_to("Person", "maya"), Some(0));
         assert_eq!(data.change_to("Note", "lunch"), Some(1));
@@ -5268,10 +4603,10 @@ pub(crate) mod tests {
         assert_eq!(data.change_to("Person", "lunch"), None);
     }
 
-    /// A reviewed mark holds for the change as it was reviewed, read from any commit: changed
-    /// again since, it is reviewed again.
+    /// A decision holds for the change as it was decided, read from any commit: changed again
+    /// since, it is open again.
     #[test]
-    fn a_reviewed_mark_is_kept_by_the_change_as_it_was_reviewed() {
+    fn a_decision_is_kept_by_the_change_as_it_was_decided() {
         let reviewed = change("p1", json!({"name": "Ada"}));
         let mut read_again = reviewed.clone();
         read_again.commits = vec!["r1".into()];
@@ -5433,6 +4768,247 @@ pub(crate) mod tests {
         assert_eq!(renders(cx), before + 1);
     }
 
+    /// Round 4: J and K open a change, which looks at it, and a key that looks at something new
+    /// draws the outline as often as one that does not: the look is the digest followed in
+    /// place, not the draft worked out again (`docs/drawing.md`).
+    #[gpui::test]
+    async fn a_key_that_looks_at_a_change_draws_the_outline_once(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+            let context = Some("Review && !searching && !finishing");
+            cx.bind_keys([
+                gpui::KeyBinding::new("j", NextChange, context),
+                gpui::KeyBinding::new("k", PreviousChange, context),
+            ]);
+        });
+        let (session, _asked) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        // The first key also switches GPUI to keyboard input, which draws the window once.
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        let counts = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                (view.list_view.read(cx).renders, view.digests_made)
+            })
+        };
+        // K opens p1, looked at already: what a key draws when it looks at nothing new (the
+        // record's relationships landing draw too).
+        let (renders, digests) = counts(cx);
+        cx.simulate_keystrokes("k");
+        cx.run_until_parked();
+        let plain = counts(cx).0 - renders;
+        // J opens p2, marked not looked at first: looking at it draws nothing more.
+        view.update(cx, |view, cx| {
+            view.look_level(outline::Level::Entity(1), false, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.digest.looked, 1));
+        let (renders, _) = counts(cx);
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        assert_eq!(
+            counts(cx),
+            (renders + plain, digests),
+            "no more draws, no digest"
+        );
+        view.read_with(cx, |view, _| assert_eq!(view.digest.looked, 2));
+    }
+
+    /// Round 4: a row shows only its exceptions (spec 054, Outline). Reject shows on the row
+    /// hovered or selected and stays only while it stands; a row undone only for a change it
+    /// needs keeps a cross that does nothing; a kind's glyph shows only under a type of mixed
+    /// kinds, whose count then splits; and what weight, colour and strike-through draw is said
+    /// to a screen reader in words.
+    #[test]
+    fn a_row_shows_only_its_exceptions() {
+        use crate::decisions::{Mark, Share};
+        use outline::{Control, OutlineType, glyph_of, mark_words};
+        let untouched = Mark::default();
+        let rejected = Mark {
+            undone: Share::All,
+            chosen: true,
+            ..Mark::default()
+        };
+        let follows = Mark {
+            undone: Share::All,
+            ..Mark::default()
+        };
+        let partly = Mark {
+            undone: Share::Some,
+            chosen: true,
+            ..Mark::default()
+        };
+        let control = Control::of(untouched, true);
+        assert!(
+            !control.persistent && control.acts,
+            "Reject on hover or selection only"
+        );
+        let control = Control::of(rejected, true);
+        assert!(control.persistent && control.acts && control.icon == IconName::Close);
+        assert_eq!(control.words, "Take the rejection back");
+        let control = Control::of(follows, true);
+        assert!(control.persistent && !control.acts);
+        let control = Control::of(partly, true);
+        assert!(control.persistent && control.acts && control.icon == IconName::Dash);
+        assert!(
+            !Control::of(rejected, false).acts,
+            "a review that decides nothing"
+        );
+
+        let of = |added: usize, changed: usize, removed: usize| OutlineType {
+            is_edge: false,
+            type_name: "Person".into(),
+            groups: (0..added + changed + removed).collect(),
+            added,
+            changed,
+            removed,
+        };
+        let uniform = of(0, 4, 0);
+        assert!(!uniform.mixed());
+        assert_eq!(uniform.count_text(), "4");
+        assert_eq!(glyph_of(&uniform, ChangeKind::Changed), None);
+        assert_eq!(of(3, 0, 0).count_text(), "+3");
+        assert_eq!(of(0, 0, 2).count_text(), "−2");
+        assert_eq!(glyph_of(&of(3, 0, 0), ChangeKind::Added), None);
+        let mixed = of(1, 2, 1);
+        assert!(mixed.mixed());
+        assert_eq!(mixed.count_text(), "4 · +1 −1");
+        assert_eq!(mixed.count_words(), "4 entities, 1 new, 1 removed");
+        assert_eq!(glyph_of(&mixed, ChangeKind::Added), Some(ChangeKind::Added));
+        assert_eq!(
+            glyph_of(&mixed, ChangeKind::Removed),
+            Some(ChangeKind::Removed)
+        );
+        assert_eq!(glyph_of(&mixed, ChangeKind::Changed), None);
+        assert_eq!(of(1_200, 0, 0).count_words(), "1,200 entities, all new");
+
+        assert_eq!(
+            mark_words(Some(ChangeKind::Changed), untouched, "main"),
+            "Changed on this branch"
+        );
+        assert_eq!(
+            mark_words(
+                Some(ChangeKind::Added),
+                Mark {
+                    unseen: true,
+                    ..rejected
+                },
+                "main"
+            ),
+            "New on this branch. Rejected: undone on the branch before the merge. Not looked at"
+        );
+        assert_eq!(
+            mark_words(
+                None,
+                Mark {
+                    conflict: true,
+                    ..Mark::default()
+                },
+                "main"
+            ),
+            "Conflicts with main: main keeps its version"
+        );
+    }
+
+    /// Round 4: the rows' and the header's menus (spec 054, Outline): an entity's offers Reject,
+    /// or taking it back, and Mark as not looked at, or as looked at; a type's rejects or marks
+    /// every one of it; the header's Reject all and Mark all looked at, the outline having no
+    /// row for the branch. Each runs what it says, and a row clicked is looked at.
+    #[gpui::test]
+    async fn the_menus_reject_and_look_at_rows_types_and_the_branch(cx: &mut gpui::TestAppContext) {
+        use crate::decisions::Finish as Plan;
+        use outline::{Command, Level};
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, _asked) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let labels = |entries: Vec<outline::Entry>| {
+                entries
+                    .into_iter()
+                    .map(|entry| (entry.label, entry.enabled))
+                    .collect::<Vec<_>>()
+            };
+            let looked = |view: &ReviewView| view.digest.looked;
+            // p1 is looked at as the review opens on it; p2 is not.
+            assert_eq!(
+                labels(view.entity_menu(0)),
+                [
+                    ("Reject".into(), true),
+                    ("Mark as not looked at".into(), true)
+                ]
+            );
+            assert_eq!(
+                labels(view.entity_menu(1)),
+                [("Reject".into(), true), ("Mark as looked at".into(), true)]
+            );
+            view.run(Command::Look(Level::Entity(0), false), cx);
+            assert_eq!(looked(view), 0);
+            // A row clicked is looked at.
+            view.select_group(1, cx);
+            assert_eq!(looked(view), 1);
+            view.run(Command::Reject(Level::Entity(1)), cx);
+            assert_eq!(
+                labels(view.entity_menu(1))[0],
+                ("Take the rejection back".into(), true)
+            );
+            assert_eq!(
+                view.plan().unwrap().label("main"),
+                "Merge 1 · undo 1 rejected"
+            );
+            view.run(Command::Reject(Level::Entity(1)), cx);
+            assert_eq!(
+                view.plan().unwrap().label("main"),
+                "Merge into main · 2 changes"
+            );
+            // The type: every one of it, and its fold.
+            assert_eq!(
+                labels(view.type_menu(0)),
+                [
+                    ("Reject every Person".into(), true),
+                    ("Mark every Person looked at".into(), true),
+                    ("Fold".into(), true),
+                ]
+            );
+            view.run(Command::Look(Level::Type(0), true), cx);
+            assert_eq!(looked(view), 2);
+            assert!(!view.type_menu(0)[1].enabled, "every one looked at");
+            let Command::Fold(key) = view.type_menu(0)[2].command.clone() else {
+                panic!("the third entry folds")
+            };
+            view.run(Command::Fold(key), cx);
+            assert_eq!(view.type_menu(0)[2].label, "Unfold");
+            // The header's menu: the whole branch.
+            assert_eq!(
+                labels(view.branch_menu()),
+                [
+                    ("Reject all".into(), true),
+                    ("Mark all looked at".into(), false)
+                ]
+            );
+            view.run(view.branch_menu()[0].command.clone(), cx);
+            assert_eq!(view.plan(), Some(Plan::Delete));
+            assert_eq!(view.branch_menu()[0].label, "Take back every rejection");
+            view.run(view.branch_menu()[0].command.clone(), cx);
+            view.run(Command::Look(Level::Branch, false), cx);
+            assert_eq!(looked(view), 0);
+            assert!(view.branch_menu()[1].enabled);
+            view.run(view.branch_menu()[1].command.clone(), cx);
+            assert_eq!(looked(view), 2);
+        });
+    }
+
     /// A card a merge would stop on says so, found in one lookup of the conflicts; conflicts
     /// that replaced them with none at that card mark nothing (spec 033).
     #[gpui::test]
@@ -5465,8 +5041,11 @@ pub(crate) mod tests {
                 conflict(&id),
             ]));
             let data = view.data.as_ref().expect("read");
-            let status = view.group_status(data, 0).map(|(text, _)| text);
-            assert_eq!(status.as_deref(), Some("Conflicts with main"));
+            assert!(view.conflict_of(data, 0).is_some());
+            view.conflicted = view.conflicted_changes();
+            view.refresh_digest();
+            let leaves = view.level_leaves(outline::Level::Entity(0));
+            assert!(view.mark_of_leaves(&leaves).conflict);
             // Conflicts that replaced those, which hold no conflict at it.
             view.preview = Preview::Conflicts(Conflicts::new(vec![conflict("someone-else")]));
             let data = view.data.as_ref().expect("read");
@@ -5474,17 +5053,131 @@ pub(crate) mod tests {
         });
     }
 
-    /// Fixes asked for one after the other go one at a time, each bound to the commit the one
-    /// before made, and the merge waits for them.
+    /// The leaf of the change to `id`: its property `name`, or the change whole.
+    fn leaf_of_id(view: &ReviewView, id: &str, name: Option<&str>) -> usize {
+        let data = view.data.as_ref().expect("read");
+        let change = data
+            .folded
+            .changes
+            .iter()
+            .position(|change| change.id == id)
+            .unwrap_or_else(|| panic!("the review holds {id}"));
+        data.leaves.leaf_of(change, name).expect("a leaf")
+    }
+
+    /// A review of p1 added, p2's name set and p3 added on feature, whose writes each commit
+    /// `r<n>` over the one before and affect one node, and whose merge base names the head the
+    /// last write left, as a server's does.
+    fn undo_server(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<GraphSession>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        undo_server_answering(200, 1, cx)
+    }
+
+    /// As [`undo_server`], each write answered `status`, affecting `affected` nodes.
+    fn undo_server_answering(
+        status: u16,
+        affected: i64,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<GraphSession>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let block = |id: &str, parent: &str, change: Value| json!({ "cause": { "graph_commit_id": id, "parent_commit_id": parent, "authored_branch": "feature", "authored_at": 0, "actor_id": "act-dev" }, "changes": [change] });
+        let added = |id: &str| json!({ "kind": "node", "type": { "id": "Person", "name": "Person" }, "id": id, "op": "insert", "before": null, "after": { "properties": { "slug": id, "name": "x" } } });
+        let named = json!({ "kind": "node", "type": { "id": "Person", "name": "Person" }, "id": "p2", "op": "update", "before": { "properties": { "slug": "p2", "name": "Ada" } }, "after": { "properties": { "slug": "p2", "name": "Ada Lovelace" } } });
+        let feed = json!({ "blocks": [block("f1", "m1", added("p1")), block("f2", "f1", named), block("f3", "f2", added("p3"))], "cursor": "c", "caught_up": true });
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let head = written.clone();
+        review_server_with(
+            None,
+            false,
+            Some(feed),
+            "r2",
+            move |n| {
+                if status != 200 {
+                    return (
+                        status,
+                        json!({ "error": "the branch moved", "code": "graph_commit_mismatch", "disposition": { "effects": "none", "action": "refresh" } }),
+                    );
+                }
+                written.store(n + 1, std::sync::atomic::Ordering::SeqCst);
+                let parent = if n == 0 {
+                    "f3".to_owned()
+                } else {
+                    format!("r{n}")
+                };
+                (
+                    200,
+                    json!({ "branch": "feature", "query_name": "q", "affected_nodes": affected, "affected_edges": 0,
+                        "commit": { "graph_commit_id": format!("r{}", n + 1), "graph_manifest_version": 3, "kind": "published", "created_at": 0, "parent_commit_id": parent } }),
+                )
+            },
+            move |path, _, _| {
+                path.ends_with("/branches/merge-base").then(|| {
+                    let n = head.load(std::sync::atomic::Ordering::SeqCst);
+                    let source = if n == 0 { "f3".to_owned() } else { format!("r{n}") };
+                    let commit = json!({ "graph_commit_id": "m1", "graph_manifest_version": 1, "kind": "published", "created_at": 0, "parent_commit_id": null });
+                    (200, json!({ "merge_base": commit, "source": "feature", "source_commit_id": source, "target": "main", "target_commit_id": "m2" }))
+                })
+            },
+            cx,
+        )
+    }
+
+    /// Rejected changes are undone on the branch before the merge (spec 054): nothing is written
+    /// while deciding or with the summary open; confirmed, the deletes go bound to the reviewed
+    /// head, the restores bound to the commit the deletes left, and the merge, of the head the
+    /// undo left, only once both landed.
+    /// Big branches (spec 054): the summary writes its counts grouped, as Studio writes every
+    /// count. A 47,000-change review read "4500 of which you haven't looked at".
     #[gpui::test]
-    async fn fixes_go_one_at_a_time_each_bound_to_the_head_the_one_before_left(
+    async fn the_summary_groups_its_counts(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let changes = (0..1_200)
+            .map(|k| {
+                let id = format!("person-{k:05}");
+                node_change(
+                    "Person",
+                    &id,
+                    "update",
+                    json!({ "properties": { "slug": id, "name": "Old" } }),
+                    json!({ "properties": { "slug": id, "name": "New" } }),
+                )
+            })
+            .collect();
+        let (session, _) = server_of(PEOPLE, changes, |_, _, _| None, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.finish(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let finishing = view.finishing.as_ref().expect("the summary is open");
+            assert_eq!(
+                finishing.steps[0].words,
+                "Merge 1,200 changes into main, 1,199 of which you haven't looked at, then \
+                 delete feature."
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn rejected_changes_are_undone_on_the_branch_then_the_rest_merges(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             editor::init(cx);
         });
-        let (session, asked) = reviewed_server_writing(false, cx);
+        let (session, asked) = undo_server(cx);
         let (view, cx) = cx.add_window_view(|window, cx| {
             ReviewView::new(session, "feature".into(), "main".into(), window, cx)
         });
@@ -5492,49 +5185,74 @@ pub(crate) mod tests {
         asked.lock().unwrap().clear();
         view.update(cx, |view, cx| {
             assert!(matches!(view.load, LoadState::Ready));
-            view.revert(0, cx);
-            view.revert(1, cx);
-            assert_eq!(view.fixes_running, 2);
-            view.merge(cx);
+            let rejected = [
+                leaf_of_id(view, "p1", None),
+                leaf_of_id(view, "p2", Some("name")),
+            ];
+            view.reject(&rejected, cx);
+            // p3 is not looked at: it lands all the same.
+            assert_eq!(
+                view.plan().unwrap().label("main"),
+                "Merge 1 · undo 2 rejected"
+            );
+            assert_eq!(view.finish_blocked(cx), None);
+            view.finish(cx);
             assert!(
-                matches!(view.merge, MergeState::Idle),
-                "no merge while fixes are out"
+                view.finishing.as_ref().unwrap().building,
+                "made off the main thread"
             );
         });
         cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let finishing = view.finishing.as_ref().expect("the summary is open");
+            let words: Vec<&str> = finishing.steps.iter().map(|s| s.words.as_str()).collect();
+            assert_eq!(words.len(), 3, "{words:?}");
+            assert!(words[0].contains("remove 1 entity"), "{words:?}");
+            assert!(words[1].contains("put 1 entity back"), "{words:?}");
+            assert_eq!(
+                words[2],
+                "Merge 1 change into main, 1 of which you haven't looked at, then delete feature.",
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            !asked.lock().unwrap().iter().any(|r| r.contains("/mutate")
+                || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))),
+            "the summary writes nothing until it is confirmed"
+        );
+        view.update(cx, |view, cx| view.confirm_finish(cx));
+        cx.run_until_parked();
+        let asked = asked.lock().unwrap().clone();
         let bound: Vec<String> = asked
-            .lock()
-            .unwrap()
             .iter()
             .filter(|request| request.contains("/mutate"))
             .map(|request| request.rsplit(' ').next().unwrap().to_owned())
             .collect();
-        assert_eq!(bound, ["f2", "r1"]);
-        // The dry run was for the head before the fixes: it is read once more after them.
-        let dry_runs = asked
-            .lock()
-            .unwrap()
+        assert_eq!(bound, ["f3", "r1"], "{asked:?}");
+        let merged = asked
             .iter()
-            .filter(|request| {
-                request.contains("/branches/merge") && request.contains("\"dry_run\":true")
-            })
-            .count();
-        assert_eq!(dry_runs, 1, "{:?}", asked.lock().unwrap());
+            .position(|r| r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))
+            .expect("the merge was sent");
+        let last_write = asked.iter().rposition(|r| r.contains("/mutate")).unwrap();
+        assert!(merged > last_write, "the merge goes after the undo");
         view.read_with(cx, |view, _| {
             assert_eq!(view.fixes_running, 0);
             assert_eq!(view.bound_head.as_deref(), Some("r2"));
-            for card in &view.cards {
+            let finishing = view.finishing.as_ref().unwrap();
+            for step in &finishing.steps {
                 assert!(
-                    matches!(card.fix, FixState::Reverted { .. }),
-                    "{:?}",
-                    card.fix
+                    matches!(step.state, finish::StepState::Done(_)),
+                    "{}: {:?}",
+                    step.words,
+                    step.state
                 );
             }
+            assert!(matches!(view.merge, MergeState::Merged { .. }));
         });
     }
 
-    /// The keys act on cards on screen only: not under "Reading changes…" while a Refresh
-    /// reads, nor under the conflicts list, where ⌥⌘Z would revert a card nobody sees.
+    /// The keys decide on entities on screen only: not under "Reading changes…" while a Refresh
+    /// reads, nor under the conflicts list, where a key would decide on an entity nobody sees.
     #[gpui::test]
     async fn keys_act_only_on_the_cards_shown(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -5551,12 +5269,15 @@ pub(crate) mod tests {
             |view: &mut ReviewView| view.load = LoadState::Loading { folded: 0 },
             |view: &mut ReviewView| view.show_conflicts = true,
         ] {
-            view.update_in(cx, |view, window, cx| {
+            view.update(cx, |view, cx| {
                 hide(view);
-                view.revert_and_next(&RevertAndNext, window, cx);
-                view.accept_and_next(&AcceptAndNext, window, cx);
-                assert_eq!(view.fixes_running, 0);
-                assert!(view.cards.iter().all(|card| !card.reviewed));
+                let looked = view.digest.looked;
+                view.reject_selected(false, cx);
+                view.reject_selected(true, cx);
+                view.look_selected(true, true, cx);
+                view.look_selected(false, false, cx);
+                assert_eq!(view.draft.len(), 0);
+                assert_eq!(view.digest.looked, looked);
                 view.load = LoadState::Ready;
                 view.show_conflicts = false;
             });
@@ -5571,47 +5292,108 @@ pub(crate) mod tests {
         );
     }
 
-    /// A click on a feed row opens it, and a second click folds it: selecting a row unfolds
-    /// it, so a click on a folded row must not fold it again.
+    /// The keys (spec 054, round 4): a change opened is looked at (J, K, N), as a message read
+    /// is, and U marks it not looked at again; X rejects the selected entity, ⇧X its type and ⌥X
+    /// the whole branch, and the same key again takes the rejection back; ⇧A and ⌥A mark a type
+    /// or everything looked at; ⌘↵ opens the summary, Esc closes it, and nothing is written. The
+    /// entity the review opens on is looked at: the record shows it.
     #[gpui::test]
-    async fn a_click_opens_a_folded_row_and_folds_an_open_one(cx: &mut gpui::TestAppContext) {
+    async fn the_keys_look_and_reject_at_each_level(cx: &mut gpui::TestAppContext) {
+        use crate::decisions::Finish as Plan;
         cx.update(|cx| {
             studio_theme::init_test(cx);
             editor::init(cx);
+            let context = Some("Review && !searching && !finishing");
+            cx.bind_keys([
+                gpui::KeyBinding::new("j", NextChange, context),
+                gpui::KeyBinding::new("k", PreviousChange, context),
+                gpui::KeyBinding::new("n", NextOpen, context),
+                gpui::KeyBinding::new("x", Reject, context),
+                gpui::KeyBinding::new("u", MarkNotLookedAt, context),
+                gpui::KeyBinding::new("shift-a", MarkTypeLookedAt, context),
+                gpui::KeyBinding::new("shift-x", RejectType, context),
+                gpui::KeyBinding::new("alt-a", MarkBranchLookedAt, context),
+                gpui::KeyBinding::new("alt-x", RejectBranch, context),
+            ]);
+            cx.bind_keys([
+                gpui::KeyBinding::new("cmd-enter", Finish, Some("Review")),
+                gpui::KeyBinding::new("escape", CancelFinish, Some("Review && finishing")),
+            ]);
         });
-        let (session, _asked) = reviewed_server_writing(false, cx);
+        let (session, asked) = reviewed_server_writing(false, cx);
         let (view, cx) = cx.add_window_view(|window, cx| {
             ReviewView::new(session, "feature".into(), "main".into(), window, cx)
         });
         cx.run_until_parked();
-        view.update(cx, |view, cx| {
-            view.layout = ReviewLayout::Feed;
-            let groups = view.visible_groups();
-            assert!(groups.len() >= 2, "the review has rows to click");
-            let first = groups[0];
-            let second = groups[1];
-            let open = |view: &ReviewView, group: usize| {
-                view.expanded.contains(&view.group_id(group).unwrap())
-            };
-            assert!(open(view, first), "the feed opens on its first row");
-            assert!(!open(view, second));
-            view.click_group(second, cx);
-            assert!(open(view, second), "a click opens a folded row");
-            view.click_group(second, cx);
-            assert!(!open(view, second), "a second click folds it");
-            view.click_group(first, cx);
-            assert!(!open(view, first), "a click folds an open row");
-
-            // Unfolded by what it is, a row stays so wherever the groups move: read again, a
-            // review numbers its groups anew.
-            view.click_group(second, cx);
-            let id = view.group_id(second).unwrap();
-            let data = view.data.as_mut().unwrap();
-            data.groups.groups.swap(first, second);
-            assert!(open(view, first), "the row it was, now first");
-            assert!(!open(view, second));
-            assert!(view.expanded.contains(&id));
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        asked.lock().unwrap().clear();
+        let plan = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |view, _| view.plan());
+        let label = |cx: &mut gpui::VisualTestContext| plan(cx).unwrap().label("main");
+        let looked = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let data = view.data.as_ref().unwrap();
+                let counted = (0..data.leaves.len())
+                    .filter(|&leaf| view.draft.looked_at(&data.leaves, leaf))
+                    .count();
+                assert_eq!(view.digest.looked, counted, "the digest follows the draft");
+                counted
+            })
+        };
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.selected_group_ix())
+        };
+        // Nothing done merges everything; p1, which the review opens on, is looked at.
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(selected(cx), Some(0));
+        assert_eq!(looked(cx), 1);
+        // Opened, a change is looked at: J opens p2, K p1 again.
+        cx.simulate_keystrokes("j");
+        assert_eq!(looked(cx), 2);
+        cx.simulate_keystrokes("k");
+        assert_eq!(looked(cx), 2);
+        // U marks p1 not looked at; nothing else moves.
+        cx.simulate_keystrokes("u");
+        assert_eq!(looked(cx), 1);
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        // X rejects p1, and again takes it back: a rejection is a look while it stands.
+        cx.simulate_keystrokes("x");
+        assert_eq!(label(cx), "Merge 1 · undo 1 rejected");
+        assert_eq!(looked(cx), 2);
+        cx.simulate_keystrokes("x");
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        assert_eq!(looked(cx), 1);
+        // ⇧X the type, ⌥X the branch, each a toggle.
+        cx.simulate_keystrokes("shift-x");
+        assert_eq!(plan(cx), Some(Plan::Delete));
+        cx.simulate_keystrokes("shift-x");
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        cx.simulate_keystrokes("alt-x");
+        assert_eq!(plan(cx), Some(Plan::Delete));
+        cx.simulate_keystrokes("alt-x");
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        // N goes to the change not looked at, p1, round from p1 itself, and opens it.
+        cx.simulate_keystrokes("j n");
+        assert_eq!(selected(cx), Some(0));
+        assert_eq!(looked(cx), 2);
+        // ⇧A and ⌥A mark a type, and everything, looked at.
+        cx.simulate_keystrokes("u j u");
+        assert_eq!(looked(cx), 0);
+        cx.simulate_keystrokes("shift-a");
+        assert_eq!(looked(cx), 2);
+        cx.simulate_keystrokes("u alt-a");
+        assert_eq!(looked(cx), 2);
+        cx.simulate_keystrokes("cmd-enter");
+        view.read_with(cx, |view, _| {
+            assert!(view.finishing.is_some(), "⌘↵ opens the summary");
         });
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |view, _| assert!(view.finishing.is_none()));
+        cx.run_until_parked();
+        assert!(
+            !asked.lock().unwrap().iter().any(|r| r.contains("/mutate")
+                || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))),
+            "looking and deciding write nothing"
+        );
     }
 
     /// The inspector shows the node whose card holds the selected change (spec 020), read where
@@ -5693,11 +5475,11 @@ pub(crate) mod tests {
         assert_eq!(told.get(), before + 1, "the same node again says nothing");
     }
 
-    /// A change selected from elsewhere (a conflict's "Show change", a mirror line) whose
-    /// type's run is folded shows: its run opens. A card that stays hidden is selected but not
-    /// acted on: the keys that revert, mark or edit wait for it to show.
+    /// A change selected from elsewhere (a conflict's "Show change", a relationship line, N)
+    /// whose type is folded shows: its type opens. An entity that stays hidden is selected but
+    /// not acted on: the keys that decide or edit wait for it to show.
     #[gpui::test]
-    async fn a_change_selected_in_a_folded_run_shows(cx: &mut gpui::TestAppContext) {
+    async fn a_change_selected_in_a_folded_type_shows(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             editor::init(cx);
@@ -5711,16 +5493,16 @@ pub(crate) mod tests {
             let group = view.visible_groups()[0];
             let (change, run) = {
                 let found = &view.data.as_ref().unwrap().groups.groups[group];
-                let run = (found.section, found.is_edge, found.type_name.clone());
+                let run = (found.is_edge, found.type_name.clone());
                 (found.primary().unwrap(), run)
             };
-            view.toggle_run(run.clone(), cx);
+            view.toggle_type(run.clone(), cx);
             assert!(view.row_of_group(group).is_none(), "folded away");
             view.select(change, cx);
-            assert!(view.row_of_group(group).is_some(), "its run opened");
+            assert!(view.row_of_group(group).is_some(), "its type opened");
             assert!(view.cards_shown());
 
-            view.toggle_run(run.clone(), cx);
+            view.toggle_type(run.clone(), cx);
             view.selected = Some(change);
             assert!(!view.cards_shown(), "a hidden card is not acted on");
 
@@ -5745,61 +5527,232 @@ pub(crate) mod tests {
         });
     }
 
-    /// The second half of a moved relationship waits for the first and is not sent when the
-    /// first does not land: the old relationship is not restored with the new one still there.
+    /// An undo write that does not land whole stops the run (spec 054): refused because the
+    /// branch moved, or affecting fewer entities than it names. Nothing after it is sent, the
+    /// merge least of all, and the draft stays for the person to finish again after a Refresh.
     #[gpui::test]
-    async fn the_second_half_of_a_move_is_not_sent_when_the_first_does_not_land(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    async fn an_undo_that_does_not_land_stops_the_merge(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             editor::init(cx);
         });
-        let (session, asked) = reviewed_server_writing(false, cx);
+        for (status, affected, says) in [(412, 1, "moved"), (200, 0, "Not everything")] {
+            let (session, asked) = undo_server_answering(status, affected, cx);
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+            });
+            cx.run_until_parked();
+            asked.lock().unwrap().clear();
+            view.update(cx, |view, cx| {
+                let rejected = [leaf_of_id(view, "p1", None)];
+                view.reject(&rejected, cx);
+                let rest = view
+                    .data
+                    .as_ref()
+                    .unwrap()
+                    .leaves
+                    .all()
+                    .into_iter()
+                    .filter(|leaf| !rejected.contains(leaf))
+                    .collect::<Vec<_>>();
+                view.look(&rest, true, cx);
+                view.finish(cx);
+                // Not while the undo is being made.
+                view.confirm_finish(cx);
+                assert!(!view.finishing.as_ref().unwrap().started);
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                view.confirm_finish(cx);
+                // A second confirm, as a key held down, sends nothing more.
+                view.confirm_finish(cx);
+            });
+            cx.run_until_parked();
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(
+                asked.iter().filter(|r| r.contains("/mutate")).count(),
+                1,
+                "{asked:?}"
+            );
+            assert!(
+                !asked
+                    .iter()
+                    .any(|r| r.contains("/branches/merge?") && !r.contains(DRY_RUN)),
+                "no merge after an undo that did not land: {asked:?}"
+            );
+            view.read_with(cx, |view, _| {
+                let finishing = view.finishing.as_ref().unwrap();
+                assert!(
+                    matches!(&finishing.steps[0].state, finish::StepState::Failed(why) if why.contains(says)),
+                    "{:?}",
+                    finishing.steps[0].state
+                );
+                assert_eq!(finishing.steps[1].state, finish::StepState::Waiting);
+                assert!(matches!(view.merge, MergeState::Idle));
+                assert_eq!(
+                    view.plan().unwrap().label("main"),
+                    "Merge 2 · undo 1 rejected",
+                    "the draft stays"
+                );
+                assert_eq!(view.fixes_running, 0);
+            });
+            // Review of #205, P1: an undo that committed (here, short) moved the branch past
+            // the changes as read. The draft stays for after a Refresh, but nothing is decided
+            // or finished on the old fold: taking p1's rejection back now would merge a branch
+            // without it.
+            view.update(cx, |view, cx| {
+                view.cancel_finish(cx);
+                let p1 = leaf_of_id(view, "p1", None);
+                view.reject(&[p1], cx);
+                let moved = status == 200;
+                assert_eq!(
+                    view.draft
+                        .is_rejected(&view.data.as_ref().unwrap().leaves, p1),
+                    moved
+                );
+                let blocked = view.finish_blocked(cx);
+                if moved {
+                    assert!(
+                        blocked
+                            .as_deref()
+                            .is_some_and(|why| why.starts_with("Your writes moved")),
+                        "{blocked:?}"
+                    );
+                    view.finish(cx);
+                    assert!(view.finishing.is_none());
+                }
+            });
+        }
+    }
+
+    /// Review of #205, P1: a summary is one review's plan. Read again at another head (another
+    /// writer's commit) before it is confirmed, it closes, and nothing it said is sent; a new
+    /// credential, which leaves no head known, closes it too and opens none.
+    #[gpui::test]
+    async fn a_summary_closes_when_its_review_is_read_again(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, asked) = undo_server(cx);
         let (view, cx) = cx.add_window_view(|window, cx| {
             ReviewView::new(session, "feature".into(), "main".into(), window, cx)
         });
         cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let p1 = leaf_of_id(view, "p1", None);
+            view.reject(&[p1], cx);
+            view.finish(cx);
+        });
+        cx.run_until_parked();
         asked.lock().unwrap().clear();
         view.update(cx, |view, cx| {
-            let first = view.revert_fix(0, cx).unwrap();
-            let mut second = view.revert_fix(1, cx).unwrap();
-            second.after = Some(first.key.clone());
-            // The first is out, the second waits for it.
-            view.fixes_running = 2;
-            view.fix_out = true;
-            view.cards[0].fix = FixState::Running;
-            view.cards[1].fix = FixState::Running;
-            view.fixes_in_flight
-                .insert(second.key.clone(), FixState::Running);
-            view.fix_queue.push_back(second);
-            view.finish_fix(
-                &first.key,
-                WriteOutcome::Unknown {
-                    reason: "the response was lost".into(),
-                },
-                false,
-                cx,
-            );
-            assert!(view.fix_queue.is_empty());
-            assert_eq!(view.fixes_running, 0);
-            assert!(view.fixes_in_flight.is_empty());
-            // The first's outcome is unknown, and the second says so: not that it was not
-            // removed.
+            assert!(view.finishing.is_some());
+            // The review read again lands.
+            let mut data = view.data.take().unwrap();
+            data.folded = Arc::new((*data.folded).clone());
+            view.finish_load(Ok(data), Searched::default(), cx);
             assert!(
-                matches!(&view.cards[1].fix, FixState::NotSent(why) if why.contains("is not known")),
-                "{:?}",
-                view.cards[1].fix
+                view.finishing.is_none(),
+                "the plan was of the review before"
             );
+            view.confirm_finish(cx);
+        });
+        // Its dry run read again first.
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            // Opened again, it is of this review, bound to the head it was read at.
+            view.finish(cx);
+            assert_eq!(view.finishing.as_ref().map(|f| f.head.as_str()), Some("f3"));
+            // Another writer's head seen: it closes, and none opens until a Refresh.
+            view.mark_newer(cx);
+            assert!(view.finishing.is_none());
+            view.finish(cx);
+            assert!(view.finishing.is_none());
+            view.newer = false;
+            view.finish(cx);
+            assert!(view.finishing.is_some());
+            view.credential_changed(cx);
+            assert!(view.finishing.is_none());
+            assert!(view.finish_blocked(cx).is_some());
         });
         cx.run_until_parked();
         assert!(
-            !asked
+            !asked.lock().unwrap().iter().any(|r| r.contains("/mutate")),
+            "nothing of the closed plan was sent"
+        );
+    }
+
+    /// Review of #205, P1: everything rejected deletes the branch only once its head, read
+    /// again, is the one reviewed: another writer's commit since is not deleted with it.
+    #[gpui::test]
+    async fn a_branch_is_deleted_only_at_the_head_reviewed(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        for (moved, deleted) in [(true, false), (false, true)] {
+            // Another writer commits f9 once the summary is open.
+            let now_moved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = now_moved.clone();
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let base = move |path: &str, _: &str, _: &str| {
+                let head = if seen.load(std::sync::atomic::Ordering::SeqCst) {
+                    "f9"
+                } else {
+                    "f2"
+                };
+                if path.ends_with("/branches/feature") {
+                    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Some((
+                        200,
+                        json!({ "uri": "memory://knowledge", "name": "feature" }),
+                    ));
+                }
+                if path.ends_with("/branches") && gone.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Some((200, json!({ "branches": ["main"] })));
+                }
+                path.ends_with("/branches/merge-base").then(|| {
+                    let commit = json!({ "graph_commit_id": "m1", "graph_manifest_version": 1, "kind": "published", "created_at": 0, "parent_commit_id": null });
+                    (200, json!({ "merge_base": commit, "source": "feature", "source_commit_id": head, "target": "main", "target_commit_id": "m2" }))
+                })
+            };
+            let (session, asked) =
+                review_server_with(None, false, None, "f2", |_| (500, json!({})), base, cx);
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                let all = view.data.as_ref().unwrap().leaves.all();
+                view.reject(&all, cx);
+                assert_eq!(view.plan(), Some(crate::decisions::Finish::Delete));
+                view.finish(cx);
+                assert!(view.finishing.is_some(), "{:?}", view.finish_blocked(cx));
+                now_moved.store(moved, std::sync::atomic::Ordering::SeqCst);
+                view.confirm_finish(cx);
+            });
+            cx.run_until_parked();
+            let deletes = asked
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|request| request.contains("/mutate"))
-        );
+                .filter(|r| r.contains("/branches/feature"))
+                .count();
+            assert_eq!(deletes, usize::from(deleted), "{:?}", asked.lock().unwrap());
+            view.read_with(cx, |view, _| {
+                let step = &view.finishing.as_ref().unwrap().steps[0];
+                if moved {
+                    assert!(
+                        matches!(&step.state, finish::StepState::Failed(why) if why.contains("moved to") && why.contains("nothing was deleted")),
+                        "{:?}",
+                        step.state
+                    );
+                } else {
+                    assert!(matches!(step.state, finish::StepState::Done(_)), "{:?}", step.state);
+                }
+            });
+        }
     }
 
     /// An edit that cannot be sent says why, for the form to show, rather than closing with
@@ -5826,28 +5779,37 @@ pub(crate) mod tests {
         });
     }
 
-    /// A Refresh that lands while a fix is out keeps the fix's card showing it: Revert is not
-    /// offered again, and the fix is sent once.
+    /// A Refresh that lands while the undo is out keeps the summary running: the undo is sent
+    /// once, and the merge follows it.
     #[gpui::test]
-    async fn a_refresh_while_a_fix_is_out_does_not_offer_it_again(cx: &mut gpui::TestAppContext) {
+    async fn a_refresh_while_the_undo_is_out_does_not_send_it_again(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             editor::init(cx);
         });
-        let (session, asked) = reviewed_server_writing(false, cx);
+        let (session, asked) = undo_server(cx);
         let (view, cx) = cx.add_window_view(|window, cx| {
             ReviewView::new(session, "feature".into(), "main".into(), window, cx)
         });
         cx.run_until_parked();
         asked.lock().unwrap().clear();
         view.update(cx, |view, cx| {
-            view.revert(0, cx);
-            // The review read again lands before the fix is back.
+            let rejected = [leaf_of_id(view, "p1", None)];
+            view.reject(&rejected, cx);
+            let all = view.data.as_ref().unwrap().leaves.all();
+            view.look(&all, true, cx);
+            view.finish(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.confirm_finish(cx);
+            assert_eq!(view.fixes_running, 1);
+            // The review read again lands before the undo is back.
             let data = view.data.take().unwrap();
             view.finish_load(Ok(data), Searched::default(), cx);
-            assert!(view.cards[0].fix.done(), "{:?}", view.cards[0].fix);
-            view.revert(0, cx);
-            assert_eq!(view.fixes_running, 1, "not asked for again");
+            assert!(view.finish_running());
+            view.confirm_finish(cx);
+            assert_eq!(view.fixes_running, 1, "not sent again");
         });
         cx.run_until_parked();
         let writes = asked
@@ -5858,7 +5820,7 @@ pub(crate) mod tests {
             .count();
         assert_eq!(writes, 1);
         view.read_with(cx, |view, _| {
-            assert!(matches!(view.cards[0].fix, FixState::Reverted { .. }));
+            assert!(matches!(view.merge, MergeState::Merged { .. }));
         });
     }
 
@@ -6073,8 +6035,7 @@ pub(crate) mod tests {
             );
             view.merge(cx);
             // Nor a fix: it could land on either side of the merge.
-            view.revert(0, cx);
-            assert_eq!(view.cards[0].fix, FixState::Refused(MERGE_RUNNING.into()));
+            assert_eq!(try_edit(view, cx), Err(MERGE_RUNNING.into()));
             assert_eq!(view.fixes_running, 0);
         });
         cx.run_until_parked();
@@ -6094,7 +6055,7 @@ pub(crate) mod tests {
             );
             assert!(!again.mergeable(cx));
             again.merge(cx);
-            again.revert(0, cx);
+            assert!(try_edit(again, cx).is_err());
             assert_eq!(again.fixes_running, 0);
         });
         again_cx.run_until_parked();
@@ -6313,8 +6274,7 @@ pub(crate) mod tests {
             );
             assert!(!again.mergeable(cx));
             again.merge(cx);
-            again.revert(0, cx);
-            assert_eq!(again.cards[0].fix, FixState::Refused(MERGE_RUNNING.into()));
+            assert_eq!(try_edit(again, cx), Err(MERGE_RUNNING.into()));
             assert_eq!(again.fixes_running, 0);
         });
         again_cx.run_until_parked();
@@ -6372,11 +6332,7 @@ pub(crate) mod tests {
                      main's history again"
                 )
             );
-            earlier.revert(0, cx);
-            assert_eq!(
-                earlier.cards[0].fix,
-                FixState::Refused(MERGE_RUNNING.into())
-            );
+            assert_eq!(try_edit(earlier, cx), Err(MERGE_RUNNING.into()));
         });
         let (later, mut later_window) = open(cx);
         later.read_with(&later_window, |later, cx| {
@@ -6437,9 +6393,10 @@ pub(crate) mod tests {
         });
     }
 
-    /// A credential the access route refuses changes on the branch reverts and edits nothing
-    /// from the review: Revert and Edit say why, their keys (⌥⌘Z, ↵) are not registered, and
-    /// neither a revert nor an edit is sent. The review is still read, and marked.
+    /// A credential the access route refuses changes on the branch undoes and edits nothing
+    /// from the review: Edit says why and its key (↵) is not registered, deciding writes nothing
+    /// and is offered, and a finish that would undo a rejection on the branch is refused with
+    /// that reason, while one that only merges is not.
     #[gpui::test]
     async fn a_change_the_credential_may_not_make_is_not_offered(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -6462,26 +6419,29 @@ pub(crate) mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
         cx.run_until_parked();
-        assert!(!cx.update(|window, cx| window.is_action_available(&RevertAndNext, cx)));
         assert!(!cx.update(|window, cx| window.is_action_available(&EditChange, cx)));
-        assert!(cx.update(|window, cx| window.is_action_available(&AcceptAndNext, cx)));
+        assert!(cx.update(|window, cx| window.is_action_available(&Reject, cx)));
+        assert!(cx.update(|window, cx| window.is_action_available(&MarkBranchLookedAt, cx)));
         let refused = "Your credential may not change feature";
         view.update_in(cx, |view, window, cx| {
             assert!(matches!(view.load, LoadState::Ready));
             assert_eq!(view.change_refusal(cx).as_deref(), Some(refused));
-            view.revert(0, cx);
-            view.revert_line(1, cx);
-            assert_eq!(view.fixes_running, 0);
-            assert_eq!(view.cards[0].fix, FixState::Idle);
             let key = view.data.as_ref().unwrap().folded.changes[1].key();
             let edit = vec![("name".to_owned(), json!("x"), json!("y"))];
             assert_eq!(view.save_edit(&key, edit, cx), Err(refused.into()));
             view.open_edit(1, window, cx);
-            view.accept_and_next(&AcceptAndNext, window, cx);
-            assert!(
-                view.cards.iter().any(|card| card.reviewed),
-                "marking writes nothing"
+            let all = view.data.as_ref().unwrap().leaves.all();
+            view.look(&all, true, cx);
+            assert_eq!(
+                view.finish_blocked(cx),
+                None,
+                "a merge alone needs no change"
             );
+            view.reject(&all[..1], cx);
+            assert_eq!(view.finish_blocked(cx).as_deref(), Some(refused));
+            view.finish(cx);
+            view.confirm_finish(cx);
+            assert_eq!(view.fixes_running, 0);
         });
         cx.run_until_parked();
         assert!(
@@ -6569,15 +6529,14 @@ pub(crate) mod tests {
             |window, cx| ReviewView::new(session, "feature".into(), "main".into(), window, cx)
         });
         cx.run_until_parked();
-        let mark = view.update(cx, |view, cx| {
+        view.update(cx, |view, cx| {
             assert!(matches!(view.preview, Preview::Merges(_)));
             view.names.insert(
                 ("Person".into(), "p9".into()),
                 "Read with the old token".into(),
             );
-            view.toggle_reviewed(0, cx);
-            let reviewed = view.cards.iter().position(|card| card.reviewed).unwrap();
-            view.data.as_ref().unwrap().marks[reviewed]
+            let first = view.data.as_ref().unwrap().leaves.of_change(0).to_vec();
+            view.reject(&first, cx);
         });
         refused.store(true, std::sync::atomic::Ordering::SeqCst);
         asked.lock().unwrap().clear();
@@ -6595,7 +6554,7 @@ pub(crate) mod tests {
         };
         view.read_with(cx, |view, _| {
             assert!(matches!(view.load, LoadState::Loading { .. }));
-            assert!(view.reviewed_keys.contains(&mark), "the person's mark");
+            assert_eq!(view.draft.len(), 1, "the person's decision");
             gone(view);
         });
         cx.run_until_parked();
@@ -6746,8 +6705,8 @@ pub(crate) mod tests {
             // Nothing is fixed on a branch the merge deleted.
             if delete {
                 view.update(cx, |view, cx| {
-                    view.revert(0, cx);
-                    assert_eq!(view.cards[0].fix, FixState::Refused(BRANCH_DELETED.into()));
+                    assert_eq!(try_edit(view, cx), Err(BRANCH_DELETED.into()));
+                    assert!(!view.decides(), "a deleted branch takes no decisions");
                 });
             }
             // A Refresh after the merge does not bring the deleted branch's tab back.
@@ -6768,18 +6727,21 @@ pub(crate) mod tests {
                 view.update(cx, |view, cx| {
                     assert!(view._head_watch.is_none());
                     assert!(view.serialize(cx).is_none());
-                    view.revert(0, cx);
-                    assert_eq!(view.cards[0].fix, FixState::Refused(BRANCH_DELETED.into()));
+                    assert_eq!(try_edit(view, cx), Err(BRANCH_DELETED.into()));
                 });
             }
             // Made again under its name, the branch is another, whose review the tab, reused for
             // it, reads afresh: its head watched, its fixes not refused, and kept with the window;
-            // neither the commit the old review was scoped to nor its marks carry over, not even
-            // through a second read asked for while the old review's cards still show.
-            view.update(cx, |view, _| {
+            // neither the commit the old review was scoped to nor its decisions carry over.
+            view.update(cx, |view, cx| {
                 view.scope = Some("f1".into());
-                view.reviewed_keys.insert(42);
-                view.cards[0].reviewed = true;
+                if let Some(data) = &view.data {
+                    let all = data.leaves.all();
+                    view.draft
+                        .reject(&data.leaves, &Conflicted::default(), &all);
+                }
+                assert!(view.draft.len() > 0);
+                cx.notify();
             });
             let session = view.read_with(cx, |view, _| view.session.clone());
             session.update(cx, |session, cx| {
@@ -6795,13 +6757,14 @@ pub(crate) mod tests {
                 assert!(view.serialize(cx).is_some());
                 assert!(matches!(view.merge, MergeState::Idle));
                 assert!(view.scope.is_none(), "no commit of the branch deleted");
-                assert!(view.reviewed_keys.is_empty(), "nor its marks");
+                assert_eq!(view.draft.len(), 0, "nor its decisions");
             });
         }
     }
 
-    /// Merge is offered by key and in the palette only while it can run: not on a review of
-    /// one commit, whose button is disabled saying to review them all.
+    /// The footer's action is offered by key and in the palette only while it can run: with
+    /// nothing decided (an undecided change is merged), and not on a review of one commit,
+    /// whose footer says to review them all.
     #[gpui::test]
     async fn merge_is_offered_only_while_it_can_run(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -6815,13 +6778,13 @@ pub(crate) mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
         cx.run_until_parked();
-        assert!(cx.update(|window, cx| window.is_action_available(&Merge, cx)));
+        assert!(cx.update(|window, cx| window.is_action_available(&Finish, cx)));
         view.update(cx, |view, cx| {
             view.scope = Some("f1".into());
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(!cx.update(|window, cx| window.is_action_available(&Merge, cx)));
+        assert!(!cx.update(|window, cx| window.is_action_available(&Finish, cx)));
     }
 
     /// A merge the access route says the credential may not make is not offered: Merge is
@@ -6849,10 +6812,14 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+        view.update(cx, |view, cx| {
+            let all = view.data.as_ref().unwrap().leaves.all();
+            view.look(&all, true, cx);
+        });
         cx.run_until_parked();
-        assert!(!cx.update(|window, cx| window.is_action_available(&Merge, cx)));
-        // Unfolding a change and summarizing write nothing: their keys stay.
-        assert!(cx.update(|window, cx| window.is_action_available(&ToggleChange, cx)));
+        assert!(!cx.update(|window, cx| window.is_action_available(&Finish, cx)));
+        // Deciding and summarizing write nothing: their keys stay.
+        assert!(cx.update(|window, cx| window.is_action_available(&Reject, cx)));
         assert!(cx.update(|window, cx| window.is_action_available(&Summarize, cx)));
         view.update(cx, |view, cx| {
             assert!(view.mergeable(cx), "the whole review is on screen");
@@ -6861,6 +6828,9 @@ pub(crate) mod tests {
                 Some("Your credential may not merge feature into main")
             );
             assert!(!view.delete_after_merge(cx));
+            assert!(view.finish_blocked(cx).is_some());
+            view.finish(cx);
+            assert!(view.finishing.is_none());
             view.merge(cx);
         });
         cx.run_until_parked();
@@ -6870,9 +6840,9 @@ pub(crate) mod tests {
         assert_eq!(reads("/branches/merge?"), 0, "{asked:?}");
     }
 
-    /// A revert or an edit binds one statement to every value it read: the server's answer
-    /// that it matched nothing (a value changed since) leaves the card unfixed and unreviewed,
-    /// though a commit came back and the head the next fix binds to moved to it.
+    /// An edit binds one statement to every value it read: the server's answer that it matched
+    /// nothing (a value changed since) leaves the entity unfixed, though a commit came back and
+    /// the head the next write binds to moved to it.
     #[gpui::test]
     async fn a_fix_that_matched_nothing_is_not_shown_as_done(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -6884,20 +6854,19 @@ pub(crate) mod tests {
             ReviewView::new(session, "feature".into(), "main".into(), window, cx)
         });
         cx.run_until_parked();
-        view.update(cx, |view, cx| view.revert(0, cx));
+        view.update(cx, |view, cx| try_edit(view, cx).unwrap());
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert_eq!(view.cards[0].fix, FixState::Unchanged);
-            assert!(!view.cards[0].reviewed);
             assert_eq!(view.bound_head.as_deref(), Some("r1"));
         });
     }
 
-    /// A review of one commit does not show what the branch holds now: an addition is not
-    /// reverted from it, since its delete is bound to no value and would take what later
-    /// commits changed with it. The button says why, and the key sends nothing.
+    /// A review of one commit does not show what the branch holds now: it takes no decisions
+    /// (spec 054), since an undo is bound to what the branch holds now and a merge takes every
+    /// commit. The footer says to review them all, and the keys decide and send nothing.
     #[gpui::test]
-    async fn a_review_of_one_commit_reverts_no_addition(cx: &mut gpui::TestAppContext) {
+    async fn a_review_of_one_commit_takes_no_decisions(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             editor::init(cx);
@@ -6913,11 +6882,15 @@ pub(crate) mod tests {
         view.update(cx, |view, cx| {
             assert!(matches!(view.load, LoadState::Ready));
             assert_eq!(view.change_count(), 1);
+            assert!(!view.decides());
             assert_eq!(
-                view.cards[0].revert_blocked.as_deref(),
-                Some(ADDITION_NEEDS_HEAD)
+                view.finish_blocked(cx).as_deref(),
+                Some("Review all of feature's commits to decide on them")
             );
-            view.revert(0, cx);
+            view.reject_selected(false, cx);
+            assert_eq!(view.draft.len(), 0);
+            view.finish(cx);
+            assert!(view.finishing.is_none());
             assert_eq!(view.fixes_running, 0);
         });
         cx.run_until_parked();
@@ -7242,8 +7215,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         view.update(cx, |view, cx| {
             view.merge(cx);
-            view.revert(0, cx);
-            assert_eq!(view.cards[0].fix, FixState::Refused(MERGE_RUNNING.into()));
+            assert_eq!(try_edit(view, cx), Err(MERGE_RUNNING.into()));
         });
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
@@ -7517,6 +7489,759 @@ pub(crate) mod tests {
                 (200, json!({ "branches": ["main", "feature"] }))
             }
         }
+    }
+
+    /// A feed of one block per change, `changes` in order, each its own commit `f<n>` over the
+    /// one before, the last being the head the merge base names.
+    fn feed_of(changes: Vec<Value>) -> (Value, String) {
+        let block = |id: &str, parent: &str, change: Value| json!({ "cause": { "graph_commit_id": id, "parent_commit_id": parent, "authored_branch": "feature", "authored_at": 0, "actor_id": "act-dev" }, "changes": [change] });
+        let mut blocks = Vec::new();
+        let mut parent = "m1".to_owned();
+        for (n, change) in changes.into_iter().enumerate() {
+            let id = format!("f{}", n + 1);
+            blocks.push(block(&id, &parent, change));
+            parent = id;
+        }
+        (
+            json!({ "blocks": blocks, "cursor": "c", "caught_up": true }),
+            parent,
+        )
+    }
+
+    /// A server for a review of `changes` under `schema`, its merge base naming their head, and
+    /// `more` answering first where it has an answer.
+    fn server_of(
+        schema: &'static str,
+        changes: Vec<Value>,
+        more: impl Fn(&str, &str, &str) -> Option<(u16, Value)> + Send + Sync + 'static,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<GraphSession>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let (feed, head) = feed_of(changes);
+        let over = move |path: &str, query: &str, sent: &str| {
+            if let Some(answer) = more(path, query, sent) {
+                return Some(answer);
+            }
+            if path.ends_with("/schema") {
+                return Some((200, json!({ "schema_source": schema })));
+            }
+            path.ends_with("/branches/merge-base").then(|| {
+                let commit = json!({ "graph_commit_id": "m1", "graph_manifest_version": 1, "kind": "published", "created_at": 0, "parent_commit_id": null });
+                (200, json!({ "merge_base": commit, "source": "feature", "source_commit_id": head, "target": "main", "target_commit_id": "m2" }))
+            })
+        };
+        review_server_with(
+            None,
+            false,
+            Some(feed),
+            "f9",
+            |_| (500, json!({})),
+            over,
+            cx,
+        )
+    }
+
+    fn node_change(type_name: &str, id: &str, op: &str, before: Value, after: Value) -> Value {
+        json!({ "kind": "node", "type": { "id": type_name, "name": type_name }, "id": id, "op": op, "before": before, "after": after })
+    }
+
+    fn edge_change(type_name: &str, id: &str, op: &str, ends: (&str, &str)) -> Value {
+        let image = json!({ "properties": {}, "endpoints": { "from": ends.0, "to": ends.1 } });
+        let (before, after) = match op {
+            "insert" => (Value::Null, image),
+            _ => (image, Value::Null),
+        };
+        json!({ "kind": "edge", "type": { "id": type_name, "name": type_name }, "id": id, "op": op, "before": before, "after": after })
+    }
+
+    const PEOPLE: &str = "node Person {\n  slug: String @key\n  name: String?\n  title: String?\n}\nnode Company {\n  slug: String @key\n  name: String?\n}\nedge Knows: Person -> Person\nedge WorksAt: Person -> Company\n";
+
+    /// Review of #205, P2: a branch whose commits change nothing in the end still has history
+    /// to merge: its review offers the merge, which says it changes nothing.
+    #[gpui::test]
+    async fn a_branch_that_changes_nothing_in_the_end_still_merges(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let image = json!({ "properties": { "slug": "p1" } });
+        let (session, _) = server_of(
+            PEOPLE,
+            vec![
+                node_change("Person", "p1", "insert", Value::Null, image.clone()),
+                node_change("Person", "p1", "delete", image, Value::Null),
+            ],
+            |_, _, _| None,
+            cx,
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.change_count(), 0);
+            assert_eq!(
+                view.plan().map(|plan| plan.label("main")).as_deref(),
+                Some("Merge into main")
+            );
+            assert!(view.render_footer(cx).is_some(), "the footer offers it");
+            assert_eq!(view.finish_blocked(cx), None);
+            view.finish(cx);
+            let words = &view.finishing.as_ref().unwrap().steps[0].words;
+            assert_eq!(
+                words,
+                "Merge feature's history into main; it changes nothing, then delete feature."
+            );
+        });
+    }
+
+    /// Review of #205, P2: a conflict the dry run found that no change here stands for (a
+    /// `@card` bound names no entity) blocks Finish in the server's words, and shows as a
+    /// notice, rather than being left out of what the summary says.
+    #[gpui::test]
+    async fn a_conflict_no_change_stands_for_blocks_finish(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, _) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view._preview_task = None;
+            view.preview = Preview::Conflicts(Conflicts::new(vec![MergeConflictOutput {
+                entity_kind: graph_client::api::EntityKind::Edge,
+                type_name: "Mentor".into(),
+                kind: graph_client::api::MergeConflictKind::CardinalityViolation,
+                message: "@card violation on edge Mentor: source 'p1' has 2 edges".into(),
+                entity_id: None,
+            }]));
+            view.conflicted = view.conflicted_changes();
+            view.refresh_digest();
+            assert_eq!(view.unplaced_conflicts().len(), 1);
+            let blocked = view.finish_blocked(cx).unwrap_or_default();
+            assert!(
+                blocked.contains("@card violation on edge Mentor"),
+                "{blocked}"
+            );
+            assert_eq!(view.render_notices(cx).len(), 1);
+            view.finish(cx);
+            assert!(view.finishing.is_none());
+        });
+    }
+
+    /// Review of #205, P2: ] and [ select one change of the record, a property or a
+    /// relationship, and the keys then decide that one alone, not its siblings: X rejects it and
+    /// takes the rejection back, U marks it not looked at.
+    #[gpui::test]
+    async fn the_keys_decide_one_property_of_an_entity(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            let context = Some("Review && !searching && !finishing");
+            cx.bind_keys([
+                gpui::KeyBinding::new("]", NextLeaf, context),
+                gpui::KeyBinding::new("[", PreviousLeaf, context),
+                gpui::KeyBinding::new("x", Reject, context),
+                gpui::KeyBinding::new("u", MarkNotLookedAt, context),
+            ]);
+        });
+        let (session, _) = server_of(
+            PEOPLE,
+            vec![node_change(
+                "Person",
+                "p2",
+                "update",
+                json!({ "properties": { "slug": "p2", "name": "Ada", "title": "Researcher" } }),
+                json!({ "properties": { "slug": "p2", "name": "Ada Lovelace", "title": "Principal" } }),
+            )],
+            |_, _, _| None,
+            cx,
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        // Each leaf: (rejected, looked at).
+        let states = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let data = view.data.as_ref().unwrap();
+                let state = |name: &str| {
+                    let leaf = data.leaves.leaf_of(0, Some(name)).unwrap();
+                    (
+                        view.draft.is_rejected(&data.leaves, leaf),
+                        view.draft.looked_at(&data.leaves, leaf),
+                    )
+                };
+                (state("name"), state("title"))
+            })
+        };
+        // The review opens on p2: both its properties are looked at.
+        assert_eq!(states(cx), ((false, true), (false, true)));
+        cx.simulate_keystrokes("] x");
+        assert_eq!(states(cx), ((true, true), (false, true)));
+        cx.simulate_keystrokes("] x");
+        assert_eq!(states(cx), ((true, true), (true, true)));
+        cx.simulate_keystrokes("x u");
+        assert_eq!(
+            states(cx),
+            ((true, true), (false, false)),
+            "taken back, then unseen"
+        );
+        // Past the last, the entity is selected whole again: X rejects what is open of it.
+        cx.simulate_keystrokes("] x");
+        assert_eq!(states(cx), ((true, true), (true, true)));
+        cx.simulate_keystrokes("x u");
+        assert_eq!(states(cx), ((false, false), (false, false)));
+    }
+
+    /// Review of #205, P2: N reaches a change the footer counts though a filter hides it: the
+    /// filter is cleared and the change selected, rather than N doing nothing.
+    #[gpui::test]
+    async fn next_unseen_reaches_a_change_the_filter_hides(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, _) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            let p1 = leaf_of_id(view, "p1", None);
+            view.searched = Searched {
+                query: "p1".into(),
+                matched: Some(vec![true, false]),
+            };
+            view.lay_out();
+            assert_eq!(view.visible_groups().len(), 1);
+            view.look(&[p1], true, cx);
+            view.next_open(window, cx);
+            let data = view.data.as_ref().unwrap();
+            let selected = view
+                .selected
+                .map(|change| data.folded.changes[change].id.clone());
+            assert_eq!(selected.as_deref(), Some("p2"));
+            assert!(view.searched.matched.is_none(), "the filter is cleared");
+            assert_eq!(view.visible_groups().len(), 2);
+        });
+    }
+
+    /// Review of #205, P2: the relationships the branch left alone leave out every one it
+    /// changed with an end at the entity, also those "Show more" still folds away.
+    #[gpui::test]
+    async fn every_changed_relationship_is_left_out_of_the_unchanged_ones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let mut changes = vec![node_change(
+            "Person",
+            "p1",
+            "update",
+            json!({ "properties": { "slug": "p1", "name": "Ada" } }),
+            json!({ "properties": { "slug": "p1", "name": "Ada L" } }),
+        )];
+        for n in 0..30 {
+            changes.push(edge_change(
+                "Knows",
+                &format!("k{n}"),
+                "insert",
+                ("p1", &format!("q{n}")),
+            ));
+        }
+        let (session, _) = server_of(PEOPLE, changes, |_, _, _| None, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let data = view.data.as_ref().unwrap();
+            let group = data.groups.home[0];
+            assert!(data.groups.line_count(group) > change_cards::CARD_LINES);
+            let ids = record::changed_edge_ids(data, group);
+            for n in 0..30 {
+                assert!(ids.contains(format!("k{n}").as_str()), "k{n}");
+            }
+        });
+    }
+
+    /// Review of #205, P2: a record's relationships are read only with a schema to read them
+    /// by, and nothing is kept as read without one, so they are read once it arrives; one group
+    /// that cannot be read says so beside those that could.
+    #[gpui::test]
+    async fn relationships_are_read_once_a_schema_is_there_and_a_partial_read_says_so(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let schema_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = schema_ready.clone();
+        let more = move |path: &str, _: &str, sent: &str| {
+            if path.ends_with("/schema") && !ready.load(std::sync::atomic::Ordering::SeqCst) {
+                return Some((503, json!({ "error": "not yet", "code": "unavailable" })));
+            }
+            if path.ends_with("/query") {
+                return Some(if sent.contains("orksAt") {
+                    (500, json!({ "error": "boom", "code": "internal" }))
+                } else {
+                    (
+                        200,
+                        json!({ "query_name": "q", "target": { "branch": null, "snapshot": "f1" }, "row_count": 0, "columns": ["id", "edge_id", "label"], "rows": [] }),
+                    )
+                });
+            }
+            None
+        };
+        let (session, _) = server_of(
+            PEOPLE,
+            vec![node_change(
+                "Person",
+                "p1",
+                "update",
+                json!({ "properties": { "slug": "p1", "name": "Ada" } }),
+                json!({ "properties": { "slug": "p1", "name": "Ada L" } }),
+            )],
+            more,
+            cx,
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session.clone(), "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.relations.key().is_none(),
+                "nothing kept as read without a schema"
+            );
+        });
+        schema_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        session.update(cx, |session, cx| session.reload(cx));
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| match &view.relations.state {
+            record::RelationsState::Read { groups, failed } => {
+                assert_eq!(groups.len(), 2, "Knows out and in");
+                assert_eq!(failed.len(), 1);
+                assert!(failed[0].0.contains("works at"), "{failed:?}");
+            }
+            other => panic!("{other:?}"),
+        });
+    }
+
+    /// What a fold costs on a big outline with every type open: the reader's place read, the
+    /// rows laid out again, the place found in them. Run with
+    /// `cargo test --profile release-fast -p review --lib big_outline_instrument -- --ignored --nocapture`.
+    #[gpui::test]
+    #[ignore = "an instrument: prints timings, asserts nothing"]
+    async fn big_outline_instrument(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        for n in [1_000usize, 10_000, 50_000] {
+            let mut changes = vec![node_change(
+                "Company",
+                "c0",
+                "update",
+                json!({ "properties": { "slug": "c0", "name": "Old" } }),
+                json!({ "properties": { "slug": "c0", "name": "New" } }),
+            )];
+            for k in 0..n {
+                let id = format!("person-{k:06}");
+                changes.push(node_change(
+                    "Person",
+                    &id,
+                    "update",
+                    json!({ "properties": { "slug": id, "name": "Old" } }),
+                    json!({ "properties": { "slug": id, "name": "New" } }),
+                ));
+            }
+            let (session, _) = server_of(PEOPLE, changes, |_, _, _| None, cx);
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                view.collapsed_types.clear();
+                view.lay_out();
+                let rows = view.rows.len();
+                view.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: rows / 2,
+                    offset_in_item: px(0.),
+                });
+                let company = (false, "Company".to_owned());
+                let t = std::time::Instant::now();
+                view.toggle_type(company.clone(), cx);
+                let folded = t.elapsed();
+                let t = std::time::Instant::now();
+                view.toggle_type(company, cx);
+                println!(
+                    "rows={rows} | fold a type above the top row {folded:.1?}, unfold it {:.1?}",
+                    t.elapsed()
+                );
+            });
+        }
+    }
+
+    /// Part 3 of the 2026-12-07 round: the outline keeps the reader's place by what its rows
+    /// are. A type folded above the top row, or a decision on a type or the whole branch,
+    /// leaves the same row at the top, as far into it as it was.
+    #[gpui::test]
+    async fn a_change_above_the_view_leaves_the_top_row_in_place(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let mut changes = Vec::new();
+        for n in 0..8 {
+            let id = format!("c{n}");
+            changes.push(node_change(
+                "Company",
+                &id,
+                "update",
+                json!({ "properties": { "slug": id, "name": "Old" } }),
+                json!({ "properties": { "slug": id, "name": "New" } }),
+            ));
+        }
+        for n in 0..40 {
+            let id = format!("p{n:02}");
+            changes.push(node_change(
+                "Person",
+                &id,
+                "insert",
+                Value::Null,
+                json!({ "properties": { "slug": id } }),
+            ));
+        }
+        let (session, _) = server_of(PEOPLE, changes, |_, _, _| None, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        let top = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let at = view.list_state.logical_scroll_top();
+                // The top row's id, by what it is.
+                let key = view.row_key(view.rows[at.item_ix]);
+                let id = match key {
+                    Some(RowKey::Entity(_, _, id)) => Some(id.to_owned()),
+                    _ => None,
+                };
+                (key.map(RowKey::id), id, at.offset_in_item)
+            })
+        };
+        view.update(cx, |view, _| {
+            let ix = view
+                .rows
+                .iter()
+                .position(|&row| matches!(view.row_key(row), Some(RowKey::Entity(_, _, "p05"))))
+                .unwrap();
+            view.list_state.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item: px(4.),
+            });
+        });
+        let before = top(cx);
+        assert_eq!(before.1.as_deref(), Some("p05"));
+        view.update(cx, |view, cx| {
+            let company = (false, "Company".to_owned());
+            view.toggle_type(company, cx);
+            view.reject_level(outline::Level::Branch, cx);
+            view.look_level(outline::Level::Type(0), true, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(top(cx), before, "the same row, as far into it");
+        // A row that is gone: the nearest one before it that is still there takes its place.
+        view.update(cx, |view, cx| {
+            view.searched = Searched {
+                query: "x".into(),
+                matched: Some(
+                    view.data
+                        .as_ref()
+                        .unwrap()
+                        .folded
+                        .changes
+                        .iter()
+                        .map(|change| change.id != "p05")
+                        .collect(),
+                ),
+            };
+            view.lay_out_in_place();
+            cx.notify();
+        });
+        let (_, id, _) = top(cx);
+        assert_eq!(id.as_deref(), Some("p04"));
+    }
+
+    /// A branch shaped like the dense graph's big review branches (`script/dense-graph.pg`):
+    /// about 35% wide node updates (three properties, one a long text) across the five node
+    /// types, 15% added Mentions each with a `FoundIn`, 10% added `Cites`, 3% removed Mentions
+    /// with their relationships, about `n` changes in all.
+    fn dense_branch(n: usize) -> (FoldedChanges, Arc<SchemaModel>) {
+        let schema = Arc::new(
+            SchemaModel::parse(include_str!("../../../script/dense-graph.pg"))
+                .expect("dense schema"),
+        );
+        let image = |v: Value| ChangeImageOutput {
+            properties: v.as_object().unwrap().clone(),
+            endpoints: None,
+        };
+        let edge_image = |from: &str, to: &str| ChangeImageOutput {
+            properties: serde_json::Map::new(),
+            endpoints: Some(json!({"from": from, "to": to})),
+        };
+        let words = |seed: usize, count: usize| {
+            (0..count)
+                .map(|w| ["graph", "branch", "merge", "review", "value"][(seed + w * 7) % 5])
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let types = [
+            ("Artifact", "title", "summary", "url"),
+            ("Mention", "title", "quote", "context"),
+            ("Person", "name", "bio", "headline"),
+            ("Topic", "name", "summary", "category"),
+            ("Org", "name", "description", "domain"),
+        ];
+        let mut changes = Vec::new();
+        let push =
+            |changes: &mut Vec<FoldedChange>, kind, type_name: &str, id: String, before, after| {
+                changes.push(FoldedChange {
+                    kind,
+                    type_id: format!("t-{type_name}"),
+                    type_name: type_name.into(),
+                    id,
+                    before,
+                    after,
+                    commits: vec!["c1".into()],
+                });
+            };
+        for i in 0..n * 35 / 100 {
+            let (t, a, b, c) = types[i % 5];
+            let id = format!("{}-{i:05}", t.to_lowercase());
+            let before = json!({"slug": id, a: words(i, 3), b: words(i, 60), c: words(i, 8)});
+            let after =
+                json!({"slug": id, a: words(i + 1, 3), b: words(i + 2, 60), c: words(i + 3, 8)});
+            push(
+                &mut changes,
+                EntityKind::Node,
+                t,
+                id,
+                Some(image(before)),
+                Some(image(after)),
+            );
+        }
+        for k in 0..n * 15 / 100 {
+            let id = format!("mention-9{k:05}");
+            push(
+                &mut changes,
+                EntityKind::Node,
+                "Mention",
+                id.clone(),
+                None,
+                Some(image(
+                    json!({"slug": id, "title": words(k, 4), "quote": words(k, 40)}),
+                )),
+            );
+            push(
+                &mut changes,
+                EntityKind::Edge,
+                "FoundIn",
+                format!("f{k}"),
+                None,
+                Some(edge_image(&id, &format!("artifact-{:05}", k % 5000))),
+            );
+        }
+        for k in 0..n * 10 / 100 {
+            push(
+                &mut changes,
+                EntityKind::Edge,
+                "Cites",
+                format!("c{k}"),
+                None,
+                Some(edge_image(
+                    &format!("artifact-{:05}", k % 5000),
+                    &format!("artifact-{:05}", (k * 7) % 5000),
+                )),
+            );
+        }
+        for k in 0..n * 3 / 100 {
+            let id = format!("mention-{:05}", 7499 - k);
+            push(
+                &mut changes,
+                EntityKind::Node,
+                "Mention",
+                id.clone(),
+                Some(image(json!({"slug": id, "title": "gone"}))),
+                None,
+            );
+            for e in 0..3 {
+                push(
+                    &mut changes,
+                    EntityKind::Edge,
+                    "MentionsTopic",
+                    format!("r{k}-{e}"),
+                    Some(edge_image(&id, &format!("topic-{:05}", (k + e) % 1500))),
+                    None,
+                );
+            }
+        }
+        let raw_changes = changes.len();
+        (
+            FoldedChanges {
+                changes,
+                raw_changes,
+            },
+            schema,
+        )
+    }
+
+    /// Spec 054's big branches: what deciding and finishing cost at 1k to 50k changes, off and
+    /// on the main thread. Run with `cargo test --profile release-fast -p review big_branch_instrument
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "instrument: prints what a big review's paths cost"]
+    fn big_branch_instrument() {
+        use std::time::Instant;
+        for n in [1_000, 10_000, 20_000, 50_000] {
+            let (folded, schema) = dense_branch(n);
+            let t = Instant::now();
+            let groups = EntityGroups::new(&folded, Some(&schema));
+            let grouped = t.elapsed();
+            let marks: Vec<u64> = folded.changes.iter().map(mark_of).collect();
+            let t = Instant::now();
+            let leaves = Leaves::new(&folded, &groups, Some(&schema), &marks);
+            let made = t.elapsed();
+            let none = Conflicted::new();
+            let all = leaves.all();
+            let t = Instant::now();
+            let fates = Draft::default().fates(&leaves, &none);
+            let fated = t.elapsed();
+            let t = Instant::now();
+            let _ = crate::decisions::Finish::of(&leaves, &fates);
+            let planned = t.elapsed();
+            let mut draft = Draft::default();
+            let t = Instant::now();
+            draft.reject(&leaves, &none, &all);
+            let rejected = t.elapsed();
+            let mut draft = Draft::default();
+            let t = Instant::now();
+            draft.look(&leaves, &all, true);
+            let accepted = t.elapsed();
+            let mention: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&l| folded.changes[leaves.leaves[l].change].type_name == "Mention")
+                .collect();
+            let mut draft = Draft::default();
+            let t = Instant::now();
+            draft.reject(&leaves, &none, &mention);
+            let typed = t.elapsed();
+            // The undo of every node change and every added relationship: removed unkeyed
+            // relationships cannot be undone (they are left to land).
+            let mut undoing = Draft::default();
+            let nodes: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&l| {
+                    !folded.changes[leaves.leaves[l].change].is_edge()
+                        || folded.changes[leaves.leaves[l].change].before.is_none()
+                })
+                .collect();
+            undoing.reject(&leaves, &none, &nodes);
+            let fates = undoing.fates(&leaves, &none);
+            let parts: Vec<_> = Draft::undo_parts(&leaves, &fates)
+                .into_iter()
+                .map(|(c, p)| (&folded.changes[c], p))
+                .collect();
+            let t = Instant::now();
+            let undo = graph_store::undo_queries(&schema, &parts);
+            let built = t.elapsed();
+            let sizes = match &undo {
+                Ok(undo) => {
+                    let largest = undo
+                        .writes()
+                        .map(graph_store::UndoWrite::body_bytes)
+                        .max()
+                        .unwrap_or(0);
+                    let operators = undo
+                        .writes()
+                        .map(|w| w.query.text.matches(" and ").count())
+                        .max()
+                        .unwrap_or(0);
+                    format!(
+                        "{} writes ({} deletes), largest {largest} B, at most {operators} `and`",
+                        undo.writes().count(),
+                        undo.deletes.len()
+                    )
+                }
+                Err(e) => format!("refused: {}", e.0),
+            };
+            println!(
+                "n={n} changes={} leaves={} | groups {grouped:.1?} leaves {made:.1?} fates {fated:.1?} plan {planned:.1?} | reject all {rejected:.1?} look at all {accepted:.1?} reject type {typed:.1?} | undo of {} parts built {built:.1?}: {sizes}",
+                folded.changes.len(),
+                leaves.len(),
+                parts.len(),
+            );
+        }
+    }
+
+    /// Spec 054's big branches: a frame reads what the draft comes to and never works it out,
+    /// so its work is what is on screen however many changes the branch holds; a decision works
+    /// it out once. Before, every frame walked every leaf several times (the fates, the plan,
+    /// the counts, the branch's mark), and at 18,000 changes a frame after a whole-branch
+    /// decision took 8.6 ms where it had taken 4.9.
+    #[gpui::test]
+    async fn a_frame_does_not_work_the_draft_out(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, _) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        let made = view.read_with(cx, |view, _| view.digests_made);
+        for _ in 0..5 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.digests_made),
+            made,
+            "frames"
+        );
+        view.update(cx, |view, cx| {
+            let all = view.data.as_ref().unwrap().leaves.all();
+            view.reject(&all, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.digests_made),
+            made + 1,
+            "a decision"
+        );
+    }
+
+    /// An edit of the first change's name, as the record's Edit saves it: refused while a
+    /// merge may land, as every write from the review is.
+    fn try_edit(view: &mut ReviewView, cx: &mut Context<ReviewView>) -> Result<(), String> {
+        let key = view.data.as_ref().unwrap().folded.changes[0].key();
+        let edit = vec![("name".to_owned(), json!("x"), json!("y"))];
+        view.save_edit(&key, edit, cx)
     }
 
     /// A session on a server answering each request's path, query and body with `answer`;
