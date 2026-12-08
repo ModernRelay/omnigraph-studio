@@ -59,6 +59,7 @@ impl Need {
                     OpenFailure::TokenRefused => "Token refused",
                     OpenFailure::TokenNotReceived => "Token not received",
                     OpenFailure::NotFound { .. } => "Not found",
+                    OpenFailure::Unavailable => "Unavailable",
                     OpenFailure::Unreachable { .. } => "Not answering",
                     OpenFailure::Unreadable => "Can't be read",
                 }
@@ -311,7 +312,10 @@ impl GraphRow {
 fn asks_the_person(failure: &OpenFailure) -> bool {
     !matches!(
         failure,
-        OpenFailure::Unreachable { .. } | OpenFailure::NotFound { .. } | OpenFailure::Unreadable
+        OpenFailure::Unavailable
+            | OpenFailure::Unreachable { .. }
+            | OpenFailure::NotFound { .. }
+            | OpenFailure::Unreadable
     )
 }
 

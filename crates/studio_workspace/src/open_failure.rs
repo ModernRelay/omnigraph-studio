@@ -118,6 +118,8 @@ pub enum OpenFailure {
     TokenNotReceived,
     /// The server has no such graph; `listed`, the ones it said it has.
     NotFound { listed: Option<Vec<String>> },
+    /// The server answered that it cannot serve now, and to try again.
+    Unavailable,
     /// The server did not answer.
     Unreachable { loopback: bool },
     /// The server's answer could not be read.
@@ -368,6 +370,12 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
             },
             vec![Offer::TryAgain, Offer::OpenGraph],
         ),
+        OpenFailure::Unavailable => page(
+            IconName::Server,
+            format!("{at} can't serve {graph} right now"),
+            "It said to try again shortly.".to_owned(),
+            vec![Offer::TryAgain, Offer::OpenGraph],
+        ),
         OpenFailure::Unreadable => page(
             IconName::Server,
             format!("Studio could not read the schema of {graph}"),
@@ -562,6 +570,7 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
         SchemaFailure::Unreachable => OpenFailure::Unreachable {
             loopback: graph_client::is_loopback(&connection.server.url),
         },
+        SchemaFailure::Unavailable => OpenFailure::Unavailable,
         SchemaFailure::Other => OpenFailure::Unreadable,
     })
 }
@@ -1254,6 +1263,7 @@ mod tests {
             (OpenFailure::TokenRefused, false),
             (OpenFailure::TokenNotReceived, false),
             (OpenFailure::NotFound { listed: None }, false),
+            (OpenFailure::Unavailable, true),
             (OpenFailure::Unreachable { loopback: true }, true),
             (OpenFailure::Unreadable, true),
         ];

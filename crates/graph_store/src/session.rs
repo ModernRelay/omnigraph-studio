@@ -660,22 +660,41 @@ pub enum SchemaFailure {
     /// A 403 `not_admitted` (Omnigraph 0.15.0 and later): the server admits no principal for
     /// the signed-in identity, so signing in again cannot help.
     NotAdmitted,
+    /// The server answered that it cannot serve now and says to try again: it is busy, the
+    /// graph is not served yet, or its admission snapshot has expired (503 with `Retry-After`).
+    Unavailable,
     /// No answer from the server: refused, timed out, DNS, TLS, or a proxy's error.
     Unreachable,
     /// Anything else: an answer Studio could not read, another contract, too large.
     Other,
 }
 
+/// The server's error codes that decide a failure whatever status carries them; a refusal with
+/// any other code, or none, is read by its status ([`SchemaFailure::of`]).
+const FAILURE_OF_CODE: &[(ErrorCode, SchemaFailure)] = &[
+    (ErrorCode::NotAdmitted, SchemaFailure::NotAdmitted),
+    (ErrorCode::ServiceUnavailable, SchemaFailure::Unavailable),
+    (ErrorCode::GraphUnavailable, SchemaFailure::Unavailable),
+    (ErrorCode::TooManyRequests, SchemaFailure::Unavailable),
+    (ErrorCode::RequestTimeout, SchemaFailure::Unavailable),
+];
+
 impl SchemaFailure {
     pub fn of(error: &ReadError) -> Self {
         match error {
-            ReadError::Refused(refusal) => match refusal.status {
-                404 => Self::NotFound,
-                401 => Self::Unauthorized,
-                403 if refusal.code == Some(ErrorCode::NotAdmitted) => Self::NotAdmitted,
-                403 => Self::Forbidden,
-                _ => Self::Other,
-            },
+            ReadError::Refused(refusal) => {
+                let by_code = FAILURE_OF_CODE
+                    .iter()
+                    .find(|(code, _)| refusal.code == Some(*code))
+                    .map(|(_, failure)| *failure);
+                by_code.unwrap_or(match refusal.status {
+                    404 => Self::NotFound,
+                    401 => Self::Unauthorized,
+                    403 => Self::Forbidden,
+                    408 | 429 | 503 => Self::Unavailable,
+                    _ => Self::Other,
+                })
+            }
             ReadError::Transport(_) => Self::Unreachable,
             _ => Self::Other,
         }
@@ -10655,6 +10674,35 @@ mod tests {
         for code in [Some(ErrorCode::Forbidden), Some(ErrorCode::Other), None] {
             assert_eq!(SchemaFailure::of(&refused(code)), SchemaFailure::Forbidden);
         }
+        // A server that says to try again is not an answer Studio could not read: the expired
+        // admission snapshot's 503 `service_unavailable` among them.
+        let answered = |status, code| {
+            ReadError::Refused(ApiErrorSummary {
+                status,
+                message: "later".into(),
+                code,
+                diagnostic: None,
+                change_diff_refusal: None,
+                challenge: None,
+                unauthorized: None,
+            })
+        };
+        for (status, code) in [
+            (503, Some(ErrorCode::ServiceUnavailable)),
+            (503, Some(ErrorCode::GraphUnavailable)),
+            (429, Some(ErrorCode::TooManyRequests)),
+            (503, None),
+        ] {
+            assert_eq!(
+                SchemaFailure::of(&answered(status, code)),
+                SchemaFailure::Unavailable,
+                "{status} {code:?}"
+            );
+        }
+        assert_eq!(
+            SchemaFailure::of(&answered(500, Some(ErrorCode::Internal))),
+            SchemaFailure::Other
+        );
     }
 
     /// A schema read the server answers 404 is kept as a graph not found, for the window's page;

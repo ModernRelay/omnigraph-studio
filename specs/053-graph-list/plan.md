@@ -583,3 +583,8 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     configuration, and a sign-in whose fresh token was refused said "Sign in needed", which
     signed in again to the same refusal. The control plane's answer now reaches the page as it
     came (`OpenFailure::PlaneRefused`), said and offered by its row of spec 021's Errors.
+29. **A server that says to try again is not unreadable** (2026-12-08). A 503 (its admission
+    snapshot expired, the graph not served yet, the server busy) showed "Can't be read". The
+    server's error codes now decide a failure through one table (`session::FAILURE_OF_CODE`),
+    its status only when the code is not there; one that says to try again shows "Unavailable"
+    and offers Try again.
