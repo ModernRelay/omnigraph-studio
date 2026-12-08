@@ -267,6 +267,9 @@ struct ReviewData {
     folded: Arc<FoldedChanges>,
     /// The changes by entity: each node with the relationship changes reviewed on its card.
     groups: EntityGroups,
+    /// Each type the outline lists, with all its groups, made with the groups
+    /// ([`outline::index`]).
+    outline: Arc<[outline::OutlineType]>,
     /// Each change's search text ([`SearchIndex`]).
     search: SearchIndex,
     counts: Vec<TypeCounts>,
@@ -331,19 +334,33 @@ const BRANCH_DELETED: &str = "The merge deleted the branch: there is no branch t
 /// and its id.
 type GroupId = (bool, String, String);
 
-/// What an outline row is, whatever its place: the reader's place is kept by it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RowKey {
+/// What an outline row is, whatever its place, read from the review it is in: the branch, a
+/// type by kind and name, an entity by kind, type and id. The reader's place is kept by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RowKey<'a> {
     Branch,
-    Type(bool, String),
-    Entity(GroupId),
+    Type(bool, &'a str),
+    Entity(bool, &'a str, &'a str),
+}
+
+impl RowKey<'_> {
+    /// The key as a number, which outlives the review it was read from (a regroup replaces
+    /// it) and costs no copy of its names: an outline of 50,000 rows is keyed in about 3 ms,
+    /// where copying the names took 15 (`big_outline_instrument`). Two rows rarely share one,
+    /// and the cost of that is a place kept at the wrong row.
+    fn id(self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = collections::FxHasher::default();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 /// Where the outline was scrolled to: the top row's place and how far into it, with what each
-/// row then was.
+/// row then was ([`RowKey::id`]).
 pub(crate) struct OutlinePlace {
     top: gpui::ListOffset,
-    keys: Vec<Option<RowKey>>,
+    keys: Vec<Option<u64>>,
 }
 
 fn group_id(group: &EntityGroup) -> GroupId {
@@ -353,7 +370,7 @@ fn group_id(group: &EntityGroup) -> GroupId {
 /// What a reviewed mark is kept by: the entity and what its change does, so the mark holds
 /// until the entity changes again, whichever commits the review reads the change from. A review
 /// since a merge reads every change at the reviewed head, which a fix moves. Made with the fold,
-/// off the main thread: a review holds up to 20,000 changes, and their values can be long.
+/// off the main thread: a review holds up to 50,000 changes, and their values can be long.
 fn mark_of(change: &FoldedChange) -> u64 {
     use std::fmt::Write as _;
     use std::hash::{DefaultHasher, Hash as _, Hasher};
@@ -500,8 +517,12 @@ pub struct ReviewView {
     draft: Draft,
     /// The changes a merge would stop on, from the conflicts shown, worked out once a frame.
     conflicted: Conflicted,
-    /// What each leaf comes to under the draft and the conflicts, worked out once a frame.
-    fates: Vec<Fate>,
+    /// What the draft comes to, worked out when it, the conflicts, the changes or the outline
+    /// change ([`outline::Digest`]), never in a frame.
+    digest: outline::Digest,
+    /// How many times the digest was worked out, for the test that a frame does not.
+    #[cfg(test)]
+    digests_made: usize,
     /// The leaf of the record the keys act on, when one is selected (] and [).
     selected_leaf: Option<usize>,
     /// The summary of what the footer's action does, open, running or done (spec 054).
@@ -749,7 +770,9 @@ impl ReviewView {
             types: Vec::new(),
             draft: Draft::default(),
             conflicted: Conflicted::default(),
-            fates: Vec::new(),
+            digest: outline::Digest::default(),
+            #[cfg(test)]
+            digests_made: 0,
             selected_leaf: None,
             finishing: None,
             relations: record::Relations::default(),
@@ -921,6 +944,7 @@ impl ReviewView {
     fn credential_changed(&mut self, cx: &mut Context<Self>) {
         self.close_finish_unstarted();
         self.data = None;
+        self.refresh_digest();
         self.cards.clear();
         self.rows.clear();
         self.types.clear();
@@ -975,12 +999,14 @@ impl ReviewView {
         let marks = data.marks.clone();
         self._regroup_task = Some(cx.spawn(async move |this, cx| {
             let (grouping, made_with) = (folded.clone(), schema.clone());
-            let (groups, leaves) = cx
+            let (groups, leaves, index) = cx
                 .background_executor()
                 .spawn(async move {
                     let groups = EntityGroups::new(&grouping, schema.as_deref());
                     let leaves = Leaves::new(&grouping, &groups, schema.as_deref(), &marks);
-                    (groups, leaves)
+                    let index: Arc<[outline::OutlineType]> =
+                        outline::index(&grouping, &groups).into();
+                    (groups, leaves, index)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -998,9 +1024,11 @@ impl ReviewView {
                 data.schema = made_with;
                 data.card_rows = CardRows::default();
                 data.leaves = leaves;
+                data.outline = index;
                 let ends = data.groups.unnamed_ends();
                 let head = data.head.clone();
                 this.lay_out_at(place);
+                this.refresh_digest();
                 this.read_names(ends, head, cx);
                 cx.notify();
             })
@@ -1124,8 +1152,11 @@ impl ReviewView {
                 self.data = Some(data);
                 self.load = LoadState::Ready;
                 self.selected = None;
-                self.lay_out();
+                // Folded before the first layout, so the outline is laid out once.
                 self.fold_large_once();
+                self.lay_out();
+                // The changes are new: what the draft comes to is worked out again.
+                self.refresh_digest();
                 if typed_since {
                     self.search_after(None, cx);
                 }
@@ -1405,7 +1436,7 @@ impl ReviewView {
     }
 
     /// Shows only the cards matching the search, once typing has paused for `delay`: the
-    /// changes' texts are gone through off the main thread, since a review holds up to 20,000
+    /// changes' texts are gone through off the main thread, since a review holds up to 50,000
     /// changes. The latest search wins, and one made for a review read again since is let go.
     fn search_after(&mut self, delay: Option<Duration>, cx: &mut Context<Self>) {
         self._search_task = Some(cx.spawn(async move |this, cx| {
@@ -1447,6 +1478,9 @@ impl ReviewView {
             self.searched.matched.as_deref(),
             &self.collapsed_types,
         );
+        // The types' marks are by the types shown: worked out again as their rows are drawn.
+        self.digest.types.borrow_mut().clear();
+        let Some(data) = &self.data else { return };
         self.list_state.reset(self.rows.len());
         let visible = self.visible_groups();
         let shown = self
@@ -1482,14 +1516,17 @@ impl ReviewView {
 
     /// What outline row `row` is, whatever its place: the branch, a type by kind and name, an
     /// entity by what it is ([`group_id`]).
-    fn row_key(&self, row: outline::Row) -> Option<RowKey> {
+    fn row_key(&self, row: outline::Row) -> Option<RowKey<'_>> {
         Some(match row {
             outline::Row::Branch => RowKey::Branch,
             outline::Row::Type(at) => {
                 let t = self.types.get(at)?;
-                RowKey::Type(t.is_edge, t.type_name.clone())
+                RowKey::Type(t.is_edge, &t.type_name)
             }
-            outline::Row::Entity(group) => RowKey::Entity(self.group_id(group)?),
+            outline::Row::Entity(group) => {
+                let group = self.data.as_ref()?.groups.groups.get(group)?;
+                RowKey::Entity(group.is_edge, &group.type_name, &group.id)
+            }
         })
     }
 
@@ -1498,7 +1535,11 @@ impl ReviewView {
     fn outline_place(&self) -> OutlinePlace {
         OutlinePlace {
             top: self.list_state.logical_scroll_top(),
-            keys: self.rows.iter().map(|&row| self.row_key(row)).collect(),
+            keys: self
+                .rows
+                .iter()
+                .map(|&row| self.row_key(row).map(RowKey::id))
+                .collect(),
         }
     }
 
@@ -1508,18 +1549,18 @@ impl ReviewView {
     /// nearest after it.
     fn lay_out_at(&mut self, place: OutlinePlace) {
         self.lay_out();
-        let now: HashMap<RowKey, usize> = self
+        let now: collections::FxHashMap<u64, usize> = self
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(ix, &row)| Some((self.row_key(row)?, ix)))
+            .filter_map(|(ix, &row)| Some((self.row_key(row)?.id(), ix)))
             .collect();
         let top = place.top.item_ix.min(place.keys.len().saturating_sub(1));
         let before = (0..=top).rev();
         let after = top + 1..place.keys.len();
         let found = before.chain(after).find_map(|old| {
-            let key = place.keys.get(old)?.as_ref()?;
-            Some((old, *now.get(key)?))
+            let key = (*place.keys.get(old)?)?;
+            Some((old, *now.get(&key)?))
         });
         if let Some((old, ix)) = found {
             let offset_in_item = if old == place.top.item_ix {
@@ -1615,9 +1656,14 @@ impl ReviewView {
             return Some(format!("{} was deleted", self.branch));
         }
         if data.partial {
-            return Some(
-                "This review is partial: decide on a review that holds every change".to_owned(),
-            );
+            return Some(format!(
+                "{} holds more than {} changes, the most a review reads: merge it whole with \
+                 `omnigraph branch merge {} --into {}`, or split it into smaller branches",
+                self.branch,
+                group_digits(REVIEW_CHANGE_CAP),
+                self.branch,
+                self.target
+            ));
         }
         if self.newer {
             return Some(format!(
@@ -1742,7 +1788,7 @@ impl ReviewView {
         let Some(data) = &self.data else { return };
         self.draft
             .decide(&data.leaves, &self.conflicted, leaves, verdict);
-        self.fates = self.current_fates();
+        self.refresh_digest();
         self.close_finish_unstarted();
         cx.notify();
     }
@@ -1771,7 +1817,7 @@ impl ReviewView {
         if let Some(data) = &self.data {
             self.draft.clear(&data.leaves, &self.conflicted, &leaves);
         }
-        self.fates = self.current_fates();
+        self.refresh_digest();
         self.close_finish_unstarted();
         cx.notify();
     }
@@ -1781,8 +1827,8 @@ impl ReviewView {
     /// footer counts every one, so a filter that hides it is cleared, and a folded type opens.
     fn next_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(data) = &self.data else { return };
-        let (_, types) = outline::rows(data, None, &HashSet::new());
-        let order: Vec<usize> = types
+        let order: Vec<usize> = data
+            .outline
             .iter()
             .flat_map(|t| t.groups.iter().copied())
             .collect();
@@ -1797,7 +1843,7 @@ impl ReviewView {
             data.leaves.of_group(group).iter().any(|&leaf| {
                 let decided = self.draft.of(&data.leaves, leaf).is_some();
                 let conflict = matches!(
-                    self.fates.get(leaf),
+                    self.digest.fates.get(leaf),
                     Some(Fate::Undone(crate::decisions::Undone::Conflict))
                 );
                 if conflicts { conflict } else { !decided }
@@ -2253,19 +2299,16 @@ impl ReviewView {
             return;
         }
         self.folded_large = true;
-        if self.types.len() < 2 {
+        if data.outline.len() < 2 {
             return;
         }
-        let keys: Vec<_> = self
-            .types
+        let keys: Vec<_> = data
+            .outline
             .iter()
             .filter(|t| t.groups.len() > change_cards::FOLD_PAST)
             .map(|t| (t.is_edge, t.type_name.clone()))
             .collect();
-        if !keys.is_empty() {
-            self.collapsed_types.extend(keys);
-            self.lay_out();
-        }
+        self.collapsed_types.extend(keys);
     }
 
     /// The conflict a merge would stop on at the entity of `group`'s own change, by the dry
@@ -3465,6 +3508,7 @@ async fn read_review(
                 fork_read: Some(read),
                 folded: Arc::new(ChangeFold::new().finish()),
                 groups: EntityGroups::default(),
+                outline: Arc::from([]),
                 search: SearchIndex::default(),
                 counts: Vec::new(),
                 leaves: Leaves::default(),
@@ -3516,7 +3560,7 @@ impl Fed {
         let fold = self.fold;
         let schema = session.read_with(cx, |session, _| session.schema_model());
         let made_with = schema.clone();
-        let (folded, groups, search, leaves, by_entity, by_key, marks) = cx
+        let (folded, (groups, outline), search, leaves, by_entity, by_key, marks) = cx
             .background_executor()
             .spawn(async move {
                 let folded = Arc::new(fold.finish());
@@ -3524,6 +3568,7 @@ impl Fed {
                 let search = SearchIndex::new(folded.clone());
                 let marks: Vec<u64> = folded.changes.iter().map(mark_of).collect();
                 let leaves = Leaves::new(&folded, &groups, schema.as_deref(), &marks);
+                let outline: Arc<[outline::OutlineType]> = outline::index(&folded, &groups).into();
                 let by_entity = entity_order(&folded.changes);
                 let by_key: HashMap<String, usize> = folded
                     .changes
@@ -3531,7 +3576,15 @@ impl Fed {
                     .enumerate()
                     .map(|(ix, change)| (change.key(), ix))
                     .collect();
-                (folded, groups, search, leaves, by_entity, by_key, marks)
+                (
+                    folded,
+                    (groups, outline),
+                    search,
+                    leaves,
+                    by_entity,
+                    by_key,
+                    marks,
+                )
             })
             .await;
         let counts = folded.counts();
@@ -3544,6 +3597,7 @@ impl Fed {
             fork_read: None,
             folded,
             groups,
+            outline,
             search,
             counts,
             leaves,
@@ -4152,8 +4206,12 @@ impl Render for ReviewView {
         if std::mem::take(&mut self.read_owed) {
             cx.defer_in(window, |this, _, cx| this.reload(cx));
         }
-        self.conflicted = self.conflicted_changes();
-        self.fates = self.current_fates();
+        // The conflicts shown change with a dry run or a merge read: the digest follows.
+        let conflicted = self.conflicted_changes();
+        if conflicted != self.conflicted {
+            self.conflicted = conflicted;
+            self.refresh_digest();
+        }
         self.want_relations(window, cx);
         let header = self.render_header(cx);
         let body = match (&self.load, &self.data) {
@@ -4454,11 +4512,13 @@ pub(crate) mod tests {
         };
         let groups = EntityGroups::new(&folded, Some(&schema));
         let folded = Arc::new(folded);
+        let index: Arc<[outline::OutlineType]> = outline::index(&folded, &groups).into();
         let data = ReviewData {
             fork: None,
             head: None,
             commits: Vec::new().into(),
             fork_read: None,
+            outline: index,
             search: SearchIndex::new(folded.clone()),
             counts: folded.counts(),
             leaves: Leaves::default(),
@@ -4703,7 +4763,7 @@ pub(crate) mod tests {
             let data = view.data.as_ref().expect("read");
             assert!(view.conflict_of(data, 0).is_some());
             view.conflicted = view.conflicted_changes();
-            view.fates = view.current_fates();
+            view.refresh_digest();
             let leaves = view.level_leaves(outline::Level::Entity(0));
             assert_eq!(
                 view.mark_of_leaves(&leaves),
@@ -4795,6 +4855,43 @@ pub(crate) mod tests {
     /// while deciding or with the summary open; confirmed, the deletes go bound to the reviewed
     /// head, the restores bound to the commit the deletes left, and the merge, of the head the
     /// undo left, only once both landed.
+    /// Big branches (spec 054): the summary writes its counts grouped, as Studio writes every
+    /// count. A 47,000-change review read "4500 of which you haven't looked at".
+    #[gpui::test]
+    async fn the_summary_groups_its_counts(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let changes = (0..1_200)
+            .map(|k| {
+                let id = format!("person-{k:05}");
+                node_change(
+                    "Person",
+                    &id,
+                    "update",
+                    json!({ "properties": { "slug": id, "name": "Old" } }),
+                    json!({ "properties": { "slug": id, "name": "New" } }),
+                )
+            })
+            .collect();
+        let (session, _) = server_of(PEOPLE, changes, |_, _, _| None, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.finish(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let finishing = view.finishing.as_ref().expect("the summary is open");
+            assert_eq!(
+                finishing.steps[0].words,
+                "Merge 1,200 changes into main, 1,200 of which you haven't looked at, then \
+                 delete feature."
+            );
+        });
+    }
+
     #[gpui::test]
     async fn rejected_changes_are_undone_on_the_branch_then_the_rest_merges(
         cx: &mut gpui::TestAppContext,
@@ -7219,7 +7316,7 @@ pub(crate) mod tests {
                 entity_id: None,
             }]));
             view.conflicted = view.conflicted_changes();
-            view.fates = view.current_fates();
+            view.refresh_digest();
             assert_eq!(view.unplaced_conflicts().len(), 1);
             let blocked = view.finish_blocked(cx).unwrap_or_default();
             assert!(
@@ -7426,6 +7523,61 @@ pub(crate) mod tests {
         });
     }
 
+    /// What a fold costs on a big outline with every type open: the reader's place read, the
+    /// rows laid out again, the place found in them. Run with
+    /// `cargo test --profile release-fast -p review --lib big_outline_instrument -- --ignored --nocapture`.
+    #[gpui::test]
+    #[ignore = "an instrument: prints timings, asserts nothing"]
+    async fn big_outline_instrument(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        for n in [1_000usize, 10_000, 50_000] {
+            let mut changes = vec![node_change(
+                "Company",
+                "c0",
+                "update",
+                json!({ "properties": { "slug": "c0", "name": "Old" } }),
+                json!({ "properties": { "slug": "c0", "name": "New" } }),
+            )];
+            for k in 0..n {
+                let id = format!("person-{k:06}");
+                changes.push(node_change(
+                    "Person",
+                    &id,
+                    "update",
+                    json!({ "properties": { "slug": id, "name": "Old" } }),
+                    json!({ "properties": { "slug": id, "name": "New" } }),
+                ));
+            }
+            let (session, _) = server_of(PEOPLE, changes, |_, _, _| None, cx);
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                view.collapsed_types.clear();
+                view.lay_out();
+                let rows = view.rows.len();
+                view.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: rows / 2,
+                    offset_in_item: px(0.),
+                });
+                let company = (false, "Company".to_owned());
+                let t = std::time::Instant::now();
+                view.toggle_type(company.clone(), cx);
+                let folded = t.elapsed();
+                let t = std::time::Instant::now();
+                view.toggle_type(company, cx);
+                println!(
+                    "rows={rows} | fold a type above the top row {folded:.1?}, unfold it {:.1?}",
+                    t.elapsed()
+                );
+            });
+        }
+    }
+
     /// Part 3 of the 2026-12-07 round: the outline keeps the reader's place by what its rows
     /// are. A type folded above the top row, or a decision on a type or the whole branch,
     /// leaves the same row at the top, as far into it as it was.
@@ -7464,16 +7616,20 @@ pub(crate) mod tests {
         let top = |cx: &mut gpui::VisualTestContext| {
             view.read_with(cx, |view, _| {
                 let at = view.list_state.logical_scroll_top();
-                (view.row_key(view.rows[at.item_ix]), at.offset_in_item)
+                // The top row's id, by what it is.
+                let key = view.row_key(view.rows[at.item_ix]);
+                let id = match key {
+                    Some(RowKey::Entity(_, _, id)) => Some(id.to_owned()),
+                    _ => None,
+                };
+                (key.map(RowKey::id), id, at.offset_in_item)
             })
         };
         view.update(cx, |view, _| {
             let ix = view
                 .rows
                 .iter()
-                .position(|&row| {
-                    matches!(view.row_key(row), Some(RowKey::Entity((_, _, id))) if id == "p05")
-                })
+                .position(|&row| matches!(view.row_key(row), Some(RowKey::Entity(_, _, "p05"))))
                 .unwrap();
             view.list_state.scroll_to(gpui::ListOffset {
                 item_ix: ix,
@@ -7481,7 +7637,7 @@ pub(crate) mod tests {
             });
         });
         let before = top(cx);
-        assert!(matches!(&before.0, Some(RowKey::Entity((_, _, id))) if id == "p05"));
+        assert_eq!(before.1.as_deref(), Some("p05"));
         view.update(cx, |view, cx| {
             let company = (false, "Company".to_owned());
             view.toggle_type(company, cx);
@@ -7508,10 +7664,258 @@ pub(crate) mod tests {
             view.lay_out_in_place();
             cx.notify();
         });
-        let (key, _) = top(cx);
-        assert!(
-            matches!(&key, Some(RowKey::Entity((_, _, id))) if id == "p04"),
-            "{key:?}"
+        let (_, id, _) = top(cx);
+        assert_eq!(id.as_deref(), Some("p04"));
+    }
+
+    /// A branch shaped like the dense graph's big review branches (`script/dense-graph.pg`):
+    /// about 35% wide node updates (three properties, one a long text) across the five node
+    /// types, 15% added Mentions each with a `FoundIn`, 10% added `Cites`, 3% removed Mentions
+    /// with their relationships, about `n` changes in all.
+    fn dense_branch(n: usize) -> (FoldedChanges, Arc<SchemaModel>) {
+        let schema = Arc::new(
+            SchemaModel::parse(include_str!("../../../script/dense-graph.pg"))
+                .expect("dense schema"),
+        );
+        let image = |v: Value| ChangeImageOutput {
+            properties: v.as_object().unwrap().clone(),
+            endpoints: None,
+        };
+        let edge_image = |from: &str, to: &str| ChangeImageOutput {
+            properties: serde_json::Map::new(),
+            endpoints: Some(json!({"from": from, "to": to})),
+        };
+        let words = |seed: usize, count: usize| {
+            (0..count)
+                .map(|w| ["graph", "branch", "merge", "review", "value"][(seed + w * 7) % 5])
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let types = [
+            ("Artifact", "title", "summary", "url"),
+            ("Mention", "title", "quote", "context"),
+            ("Person", "name", "bio", "headline"),
+            ("Topic", "name", "summary", "category"),
+            ("Org", "name", "description", "domain"),
+        ];
+        let mut changes = Vec::new();
+        let push =
+            |changes: &mut Vec<FoldedChange>, kind, type_name: &str, id: String, before, after| {
+                changes.push(FoldedChange {
+                    kind,
+                    type_id: format!("t-{type_name}"),
+                    type_name: type_name.into(),
+                    id,
+                    before,
+                    after,
+                    commits: vec!["c1".into()],
+                });
+            };
+        for i in 0..n * 35 / 100 {
+            let (t, a, b, c) = types[i % 5];
+            let id = format!("{}-{i:05}", t.to_lowercase());
+            let before = json!({"slug": id, a: words(i, 3), b: words(i, 60), c: words(i, 8)});
+            let after =
+                json!({"slug": id, a: words(i + 1, 3), b: words(i + 2, 60), c: words(i + 3, 8)});
+            push(
+                &mut changes,
+                EntityKind::Node,
+                t,
+                id,
+                Some(image(before)),
+                Some(image(after)),
+            );
+        }
+        for k in 0..n * 15 / 100 {
+            let id = format!("mention-9{k:05}");
+            push(
+                &mut changes,
+                EntityKind::Node,
+                "Mention",
+                id.clone(),
+                None,
+                Some(image(
+                    json!({"slug": id, "title": words(k, 4), "quote": words(k, 40)}),
+                )),
+            );
+            push(
+                &mut changes,
+                EntityKind::Edge,
+                "FoundIn",
+                format!("f{k}"),
+                None,
+                Some(edge_image(&id, &format!("artifact-{:05}", k % 5000))),
+            );
+        }
+        for k in 0..n * 10 / 100 {
+            push(
+                &mut changes,
+                EntityKind::Edge,
+                "Cites",
+                format!("c{k}"),
+                None,
+                Some(edge_image(
+                    &format!("artifact-{:05}", k % 5000),
+                    &format!("artifact-{:05}", (k * 7) % 5000),
+                )),
+            );
+        }
+        for k in 0..n * 3 / 100 {
+            let id = format!("mention-{:05}", 7499 - k);
+            push(
+                &mut changes,
+                EntityKind::Node,
+                "Mention",
+                id.clone(),
+                Some(image(json!({"slug": id, "title": "gone"}))),
+                None,
+            );
+            for e in 0..3 {
+                push(
+                    &mut changes,
+                    EntityKind::Edge,
+                    "MentionsTopic",
+                    format!("r{k}-{e}"),
+                    Some(edge_image(&id, &format!("topic-{:05}", (k + e) % 1500))),
+                    None,
+                );
+            }
+        }
+        let raw_changes = changes.len();
+        (
+            FoldedChanges {
+                changes,
+                raw_changes,
+            },
+            schema,
+        )
+    }
+
+    /// Spec 054's big branches: what deciding and finishing cost at 1k to 50k changes, off and
+    /// on the main thread. Run with `cargo test --profile release-fast -p review big_branch_instrument
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "instrument: prints what a big review's paths cost"]
+    fn big_branch_instrument() {
+        use std::time::Instant;
+        for n in [1_000, 10_000, 20_000, 50_000] {
+            let (folded, schema) = dense_branch(n);
+            let t = Instant::now();
+            let groups = EntityGroups::new(&folded, Some(&schema));
+            let grouped = t.elapsed();
+            let marks: Vec<u64> = folded.changes.iter().map(mark_of).collect();
+            let t = Instant::now();
+            let leaves = Leaves::new(&folded, &groups, Some(&schema), &marks);
+            let made = t.elapsed();
+            let none = Conflicted::new();
+            let all = leaves.all();
+            let t = Instant::now();
+            let fates = Draft::default().fates(&leaves, &none);
+            let fated = t.elapsed();
+            let t = Instant::now();
+            let _ = crate::decisions::Finish::of(&leaves, &fates);
+            let planned = t.elapsed();
+            let mut draft = Draft::default();
+            let t = Instant::now();
+            draft.decide(&leaves, &none, &all, Verdict::Reject);
+            let rejected = t.elapsed();
+            let mut draft = Draft::default();
+            let t = Instant::now();
+            draft.decide(&leaves, &none, &all, Verdict::Accept);
+            let accepted = t.elapsed();
+            let mention: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&l| folded.changes[leaves.leaves[l].change].type_name == "Mention")
+                .collect();
+            let mut draft = Draft::default();
+            let t = Instant::now();
+            draft.decide(&leaves, &none, &mention, Verdict::Reject);
+            let typed = t.elapsed();
+            // The undo of every node change and every added relationship: removed unkeyed
+            // relationships cannot be undone (they are left to land).
+            let mut undoing = Draft::default();
+            let nodes: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&l| {
+                    !folded.changes[leaves.leaves[l].change].is_edge()
+                        || folded.changes[leaves.leaves[l].change].before.is_none()
+                })
+                .collect();
+            undoing.decide(&leaves, &none, &nodes, Verdict::Reject);
+            let fates = undoing.fates(&leaves, &none);
+            let parts: Vec<_> = Draft::undo_parts(&leaves, &fates)
+                .into_iter()
+                .map(|(c, p)| (&folded.changes[c], p))
+                .collect();
+            let t = Instant::now();
+            let undo = graph_store::undo_queries(&schema, &parts);
+            let built = t.elapsed();
+            let sizes = match &undo {
+                Ok(undo) => {
+                    let largest = undo
+                        .writes()
+                        .map(graph_store::UndoWrite::body_bytes)
+                        .max()
+                        .unwrap_or(0);
+                    let operators = undo
+                        .writes()
+                        .map(|w| w.query.text.matches(" and ").count())
+                        .max()
+                        .unwrap_or(0);
+                    format!(
+                        "{} writes ({} deletes), largest {largest} B, at most {operators} `and`",
+                        undo.writes().count(),
+                        undo.deletes.len()
+                    )
+                }
+                Err(e) => format!("refused: {}", e.0),
+            };
+            println!(
+                "n={n} changes={} leaves={} | groups {grouped:.1?} leaves {made:.1?} fates {fated:.1?} plan {planned:.1?} | reject all {rejected:.1?} accept all {accepted:.1?} reject type {typed:.1?} | undo of {} parts built {built:.1?}: {sizes}",
+                folded.changes.len(),
+                leaves.len(),
+                parts.len(),
+            );
+        }
+    }
+
+    /// Spec 054's big branches: a frame reads what the draft comes to and never works it out,
+    /// so its work is what is on screen however many changes the branch holds; a decision works
+    /// it out once. Before, every frame walked every leaf several times (the fates, the plan,
+    /// the counts, the branch's mark), and at 18,000 changes a frame after a whole-branch
+    /// decision took 8.6 ms where it had taken 4.9.
+    #[gpui::test]
+    async fn a_frame_does_not_work_the_draft_out(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, _) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        let made = view.read_with(cx, |view, _| view.digests_made);
+        for _ in 0..5 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.digests_made),
+            made,
+            "frames"
+        );
+        view.update(cx, |view, cx| {
+            let all = view.data.as_ref().unwrap().leaves.all();
+            view.decide(&all, Verdict::Reject, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.digests_made),
+            made + 1,
+            "a decision"
         );
     }
 

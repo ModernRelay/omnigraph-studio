@@ -9,7 +9,7 @@
 use graph_store::{UndoPart, UndoWrite, undo_queries};
 
 use super::*;
-use crate::decisions::{Fate, Finish as Plan};
+use crate::decisions::Finish as Plan;
 
 /// One step of a confirmed finish.
 pub(crate) struct Step {
@@ -19,8 +19,10 @@ pub(crate) struct Step {
 }
 
 pub(crate) enum StepKind {
-    /// A write of the undo, on the branch, bound to the head the plan's step before left.
-    Undo(Box<UndoWrite>),
+    /// The undo's deletes, or its restores, on the branch: writes within the server's bounds
+    /// (`graph_store::WriteBounds`), sent one after another, each bound to the head the one
+    /// before left; `sent` of them have landed.
+    Undo { writes: Vec<UndoWrite>, sent: usize },
     /// The merge of the head the plan's steps left, deleting the branch when that is checked.
     Merge,
     /// The branch deleted, once its head is read again and is still the one reviewed.
@@ -50,6 +52,8 @@ pub(crate) struct Finishing {
     pub blocked: Option<String>,
     /// The undo is being made, off the main thread.
     pub building: bool,
+    /// The undo step running its writes: its place, how many landed, of how many.
+    progress: Option<(usize, usize, usize)>,
     pub started: bool,
     _task: Option<Task<()>>,
 }
@@ -101,18 +105,11 @@ impl ReviewView {
             .collect()
     }
 
-    /// What every leaf comes to under the draft and the conflicts shown.
-    pub(super) fn current_fates(&self) -> Vec<Fate> {
-        match &self.data {
-            Some(data) => self.draft.fates(&data.leaves, &self.conflicted),
-            None => Vec::new(),
-        }
-    }
-
     /// What the draft comes to, for a review read whole; an empty one merges its history.
+    /// Worked out with the digest, not in the frame that asks.
     pub(super) fn plan(&self) -> Option<Plan> {
-        let data = self.data.as_ref()?;
-        Some(Plan::of(&data.leaves, &self.fates))
+        self.data.as_ref()?;
+        self.digest.plan
     }
 
     pub(super) fn finish_running(&self) -> bool {
@@ -206,7 +203,7 @@ impl ReviewView {
             }
             Plan::Merge(counts) => {
                 unseen = counts.unseen;
-                parts = Draft::undo_parts(&data.leaves, &self.fates);
+                parts = Draft::undo_parts(&data.leaves, &self.digest.fates);
                 let then = if self.delete_after_merge(cx) {
                     format!(", then delete {branch}")
                 } else {
@@ -219,8 +216,9 @@ impl ReviewView {
                         studio_ui::plural(lands, "change", "changes")
                     ),
                     (lands, unseen) => format!(
-                        "Merge {} into {target}, {unseen} of which you haven't looked at",
-                        studio_ui::plural(lands, "change", "changes")
+                        "Merge {} into {target}, {} of which you haven't looked at",
+                        studio_ui::plural(lands, "change", "changes"),
+                        group_digits(unseen)
                     ),
                 };
                 steps.push(Step {
@@ -239,6 +237,7 @@ impl ReviewView {
             steps,
             blocked: None,
             building,
+            progress: None,
             started: false,
             _task: None,
         };
@@ -288,7 +287,7 @@ impl ReviewView {
             }
         };
         let head = short_commit_id(&finishing.head);
-        let two = undo.deletes.is_some() && undo.restores.is_some();
+        let two = !undo.deletes.is_empty() && !undo.restores.is_empty();
         let kept = (conflicts > 0).then(|| {
             format!(
                 ", so {target} keeps its version of {}",
@@ -296,9 +295,11 @@ impl ReviewView {
             )
         });
         let mut undos = Vec::new();
-        for (first, write) in [(true, undo.deletes), (false, undo.restores)] {
-            let Some(write) = write else { continue };
-            let count = write.nodes + write.edges;
+        for (first, writes) in [(true, undo.deletes), (false, undo.restores)] {
+            if writes.is_empty() {
+                continue;
+            }
+            let count: usize = writes.iter().map(|write| write.nodes + write.edges).sum();
             let what = if first {
                 format!(
                     "remove {} the branch added",
@@ -310,16 +311,25 @@ impl ReviewView {
                     studio_ui::plural(count, "entity", "entities")
                 )
             };
-            let bound = if first || !two {
-                format!("bound to the head you reviewed ({head})")
-            } else {
-                "bound to the commit before".to_owned()
+            let reviewed = first || !two;
+            let bound = match (writes.len(), reviewed) {
+                (1, true) => format!(", bound to the head you reviewed ({head})"),
+                (1, false) => ", bound to the commit before".to_owned(),
+                (n, true) => format!(
+                    ", in {} commits, the first bound to the head you reviewed ({head}), each \
+                     other to the one before",
+                    group_digits(n)
+                ),
+                (n, false) => format!(
+                    ", in {} commits, each bound to the one before",
+                    group_digits(n)
+                ),
             };
             let last = !first || !two;
             undos.push(Step {
-                kind: StepKind::Undo(Box::new(write)),
+                kind: StepKind::Undo { writes, sent: 0 },
                 words: format!(
-                    "Undo on {branch}: {what}, {bound}{}.",
+                    "Undo on {branch}: {what}{bound}{}.",
                     if last {
                         kept.clone().unwrap_or_default()
                     } else {
@@ -382,30 +392,7 @@ impl ReviewView {
         finishing.steps[at].state = StepState::Running;
         let head = finishing.head.clone();
         match &finishing.steps[at].kind {
-            StepKind::Undo(write) => {
-                let write = (**write).clone();
-                let request = ChangeRequest {
-                    query: write.query.text.clone(),
-                    name: Some(write.query.name.clone()),
-                    params: write.query.params_value(),
-                    branch: Some(self.branch.clone()),
-                };
-                let description = format!("Undo rejected changes on {}", self.branch);
-                // Counted as a fix: the head it moves is this review's own, not another
-                // writer's, and Merge waits for it.
-                self.fixes_running += 1;
-                let task = self.session.update(cx, |session, cx| {
-                    session.write_request(request, Some(head), description, cx)
-                });
-                let task = cx.spawn(async move |this, cx| {
-                    let outcome = task.await;
-                    this.update(cx, |this, cx| this.finish_undo(at, &write, outcome, cx))
-                        .ok();
-                });
-                if let Some(finishing) = &mut self.finishing {
-                    finishing._task = Some(task);
-                }
-            }
+            StepKind::Undo { .. } => self.send_undo(at, cx),
             StepKind::Merge => {
                 if let Some(blocked) = self.merge_blocked(cx).or_else(|| self.merge_refusal(cx)) {
                     self.step_done(at, StepState::Failed(blocked));
@@ -484,6 +471,25 @@ impl ReviewView {
         }
     }
 
+    /// How many writes of step `at`'s undo landed, of how many.
+    fn undo_sent(&self, at: usize) -> (usize, usize) {
+        match self.finishing.as_ref().map(|f| &f.steps[at].kind) {
+            Some(StepKind::Undo { writes, sent }) => (*sent, writes.len()),
+            _ => (0, 0),
+        }
+    }
+
+    fn undo_writes(&self, at: usize) -> usize {
+        self.undo_sent(at).1
+    }
+
+    /// Step `at` is running its undo's writes: `sent` of `of` landed.
+    fn step_progress(&mut self, at: usize, sent: usize, of: usize) {
+        if let Some(finishing) = &mut self.finishing {
+            finishing.progress = Some((at, sent, of));
+        }
+    }
+
     fn step_done(&mut self, at: usize, state: StepState) {
         if let Some(step) = self
             .finishing
@@ -494,9 +500,45 @@ impl ReviewView {
         }
     }
 
+    /// Sends the next write of step `at`'s undo, bound to the head the plan's writes left.
+    fn send_undo(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(finishing) = &mut self.finishing else {
+            return;
+        };
+        let head = finishing.head.clone();
+        let StepKind::Undo { writes, sent } = &finishing.steps[at].kind else {
+            return;
+        };
+        let Some(write) = writes.get(*sent).cloned() else {
+            return;
+        };
+        let request = ChangeRequest {
+            query: write.query.text.clone(),
+            name: Some(write.query.name.clone()),
+            params: write.query.params_value(),
+            branch: Some(self.branch.clone()),
+        };
+        let description = format!("Undo rejected changes on {}", self.branch);
+        // Counted as a fix: the head it moves is this review's own, not another writer's, and
+        // Merge waits for it.
+        self.fixes_running += 1;
+        let task = self.session.update(cx, |session, cx| {
+            session.write_request(request, Some(head), description, cx)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            this.update(cx, |this, cx| this.finish_undo(at, &write, outcome, cx))
+                .ok();
+        });
+        if let Some(finishing) = &mut self.finishing {
+            finishing._task = Some(task);
+        }
+    }
+
     /// An undo write is back: it lands whole and the plan's head moves to its commit, and the
-    /// next step goes; or the run stops saying why. Either way the review is then behind its
-    /// own writes and decides nothing until it is read again ([`Self::decides_not`]).
+    /// step's next write goes, or the next step; or the run stops saying why, and how many of
+    /// the step's writes landed before. Either way the review is then behind its own writes and
+    /// decides nothing until it is read again ([`Self::decides_not`]).
     fn finish_undo(
         &mut self,
         at: usize,
@@ -520,10 +562,34 @@ impl ReviewView {
                     usize::try_from(output.affected_edges).unwrap_or_default(),
                 );
                 match output.commit {
-                    Some(commit) if write.undid_all(nodes, edges) => StepState::Done(format!(
-                        "Undone in {}.",
-                        short_commit_id(&commit.graph_commit_id)
-                    )),
+                    Some(commit) if write.undid_all(nodes, edges) => {
+                        // The step's next write, or the step is done.
+                        let more = self.finishing.as_mut().and_then(|finishing| {
+                            let StepKind::Undo { writes, sent } = &mut finishing.steps[at].kind
+                            else {
+                                return None;
+                            };
+                            *sent += 1;
+                            (*sent < writes.len()).then_some((*sent, writes.len()))
+                        });
+                        if let Some((sent, of)) = more {
+                            self.step_progress(at, sent, of);
+                            self.writes_settled(cx);
+                            self.send_undo(at, cx);
+                            cx.notify();
+                            return;
+                        }
+                        let of = self.undo_writes(at);
+                        StepState::Done(if of > 1 {
+                            format!(
+                                "Undone in {} commits, the last {}.",
+                                group_digits(of),
+                                short_commit_id(&commit.graph_commit_id)
+                            )
+                        } else {
+                            format!("Undone in {}.", short_commit_id(&commit.graph_commit_id))
+                        })
+                    }
                     _ => StepState::Failed(format!(
                         "Not everything was undone: {branch} changed since this review was read. \
                          Refresh, then finish again."
@@ -548,6 +614,18 @@ impl ReviewView {
             )),
         };
         let landed = matches!(state, StepState::Done(_));
+        // A write that did not land after others of the step did says how many landed.
+        let state = match state {
+            StepState::Failed(why) => match self.undo_sent(at) {
+                (0, _) => StepState::Failed(why),
+                (sent, of) => StepState::Failed(format!(
+                    "{} of {} commits of the undo landed first. {why}",
+                    group_digits(sent),
+                    group_digits(of)
+                )),
+            },
+            state => state,
+        };
         self.step_done(at, state);
         self.writes_settled(cx);
         if landed {
@@ -618,7 +696,20 @@ impl ReviewView {
                     studio_ui::ds::text::meta(format!("{}.", at + 1)).into_any_element(),
                     None,
                 ),
-                StepState::Running => (studio_ui::ds::spinner().into_any_element(), None),
+                StepState::Running => (
+                    studio_ui::ds::spinner().into_any_element(),
+                    finishing
+                        .progress
+                        .filter(|(step, ..)| *step == at)
+                        .map(|(_, sent, of)| {
+                            studio_ui::ds::text::meta(format!(
+                                "{} of {} commits landed",
+                                group_digits(sent),
+                                group_digits(of)
+                            ))
+                            .into_any_element()
+                        }),
+                ),
                 StepState::Done(words) => (
                     studio_ui::ds::icon::meta(IconName::Check)
                         .color(Color::Created)
@@ -738,17 +829,10 @@ impl ReviewView {
             );
         }
         let plan = self.plan()?;
-        let all = data.leaves.all();
-        let looked = self.draft.looked_at(&data.leaves, &all);
-        let total = all.len();
+        let (accepted, rejected) = (self.digest.accepted, self.digest.rejected);
+        let looked = accepted + rejected;
+        let total = data.leaves.len();
         let fraction = |count: usize| count as f32 / total.max(1) as f32;
-        let (accepted, rejected) = all.iter().fold((0, 0), |(a, r), &leaf| {
-            match self.draft.of(&data.leaves, leaf) {
-                Some(Verdict::Accept) => (a + 1, r),
-                Some(Verdict::Reject) => (a, r + 1),
-                None => (a, r),
-            }
-        });
         let bar = h_flex()
             .w(px(studio_ui::ds::size::FIELD_LABEL))
             .h(px(space::XS))
@@ -868,7 +952,7 @@ impl ReviewView {
     }
 }
 
-/// The undo of `parts` of `folded`, made off the main thread: a review holds up to 20,000
+/// The undo of `parts` of `folded`, made off the main thread: a review holds up to 50,000
 /// changes, and each rejected row is a statement.
 fn build_undo(
     schema: Option<Arc<gq_language::SchemaModel>>,

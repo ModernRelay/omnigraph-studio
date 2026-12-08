@@ -31,9 +31,19 @@ pub(crate) enum Part {
 }
 
 /// What a decision is kept by across a read of the review again: the change as read
-/// (`mark_of`, its entity and what its change does) and the part. An entity changed again since
-/// is open again.
-pub(crate) type LeafKey = (u64, Option<String>);
+/// (`mark_of`, its entity and what its change does) and the part, hashed together into one
+/// word as the mark itself is, so a draft of 80,000 decisions is set and read without a string
+/// copied or compared (spec 054, Big branches). An entity changed again since is open again.
+pub(crate) type LeafKey = u64;
+
+/// The key of the leaf `part` of a change whose mark is `mark`.
+fn leaf_key(mark: u64, part: &Part) -> LeafKey {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    mark.hash(&mut hasher);
+    part.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// The smallest change a person decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,12 +147,8 @@ impl Leaves {
             }
             for part in parts {
                 let at = this.leaves.len();
-                let name = match &part {
-                    Part::Whole => None,
-                    Part::Property(name) => Some(name.clone()),
-                };
                 this.keys
-                    .push((marks.get(ix).copied().unwrap_or_default(), name));
+                    .push(leaf_key(marks.get(ix).copied().unwrap_or_default(), &part));
                 this.leaves.push(Leaf { change: ix, part });
                 this.of_change[ix].push(at);
             }
@@ -367,9 +373,10 @@ pub(crate) enum Fate {
 }
 
 /// What a set of leaves amounts to, as a row's mark says it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Mark {
     /// No leaf.
+    #[default]
     None,
     /// Every one lands and none was looked at.
     Open,
@@ -455,9 +462,12 @@ impl Finish {
                 conflicts,
                 ..
             }) => {
-                let mut label = format!("Merge {lands}");
+                let mut label = format!("Merge {}", studio_ui::group_digits(lands));
                 if undone > 0 {
-                    label.push_str(&format!(" · undo {undone} rejected"));
+                    label.push_str(&format!(
+                        " · undo {} rejected",
+                        studio_ui::group_digits(undone)
+                    ));
                 }
                 if conflicts > 0 {
                     label.push_str(&format!(
@@ -490,34 +500,34 @@ impl Draft {
     }
 
     fn set(&mut self, leaves: &Leaves, leaf: usize, verdict: Option<Verdict>) {
-        let key = leaves.keys[leaf].clone();
+        let key = leaves.keys[leaf];
         match verdict {
             Some(verdict) => self.verdicts.insert(key, verdict),
             None => self.verdicts.remove(&key),
         };
     }
 
-    /// Whether `leaf` can land: neither it nor any leaf it needs is a change a merge would stop
-    /// on (accepting a conflict waits for step 2).
-    fn can_land(leaves: &Leaves, conflicted: &Conflicted, leaf: usize) -> bool {
-        leaves
-            .reach(conflicted, [leaf], &leaves.needs)
-            .iter()
-            .all(|&needed| !conflicted.contains(&leaves.leaves[needed].change))
+    /// Which leaves cannot land whatever the draft: a conflict's, and every leaf that needs
+    /// one (accepting a conflict waits for step 2). One walk for every leaf: rejecting a
+    /// conflict rejects what needs it, so these are what the conflicts reach.
+    pub(crate) fn blocked(leaves: &Leaves, conflicted: &Conflicted) -> Vec<bool> {
+        let mut blocked = vec![false; leaves.len()];
+        let roots = (0..leaves.len())
+            .filter(|&leaf| conflicted.contains(&leaves.leaves[leaf].change))
+            .collect::<Vec<_>>();
+        for leaf in leaves.reach(conflicted, roots, &leaves.rejects) {
+            blocked[leaf] = true;
+        }
+        blocked
     }
 
-    /// Whether any of `targets` can take `verdict`.
-    pub(crate) fn can(
-        leaves: &Leaves,
-        conflicted: &Conflicted,
-        targets: &[usize],
-        verdict: Verdict,
-    ) -> bool {
+    /// Whether any of `targets` can take `verdict`, by [`Self::blocked`].
+    pub(crate) fn can(blocked: &[bool], targets: &[usize], verdict: Verdict) -> bool {
         match verdict {
             Verdict::Reject => !targets.is_empty(),
             Verdict::Accept => targets
                 .iter()
-                .any(|&leaf| Self::can_land(leaves, conflicted, leaf)),
+                .any(|&leaf| !blocked.get(leaf).copied().unwrap_or(true)),
         }
     }
 
@@ -532,10 +542,14 @@ impl Draft {
         targets: &[usize],
         verdict: Verdict,
     ) {
+        let blocked = match verdict {
+            Verdict::Accept => Self::blocked(leaves, conflicted),
+            Verdict::Reject => Vec::new(),
+        };
         let able: Vec<usize> = targets
             .iter()
             .copied()
-            .filter(|&leaf| verdict == Verdict::Reject || Self::can_land(leaves, conflicted, leaf))
+            .filter(|&leaf| verdict == Verdict::Reject || !blocked[leaf])
             .collect();
         if able.is_empty() {
             return;
@@ -586,8 +600,12 @@ impl Draft {
         roots: &[usize],
         to: Option<Verdict>,
     ) {
+        let mut root = vec![false; leaves.len()];
+        for &leaf in roots {
+            root[leaf] = true;
+        }
         for leaf in leaves.reach(conflicted, roots.iter().copied(), &leaves.needs) {
-            if !roots.contains(&leaf) && self.of(leaves, leaf) == Some(Verdict::Reject) {
+            if !root[leaf] && self.of(leaves, leaf) == Some(Verdict::Reject) {
                 self.set(leaves, leaf, to);
             }
         }
@@ -619,6 +637,7 @@ impl Draft {
     }
 
     /// How many of `targets` were looked at (accepted or rejected).
+    #[cfg(test)]
     pub(crate) fn looked_at(&self, leaves: &Leaves, targets: &[usize]) -> usize {
         targets
             .iter()
@@ -1062,13 +1081,9 @@ mod tests {
             finish.label("main"),
             "Merge 3 · undo 1 rejected · keep main's version of 2 conflicts"
         );
-        assert!(!Draft::can(
-            &leaves,
-            &conflicted,
-            leaves.of_change(0),
-            Verdict::Accept
-        ));
-        assert!(!Draft::can(&leaves, &conflicted, &[works], Verdict::Accept));
+        let blocked = Draft::blocked(&leaves, &conflicted);
+        assert!(!Draft::can(&blocked, leaves.of_change(0), Verdict::Accept));
+        assert!(!Draft::can(&blocked, &[works], Verdict::Accept));
         // Rejecting one property of the conflicting node rejects it whole.
         draft.decide(
             &leaves,
@@ -1078,6 +1093,27 @@ mod tests {
         );
         let fates = draft.fates(&leaves, &conflicted);
         assert_eq!(Draft::mark(&fates, leaves.of_change(0)), Mark::Rejected);
+    }
+
+    /// Big branches (spec 054): the footer writes its counts grouped. A 1,726-change review
+    /// read "Merge 1696 · keep main's version of 10 conflicts".
+    #[test]
+    fn a_label_groups_its_counts() {
+        let plan = |lands, undone, conflicts| {
+            Finish::Merge(Plan {
+                lands,
+                unseen: 0,
+                undone,
+                conflicts,
+            })
+            .label("main")
+        };
+        assert_eq!(
+            plan(1_696, 0, 10),
+            "Merge 1,696 · keep main's version of 10 conflicts"
+        );
+        assert_eq!(plan(924, 13_567, 0), "Merge 924 · undo 13,567 rejected");
+        assert_eq!(plan(30_259, 0, 0), "Merge into main · 30,259 changes");
     }
 
     #[test]

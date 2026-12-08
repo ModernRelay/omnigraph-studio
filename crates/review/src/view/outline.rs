@@ -1,8 +1,10 @@
 //! The review's outline (spec 054): the whole branch, the types it changed, and their entities,
 //! each row with the mark of its decisions and, on hover, Accept and Reject.
 
+use graph_store::{EntityGroups, FoldedChanges};
+
 use super::*;
-use crate::decisions::{Draft, Mark};
+use crate::decisions::{Draft, Fate, Mark};
 
 /// One row of the outline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,23 +35,14 @@ pub(crate) struct OutlineType {
     pub removed: usize,
 }
 
-/// The outline's rows: the branch, then each type in the order its first entity is grouped
-/// (what the target holds before what the branch added, as spec 008 orders them), and under a
-/// type not folded its entities the search leaves (`matched`, each change's match; every entity
-/// without one). An entity matches when its own change or a relationship reviewed on it does.
-pub(crate) fn rows(
-    data: &ReviewData,
-    matched: Option<&[bool]>,
-    collapsed: &HashSet<(bool, String)>,
-) -> (Vec<Row>, Vec<OutlineType>) {
-    let matches =
-        |change: usize| matched.is_none_or(|matched| matched.get(change).copied().unwrap_or(false));
+/// Each type the branch changed, with all its entities' groups and its counts, in the order
+/// its first entity is grouped (what the target holds before what the branch added, as spec 008
+/// orders them): made off the main thread with the groups, so laying the outline out, and N's
+/// walk, cost no grouping by type in a frame or a key (spec 054, Big branches).
+pub(crate) fn index(folded: &FoldedChanges, groups: &EntityGroups) -> Vec<OutlineType> {
     let mut types: Vec<OutlineType> = Vec::new();
     let mut at: HashMap<(bool, &str), usize> = HashMap::new();
-    for (ix, group) in data.groups.groups.iter().enumerate() {
-        if !group.changes().any(matches) {
-            continue;
-        }
+    for (ix, group) in groups.groups.iter().enumerate() {
         let slot = *at
             .entry((group.is_edge, group.type_name.as_str()))
             .or_insert_with(|| {
@@ -65,13 +58,57 @@ pub(crate) fn rows(
             });
         let t = &mut types[slot];
         t.groups.push(ix);
-        match group.change.and_then(|own| data.folded.changes[own].net()) {
+        match group.change.and_then(|own| folded.changes[own].net()) {
             Some(NetChange::Added) => t.added += 1,
             Some(NetChange::Changed) => t.changed += 1,
             Some(NetChange::Removed) => t.removed += 1,
             None => {}
         }
     }
+    types
+}
+
+/// The outline's rows: the branch, then each type of the index ([`index`]), and under a type
+/// not folded its entities the search leaves (`matched`, each change's match; every entity
+/// without one), which the type counts. An entity matches when its own change or a
+/// relationship reviewed on it does.
+pub(crate) fn rows(
+    data: &ReviewData,
+    matched: Option<&[bool]>,
+    collapsed: &HashSet<(bool, String)>,
+) -> (Vec<Row>, Vec<OutlineType>) {
+    let types: Vec<OutlineType> = match matched {
+        None => data.outline.to_vec(),
+        Some(matched) => {
+            let matches = |change: usize| matched.get(change).copied().unwrap_or(false);
+            data.outline
+                .iter()
+                .filter_map(|t| {
+                    let mut kept = OutlineType {
+                        groups: Vec::new(),
+                        added: 0,
+                        changed: 0,
+                        removed: 0,
+                        ..t.clone_empty()
+                    };
+                    for &ix in &t.groups {
+                        let group = &data.groups.groups[ix];
+                        if !group.changes().any(matches) {
+                            continue;
+                        }
+                        kept.groups.push(ix);
+                        match group.change.and_then(|own| data.folded.changes[own].net()) {
+                            Some(NetChange::Added) => kept.added += 1,
+                            Some(NetChange::Changed) => kept.changed += 1,
+                            Some(NetChange::Removed) => kept.removed += 1,
+                            None => {}
+                        }
+                    }
+                    (!kept.groups.is_empty()).then_some(kept)
+                })
+                .collect()
+        }
+    };
     let mut rows = vec![Row::Branch];
     for (ix, t) in types.iter().enumerate() {
         rows.push(Row::Type(ix));
@@ -80,6 +117,20 @@ pub(crate) fn rows(
         }
     }
     (rows, types)
+}
+
+impl OutlineType {
+    /// The type with no groups and no counts.
+    fn clone_empty(&self) -> OutlineType {
+        OutlineType {
+            is_edge: self.is_edge,
+            type_name: self.type_name.clone(),
+            groups: Vec::new(),
+            added: 0,
+            changed: 0,
+            removed: 0,
+        }
+    }
 }
 
 /// A decision's mark: its symbol in its colour in a slot as wide on every row, its word in the
@@ -143,12 +194,112 @@ pub(crate) fn mark_element(id: impl Into<ElementId>, mark: Mark, cx: &App) -> An
         .into_any_element()
 }
 
+/// What the draft comes to, worked out once each time the draft, the conflicts, the changes or
+/// the outline's types change, never in a frame: a frame reads it, so its work is what is on
+/// screen however big the branch (spec 054, Big branches).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Digest {
+    /// Each leaf's fate.
+    pub fates: Vec<Fate>,
+    /// Each leaf that cannot land, a conflict's or one that needs one ([`Draft::blocked`]).
+    pub blocked: Vec<bool>,
+    /// What the footer's action does.
+    pub plan: Option<crate::decisions::Finish>,
+    /// Leaves accepted, and rejected.
+    pub accepted: usize,
+    pub rejected: usize,
+    /// The whole branch's mark, and whether any of it can be accepted.
+    pub branch: (Mark, bool),
+    /// Each outline type's mark, whether any of it can be accepted, and its leaves, worked out
+    /// when its row is first drawn and kept until the draft or the outline changes: a frame
+    /// draws a few type rows, and N or a fold lays the outline out again without walking every
+    /// leaf.
+    pub types: std::cell::RefCell<HashMap<usize, (Mark, bool, usize)>>,
+}
+
 impl ReviewView {
+    /// Works the draft out again ([`Digest`]), for the frames that follow.
+    pub(super) fn refresh_digest(&mut self) {
+        #[cfg(test)]
+        {
+            self.digests_made += 1;
+        }
+        let Some(data) = &self.data else {
+            self.digest = Digest::default();
+            return;
+        };
+        let leaves = &data.leaves;
+        let fates = self.draft.fates(leaves, &self.conflicted);
+        let blocked = Draft::blocked(leaves, &self.conflicted);
+        let (mut accepted, mut rejected) = (0, 0);
+        for leaf in 0..leaves.len() {
+            match self.draft.of(leaves, leaf) {
+                Some(Verdict::Accept) => accepted += 1,
+                Some(Verdict::Reject) => rejected += 1,
+                None => {}
+            }
+        }
+        let all = leaves.all();
+        let branch = (
+            Draft::mark(&fates, &all),
+            Draft::can(&blocked, &all, Verdict::Accept),
+        );
+        let types = Default::default();
+        let plan = Some(crate::decisions::Finish::of(leaves, &fates));
+        self.digest = Digest {
+            fates,
+            blocked,
+            plan,
+            accepted,
+            rejected,
+            branch,
+            types,
+        };
+    }
+
     /// The mark of `leaves` under the draft.
+    #[cfg(test)]
     pub(super) fn mark_of_leaves(&self, leaves: &[usize]) -> Mark {
         match &self.data {
-            Some(_) => Draft::mark(&self.fates, leaves),
+            Some(_) => Draft::mark(&self.digest.fates, leaves),
             None => Mark::None,
+        }
+    }
+
+    /// A level's mark, whether any of it can be accepted, and whether it has leaves: the
+    /// branch's and a type's from the digest, an entity's from its own leaves.
+    fn level_state(&self, level: Level) -> (Mark, bool, bool) {
+        match level {
+            Level::Branch => {
+                let (mark, can) = self.digest.branch;
+                (mark, can, !self.digest.fates.is_empty())
+            }
+            Level::Type(at) => {
+                let held = self.digest.types.borrow().get(&at).copied();
+                let (mark, can, count) = held.unwrap_or_else(|| {
+                    let own = self.level_leaves(level);
+                    let state = (
+                        Draft::mark(&self.digest.fates, &own),
+                        Draft::can(&self.digest.blocked, &own, Verdict::Accept),
+                        own.len(),
+                    );
+                    self.digest.types.borrow_mut().insert(at, state);
+                    state
+                });
+                (mark, can, count > 0)
+            }
+            Level::Entity(group) => {
+                let leaves = self
+                    .data
+                    .as_ref()
+                    .map(|data| data.leaves.of_group(group))
+                    .unwrap_or_default();
+                (
+                    Draft::mark(&self.digest.fates, leaves),
+                    Draft::can(&self.digest.blocked, leaves, Verdict::Accept),
+                    !leaves.is_empty(),
+                )
+            }
         }
     }
 
@@ -166,12 +317,10 @@ impl ReviewView {
         if !self.decides() {
             return None;
         }
-        let data = self.data.as_ref()?;
-        let leaves = self.level_leaves(level);
-        if leaves.is_empty() {
+        let (mark, can_accept, any) = self.level_state(level);
+        if !any {
             return None;
         }
-        let mark = Draft::mark(&self.fates, &leaves);
         let focus = self.focus_handle.clone();
         let (accept_action, reject_action): (Box<dyn gpui::Action>, Box<dyn gpui::Action>) =
             match level {
@@ -179,7 +328,6 @@ impl ReviewView {
                 Level::Type(_) => (Box::new(AcceptType), Box::new(RejectType)),
                 Level::Entity(_) => (Box::new(Accept), Box::new(Reject)),
             };
-        let can_accept = Draft::can(&data.leaves, &self.conflicted, &leaves, Verdict::Accept);
         let button = |verdict: Verdict, cx: &mut Context<Self>| {
             let (icon, on, title, action) = match verdict {
                 Verdict::Accept => (
@@ -243,8 +391,7 @@ impl ReviewView {
             Row::Type(at) => (Level::Type(at), false),
             Row::Entity(group) => (Level::Entity(group), selected_group == Some(group)),
         };
-        let leaves = self.level_leaves(level);
-        let mark = self.mark_of_leaves(&leaves);
+        let (mark, _, _) = self.level_state(level);
         let tints = self.session.read(cx).type_tints();
         let (lead, label, detail): (AnyElement, AnyElement, Option<AnyElement>) = match kind {
             Row::Branch => (

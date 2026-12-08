@@ -195,19 +195,50 @@ impl UndoWrite {
                 edges == self.edges
             }
     }
+
+    /// The bytes the write's request body carries, about: its text and its parameters.
+    pub fn body_bytes(&self) -> usize {
+        self.query.text.len()
+            + serde_json::to_string(&self.query.params).map_or(0, |params| params.len())
+    }
 }
 
-/// A review's rejected changes put back to their merge-base images on the branch (spec 054):
-/// at most two mutations, since one cannot mix deletes with inserts and updates (E25). The
-/// deletes go first: a relationship moved back on a `@card(..1)` edge is removed before the old
-/// one returns.
+/// What one write of an undo may hold, from what an Omnigraph server takes in one mutation
+/// (measured against `v0.17.1`, spec 054's validation log, 2026-12-08): a request body of at most
+/// 1 MiB (`413` past it), at most about 254 `and`, `or` and `not` across the whole query
+/// ("the query builds an expression deeper than 256 levels"), and at most 8,192 entities of one
+/// type an insert or update touches. Each bound here keeps a margin under the server's; the
+/// statements bound keeps one write's server time to about half a second, since each `update`
+/// statement scans its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteBounds {
+    pub body_bytes: usize,
+    pub operators: usize,
+    pub entities_per_type: usize,
+    pub statements: usize,
+}
+
+impl WriteBounds {
+    pub const SERVER: WriteBounds = WriteBounds {
+        body_bytes: 768 * 1024,
+        operators: 200,
+        entities_per_type: 4_000,
+        statements: 250,
+    };
+}
+
+/// A review's rejected changes put back to their merge-base images on the branch (spec 054),
+/// in as few writes as the server's bounds allow ([`WriteBounds`]), sent one after another, each
+/// bound to the head the one before left. A mutation cannot mix deletes with inserts and updates
+/// (E25), so every delete goes before every restore: a relationship moved back on a `@card(..1)`
+/// edge is removed before the old one returns, relationships before the nodes whose deletion
+/// would take them, and nodes come back before the relationships that need them.
 #[derive(Debug, Clone, Default)]
 pub struct Undo {
-    /// Added nodes and relationships, and the newer half of a changed relationship.
-    pub deletes: Option<UndoWrite>,
-    /// Removed nodes and relationships inserted again, the older half of a changed
-    /// relationship, and changed properties set back.
-    pub restores: Option<UndoWrite>,
+    /// Added relationships, then added nodes.
+    pub deletes: Vec<UndoWrite>,
+    /// Removed nodes, then removed or changed relationships, then changed properties.
+    pub restores: Vec<UndoWrite>,
 }
 
 impl Undo {
@@ -217,16 +248,118 @@ impl Undo {
     }
 }
 
+/// One statement of an undo, with what it counts against a write's bounds.
+struct Unit {
+    query: BuiltQuery,
+    type_name: String,
+    nodes: usize,
+    edges: usize,
+    deletes_nodes: bool,
+}
+
+impl Unit {
+    fn bytes(&self) -> usize {
+        self.query.text.len()
+            + serde_json::to_string(&self.query.params).map_or(0, |params| params.len())
+    }
+
+    /// `and`, `or` and `not` in the statement, each of which the server counts.
+    fn operators(&self) -> usize {
+        let text = &self.query.text;
+        text.matches(" and ").count() + text.matches(" or ").count() + text.matches("not ").count()
+    }
+}
+
+/// Ids a delete statement names at most: a few tens of KiB of them, so many types still share
+/// one write.
+const DELETE_IDS: usize = 2_000;
+
+/// Packs `units`, in order, into writes within `bounds`.
+fn pack(name: &str, units: Vec<Unit>, bounds: WriteBounds) -> Vec<UndoWrite> {
+    use std::collections::HashMap;
+    let mut writes = Vec::new();
+    let mut parts: Vec<BuiltQuery> = Vec::new();
+    let (mut bytes, mut operators, mut nodes, mut edges, mut at_least) = (0, 0, 0, 0, false);
+    let mut per_type: HashMap<String, usize> = HashMap::new();
+    let flush = |parts: &mut Vec<BuiltQuery>,
+                 nodes: &mut usize,
+                 edges: &mut usize,
+                 at_least: &mut bool,
+                 writes: &mut Vec<UndoWrite>| {
+        if parts.is_empty() {
+            return;
+        }
+        let at = writes.len();
+        writes.push(UndoWrite {
+            query: compose(&format!("{name}_{at}"), std::mem::take(parts)),
+            nodes: std::mem::take(nodes),
+            edges: std::mem::take(edges),
+            edges_at_least: std::mem::take(at_least),
+        });
+    };
+    for unit in units {
+        let (unit_bytes, unit_operators) = (unit.bytes(), unit.operators());
+        let entities = unit.nodes + unit.edges;
+        let full = !parts.is_empty()
+            && (bytes + unit_bytes > bounds.body_bytes
+                || operators + unit_operators > bounds.operators
+                || parts.len() + 1 > bounds.statements
+                || per_type.get(&unit.type_name).copied().unwrap_or(0) + entities
+                    > bounds.entities_per_type);
+        if full {
+            flush(
+                &mut parts,
+                &mut nodes,
+                &mut edges,
+                &mut at_least,
+                &mut writes,
+            );
+            (bytes, operators) = (0, 0);
+            per_type.clear();
+        }
+        bytes += unit_bytes;
+        operators += unit_operators;
+        nodes += unit.nodes;
+        edges += unit.edges;
+        at_least |= unit.deletes_nodes;
+        *per_type.entry(unit.type_name).or_default() += entities;
+        parts.push(unit.query);
+    }
+    flush(
+        &mut parts,
+        &mut nodes,
+        &mut edges,
+        &mut at_least,
+        &mut writes,
+    );
+    writes
+}
+
 /// The writes that put `parts` back to their merge-base images, or why one of them cannot be:
 /// a removed node or relationship without a key would return under a new id, which a merge
 /// matches rows by, so it would not be the same entity; a property the fork's image or the
 /// current schema lacks; a value the review cannot restore (a Blob, a Vector); a type the
-/// current schema lacks. Nothing named is ever skipped. Each update is bound to every value the
-/// review read, as [`revert_query`]'s is, and a keyed relationship is put back by inserting its
-/// key again (an upsert by its derived id), with no delete before it.
+/// current schema lacks. Nothing named is ever skipped.
+///
+/// Every write is bound to the reviewed head, then to the commit the one before left
+/// (`If-Graph-Commit`), so each row is as the review read it when the write lands. A changed
+/// node of a keyed type whose properties a write can all set is put back whole by inserting its
+/// key again (an upsert by its derived id: every property the merge base held, the others
+/// null, as the merge base held them), which costs the server no scan; any other is set back
+/// by an `update` bound to every value the review read, as [`revert_query`]'s is. A keyed
+/// relationship is put back by inserting its key again, with no delete before it.
 pub fn undo_queries(
     schema: &SchemaModel,
     parts: &[(&FoldedChange, UndoPart)],
+) -> Result<Undo, RevertUnavailable> {
+    undo_queries_within(schema, parts, WriteBounds::SERVER)
+}
+
+/// [`undo_queries`] within `bounds`.
+pub fn undo_queries_within(
+    schema: &SchemaModel,
+    parts: &[(&FoldedChange, UndoPart)],
+    bounds: WriteBounds,
 ) -> Result<Undo, RevertUnavailable> {
     use std::collections::BTreeMap;
     fn unavailable(
@@ -237,12 +370,11 @@ pub fn undo_queries(
     let named = |change: &FoldedChange, why: RevertUnavailable| {
         RevertUnavailable(format!("{} {}: {}", change.type_name, change.id, why.0))
     };
-    // Deletes by type, so each type is one statement.
     let mut node_deletes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut edge_deletes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut restores = Vec::new();
-    let (mut restored_nodes, mut restored_edges) = (0, 0);
-    let mut updates: BTreeMap<String, Vec<RowEdit>> = BTreeMap::new();
+    let mut node_restores: Vec<Unit> = Vec::new();
+    let mut edge_restores: Vec<Unit> = Vec::new();
+    let mut updates: Vec<Unit> = Vec::new();
     for (change, part) in parts {
         let Some(net) = change.net() else { continue };
         if change.is_edge() {
@@ -280,11 +412,14 @@ pub fn undo_queries(
                 };
                 let values = restorable(&edge.properties, &before.properties)
                     .map_err(|e| named(change, e))?;
-                restores.push(
-                    insert_edge(schema, &edge.name, &from, &to, &values)
+                edge_restores.push(Unit {
+                    query: insert_edge(schema, &edge.name, &from, &to, &values)
                         .map_err(unavailable(change))?,
-                );
-                restored_edges += 1;
+                    type_name: edge.name.clone(),
+                    nodes: 0,
+                    edges: 1,
+                    deletes_nodes: false,
+                });
             }
             continue;
         }
@@ -312,9 +447,13 @@ pub fn undo_queries(
                     .expect("a removed entity has a before image");
                 let values = restorable(&node.properties, &before.properties)
                     .map_err(|e| named(change, e))?;
-                restores
-                    .push(insert_node(schema, &node.name, &values).map_err(unavailable(change))?);
-                restored_nodes += 1;
+                node_restores.push(Unit {
+                    query: insert_node(schema, &node.name, &values).map_err(unavailable(change))?,
+                    type_name: node.name.clone(),
+                    nodes: 1,
+                    edges: 0,
+                    deletes_nodes: false,
+                });
             }
             NetChange::Changed => {
                 let order: Vec<String> = node.properties.iter().map(|p| p.name.clone()).collect();
@@ -362,52 +501,100 @@ pub fn undo_queries(
                         before,
                     ));
                 }
-                if !cells.is_empty() {
-                    updates.entry(node.name.clone()).or_default().push(RowEdit {
-                        id: change.id.clone(),
-                        cells,
-                    });
+                if cells.is_empty() {
+                    continue;
                 }
+                let query = match whole_row(node, change, &cells) {
+                    Some(values) => {
+                        insert_node(schema, &node.name, &values).map_err(unavailable(change))?
+                    }
+                    None => update_rows(
+                        schema,
+                        &node.name,
+                        &[RowEdit {
+                            id: change.id.clone(),
+                            cells,
+                        }],
+                    )
+                    .map_err(unavailable(change))?,
+                };
+                updates.push(Unit {
+                    query,
+                    type_name: node.name.clone(),
+                    nodes: 1,
+                    edges: 0,
+                    deletes_nodes: false,
+                });
             }
         }
     }
-    for (type_name, rows) in &updates {
-        restored_nodes += rows.len();
-        restores.push(
-            update_rows(schema, type_name, rows)
-                .map_err(|error| RevertUnavailable(format!("{type_name}: {error}")))?,
-        );
-    }
-    let mut deletes = Vec::new();
-    let deleted_nodes: usize = node_deletes.values().map(Vec::len).sum();
-    let deleted_edges: usize = edge_deletes.values().map(Vec::len).sum();
-    for (type_name, ids) in &node_deletes {
-        deletes.push(
-            delete_nodes(schema, type_name, ids)
-                .map_err(|error| RevertUnavailable(format!("{type_name}: {error}")))?,
-        );
-    }
-    for (type_name, ids) in &edge_deletes {
-        deletes.push(
-            delete_edges(schema, type_name, ids)
-                .map_err(|error| RevertUnavailable(format!("{type_name}: {error}")))?,
-        );
-    }
+    let deletes = |by_type: BTreeMap<String, Vec<String>>, nodes: bool| {
+        let mut units = Vec::new();
+        for (type_name, ids) in by_type {
+            for ids in ids.chunks(DELETE_IDS) {
+                let query = if nodes {
+                    delete_nodes(schema, &type_name, ids)
+                } else {
+                    delete_edges(schema, &type_name, ids)
+                }
+                .map_err(|error| RevertUnavailable(format!("{type_name}: {error}")))?;
+                units.push(Unit {
+                    query,
+                    type_name: type_name.clone(),
+                    nodes: if nodes { ids.len() } else { 0 },
+                    edges: if nodes { 0 } else { ids.len() },
+                    deletes_nodes: nodes,
+                });
+            }
+        }
+        Ok::<_, RevertUnavailable>(units)
+    };
+    // Relationships first: a node's delete then takes only what the review did not name.
+    let mut delete_units = deletes(edge_deletes, false)?;
+    delete_units.extend(deletes(node_deletes, true)?);
+    let mut restore_units = node_restores;
+    restore_units.extend(edge_restores);
+    restore_units.extend(updates);
     Ok(Undo {
-        deletes: (!deletes.is_empty()).then(|| UndoWrite {
-            query: compose("studio_undo_deletes", deletes),
-            nodes: deleted_nodes,
-            edges: deleted_edges,
-            // A node's delete takes its relationships too, counted with the edges.
-            edges_at_least: deleted_nodes > 0,
-        }),
-        restores: (!restores.is_empty()).then(|| UndoWrite {
-            query: compose("studio_undo_restores", restores),
-            nodes: restored_nodes,
-            edges: restored_edges,
-            edges_at_least: false,
-        }),
+        deletes: pack("studio_undo_deletes", delete_units, bounds),
+        restores: pack("studio_undo_restores", restore_units, bounds),
     })
+}
+
+/// The values that put a changed node back whole by inserting its key again, or `None` when
+/// that is not safe: its type has no key, or a property a write cannot set (a Blob, a Vector)
+/// that an insert would leave empty. The node's other properties are as the branch holds them
+/// (its after image, which a write bound to the reviewed head finds), the rejected ones
+/// (`cells`: property, after, before) as at the merge base; a null is left out, which an
+/// insert sets null.
+fn whole_row(
+    node: &gq_language::NodeType,
+    change: &FoldedChange,
+    cells: &[(String, Value, Value)],
+) -> Option<Vec<(String, Value)>> {
+    node.key.as_ref()?;
+    if node
+        .properties
+        .iter()
+        .any(|p| !p.is_key && !p.editable_in_cell())
+    {
+        return None;
+    }
+    let after = &change.after.as_ref()?.properties;
+    let mut values = Vec::new();
+    for property in &node.properties {
+        let value = cells
+            .iter()
+            .find(|(name, ..)| *name == property.name)
+            .map(|(_, _, before)| before)
+            .or_else(|| after.get(&property.name))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if !value.is_null() {
+            values.push((property.name.clone(), value));
+        }
+    }
+    Some(values)
 }
 
 /// Joins mutations into one, renaming each part's parameters `$name` to `$name_<i>` so they
@@ -781,7 +968,8 @@ mod tests {
             (&old_edge, UndoPart::Whole),
         ];
         let undo = undo_queries(&schema, &parts).unwrap();
-        let deletes = undo.deletes.as_ref().unwrap();
+        assert_eq!((undo.deletes.len(), undo.restores.len()), (1, 1));
+        let deletes = &undo.deletes[0];
         assert_eq!(check(&schema, &deletes.query.text).diagnostics, []);
         assert_eq!(
             deletes.query.text.matches("delete Person").count(),
@@ -794,16 +982,20 @@ mod tests {
         // Two people deleted take their relationships with them.
         assert!(deletes.undid_all(2, 3));
         assert!(!deletes.undid_all(1, 3));
-        let restores = undo.restores.as_ref().unwrap();
+        let restores = &undo.restores[0];
         assert_eq!(check(&schema, &restores.query.text).diagnostics, []);
         assert!(restores.query.text.contains("insert Company"));
         assert!(restores.query.text.contains("insert Mentors"));
-        assert!(restores.query.text.contains("update Person set { title:"));
+        // Ada goes back whole by her key: the title as at the fork, the email as the branch
+        // holds it, which a write bound to the reviewed head finds.
         assert!(
-            !restores.query.text.contains("email"),
+            restores.query.text.contains("insert Person"),
             "{}",
             restores.query.text
         );
+        let values: Vec<&Value> = restores.query.params.values().collect();
+        assert!(values.contains(&&json!("Researcher")) && values.contains(&&json!("a@b")));
+        assert!(!values.contains(&&json!("Principal")));
         assert!(!restores.query.text.contains("delete"));
         assert_eq!((restores.nodes, restores.edges), (2, 1));
         assert!(restores.undid_all(2, 1));
@@ -825,14 +1017,14 @@ mod tests {
         );
         changed.id = "m-1".into();
         let undo = undo_queries(&keyed_schema(), &[(&changed, UndoPart::Whole)]).unwrap();
-        assert!(undo.deletes.is_none());
-        let restores = undo.restores.unwrap();
+        assert!(undo.deletes.is_empty());
+        let restores = &undo.restores[0];
         assert!(restores.query.text.contains("insert Mentors"));
         assert_eq!((restores.nodes, restores.edges), (0, 1));
         let mut added = change(EntityKind::Edge, "Knows", None, Some(json!({})));
         added.id = "k-1".into();
         let undo = undo_queries(&schema(), &[(&added, UndoPart::Whole)]).unwrap();
-        assert!(undo.restores.is_none());
+        assert!(undo.restores.is_empty());
         assert_eq!(undo.writes().count(), 1);
         assert_eq!(undo_queries(&schema(), &[]).unwrap().writes().count(), 0);
     }
@@ -904,5 +1096,119 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.0.contains("name did not change"), "{}", error.0);
+    }
+
+    /// A changed node of a type a write cannot set whole (here a Blob) goes back by an
+    /// `update` bound to every value the review read, not by an insert that would empty the
+    /// Blob.
+    #[test]
+    fn a_node_with_a_blob_is_set_back_by_a_bound_update() {
+        let schema = SchemaModel::parse(
+            "node Doc {\n  slug: String @key\n  title: String?\n  file: Blob?\n}\n",
+        )
+        .unwrap();
+        let mut changed = change(
+            EntityKind::Node,
+            "Doc",
+            Some(json!({"slug": "d1", "title": "Old"})),
+            Some(json!({"slug": "d1", "title": "New"})),
+        );
+        changed.id = "d1".into();
+        let undo = undo_queries(&schema, &[(&changed, UndoPart::Whole)]).unwrap();
+        let text = &undo.restores[0].query.text;
+        assert!(
+            text.contains("update Doc set { title:") && text.contains(" and title = "),
+            "{text}"
+        );
+    }
+
+    /// Spec 054's big branches (2026-12-08): an undo of thousands of rows is split into writes
+    /// the server takes, each within every bound, in order (relationships deleted before
+    /// nodes, nodes restored before the rest), and with every entity counted once. Before, one
+    /// write held them all: 4.9 MB for 3,800 rows, past the server's 1 MiB body, and 308
+    /// bound updates were refused as "deeper than 256 levels".
+    #[test]
+    fn a_big_undo_is_split_into_writes_the_server_takes() {
+        let schema = keyed_schema();
+        let mut changes = Vec::new();
+        for i in 0..10_000 {
+            let id = format!("person-{i:06}");
+            let long = "word ".repeat(60);
+            let mut c = change(
+                EntityKind::Node,
+                "Person",
+                Some(json!({"slug": id, "name": "A", "title": long, "email": null})),
+                Some(json!({"slug": id, "name": "B", "title": "short", "email": "e@x"})),
+            );
+            c.id = id;
+            changes.push(c);
+        }
+        for i in 0..3_000 {
+            let mut added = change(
+                EntityKind::Node,
+                "Company",
+                None,
+                Some(json!({"slug": format!("c{i}"), "name": "N"})),
+            );
+            added.id = format!("company-{i}");
+            changes.push(added);
+            let mut edge = change(
+                EntityKind::Edge,
+                "WorksAt",
+                None,
+                Some(json!({"role": "r"})),
+            );
+            edge.id = format!("w{i}");
+            changes.push(edge);
+        }
+        let parts: Vec<_> = changes.iter().map(|c| (c, UndoPart::Whole)).collect();
+        let undo = undo_queries(&schema, &parts).unwrap();
+        let bounds = WriteBounds::SERVER;
+        for write in undo.writes() {
+            assert!(
+                write.body_bytes() <= bounds.body_bytes,
+                "{} bytes",
+                write.body_bytes()
+            );
+            let text = &write.query.text;
+            let operators = text.matches(" and ").count() + text.matches(" or ").count();
+            assert!(operators <= bounds.operators);
+            assert!(write.nodes + write.edges <= bounds.entities_per_type * 2);
+        }
+        assert!(undo.restores.len() > 1, "split: {}", undo.restores.len());
+        // Relationships are deleted before the nodes whose deletion would take them.
+        assert!(
+            undo.deletes
+                .first()
+                .unwrap()
+                .query
+                .text
+                .contains("delete WorksAt")
+        );
+        assert!(
+            undo.deletes
+                .last()
+                .unwrap()
+                .query
+                .text
+                .contains("delete Company")
+        );
+        assert_eq!(undo.deletes.iter().map(|w| w.edges).sum::<usize>(), 3_000);
+        assert_eq!(undo.deletes.iter().map(|w| w.nodes).sum::<usize>(), 3_000);
+        assert_eq!(undo.restores.iter().map(|w| w.nodes).sum::<usize>(), 10_000);
+        assert_eq!(check(&schema, &undo.restores[0].query.text).diagnostics, []);
+        // Within smaller bounds, each write still holds at most what they allow.
+        let tight = WriteBounds {
+            body_bytes: 20_000,
+            operators: 10,
+            entities_per_type: 50,
+            statements: 7,
+        };
+        let undo = undo_queries_within(&schema, &parts[..200], tight).unwrap();
+        for write in undo.writes() {
+            assert!(write.body_bytes() <= 20_000);
+            assert!(write.nodes + write.edges <= 50);
+        }
+        assert_eq!(undo.restores.iter().map(|w| w.nodes).sum::<usize>(), 200);
     }
 }

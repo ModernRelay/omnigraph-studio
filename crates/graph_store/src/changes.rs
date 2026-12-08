@@ -17,8 +17,11 @@ use graph_client::api::{
 use serde_json::Value;
 use studio_ui::plural;
 
-/// The most changes a review folds before it says "Partial" (spec 008).
-pub const REVIEW_CHANGE_CAP: usize = 20_000;
+/// The most changes a review folds before it says "Partial" (spec 008). 50,000 since spec 054's
+/// big-branch measurements (2026-12-08): a review of 47,000 changes on the dense graph folds,
+/// groups and works its leaves out in about a fifth of a second off the main thread and holds
+/// about 90 MB more; 20,000 left such a branch read-only.
+pub const REVIEW_CHANGE_CAP: usize = 50_000;
 
 /// Where a branch forked from its target, found while both histories are read a page at a
 /// time, newest first, as `GET /commits?branch=` lists them: the newest commit of the branch's

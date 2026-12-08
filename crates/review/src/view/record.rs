@@ -272,9 +272,8 @@ impl ReviewView {
         if self.decides() {
             let leaves = data.leaves.of_group(group).to_vec();
             if !leaves.is_empty() {
-                let mark = Draft::mark(&self.fates, &leaves);
-                let can_accept =
-                    Draft::can(&data.leaves, &self.conflicted, &leaves, Verdict::Accept);
+                let mark = Draft::mark(&self.digest.fates, &leaves);
+                let can_accept = Draft::can(&self.digest.blocked, &leaves, Verdict::Accept);
                 let focus = self.focus_handle.clone();
                 let reject = studio_ui::ds::button("record-reject", "Reject")
                     .style(ButtonStyle::Outlined)
@@ -418,14 +417,11 @@ impl ReviewView {
         hover: SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(data) = self.data.as_ref().filter(|_| self.decides()) else {
-            return div().into_any_element();
-        };
-        if leaves.is_empty() {
+        if self.data.is_none() || !self.decides() || leaves.is_empty() {
             return div().into_any_element();
         }
-        let mark = Draft::mark(&self.fates, &leaves);
-        let can_accept = Draft::can(&data.leaves, &self.conflicted, &leaves, Verdict::Accept);
+        let mark = Draft::mark(&self.digest.fates, &leaves);
+        let can_accept = Draft::can(&self.digest.blocked, &leaves, Verdict::Accept);
         let button = |verdict: Verdict, cx: &mut Context<Self>| {
             let leaves = leaves.clone();
             let (icon, on, title) = match verdict {
