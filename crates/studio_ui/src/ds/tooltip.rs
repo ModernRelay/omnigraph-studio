@@ -8,15 +8,15 @@
 //! Views take [`Tipped::tip`] with [`tooltip`], [`tooltip_for_action`] and
 //! [`tooltip_for_action_in`] (`script/check-design-tokens.py` refuses `ui::Tooltip` and a bare
 //! `.tooltip(` in a view); a tooltip built from state takes [`Tipped::tip_fn`] with the same
-//! helpers' `*_view` forms.
+//! helpers' `*_view` forms, or [`tooltip_following`] when that state can change while it shows.
 
 use std::any::TypeId;
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Action, AnyView, App, Bounds, Context, Div, FocusHandle, Pixels, Point, Render, Size, Stateful,
-    Window, anchored, canvas, point, px,
+    Action, AnyView, App, Bounds, Context, Div, Entity, FocusHandle, Pixels, Point, Render, Size,
+    Stateful, Subscription, Window, anchored, canvas, point, px,
 };
 use ui::prelude::*;
 use ui::{KeyBinding, Tooltip as ZedTooltip};
@@ -147,9 +147,33 @@ impl TipContent {
         cx.new(|_| Tip {
             content: self,
             at: None,
+            _follow: None,
         })
         .into()
     }
+}
+
+/// A tooltip saying what `content` makes of `source`, made again each time `source` notifies,
+/// for [`Tipped::tip_fn`]. GPUI keeps a tooltip's view for as long as it shows, so one built
+/// from state once goes on saying what was true when it opened.
+pub fn tooltip_following<T: 'static>(
+    source: &Entity<T>,
+    content: impl Fn(&T, &App) -> TipContent + 'static,
+    cx: &mut App,
+) -> AnyView {
+    let first = content(source.read(cx), cx);
+    cx.new(|cx| {
+        let follow = cx.observe(source, move |tip: &mut Tip, source, cx| {
+            tip.content = content(source.read(cx), cx);
+            cx.notify();
+        });
+        Tip {
+            content: first,
+            at: None,
+            _follow: Some(follow),
+        }
+    })
+    .into()
 }
 
 /// Where a tooltip hangs from: a corner of it at a point of the window.
@@ -164,6 +188,8 @@ struct Placement {
 struct Tip {
     content: TipContent,
     at: Option<Placement>,
+    /// What the content is made again from ([`tooltip_following`]).
+    _follow: Option<Subscription>,
 }
 
 impl Render for Tip {
@@ -226,6 +252,7 @@ impl Render for Tip {
                         .when_some(self.content.meta.clone(), |tip, meta| {
                             tip.child(
                                 div()
+                                    .debug_selector(|| "tooltip-meta".into())
                                     .min_w_0()
                                     .child(ds::text::meta(meta).when(card, |l| l.truncate())),
                             )
@@ -343,7 +370,12 @@ impl Anchor {
         move |window, cx| {
             let at = anchor.placement(content.lines(), window);
             let content = content.clone();
-            cx.new(|_| Tip { content, at }).into()
+            cx.new(|_| Tip {
+                content,
+                at,
+                _follow: None,
+            })
+            .into()
         }
     }
 
@@ -476,6 +508,40 @@ mod tests {
                     .child(self.anchor.element()),
             )
         }
+    }
+
+    /// A tooltip following its source says what the source holds now, for as long as it
+    /// shows: GPUI keeps a shown tooltip's view, so the view takes each change itself.
+    #[gpui::test]
+    fn a_following_tooltip_says_what_its_source_holds_now(cx: &mut TestAppContext) {
+        struct Waiting(usize);
+        cx.update(studio_theme::init_test);
+        let source = cx.new(|_| Waiting(2));
+        let view = cx.update(|cx| {
+            tooltip_following(
+                &source,
+                |waiting, _| match waiting.0 {
+                    0 => tooltip("Branches"),
+                    n => tooltip("Branches").meta(format!("{n} waiting")),
+                },
+                cx,
+            )
+        });
+        let Ok(tip) = view.downcast::<Tip>() else {
+            panic!("Studio's tooltip")
+        };
+        let says = |cx: &mut TestAppContext| tip.read_with(cx, |tip, _| tip.content.meta.clone());
+        let set = |n: usize, cx: &mut TestAppContext| {
+            source.update(cx, |waiting, cx| {
+                waiting.0 = n;
+                cx.notify();
+            })
+        };
+        assert_eq!(says(cx).as_deref(), Some("2 waiting"));
+        set(1, cx);
+        assert_eq!(says(cx).as_deref(), Some("1 waiting"));
+        set(0, cx);
+        assert_eq!(says(cx), None);
     }
 
     /// A control placed already keeps its place when it takes a tooltip; one that is not is

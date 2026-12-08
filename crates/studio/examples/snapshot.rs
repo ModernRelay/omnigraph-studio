@@ -30,6 +30,11 @@
 //! recording). `ms` is how long each step is given while recording, in place of
 //! `SNAPSHOT_WAIT_MS`, and `type:` types a character at a time. A frame the same as the one
 //! before is not saved again. `record:stop` ends it; the run's end does too.
+//! `block:<action>[=<json>]` dispatches an action and prints how long it and the work it starts
+//! hold the main thread: the dispatch, the longest stretch of main-thread work and the slowest
+//! frame over the step's wait, and when the last stretch over 2 ms ended. The headless app runs
+//! background tasks on its one thread, so a stretch counts them too: it bounds what the window
+//! waits for from above, and a trace in the view tells the main thread's own part.
 //! `<dir>/timeline.json` lists each 1/fps slot's file and each step with the slot it began at,
 //! and for a click, hover or drag its point in window coordinates. `mark:<text>` does nothing
 //! but appear there, for what draws the film (a zoom, a caption). `reads:<path>`, anywhere in
@@ -954,6 +959,55 @@ fn main() {
                     .map(|t| format!("{:.1?}", t))
                     .collect::<Vec<_>>()
                     .join(", ")
+            );
+            continue;
+        }
+        // `block:<action>[=<json>]` dispatches the action, then for the step's wait draws a frame
+        // and runs the main thread's work every 25 ms, and prints how long the dispatch took, the
+        // longest stretch of main-thread work and the slowest frame after it, and when the last
+        // stretch of main-thread work (not drawing) over 2 ms ended: whether, and how long, the
+        // action or what it starts (a read landing, work coming back from the background) holds
+        // the window still.
+        if let Some(rest) = spec.strip_prefix("block:") {
+            let (name, data) = match rest.split_once('=') {
+                Some((name, json)) => (
+                    name.to_owned(),
+                    Some(serde_json::from_str(json).expect("action data is JSON")),
+                ),
+                None => (rest.to_owned(), None),
+            };
+            let start = Instant::now();
+            dispatch(&mut cx, handle, &name, data);
+            let dispatched = start.elapsed();
+            let (mut longest, mut slowest_frame, mut quiet) =
+                (Duration::ZERO, Duration::ZERO, dispatched);
+            let step = Duration::from_millis(25);
+            while start.elapsed() < wait {
+                // Moving the clock runs what is due too: it is main-thread work, timed with
+                // what runs until parked.
+                let ran = Instant::now();
+                cx.advance_clock(step);
+                cx.run_until_parked();
+                let ran = ran.elapsed();
+                let drew = Instant::now();
+                cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+                    .expect("draw a frame");
+                let drew = drew.elapsed();
+                longest = longest.max(ran);
+                slowest_frame = slowest_frame.max(drew);
+                // Frames cost what the view draws, measured on their own (`measure:`); quiet is
+                // when the main thread's own work stops.
+                if ran > Duration::from_millis(2) {
+                    quiet = start.elapsed();
+                }
+                std::thread::sleep(step);
+            }
+            eprintln!(
+                "block {name}: dispatch {:.1?}, longest main-thread stretch {:.1?}, slowest frame {:.1?}, quiet after {:.0?}",
+                dispatched,
+                longest.max(dispatched),
+                slowest_frame,
+                quiet
             );
             continue;
         }

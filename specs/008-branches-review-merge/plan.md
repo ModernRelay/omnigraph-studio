@@ -1,7 +1,10 @@
 # 008: Branches, review and merge
 
 Status: built on 0.13 · 2026-10-12 (`crates/review`, shared logic in `graph_store::changes` and
-`graph_store::fixes`, cards in `studio_ui`). Approvals and comments are deferred (below).
+`graph_store::fixes`, cards in `studio_ui`). Approvals and comments are deferred (below). Since
+2026-12-05 the review's layouts (Feed and Split), Mark reviewed and per-change Revert are
+superseded by [spec 054](../054-review-decisions/plan.md): one outline and record, decisions as a
+draft, and one action that undoes what was rejected and merges the rest.
 
 ## Problem
 
@@ -48,6 +51,13 @@ place), X (designed on 0.13; the better routes are deferred).
   branch list changes; one that changes while the list is hidden is read when it is shown again
   (since 2026-10-22; before, the first 20 heads were read as the list was made and again at
   every commit or change of the list, shown or not).
+- The Branches button in the status bar carries a dot while the shown graph has a branch
+  besides main, its tooltip counting them ("2 branches besides main"); it reads the branch list
+  the session already reads and keeps current, and asks the server nothing (since 2026-12-04,
+  spec 002's panel attention). The list asks at every notify (each head read, a tab changed),
+  so the count is `GraphSession::branches_besides_main`, constant time from `branch_order`'s
+  `main` first, not a walk of the list (since 2026-12-07). A finer rule (unmerged work,
+  branches not yet seen) would change `BranchList::attention` alone.
 - Built (start at a commit, E21, 2026-10-20): History's "New branch here…" (spec 009)
   dispatches `CreateBranchAt`, which opens the same new-branch dialog started at that commit:
   "New branch at <short id>", then who made it and when, read by its id as the dialog opens
@@ -69,6 +79,34 @@ place), X (designed on 0.13; the better routes are deferred).
   one with a commit of its own since is not deleted then, and the dialog says what deleting it
   now loses. The dialog holds that one sentence, and Cancel and Delete with its ↵ hint; the CLI
   command is the Delete button's tooltip.
+- "Merge into main" in a row's menu merges the branch at once, in the background, with no
+  review and no dialog (since 2026-12-08; before, it opened the review, as "Review against
+  main" does, which looked like nothing happened while the review was read). It needs nothing
+  of the branch's review or contents, so a row whose head is still being read, or a list being
+  read again, merges as well. It is bound to the head the list last read of the branch: the
+  merge base is read just before the merge is sent (E7), and a branch whose head is no longer
+  that one is not merged ("<branch> was not merged: it moved from <old> to <new> since the list
+  read it. Nothing was sent; merge again to take its new commits."), and its head is read
+  again. A row whose head is not read yet merges at the head the merge base names. Omnigraph's
+  merge takes no precondition on its source (E28), so a commit landing between that read and
+  the merge is merged too. It deletes the branch after the merge lands, as the review's merge
+  does with its checkbox on by default, unless the credential may not delete it; after a merge
+  that landed, everything on the branch is in main, so the deletion loses nothing
+  (constitution IV), and the outcome says whether it happened. While it runs the row shows a
+  spinner and "Merging into main…", the entry reads "Merge into main (merging now)" and is off,
+  so a second click sends nothing; the window stays usable. The outcome is the session's
+  merge, logged and toasted as every write is: "Merged <branch> into main; deleted <branch>"
+  with View commit; a refusal with the server's reason; a conflict with its count ("… (3
+  conflicts) · refused: …") and "Review conflicts", which opens the review, where the dry run
+  lists them; an answer lost reads "outcome unknown on main" with Open history, the branch list
+  and both heads are read again, and nothing is sent again (constitution III). The entry stays
+  off while the log's newest merge of the branch may still land ("Merge into main (the last
+  merge's outcome is unknown; open the review to check it)"): the review settles it from main's
+  history. A merge already up to date publishes nothing, so the window toasts nothing
+  (constitution VII), and the list, having no surface of its own, says it in a toast of its own
+  ("main already had everything on <branch>. Nothing was merged."). Disabled as before for
+  `main` and for a credential the policy refuses the merge. The review stays the place to read a
+  branch before merging it, and to merge selectively (spec 054).
 
 ### Review (`review` crate)
 
@@ -181,7 +219,8 @@ place), X (designed on 0.13; the better routes are deferred).
   outcome finds its card by the change's key, also after a Refresh. A reviewed mark is kept by
   the change and its last commit: changed again since, it is reviewed again.
 - Data: change feed from the fork, folded per entity (first before, last after), capped at
-  20,000 changes with "Partial: showing the first 20,000 changes" when capped.
+  50,000 changes (20,000 until spec 054's big-branch measurements, 2026-12-08) with "Partial:
+  showing the first 50,000 changes" when capped.
 - A read of changes (a page of the feed, of a diff, of one commit's changes, and the dry run)
   waits up to five minutes, every other read one (`graph_client::CHANGE_READ_TIMEOUT`, since
   2026-10-26): the server works a page out whole before it answers, which on a large graph takes
@@ -196,8 +235,8 @@ place), X (designed on 0.13; the better routes are deferred).
 
 - "Merge into <target>" names both branches. Before merging, the button checks the branch head
   still equals the reviewed head. It merges only a review on screen, with no fix out: never
-  while the review is being read (a head nobody has seen), and never from the branch list or
-  the menu, which open the review instead.
+  while the review is being read (a head nobody has seen). The branch list's menu merges a
+  branch without a review, bound to the head the list read (Branches, above).
 - "Delete the branch after merging", beside the button and on by default, deletes the branch once the merge
   lands (`delete_branch`): the server reports the deletion on the answer and never undoes the
   merge for it, and the outcome says "Deleted <branch>." or why it was not. A session on the
@@ -268,7 +307,8 @@ place), X (designed on 0.13; the better routes are deferred).
   - E6 paged branch-to-branch diff: `GET /diff` since 0.14. A review folds the change feed
     after the merge base, for each commit's author and the reviewed marks; a branch its target
     was merged into, whose base the feed refuses as a start, folds the net diff from the merge
-    base to the reviewed head instead (both pinned), capped at 20,000 changes either way.
+    base to the reviewed head instead (both pinned), capped at 50,000 changes either way (20,000
+    until 2026-12-08).
   - E7 merge base: `GET /branches/merge-base` since 0.14 (fork, head, and a merge's
     confirmation). A review of one commit reads the branch's history a page at a time down to
     the merge base. A branch its target was merged into, whose merge base is off its own
@@ -305,6 +345,9 @@ place), X (designed on 0.13; the better routes are deferred).
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
+| 2026-12-08 | The branch list's "Merge into main" merges at once, in the background, and once | `review` `branches::merge` tests: `a_branch_merges_from_its_menu_at_once_and_once` (the merge held while a second click is made, then answered `merged` with `branch_deleted: true`), `a_merge_with_conflicts_offers_their_review` (409 with three conflicts; the toast's follow-up run), `a_refused_merge_says_the_servers_reason` (403), `a_merge_whose_answer_is_lost_is_unknown` (the merge's connection reset), `a_branch_still_loading_in_the_list_merges` (every head read and a second branch list held), `a_branch_that_moved_is_not_merged` (the list's head older than the merge base's); `graph_store` `a_merge_whose_deletion_was_refused_says_the_branch_stays`, its words updated; offscreen snapshots of the merging row and the toasts | One merge request, `delete_branch: true`, no tab opened, the row merging until the answer, one toast "Merged feature into main; deleted feature" with View commit, the branch list read again and the window on main; conflicts "Merge feature into main and delete feature (3 conflicts) · refused: merge has conflicts. Nothing was written." with Review conflicts, which opens the review of feature; the 403's reason; the lost answer "outcome unknown on main" with Open history, the list and both heads read again, nothing sent again and the log's merge marked as one that may land; the loading row merged at the merge base's head; the moved branch not sent, its head read again. Before, the entry opened the review. A committed merge's words are now what it did ("Merged feature into main; deleted feature") and its toast says only them, from the review too; before, "Merge feature into main and delete feature · committed to main" |
+| 2026-12-07 | The Branches count costs nothing however many branches (review of #202) | `graph_store` `branches_besides_main_are_counted_from_the_ordered_list` (the constant-time count against a scan, with main first, last, absent, alone, none, and names only like it); `review` `the_branches_button_marks_a_branch_besides_main` | Before, every notify of the list (each drawn head read, a tab changed) walked every branch name |
+| 2026-12-04 | The Branches button shows a dot while the graph has a branch besides main | `review` `the_branches_button_marks_a_branch_besides_main` (a window on a graph with main alone: no dot; a branch made and the list read again: a dot, "1 branch besides main", and one branch-list read more than the session's own; the branch gone: no dot) | The owner asked for "any branch" for now |
 | 2026-11-18 | Merge is offered by key and in the palette only while it can run | `review` `merge_is_offered_only_while_it_can_run` (a review of the whole branch offers it; the same review scoped to one commit does not; fails with the condition taken out) | As Revert and Edit are. Before, ⌘⇧↵ and the palette's "Merge the reviewed branch" were offered while the button was disabled, and did nothing (constitution VIII) |
 | 2026-11-18 | A refused merge says what refused it and what to do next | `review` `a_refused_merge_says_what_refused_it` (a merge answered 403, 429, 503 and 400, each with a disposition saying nothing was done; fails with the server's words alone shown) | A 403 reads "Your credential may not merge feature into main.", as the disabled Merge does; a 429 says the server is busy and a 503 that the graph is not available, each to merge again later; anything else keeps the server's words. Each ends "Nothing was merged". Before, every refusal read "The merge was refused: <the server's error>.", and with Omnigraph's policy that is "policy denied action 'branch_merge' on branch 'feature' for actor 'act-dev'". Usage reports from 0.4.5 (13 to 18 November) recorded two merges, both refused |
 | 2026-10-31 | The review reads as a feed of types or one record at a time, with a two-line header and long text folded to what changed | `studio_ui` `a_text_shows_its_changed_lines_and_folds_the_rest` (lines, sentences, word pairs, folds, spacing), `cargo test -p review -p change_cards -p studio_settings`, clippy `-D warnings`; offscreen snapshots of `apple-jose-address-reply-20261030` against main in both layouts, judged against the HTML mock the layouts were chosen from (Feed and Split of three; Ledger dropped) | Pass; see the snapshots in the session. A first version of the day (flat foldable rows, whole − and + texts, the old header) was judged crowded and rebuilt from a blank page |

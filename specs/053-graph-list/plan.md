@@ -488,7 +488,7 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     | A token | "This token doesn't have access to GRAPH" | "HOST accepts the token and does not let it read GRAPH. Ask an admin of HOST to grant it access." | the server's graphs it may read, **Copy access request**, **Open a graph…** |
 
     NAME is what the sign-in's token calls the person (its `email`, else its `name`); without
-    either the line leaves it out, and never shows an id (E63). The graphs it may read are those
+    either the line leaves it out, and never shows an id (E66). The graphs it may read are those
     the server named that the access route says the credential may read on `main` (E15), at most
     16 asked and 5 shown, never the refused one; a refusal of the whole cluster or server offers
     none. **Copy access request** copies plain text with the graph id, the cluster id, the

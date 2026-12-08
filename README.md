@@ -67,8 +67,10 @@ never goes in a link or an argument.
   The ontology view draws the schema's types and how they relate.
 - **Query.** Write `.gq` queries with highlighting, completion and errors as you type. ⌘↵ runs
   the query under the cursor, and a mutation asks first, naming the branch it writes to.
-- **Review and merge.** See what a branch adds, changes and removes, revert single changes,
-  and merge into main. Conflicts are listed when the server refuses a merge.
+- **Review and merge.** See each entity a branch changed whole, with its unchanged values and
+  relationships around what changed. What you have not opened stands out; reject one entity, a
+  type or the whole branch, and one action then undoes what you rejected on the branch and
+  merges the rest.
 - **Go back in time.** Open any table, query or node as it was at an older commit.
 
 ⌘K opens the command palette, ⌘P goes to any type or node, and `?` lists every shortcut.

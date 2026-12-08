@@ -312,7 +312,10 @@ reads every String as markdown; a hint can be declared only on a new property or
 before it merges, so a commit landing between that read and the merge is merged unseen. A
 precondition on the source head would refuse such a merge instead. *Waits:* 008. *Today:* the
 merge commit's merged parent (or a fast-forward's commit) is compared with the reviewed head,
-and the outcome says when the merge took a commit made after the review was read.
+and the outcome says when the merge took a commit made after the review was read. The branch
+list's "Merge into main" (since 2026-12-08) reads the source head the same way just before it
+merges and does not merge a branch whose head is not the one the list read; a commit landing
+between that read and the merge is merged too, unsaid.
 
 **E30. Version fields as wide as the server sends them.** `omnigraph-api-types` holds every
 `graph_manifest_version` and `published_dataset_version` as `u64`, and the OpenAPI document
@@ -647,9 +650,34 @@ requests, compared commit to commit; a merge is credited "via merge of *branch*"
 the node was created and a value set. The change feed filtered by type and op is the alternative
 where a type changes rarely; its cost follows what the type wrote.
 
+### Deciding a branch's changes (spec 054)
+
+Filed with spec 054, which lets a reviewer accept or reject each change before a merge. The merge
+compares whole rows with the merge base (`exec/merge.rs` `run_three_way_classification` at
+`v0.18.0`), so Studio rejects a change by putting the branch's row back to the merge base before
+merging, and resolves a conflict only by rejecting it.
+
+**E63. A merge that takes a side per conflict.** `POST /branches/merge` with a resolution for each
+conflict it names, by entity: the source's row or the target's, applied in the merge's own
+publication. Engine rule: a resolution names a conflict the merge found at the heads it merged;
+any other is refused before effects. *Waits:* 054 (step 2). *Today:* Reject keeps the target's
+version; keeping the branch's would need a write to the target before the merge, which Studio does
+not make.
+
+**E64. A merge that leaves changes out.** `POST /branches/merge` with entities (or an entity's
+properties) to keep at the target's version, as if the source had not changed them. Engine rule:
+what is left out is decided against the merge base, as a conflict is. *Waits:* 054. *Today:* the
+rejected changes are undone on the reviewed branch, in at most two commits (E25) bound to the
+reviewed head, before the merge.
+
+**E65. A property its writer maintains.** A schema annotation (for example `@maintained`) on a
+property a writer sets with every edit, such as `updatedAt`. *Waits:* 054. *Today:* a `DateTime`
+property whose name is in a table (`review::decisions::BOOKKEEPING`) follows its entity's other
+changes.
+
 ### Who is signed in (spec 053)
 
-**E63. The signed-in person's name.** A control plane's sign-in holds an opaque subject
+**E66. The signed-in person's name.** A control plane's sign-in holds an opaque subject
 (`user_…`), and `GET /v1/auth/session` answers the account, principal and client ids alone, so a
 page that tells a person they have no access cannot say whom it refused as they know themselves.
 The person's email and display name, in that answer or as `email`/`name` claims in the access

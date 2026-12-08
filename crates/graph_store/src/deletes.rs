@@ -22,7 +22,7 @@ use graph_client::ReadError;
 use graph_client::api::EntityKind;
 use serde_json::Value;
 
-use crate::changes::{ChangeFold, NetChange, REVIEW_CHANGE_CAP};
+use crate::changes::{ChangeFold, NetChange};
 use crate::fixes::{compose, revert_query};
 use crate::session::GraphSession;
 
@@ -34,10 +34,11 @@ pub const MAX_DEPENDENTS: usize = 1000;
 const MAX_ROUNDS: usize = 32;
 /// Changes read per page when undoing: the most a page holds.
 const UNDO_PAGE: u32 = 8_192;
-/// The most changes Undo reads and puts back in one commit, as many as a review folds
-/// (constitution IX): a delete that removed more is refused before it is all held, and a delete
-/// that would remove more says, before it is sent, that it cannot be undone.
-pub const UNDO_CAP: usize = REVIEW_CHANGE_CAP;
+/// The most changes Undo reads and puts back in one commit (constitution IX): a delete that
+/// removed more is refused before it is all held, and a delete that would remove more says,
+/// before it is sent, that it cannot be undone. The review's cap until it rose to 50,000 (spec
+/// 054); this one stays, since Undo puts everything back in one commit.
+pub const UNDO_CAP: usize = 20_000;
 /// Relationship types counted at once for Undo: as many reads as a connection sends together,
 /// so a batch is answered before the next one decides whether it is needed.
 const COUNT_BATCH: usize = 8;

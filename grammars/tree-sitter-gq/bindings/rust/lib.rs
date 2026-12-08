@@ -175,6 +175,42 @@ explain query q() { match { $p: Person } return { $p.name } }
         assert_eq!(words.iter().filter(|w| *w == "dry").count(), 1, "{words:?}");
     }
 
+    /// A number literal may carry a leading minus, as Omnigraph 0.18.0's compiler takes it
+    /// (`int_lit`, `float_lit`), and reads as a number; a count stays unsigned, as there.
+    #[test]
+    fn a_number_literal_may_be_negative_and_a_count_may_not() {
+        let signed = r#"
+query q() {
+  match { $p: Person { pk: -1 } $p.age > -1 $p.score >= -0.5 $p.pk in [-2, 3] }
+  return { $p.name }
+  limit 10
+}
+query m() {
+  insert Person { name: "a", pk: -1, score: -0.5 }
+  update Person set { score: -1.25 } where pk = -7
+}
+"#;
+        let tree = parse(signed);
+        let sexp = tree.root_node().to_sexp();
+        assert!(!tree.root_node().has_error(), "{sexp}");
+        for number in ["-1", "-0.5", "-2", "-1.25", "-7"] {
+            let found = (0..tree.root_node().descendant_count()).any(|i| {
+                let mut cursor = tree.root_node().walk();
+                cursor.goto_descendant(i);
+                let node = cursor.node();
+                matches!(node.kind(), "integer" | "float") && &signed[node.byte_range()] == number
+            });
+            assert!(found, "{number} is not one number: {sexp}");
+        }
+        for count in [
+            "query q() { match { $p: Person } return { $p.name } limit -1 }",
+            "query q() { match { $p knows {-1, 3} $f } return { $f.name } }",
+            "query q($v: Vector(-3)) { match { $p: Person } return { $p.name } }",
+        ] {
+            assert!(parse(count).root_node().has_error(), "{count}");
+        }
+    }
+
     #[test]
     fn a_broken_query_keeps_its_good_parts() {
         let tree = parse("query q() { match { $p: Person $p. } return { $p.name } }");

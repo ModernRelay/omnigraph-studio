@@ -4,16 +4,19 @@
 //! branch's last commit comes from its own `GET /commits?branch=`, for the branches the list
 //! draws: none while it is hidden, and those in view while it is shown.
 
+mod merge;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use editor::{Editor, EditorEvent};
 use gpui::{
-    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, uniform_list,
+    AnyElement, App, Context, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    Render, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    uniform_list,
 };
 use graph_client::WriteOutcome;
-use graph_client::api::{BranchStartRefusalOutput, BranchStartRefusalReason, CommitOutput};
+use graph_client::api::{BranchStartRefusalReason, CommitOutput, ErrorCode, ErrorOutput};
 use graph_store::{AccessAction, AccessScope, BranchStart, GraphSession, SessionEvent};
 use studio_actions::graph::{
     CreateBranch, CreateBranchAt, DeleteBranch, OpenBranch, OpenBranchHistory, ReviewBranch,
@@ -21,7 +24,7 @@ use studio_actions::graph::{
 use studio_ui::ds::Tipped;
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_ui::{ds, now_micros, relative_time, short_commit_id};
-use studio_workspace::{Workspace, WorkspaceEvent};
+use studio_workspace::{Attention, Workspace, WorkspaceEvent};
 use ui::prelude::*;
 use ui::right_click_menu;
 
@@ -57,6 +60,9 @@ pub struct BranchList {
     unread_due: bool,
     /// The list's scroll: it draws only the rows in view.
     scroll: UniformListScrollHandle,
+    /// The merges into [`TARGET`] its menu started, by graph session and branch, each until it
+    /// ends: one at a time for a branch.
+    merging: HashMap<(EntityId, String), Task<()>>,
     /// How many rows the list has built, for the test that it builds only those in view.
     #[cfg(test)]
     rows_drawn: usize,
@@ -82,6 +88,7 @@ impl BranchList {
             unread: Vec::new(),
             unread_due: false,
             scroll: UniformListScrollHandle::new(),
+            merging: HashMap::new(),
             #[cfg(test)]
             rows_drawn: 0,
             _workspace_subscription: None,
@@ -133,6 +140,20 @@ impl BranchList {
         self.reads.clear();
         self.unread.clear();
         cx.notify();
+    }
+
+    /// What the panel's button asks attention for: the shown graph has a branch besides
+    /// [`TARGET`], from the branch list the session reads and keeps current. The list notifies
+    /// when that list changes or another graph is shown, which asks this again, and at each
+    /// head it reads, so the count costs nothing however many branches there are.
+    pub fn attention(&self, cx: &App) -> Option<Attention> {
+        let others = self.session.as_ref()?.read(cx).branches_besides_main()?;
+        (others > 0).then(|| {
+            Attention::new(format!(
+                "{} besides {TARGET}",
+                studio_ui::plural(others, "branch", "branches")
+            ))
+        })
     }
 
     /// The branch list changed. A branch made, or deleted and made again, has another head, so
@@ -206,13 +227,76 @@ impl BranchList {
         }
     }
 
+    /// Whether a merge of `branch` the menu started is out.
+    fn merging(&self, branch: &str) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        self.merging
+            .contains_key(&(session.entity_id(), branch.to_owned()))
+    }
+
+    /// Merges `branch` into [`TARGET`] in the background, bound to the head the list last read
+    /// of it, if any ([`merge::merge_into`]). Once it ends, the heads it may have moved are read
+    /// again.
+    fn merge(&mut self, branch: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let key = (session.entity_id(), branch.clone());
+        if branch == TARGET || self.merging.contains_key(&key) {
+            return;
+        }
+        let expected = self.details.get(&branch).map(|detail| detail.head.clone());
+        let workspace = self.workspace.clone();
+        let task = cx.spawn({
+            let key = key.clone();
+            async move |this, cx| {
+                let ended = merge::merge_into(
+                    session.clone(),
+                    workspace,
+                    branch.clone(),
+                    TARGET.to_owned(),
+                    expected,
+                    cx,
+                )
+                .await;
+                this.update(cx, |this, cx| {
+                    this.merging.remove(&key);
+                    let again: &[&str] = match ended {
+                        merge::Ended::Moved => &[&branch],
+                        // It may have landed, and deleted the branch.
+                        merge::Ended::Unknown => {
+                            session.update(cx, |session, cx| session.reload_branches(cx));
+                            &[&branch, TARGET]
+                        }
+                        merge::Ended::Known | merge::Ended::Unread => &[],
+                    };
+                    for branch in again {
+                        session.update(cx, |session, cx| {
+                            session.head_commit(branch, true, cx).detach()
+                        });
+                        this.asked.remove(*branch);
+                        this.reads.remove(*branch);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        self.merging.insert(key, task);
+        cx.notify();
+    }
+
     fn render_branch(
         &self,
         index: usize,
         branch: String,
         current: bool,
         lit: bool,
+        list: WeakEntity<Self>,
     ) -> impl IntoElement + use<> {
+        let merging = self.merging(&branch);
         let detail = self.details.get(&branch).map(|d| {
             let actor = d.actor.clone().unwrap_or_else(|| "unknown actor".into());
             let now = now_micros();
@@ -247,7 +331,11 @@ impl BranchList {
                         .gap(px(studio_ui::ds::space::XS))
                         .children(when.map(studio_ui::ds::sidebar_count))
                         .map(|end| {
-                            if current {
+                            if merging {
+                                end.child(studio_ui::ds::spinner()).child(
+                                    studio_ui::ds::text::meta(format!("Merging into {TARGET}…")),
+                                )
+                            } else if current {
                                 end.child(studio_ui::ds::text::meta("current"))
                             } else {
                                 let session = session.clone();
@@ -291,24 +379,41 @@ impl BranchList {
             .menu(move |window, cx| {
                 let session = session.clone();
                 let workspace = workspace.clone();
+                let list = list.clone();
                 let name = branch.clone();
                 // What the credential may do with the branch is read as its menu opens (once,
                 // until a 403 or a new token); until the answer lands, Delete is offered and the
                 // server decides. A merge is judged with its target, which the review reads.
+                // A merge whose outcome nobody knows is settled by the review, which reads the
+                // target's history, never by merging again (constitution III).
                 let (delete_refused, merge_refused) = match &session {
                     Some(session) => session.update(cx, |session, cx| {
                         let own = AccessScope::branch(&name);
                         session.read_access(own.clone(), cx);
+                        let unsettled = session
+                            .newest_merge(&name, TARGET)
+                            .is_some_and(|entry| entry.merge_may_land());
                         (
                             session.refusal(AccessAction::BranchDelete, &own),
-                            session.refusal(
-                                AccessAction::BranchMerge,
-                                &AccessScope::branch_into(&name, TARGET),
-                            ),
+                            session
+                                .refusal(
+                                    AccessAction::BranchMerge,
+                                    &AccessScope::branch_into(&name, TARGET),
+                                )
+                                .or_else(|| {
+                                    unsettled.then(|| {
+                                        "The last merge's outcome is unknown; open the review \
+                                         to check it"
+                                            .to_owned()
+                                    })
+                                }),
                         )
                     }),
                     None => (None, None),
                 };
+                let merging = list
+                    .upgrade()
+                    .is_some_and(|list| list.read(cx).merging(&name));
                 ContextMenu::build(window, cx, move |menu, _, _| {
                     let switch = {
                         let session = session.clone();
@@ -330,8 +435,15 @@ impl BranchList {
                                 .ok();
                         }
                     };
-                    // A merge is made from the review, which holds it.
-                    let merge = review.clone();
+                    // At once, in the background: no review opens (spec 008).
+                    let merge = {
+                        let list = list.clone();
+                        let name = name.clone();
+                        move |_: &mut Window, cx: &mut App| {
+                            list.update(cx, |list, cx| list.merge(name.clone(), cx))
+                                .ok();
+                        }
+                    };
                     let delete = {
                         let workspace = workspace.clone();
                         let session = session.clone();
@@ -364,10 +476,11 @@ impl BranchList {
                         .item(
                             ContextMenuEntry::new(match &merge_refused {
                                 _ if is_target => format!("Merge into {TARGET} (this is {TARGET})"),
+                                _ if merging => format!("Merge into {TARGET} (merging now)"),
                                 Some(reason) => format!("Merge into {TARGET} ({})", aside(reason)),
-                                None => format!("Merge into {TARGET}…"),
+                                None => format!("Merge into {TARGET}"),
                             })
-                            .disabled(is_target || merge_refused.is_some())
+                            .disabled(is_target || merging || merge_refused.is_some())
                             .handler(merge),
                         )
                         .separator()
@@ -434,6 +547,7 @@ impl BranchList {
                 studio_actions::Thing::Branch(branch) => Some(branch),
                 _ => None,
             });
+        let list = cx.entity().downgrade();
         let rows = range
             .clone()
             .map(|index| match branches.get(index) {
@@ -443,6 +557,7 @@ impl BranchList {
                         branch.clone(),
                         *branch == current,
                         active.as_deref() == Some(branch.as_str()),
+                        list.clone(),
                     )
                     .into_any_element(),
                 None => Self::render_new_branch(current).into_any_element(),
@@ -657,15 +772,18 @@ impl CreateBranchModal {
                         this.session.update(cx, |s, cx| s.set_branch(name, cx));
                         cx.emit(DismissEvent);
                     }
-                    WriteOutcome::Refused(error) => match &error.body.branch_start_refusal {
-                        Some(refusal) => {
-                            this.refused_start =
-                                Some(start_refusal_notice(refusal, &error.body.error).into())
+                    WriteOutcome::Refused(error) => {
+                        let asked = match &this.start {
+                            Start::Commit { id, .. } => Some(id.as_str()),
+                            Start::Head(_) => None,
+                        };
+                        match start_refusal_notice(&error.body, asked) {
+                            Some(notice) => this.refused_start = Some(notice.into()),
+                            None => {
+                                this.error = Some(format!("Not created: {}", error.reason()).into())
+                            }
                         }
-                        None => {
-                            this.error = Some(format!("Not created: {}", error.reason()).into())
-                        }
-                    },
+                    }
                     WriteOutcome::NotSent { reason } => {
                         this.error = Some(format!("Not created: {reason}").into())
                     }
@@ -685,11 +803,25 @@ impl CreateBranchModal {
 }
 
 /// Why the server would not start a branch at a commit, in plain words, with what to do
-/// instead; nothing was created. A reason this build does not know reads as the server's own
-/// message, as any other refusal does.
-fn start_refusal_notice(refusal: &BranchStartRefusalOutput, message: &str) -> String {
+/// instead; nothing was created. `None` when the refusal is not of the start (a name taken, a
+/// policy), which reads as any other refusal. `asked` is the commit the dialog asked to start
+/// at: a cleanup's release of it is answered `snapshot_released` with no commit named
+/// (Omnigraph 0.18.0 and later; earlier servers answered `not_retained`). A reason this build
+/// does not know reads as the server's own message.
+fn start_refusal_notice(error: &ErrorOutput, asked: Option<&str>) -> Option<String> {
+    let Some(refusal) = &error.branch_start_refusal else {
+        return match (error.code, asked) {
+            (Some(ErrorCode::SnapshotReleased), Some(commit)) => Some(format!(
+                "Not created: cleanup no longer keeps the graph as it was at {}. Start the \
+                 branch at a newer commit.",
+                short_commit_id(commit)
+            )),
+            _ => None,
+        };
+    };
+    let message = &error.error;
     let commit = short_commit_id(&refusal.graph_commit_id);
-    match refusal.reason {
+    Some(match refusal.reason {
         BranchStartRefusalReason::NotRetained => format!(
             "Not created: cleanup no longer keeps {} as it was at {commit}. Start the branch at \
              a newer commit.",
@@ -719,7 +851,7 @@ fn start_refusal_notice(refusal: &BranchStartRefusalOutput, message: &str) -> St
         BranchStartRefusalReason::Unknown | BranchStartRefusalReason::Other => {
             format!("Not created: {message}")
         }
-    }
+    })
 }
 
 impl Render for CreateBranchModal {
@@ -1045,7 +1177,7 @@ impl Render for DeleteBranchModal {
 
 /// Registers the branch actions on a workspace.
 pub fn register(workspace: &mut Workspace) {
-    // A merge is made from the review, which holds it.
+    // The review is where a branch is read before it merges, or merged in part (spec 008).
     workspace.register_action(|workspace, _: &ReviewBranch, window, cx| {
         let Some(session) = workspace.session() else {
             return;
@@ -1156,6 +1288,79 @@ mod tests {
             .collect();
         heads.sort();
         heads
+    }
+
+    /// The Branches button in the status bar carries a dot while the shown graph has a branch
+    /// besides main, from the branch list the session reads anyway: none with main alone, one
+    /// once a branch is made, and none again once it is gone. Its tooltip counts them.
+    #[gpui::test]
+    async fn the_branches_button_marks_a_branch_besides_main(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(studio_settings::StudioSettings::default());
+            crate::init(cx);
+        });
+        let listed = std::sync::Arc::new(std::sync::Mutex::new(vec!["main".to_owned()]));
+        let served = listed.clone();
+        let (session, asked) = fake_server(
+            move |path, _, _| {
+                if path.ends_with("/branches") {
+                    (200, json!({ "branches": *served.lock().unwrap() }))
+                } else {
+                    (404, json!({ "error": "not here" }))
+                }
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_session(session.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        // The button's id says whether it is lit; the dot is the same either way.
+        let dotted = |cx: &mut gpui::VisualTestContext| {
+            [
+                "panel-button-branches-0-indicator",
+                "panel-button-branches-1-indicator",
+            ]
+            .into_iter()
+            .any(|dot| cx.debug_bounds(dot).is_some())
+        };
+        let branch_lists = |asked: &std::sync::Mutex<Vec<String>>| {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.contains("/branches"))
+                .count()
+        };
+        let reads = branch_lists(&asked);
+        assert!(reads > 0, "the session read its branch list");
+        assert!(!dotted(cx), "main alone: no dot");
+
+        listed.lock().unwrap().push("feature".into());
+        session.update(cx, |session, cx| session.reload_branches(cx));
+        cx.run_until_parked();
+        assert!(dotted(cx), "a branch besides main");
+        // What its tooltip says under the title.
+        let held = session.clone();
+        let reason = workspace.update_in(cx, |_, window, cx| {
+            let list =
+                cx.new(|cx| BranchList::new(WeakEntity::new_invalid(), Some(held), window, cx));
+            list.read(cx).attention(cx).map(|a| a.reason)
+        });
+        assert_eq!(reason.as_deref(), Some("1 branch besides main"));
+        assert_eq!(
+            branch_lists(&asked),
+            reads + 1,
+            "the mark asked the server nothing of its own"
+        );
+
+        listed.lock().unwrap().retain(|branch| branch == TARGET);
+        session.update(cx, |session, cx| session.reload_branches(cx));
+        cx.run_until_parked();
+        assert!(!dotted(cx), "the branch is gone");
     }
 
     /// The sidebar's branches are a list that builds only the rows in view, however many
@@ -1493,7 +1698,9 @@ mod tests {
     /// dialog names who made the commit and when. Each refusal to start there says why in
     /// words, naming the type or the branch it is about, and nothing is sent again: not by
     /// itself, and not by Create, which stays off while the name changes. A reason this build
-    /// does not know reads as the server's message.
+    /// does not know reads as the server's message. A commit cleanup released is refused as
+    /// `not_retained` up to Omnigraph 0.17 and as `snapshot_released` from 0.18.0, which names
+    /// no commit; both say the same.
     #[gpui::test]
     async fn a_branch_at_a_commit_says_why_it_was_refused_and_is_not_sent_again(
         cx: &mut gpui::TestAppContext,
@@ -1512,6 +1719,7 @@ mod tests {
             ("c6", "unattached_snapshot", json!({}), 409),
             ("c7", "unknown", json!({}), 409),
             ("c8", "a_later_reason", json!({}), 409),
+            ("ca", "snapshot_released", json!({}), 410),
         ];
         let notices = [
             "Not created: cleanup no longer keeps Person as it was at c1. Start the branch at a \
@@ -1527,6 +1735,8 @@ mod tests {
             "Not created: c6 is an unattached snapshot, which never joins a branch's history.",
             "Not created: cannot start a branch at commit 'c7'",
             "Not created: cannot start a branch at commit 'c8'",
+            "Not created: cleanup no longer keeps the graph as it was at ca. Start the branch at \
+             a newer commit.",
         ];
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let creates = sent.clone();
@@ -1549,6 +1759,11 @@ mod tests {
                 creates.lock().unwrap().push(asked.clone());
                 let at = asked["from_commit"].as_str().unwrap_or_default().to_owned();
                 match served.iter().find(|(commit, ..)| *commit == at) {
+                    // A 0.18.0 server: the code alone, no refusal detail.
+                    Some((_, "snapshot_released", _, status)) => (
+                        *status,
+                        json!({ "error": "a completed cleanup release excludes the snapshot", "code": "snapshot_released", "disposition": { "action": "fix", "effects": "none" } }),
+                    ),
                     Some((commit, reason, detail, status)) => {
                         let mut refusal = json!({ "reason": reason, "graph_commit_id": commit });
                         for (key, value) in detail.as_object().unwrap() {

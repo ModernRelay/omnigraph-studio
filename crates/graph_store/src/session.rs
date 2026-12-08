@@ -16,8 +16,8 @@ use gq_language::input::same_value;
 use gq_language::{BuiltQuery, NodeType, RelationshipGroup, SchemaModel, builder};
 use graph_client::api::{
     AccessAction, BranchCreateOutput, BranchCreateRequest, BranchDeleteOutput, BranchDetailOutput,
-    BranchListOutput, BranchMergeOutput, BranchMergeRequest, ChangeFeedOutput, ChangeOutput,
-    ChangeRequest, CommitKind, CommitOutput, DiffOutput, EntityKind, ErrorCode,
+    BranchListOutput, BranchMergeOutcome, BranchMergeOutput, BranchMergeRequest, ChangeFeedOutput,
+    ChangeOutput, ChangeRequest, CommitKind, CommitOutput, DiffOutput, EntityKind, ErrorCode,
     InvokeStoredQueryRequest, MergeBaseOutput, QueryCatalogEntry, QueryRequest, ReadOutput,
     ReadTargetOutput,
 };
@@ -167,7 +167,7 @@ pub struct OutcomeEntry {
     /// What the write did, in words, for display alone: no logic reads a fact out of it.
     pub description: String,
     pub outcome: OutcomeKind,
-    /// What a committed write's toast offers instead of opening the commit.
+    /// What the write's toast offers: once it commits, instead of opening the commit.
     pub follow_up: Option<FollowUp>,
     /// A merge Studio sent ([`GraphSession::merge`]): its source, the heads it was sent over and
     /// what the target's history showed of it since. Its target is [`Self::branch`] and how it
@@ -238,11 +238,13 @@ impl Wrote {
     }
 }
 
-/// A follow-up a write's outcome offers once it commits (spec 002, toasts).
+/// A follow-up a write's outcome offers in its toast (spec 002, toasts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowUp {
     /// The commit only removed rows, and Studio can put them back (spec 004).
     UndoDelete,
+    /// A merge was refused for its conflicts: the review of its source shows them (spec 008).
+    ReviewConflicts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4931,29 +4933,43 @@ impl GraphSession {
             |output: &BranchMergeOutput| output.commit.as_ref(),
             move |_, outcome, _| {
                 let (source, target) = (logged_source, logged_target);
-                let merged = format!("Merge {source} into {target}");
-                let description = match outcome {
-                    WriteOutcome::Committed(BranchMergeOutput {
-                        branch_deleted: Some(false),
-                        branch_delete_error_details,
-                        ..
-                    }) => match branch_delete_error_details {
-                        Some(details) => {
-                            format!("{merged}; {source} was not deleted: {}", details.error)
-                        }
-                        None => format!("{merged}; {source} was not deleted"),
-                    },
-                    WriteOutcome::Committed(BranchMergeOutput {
-                        branch_deleted: None,
-                        ..
-                    }) if delete_branch => {
-                        format!("{merged}; the server did not say whether {source} was deleted")
+                // What landed says what it did; what did not says what was asked.
+                let asked = match delete_branch {
+                    true => format!("Merge {source} into {target} and delete {source}"),
+                    false => format!("Merge {source} into {target}"),
+                };
+                let conflicts = match outcome {
+                    WriteOutcome::Refused(error) => {
+                        error.body.merge_conflicts.as_ref().map_or(0, Vec::len)
                     }
-                    // As it was asked for: done, refused or unknown.
-                    _ if delete_branch => format!("{merged} and delete {source}"),
-                    _ => merged,
+                    _ => 0,
+                };
+                let description = match outcome {
+                    WriteOutcome::Committed(output) => {
+                        let done = match output.outcome {
+                            BranchMergeOutcome::AlreadyUpToDate => {
+                                format!("{target} already had everything on {source}")
+                            }
+                            _ => format!("Merged {source} into {target}"),
+                        };
+                        match (output.branch_deleted, &output.branch_delete_error_details) {
+                            (Some(true), _) => format!("{done}; deleted {source}"),
+                            (Some(false), Some(details)) => {
+                                format!("{done}; {source} was not deleted: {}", details.error)
+                            }
+                            (Some(false), None) => format!("{done}; {source} was not deleted"),
+                            (None, _) if delete_branch => format!(
+                                "{done}; the server did not say whether {source} was deleted"
+                            ),
+                            (None, _) => done,
+                        }
+                    }
+                    _ if conflicts == 1 => format!("{asked} (1 conflict)"),
+                    _ if conflicts > 1 => format!("{asked} ({conflicts} conflicts)"),
+                    _ => asked,
                 };
                 WriteLog {
+                    follow_up: (conflicts > 0).then_some(FollowUp::ReviewConflicts),
                     merge: Some(MergeEntry {
                         source,
                         sent,
@@ -5095,6 +5111,21 @@ fn parent_of<T>(
 fn branch_order(mut branches: Vec<String>) -> Vec<String> {
     branches.sort_by(|a, b| (a != "main").cmp(&(b != "main")).then(a.cmp(b)));
     branches
+}
+
+/// How many of `listed`, in [`branch_order`], are not `main`: since `main` comes first when it
+/// is there, without reading the list, however long it is.
+fn besides_main(listed: &[String]) -> usize {
+    listed.len() - usize::from(listed.first().is_some_and(|branch| branch == "main"))
+}
+
+impl GraphSession {
+    /// How many branches the graph has besides `main`, from the branch list held (`None`
+    /// until one is), in constant time: a view may ask at every notify, on a graph of
+    /// thousands of branches.
+    pub fn branches_besides_main(&self) -> Option<usize> {
+        self.branches.loaded().map(|listed| besides_main(listed))
+    }
 }
 
 /// Opens a session on a graph a window shows.
@@ -5444,6 +5475,24 @@ mod tests {
     use super::*;
     use crate::connection::{ConnectionState, ServerEntry, ServerSource};
     use crate::token::{NoToken, Token, TokenSource};
+
+    /// The branches besides `main` are counted from the ordered list's length and its first
+    /// name: with `main` listed anywhere, without it, alone, and with none.
+    #[test]
+    fn branches_besides_main_are_counted_from_the_ordered_list() {
+        let count = |names: &[&str]| {
+            let listed = branch_order(names.iter().map(|name| (*name).to_owned()).collect());
+            let scanned = listed.iter().filter(|branch| *branch != "main").count();
+            assert_eq!(besides_main(&listed), scanned, "{names:?}");
+            scanned
+        };
+        assert_eq!(count(&["main"]), 0);
+        assert_eq!(count(&[]), 0);
+        assert_eq!(count(&["feature", "main", "alpha"]), 2);
+        assert_eq!(count(&["alpha", "zeta", "main"]), 2, "main listed last");
+        assert_eq!(count(&["feature", "spike"]), 2, "a graph without main");
+        assert_eq!(count(&["Main", "mainline"]), 2, "names only like main");
+    }
 
     /// A write never sent is logged as refused, with why and that nothing was sent: nothing
     /// was written.
@@ -5928,7 +5977,8 @@ mod tests {
             merge(cx),
             (
                 "main".to_owned(),
-                "Merge feature into main; feature was not deleted: feature is protected".to_owned(),
+                "Merged feature into main; feature was not deleted: feature is protected"
+                    .to_owned(),
                 "feature".to_owned()
             )
         );
@@ -5936,7 +5986,7 @@ mod tests {
             merge(cx),
             (
                 "main".to_owned(),
-                "Merge feature into main and delete feature".to_owned(),
+                "Merged feature into main; deleted feature".to_owned(),
                 "main".to_owned()
             )
         );

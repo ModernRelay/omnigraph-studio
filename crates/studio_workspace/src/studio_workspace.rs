@@ -60,7 +60,7 @@ pub use item::{
     register_node_inspector,
 };
 use pane::{Member, Pane, PaneId, Place, SplitAxis, SplitDirection, Step, Tab};
-pub use panels::PanelPosition;
+pub use panels::{Attention, PanelPosition};
 use panels::{Dock, PanelEntry};
 pub use persistence::workspace_file;
 pub use persistence::{
@@ -474,6 +474,9 @@ pub struct Workspace {
     /// Each open graph's session, shown or parked: a write's outcome is toasted whichever
     /// graph is shown when it lands.
     _graph_subscriptions: HashMap<EntityId, Subscription>,
+    /// What each panel that asks for attention derives it from, by panel id
+    /// ([`Self::set_panel_attention`]).
+    _attention_sources: HashMap<SharedString, Subscription>,
     /// How many of each open graph's outcomes ([`GraphSession::outcomes_logged`]) have been
     /// toasted or passed over.
     outcomes_toasted: HashMap<EntityId, u64>,
@@ -795,6 +798,7 @@ impl Workspace {
             _activation_subscription: activation_subscription,
             _registry_subscription: registry_subscription,
             _graph_subscriptions: HashMap::new(),
+            _attention_sources: HashMap::new(),
             outcomes_toasted: HashMap::new(),
             _item_subscriptions: Vec::new(),
         };
@@ -1616,7 +1620,20 @@ impl Workspace {
             ),
             OutcomeKind::Refused { .. } => {
                 let graph = Some(written_to.graph_at());
-                return self.push_toast(ToastKind::Error, text.into(), None, graph, cx);
+                // A merge refused for its conflicts opens its source's review, which lists them.
+                let follow_up = match (&latest.follow_up, &latest.merge) {
+                    (Some(graph_store::FollowUp::ReviewConflicts), Some(merge)) => Some(FollowUp {
+                        label: "Review conflicts".into(),
+                        action: Box::new(studio_actions::graph::OpenBranch {
+                            branch: merge.source.clone(),
+                            preview: false,
+                        }),
+                        on: Some(written_to),
+                        undoes: false,
+                    }),
+                    _ => None,
+                };
+                return self.push_toast(ToastKind::Error, text.into(), follow_up, graph, cx);
             }
         };
         let undoes = matches!(latest.outcome, OutcomeKind::Committed { .. })
@@ -2370,6 +2387,7 @@ impl Workspace {
             view,
             actions: None,
             focus: None,
+            attention: None,
         });
         // The view it replaced goes with its host.
         self.drop_stale_hosts();
@@ -2519,6 +2537,42 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// What the panel asks attention for, derived from `source` by `attention` whenever
+    /// `source` notifies: its status-bar button carries a dot while it is `Some`, and its
+    /// tooltip gives the reason. The window is drawn again only when the answer changes, so a
+    /// source that notifies often costs a call of `attention`, not a frame.
+    pub fn set_panel_attention<T: 'static>(
+        &mut self,
+        id: &str,
+        source: &Entity<T>,
+        attention: impl Fn(&T, &App) -> Option<Attention> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let id = SharedString::from(id.to_owned());
+        let first = attention(source.read(cx), cx);
+        self.show_attention(&id, first, cx);
+        let shown = id.clone();
+        let subscription = cx.observe(source, move |this, source, cx| {
+            let now = attention(source.read(cx), cx);
+            this.show_attention(&shown, now, cx);
+        });
+        self._attention_sources.insert(id, subscription);
+    }
+
+    /// Sets a panel's attention, drawing the window again when it changed.
+    fn show_attention(&mut self, id: &str, attention: Option<Attention>, cx: &mut Context<Self>) {
+        for dock in [&mut self.left, &mut self.right, &mut self.bottom] {
+            if let Some(index) = dock.position_of(id) {
+                let held = &mut dock.panels[index].attention;
+                if *held != attention {
+                    *held = attention;
+                    cx.notify();
+                }
+                return;
+            }
+        }
     }
 
     /// Shows a panel, as [`Self::activate_panel`], and gives it the keyboard when it takes it:
@@ -2715,6 +2769,7 @@ impl Workspace {
             view,
             actions: None,
             focus: None,
+            attention: None,
         });
         // The view it replaced goes with its host.
         self.drop_stale_hosts();
@@ -3159,6 +3214,36 @@ impl Workspace {
             .collect()
     }
 
+    /// Each toast shown, oldest first, with its follow-up's label: for the tests of crates that
+    /// show toasts.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn toasts_with_follow_ups(&self) -> Vec<(SharedString, Option<SharedString>)> {
+        self.toasts
+            .iter()
+            .map(|toast| {
+                let label = toast
+                    .action
+                    .as_ref()
+                    .map(|follow_up| follow_up.label.clone());
+                (toast.message.clone(), label)
+            })
+            .collect()
+    }
+
+    /// Runs the follow-up of the toast whose text contains `text`, as its button does: for the
+    /// tests of crates that show toasts.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_toast_follow_up(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .toasts
+            .iter()
+            .find(|toast| toast.message.contains(text))
+            .map(|toast| toast.id)
+        {
+            self.run_follow_up(id, window, cx);
+        }
+    }
+
     // ---- actions ----
 
     /// Registers a handler for an action anywhere in the window. Feature crates call this from
@@ -3569,12 +3654,12 @@ impl Workspace {
             PanelPosition::Right => &self.right,
             PanelPosition::Bottom => &self.bottom,
         };
-        let hide_label = match position {
-            PanelPosition::Left => "Hide sidebar",
-            PanelPosition::Right => "Hide inspector",
-            PanelPosition::Bottom => "Hide bottom panel",
-        };
         let workspace = cx.entity().downgrade();
+        // A panel asking for attention carries a dot in the accent, as a drafts bar's beside
+        // "2 changes not saved" does: something waits for the person. Zed's error red and
+        // warning amber say something went wrong, and a tab's amber dot is its unsaved work. Its
+        // ring is the bar's fill, where the bar has one.
+        let ring = (!studio_ui::ds::is_glass(cx)).then(|| studio_ui::ds::surface::status_bar(cx));
         h_flex()
             .gap(px(studio_ui::ds::space::XS))
             .children(dock.panels.iter().enumerate().map(|(index, panel)| {
@@ -3582,6 +3667,16 @@ impl Workspace {
                 let id = panel.id.clone();
                 let title = panel.title.clone();
                 let icon = panel.icon;
+                let reason = panel
+                    .attention
+                    .as_ref()
+                    .map(|attention| attention.reason.clone());
+                // What a screen reader names it: what pressing it does, as its tooltip's title.
+                let name: SharedString = if lit {
+                    hide_label(position).into()
+                } else {
+                    panel.title.clone()
+                };
                 let tooltip_id = id.clone();
                 let workspace = workspace.clone();
                 let this = cx.entity().downgrade();
@@ -3604,27 +3699,33 @@ impl Workspace {
                         let tooltip_id = tooltip_id.clone();
                         let id = button_id.clone();
                         let this = this.clone();
+                        let follow = this.clone();
                         IconButton::new(
                             SharedString::from(format!("panel-button-{id}-{}", lit as u8)),
                             icon,
                         )
                         .toggle_state(lit)
+                        .aria_label(name)
+                        .when_some(reason, |button, reason| {
+                            button.indicator(Color::Accent, reason)
+                        })
+                        .indicator_border_color(ring)
                         .when(!menu_open, |button| {
                             button.tip_fn(move |_, cx| {
-                                if lit {
-                                    studio_ui::ds::tooltip_for_action_view(
-                                        hide_label,
-                                        toggle_action(position).as_ref(),
-                                        cx,
-                                    )
-                                } else {
-                                    studio_ui::ds::tooltip_for_action_view(
-                                        title.clone(),
-                                        &studio_actions::workspace::ActivatePanel {
-                                            id: tooltip_id.to_string(),
+                                // It says what the workspace holds now: a dot that goes or a
+                                // count that changes while it shows changes it too.
+                                match follow.upgrade() {
+                                    Some(workspace) => studio_ui::ds::tooltip_following(
+                                        &workspace,
+                                        {
+                                            let (id, title) = (tooltip_id.clone(), title.clone());
+                                            move |workspace, _| {
+                                                workspace.panel_button_tip(&id, &title, lit)
+                                            }
                                         },
                                         cx,
-                                    )
+                                    ),
+                                    None => studio_ui::ds::tooltip_view(title.clone(), cx),
                                 }
                             })
                         })
@@ -3663,6 +3764,36 @@ impl Workspace {
                         })
                     })
             }))
+    }
+
+    /// What a panel's status-bar button says in its tooltip: what pressing it does, with its
+    /// key, and while its panel asks for attention, why its dot is there.
+    fn panel_button_tip(
+        &self,
+        id: &str,
+        title: &SharedString,
+        lit: bool,
+    ) -> studio_ui::ds::TipContent {
+        let position = self.dock_of(id).unwrap_or(PanelPosition::Left);
+        let tip = if lit {
+            studio_ui::ds::tooltip_for_action(
+                hide_label(position),
+                toggle_action(position).as_ref(),
+            )
+        } else {
+            studio_ui::ds::tooltip_for_action(
+                title.clone(),
+                &studio_actions::workspace::ActivatePanel { id: id.to_owned() },
+            )
+        };
+        let reason = [&self.left, &self.right, &self.bottom]
+            .into_iter()
+            .find_map(|dock| dock.panels.iter().find(|panel| panel.id.as_ref() == id))
+            .and_then(|panel| panel.attention.as_ref());
+        match reason {
+            Some(attention) => tip.meta(attention.reason.clone()),
+            None => tip,
+        }
     }
 
     /// A panel's status-bar button: hides the dock when the panel is the one it shows, else
@@ -5568,7 +5699,7 @@ fn committed_follow_up(
                 what: entry.description.clone(),
             }),
         ),
-        None => (
+        Some(graph_store::FollowUp::ReviewConflicts) | None => (
             "View commit",
             Box::new(OpenCommit {
                 commit_id: commit.to_owned(),
@@ -5587,6 +5718,8 @@ fn toast_text(entry: &graph_store::OutcomeEntry) -> String {
                 entry.description
             )
         }
+        // A merge's words name the branch it landed on.
+        OutcomeKind::Committed { .. } if entry.merge.is_some() => entry.description.clone(),
         OutcomeKind::Committed { .. } => {
             format!("{} · committed to {}", entry.description, entry.branch)
         }
@@ -6121,6 +6254,15 @@ fn placed(id: &str, home: PanelPosition, cx: &App) -> PanelPosition {
 }
 
 /// The action that shows or hides a dock.
+/// What the lit panel button of a dock does, as its tooltip and a screen reader say it.
+fn hide_label(position: PanelPosition) -> &'static str {
+    match position {
+        PanelPosition::Left => "Hide sidebar",
+        PanelPosition::Right => "Hide inspector",
+        PanelPosition::Bottom => "Hide bottom panel",
+    }
+}
+
 fn toggle_action(position: PanelPosition) -> Box<dyn Action> {
     match position {
         PanelPosition::Left => Box::new(ToggleSidebar),
@@ -8353,6 +8495,121 @@ mod tests {
             workspace.press_panel_button(PanelPosition::Left, "types", window, cx);
             assert_eq!(left(workspace), (true, Some("types".into())));
         });
+    }
+
+    /// Any panel may ask for attention, from whatever entity its feature derives it from: its
+    /// button carries a dot while the answer is `Some`, lit or not, and loses it when the
+    /// answer goes back to `None`. A notify that leaves the answer as it was changes nothing.
+    #[gpui::test]
+    fn a_panel_asks_for_attention_from_its_source(cx: &mut gpui::TestAppContext) {
+        struct Waiting(usize);
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+        });
+        // A graph shown, for the status bar's panel buttons.
+        let session = idle_session("http://studio.test", "notes", cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        let source = workspace.update_in(cx, |workspace, _, cx| {
+            workspace.graph_order.push(session.entity_id());
+            workspace.subscribe_session(session.clone(), cx);
+            for id in ["types", "explore"] {
+                let view = cx.new(|_| Field);
+                workspace.add_panel(
+                    PanelPosition::Left,
+                    id,
+                    id,
+                    IconName::Table,
+                    view.into(),
+                    cx,
+                );
+            }
+            let source = cx.new(|_| Waiting(0));
+            workspace.set_panel_attention(
+                "explore",
+                &source,
+                |waiting, _| {
+                    (waiting.0 > 0).then(|| Attention::new(format!("{} waiting", waiting.0)))
+                },
+                cx,
+            );
+            source
+        });
+        let set = |count: usize, cx: &mut gpui::VisualTestContext| {
+            source.update(cx, |waiting, cx| {
+                waiting.0 = count;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let attention = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .left
+                    .panels
+                    .iter()
+                    .map(|panel| panel.attention.clone().map(|a| a.reason))
+                    .collect::<Vec<_>>()
+            })
+        };
+        cx.run_until_parked();
+        assert_eq!(attention(cx), [None, None], "nothing waiting");
+        assert!(
+            cx.debug_bounds("panel-button-explore-0-indicator")
+                .is_none()
+        );
+
+        set(2, cx);
+        assert_eq!(attention(cx), [None, Some("2 waiting".into())]);
+        assert!(
+            cx.debug_bounds("panel-button-explore-0-indicator")
+                .is_some(),
+            "the dot on its button"
+        );
+        assert!(
+            cx.debug_bounds("panel-button-types-1-indicator").is_none(),
+            "and on no other"
+        );
+        // Lit, it keeps its dot.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.press_panel_button(PanelPosition::Left, "explore", window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("panel-button-explore-1-indicator")
+                .is_some()
+        );
+        // Moved to another dock, it keeps it there.
+        workspace.update_in(cx, |workspace, _, cx| {
+            workspace.move_panel("explore", PanelPosition::Bottom, cx);
+            workspace.move_panel("explore", PanelPosition::Left, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(attention(cx), [None, Some("2 waiting".into())]);
+
+        // Its tooltip, open while the count changes and the dot goes, says so as it does.
+        let dot = cx
+            .debug_bounds("panel-button-explore-1-indicator")
+            .expect("the dot");
+        cx.simulate_mouse_move(dot.center(), None, gpui::Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("tooltip-meta").is_some(),
+            "the reason, shown"
+        );
+
+        set(0, cx);
+        assert_eq!(attention(cx), [None, None], "nothing waiting again");
+        assert!(
+            cx.debug_bounds("panel-button-explore-1-indicator")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("tooltip-meta").is_none(),
+            "the open tooltip no longer gives a reason"
+        );
     }
 
     /// Hiding a dock, or zooming a pane over it, gives the keyboard back to the tab from

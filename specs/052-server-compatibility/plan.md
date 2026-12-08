@@ -44,7 +44,7 @@ release's `omnigraph` and `omnigraph-server`, downloaded and checked by
 The agent panel's gateway test (`a_live_cli_reaches_the_gateway_with_what_its_home_holds`) runs
 with each release's CLI.
 
-Rows: v0.14.0 (the floor), v0.15.0, v0.16.0, v0.17.0, v0.17.1. The managed cluster pins
+Rows: v0.14.0 (the floor), v0.15.0, v0.16.0, v0.17.0, v0.17.1, v0.18.0. The managed cluster pins
 0.17.1 (`conformance/upstream.yaml` of the control plane, a private repository): the
 `MANAGED_PIN` variable records it, and the `newest` job warns when it, or the newest published
 release, has no row.
@@ -58,7 +58,7 @@ The job reports. To gate:
 
 1. Two weeks of nightly runs where every row is green or red only for a reason recorded here.
 2. Then drop `continue-on-error` from the `release` job and make `release (v0.14.0)` …
-   `release (v0.17.1)` required checks. Keep `newest` reporting.
+   `release (v0.18.0)` required checks. Keep `newest` reporting.
 3. An edge row (`omnigraph` edge channel), non-blocking with an issue on first red, is stage 2.
 
 ### Not covered
@@ -76,3 +76,12 @@ The job reports. To gate:
   CLI here speaks this graph's HTTP API (0.14) and reads Omnigraph's version-1 operator
   configuration"), though `docs/development.md` and the dev-server script say "0.14.0 or later".
   The agent panel's CLI floor is 0.15.0; recorded here, and stated in the docs by piece 4.
+- 2026-12-05: v0.18.0 row added (storage format 20). `live_compat` passes locally against all six
+  rows, v0.14.0 to v0.18.0. The OpenAPI diff 0.17.1 → 0.18.0 touched three things Studio reads:
+  `BranchDetailOutput` requires `writer_epoch` and `held` (declared, optional, not read);
+  `ErrorCode` adds `snapshot_released` (410) and `staged_object_expired` (409); and a branch
+  started at a commit cleanup released is answered `snapshot_released` with no
+  `branch_start_refusal`, where 0.17.1 and earlier answered `not_retained` with one. The
+  create-branch dialog says the same for both. `not_retained` and its `type_name` stay declared
+  for the servers that send them, and the contract test now admits a field or value the floor's
+  document names as well as the pinned one's.
