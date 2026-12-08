@@ -104,23 +104,28 @@ and the only way to keep a change out is Revert, a write sent at once, one chang
   - a relationship added, removed or changed: the relationship, whole;
   - a node or relationship a merge would stop on (a **conflict**): the entity, whole, since the
     merge compares whole rows and a row decided in part still conflicts.
-- A **decision** is Reject (it does not land) or Accept (looked at; it lands). A leaf with
-  neither is **unseen**, and lands too.
-- The **draft** is every decision made, kept in the review. Nothing is written while deciding.
+- A **decision** is Reject: the leaf does not land. A leaf not rejected lands.
+- A leaf is **looked at** once the record has shown its entity (opened by a click, J, K or N,
+  or the entity the review opens on), or the person marked it so; a rejected leaf counts as
+  looked at while the rejection stands. Any other is **unseen**. Looking writes nothing and
+  constrains nothing; it is what "N of M looked at" counts, what N skips, and what the
+  summary's unseen clause says (since 2026-12-08, round 4; before, Accept marked it).
+- The **draft** is every rejection and every look, kept in the review by leaf key. Nothing is
+  written while deciding.
 
 ### The rule: an undecided change is merged
 
 Since 2026-12-07 (the person who uses the review asked to merge without accepting or rejecting
 anything first): review is finding the exceptions. Reject what should not land; everything
-untouched goes in. Accept stays as a "looked at" mark: it fills the outline's mark and the
-progress bar ("9 of 21 looked at") and Next unseen skips it, but it never gates the merge.
+untouched goes in. Looking at a change fills the progress bar ("9 of 21 looked at") and Next
+unseen skips it, but it never gates the merge.
 Each leaf's **fate** (`Draft::fates`) is worked out from the draft and the conflicts shown:
 
 - a leaf the person rejected is undone;
 - a leaf of a change a merge would stop on is undone, so the target keeps its version, unless
   the person rejected it (step 2 adds keeping the branch's);
 - a leaf that needs an undone leaf (Partial acceptance, below) is undone with it;
-- every other leaf lands, seen when accepted.
+- every other leaf lands, seen when looked at.
 
 The footer, the summary and the undo all read the fates, so what the label says is what runs.
 The merge stays bound to the head the review was read at: a commit another writer adds during
@@ -140,64 +145,81 @@ rows into one line, "updatedAt changed with the edit", which opens them.
 ### The tab
 
 ```
- Review · History                                        [⎇ Since the fork ▾] [✦ Summarize]
+ Review · History                                [⎇ Since the fork ▾] [✦ Summarize] [⋯]
  ops/update-action-items → main
- 3 commits by act-agent · main at FNAMHAFS
+ 9 changes · 3 commits by act-agent · main at FNAMHAFS
 ┌──────────────────────────────┬─────────────────────────────────────────────────────────────┐
-│ [Filter changes            ] │ ▣ Task · Changed on this branch                [✕ Reject X] │
-│ ⑂ Whole branch       9   ◐   │ Collect Maya's NY IT-2104 …                    [✓ Accept A] │
-│ ▣ Task       ~2      ⚠   ✓✕  │ task-collect-maya-ny-it-2104-20261119                [Edit] │
-│   ! Send Fynn the merch …  ⚠ │ PROPERTIES                                                  │
-│   ~ Collect Maya's NY …    ✓ │ ● status     next → done                               ✓ ✕ │
-│ ▣ Artifact   +1          ○   │ ● brief      − Collect New York Form IT-2104 (Employee…     │
-│   + Maya Central verif…    ○ │              + Collect New York Form IT-2104 from Maya…     │
-│ ▣ Person     ~1          ✕   │   priority   high                                           │
-│   ~ Maya Okafor            ✕ │   due_on     2026-12-15                                     │
-│                              │   ▸ updatedAt changed with the edit                         │
+│ [Filter changes            ] │ ▣ Task · Changed on this branch               [✕ Reject X]  │
+│ ⌄ ▣ Task              2 · +1 │ Collect Maya's NY IT-2104 …                          [Edit] │
+│     Send Fynn the merch …  ⚠ │ task-collect-maya-ny-it-2104-20261119                       │
+│     Collect Maya's NY …    ✕ │ PROPERTIES                                                  │
+│   + Ask Lena for the W-9     │ ● status     next → done                                 ✕ │
+│ ⌄ ▣ Artifact             +1  │ ● brief      − Collect New York Form IT-2104 (Employee…     │
+│     Maya Central verif…      │              + Collect New York Form IT-2104 from Maya…     │
+│ › ▣ Person                1  │   priority   high                                           │
 │                              │ RELATIONSHIPS                                               │
-│                              │ ● from       → Maya Central verification   Artifact  new ✓ ✕│
-│                              │   about      → Maya Okafor                 Person           │
+│                              │ ● from       → Maya Central verification   Artifact  new    │
 ├──────────────────────────────┴─────────────────────────────────────────────────────────────┤
 │ ▬▬▬░░░  5 of 9 looked at  [Next unseen N]   ☑ Delete the branch after merging  [Merge 7 · undo 2 rejected  ⌘↵] │
 └────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Header**: the view strip, then at its end the scope chip and Summarize (spec 019); the
-  heading "branch → target"; one meta line, who made it ("3 commits by act-agent") and the fork
-  ("main at FNAMHAFS"). The summary line by type, the search pill and the Feed | Split switch
-  leave the header: the outline's type rows say the counts, and the filter is the outline's.
-  Notices (partial read, capped commits, newer data, the head the undo moved, the merge's
-  outcome) stay as `ds::callout` strips under it (spec 008).
-- **Outline** (left, 300 pt, a virtualized list of 28 pt rows): the filter field ("Filter
+A row shows only its exceptions (round 4, 2026-12-08): a change untouched is merged, so it looks
+plain. A name in the unread weight is not looked at yet (Ask Lena, Maya Central); struck through
+and muted with a red cross is rejected (Collect Maya's NY); ⚠ is a conflict. Reject (✕) shows only
+on the row hovered or selected. Each fact is said once: the totals in the header, a type's count
+on its row, a kind's glyph only where its type mixes kinds.
+
+- **Header**: the view strip, then at its end the scope chip, Summarize (spec 019) and **⋯**,
+  the menu of what is done to every change at once: Reject all (⌥X; again, "Take back every
+  rejection") and Mark all looked at (⌥A). The heading "branch → target"; one meta line, the
+  totals and who made them ("9 changes · 3 commits by act-agent") and the fork ("main at
+  FNAMHAFS"). Notices (partial read, capped commits, newer data, the head the undo moved, the
+  merge's outcome) stay as `ds::callout` strips under it (spec 008).
+- **Outline** (left, 300 pt, a virtualized tree of 28 pt rows): the filter field ("Filter
   changes"; spec 008's search, which matches ids, types and values), then
-  - **Whole branch**: its leaf count and mark;
   - one row per **type** the branch changed, nodes then relationships whose type the schema
-    lacks: its swatch, its name, its counts ("+1 ~2 −1") and mark; a click folds its entities
-    away and back; a type of more than 50 entities starts folded when the branch has other types
-    (spec 033's `FOLD_PAST`);
-  - under it, one row per **entity**: its kind mark (+ ~ −, ! for a conflict, · for a node
-    standing only for its relationships), its name, and its mark. Spec 008's "existing first,
-    then new" order holds inside each type; the sections themselves go, since the type rows
-    carry the counts.
-  - **Marks**, at each row's end, from the fates: looked at and landing (check, Created
-    colour), undone (cross, Deleted colour), mixed (a dash, muted), unseen and landing (a hollow
-    ring, muted), and a conflict mark (Conflict colour) while a conflict under the row keeps the
-    target's version. The word is the mark's tooltip, so it never rests on colour alone. On hover
-    or selection, Accept and Reject show beside the mark with their keys in their tooltips; a
-    click on one decides and does not fold the type row it is on.
+    lacks: the fold chevron at the left edge, the type's badge, its name, and its count at the
+    right edge (`OutlineType::count_text`): "4" when every entity is changed, "+3" or "−2" when
+    every one is added or removed, and the total with its additions and removals when it mixes
+    kinds, "4 · +1 −1". A click folds its entities away and back; a type of more than 50
+    entities starts folded when the branch has other types (spec 033's `FOLD_PAST`). Folded, it
+    shows the marks of what it hides: ⚠ for a conflict, a red cross or dash for rejections. Its
+    context menu: Reject every *Type* (⇧X; again, take it back), Mark every *Type* looked at (⇧A),
+    Fold or Unfold.
+  - under it, one row per **entity**: its name only, by default. A kind's glyph (+ in the added
+    colour, − in the removed colour) before it only under a type that mixes kinds, and none for
+    a changed entity. The name is in the unread weight (`ds::text::weight::UNREAD`) until the
+    entity is looked at; struck through and muted while all of it is undone (rejected, or
+    following a rejection it needs). At the row's end, ⚠ while a conflict keeps the target's
+    version, then the reject control (`outline::Control`): Reject, shown only while the row is
+    hovered or selected; a red cross that stays while the row is rejected, whose click takes the
+    rejection back; a red dash while it is partly rejected, whose click rejects the rest; a red
+    cross that does nothing on a row undone only for a change it needs. Its context menu: Reject
+    or Take the rejection back (X), and Mark as not looked at (U) or Mark as looked at. Spec
+    008's "existing first, then new" order holds inside each type.
+  - There is no row for the whole branch: its totals are the header's, its decisions the ⋯
+    menu's and ⌥X and ⌥A.
+  - **Accessibility**: each row is a tree item with its name as its label and its exceptions in
+    words as its description (`outline::mark_words`: its kind, "Rejected: undone on the branch
+    before the merge", "Undone with a change it needs", "Partly rejected…", "Conflicts with main:
+    main keeps its version", "Not looked at"); a type row says its count in words ("4 entities,
+    1 new, 1 removed") and whether it is expanded. Weight, colour and strike-through are never
+    the only carrier.
 - **Record** (right): the selected entity, whole:
   - its type's swatch and name, its kind in words ("Changed on this branch", "New on this
     branch", "Removed on this branch", "Conflicts with main"), its name as the heading and its id;
-    at the right Reject (X) and Accept (A), each toggled on when the entity is so decided, then
-    Edit (↵, spec 008) and Open (O, the node's page where the review reads it).
+    at the right Reject (X), "Rejected" and toggled on while it is, then Edit (↵, spec 008)
+    and Open (O, the node's page where the review reads it).
   - **Properties**: every property of the entity in schema order, in a framed table. An
     unchanged one reads its value, muted. A changed one has a dot of its kind before its name and
     reads before → after (`studio_ui::property_body`: one line when short, the lines and words
-    that changed for a long text, a list's gains and losses); each is a leaf with Accept and
-    Reject at its end on hover, and its decision's mark. An added node's values read as values
+    that changed for a long text, a list's gains and losses); each is a leaf with the same reject
+    control as an outline row at its end (on hover or while ] and [ select it; kept while
+    rejected), and ⚠ when its change conflicts. An added node's values read as values
     with a dot of the added colour, a removed node's muted with the removed colour's; the node is
-    the leaf, and a line under the table says what each verdict does ("Accept removes it; Reject
-    puts it back on the branch."). Bookkeeping rows fold into one line (above).
+    the leaf, and a line under the table says what Reject does ("Reject puts it back on the
+    branch before the merge."). Bookkeeping rows fold into one line (above).
   - **Relationships**: first the relationships the branch changed with this entity as an end,
     each a leaf ("works at → Lumen Labs  Company  new"), decided here or at the other end, the
     same leaf either way; then the unchanged ones, read at the reviewed head (a removed node's at
@@ -206,7 +228,8 @@ rows into one line, "updatedAt changed with the edit", which opens them.
     fails says so and the changed ones still show.
   - A conflict says what each side did in a line under its header: "Changed on main too since
     the fork. Reject keeps main's version." (`conflicts::conflict_wording`).
-- **Footer**: a bar of accepted and rejected leaves over all leaves, "5 of 9 looked at", and
+- **Footer**: a bar of the leaves looked at (muted) and rejected (red) over all leaves, "5 of 9
+  looked at", and
   when conflicts keep the target's version "· 2 conflicts keep main's version"; Next unseen (N)
   while a leaf is unseen; what the dry run says ("Merges cleanly into main"); "Delete the branch
   after merging" (spec 008) while a merge is what Finish does; and **one action**, ⌘↵, its label
@@ -251,9 +274,9 @@ rows into one line, "updatedAt changed with the edit", which opens them.
   yet confirmed closes when the review is read again, the credential changes, another writer's
   head is seen, or a decision is made; ↵ runs only the summary of the review shown.
 
-### What Accept and Reject write
+### What Reject writes
 
-- **Accept** writes nothing: an accepted change is on the branch and the merge takes it, as it
+- **Looking** writes nothing: a change looked at is on the branch and the merge takes it, as it
   takes an unseen one.
 - **Reject** is an **undo on the branch before the merge**: the undone leaves are put back to
   their merge-base image on the branch, in a chain of commits the first of which is bound to the
@@ -289,14 +312,12 @@ rows into one line, "updatedAt changed with the edit", which opens them.
   left, with `delete_branch` as checked.
 - **Delete branch** (nothing lands) deletes the branch and writes nothing to the target, as
   spec 008's delete does, once its head is read again and is the head reviewed.
-- A **conflict** is undone like a rejected change unless the person accepted a way to keep the
-  branch's (step 2): the branch's row goes back to the merge base and the merge takes the
-  target's. Merging never overwrites the target's version silently. Keeping the branch's version
-  needs the target to hold the same row first, a write to the target before the merge (step 2,
-  below); until then Accept on a conflict is disabled: "Keeping this branch's version of a
-  conflict needs it written to the target before the merge, which Studio does not do yet. Reject
-  keeps the target's, or edit the branch." A conflict accepted before the dry run found it (or
-  before the target moved) is a conflict again: its fate is the conflict's, whatever it was.
+- A **conflict** is undone like a rejected change: the branch's row goes back to the merge base
+  and the merge takes the target's. Merging never overwrites the target's version silently.
+  Keeping the branch's version needs the target to hold the same row first, a write to the
+  target before the merge (step 2, below); until then the record says "Reject keeps main's
+  version", and the person can edit the branch. A conflict looked at before the dry run found it
+  (or before the target moved) is a conflict all the same.
 
 ### Partial acceptance stays a graph
 
@@ -306,17 +327,17 @@ relationship's images name, across the whole fold, wherever the outline shows ea
 
 | Leaf | Needs to land | Rule |
 |---|---|---|
-| a relationship that ends at a node the branch added now (added, or moved there under its id) | that node | rejecting the node rejects it; accepting or clearing it takes the node's rejection back |
+| a relationship that ends at a node the branch added now (added, or moved there under its id) | that node | rejecting the node rejects it; taking its rejection back takes the node's back |
 | a relationship that ended at a node the branch removed (removed, or moved away under its id) | that node's removal undone, for it to come back | rejecting it rejects the node's removal |
-| a one-target relationship (`@card(..1)`) the branch removed from a source | every one of that type the branch added from that source undone, for it to come back | rejecting it rejects those; accepting one of those takes its rejection back |
+| a one-target relationship (`@card(..1)`) the branch removed from a source | every one of that type the branch added from that source undone, for it to come back | rejecting it rejects those; taking one of those back takes its rejection back |
 | a conflicting entity's leaves | each other | decided together |
 
-Deciding a row decides its leaves without a verdict, or all of them when each has one; deciding
-a row whose leaves all hold that verdict clears them (the prototype's toggle). Rejecting closes
-forward (what needs a rejected leaf is rejected); accepting or clearing closes backward (a
-rejection a landing leaf needs is taken back). The fates close forward from every undone leaf,
-conflicts included, so no leaf lands without a leaf it needs. U clears the selected leaf or
-entity.
+Rejecting a row rejects its leaves not rejected yet; rejecting a row whose leaves all are
+rejected takes the rejection back (the prototype's toggle). Rejecting closes forward (what
+needs a rejected leaf is rejected); taking a rejection back closes backward (a rejection a
+landing leaf needs is taken back too). The fates close forward from every undone leaf,
+conflicts included, so no leaf lands without a leaf it needs. Looking takes no part: it is a set
+of its own beside the rejections (`Draft`).
 
 ### Snapshot pins and keeping the draft
 
@@ -345,14 +366,16 @@ A review holds up to 50,000 changes (`graph_store::REVIEW_CHANGE_CAP`; 20,000 be
 relationships, removed nodes and conflicts (Validation log, 2026-12-08), the rules are:
 
 - **Per-frame and per-key work is bounded by what is on screen.** What the draft comes to (each
-  leaf's fate, what a conflict blocks, the plan, the branch's mark) is the `Digest`, worked out
-  when the draft, the conflicts or the changes change, never in a frame. A type's mark is worked
-  out when its row is drawn and kept until the next decision.
+  leaf's fate, the counts looked at and rejected, the plan, the branch's mark) is the `Digest`,
+  worked out when a rejection, the conflicts or the changes change, never in a frame; opening a
+  change, which looks at it, updates it in place for that entity's leaves (`Digest::relook`). A
+  folded type's mark is worked out when its row is drawn and kept until the next rejection.
 - **Opening does its sorting off the main thread.** The outline's index of types and their
   entities (`outline::index`) is made with the groups in the background; the main thread lays
   the outline out once, with large types already folded.
-- **A decision is linear in the leaves it touches.** What a conflict blocks is one reach over
-  `rejects`; a leaf's key is a hash (`LeafKey = u64`), not a copy of its names.
+- **A decision is linear in the leaves it touches.** A rejection is one reach over `rejects`;
+  a leaf's key is a hash (`LeafKey = u64`), not a copy of its names, and the draft's two sets
+  hash it with Fx, probed once each a leaf (`Draft::tally`).
 - **The reader's place is kept by hashed row identity**, so a fold or regroup copies no names
   (`RowKey::id`).
 - **The undo fits the server.** Omnigraph `0.17.1` takes a body of at most 1 MiB, a query whose
@@ -373,17 +396,20 @@ relationships, removed nodes and conflicts (Validation log, 2026-12-08), the rul
 |---|---|---|
 | J, ↓ / K, ↑ | `NextChange` / `PreviousChange` | the next or previous entity |
 | N | `NextOpen` | the next conflict not rejected, else the next entity with an unseen leaf, through the whole branch; a filter hiding it is cleared |
-| ] / [ | `NextLeaf` / `PreviousLeaf` | select the record's next or previous change (a property or a relationship), so A, X and U decide it alone; past either end, the entity again |
-| A / X / U | `Accept` / `Reject` / `ClearDecision` | decide the selected leaf, else the selected entity |
-| ⇧A / ⇧X | `AcceptType` / `RejectType` | decide its type |
-| ⌥A / ⌥X | `AcceptBranch` / `RejectBranch` | decide the whole branch |
+| ] / [ | `NextLeaf` / `PreviousLeaf` | select the record's next or previous change (a property or a relationship), so X and U act on it alone; past either end, the entity again |
+| X | `Reject` | reject the selected leaf, else the selected entity; again, take the rejection back |
+| U | `MarkNotLookedAt` | mark the selected leaf, else the selected entity, not looked at |
+| ⇧X / ⇧A | `RejectType` / `MarkTypeLookedAt` | reject its type (again, take it back) / mark every one of its type looked at |
+| ⌥X / ⌥A | `RejectBranch` / `MarkBranchLookedAt` | the ⋯ menu's Reject all (again, take every rejection back) / Mark all looked at |
 | ⌘↵ | `Finish` | open the summary of what the footer action does |
 | ↵ / Esc | `ConfirmFinish` / `CancelFinish` | in the summary |
 | ↵ | `EditChange` | edit the selected node (spec 008) |
 | O | `studio_changes::OpenChanged` | open its page |
 
 Removed: `AcceptAndNext` (⌘Y), `RevertAndNext` (⌥⌘Z), `SwitchLayout` (⇧⌘V), the review's
-`ToggleChange` (Space), `Merge` (⌘⇧↵), and the `studio.review_layout` setting.
+`ToggleChange` (Space), `Merge` (⌘⇧↵), and the `studio.review_layout` setting; in round 4,
+`Accept` (A), `ClearDecision` (U, now `MarkNotLookedAt`), `AcceptType` and `AcceptBranch` (⇧A and
+⌥A, now `MarkTypeLookedAt` and `MarkBranchLookedAt`), none of which had shipped.
 
 ## Decisions
 
@@ -393,12 +419,16 @@ Removed: `AcceptAndNext` (⌘Y), `RevertAndNext` (⌥⌘Z), `SwitchLayout` (⇧�
 | An undo is deletes first, then restores, each packed into as few writes as the server's bounds take, in one bound chain (2026-12-08; two commits before) | One commit; one commit per change; refuse an undo past one write | A mutation cannot mix deletes with inserts and updates (E25). Deletes first is the order a `@card(..1)` move back needs. One commit per change would publish as many commits as rejections and stop part way more often. One write per kind failed at 308 rows (an expression deeper than 256 levels) and could not be sent at 50,000 (25 MB against a 1 MiB body); refusing would leave big branches with no Reject. The chain keeps the head binding: no other writer comes between its commits |
 | Decisions closed under dependencies when made | Check at Finish and refuse; let the server refuse the write | The illegal state (an accepted relationship whose new end is rejected) is never held, so the footer's counts are what will happen; the server's refusal would come after the deletes landed |
 | A conflict is one leaf | Per property, as a changed node is | The merge compares whole rows: a row with any change of the branch's left still conflicts |
-| Accept on a conflict waits for step 2 | Write the branch's row to the target before the merge now | It is a write to the target outside the merge, two commits on main that are not atomic with the merge; it needs the target's values read to bind it (E53 would give them) and its own confirmation. Reject resolves every conflict today |
+| Keeping the branch's side of a conflict waits for step 2 | Write the branch's row to the target before the merge now | It is a write to the target outside the merge, two commits on main that are not atomic with the merge; it needs the target's values read to bind it (E53 would give them) and its own confirmation. Reject resolves every conflict today |
 | Bookkeeping by a table of names on `DateTime` properties | Every changed property a leaf; any `DateTime`; a setting; an annotation | Deciding `updatedAt` alone is meaningless, and a node whose real changes are all rejected but whose `updatedAt` stays still merges and may conflict. Any `DateTime` would hide real dates (`resolved_at`, `due_on`). A setting is machinery for a table. An annotation is the right form and is the engine's to define (E65) |
 | One layout: outline and record | Keep Feed and Split | The record shows the whole entity, which a feed of cards cannot without being long; the outline is the three levels the person asked for. One layout is less to read and to keep |
 | Type rows without spec 033's Existing and New sections | Keep the sections | The type row's counts say "+1 ~2"; the sections split one type into two rows to decide |
 | Decisions live in the review tab | Persist them with the window; in the session's drafts | A first slice; persisting is step 3. The session's drafts are values to write, these are verdicts on someone else's writes |
 | One action whose label says what happens | Accept all and Merge as separate buttons | The person asked for one smooth path; the label is the summary in a line |
+| A row shows only its exceptions (round 4) | A mark on every row (○ ✓ – ✕), the kind's glyph on every row, a Whole branch row | The person found the outline crowded. An untouched change is merged, so untouched is the default and looks plain; each fact is said once (totals in the header, a kind by the type's count unless its type mixes kinds); actions show only where the person works (the row hovered or selected, the context menus, the keys) |
+| Looked at is not a decision, and comes from opening a change (round 4) | Accept as a "looked at" verdict; a separate Mark seen button | Accept read as approval, and a verdict joined the dependency rules: accepting a relationship took back its end's rejection. Looking constrains nothing, so it is a second set beside the rejections, and opening a change is the look, as reading a message marks it read; U takes it back |
+| The entity the review opens on is looked at (round 4) | Only a change the person moved to | The record shows it whole; leaving it unseen while it is read would count it unseen in the summary. Folding or filtering the selection away shows another, which is looked at too |
+| A removed entity is not struck through (round 4) | Strike-through for removed, as before | Strike-through now says rejected; a removed entity under a mixed type has its − glyph, under a uniform type its type's count says "−2" |
 | An undecided change is merged (2026-12-07) | Every change decided before merging (the first slice's "Decide N more"); unseen changes held back | The person asked to merge without deciding everything up front: review finds the exceptions. Held back, an unseen change would need a third fate the merge has no form for; merged, it is what the branch already holds. The summary says how many go in unseen |
 | An open conflict keeps the target's version | Block the merge until each is rejected | The person asked never to overwrite main silently and to merge without deciding first; keeping the target's version is the only side Studio can take today (step 2), and the label and summary say so |
 | A summary holds its fold and head | Check the head at each call site that sends | One place cannot drift: a read again, a credential or another writer cannot hand a plan a head it was not made from (review of #205) |
@@ -412,9 +442,9 @@ Steps of this plan:
 1. **Step 1 (built)**: the words, the draft and its closure, the outline, the whole record with
    unchanged properties and relationships, the footer action, the summary, the undo and merge,
    the keys; Feed, Split, Mark reviewed and per-change Revert removed.
-2. **Step 2: conflicts with three values and Accept.** Read each conflicting entity at the
+2. **Step 2: conflicts with three values and keeping the branch's.** Read each conflicting entity at the
    target's head (`builder::nodes_fields_by_id`, `edges_of`) and show its properties as three
-   values, "At the fork", "main now", "This branch", the differing ones first. Accept writes the
+   values, "At the fork", "main now", "This branch", the differing ones first. Keeping the branch's writes the
    branch's row to the target before the merge, bound to the target's head and to each value
    read, as the summary's first step ("Write this branch's version of 2 conflicting entities to
    main, bound to main at 8F6WX93."). E53 and E63 would make it one read and one merge.
@@ -427,7 +457,7 @@ Engine changes ([spec 012](../012-omnigraph-engine-changes/plan.md),
 
 - **E25** one mutation that adds and removes: an undo in one commit.
 - **E53** a conflict's base, source and target images: step 2's three values in one read.
-- **E63** a merge that takes a side per conflict: Accept on a conflict without a write to the
+- **E63** a merge that takes a side per conflict: keeping the branch's side of a conflict without a write to the
   target first.
 - **E64** a merge that leaves changes out (a list of entity ids, or properties, to keep at the
   target's version): Reject without writing to the author's branch.
@@ -460,8 +490,20 @@ Engine changes ([spec 012](../012-omnigraph-engine-changes/plan.md),
 | 2026-12-08 | The undo fits the server and stays bound | Probes against Omnigraph `0.17.1` (body, depth, per-type and statement bounds above); `graph_store` `fixes::tests::a_big_undo_is_split_into_writes_the_server_takes` (10,000 updates, 3,000 added nodes, 3,000 relationships, every write within `WriteBounds::SERVER`, and within tight bounds); `big_branch_instrument` | At 50k: 80 writes, the largest 165 KB, no `and`, built in 215 ms off the main thread. Before: one write per kind, refused by the server at 308 rows ("deeper than 256 levels"), 25 MB at 50k |
 | 2026-12-08 | A big undo and merge land on a real server | Dense server, branches `undo-10k` (14,491 changes) and `undo-30k` (43,494 changes) made without removed Mentions; snapshot steps: N, reject the whole branch, accept the Topic type, Finish, confirm | 10k: deletes in 1 commit bound to the reviewed head, restores in 13 each bound to the one before, merged; main's merge commit changed 308 Topic rows and nothing else. 30k: 3 + 39 commits, merged; main gained 926 Topic updates only. The 10 conflicting Persons kept main's names |
 | 2026-12-08 | A type table on a 47k branch | Snapshot `block:studio_graph::OpenType` Mention on `big-50k`, `measure:60,scroll=40` | Its diff is now read whole (50,000 cap, with the review's): scroll median 5.7 ms as before, 508 MB after open (475 MB reading 20,000) |
+| 2026-12-08 | Round 4: a row shows only its exceptions, and says them in words | `review` `a_row_shows_only_its_exceptions` (the reject control's four states, a review that decides nothing, uniform and mixed counts and glyphs, `mark_words`) | Pass |
+| 2026-12-08 | Round 4: looking is apart from rejecting, and comes from opening a change | `review` `decisions::tests` (a look takes no rejection back; a rejection is a look while it stands; looks kept by key across a read), `the_keys_look_and_reject_at_each_level` (the entity opened on, J, K, N, U, X twice, ⇧X, ⌥X, ⇧A, ⌥A, ⌘↵, Esc; nothing written), `the_keys_decide_one_property_of_an_entity` (] and [ with X and U), `the_menus_reject_and_look_at_rows_types_and_the_branch` (each row's, each type's and the header's entries, run as the menus run them; a row clicked is looked at) | Pass |
+| 2026-12-08 | Round 4: a key that looks at a change draws the outline no more often than one that does not | `review` `a_key_that_looks_at_a_change_draws_the_outline_once` (`docs/drawing.md`) | Pass: the digest follows the look in place, none worked out again |
+| 2026-12-08 | Round 4 keeps the big-branch numbers | `big-50k` (77,983 changes as the footer counts them), the round-3 build (79550b0) and this one, each twice on the same box, the scenario with J twice added; `big_branch_instrument`, `big_outline_instrument` | Whole-branch reject (second press) 14–16 ms (26–31 ms with round 3's on the same box); Mark all looked at 9–13 ms (Accept all 26–30 ms); a type 0.4–0.5 ms (26–27 ms); Finish 7–15 ms (21–22 ms); J 10–15 ms (12–18 ms); scroll frame median 6.4 ms (6.7–7.8 ms); memory after open 556–558 MB (556–558 MB); open's combined work 297–351 ms (352–430 ms). In process at 50k: reject all 2.5 ms (8.6), look at all 1.4 ms, a fold over 50,002 open rows 6–7 ms (10). One probe of each of the draft's two sets a leaf, hashed with Fx |
+| 2026-12-08 | Round 4 frames | `crates/studio/examples/snapshot.rs` against `script/dev-server` (Omnigraph `0.17.1`): `review-uniform` (4 Companies changed, 3 Persons added), `review-demo` (mixed types, two conflicts; Lamport Group and Theo Brandt rejected, a conflict row hovered), the header's ⋯ menu, a type's and an entity's context menu; the same with the round-3 build | As the Outline section says |
 
 ## Corrections
+
+- 2026-12-08 · Round 4. The outline was crowded: a row could show a kind glyph, a count, a fold
+  chevron, Accept and Reject on hover and a state mark at its end, under a Whole branch row with
+  its own count and mark. Accept read as approval, and as a verdict it took part in the
+  dependency rules. Rows now show only their exceptions; looking is its own set, set by opening
+  a change; Accept and the Whole branch row are gone; their actions are in the ⋯ menu, the
+  rows' context menus and the keys (The tab; Keys; Decisions).
 
 - 2026-12-08 · Big branches. A branch past 20,000 changes was read-only: its review partial,
   every decision refused with "decide on a review that holds every change". At 18,000 a
