@@ -107,9 +107,10 @@ write that matched nothing, or a 412, reopens the draft.
 - Center: panes of tabs, each one view of one thing (type table, gallery, page, tree, canvas, map,
   source, query editor, review, history, commit), with a view strip to its thing's other views.
   Each pane's tab strip starts with its own Back and Forward.
-- Status bar, after Zed's: the sidebar toggle, the left dock's panel buttons, the
-  tab's few facts, running work, a keyboard button listing the tab's keys, and memory and CPU when
-  `studio.show_performance` is on. A button's right-click menu moves its panel to another dock
+- Status bar, after Zed's: the sidebar toggle, the left dock's panel buttons (one carries a
+  dot while its panel asks for attention: the Branches panel's while the graph has a branch
+  besides main), the tab's few facts, running work, a keyboard button listing the tab's keys,
+  and memory and CPU when `studio.show_performance` is on. A button's right-click menu moves its panel to another dock
   (`panels.<id>.dock` in the settings); `studio.bottom_dock_layout` says where the bottom dock
   spans; ⇧⎋ zooms the active pane.
 

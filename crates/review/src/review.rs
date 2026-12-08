@@ -1,10 +1,13 @@
-//! Branches, review and merge (spec 008): the branch list, change summary, entity cards by
-//! type, fixes bound to the reviewed head, merge outcomes and conflicts.
+//! Branches, review and merge (spec 008): the branch list, a branch's changes as an outline of
+//! types and entities beside each entity's whole record, decisions on them that undo what was
+//! rejected and merge the rest (spec 054), merge outcomes and conflicts.
 //!
-//! Layer 5 (`docs/architecture.md`). Plan: `specs/008-branches-review-merge/plan.md`.
+//! Layer 5 (`docs/architecture.md`). Plans: `specs/008-branches-review-merge/plan.md`,
+//! `specs/054-review-decisions/plan.md`.
 
 mod branches;
 mod conflicts;
+mod decisions;
 mod edit;
 mod scope_menu;
 mod summary;
@@ -30,7 +33,7 @@ pub fn init(cx: &mut App) {
         let handle = cx.entity().downgrade();
         let session = workspace.session().cloned();
         let list = cx.new(|cx| BranchList::new(handle, session, window, cx));
-        let view: gpui::AnyView = list.into();
+        let view: gpui::AnyView = list.clone().into();
         workspace.add_panel(
             PanelPosition::Left,
             "branches",
@@ -41,6 +44,8 @@ pub fn init(cx: &mut App) {
         );
         // The list draws only the rows in view, sized from whichever dock it is in.
         workspace.set_panel_scrolls_itself(&view, cx);
+        // Its button carries a dot while the graph has a branch besides main.
+        workspace.set_panel_attention("branches", &list, BranchList::attention, cx);
         branches::register(workspace);
     })
     .detach();

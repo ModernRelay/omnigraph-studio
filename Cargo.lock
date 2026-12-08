@@ -8041,6 +8041,7 @@ name = "review"
 version = "0.4.16"
 dependencies = [
  "change_cards",
+ "collections",
  "editor",
  "futures",
  "gpui",

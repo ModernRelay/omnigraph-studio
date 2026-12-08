@@ -650,6 +650,31 @@ requests, compared commit to commit; a merge is credited "via merge of *branch*"
 the node was created and a value set. The change feed filtered by type and op is the alternative
 where a type changes rarely; its cost follows what the type wrote.
 
+### Deciding a branch's changes (spec 054)
+
+Filed with spec 054, which lets a reviewer accept or reject each change before a merge. The merge
+compares whole rows with the merge base (`exec/merge.rs` `run_three_way_classification` at
+`v0.18.0`), so Studio rejects a change by putting the branch's row back to the merge base before
+merging, and resolves a conflict only by rejecting it.
+
+**E63. A merge that takes a side per conflict.** `POST /branches/merge` with a resolution for each
+conflict it names, by entity: the source's row or the target's, applied in the merge's own
+publication. Engine rule: a resolution names a conflict the merge found at the heads it merged;
+any other is refused before effects. *Waits:* 054 (step 2). *Today:* Reject keeps the target's
+version; keeping the branch's would need a write to the target before the merge, which Studio does
+not make.
+
+**E64. A merge that leaves changes out.** `POST /branches/merge` with entities (or an entity's
+properties) to keep at the target's version, as if the source had not changed them. Engine rule:
+what is left out is decided against the merge base, as a conflict is. *Waits:* 054. *Today:* the
+rejected changes are undone on the reviewed branch, in at most two commits (E25) bound to the
+reviewed head, before the merge.
+
+**E65. A property its writer maintains.** A schema annotation (for example `@maintained`) on a
+property a writer sets with every edit, such as `updatedAt`. *Waits:* 054. *Today:* a `DateTime`
+property whose name is in a table (`review::decisions::BOOKKEEPING`) follows its entity's other
+changes.
+
 ### In 0.14, not in 0.13.0
 
 Studio's minimum server serves these, so it uses them without asking the server's OpenAPI
