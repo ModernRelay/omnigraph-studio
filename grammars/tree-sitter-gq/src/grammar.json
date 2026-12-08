@@ -2549,8 +2549,13 @@
           "name": "float"
         },
         {
-          "type": "SYMBOL",
-          "name": "integer"
+          "type": "ALIAS",
+          "content": {
+            "type": "SYMBOL",
+            "name": "_signed_integer"
+          },
+          "named": true,
+          "value": "integer"
         },
         {
           "type": "SYMBOL",
@@ -2638,7 +2643,11 @@
     },
     "float": {
       "type": "PATTERN",
-      "value": "\\d+\\.\\d+"
+      "value": "-?\\d+\\.\\d+"
+    },
+    "_signed_integer": {
+      "type": "PATTERN",
+      "value": "-?\\d+"
     },
     "integer": {
       "type": "PATTERN",

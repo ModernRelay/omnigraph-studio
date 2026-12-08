@@ -13,7 +13,7 @@ use gpui::{
     SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, uniform_list,
 };
 use graph_client::WriteOutcome;
-use graph_client::api::{BranchStartRefusalOutput, BranchStartRefusalReason, CommitOutput};
+use graph_client::api::{BranchStartRefusalReason, CommitOutput, ErrorCode, ErrorOutput};
 use graph_store::{AccessAction, AccessScope, BranchStart, GraphSession, SessionEvent};
 use studio_actions::graph::{
     CreateBranch, CreateBranchAt, DeleteBranch, OpenBranch, OpenBranchHistory, ReviewBranch,
@@ -671,15 +671,18 @@ impl CreateBranchModal {
                         this.session.update(cx, |s, cx| s.set_branch(name, cx));
                         cx.emit(DismissEvent);
                     }
-                    WriteOutcome::Refused(error) => match &error.body.branch_start_refusal {
-                        Some(refusal) => {
-                            this.refused_start =
-                                Some(start_refusal_notice(refusal, &error.body.error).into())
+                    WriteOutcome::Refused(error) => {
+                        let asked = match &this.start {
+                            Start::Commit { id, .. } => Some(id.as_str()),
+                            Start::Head(_) => None,
+                        };
+                        match start_refusal_notice(&error.body, asked) {
+                            Some(notice) => this.refused_start = Some(notice.into()),
+                            None => {
+                                this.error = Some(format!("Not created: {}", error.reason()).into())
+                            }
                         }
-                        None => {
-                            this.error = Some(format!("Not created: {}", error.reason()).into())
-                        }
-                    },
+                    }
                     WriteOutcome::NotSent { reason } => {
                         this.error = Some(format!("Not created: {reason}").into())
                     }
@@ -699,11 +702,25 @@ impl CreateBranchModal {
 }
 
 /// Why the server would not start a branch at a commit, in plain words, with what to do
-/// instead; nothing was created. A reason this build does not know reads as the server's own
-/// message, as any other refusal does.
-fn start_refusal_notice(refusal: &BranchStartRefusalOutput, message: &str) -> String {
+/// instead; nothing was created. `None` when the refusal is not of the start (a name taken, a
+/// policy), which reads as any other refusal. `asked` is the commit the dialog asked to start
+/// at: a cleanup's release of it is answered `snapshot_released` with no commit named
+/// (Omnigraph 0.18.0 and later; earlier servers answered `not_retained`). A reason this build
+/// does not know reads as the server's own message.
+fn start_refusal_notice(error: &ErrorOutput, asked: Option<&str>) -> Option<String> {
+    let Some(refusal) = &error.branch_start_refusal else {
+        return match (error.code, asked) {
+            (Some(ErrorCode::SnapshotReleased), Some(commit)) => Some(format!(
+                "Not created: cleanup no longer keeps the graph as it was at {}. Start the \
+                 branch at a newer commit.",
+                short_commit_id(commit)
+            )),
+            _ => None,
+        };
+    };
+    let message = &error.error;
     let commit = short_commit_id(&refusal.graph_commit_id);
-    match refusal.reason {
+    Some(match refusal.reason {
         BranchStartRefusalReason::NotRetained => format!(
             "Not created: cleanup no longer keeps {} as it was at {commit}. Start the branch at \
              a newer commit.",
@@ -733,7 +750,7 @@ fn start_refusal_notice(refusal: &BranchStartRefusalOutput, message: &str) -> St
         BranchStartRefusalReason::Unknown | BranchStartRefusalReason::Other => {
             format!("Not created: {message}")
         }
-    }
+    })
 }
 
 impl Render for CreateBranchModal {
@@ -1580,7 +1597,9 @@ mod tests {
     /// dialog names who made the commit and when. Each refusal to start there says why in
     /// words, naming the type or the branch it is about, and nothing is sent again: not by
     /// itself, and not by Create, which stays off while the name changes. A reason this build
-    /// does not know reads as the server's message.
+    /// does not know reads as the server's message. A commit cleanup released is refused as
+    /// `not_retained` up to Omnigraph 0.17 and as `snapshot_released` from 0.18.0, which names
+    /// no commit; both say the same.
     #[gpui::test]
     async fn a_branch_at_a_commit_says_why_it_was_refused_and_is_not_sent_again(
         cx: &mut gpui::TestAppContext,
@@ -1599,6 +1618,7 @@ mod tests {
             ("c6", "unattached_snapshot", json!({}), 409),
             ("c7", "unknown", json!({}), 409),
             ("c8", "a_later_reason", json!({}), 409),
+            ("ca", "snapshot_released", json!({}), 410),
         ];
         let notices = [
             "Not created: cleanup no longer keeps Person as it was at c1. Start the branch at a \
@@ -1614,6 +1634,8 @@ mod tests {
             "Not created: c6 is an unattached snapshot, which never joins a branch's history.",
             "Not created: cannot start a branch at commit 'c7'",
             "Not created: cannot start a branch at commit 'c8'",
+            "Not created: cleanup no longer keeps the graph as it was at ca. Start the branch at \
+             a newer commit.",
         ];
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let creates = sent.clone();
@@ -1636,6 +1658,11 @@ mod tests {
                 creates.lock().unwrap().push(asked.clone());
                 let at = asked["from_commit"].as_str().unwrap_or_default().to_owned();
                 match served.iter().find(|(commit, ..)| *commit == at) {
+                    // A 0.18.0 server: the code alone, no refusal detail.
+                    Some((_, "snapshot_released", _, status)) => (
+                        *status,
+                        json!({ "error": "a completed cleanup release excludes the snapshot", "code": "snapshot_released", "disposition": { "action": "fix", "effects": "none" } }),
+                    ),
                     Some((commit, reason, detail, status)) => {
                         let mut refusal = json!({ "reason": reason, "graph_commit_id": commit });
                         for (key, value) in detail.as_object().unwrap() {
