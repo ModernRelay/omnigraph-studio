@@ -1620,7 +1620,20 @@ impl Workspace {
             ),
             OutcomeKind::Refused { .. } => {
                 let graph = Some(written_to.graph_at());
-                return self.push_toast(ToastKind::Error, text.into(), None, graph, cx);
+                // A merge refused for its conflicts opens its source's review, which lists them.
+                let follow_up = match (&latest.follow_up, &latest.merge) {
+                    (Some(graph_store::FollowUp::ReviewConflicts), Some(merge)) => Some(FollowUp {
+                        label: "Review conflicts".into(),
+                        action: Box::new(studio_actions::graph::OpenBranch {
+                            branch: merge.source.clone(),
+                            preview: false,
+                        }),
+                        on: Some(written_to),
+                        undoes: false,
+                    }),
+                    _ => None,
+                };
+                return self.push_toast(ToastKind::Error, text.into(), follow_up, graph, cx);
             }
         };
         let undoes = matches!(latest.outcome, OutcomeKind::Committed { .. })
@@ -3199,6 +3212,36 @@ impl Workspace {
             .iter()
             .map(|toast| toast.message.clone())
             .collect()
+    }
+
+    /// Each toast shown, oldest first, with its follow-up's label: for the tests of crates that
+    /// show toasts.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn toasts_with_follow_ups(&self) -> Vec<(SharedString, Option<SharedString>)> {
+        self.toasts
+            .iter()
+            .map(|toast| {
+                let label = toast
+                    .action
+                    .as_ref()
+                    .map(|follow_up| follow_up.label.clone());
+                (toast.message.clone(), label)
+            })
+            .collect()
+    }
+
+    /// Runs the follow-up of the toast whose text contains `text`, as its button does: for the
+    /// tests of crates that show toasts.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_toast_follow_up(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .toasts
+            .iter()
+            .find(|toast| toast.message.contains(text))
+            .map(|toast| toast.id)
+        {
+            self.run_follow_up(id, window, cx);
+        }
     }
 
     // ---- actions ----
@@ -5587,7 +5630,7 @@ fn committed_follow_up(
                 what: entry.description.clone(),
             }),
         ),
-        None => (
+        Some(graph_store::FollowUp::ReviewConflicts) | None => (
             "View commit",
             Box::new(OpenCommit {
                 commit_id: commit.to_owned(),
@@ -5606,6 +5649,8 @@ fn toast_text(entry: &graph_store::OutcomeEntry) -> String {
                 entry.description
             )
         }
+        // A merge's words name the branch it landed on.
+        OutcomeKind::Committed { .. } if entry.merge.is_some() => entry.description.clone(),
         OutcomeKind::Committed { .. } => {
             format!("{} · committed to {}", entry.description, entry.branch)
         }

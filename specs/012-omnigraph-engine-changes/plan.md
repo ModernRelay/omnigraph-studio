@@ -312,7 +312,10 @@ reads every String as markdown; a hint can be declared only on a new property or
 before it merges, so a commit landing between that read and the merge is merged unseen. A
 precondition on the source head would refuse such a merge instead. *Waits:* 008. *Today:* the
 merge commit's merged parent (or a fast-forward's commit) is compared with the reviewed head,
-and the outcome says when the merge took a commit made after the review was read.
+and the outcome says when the merge took a commit made after the review was read. The branch
+list's "Merge into main" (since 2026-12-08) reads the source head the same way just before it
+merges and does not merge a branch whose head is not the one the list read; a commit landing
+between that read and the merge is merged too, unsaid.
 
 **E30. Version fields as wide as the server sends them.** `omnigraph-api-types` holds every
 `graph_manifest_version` and `published_dataset_version` as `u64`, and the OpenAPI document
