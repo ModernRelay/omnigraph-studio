@@ -25,6 +25,10 @@ Remotion and its packages are pinned exactly (`4.0.543`, the current release whe
 written): Remotion changes Chrome's flags and its own defaults between patch releases.
 `package-lock.json` pins the rest.
 
+`overrides` raises `ws` to a release with the fix for GHSA-37g9-w4hg-h9qr: `@remotion/renderer`
+`4.0.543` pins `ws` at exactly `8.21.0`. Remove the override when Remotion is bumped to a release
+that pins a fixed `ws` (`4.0.549` and later pin `8.23.0`).
+
 ## Licence
 
 Remotion is not open source. Its licence (<https://www.remotion.dev/docs/license>) is free for
