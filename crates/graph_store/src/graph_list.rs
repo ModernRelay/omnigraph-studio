@@ -44,13 +44,7 @@ pub fn typed_addresses(text: &str) -> Vec<String> {
     // The host, read as a URL would read it, decides the schemes.
     let Some(local) = url::Url::parse(&format!("http://{text}"))
         .ok()
-        .and_then(|parsed| {
-            Some(match parsed.host()? {
-                url::Host::Domain(domain) => domain == "localhost",
-                url::Host::Ipv4(ip) => ip.is_loopback(),
-                url::Host::Ipv6(ip) => ip.is_loopback(),
-            })
-        })
+        .and_then(|parsed| Some(address::is_loopback_host(&parsed.host()?)))
     else {
         return Vec::new();
     };

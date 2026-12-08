@@ -22,6 +22,7 @@ members = [
     "crates/history",
     "crates/studio_update",
     "crates/oauth_client",
+    "crates/address",
     "crates/model",
     "grammars/tree-sitter-gq",
     "grammars/tree-sitter-pg",
@@ -60,6 +61,7 @@ control_client = { path = "crates/control_client" }
 graph_store = { path = "crates/graph_store" }
 studio_update = { path = "crates/studio_update" }
 oauth_client = { path = "crates/oauth_client" }
+address = { path = "crates/address" }
 model = { path = "crates/model" }
 gq_language = { path = "crates/gq_language" }
 command_palette = { path = "crates/command_palette" }

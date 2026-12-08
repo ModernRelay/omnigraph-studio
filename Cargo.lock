@@ -101,6 +101,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "address"
+version = "0.4.16"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1700,6 +1707,7 @@ dependencies = [
 name = "control_client"
 version = "0.4.16"
 dependencies = [
+ "address",
  "anyhow",
  "futures",
  "http_client",
@@ -3859,6 +3867,7 @@ dependencies = [
 name = "graph_client"
 version = "0.4.16"
 dependencies = [
+ "address",
  "anyhow",
  "futures",
  "http_client",
@@ -3874,6 +3883,7 @@ dependencies = [
 name = "graph_store"
 version = "0.4.16"
 dependencies = [
+ "address",
  "anyhow",
  "base64 0.22.1",
  "chrono",
@@ -6156,6 +6166,7 @@ dependencies = [
 name = "oauth_client"
 version = "0.4.16"
 dependencies = [
+ "address",
  "anyhow",
  "base64 0.22.1",
  "futures",
@@ -9308,6 +9319,7 @@ dependencies = [
 name = "studio_update"
 version = "0.4.16"
 dependencies = [
+ "address",
  "anyhow",
  "base64 0.22.1",
  "flate2",
@@ -9324,6 +9336,7 @@ dependencies = [
  "studio_settings",
  "tar",
  "tempfile",
+ "url",
 ]
 
 [[package]]

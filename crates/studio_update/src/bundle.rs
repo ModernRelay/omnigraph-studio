@@ -118,7 +118,9 @@ fn over_https_or_loopback(url: &str) -> bool {
     }
     match uri.scheme_str() {
         Some("https") => true,
-        Some("http") => matches!(authority.host(), "127.0.0.1" | "localhost" | "[::1]"),
+        Some("http") => {
+            url::Host::parse(authority.host()).is_ok_and(|host| address::is_loopback_host(&host))
+        }
         _ => false,
     }
 }

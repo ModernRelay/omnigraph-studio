@@ -7,7 +7,7 @@ use futures::AsyncReadExt as _;
 use http_client::http::{Method, Request, StatusCode};
 use http_client::{AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy};
 use serde::de::DeserializeOwned;
-use url::{Host, Url};
+use url::Url;
 
 use crate::api::{
     ClusterDetail, ClusterList, ClusterStatus, DataCredential, Envelope, IdentityRequest,
@@ -135,7 +135,7 @@ impl ControlClient {
         access_token: String,
     ) -> Result<Self, ControlError> {
         let route = Url::parse(route).map_err(|error| ControlError::Route(error.to_string()))?;
-        if !sendable(&route) || route.query().is_some() {
+        if !address::is_sendable(&route) || route.query().is_some() {
             return Err(ControlError::Route(
                 "it must be an HTTPS address, or HTTP on this machine".into(),
             ));
@@ -204,7 +204,7 @@ impl ControlClient {
         data_endpoint: &str,
     ) -> Result<Envelope<DataCredential>, ControlError> {
         let body = serde_json::to_vec(&IdentityRequest { version: 2 })
-        .map_err(|error| ControlError::Unreadable(error.to_string()))?;
+            .map_err(|error| ControlError::Unreadable(error.to_string()))?;
         let answer: Envelope<DataCredential> = self
             .request(
                 Method::POST,
@@ -327,31 +327,12 @@ async fn read_capped(
     }
 }
 
-/// Whether `url` names this machine.
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
-}
-
-/// HTTPS, or HTTP to this machine, with no user name, password or fragment.
-fn sendable(url: &Url) -> bool {
-    (url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url)))
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-}
-
 /// Whether a token's `endpoint` is the cluster's `data_endpoint`: the same sendable origin and
 /// path, a trailing `/` aside.
 fn same_endpoint(answered: &str, expected: &str) -> bool {
     match (Url::parse(answered), Url::parse(expected)) {
         (Ok(answered), Ok(expected)) => {
-            sendable(&answered)
+            address::is_sendable(&answered)
                 && answered.origin() == expected.origin()
                 && answered.path().trim_end_matches('/') == expected.path().trim_end_matches('/')
                 && answered.query() == expected.query()

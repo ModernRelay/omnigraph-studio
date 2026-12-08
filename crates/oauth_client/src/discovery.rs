@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::fetch::{self, METADATA_TIMEOUT};
-use crate::{Refusal, host_of, reachable};
+use crate::{Refusal, host_of};
+use address::is_sendable;
 
 /// The clients a sign-in's requests go through: the target's own (its proxy and certificate
 /// authority, spec 003) for anything at the endpoint's origin, and Studio's ordinary client for
@@ -69,7 +70,7 @@ pub async fn protected_resource(
     let endpoint = clients.endpoint();
     let url = Url::parse(metadata_url)
         .ok()
-        .filter(|url| reachable(url) && url.origin() == endpoint.origin())
+        .filter(|url| is_sendable(url) && url.origin() == endpoint.origin())
         .ok_or_else(|| {
             Refusal::lasting(format!(
                 "The server named its sign-in details at {}, not on its own address, so Studio \
@@ -85,7 +86,7 @@ pub async fn protected_resource(
         .ok_or_else(|| Refusal::lasting("The server's sign-in details name no resource."))?;
     Url::parse(resource)
         .ok()
-        .filter(|url| reachable(url) && url.origin() == endpoint.origin())
+        .filter(|url| is_sendable(url) && url.origin() == endpoint.origin())
         .ok_or_else(|| {
             Refusal::lasting(format!(
                 "The server asks for tokens issued for {}, which is not the server's own \
@@ -106,7 +107,7 @@ pub async fn protected_resource(
              through one."
         }));
     };
-    if Url::parse(issuer).map_or(true, |url| url.scheme() != "https" || !reachable(&url)) {
+    if Url::parse(issuer).map_or(true, |url| url.scheme() != "https" || !is_sendable(&url)) {
         return Err(Refusal::lasting(format!(
             "The server names a sign-in service at {issuer}, which is not an HTTPS address."
         )));
@@ -245,7 +246,7 @@ fn described(
             Some(value) => value
                 .as_str()
                 .and_then(|url| Url::parse(url).ok())
-                .filter(reachable)
+                .filter(is_sendable)
                 .map(Some)
                 .ok_or_else(|| {
                     Refusal::lasting(format!(

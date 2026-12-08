@@ -9,6 +9,7 @@ import tomllib
 
 LAYERS = {
     "studio_actions": 0,
+    "address": 1,
     "studio_settings": 1,
     "studio_theme": 1,
     "graph_client": 2,
@@ -32,6 +33,7 @@ LAYERS = {
     "studio": 6,
 }
 NO_GPUI = {
+    "address",
     "graph_client",
     "control_client",
     "gq_language",

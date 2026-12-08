@@ -475,15 +475,10 @@ const QUERY_ANSWER_MAX: usize = 32 * 1024 * 1024;
 /// decode, which for a write is an unknown outcome.
 const READ_ANSWER_MAX: usize = QUERY_ANSWER_MAX;
 
-/// Whether the server at `url` is on this machine: `localhost`, `127.0.0.0/8` or `[::1]`. A
-/// text that is not an address is not.
+/// Whether the server at `url` is on this machine ([`address::is_loopback`]). A text that is not
+/// an address is not.
 pub fn is_loopback(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| match url.host() {
-        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    })
+    Url::parse(url).is_ok_and(|url| address::is_loopback(&url))
 }
 
 /// A server address as typed, made into the root URL a client is built on: trimmed, without a
@@ -501,12 +496,7 @@ pub fn server_root(input: &str) -> Result<String, String> {
         // (`127.example.com`, `[::ffff:203.0.113.7]`) is another host, reached over https.
         let loopback = Url::parse(&format!("http://{text}"))
             .ok()
-            .is_some_and(|url| match url.host() {
-                Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(address)) => address.is_loopback() || address.is_unspecified(),
-                Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                None => false,
-            });
+            .is_some_and(|url| address::is_loopback(&url));
         format!("{}://{text}", if loopback { "http" } else { "https" })
     };
     let url = Url::parse(&text).map_err(|error| format!("“{input}” is not an address: {error}"))?;
@@ -2461,6 +2451,7 @@ mod tests {
             "http://127.0.0.1:8787",
             "http://localhost:80",
             "http://[::1]:8080/",
+            "http://0.0.0.0:8080",
         ] {
             assert!(is_loopback(url), "{url}");
         }

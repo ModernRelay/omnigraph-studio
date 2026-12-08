@@ -1,0 +1,15 @@
+[package]
+name = "address"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/address.rs"
+
+[dependencies]
+url = { workspace = true }
+
+[lints]
+workspace = true

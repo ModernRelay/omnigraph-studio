@@ -9,6 +9,7 @@ publish.workspace = true
 path = "src/graph_store.rs"
 
 [dependencies]
+address = { workspace = true }
 futures = { workspace = true }
 gpui = { workspace = true }
 graph_client = { workspace = true }

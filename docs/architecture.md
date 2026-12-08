@@ -13,6 +13,7 @@ other: what two features share moves down a layer.
 |---|---|---|---|
 | 0 | `studio_actions` | Every action type, with doc comments that become palette descriptions | `gpui` |
 | 1 | `studio_settings`, `studio_theme` | Typed layered settings; graph tokens over Zed's themes, set up through Zed's `theme_settings`, the themes Studio bundles, and Studio's icons in place of Zed's | `gpui`, `settings`, `theme`, `theme_settings`, `assets`, serde |
+| 1 | `address` | Where an address sends a request: the one rule for "this machine" (`localhost`, `127.0.0.0/8`, `[::1]`, `0.0.0.0`, `[::]`), and the addresses Studio sends anything to (HTTPS, or HTTP to this machine, with no credential or fragment). **No `gpui`** | `url` |
 | 2 | `graph_client` | Every request to an Omnigraph server: contract header, DTOs for contract 0.14 (Omnigraph `v0.18.0`'s document), write outcomes, change-feed paging. **No `gpui`** | Zed `http_client` (Apache-2.0), serde |
 | 2 | `control_client` | Every request to a managed control plane (spec 021): the organization's clusters, a cluster's detail and status, and a cluster's data token, with a control-plane token and never a graph token. DTOs checked against the control plane's pinned OpenAPI document. **No `gpui`** | Zed `http_client`, serde |
 | 2 | `oauth_client` | Studio as an OAuth public client (spec 016): a server's sign-in details, its sign-in service's metadata, PKCE, the loopback callback, the token endpoint. **No `gpui`** | Zed `http_client`, `smol`, `sha2` |
