@@ -46,17 +46,8 @@ installer registers the scheme itself.
 
 The server needs to run Omnigraph 0.14 or later.
 
-A server that asks for a token gets it from Studio's own keychain item for that server. Type it
-where Studio asks, or hand it over from another program on standard input:
-
-```bash
-omnigraph credentials export --target NAME | omnigraph-studio token set https://graphs.example.com
-omnigraph-studio token forget https://graphs.example.com
-```
-
-On macOS the command is `/Applications/Omnigraph Studio.app/Contents/MacOS/omnigraph-studio`.
-A running Studio takes the token up the next time one of its windows becomes active. A token
-never goes in a link or an argument.
+A server that asks for a token gets it from Studio's own keychain item for that server: type it
+where Studio asks. A token never goes in a link or an argument.
 
 ## What you can do
 

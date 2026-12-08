@@ -36,9 +36,8 @@ Studio.
 - V: an entry whose source changed is marked and offered an update. It never changes by
   itself.
 - VI: where an `omnigraph` command does the same (`target add`, `cluster list`), Studio shows
-  it. No Studio code runs the `omnigraph` program: Studio reads the operator file with
-  `omnigraph-config`, and the person runs the CLI and hands its output to Studio
-  (`omnigraph-studio token set`, Studio's own binary).
+  it. No Studio code runs the `omnigraph` program, and none takes its output: Studio reads the
+  operator file with `omnigraph-config` to discover graphs, and a token is typed into Studio.
 - IX: each source is read with a time limit and a size cap, when the picker opens and on
   Refresh, never on a timer.
 - XII: the validation log below.
@@ -275,29 +274,13 @@ server serves many graphs. A request refused with 401 is settled by the first th
 2. A 401 that offers a sign-in (`resource_metadata`): Studio's sign-in (spec 016).
 3. Otherwise Studio asks for a token, naming the server, once: "`<host>` needs a token." (or
    "The server refused the token Studio keeps for it.", or, after Update moved the graph,
-   that a token is kept per address), then where one comes from: when an operator-file target
-   names the server, "Run `omnigraph credentials export --target <target> | omnigraph-studio
-   token set <origin>`, or ask its operator for a token."; otherwise "Ask its operator for a
-   token." The token is kept in Studio's keychain, service `dev.omnigraph.studio.server-token`,
-   account the origin.
+   that a token is kept per address), and that its operator gives one. The token field is the
+   one way a token reaches Studio, on every platform. The token is kept in Studio's keychain,
+   service `dev.omnigraph.studio.server-token`, account the origin.
 
-**Handing Studio a token from another program.** `omnigraph-studio token set <server-url>` reads
-the token from standard input, takes one trailing line end off, and writes the same keychain item
-the token question writes, for the URL's origin in canonical form
-(`omnigraph_config::canonical_url`). It refuses a terminal on standard input (a token typed there
-would show) and an empty input, prints nothing secret, and exits 0. `omnigraph-studio token forget
-<server-url>` deletes the item. It opens no window: the keychain is reached through GPUI's headless
-platform, as Studio reaches it. A running Studio asks the keychain again for every server that
-asks for a token when one of its windows becomes active, as the person comes back from the
-terminal, and on a server's next 401; it does not watch the keychain.
-
-*Why this is safe.* The command is a process of the same user on the same machine, writing an item
-that user's keychain already lets Studio write: it grants nothing the person could not type into
-the token field. The token travels only on standard input, never in an argument (the process list
-and the shell's history show those) and never in a link: a link is text anyone can send, so a
-link carries no token and no command ever reads one from it. Studio still never reads a token from
-a variable, a file, a helper or the CLI's store, and never runs the CLI: the person runs the
-CLI and hands its output over.
+A token is never in a link or an argument: a link is text anyone can send, so a link carries no
+token and no command reads one from it. Studio never reads a token from a variable, a file, a
+helper or the CLI's store, and never runs the CLI.
 
 Studio holds one identity per server.
 
@@ -586,3 +569,12 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     (another window's, "Open in another window"). With nothing typed, All lists the kinds in
     one order, the graphs and what is in the graph before the commands, and Types lists node
     types, then edge types, under their names, as the sidebar does.
+26. **A token is typed, on every platform** (2026-12-08). `omnigraph-studio token set` took the
+    CLI's `credentials export` on standard input, which the CLI writes only on Unix, and a
+    release build on Windows, a window program, lost its output in a terminal. It is removed,
+    with the command a token page offered to copy and the keychain read again when a window
+    became active: the token field is the one way in, alike on every platform.
+27. **A control plane says it is one** (2026-12-08). Any `https://` address that was not a
+    server was held as a control plane, so a server that was down, or a site that is not
+    Omnigraph's, offered a sign-in. Rule 7 now asks the address's protected-resource metadata,
+    which a control plane serves naming itself (spec 021, CP1.1).

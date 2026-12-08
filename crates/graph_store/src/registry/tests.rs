@@ -455,44 +455,6 @@ async fn an_address_is_a_server_or_a_control_plane(cx: &mut TestAppContext) {
     assert!(probe("https://other.example", cx).await.is_err());
 }
 
-/// The token question's hint names the CLI command for a server an operator-file target names
-/// with a credential, with that target and the server's address, and only its operator for any
-/// other: an anonymous target has nothing to export.
-#[gpui::test]
-fn the_token_command_names_the_target_that_holds_a_credential(cx: &mut TestAppContext) {
-    let file = std::env::temp_dir()
-        .join("omnigraph-home")
-        .join("config.yaml");
-    let operator = OperatorFile::parse(
-        file,
-        "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: \
-         http://127.0.0.1:8787\n    auth: {provider: anonymous}\n  prod:\n    kind: server\n    \
-         endpoint: https://graphs.example\n    auth: {provider: token, source: {env: T}}\n",
-    );
-    let registry = cx.update(|cx| {
-        ConnectionRegistry::init_with_for_tests(
-            FakeHttpClient::with_404_response(),
-            Arc::new(MemoryKeychain::default()),
-            GraphList::new(),
-            operator,
-            cx,
-        )
-    });
-    registry.read_with(cx, |registry, _| {
-        // An anonymous target has no credential to export: no command, rather than one that
-        // fails. A target with one is named, where the CLI can write into a pipe.
-        assert_eq!(registry.token_command("http://127.0.0.1:8787"), None);
-        assert_eq!(
-            registry.token_command("https://graphs.example").as_deref(),
-            cfg!(unix).then_some(
-                "omnigraph credentials export --target prod | omnigraph-studio token set \
-                 https://graphs.example"
-            )
-        );
-        assert_eq!(registry.token_command("http://127.0.0.1:9797"), None);
-    });
-}
-
 /// A cluster of the list is called what its control plane calls it, and its organization too,
 /// wherever Studio names it: before, it took the name of a graph on it ("spike"), and a toast
 /// that read the control plane called the same cluster by its own name. The names are kept in
@@ -566,40 +528,4 @@ fn a_cluster_is_named_as_its_control_plane_names_it(cx: &mut TestAppContext) {
         assert_eq!(entry.organization_name.as_deref(), Some("ModernRelay"));
         assert_eq!(registry.organization_name(&cluster, cx), "ModernRelay");
     });
-}
-
-/// A token handed to Studio by `omnigraph-studio token set` while Studio runs is taken up when
-/// Studio asks the keychain again (a window becoming active): the server that asked for one
-/// connects with it, nothing typed.
-#[gpui::test]
-async fn a_token_set_from_another_program_is_taken_up(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let (http, _sent) = token_server();
-    let keychain = Arc::new(MemoryKeychain::default());
-    let registry = registry_with(
-        http,
-        keychain.clone(),
-        GraphList::new(),
-        OperatorFile::default(),
-        cx,
-    );
-    let connection = registry
-        .update(cx, |registry, cx| registry.server_connection(SERVER, cx))
-        .unwrap();
-    connection.update(cx, |connection, cx| connection.connect(cx));
-    cx.run_until_parked();
-    assert!(connection.read_with(cx, |connection, _| connection.asks_token()));
-
-    // What `omnigraph-studio token set https://graphs.test` does, from another process.
-    let set = server_token::parse_token_command(&["set".into(), SERVER.into()]).unwrap();
-    server_token::run_token_command(
-        &set,
-        || server_token::token_from_input(format!("{RIGHT}\n").as_bytes(), false),
-        keychain.as_ref(),
-    )
-    .await
-    .unwrap();
-    registry.update(cx, |registry, cx| registry.ask_kept_tokens_again(cx));
-    cx.run_until_parked();
-    assert_eq!(state(&connection, cx), ConnectionState::Ready);
 }

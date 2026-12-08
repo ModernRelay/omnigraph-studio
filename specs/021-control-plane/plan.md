@@ -152,17 +152,16 @@ typed (Deferred).
 
 ### The data token
 
-While the control plane holds a sign-in, Studio asks it for a managed cluster's data token in
-place of `credentials export`, whether or not the cluster's 401 offers a sign-in of its own:
+While the control plane holds a sign-in, Studio asks it for a managed cluster's data token,
+whether or not the cluster's 401 offers a sign-in of its own:
 
 - `POST /v1/clusters/{id}/tokens` with `{"version": 2}`, 15 s, at most 64 KiB. It names no
-  lifetime: the control plane's policy decides it, and Studio renews by `expires_at`. The token is kept in memory only and sent only to the returned `endpoint`, which must
-  equal the cluster's `data_endpoint`; any other is refused and the token dropped.
+  lifetime: the control plane's policy decides it, and Studio renews by `expires_at`. The token
+  is kept in memory only and sent only to the returned `endpoint`, which must equal the
+  cluster's `data_endpoint`; any other is refused and the token dropped.
 - It is asked for again 60 s before `expires_at`, and on a 401 from the cluster once per
   minute at most. A request whose answer is lost is not re-sent on its own; the next read that
   needs the token asks again.
-- Without a control-plane sign-in, the CLI's export stays the token source (spec 003).
-- This makes managed clusters usable on Windows, where the CLI exports no token.
 
 The control plane's token is preferred over the cluster's own sign-in (spec 016), so one
 sign-in serves every organization's clusters. A cluster's own sign-in binds the person's one

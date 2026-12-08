@@ -55,8 +55,8 @@ impl Need {
                     OpenFailure::PlaneSigningIn
                     | OpenFailure::ServerSignIn { waiting: true, .. } => "Signing in",
                     OpenFailure::NoAccess { .. } => "No access",
-                    OpenFailure::TokenNeeded { .. } => "Needs a token",
-                    OpenFailure::TokenRefused { .. } => "Token refused",
+                    OpenFailure::TokenNeeded => "Needs a token",
+                    OpenFailure::TokenRefused => "Token refused",
                     OpenFailure::TokenNotReceived => "Token not received",
                     OpenFailure::NotFound { .. } => "Not found",
                     OpenFailure::Unreachable { .. } => "Not answering",
@@ -1489,12 +1489,12 @@ impl CommandPalette {
                 });
                 self.open_address(&other, false, window, cx);
             }
-            Offer::OpenGraph | Offer::SignInToPlane | Offer::CopyCommand(_) => {}
+            Offer::OpenGraph | Offer::SignInToPlane => {}
         }
     }
 
     /// A failure's part of the panel, as the graph's page offers it: its line, the token field
-    /// with Connect and the command that hands Studio a token, and the other offers as buttons.
+    /// with Connect, and the other offers as buttons.
     #[allow(clippy::too_many_arguments)]
     fn failure_parts(
         &self,
@@ -1523,15 +1523,8 @@ impl CommandPalette {
         for (index, offer) in page.offers.into_iter().enumerate() {
             match &offer {
                 Offer::OpenGraph => continue,
-                Offer::CopyCommand(command) => {
-                    rows.push(
-                        ds::command_field(("graph-command", index), command.clone(), cx)
-                            .into_any_element(),
-                    );
-                    continue;
-                }
                 Offer::Token { .. } => {
-                    let focus = matches!(failure, OpenFailure::TokenRefused { .. })
+                    let focus = matches!(failure, OpenFailure::TokenRefused)
                         && !state.field_focused(window, cx);
                     if focus {
                         window.focus(&state.token.focus_handle(cx), cx);

@@ -6,13 +6,6 @@
 use gpui::App;
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    // `omnigraph-studio token set|forget <server-url>`: hands Studio a server's token from
-    // another program, on standard input (spec 053, Credentials).
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("token")) {
-        token(args.map(|arg| arg.to_string_lossy().into_owned()).collect());
-    }
-
     studio::logging::init();
     let app = gpui_platform::application().with_assets(studio_theme::Assets);
     // `omnigraph-studio://` links arrive outside the app's context, at a start or later; each
@@ -47,58 +40,4 @@ fn main() {
         })
         .detach();
     });
-}
-
-/// Runs `omnigraph-studio token …` and exits: keeps the token standard input gives in Studio's
-/// own keychain item for the server, or forgets it. It opens no window; the keychain is reached
-/// through GPUI's headless platform, as Studio reaches it. Nothing it prints holds the token.
-fn token(args: Vec<String>) -> ! {
-    use graph_store::server_token::{self, TokenCommand};
-    use std::io::{IsTerminal as _, Read as _};
-
-    let command = match server_token::parse_token_command(&args) {
-        Ok(command) => command,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-    };
-    // Read before anything else, so a refusal comes before the keychain is touched.
-    let input = match command {
-        TokenCommand::Set { .. } => {
-            let stdin = std::io::stdin();
-            let terminal = stdin.is_terminal();
-            let mut bytes = Vec::new();
-            if !terminal && let Err(error) = stdin.lock().read_to_end(&mut bytes) {
-                eprintln!("Standard input could not be read: {error}");
-                std::process::exit(1);
-            }
-            match server_token::token_from_input(&bytes, terminal) {
-                Ok(token) => Some(token),
-                Err(message) => {
-                    eprintln!("{message}");
-                    std::process::exit(2);
-                }
-            }
-        }
-        TokenCommand::Forget { .. } => None,
-    };
-    gpui_platform::headless().run(move |cx: &mut App| {
-        let keychain = graph_store::sign_in::PlatformKeychain::start(cx);
-        cx.spawn(async move |_| {
-            let input = move || input.ok_or_else(|| "No token was given.".to_owned());
-            match server_token::run_token_command(&command, input, keychain.as_ref()).await {
-                Ok(said) => {
-                    println!("{said}");
-                    std::process::exit(0);
-                }
-                Err(message) => {
-                    eprintln!("{message}");
-                    std::process::exit(1);
-                }
-            }
-        })
-        .detach();
-    });
-    std::process::exit(0);
 }

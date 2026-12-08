@@ -904,7 +904,7 @@ mod tests {
                     div().w(gpui::px(320.)).child(
                         ds::command_field(
                             "probe-command",
-                            "omnigraph-studio token set http://127.0.0.1:8787",
+                            "omnigraph branch create --from main review",
                             cx,
                         )
                         .debug_selector(|| "command-field".into()),

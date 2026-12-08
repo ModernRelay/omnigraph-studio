@@ -719,11 +719,6 @@ impl Workspace {
             for session in sessions {
                 session.update(cx, |session, cx| session.window_activated(cx));
             }
-            // A token handed to Studio from a terminal meanwhile (`omnigraph-studio token set`)
-            // is taken up as the person comes back.
-            if let Some(registry) = ConnectionRegistry::try_global(cx) {
-                registry.update(cx, |registry, cx| registry.ask_kept_tokens_again(cx));
-            }
         });
         let mut this = Self {
             session: None,

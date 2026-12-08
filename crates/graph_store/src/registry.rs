@@ -1157,31 +1157,6 @@ impl ConnectionRegistry {
         Some((address.clone(), to))
     }
 
-    /// Asks the keychain again for each server that asks for a token (none kept, or the kept
-    /// one refused): a token handed to Studio meanwhile by `omnigraph-studio token set` is used
-    /// at once. Studio asks when one of its windows becomes active, as the person comes back
-    /// from the terminal, and on a server's next 401; it never watches the keychain.
-    pub fn ask_kept_tokens_again(&mut self, cx: &mut Context<Self>) {
-        for connection in self.connections.clone() {
-            if connection.read(cx).asks_token() {
-                connection.update(cx, |connection, cx| connection.connect(cx));
-            }
-        }
-    }
-
-    /// The command that hands Studio the CLI's token for the server at `url`, when an operator
-    /// file's target names the server with a credential ([`server_token::command`]); without
-    /// one, only its operator has a token for it. Unix only: `credentials export` writes only
-    /// into a pipe, which it can tell only there.
-    pub fn token_command(&self, url: &str) -> Option<String> {
-        if !cfg!(unix) {
-            return None;
-        }
-        let target = graph_list::canonical(url)
-            .and_then(|url| self.operator.credential_target_at(&At::Server(url)))?;
-        Some(server_token::command(url, &target))
-    }
-
     /// Writes the list to `graphs.json`, in turn on the write thread.
     fn save(&self) {
         let Some(path) = &self.list_path else {
