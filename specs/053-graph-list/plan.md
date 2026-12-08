@@ -415,10 +415,13 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
    so the item is `dev.omnigraph.studio.server-token:<origin>`, its account the origin. A server's
    sign-in (spec 016) is kept by the origin too, where it was kept by the CLI target's name: one
    identity per server. A sign-in kept under a target's name is not read again.
-2. **Transports are not carried.** A target's own proxy or certificate authority
-   (`transport`) is not copied into the list: an entry holds an address, and Studio's client
-   trusts the system's roots and proxy settings (`SSL_CERT_FILE` names a bundle, as
-   `script/dev-sign-in` does). Deferred: a transport per server.
+2. **A server's transport is Studio's own setting.** The operator file is a source to discover
+   graphs from, not an authority over how Studio reaches them, so a target's `transport` is not
+   read. A server's certificate authority is `servers."<address>".certificate_authority` in
+   Studio's settings, a PEM file trusted for that origin alone beside the system's roots. Every
+   request Studio makes goes through one client that routes by origin
+   (`graph_store::transport::Transport`), so none can leave a server's authority out; an
+   authority that cannot be read fails every request to its origin and says why.
 3. **The move's rule 2 for a managed target** also needs the target's `endpoint` to be the old
    key's URL, as a server target's must be: the old key was the endpoint, and a name given to
    another target must not take a graph's state. A managed target without one resolves nothing.
@@ -588,3 +591,7 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     server's error codes now decide a failure through one table (`session::FAILURE_OF_CODE`),
     its status only when the code is not there; one that says to try again shows "Unavailable"
     and offers Try again.
+30. **One transport, by origin** (2026-12-08). Requests were sent through one shared client in
+    each place that reached a server, so a server behind a private authority (issue #120) could
+    be reached by none of them. Every request now goes through `Transport`, which takes each
+    origin's authority from Studio's settings (Correction 2).

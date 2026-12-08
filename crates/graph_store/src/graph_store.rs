@@ -30,6 +30,7 @@ pub mod sign_in;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_server;
 pub mod token;
+mod transport;
 
 use std::sync::Arc;
 
@@ -72,11 +73,31 @@ pub use session::{
 /// The user agent of Studio's requests.
 pub(crate) const USER_AGENT: &str = concat!("Omnigraph-Studio/", env!("CARGO_PKG_VERSION"));
 
-/// Sets up the HTTP client and loads every known server. Call once at startup.
+/// Sets up the HTTP client and loads every known server. Call once at startup. Every request
+/// goes through one [`Transport`](transport::Transport), which reaches each server's origin
+/// with the certificate authority its settings name.
 pub fn init(cx: &mut App) {
-    let http: Arc<dyn http_client::HttpClient> = Arc::new(
-        reqwest_client::ReqwestClient::user_agent(USER_AGENT).expect("the HTTP client starts"),
-    );
+    let transport = Arc::new(transport::Transport::new(
+        Arc::new(
+            reqwest_client::ReqwestClient::user_agent(USER_AGENT).expect("the HTTP client starts"),
+        ),
+        USER_AGENT,
+    ));
+    let take_authorities = {
+        let transport = transport.clone();
+        move |cx: &mut App| {
+            let Some(settings) = cx.try_global::<studio_settings::StudioSettings>() else {
+                return;
+            };
+            transport.set_authorities(settings.servers.iter().filter_map(|(address, server)| {
+                Some((address.as_str(), server.certificate_authority.as_deref()?))
+            }));
+        }
+    };
+    take_authorities(cx);
+    cx.observe_global::<studio_settings::StudioSettings>(take_authorities)
+        .detach();
+    let http: Arc<dyn http_client::HttpClient> = transport;
     cx.set_http_client(http.clone());
     ConnectionRegistry::init(http, cx);
 }

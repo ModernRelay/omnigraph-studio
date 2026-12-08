@@ -571,6 +571,12 @@ impl ServerEnvironment {
 #[serde(default)]
 pub struct ServerOverrides {
     pub environment: ServerEnvironment,
+    /// A PEM file of the certificate authority the server's certificate is issued by, trusted
+    /// for this server alone beside the system's roots (a private or local TLS front, issue
+    /// #120). Every request to the server's origin trusts it; one that cannot be read is said on
+    /// each request, never left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate_authority: Option<std::path::PathBuf>,
 }
 
 impl StudioSettings {
