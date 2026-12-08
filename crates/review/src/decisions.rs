@@ -1,4 +1,4 @@
-//! A review's decisions (spec 054): the leaves a person decides, the draft of their verdicts,
+//! A review's decisions (spec 054): the leaves a person decides, the draft of what they did,
 //! the rules that keep a draft a graph, and what the footer's one action does with it.
 //!
 //! An undecided change is merged: review is finding the exceptions. Nothing here writes. A
@@ -10,15 +10,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use gq_language::{Property, ScalarKind, SchemaModel};
 use graph_store::{EntityGroups, FoldedChanges, NetChange, UndoPart};
-
-/// What a person says of a leaf.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Verdict {
-    /// Looked at, and it lands with the merge, as an undecided leaf does.
-    Accept,
-    /// It is put back to the merge base on the branch before the merge.
-    Reject,
-}
 
 /// What of a change a leaf is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -372,21 +363,27 @@ pub(crate) enum Fate {
     Undone(Undone),
 }
 
-/// What a set of leaves amounts to, as a row's mark says it.
+/// How many of a set of leaves are so.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Mark {
-    /// No leaf.
+pub(crate) enum Share {
     #[default]
     None,
-    /// Every one lands and none was looked at.
-    Open,
-    Partly,
-    /// Every one lands, looked at.
-    Accepted,
-    /// Every one is undone.
-    Rejected,
+    Some,
+    All,
+}
+
+/// What a set of leaves amounts to, as a row says it (spec 054, Outline): only the exceptions
+/// show, since an untouched change is merged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Mark {
+    /// Leaves undone for a rejection, the person's or one they follow; a conflict's are apart.
+    pub undone: Share,
+    /// Whether the person rejected any of them themselves, not only by what they need.
+    pub chosen: bool,
     /// A merge would stop on one, which keeps the target's version unless rejected.
-    Conflict,
+    pub conflict: bool,
+    /// One lands that nobody looked at.
+    pub unseen: bool,
 }
 
 /// What the footer's one action does with a draft (spec 054, Footer).
@@ -481,148 +478,143 @@ impl Finish {
     }
 }
 
-/// The person's verdicts, kept by leaf key across reads of the review. Accept says a leaf was
-/// looked at; Reject undoes it; a leaf with neither lands unseen.
+/// What the person did with a review, kept by leaf key across reads of it (spec 054): the
+/// leaves they rejected, and the leaves they looked at. The two are apart: looking writes nothing
+/// and constrains nothing, rejecting keeps the draft a graph. A leaf in neither lands unseen.
+///
+/// The keys are hashes already, so the sets hash them with Fx, not SipHash: Reject all and Mark
+/// all looked at touch every leaf of a review of up to 80,000 (spec 054, Big branches).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Draft {
-    verdicts: HashMap<LeafKey, Verdict>,
+    rejected: collections::FxHashSet<LeafKey>,
+    seen: collections::FxHashSet<LeafKey>,
 }
 
 impl Draft {
-    /// How many leaves are decided, of every review read.
+    /// How many leaves are rejected, of every review read.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.verdicts.len()
+        self.rejected.len()
     }
 
-    pub(crate) fn of(&self, leaves: &Leaves, leaf: usize) -> Option<Verdict> {
-        self.verdicts.get(leaves.keys.get(leaf)?).copied()
+    /// Whether the person rejected `leaf`.
+    pub(crate) fn is_rejected(&self, leaves: &Leaves, leaf: usize) -> bool {
+        leaves
+            .keys
+            .get(leaf)
+            .is_some_and(|key| self.rejected.contains(key))
     }
 
-    fn set(&mut self, leaves: &Leaves, leaf: usize, verdict: Option<Verdict>) {
+    /// Whether the person looked at `leaf`: opened it, or marked it, or rejected it.
+    pub(crate) fn looked_at(&self, leaves: &Leaves, leaf: usize) -> bool {
+        leaves
+            .keys
+            .get(leaf)
+            .is_some_and(|key| self.seen.contains(key) || self.rejected.contains(key))
+    }
+
+    fn set_rejected(&mut self, leaves: &Leaves, leaf: usize, rejected: bool) {
         let key = leaves.keys[leaf];
-        match verdict {
-            Some(verdict) => self.verdicts.insert(key, verdict),
-            None => self.verdicts.remove(&key),
+        if rejected {
+            self.rejected.insert(key);
+        } else {
+            self.rejected.remove(&key);
+        }
+    }
+
+    /// Marks `targets` looked at, or not: nothing else changes, whatever they need.
+    #[cfg(test)]
+    pub(crate) fn look(&mut self, leaves: &Leaves, targets: &[usize], seen: bool) {
+        for &leaf in targets {
+            self.look_one(leaves, leaf, seen);
+        }
+    }
+
+    /// Marks `leaf` looked at, or not, in one probe of each set: whether that moved it, and
+    /// whether it now counts as looked at when that changed (a rejected leaf counts either way).
+    pub(crate) fn look_one(
+        &mut self,
+        leaves: &Leaves,
+        leaf: usize,
+        seen: bool,
+    ) -> (bool, Option<bool>) {
+        let Some(&key) = leaves.keys.get(leaf) else {
+            return (false, None);
         };
-    }
-
-    /// Which leaves cannot land whatever the draft: a conflict's, and every leaf that needs
-    /// one (accepting a conflict waits for step 2). One walk for every leaf: rejecting a
-    /// conflict rejects what needs it, so these are what the conflicts reach.
-    pub(crate) fn blocked(leaves: &Leaves, conflicted: &Conflicted) -> Vec<bool> {
-        let mut blocked = vec![false; leaves.len()];
-        let roots = (0..leaves.len())
-            .filter(|&leaf| conflicted.contains(&leaves.leaves[leaf].change))
-            .collect::<Vec<_>>();
-        for leaf in leaves.reach(conflicted, roots, &leaves.rejects) {
-            blocked[leaf] = true;
+        let moved = if seen {
+            self.seen.insert(key)
+        } else {
+            self.seen.remove(&key)
+        };
+        if !moved || self.rejected.contains(&key) {
+            return (moved, None);
         }
-        blocked
+        (true, Some(seen))
     }
 
-    /// Whether any of `targets` can take `verdict`, by [`Self::blocked`].
-    pub(crate) fn can(blocked: &[bool], targets: &[usize], verdict: Verdict) -> bool {
-        match verdict {
-            Verdict::Reject => !targets.is_empty(),
-            Verdict::Accept => targets
-                .iter()
-                .any(|&leaf| !blocked.get(leaf).copied().unwrap_or(true)),
+    /// Rejects a row (spec 054): its leaves not rejected yet, and every leaf that needs one of
+    /// them; a row whose leaves all are rejected already has its rejection taken back instead
+    /// ([`Self::take_back`]).
+    pub(crate) fn reject(&mut self, leaves: &Leaves, conflicted: &Conflicted, targets: &[usize]) {
+        if targets.is_empty() {
+            return;
+        }
+        let open: Vec<usize> = targets
+            .iter()
+            .copied()
+            .filter(|&leaf| !self.is_rejected(leaves, leaf))
+            .collect();
+        if open.is_empty() {
+            self.take_back(leaves, conflicted, targets);
+            return;
+        }
+        for leaf in leaves.reach(conflicted, open, &leaves.rejects) {
+            self.set_rejected(leaves, leaf, true);
         }
     }
 
-    /// Decides a row (spec 054): its leaves without a verdict, or all of them when each has
-    /// one; a row whose leaves all hold this verdict already is cleared instead. Rejecting a leaf
-    /// rejects what needs it; accepting or clearing one lets what it needs land again, so the
-    /// draft never holds a leaf that lands without a leaf it needs.
-    pub(crate) fn decide(
+    /// Takes the rejection of `targets` back: they land, and so must every leaf they need, so a
+    /// rejection among those is taken back too.
+    pub(crate) fn take_back(
         &mut self,
         leaves: &Leaves,
         conflicted: &Conflicted,
         targets: &[usize],
-        verdict: Verdict,
     ) {
-        let blocked = match verdict {
-            Verdict::Accept => Self::blocked(leaves, conflicted),
-            Verdict::Reject => Vec::new(),
-        };
-        let able: Vec<usize> = targets
-            .iter()
-            .copied()
-            .filter(|&leaf| verdict == Verdict::Reject || !blocked[leaf])
-            .collect();
-        if able.is_empty() {
-            return;
-        }
-        let open: Vec<usize> = able
-            .iter()
-            .copied()
-            .filter(|&leaf| self.of(leaves, leaf).is_none())
-            .collect();
-        if open.is_empty()
-            && able
-                .iter()
-                .all(|&leaf| self.of(leaves, leaf) == Some(verdict))
-        {
-            self.clear(leaves, conflicted, &able);
-            return;
-        }
-        let roots = if open.is_empty() { able } else { open };
-        match verdict {
-            Verdict::Reject => {
-                for leaf in leaves.reach(conflicted, roots, &leaves.rejects) {
-                    self.set(leaves, leaf, Some(Verdict::Reject));
-                }
-            }
-            Verdict::Accept => {
-                for &leaf in &roots {
-                    self.set(leaves, leaf, Some(Verdict::Accept));
-                }
-                self.unreject_needed(leaves, conflicted, &roots, Some(Verdict::Accept));
-            }
-        }
-    }
-
-    /// Clears `targets`: they land unseen, and so must every leaf they need, so a rejection
-    /// among those is taken back too.
-    pub(crate) fn clear(&mut self, leaves: &Leaves, conflicted: &Conflicted, targets: &[usize]) {
-        for &leaf in targets {
-            self.set(leaves, leaf, None);
-        }
-        self.unreject_needed(leaves, conflicted, targets, None);
-    }
-
-    /// Every rejected leaf `roots` need, set to `to`.
-    fn unreject_needed(
-        &mut self,
-        leaves: &Leaves,
-        conflicted: &Conflicted,
-        roots: &[usize],
-        to: Option<Verdict>,
-    ) {
-        let mut root = vec![false; leaves.len()];
-        for &leaf in roots {
-            root[leaf] = true;
-        }
-        for leaf in leaves.reach(conflicted, roots.iter().copied(), &leaves.needs) {
-            if !root[leaf] && self.of(leaves, leaf) == Some(Verdict::Reject) {
-                self.set(leaves, leaf, to);
-            }
+        for leaf in leaves.reach(conflicted, targets.iter().copied(), &leaves.needs) {
+            self.set_rejected(leaves, leaf, false);
         }
     }
 
     /// What every leaf comes to: the rejected and the conflicts are undone, and so is every leaf
-    /// that needs one of them; the rest land, seen when accepted.
+    /// that needs one of them; the rest land, seen when looked at.
+    #[cfg(test)]
     pub(crate) fn fates(&self, leaves: &Leaves, conflicted: &Conflicted) -> Vec<Fate> {
+        self.tally(leaves, conflicted).0
+    }
+
+    /// [`Self::fates`], with how many leaves were looked at and how many rejected, in one probe
+    /// of each set a leaf.
+    pub(crate) fn tally(
+        &self,
+        leaves: &Leaves,
+        conflicted: &Conflicted,
+    ) -> (Vec<Fate>, usize, usize) {
+        let (mut looked, mut rejected) = (0, 0);
         let mut fates: Vec<Fate> = (0..leaves.len())
-            .map(|leaf| match self.of(leaves, leaf) {
-                Some(Verdict::Reject) => Fate::Undone(Undone::Rejected),
-                _ if conflicted.contains(&leaves.leaves[leaf].change) => {
+            .map(|leaf| {
+                let key = leaves.keys[leaf];
+                let is_rejected = self.rejected.contains(&key);
+                let seen = is_rejected || self.seen.contains(&key);
+                looked += usize::from(seen);
+                rejected += usize::from(is_rejected);
+                if is_rejected {
+                    Fate::Undone(Undone::Rejected)
+                } else if conflicted.contains(&leaves.leaves[leaf].change) {
                     Fate::Undone(Undone::Conflict)
+                } else {
+                    Fate::Lands { seen }
                 }
-                verdict => Fate::Lands {
-                    seen: verdict == Some(Verdict::Accept),
-                },
             })
             .collect();
         let roots: Vec<usize> = (0..leaves.len())
@@ -633,46 +625,30 @@ impl Draft {
                 fates[leaf] = Fate::Undone(Undone::Follows);
             }
         }
-        fates
-    }
-
-    /// How many of `targets` were looked at (accepted or rejected).
-    #[cfg(test)]
-    pub(crate) fn looked_at(&self, leaves: &Leaves, targets: &[usize]) -> usize {
-        targets
-            .iter()
-            .filter(|&&leaf| self.of(leaves, leaf).is_some())
-            .count()
+        (fates, looked, rejected)
     }
 
     /// The mark of `targets` under `fates`.
     pub(crate) fn mark(fates: &[Fate], targets: &[usize]) -> Mark {
-        let of = |leaf: usize| fates.get(leaf).copied();
-        if targets.is_empty() {
-            Mark::None
-        } else if targets
-            .iter()
-            .any(|&leaf| of(leaf) == Some(Fate::Undone(Undone::Conflict)))
-        {
-            Mark::Conflict
-        } else if targets
-            .iter()
-            .all(|&leaf| matches!(of(leaf), Some(Fate::Undone(_))))
-        {
-            Mark::Rejected
-        } else if targets
-            .iter()
-            .all(|&leaf| of(leaf) == Some(Fate::Lands { seen: true }))
-        {
-            Mark::Accepted
-        } else if targets
-            .iter()
-            .all(|&leaf| of(leaf) == Some(Fate::Lands { seen: false }))
-        {
-            Mark::Open
-        } else {
-            Mark::Partly
+        let mut mark = Mark::default();
+        let mut undone = 0;
+        for &leaf in targets {
+            match fates.get(leaf) {
+                Some(Fate::Lands { seen }) => mark.unseen |= !seen,
+                Some(Fate::Undone(Undone::Conflict)) => mark.conflict = true,
+                Some(Fate::Undone(why)) => {
+                    undone += 1;
+                    mark.chosen |= *why == Undone::Rejected;
+                }
+                None => {}
+            }
         }
+        mark.undone = match undone {
+            0 => Share::None,
+            n if n == targets.len() => Share::All,
+            _ => Share::Some,
+        };
+        mark
     }
 
     /// What the undo puts back, by change: the whole entity when a whole leaf is undone, else
@@ -840,19 +816,14 @@ mod tests {
             assert!(leaves.leaf_of(change, None).is_some());
         }
         let mut draft = Draft::default();
-        draft.decide(
-            &leaves,
-            &none,
-            &[leaf(&leaves, 0, Some("title"))],
-            Verdict::Reject,
-        );
+        draft.reject(&leaves, &none, &[leaf(&leaves, 0, Some("title"))]);
         let fates = draft.fates(&leaves, &none);
         // One of two undone: the title alone goes back.
         assert_eq!(
             Draft::undo_parts(&leaves, &fates),
             [(0, UndoPart::Properties(vec!["title".into()]))]
         );
-        draft.decide(&leaves, &none, leaves.of_change(0), Verdict::Reject);
+        draft.reject(&leaves, &none, leaves.of_change(0));
         let fates = draft.fates(&leaves, &none);
         let parts = Draft::undo_parts(&leaves, &fates);
         let UndoPart::Properties(names) = &parts[0].1 else {
@@ -899,33 +870,34 @@ mod tests {
             })
         );
         assert_eq!(finish.label("main"), "Merge into main · 7 changes");
-        draft.decide(&leaves, &none, &[leaf(&leaves, 1, None)], Verdict::Accept);
+        draft.look(&leaves, &[leaf(&leaves, 1, None)], true);
         let finish = Finish::of(&leaves, &draft.fates(&leaves, &none));
         assert_eq!(finish.label("main"), "Merge into main · 7 changes");
         let Finish::Merge(plan) = finish else {
             panic!()
         };
-        assert_eq!(plan.unseen, 6, "Accept marks it looked at");
-        assert_eq!(draft.looked_at(&leaves, &all), 1);
-        draft.decide(
-            &leaves,
-            &none,
-            &[leaf(&leaves, 0, Some("title"))],
-            Verdict::Reject,
-        );
+        assert_eq!(plan.unseen, 6, "looking at it changes nothing else");
+        let looked = |draft: &Draft| all.iter().filter(|&&l| draft.looked_at(&leaves, l)).count();
+        assert_eq!(looked(&draft), 1);
+        draft.reject(&leaves, &none, &[leaf(&leaves, 0, Some("title"))]);
         assert_eq!(
             Finish::of(&leaves, &draft.fates(&leaves, &none)).label("main"),
             "Merge 6 · undo 1 rejected"
         );
-        // Everything rejected deletes the branch; the same again clears it, and it all lands.
-        draft.decide(&leaves, &none, &all, Verdict::Reject);
-        draft.decide(&leaves, &none, &all, Verdict::Reject);
+        // Everything rejected deletes the branch; the same again takes it back, and it all
+        // lands, seen as far as it was looked at: a rejection is a look, taken back with it.
+        draft.reject(&leaves, &none, &all);
+        assert_eq!(looked(&draft), 7);
         assert_eq!(
             Finish::of(&leaves, &draft.fates(&leaves, &none)),
             Finish::Delete
         );
-        draft.decide(&leaves, &none, &all, Verdict::Reject);
-        assert_eq!(draft.looked_at(&leaves, &all), 0);
+        draft.reject(&leaves, &none, &all);
+        assert_eq!(looked(&draft), 1);
+        draft.look(&leaves, &all, true);
+        assert_eq!(looked(&draft), 7);
+        draft.look(&leaves, &all, false);
+        assert_eq!(looked(&draft), 0);
         // A fold with nothing in it still merges, for its history.
         assert_eq!(
             Finish::of(&Leaves::default(), &[]).label("main"),
@@ -944,16 +916,21 @@ mod tests {
         );
         let mut draft = Draft::default();
         // Rejecting a new end rejects the relationship that needs it; Theo stays.
-        draft.decide(&leaves, &none, &[lumen], Verdict::Reject);
-        assert_eq!(draft.of(&leaves, works), Some(Verdict::Reject));
-        assert_eq!(draft.of(&leaves, theo), None);
-        // Accepting the relationship again takes its end's rejection back.
-        draft.decide(&leaves, &none, &[works], Verdict::Accept);
-        assert_eq!(draft.of(&leaves, lumen), Some(Verdict::Accept));
-        // So does clearing it: what lands unseen needs its end to land.
-        draft.decide(&leaves, &none, &[lumen], Verdict::Reject);
-        draft.clear(&leaves, &none, &[works]);
-        assert_eq!(draft.of(&leaves, lumen), None);
+        draft.reject(&leaves, &none, &[lumen]);
+        assert!(draft.is_rejected(&leaves, works));
+        assert!(!draft.is_rejected(&leaves, theo));
+        // Taking the relationship's rejection back takes its end's back: it needs it to land.
+        draft.take_back(&leaves, &none, &[works]);
+        assert!(!draft.is_rejected(&leaves, lumen));
+        // Looking at it does not: looking constrains nothing.
+        draft.reject(&leaves, &none, &[lumen]);
+        draft.look(&leaves, &[works], true);
+        assert!(draft.is_rejected(&leaves, lumen));
+        draft.reject(&leaves, &none, &[works]);
+        assert!(
+            !draft.is_rejected(&leaves, lumen),
+            "rejected already: taken back"
+        );
         let fates = draft.fates(&leaves, &none);
         assert!(lands(&fates, works) && lands(&fates, lumen));
     }
@@ -964,10 +941,11 @@ mod tests {
         let none = Conflicted::new();
         let (gone, works) = (leaf(&leaves, 4, None), leaf(&leaves, 5, None));
         let mut draft = Draft::default();
-        draft.decide(&leaves, &none, &[works], Verdict::Reject);
-        assert_eq!(draft.of(&leaves, gone), Some(Verdict::Reject));
-        draft.decide(&leaves, &none, &[gone], Verdict::Accept);
-        assert_eq!(draft.of(&leaves, works), Some(Verdict::Accept));
+        draft.reject(&leaves, &none, &[works]);
+        assert!(draft.is_rejected(&leaves, gone));
+        // Gone removed again, the relationship cannot come back to it.
+        draft.take_back(&leaves, &none, &[gone]);
+        assert!(!draft.is_rejected(&leaves, works));
     }
 
     /// Review of #205, P1: an existing relationship moved, under its id, to a node the branch
@@ -1005,19 +983,11 @@ mod tests {
             leaf(&leaves, 2, None),
         );
         let mut draft = Draft::default();
-        draft.decide(&leaves, &none, &[lumen], Verdict::Reject);
-        assert_eq!(
-            draft.of(&leaves, moved),
-            Some(Verdict::Reject),
-            "it needs Lumen"
-        );
+        draft.reject(&leaves, &none, &[lumen]);
+        assert!(draft.is_rejected(&leaves, moved), "it needs Lumen");
         let mut draft = Draft::default();
-        draft.decide(&leaves, &none, &[moved], Verdict::Reject);
-        assert_eq!(
-            draft.of(&leaves, gone),
-            Some(Verdict::Reject),
-            "undone, it ends at Gone"
-        );
+        draft.reject(&leaves, &none, &[moved]);
+        assert!(draft.is_rejected(&leaves, gone), "undone, it ends at Gone");
         let fates = draft.fates(&leaves, &none);
         assert!(!lands(&fates, gone) && lands(&fates, lumen));
     }
@@ -1042,25 +1012,26 @@ mod tests {
         let none = Conflicted::new();
         let (old, new) = (leaf(&leaves, 1, None), leaf(&leaves, 2, None));
         let mut draft = Draft::default();
-        draft.decide(&leaves, &none, &[old], Verdict::Reject);
-        assert_eq!(draft.of(&leaves, new), Some(Verdict::Reject));
-        draft.decide(&leaves, &none, &[new], Verdict::Accept);
-        assert_eq!(draft.of(&leaves, old), Some(Verdict::Accept));
+        draft.reject(&leaves, &none, &[old]);
+        assert!(draft.is_rejected(&leaves, new));
+        draft.take_back(&leaves, &none, &[new]);
+        assert!(!draft.is_rejected(&leaves, old));
     }
 
     /// A conflict keeps the target's version unless rejected, and is decided whole. Review of
-    /// #205, P2: one accepted before the dry run found it is a conflict again, not a decided
-    /// change, and what needs it does not land.
+    /// #205, P2: one looked at before the dry run found it is a conflict all the same, and what
+    /// needs it does not land.
     #[test]
-    fn a_conflict_keeps_the_targets_version_whatever_was_accepted_before() {
+    fn a_conflict_keeps_the_targets_version_whatever_was_looked_at_before() {
         let (_, leaves) = review();
         let all = leaves.all();
         let mut draft = Draft::default();
-        // Accepted while the dry run was still out.
-        draft.decide(&leaves, &Conflicted::new(), &all, Verdict::Accept);
+        // Looked at while the dry run was still out.
+        draft.look(&leaves, &all, true);
         let conflicted: Conflicted = [0, 2].into();
         let fates = draft.fates(&leaves, &conflicted);
-        assert_eq!(Draft::mark(&fates, leaves.of_change(0)), Mark::Conflict);
+        let mark = Draft::mark(&fates, leaves.of_change(0));
+        assert!(mark.conflict && mark.undone == Share::None, "{mark:?}");
         let works = leaf(&leaves, 3, None);
         assert_eq!(
             fates[works],
@@ -1081,18 +1052,14 @@ mod tests {
             finish.label("main"),
             "Merge 3 · undo 1 rejected · keep main's version of 2 conflicts"
         );
-        let blocked = Draft::blocked(&leaves, &conflicted);
-        assert!(!Draft::can(&blocked, leaves.of_change(0), Verdict::Accept));
-        assert!(!Draft::can(&blocked, &[works], Verdict::Accept));
         // Rejecting one property of the conflicting node rejects it whole.
-        draft.decide(
-            &leaves,
-            &conflicted,
-            &[leaf(&leaves, 0, Some("title"))],
-            Verdict::Reject,
-        );
+        draft.reject(&leaves, &conflicted, &[leaf(&leaves, 0, Some("title"))]);
         let fates = draft.fates(&leaves, &conflicted);
-        assert_eq!(Draft::mark(&fates, leaves.of_change(0)), Mark::Rejected);
+        let mark = Draft::mark(&fates, leaves.of_change(0));
+        assert!(
+            !mark.conflict && mark.undone == Share::All && mark.chosen,
+            "{mark:?}"
+        );
     }
 
     /// Big branches (spec 054): the footer writes its counts grouped. A 1,726-change review
@@ -1121,19 +1088,18 @@ mod tests {
         let (folded, leaves) = review();
         let none = Conflicted::new();
         let mut draft = Draft::default();
-        draft.decide(&leaves, &none, &[leaf(&leaves, 1, None)], Verdict::Accept);
+        draft.look(&leaves, &[leaf(&leaves, 1, None)], true);
+        draft.reject(&leaves, &none, &[leaf(&leaves, 4, None)]);
         // Read again: the same changes in another order keep their decisions by key.
         let mut changes = folded.changes.clone();
         changes.swap(1, 2);
         let again = super::tests::folded(changes);
         let regrouped = EntityGroups::new(&again, Some(&schema()));
         let reread = Leaves::new(&again, &regrouped, Some(&schema()), &[0, 2, 1, 3, 4, 5]);
-        assert_eq!(
-            draft.of(&reread, leaf(&reread, 2, None)),
-            Some(Verdict::Accept)
-        );
+        assert!(draft.looked_at(&reread, leaf(&reread, 2, None)));
+        assert!(draft.is_rejected(&reread, leaf(&reread, 4, None)));
         // Theo changed again since: another mark, open again.
         let moved = Leaves::new(&again, &regrouped, Some(&schema()), &[0, 2, 9, 3, 4, 5]);
-        assert_eq!(draft.of(&moved, leaf(&moved, 2, None)), None);
+        assert!(!draft.looked_at(&moved, leaf(&moved, 2, None)));
     }
 }

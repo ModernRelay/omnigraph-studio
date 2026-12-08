@@ -829,8 +829,7 @@ impl ReviewView {
             );
         }
         let plan = self.plan()?;
-        let (accepted, rejected) = (self.digest.accepted, self.digest.rejected);
-        let looked = accepted + rejected;
+        let (looked, rejected) = (self.digest.looked, self.digest.rejected);
         let total = data.leaves.len();
         let fraction = |count: usize| count as f32 / total.max(1) as f32;
         let bar = h_flex()
@@ -843,8 +842,8 @@ impl ReviewView {
             .child(
                 div()
                     .h_full()
-                    .w(gpui::relative(fraction(accepted)))
-                    .bg(Color::Created.color(cx)),
+                    .w(gpui::relative(fraction(looked.saturating_sub(rejected))))
+                    .bg(Color::Muted.color(cx)),
             )
             .child(
                 div()

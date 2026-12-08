@@ -1266,22 +1266,20 @@ pub mod review {
             NextLeaf,
             /// Select the record's previous change.
             PreviousLeaf,
-            /// Mark the selected change, or the entity's changes, looked at: they land with the
-            /// merge, as any change not rejected does.
-            Accept,
             /// Reject the selected change, or the entity's changes: they are undone on the
-            /// branch before the merge.
+            /// branch before the merge. Again, it takes the rejection back.
             Reject,
-            /// Clear the decisions on the selected change, or the entity's changes.
-            ClearDecision,
-            /// Mark every change of the selected entity's type looked at.
-            AcceptType,
-            /// Reject every change of the selected entity's type.
+            /// Mark the selected change, or the entity's changes, as not looked at, as before it
+            /// was opened.
+            MarkNotLookedAt,
+            /// Reject every change of the selected entity's type; again, take it back.
             RejectType,
-            /// Mark every change on the branch looked at.
-            AcceptBranch,
-            /// Reject every change on the branch.
+            /// Mark every change of the selected entity's type looked at.
+            MarkTypeLookedAt,
+            /// Reject every change on the branch; again, take every rejection back.
             RejectBranch,
+            /// Mark every change on the branch looked at.
+            MarkBranchLookedAt,
             /// See what merging comes to, the undo of what was rejected, the merge or the
             /// deletion, before it runs.
             Finish,

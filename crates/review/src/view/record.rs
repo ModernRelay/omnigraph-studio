@@ -9,8 +9,9 @@ use gq_language::builder;
 use graph_store::relationship_words;
 
 use super::*;
-use crate::decisions::{Draft, Mark};
-use crate::view::outline::{CONFLICT_ACCEPT, Level, mark_element};
+use crate::decisions::Draft;
+use crate::decisions::Share;
+use crate::view::outline::Level;
 
 /// Relationships read per relationship group for a record: the record shows what a change sits
 /// among, not every neighbour; the node's page lists them all.
@@ -273,54 +274,36 @@ impl ReviewView {
             let leaves = data.leaves.of_group(group).to_vec();
             if !leaves.is_empty() {
                 let mark = Draft::mark(&self.digest.fates, &leaves);
-                let can_accept = Draft::can(&self.digest.blocked, &leaves, Verdict::Accept);
                 let focus = self.focus_handle.clone();
-                let reject = studio_ui::ds::button("record-reject", "Reject")
-                    .style(ButtonStyle::Outlined)
-                    .start_icon(Icon::new(IconName::Close))
-                    .toggle_state(mark == Mark::Rejected)
-                    .key_binding(KeyBinding::for_action_in(&Reject, &focus, cx))
-                    .tip_fn({
-                        let focus = focus.clone();
-                        let branch = self.branch.clone();
-                        move |_, cx| {
-                            studio_ui::ds::tooltip_for_action_in_view(
-                                format!("Undo this on {branch} before the merge"),
-                                &Reject,
-                                &focus,
-                                cx,
-                            )
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.decide_level(Level::Entity(group), Verdict::Reject, cx)
-                    }));
-                let accept = studio_ui::ds::button("record-accept", "Accept")
-                    .style(ButtonStyle::Outlined)
-                    .start_icon(Icon::new(IconName::Check))
-                    .toggle_state(mark == Mark::Accepted)
-                    .disabled(!can_accept)
-                    .key_binding(KeyBinding::for_action_in(&Accept, &focus, cx))
-                    .tip_fn({
-                        let focus = focus.clone();
-                        let target = self.target.clone();
-                        move |_, cx| {
-                            if can_accept {
-                                studio_ui::ds::tooltip_for_action_in_view(
-                                    format!("Let this land in {target} with the merge"),
-                                    &Accept,
-                                    &focus,
-                                    cx,
-                                )
+                let rejected = mark.undone == Share::All && mark.chosen;
+                let reject = studio_ui::ds::button(
+                    "record-reject",
+                    if rejected { "Rejected" } else { "Reject" },
+                )
+                .style(ButtonStyle::Outlined)
+                .start_icon(Icon::new(IconName::Close))
+                .toggle_state(rejected)
+                .key_binding(KeyBinding::for_action_in(&Reject, &focus, cx))
+                .tip_fn({
+                    let focus = focus.clone();
+                    let branch = self.branch.clone();
+                    move |_, cx| {
+                        studio_ui::ds::tooltip_for_action_in_view(
+                            if rejected {
+                                "Take the rejection back".to_owned()
                             } else {
-                                studio_ui::ds::tooltip_view(CONFLICT_ACCEPT, cx)
-                            }
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.decide_level(Level::Entity(group), Verdict::Accept, cx)
-                    }));
-                actions = actions.child(reject).child(accept);
+                                format!("Undo this on {branch} before the merge")
+                            },
+                            &Reject,
+                            &focus,
+                            cx,
+                        )
+                    }
+                })
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.reject_level(Level::Entity(group), cx)),
+                );
+                actions = actions.child(reject);
             }
         }
         if let Some(own) = g.change.filter(|&own| self.editable(own, cx)) {
@@ -409,57 +392,36 @@ impl ReviewView {
             )
     }
 
-    /// The decision cell at a leaf row's end: its mark, and Accept and Reject on hover.
+    /// The decision cell at a leaf row's end: a conflict's mark, and the reject control, shown
+    /// on hover or while the leaf is selected, and kept while it is rejected (spec 054).
     fn leaf_cell(
         &self,
         id: SharedString,
         leaves: Vec<usize>,
         hover: SharedString,
+        selected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.data.is_none() || !self.decides() || leaves.is_empty() {
+        if self.data.is_none() || leaves.is_empty() {
             return div().into_any_element();
         }
         let mark = Draft::mark(&self.digest.fates, &leaves);
-        let can_accept = Draft::can(&self.digest.blocked, &leaves, Verdict::Accept);
-        let button = |verdict: Verdict, cx: &mut Context<Self>| {
-            let leaves = leaves.clone();
-            let (icon, on, title) = match verdict {
-                Verdict::Accept => (
-                    IconName::Check,
-                    mark == Mark::Accepted,
-                    "Looked at: it lands",
-                ),
-                Verdict::Reject => (
-                    IconName::Close,
-                    mark == Mark::Rejected,
-                    "Reject: undo it before the merge",
-                ),
-            };
-            let blocked = verdict == Verdict::Accept && !can_accept;
-            studio_ui::ds::row_icon_button(SharedString::from(format!("{id}-{verdict:?}")), icon)
-                .style(ButtonStyle::Subtle)
-                .toggle_state(on)
-                .disabled(blocked)
-                .visible_on_hover(hover.clone())
-                .tip(studio_ui::ds::tooltip(if blocked {
-                    CONFLICT_ACCEPT
-                } else {
-                    title
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| this.decide(&leaves, verdict, cx)))
-        };
         h_flex()
             .flex_none()
             .gap(px(space::WITHIN))
             .items_center()
-            .child(button(Verdict::Accept, cx))
-            .child(button(Verdict::Reject, cx))
-            .child(mark_element(
-                SharedString::from(format!("{id}-mark")),
-                mark,
-                cx,
-            ))
+            .when(mark.conflict, |cell| {
+                cell.child(
+                    h_flex()
+                        .id(SharedString::from(format!("{id}-conflict")))
+                        .child(studio_ui::ds::icon::meta(IconName::Warning).color(Color::Conflict))
+                        .tip(studio_ui::ds::tooltip(format!(
+                            "Conflicts with {0}: {0} keeps its version",
+                            self.target
+                        ))),
+                )
+            })
+            .child(self.reject_control(id, leaves, mark, hover, selected, cx))
             .into_any_element()
     }
 
@@ -572,6 +534,7 @@ impl ReviewView {
                             SharedString::from(format!("leaf-{own}-{at}")),
                             vec![leaf],
                             hover.clone(),
+                            selected,
                             cx,
                         ),
                         None => div().into_any_element(),
@@ -679,8 +642,8 @@ impl ReviewView {
             && self.decides()
         {
             let hint = studio_ui::ds::text::meta(match net {
-                Some(NetChange::Added) => "Accept keeps it; Reject removes it from the branch.",
-                _ => "Accept removes it; Reject puts it back on the branch.",
+                Some(NetChange::Added) => "Reject removes it from the branch before the merge.",
+                _ => "Reject puts it back on the branch before the merge.",
             });
             section = section.child(hint);
         }
@@ -719,6 +682,7 @@ impl ReviewView {
                 SharedString::from(format!("leaf-edge-{change}")),
                 leaves,
                 hover.clone(),
+                leaf_selected,
                 cx,
             );
             let line =

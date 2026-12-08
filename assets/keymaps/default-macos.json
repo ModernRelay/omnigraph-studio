@@ -432,12 +432,11 @@
       "n": "studio_review::NextOpen",
       "]": "studio_review::NextLeaf",
       "[": "studio_review::PreviousLeaf",
-      "a": "studio_review::Accept",
       "x": "studio_review::Reject",
-      "u": "studio_review::ClearDecision",
-      "shift-a": "studio_review::AcceptType",
+      "u": "studio_review::MarkNotLookedAt",
+      "shift-a": "studio_review::MarkTypeLookedAt",
       "shift-x": "studio_review::RejectType",
-      "alt-a": "studio_review::AcceptBranch",
+      "alt-a": "studio_review::MarkBranchLookedAt",
       "alt-x": "studio_review::RejectBranch",
       "o": "studio_changes::OpenChanged"
     }

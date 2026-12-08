@@ -31,9 +31,9 @@ use serde_json::Value;
 use studio_actions::changes::OpenChanged;
 use studio_actions::graph::OpenNodePage;
 use studio_actions::review::{
-    Accept, AcceptBranch, AcceptType, CancelFinish, ClearDecision, ConfirmFinish, EditChange,
-    Finish, NextChange, NextLeaf, NextOpen, PreviousChange, PreviousLeaf, Reject, RejectBranch,
-    RejectType, Summarize,
+    CancelFinish, ConfirmFinish, EditChange, Finish, MarkBranchLookedAt, MarkNotLookedAt,
+    MarkTypeLookedAt, NextChange, NextLeaf, NextOpen, PreviousChange, PreviousLeaf, Reject,
+    RejectBranch, RejectType, Summarize,
 };
 use studio_actions::workspace::Refresh;
 use studio_actions::{ViewKind, ViewLink};
@@ -48,7 +48,7 @@ use ui::prelude::*;
 use ui::{KeyBinding, PopoverMenu, Severity};
 
 use crate::conflicts::{conflict_wording, resolution_hint};
-use crate::decisions::{Conflicted, Draft, Fate, Leaves, Verdict};
+use crate::decisions::{Conflicted, Draft, Fate, Leaves};
 use crate::scope_menu::{ReviewCommit, ScopeMenu};
 use crate::summary;
 
@@ -338,7 +338,6 @@ type GroupId = (bool, String, String);
 /// type by kind and name, an entity by kind, type and id. The reader's place is kept by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum RowKey<'a> {
-    Branch,
     Type(bool, &'a str),
     Entity(bool, &'a str, &'a str),
 }
@@ -1307,7 +1306,7 @@ impl ReviewView {
     fn row_of_group(&self, group: usize) -> Option<usize> {
         self.rows
             .iter()
-            .position(|row| matches!(row, outline::Row::Entity(ix) if *ix == group))
+            .position(|row| matches!(row, outline::Row::Entity { group: g, .. } if *g == group))
     }
 
     /// The node whose card holds the selected change, as the inspector shows it (spec 020): a
@@ -1351,8 +1350,13 @@ impl ReviewView {
         }
     }
 
-    /// Selects a change, on its entity's card, and scrolls the card into view.
+    /// Selects a change, on its entity's card, and scrolls the card into view. Shown in the
+    /// record, its entity's changes are looked at, as a message read is (spec 054).
     fn select(&mut self, change: usize, cx: &mut Context<Self>) {
+        if let Some(group) = self.group_of(change) {
+            let leaves = self.level_leaves(outline::Level::Entity(group));
+            self.look(&leaves, true, cx);
+        }
         if change < self.change_count() {
             if self.group_of(change) != self.selected_group_ix() {
                 self.selected_leaf = None;
@@ -1395,8 +1399,8 @@ impl ReviewView {
         self.rows
             .iter()
             .filter_map(|row| match row {
-                outline::Row::Entity(ix) => Some(*ix),
-                _ => None,
+                outline::Row::Entity { group, .. } => Some(*group),
+                outline::Row::Type(_) => None,
             })
             .collect()
     }
@@ -1490,6 +1494,11 @@ impl ReviewView {
         if !shown {
             let first = visible.first().copied();
             self.selected = first.and_then(|group| data.groups.groups[group].primary());
+            // Shown in the record, it is looked at, as the first message a mailbox opens on is.
+            if let Some(group) = first {
+                let leaves = self.level_leaves(outline::Level::Entity(group));
+                self.note_looked(&leaves, true);
+            }
         }
     }
 
@@ -1518,12 +1527,11 @@ impl ReviewView {
     /// entity by what it is ([`group_id`]).
     fn row_key(&self, row: outline::Row) -> Option<RowKey<'_>> {
         Some(match row {
-            outline::Row::Branch => RowKey::Branch,
             outline::Row::Type(at) => {
                 let t = self.types.get(at)?;
                 RowKey::Type(t.is_edge, &t.type_name)
             }
-            outline::Row::Entity(group) => {
+            outline::Row::Entity { group, .. } => {
                 let group = self.data.as_ref()?.groups.groups.get(group)?;
                 RowKey::Entity(group.is_edge, &group.type_name, &group.id)
             }
@@ -1779,47 +1787,42 @@ impl ReviewView {
         cx.notify();
     }
 
-    /// Decides `leaves` (spec 054, the prototype's toggle): nothing is written. A summary open
-    /// and not started closes, since it said what the draft was.
-    fn decide(&mut self, leaves: &[usize], verdict: Verdict, cx: &mut Context<Self>) {
+    /// Rejects `leaves`, or takes their rejection back when every one is rejected (spec 054):
+    /// nothing is written. A summary open and not started closes, since it said what the draft
+    /// was.
+    fn reject(&mut self, leaves: &[usize], cx: &mut Context<Self>) {
         if !self.decides() || self.finish_running() {
             return;
         }
         let Some(data) = &self.data else { return };
-        self.draft
-            .decide(&data.leaves, &self.conflicted, leaves, verdict);
+        self.draft.reject(&data.leaves, &self.conflicted, leaves);
         self.refresh_digest();
         self.close_finish_unstarted();
         cx.notify();
     }
 
-    fn decide_level(&mut self, level: outline::Level, verdict: Verdict, cx: &mut Context<Self>) {
+    fn reject_level(&mut self, level: outline::Level, cx: &mut Context<Self>) {
         let leaves = self.level_leaves(level);
-        self.decide(&leaves, verdict, cx);
+        self.reject(&leaves, cx);
     }
 
-    /// The keys' decision: on the leaf selected in the record, the selected entity, or its
-    /// type.
-    fn decide_selected(&mut self, of_type: bool, verdict: Verdict, cx: &mut Context<Self>) {
+    /// X and ⇧X: rejects the leaf selected in the record, the selected entity, or its type.
+    fn reject_selected(&mut self, of_type: bool, cx: &mut Context<Self>) {
         if !self.cards_shown() {
             return;
         }
         let leaves = self.selected_leaves(of_type);
-        self.decide(&leaves, verdict, cx);
+        self.reject(&leaves, cx);
     }
 
-    /// U: clears the decisions on the selected leaf or entity; what it needs lands again.
-    fn clear_selected(&mut self, cx: &mut Context<Self>) {
-        if !self.cards_shown() || !self.decides() || self.finish_running() {
+    /// U and ⇧A: marks the leaf selected in the record or the selected entity not looked at,
+    /// or the selected entity's type looked at.
+    fn look_selected(&mut self, of_type: bool, seen: bool, cx: &mut Context<Self>) {
+        if !self.cards_shown() {
             return;
         }
-        let leaves = self.selected_leaves(false);
-        if let Some(data) = &self.data {
-            self.draft.clear(&data.leaves, &self.conflicted, &leaves);
-        }
-        self.refresh_digest();
-        self.close_finish_unstarted();
-        cx.notify();
+        let leaves = self.selected_leaves(of_type);
+        self.look(&leaves, seen, cx);
     }
 
     /// N: the next entity with a conflict not rejected, else the next with a change nobody
@@ -1841,7 +1844,7 @@ impl ReviewView {
             .map_or(0, |at| at + 1);
         let unseen = |group: usize, conflicts: bool| {
             data.leaves.of_group(group).iter().any(|&leaf| {
-                let decided = self.draft.of(&data.leaves, leaf).is_some();
+                let decided = self.draft.looked_at(&data.leaves, leaf);
                 let conflict = matches!(
                     self.digest.fates.get(leaf),
                     Some(Fate::Undone(crate::decisions::Undone::Conflict))
@@ -2779,9 +2782,18 @@ impl ReviewView {
             if !changed || self.made_by.is_empty() {
                 facts.push(studio_ui::ds::text::meta(sentence).into_any_element());
             } else {
+                // The totals, said once here: the outline's rows say only the exceptions.
+                let changes = self.data.as_ref().map_or(0, |data| data.leaves.len());
                 facts.push(
-                    studio_ui::ds::meta(IconName::GitCommit, self.made_by.clone())
-                        .into_any_element(),
+                    studio_ui::ds::meta(
+                        IconName::GitCommit,
+                        format!(
+                            "{} · {}",
+                            studio_ui::plural(changes, "change", "changes"),
+                            self.made_by
+                        ),
+                    )
+                    .into_any_element(),
                 );
             }
         } else if !sentence.is_empty() {
@@ -2838,7 +2850,10 @@ impl ReviewView {
                                         "review-scope-chip",
                                         scope_menu,
                                     ))
-                                    .when(ready, |row| row.child(self.render_summarize_button(cx))),
+                                    .when(ready, |row| row.child(self.render_summarize_button(cx)))
+                                    .when(ready && changed, |row| {
+                                        row.child(self.render_decisions_menu(cx))
+                                    }),
                             ),
                     )
                     .child(studio_ui::ds::text::heading(format!(
@@ -2851,6 +2866,29 @@ impl ReviewView {
             )
             .children(self.render_ai_summary(cx))
             .children(self.render_notices(cx))
+            .into_any_element()
+    }
+
+    /// The header's … menu: what is done to every change at once, Reject all and Mark all looked
+    /// at, each with its key (spec 054). The outline has no row for the whole branch.
+    fn render_decisions_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        PopoverMenu::new("review-decisions")
+            // The tooltip is the menu's: shown only while the menu is closed.
+            .trigger_with_tooltip(
+                studio_ui::ds::icon_button("review-decisions-button", IconName::Ellipsis)
+                    .aria_label("Every change"),
+                |_, cx| studio_ui::ds::tooltip_view("Every change", cx),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| {
+                Some(outline::menu_for(
+                    &view,
+                    ReviewView::branch_menu,
+                    window,
+                    cx,
+                ))
+            })
             .into_any_element()
     }
 
@@ -4295,25 +4333,27 @@ impl Render for ReviewView {
             .on_action(cx.listener(|this, _: &NextLeaf, _, cx| this.step_leaf(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousLeaf, _, cx| this.step_leaf(false, cx)))
             // Deciding writes nothing; it is offered wherever this review decides (spec 054).
+            // Looking writes nothing and decides nothing: it is offered on any review read.
+            .when(self.data.is_some(), |view| {
+                view.on_action(cx.listener(|this, _: &MarkNotLookedAt, _, cx| {
+                    this.look_selected(false, false, cx)
+                }))
+                .on_action(cx.listener(|this, _: &MarkTypeLookedAt, _, cx| {
+                    this.look_selected(true, true, cx)
+                }))
+                .on_action(cx.listener(|this, _: &MarkBranchLookedAt, _, cx| {
+                    this.look_level(outline::Level::Branch, true, cx)
+                }))
+            })
             .when(decides, |view| {
-                view.on_action(cx.listener(|this, _: &Accept, _, cx| {
-                    this.decide_selected(false, Verdict::Accept, cx)
-                }))
-                .on_action(cx.listener(|this, _: &Reject, _, cx| {
-                    this.decide_selected(false, Verdict::Reject, cx)
-                }))
-                .on_action(cx.listener(|this, _: &ClearDecision, _, cx| this.clear_selected(cx)))
-                .on_action(cx.listener(|this, _: &AcceptType, _, cx| {
-                    this.decide_selected(true, Verdict::Accept, cx)
-                }))
-                .on_action(cx.listener(|this, _: &RejectType, _, cx| {
-                    this.decide_selected(true, Verdict::Reject, cx)
-                }))
-                .on_action(cx.listener(|this, _: &AcceptBranch, _, cx| {
-                    this.decide_level(outline::Level::Branch, Verdict::Accept, cx)
-                }))
+                view.on_action(
+                    cx.listener(|this, _: &Reject, _, cx| this.reject_selected(false, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &RejectType, _, cx| this.reject_selected(true, cx)),
+                )
                 .on_action(cx.listener(|this, _: &RejectBranch, _, cx| {
-                    this.decide_level(outline::Level::Branch, Verdict::Reject, cx)
+                    this.reject_level(outline::Level::Branch, cx)
                 }))
             })
             // The footer's action is registered only while it can run, as its button says
@@ -4537,14 +4577,13 @@ pub(crate) mod tests {
         let shown = |query: &str| {
             let matched = data.search.matches(query);
             let (rows, types) = outline::rows(&data, matched.as_deref(), &HashSet::new());
-            assert_eq!(rows.first(), Some(&outline::Row::Branch));
+            assert!(matches!(rows.first(), Some(outline::Row::Type(0)) | None));
             rows.iter()
-                .filter_map(|row| match row {
-                    outline::Row::Branch => None,
+                .map(|row| match row {
                     outline::Row::Type(ix) => {
-                        Some(format!("{} +{}", types[*ix].type_name, types[*ix].added))
+                        format!("{} +{}", types[*ix].type_name, types[*ix].added)
                     }
-                    outline::Row::Entity(ix) => Some(data.groups.groups[*ix].id.clone()),
+                    outline::Row::Entity { group, .. } => data.groups.groups[*group].id.clone(),
                 })
                 .collect::<Vec<_>>()
         };
@@ -4556,7 +4595,7 @@ pub(crate) mod tests {
         // A folded type keeps its row and hides its entities.
         let folded_types: HashSet<(bool, String)> = [(false, "Note".to_owned())].into();
         let (rows, _) = outline::rows(&data, None, &folded_types);
-        assert_eq!(rows.len(), 1 + 2 + 1);
+        assert_eq!(rows.len(), 2 + 1);
         // A conflict finds its entity's change by type and id.
         assert_eq!(data.change_to("Person", "maya"), Some(0));
         assert_eq!(data.change_to("Note", "lunch"), Some(1));
@@ -4729,6 +4768,247 @@ pub(crate) mod tests {
         assert_eq!(renders(cx), before + 1);
     }
 
+    /// Round 4: J and K open a change, which looks at it, and a key that looks at something new
+    /// draws the outline as often as one that does not: the look is the digest followed in
+    /// place, not the draft worked out again (`docs/drawing.md`).
+    #[gpui::test]
+    async fn a_key_that_looks_at_a_change_draws_the_outline_once(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            cx.set_reduce_motion(true);
+            let context = Some("Review && !searching && !finishing");
+            cx.bind_keys([
+                gpui::KeyBinding::new("j", NextChange, context),
+                gpui::KeyBinding::new("k", PreviousChange, context),
+            ]);
+        });
+        let (session, _asked) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        // The first key also switches GPUI to keyboard input, which draws the window once.
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        let counts = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                (view.list_view.read(cx).renders, view.digests_made)
+            })
+        };
+        // K opens p1, looked at already: what a key draws when it looks at nothing new (the
+        // record's relationships landing draw too).
+        let (renders, digests) = counts(cx);
+        cx.simulate_keystrokes("k");
+        cx.run_until_parked();
+        let plain = counts(cx).0 - renders;
+        // J opens p2, marked not looked at first: looking at it draws nothing more.
+        view.update(cx, |view, cx| {
+            view.look_level(outline::Level::Entity(1), false, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.digest.looked, 1));
+        let (renders, _) = counts(cx);
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        assert_eq!(
+            counts(cx),
+            (renders + plain, digests),
+            "no more draws, no digest"
+        );
+        view.read_with(cx, |view, _| assert_eq!(view.digest.looked, 2));
+    }
+
+    /// Round 4: a row shows only its exceptions (spec 054, Outline). Reject shows on the row
+    /// hovered or selected and stays only while it stands; a row undone only for a change it
+    /// needs keeps a cross that does nothing; a kind's glyph shows only under a type of mixed
+    /// kinds, whose count then splits; and what weight, colour and strike-through draw is said
+    /// to a screen reader in words.
+    #[test]
+    fn a_row_shows_only_its_exceptions() {
+        use crate::decisions::{Mark, Share};
+        use outline::{Control, OutlineType, glyph_of, mark_words};
+        let untouched = Mark::default();
+        let rejected = Mark {
+            undone: Share::All,
+            chosen: true,
+            ..Mark::default()
+        };
+        let follows = Mark {
+            undone: Share::All,
+            ..Mark::default()
+        };
+        let partly = Mark {
+            undone: Share::Some,
+            chosen: true,
+            ..Mark::default()
+        };
+        let control = Control::of(untouched, true);
+        assert!(
+            !control.persistent && control.acts,
+            "Reject on hover or selection only"
+        );
+        let control = Control::of(rejected, true);
+        assert!(control.persistent && control.acts && control.icon == IconName::Close);
+        assert_eq!(control.words, "Take the rejection back");
+        let control = Control::of(follows, true);
+        assert!(control.persistent && !control.acts);
+        let control = Control::of(partly, true);
+        assert!(control.persistent && control.acts && control.icon == IconName::Dash);
+        assert!(
+            !Control::of(rejected, false).acts,
+            "a review that decides nothing"
+        );
+
+        let of = |added: usize, changed: usize, removed: usize| OutlineType {
+            is_edge: false,
+            type_name: "Person".into(),
+            groups: (0..added + changed + removed).collect(),
+            added,
+            changed,
+            removed,
+        };
+        let uniform = of(0, 4, 0);
+        assert!(!uniform.mixed());
+        assert_eq!(uniform.count_text(), "4");
+        assert_eq!(glyph_of(&uniform, ChangeKind::Changed), None);
+        assert_eq!(of(3, 0, 0).count_text(), "+3");
+        assert_eq!(of(0, 0, 2).count_text(), "−2");
+        assert_eq!(glyph_of(&of(3, 0, 0), ChangeKind::Added), None);
+        let mixed = of(1, 2, 1);
+        assert!(mixed.mixed());
+        assert_eq!(mixed.count_text(), "4 · +1 −1");
+        assert_eq!(mixed.count_words(), "4 entities, 1 new, 1 removed");
+        assert_eq!(glyph_of(&mixed, ChangeKind::Added), Some(ChangeKind::Added));
+        assert_eq!(
+            glyph_of(&mixed, ChangeKind::Removed),
+            Some(ChangeKind::Removed)
+        );
+        assert_eq!(glyph_of(&mixed, ChangeKind::Changed), None);
+        assert_eq!(of(1_200, 0, 0).count_words(), "1,200 entities, all new");
+
+        assert_eq!(
+            mark_words(Some(ChangeKind::Changed), untouched, "main"),
+            "Changed on this branch"
+        );
+        assert_eq!(
+            mark_words(
+                Some(ChangeKind::Added),
+                Mark {
+                    unseen: true,
+                    ..rejected
+                },
+                "main"
+            ),
+            "New on this branch. Rejected: undone on the branch before the merge. Not looked at"
+        );
+        assert_eq!(
+            mark_words(
+                None,
+                Mark {
+                    conflict: true,
+                    ..Mark::default()
+                },
+                "main"
+            ),
+            "Conflicts with main: main keeps its version"
+        );
+    }
+
+    /// Round 4: the rows' and the header's menus (spec 054, Outline): an entity's offers Reject,
+    /// or taking it back, and Mark as not looked at, or as looked at; a type's rejects or marks
+    /// every one of it; the header's Reject all and Mark all looked at, the outline having no
+    /// row for the branch. Each runs what it says, and a row clicked is looked at.
+    #[gpui::test]
+    async fn the_menus_reject_and_look_at_rows_types_and_the_branch(cx: &mut gpui::TestAppContext) {
+        use crate::decisions::Finish as Plan;
+        use outline::{Command, Level};
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let (session, _asked) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let labels = |entries: Vec<outline::Entry>| {
+                entries
+                    .into_iter()
+                    .map(|entry| (entry.label, entry.enabled))
+                    .collect::<Vec<_>>()
+            };
+            let looked = |view: &ReviewView| view.digest.looked;
+            // p1 is looked at as the review opens on it; p2 is not.
+            assert_eq!(
+                labels(view.entity_menu(0)),
+                [
+                    ("Reject".into(), true),
+                    ("Mark as not looked at".into(), true)
+                ]
+            );
+            assert_eq!(
+                labels(view.entity_menu(1)),
+                [("Reject".into(), true), ("Mark as looked at".into(), true)]
+            );
+            view.run(Command::Look(Level::Entity(0), false), cx);
+            assert_eq!(looked(view), 0);
+            // A row clicked is looked at.
+            view.select_group(1, cx);
+            assert_eq!(looked(view), 1);
+            view.run(Command::Reject(Level::Entity(1)), cx);
+            assert_eq!(
+                labels(view.entity_menu(1))[0],
+                ("Take the rejection back".into(), true)
+            );
+            assert_eq!(
+                view.plan().unwrap().label("main"),
+                "Merge 1 · undo 1 rejected"
+            );
+            view.run(Command::Reject(Level::Entity(1)), cx);
+            assert_eq!(
+                view.plan().unwrap().label("main"),
+                "Merge into main · 2 changes"
+            );
+            // The type: every one of it, and its fold.
+            assert_eq!(
+                labels(view.type_menu(0)),
+                [
+                    ("Reject every Person".into(), true),
+                    ("Mark every Person looked at".into(), true),
+                    ("Fold".into(), true),
+                ]
+            );
+            view.run(Command::Look(Level::Type(0), true), cx);
+            assert_eq!(looked(view), 2);
+            assert!(!view.type_menu(0)[1].enabled, "every one looked at");
+            let Command::Fold(key) = view.type_menu(0)[2].command.clone() else {
+                panic!("the third entry folds")
+            };
+            view.run(Command::Fold(key), cx);
+            assert_eq!(view.type_menu(0)[2].label, "Unfold");
+            // The header's menu: the whole branch.
+            assert_eq!(
+                labels(view.branch_menu()),
+                [
+                    ("Reject all".into(), true),
+                    ("Mark all looked at".into(), false)
+                ]
+            );
+            view.run(view.branch_menu()[0].command.clone(), cx);
+            assert_eq!(view.plan(), Some(Plan::Delete));
+            assert_eq!(view.branch_menu()[0].label, "Take back every rejection");
+            view.run(view.branch_menu()[0].command.clone(), cx);
+            view.run(Command::Look(Level::Branch, false), cx);
+            assert_eq!(looked(view), 0);
+            assert!(view.branch_menu()[1].enabled);
+            view.run(view.branch_menu()[1].command.clone(), cx);
+            assert_eq!(looked(view), 2);
+        });
+    }
+
     /// A card a merge would stop on says so, found in one lookup of the conflicts; conflicts
     /// that replaced them with none at that card mark nothing (spec 033).
     #[gpui::test]
@@ -4765,10 +5045,7 @@ pub(crate) mod tests {
             view.conflicted = view.conflicted_changes();
             view.refresh_digest();
             let leaves = view.level_leaves(outline::Level::Entity(0));
-            assert_eq!(
-                view.mark_of_leaves(&leaves),
-                crate::decisions::Mark::Conflict
-            );
+            assert!(view.mark_of_leaves(&leaves).conflict);
             // Conflicts that replaced those, which hold no conflict at it.
             view.preview = Preview::Conflicts(Conflicts::new(vec![conflict("someone-else")]));
             let data = view.data.as_ref().expect("read");
@@ -4886,7 +5163,7 @@ pub(crate) mod tests {
             let finishing = view.finishing.as_ref().expect("the summary is open");
             assert_eq!(
                 finishing.steps[0].words,
-                "Merge 1,200 changes into main, 1,200 of which you haven't looked at, then \
+                "Merge 1,200 changes into main, 1,199 of which you haven't looked at, then \
                  delete feature."
             );
         });
@@ -4912,7 +5189,7 @@ pub(crate) mod tests {
                 leaf_of_id(view, "p1", None),
                 leaf_of_id(view, "p2", Some("name")),
             ];
-            view.decide(&rejected, Verdict::Reject, cx);
+            view.reject(&rejected, cx);
             // p3 is not looked at: it lands all the same.
             assert_eq!(
                 view.plan().unwrap().label("main"),
@@ -4994,9 +5271,13 @@ pub(crate) mod tests {
         ] {
             view.update(cx, |view, cx| {
                 hide(view);
-                view.decide_selected(false, Verdict::Reject, cx);
-                view.decide_selected(true, Verdict::Accept, cx);
+                let looked = view.digest.looked;
+                view.reject_selected(false, cx);
+                view.reject_selected(true, cx);
+                view.look_selected(true, true, cx);
+                view.look_selected(false, false, cx);
                 assert_eq!(view.draft.len(), 0);
+                assert_eq!(view.digest.looked, looked);
                 view.load = LoadState::Ready;
                 view.show_conflicts = false;
             });
@@ -5011,11 +5292,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// The keys decide at the three levels (spec 054): A and X the selected entity, ⇧A and ⇧X
-    /// its type, ⌥A and ⌥X the whole branch; the same again clears; U clears the entity; N goes
-    /// to the next one open; ⌘↵ opens the summary, Esc closes it, and nothing is written.
+    /// The keys (spec 054, round 4): a change opened is looked at (J, K, N), as a message read
+    /// is, and U marks it not looked at again; X rejects the selected entity, ⇧X its type and ⌥X
+    /// the whole branch, and the same key again takes the rejection back; ⇧A and ⌥A mark a type
+    /// or everything looked at; ⌘↵ opens the summary, Esc closes it, and nothing is written. The
+    /// entity the review opens on is looked at: the record shows it.
     #[gpui::test]
-    async fn the_keys_decide_an_entity_its_type_and_the_branch(cx: &mut gpui::TestAppContext) {
+    async fn the_keys_look_and_reject_at_each_level(cx: &mut gpui::TestAppContext) {
         use crate::decisions::Finish as Plan;
         cx.update(|cx| {
             studio_theme::init_test(cx);
@@ -5023,13 +5306,13 @@ pub(crate) mod tests {
             let context = Some("Review && !searching && !finishing");
             cx.bind_keys([
                 gpui::KeyBinding::new("j", NextChange, context),
+                gpui::KeyBinding::new("k", PreviousChange, context),
                 gpui::KeyBinding::new("n", NextOpen, context),
-                gpui::KeyBinding::new("a", Accept, context),
                 gpui::KeyBinding::new("x", Reject, context),
-                gpui::KeyBinding::new("u", ClearDecision, context),
-                gpui::KeyBinding::new("shift-a", AcceptType, context),
+                gpui::KeyBinding::new("u", MarkNotLookedAt, context),
+                gpui::KeyBinding::new("shift-a", MarkTypeLookedAt, context),
                 gpui::KeyBinding::new("shift-x", RejectType, context),
-                gpui::KeyBinding::new("alt-a", AcceptBranch, context),
+                gpui::KeyBinding::new("alt-a", MarkBranchLookedAt, context),
                 gpui::KeyBinding::new("alt-x", RejectBranch, context),
             ]);
             cx.bind_keys([
@@ -5049,33 +5332,57 @@ pub(crate) mod tests {
         let looked = |cx: &mut gpui::VisualTestContext| {
             view.read_with(cx, |view, _| {
                 let data = view.data.as_ref().unwrap();
-                view.draft.looked_at(&data.leaves, &data.leaves.all())
+                let counted = (0..data.leaves.len())
+                    .filter(|&leaf| view.draft.looked_at(&data.leaves, leaf))
+                    .count();
+                assert_eq!(view.digest.looked, counted, "the digest follows the draft");
+                counted
             })
         };
-        // Nothing decided merges everything.
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.selected_group_ix())
+        };
+        // Nothing done merges everything; p1, which the review opens on, is looked at.
         assert_eq!(label(cx), "Merge into main · 2 changes");
-        // p1 is selected as the review opens.
-        cx.simulate_keystrokes("a");
+        assert_eq!(selected(cx), Some(0));
+        assert_eq!(looked(cx), 1);
+        // Opened, a change is looked at: J opens p2, K p1 again.
+        cx.simulate_keystrokes("j");
+        assert_eq!(looked(cx), 2);
+        cx.simulate_keystrokes("k");
+        assert_eq!(looked(cx), 2);
+        // U marks p1 not looked at; nothing else moves.
+        cx.simulate_keystrokes("u");
+        assert_eq!(looked(cx), 1);
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        // X rejects p1, and again takes it back: a rejection is a look while it stands.
+        cx.simulate_keystrokes("x");
+        assert_eq!(label(cx), "Merge 1 · undo 1 rejected");
+        assert_eq!(looked(cx), 2);
+        cx.simulate_keystrokes("x");
         assert_eq!(label(cx), "Merge into main · 2 changes");
         assert_eq!(looked(cx), 1);
-        cx.simulate_keystrokes("j x");
-        assert_eq!(label(cx), "Merge 1 · undo 1 rejected");
-        // The type: none open, so all of it takes the verdict.
-        cx.simulate_keystrokes("shift-a");
+        // ⇧X the type, ⌥X the branch, each a toggle.
+        cx.simulate_keystrokes("shift-x");
+        assert_eq!(plan(cx), Some(Plan::Delete));
+        cx.simulate_keystrokes("shift-x");
         assert_eq!(label(cx), "Merge into main · 2 changes");
-        assert_eq!(looked(cx), 2);
-        // Again: all of it was so, so it is cleared.
-        cx.simulate_keystrokes("shift-a");
-        assert_eq!(looked(cx), 0);
         cx.simulate_keystrokes("alt-x");
         assert_eq!(plan(cx), Some(Plan::Delete));
-        // U clears the selected entity, p2, and N goes to the one not looked at.
-        cx.simulate_keystrokes("u n");
-        assert_eq!(label(cx), "Merge 1 · undo 1 rejected");
-        view.read_with(cx, |view, _| {
-            assert_eq!(view.selected_group_ix(), Some(1));
-        });
-        cx.simulate_keystrokes("alt-a cmd-enter");
+        cx.simulate_keystrokes("alt-x");
+        assert_eq!(label(cx), "Merge into main · 2 changes");
+        // N goes to the change not looked at, p1, round from p1 itself, and opens it.
+        cx.simulate_keystrokes("j n");
+        assert_eq!(selected(cx), Some(0));
+        assert_eq!(looked(cx), 2);
+        // ⇧A and ⌥A mark a type, and everything, looked at.
+        cx.simulate_keystrokes("u j u");
+        assert_eq!(looked(cx), 0);
+        cx.simulate_keystrokes("shift-a");
+        assert_eq!(looked(cx), 2);
+        cx.simulate_keystrokes("u alt-a");
+        assert_eq!(looked(cx), 2);
+        cx.simulate_keystrokes("cmd-enter");
         view.read_with(cx, |view, _| {
             assert!(view.finishing.is_some(), "⌘↵ opens the summary");
         });
@@ -5085,7 +5392,7 @@ pub(crate) mod tests {
         assert!(
             !asked.lock().unwrap().iter().any(|r| r.contains("/mutate")
                 || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))),
-            "deciding writes nothing"
+            "looking and deciding write nothing"
         );
     }
 
@@ -5238,7 +5545,7 @@ pub(crate) mod tests {
             asked.lock().unwrap().clear();
             view.update(cx, |view, cx| {
                 let rejected = [leaf_of_id(view, "p1", None)];
-                view.decide(&rejected, Verdict::Reject, cx);
+                view.reject(&rejected, cx);
                 let rest = view
                     .data
                     .as_ref()
@@ -5248,7 +5555,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .filter(|leaf| !rejected.contains(leaf))
                     .collect::<Vec<_>>();
-                view.decide(&rest, Verdict::Accept, cx);
+                view.look(&rest, true, cx);
                 view.finish(cx);
                 // Not while the undo is being made.
                 view.confirm_finish(cx);
@@ -5291,19 +5598,17 @@ pub(crate) mod tests {
             });
             // Review of #205, P1: an undo that committed (here, short) moved the branch past
             // the changes as read. The draft stays for after a Refresh, but nothing is decided
-            // or finished on the old fold: accepting p1 now would merge a branch without it.
+            // or finished on the old fold: taking p1's rejection back now would merge a branch
+            // without it.
             view.update(cx, |view, cx| {
                 view.cancel_finish(cx);
                 let p1 = leaf_of_id(view, "p1", None);
-                view.decide(&[p1], Verdict::Accept, cx);
+                view.reject(&[p1], cx);
                 let moved = status == 200;
                 assert_eq!(
-                    view.draft.of(&view.data.as_ref().unwrap().leaves, p1),
-                    Some(if moved {
-                        Verdict::Reject
-                    } else {
-                        Verdict::Accept
-                    })
+                    view.draft
+                        .is_rejected(&view.data.as_ref().unwrap().leaves, p1),
+                    moved
                 );
                 let blocked = view.finish_blocked(cx);
                 if moved {
@@ -5336,7 +5641,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         view.update(cx, |view, cx| {
             let p1 = leaf_of_id(view, "p1", None);
-            view.decide(&[p1], Verdict::Reject, cx);
+            view.reject(&[p1], cx);
             view.finish(cx);
         });
         cx.run_until_parked();
@@ -5420,7 +5725,7 @@ pub(crate) mod tests {
             cx.run_until_parked();
             view.update(cx, |view, cx| {
                 let all = view.data.as_ref().unwrap().leaves.all();
-                view.decide(&all, Verdict::Reject, cx);
+                view.reject(&all, cx);
                 assert_eq!(view.plan(), Some(crate::decisions::Finish::Delete));
                 view.finish(cx);
                 assert!(view.finishing.is_some(), "{:?}", view.finish_blocked(cx));
@@ -5490,9 +5795,9 @@ pub(crate) mod tests {
         asked.lock().unwrap().clear();
         view.update(cx, |view, cx| {
             let rejected = [leaf_of_id(view, "p1", None)];
-            view.decide(&rejected, Verdict::Reject, cx);
+            view.reject(&rejected, cx);
             let all = view.data.as_ref().unwrap().leaves.all();
-            view.decide(&all, Verdict::Accept, cx);
+            view.look(&all, true, cx);
             view.finish(cx);
         });
         cx.run_until_parked();
@@ -6116,7 +6421,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| window.is_action_available(&EditChange, cx)));
         assert!(cx.update(|window, cx| window.is_action_available(&Reject, cx)));
-        assert!(cx.update(|window, cx| window.is_action_available(&AcceptBranch, cx)));
+        assert!(cx.update(|window, cx| window.is_action_available(&MarkBranchLookedAt, cx)));
         let refused = "Your credential may not change feature";
         view.update_in(cx, |view, window, cx| {
             assert!(matches!(view.load, LoadState::Ready));
@@ -6126,13 +6431,13 @@ pub(crate) mod tests {
             assert_eq!(view.save_edit(&key, edit, cx), Err(refused.into()));
             view.open_edit(1, window, cx);
             let all = view.data.as_ref().unwrap().leaves.all();
-            view.decide(&all, Verdict::Accept, cx);
+            view.look(&all, true, cx);
             assert_eq!(
                 view.finish_blocked(cx),
                 None,
                 "a merge alone needs no change"
             );
-            view.decide(&all[..1], Verdict::Reject, cx);
+            view.reject(&all[..1], cx);
             assert_eq!(view.finish_blocked(cx).as_deref(), Some(refused));
             view.finish(cx);
             view.confirm_finish(cx);
@@ -6231,7 +6536,7 @@ pub(crate) mod tests {
                 "Read with the old token".into(),
             );
             let first = view.data.as_ref().unwrap().leaves.of_change(0).to_vec();
-            view.decide(&first, Verdict::Accept, cx);
+            view.reject(&first, cx);
         });
         refused.store(true, std::sync::atomic::Ordering::SeqCst);
         asked.lock().unwrap().clear();
@@ -6433,7 +6738,7 @@ pub(crate) mod tests {
                 if let Some(data) = &view.data {
                     let all = data.leaves.all();
                     view.draft
-                        .decide(&data.leaves, &Conflicted::default(), &all, Verdict::Accept);
+                        .reject(&data.leaves, &Conflicted::default(), &all);
                 }
                 assert!(view.draft.len() > 0);
                 cx.notify();
@@ -6509,12 +6814,12 @@ pub(crate) mod tests {
         cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
         view.update(cx, |view, cx| {
             let all = view.data.as_ref().unwrap().leaves.all();
-            view.decide(&all, Verdict::Accept, cx);
+            view.look(&all, true, cx);
         });
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| window.is_action_available(&Finish, cx)));
         // Deciding and summarizing write nothing: their keys stay.
-        assert!(cx.update(|window, cx| window.is_action_available(&Accept, cx)));
+        assert!(cx.update(|window, cx| window.is_action_available(&Reject, cx)));
         assert!(cx.update(|window, cx| window.is_action_available(&Summarize, cx)));
         view.update(cx, |view, cx| {
             assert!(view.mergeable(cx), "the whole review is on screen");
@@ -6582,7 +6887,7 @@ pub(crate) mod tests {
                 view.finish_blocked(cx).as_deref(),
                 Some("Review all of feature's commits to decide on them")
             );
-            view.decide_selected(false, Verdict::Reject, cx);
+            view.reject_selected(false, cx);
             assert_eq!(view.draft.len(), 0);
             view.finish(cx);
             assert!(view.finishing.is_none());
@@ -7330,7 +7635,8 @@ pub(crate) mod tests {
     }
 
     /// Review of #205, P2: ] and [ select one change of the record, a property or a
-    /// relationship, and the keys then decide that one alone, not its siblings.
+    /// relationship, and the keys then decide that one alone, not its siblings: X rejects it and
+    /// takes the rejection back, U marks it not looked at.
     #[gpui::test]
     async fn the_keys_decide_one_property_of_an_entity(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -7340,8 +7646,8 @@ pub(crate) mod tests {
             cx.bind_keys([
                 gpui::KeyBinding::new("]", NextLeaf, context),
                 gpui::KeyBinding::new("[", PreviousLeaf, context),
-                gpui::KeyBinding::new("a", Accept, context),
                 gpui::KeyBinding::new("x", Reject, context),
+                gpui::KeyBinding::new("u", MarkNotLookedAt, context),
             ]);
         });
         let (session, _) = server_of(
@@ -7361,26 +7667,37 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
-        let verdicts = |cx: &mut gpui::VisualTestContext| {
+        // Each leaf: (rejected, looked at).
+        let states = |cx: &mut gpui::VisualTestContext| {
             view.read_with(cx, |view, _| {
                 let data = view.data.as_ref().unwrap();
-                let name = data.leaves.leaf_of(0, Some("name")).unwrap();
-                let title = data.leaves.leaf_of(0, Some("title")).unwrap();
-                (
-                    view.draft.of(&data.leaves, name),
-                    view.draft.of(&data.leaves, title),
-                )
+                let state = |name: &str| {
+                    let leaf = data.leaves.leaf_of(0, Some(name)).unwrap();
+                    (
+                        view.draft.is_rejected(&data.leaves, leaf),
+                        view.draft.looked_at(&data.leaves, leaf),
+                    )
+                };
+                (state("name"), state("title"))
             })
         };
+        // The review opens on p2: both its properties are looked at.
+        assert_eq!(states(cx), ((false, true), (false, true)));
         cx.simulate_keystrokes("] x");
-        assert_eq!(verdicts(cx), (Some(Verdict::Reject), None));
-        cx.simulate_keystrokes("] a");
-        assert_eq!(verdicts(cx), (Some(Verdict::Reject), Some(Verdict::Accept)));
-        // Past the last, the entity is selected whole again.
-        cx.simulate_keystrokes("] a");
-        assert_eq!(verdicts(cx), (Some(Verdict::Accept), Some(Verdict::Accept)));
-        cx.simulate_keystrokes("[ x");
-        assert_eq!(verdicts(cx), (Some(Verdict::Accept), Some(Verdict::Reject)));
+        assert_eq!(states(cx), ((true, true), (false, true)));
+        cx.simulate_keystrokes("] x");
+        assert_eq!(states(cx), ((true, true), (true, true)));
+        cx.simulate_keystrokes("x u");
+        assert_eq!(
+            states(cx),
+            ((true, true), (false, false)),
+            "taken back, then unseen"
+        );
+        // Past the last, the entity is selected whole again: X rejects what is open of it.
+        cx.simulate_keystrokes("] x");
+        assert_eq!(states(cx), ((true, true), (true, true)));
+        cx.simulate_keystrokes("x u");
+        assert_eq!(states(cx), ((false, false), (false, false)));
     }
 
     /// Review of #205, P2: N reaches a change the footer counts though a filter hides it: the
@@ -7404,7 +7721,7 @@ pub(crate) mod tests {
             };
             view.lay_out();
             assert_eq!(view.visible_groups().len(), 1);
-            view.decide(&[p1], Verdict::Accept, cx);
+            view.look(&[p1], true, cx);
             view.next_open(window, cx);
             let data = view.data.as_ref().unwrap();
             let selected = view
@@ -7641,8 +7958,8 @@ pub(crate) mod tests {
         view.update(cx, |view, cx| {
             let company = (false, "Company".to_owned());
             view.toggle_type(company, cx);
-            view.decide_level(outline::Level::Branch, Verdict::Reject, cx);
-            view.decide_level(outline::Level::Type(0), Verdict::Accept, cx);
+            view.reject_level(outline::Level::Branch, cx);
+            view.look_level(outline::Level::Type(0), true, cx);
         });
         cx.run_until_parked();
         assert_eq!(top(cx), before, "the same row, as far into it");
@@ -7817,11 +8134,11 @@ pub(crate) mod tests {
             let planned = t.elapsed();
             let mut draft = Draft::default();
             let t = Instant::now();
-            draft.decide(&leaves, &none, &all, Verdict::Reject);
+            draft.reject(&leaves, &none, &all);
             let rejected = t.elapsed();
             let mut draft = Draft::default();
             let t = Instant::now();
-            draft.decide(&leaves, &none, &all, Verdict::Accept);
+            draft.look(&leaves, &all, true);
             let accepted = t.elapsed();
             let mention: Vec<usize> = all
                 .iter()
@@ -7830,7 +8147,7 @@ pub(crate) mod tests {
                 .collect();
             let mut draft = Draft::default();
             let t = Instant::now();
-            draft.decide(&leaves, &none, &mention, Verdict::Reject);
+            draft.reject(&leaves, &none, &mention);
             let typed = t.elapsed();
             // The undo of every node change and every added relationship: removed unkeyed
             // relationships cannot be undone (they are left to land).
@@ -7843,7 +8160,7 @@ pub(crate) mod tests {
                         || folded.changes[leaves.leaves[l].change].before.is_none()
                 })
                 .collect();
-            undoing.decide(&leaves, &none, &nodes, Verdict::Reject);
+            undoing.reject(&leaves, &none, &nodes);
             let fates = undoing.fates(&leaves, &none);
             let parts: Vec<_> = Draft::undo_parts(&leaves, &fates)
                 .into_iter()
@@ -7873,7 +8190,7 @@ pub(crate) mod tests {
                 Err(e) => format!("refused: {}", e.0),
             };
             println!(
-                "n={n} changes={} leaves={} | groups {grouped:.1?} leaves {made:.1?} fates {fated:.1?} plan {planned:.1?} | reject all {rejected:.1?} accept all {accepted:.1?} reject type {typed:.1?} | undo of {} parts built {built:.1?}: {sizes}",
+                "n={n} changes={} leaves={} | groups {grouped:.1?} leaves {made:.1?} fates {fated:.1?} plan {planned:.1?} | reject all {rejected:.1?} look at all {accepted:.1?} reject type {typed:.1?} | undo of {} parts built {built:.1?}: {sizes}",
                 folded.changes.len(),
                 leaves.len(),
                 parts.len(),
@@ -7909,7 +8226,7 @@ pub(crate) mod tests {
         );
         view.update(cx, |view, cx| {
             let all = view.data.as_ref().unwrap().leaves.all();
-            view.decide(&all, Verdict::Reject, cx);
+            view.reject(&all, cx);
         });
         cx.run_until_parked();
         assert_eq!(

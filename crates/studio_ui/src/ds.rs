@@ -1189,6 +1189,9 @@ pub mod text {
 
         pub const BODY: FontWeight = FontWeight::NORMAL;
         pub const HEADING: FontWeight = FontWeight::MEDIUM;
+        /// A row nobody has opened yet, as an unread message is: a review's change not looked
+        /// at (spec 054). Never alone: the row says it to a screen reader too.
+        pub const UNREAD: FontWeight = FontWeight::SEMIBOLD;
     }
 
     /// A toolbar's or a card's title: the default size, a step above body text, and the
