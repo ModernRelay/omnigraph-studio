@@ -5,7 +5,7 @@
 //! test and drives `graph_client` and `graph_store::ServerFeatures` over HTTP. It is ignored by
 //! default; CI runs it per release (`.github/workflows/compat.yml`), a person with
 //! `OMNIGRAPH_BIN`, `OMNIGRAPH_SERVER_BIN` and `STUDIO_COMPAT_EXPECT` (the release's version,
-//! for example `0.17.1`) set runs it with `--ignored`.
+//! for example `0.18.0`) set runs it with `--ignored`.
 //!
 //! Each release has one row in [`ROWS`]: what that release's `/healthz` says and which features
 //! Studio takes it to serve. A server that answers differently from its row is a finding: either
@@ -55,6 +55,10 @@ const ROWS: &[Row] = &[
     Row {
         version: "0.17.1",
         storage: 18,
+    },
+    Row {
+        version: "0.18.0",
+        storage: 20,
     },
 ];
 

@@ -366,14 +366,20 @@ module.exports = grammar({
     // A leading `@` names an engine catalogue type (`@Operator`).
     type_identifier: (_) => token(seq(optional('@'), /[A-Z][A-Za-z0-9_]*/)),
 
-    _literal: ($) => choice($.list, $.string, $.float, $.integer, $.boolean),
+    // A number literal may carry a leading minus (pest's `int_lit` and `float_lit`, Omnigraph
+    // 0.18.0); `integer` has none, so a count (`limit`, hop bounds, `Vector(N)`, a setting
+    // value) stays unsigned. Both read as `integer`, so highlighting is one rule.
+    _literal: ($) =>
+      choice($.list, $.string, $.float, alias($._signed_integer, $.integer), $.boolean),
 
     // pest admits literals here, `date("…")` among them; any expression reads the same.
     list: ($) => seq('[', commaSep($._expression), ']'),
 
     string: (_) => token(seq('"', repeat(choice(/[^"\\]/, /\\./)), '"')),
 
-    float: (_) => /\d+\.\d+/,
+    float: (_) => /-?\d+\.\d+/,
+
+    _signed_integer: (_) => /-?\d+/,
 
     integer: (_) => /\d+/,
 
