@@ -568,7 +568,8 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     palette offered "Look up 127.0.0.1:8787" and the lookup then said it was not an address:
     the palette and the registry each had a rule. One rule now decides
     (`graph_list::typed_address`): a URL, or a host with a dot or a port, over HTTP on this
-    computer and HTTPS elsewhere. A server that answered but asks for a token or a sign-in
+    computer, then HTTPS there, as a local TLS front answers (issue #120), and HTTPS elsewhere;
+    a guessed local address that does not answer is a server down, never a control plane. A server that answered but asks for a token or a sign-in
     before it lists its graphs showed nothing at all; it is now a row of Add under its source
     (`GraphRow::Server`), whose panel is a listed graph's failure panel (one `Failing` view
     serves both), and the lookup highlights what answered. What the last action said shows

@@ -514,10 +514,10 @@ fn origin_words(origin: &Origin, plane: Option<String>) -> String {
     }
 }
 
-/// Whether `text` reads as an address to add: the one rule ([`graph_list::typed_address`])
+/// Whether `text` reads as an address to add: the one rule ([`graph_list::typed_addresses`])
 /// the lookup takes it by.
 fn looks_like_address(text: &str) -> bool {
-    graph_list::typed_address(text).is_some()
+    !graph_list::typed_addresses(text).is_empty()
 }
 
 /// The rows of the Graphs scope for the text typed, with their candidates.

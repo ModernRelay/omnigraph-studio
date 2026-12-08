@@ -25,23 +25,24 @@ pub fn canonical(url: &str) -> Option<String> {
     omnigraph_config::canonical_url(url.trim())
 }
 
-/// What the person typed as a server's or a control plane's address, canonical
-/// ([`canonical`]): a URL, or a host with a dot or a port, given `http://` on this computer
-/// (`localhost`, a loopback address) and `https://` elsewhere. `None` for anything else, a word
-/// or a phrase, so typing a graph's name is never taken for an address.
-pub fn typed_address(text: &str) -> Option<String> {
+/// What the person typed as a server's or a control plane's address, as the canonical URLs
+/// ([`canonical`]) to try in order: a URL as typed, or a host with a dot or a port with a scheme
+/// given. Elsewhere HTTPS; on this computer (`localhost`, a loopback address) HTTP first, as an
+/// anonymous local server answers, then HTTPS, as one behind a local TLS front does. Empty for
+/// anything else, a word or a phrase, so typing a graph's name is never taken for an address.
+pub fn typed_addresses(text: &str) -> Vec<String> {
     let text = text.trim();
     if text.is_empty() || text.contains(char::is_whitespace) {
-        return None;
+        return Vec::new();
     }
     if text.contains("://") {
-        return canonical(text);
+        return canonical(text).into_iter().collect();
     }
     if !text.contains('.') && !text.contains(':') {
-        return None;
+        return Vec::new();
     }
-    // The host, read as a URL would read it, decides the scheme.
-    let local = url::Url::parse(&format!("http://{text}"))
+    // The host, read as a URL would read it, decides the schemes.
+    let Some(local) = url::Url::parse(&format!("http://{text}"))
         .ok()
         .and_then(|parsed| {
             Some(match parsed.host()? {
@@ -49,11 +50,19 @@ pub fn typed_address(text: &str) -> Option<String> {
                 url::Host::Ipv4(ip) => ip.is_loopback(),
                 url::Host::Ipv6(ip) => ip.is_loopback(),
             })
-        })?;
-    canonical(&format!(
-        "{}://{text}",
-        if local { "http" } else { "https" }
-    ))
+        })
+    else {
+        return Vec::new();
+    };
+    let schemes: &[&str] = if local {
+        &["http", "https"]
+    } else {
+        &["https"]
+    };
+    schemes
+        .iter()
+        .filter_map(|scheme| canonical(&format!("{scheme}://{text}")))
+        .collect()
 }
 
 /// The order every list of graphs takes, the Open dialog's and the window's graph menu alike:
@@ -361,27 +370,27 @@ mod tests {
     /// An address is typed with or without its scheme; this computer's are reached over HTTP,
     /// every other over HTTPS, and a word is never one.
     #[test]
-    fn a_typed_address_gets_its_scheme() {
-        use super::typed_address;
+    fn a_typed_address_gets_its_schemes() {
+        use super::typed_addresses;
         assert_eq!(
-            typed_address("127.0.0.1:8787").as_deref(),
-            Some("http://127.0.0.1:8787")
+            typed_addresses("127.0.0.1:8787"),
+            ["http://127.0.0.1:8787", "https://127.0.0.1:8787"]
         );
         assert_eq!(
-            typed_address(" localhost:8787 ").as_deref(),
-            Some("http://localhost:8787")
+            typed_addresses(" localhost:8443 "),
+            ["http://localhost:8443", "https://localhost:8443"]
         );
         assert_eq!(
-            typed_address("graphs.example.com").as_deref(),
-            Some("https://graphs.example.com")
+            typed_addresses("graphs.example.com"),
+            ["https://graphs.example.com"]
         );
         assert_eq!(
-            typed_address("http://graphs.example.com:9000").as_deref(),
-            Some("http://graphs.example.com:9000")
+            typed_addresses("http://graphs.example.com:9000"),
+            ["http://graphs.example.com:9000"]
         );
-        assert_eq!(typed_address("notes"), None);
-        assert_eq!(typed_address("knowledge graph"), None);
-        assert_eq!(typed_address(""), None);
+        assert!(typed_addresses("notes").is_empty());
+        assert!(typed_addresses("knowledge graph").is_empty());
+        assert!(typed_addresses("").is_empty());
     }
 
     use super::*;

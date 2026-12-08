@@ -1194,28 +1194,42 @@ impl ConnectionRegistry {
         );
     }
 
-    /// What answers at `url`, for Add by address: an Omnigraph server, when its `/healthz`
-    /// answers with the contract header (a refusal, or another contract, still says it is one);
-    /// else, at an `https://` address, a control plane, whose sign-in Studio offers next; else
-    /// why neither.
-    pub fn probe_address(&self, url: &str, cx: &App) -> Task<Result<Found, String>> {
-        let Some(url) = graph_list::typed_address(url) else {
-            return Task::ready(Err(format!("“{url}” is not an address.")));
-        };
-        let client = match graph_client::GraphClient::new(&url, None, self.http.clone()) {
-            Ok(client) => client,
-            Err(error) => return Task::ready(Err(error.to_string())),
-        };
+    /// What answers at the address typed, for Add by address, trying each URL it reads as in
+    /// turn ([`graph_list::typed_addresses`]): an Omnigraph server, when its `/healthz` answers
+    /// with the contract header (a refusal, or another contract, still says it is one); else, at
+    /// an `https://` address read only one way, a control plane, whose sign-in Studio offers
+    /// next; else why neither.
+    pub fn probe_address(&self, text: &str, cx: &App) -> Task<Result<Found, String>> {
+        let urls = graph_list::typed_addresses(text);
+        if urls.is_empty() {
+            return Task::ready(Err(format!("“{text}” is not an address.")));
+        }
+        let http = self.http.clone();
         cx.background_spawn(async move {
-            match client.health().await {
-                Ok(_)
-                | Err(graph_client::ReadError::Refused(_))
-                | Err(graph_client::ReadError::ContractMismatch { served: Some(_) }) => {
-                    Ok(Found::Server(url))
+            let mut why = String::new();
+            for url in &urls {
+                let client = match graph_client::GraphClient::new(url, None, http.clone()) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        why = error.to_string();
+                        continue;
+                    }
+                };
+                match client.health().await {
+                    Ok(_)
+                    | Err(graph_client::ReadError::Refused(_))
+                    | Err(graph_client::ReadError::ContractMismatch { served: Some(_) }) => {
+                        return Ok(Found::Server(url.clone()));
+                    }
+                    // An address with one way to read it: a guessed local one is a server that
+                    // did not answer, never a control plane.
+                    Err(_) if urls.len() == 1 && url.starts_with("https://") => {
+                        return Ok(Found::ControlPlane(url.clone()));
+                    }
+                    Err(error) => why = format!("No Omnigraph server answers at {url}: {error}"),
                 }
-                Err(_) if url.starts_with("https://") => Ok(Found::ControlPlane(url)),
-                Err(error) => Err(format!("No Omnigraph server answers at {url}: {error}")),
             }
+            Err(why)
         })
     }
 
