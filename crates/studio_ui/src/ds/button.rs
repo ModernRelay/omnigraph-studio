@@ -567,7 +567,16 @@ pub struct IconButton {
     icon_size: Option<IconSize>,
     icon_color: Option<Color>,
     selected_icon: Option<IconName>,
+    /// The dot's colour, and what it means said to a screen reader.
+    indicator: Option<(Color, SharedString)>,
+    indicator_border_color: Option<Hsla>,
 }
+
+/// The ring an icon button's indicator dot is parted from its icon by, and how far past the
+/// icon's lower right corner the ringed dot sits: Zed's `IconWithIndicator` (2 px each), around
+/// Studio's dot ([`ds::size::DOT`]) where Zed's is its 6 px `Indicator`.
+const INDICATOR_RING: f32 = 2.;
+const INDICATOR_OVERHANG: f32 = 2.;
 
 impl IconButton {
     pub fn new(id: impl Into<ElementId>, icon: IconName) -> Self {
@@ -582,7 +591,26 @@ impl IconButton {
             icon_size: None,
             icon_color: None,
             selected_icon: None,
+            indicator: None,
+            indicator_border_color: None,
         }
+    }
+
+    /// A status dot ([`ds::dot`]) at the icon's lower right, as Zed's
+    /// `IconButton::indicator`: something here asks to be looked at. `description` says why,
+    /// as the button's accessible description, so a screen reader hears what the dot shows
+    /// (WCAG 1.1.1); the tooltip should say it too.
+    pub fn indicator(mut self, color: Color, description: impl Into<SharedString>) -> Self {
+        self.indicator = Some((color, description.into()));
+        self
+    }
+
+    /// The ring around the indicator, in the fill the button sits on (Zed's
+    /// `indicator_border_color`), so the dot stands apart from the icon's strokes; `None` on a
+    /// surface with no fill of its own (glass), where no colour would match it.
+    pub fn indicator_border_color(mut self, color: Option<Hsla>) -> Self {
+        self.indicator_border_color = color;
+        self
     }
 
     pub fn variant(mut self, variant: Variant) -> Self {
@@ -701,10 +729,34 @@ impl RenderOnce for IconButton {
         let icon_size = self
             .icon_size
             .unwrap_or_else(|| icon_button_icon_size(self.base.size));
+        let (dot, description) = self.indicator.unzip();
+        let indicator = dot.map(|dot| {
+            let id = self.base.id.clone();
+            div()
+                .debug_selector(move || format!("{id}-indicator"))
+                .absolute()
+                .bottom(px(-INDICATOR_OVERHANG))
+                .right(px(-INDICATOR_OVERHANG))
+                .size(px(ds::size::DOT + 2. * INDICATOR_RING))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .when_some(self.indicator_border_color, |ring, color| ring.bg(color))
+                .child(ds::dot(dot))
+        });
         self.base
             .frame(paint, cx)
             .when_some(side, |this, side| this.w(px(side)))
-            .child(Icon::new(icon).size(icon_size).color(color))
+            .when_some(description, |this, description| {
+                this.aria_description(description)
+            })
+            .child(
+                div()
+                    .relative()
+                    .child(Icon::new(icon).size(icon_size).color(color))
+                    .children(indicator),
+            )
     }
 }
 

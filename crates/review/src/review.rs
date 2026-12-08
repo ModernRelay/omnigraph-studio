@@ -30,7 +30,7 @@ pub fn init(cx: &mut App) {
         let handle = cx.entity().downgrade();
         let session = workspace.session().cloned();
         let list = cx.new(|cx| BranchList::new(handle, session, window, cx));
-        let view: gpui::AnyView = list.into();
+        let view: gpui::AnyView = list.clone().into();
         workspace.add_panel(
             PanelPosition::Left,
             "branches",
@@ -41,6 +41,8 @@ pub fn init(cx: &mut App) {
         );
         // The list draws only the rows in view, sized from whichever dock it is in.
         workspace.set_panel_scrolls_itself(&view, cx);
+        // Its button carries a dot while the graph has a branch besides main.
+        workspace.set_panel_attention("branches", &list, BranchList::attention, cx);
         branches::register(workspace);
     })
     .detach();

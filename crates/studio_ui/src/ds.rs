@@ -31,8 +31,9 @@ pub use modal::{
     ModalHeader, action_button, cancel_button, modal, modal_body, modal_footer, write_target,
 };
 pub use tooltip::{
-    Anchor, TipContent, Tipped, tooltip, tooltip_for_action, tooltip_for_action_in,
-    tooltip_for_action_in_view, tooltip_for_action_view, tooltip_view, tooltip_with_meta,
+    Anchor, TipContent, Tipped, tooltip, tooltip_following, tooltip_for_action,
+    tooltip_for_action_in, tooltip_for_action_in_view, tooltip_for_action_view, tooltip_view,
+    tooltip_with_meta,
 };
 
 // ---- tokens ----
