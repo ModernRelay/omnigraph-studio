@@ -242,6 +242,7 @@
       "g": "studio_cards::ShowOnCanvas",
       "x": "studio_cards::TogglePick",
       "f": "studio_cards::ShowNextCover",
+      "r": "studio_cards::Retry",
       "=": "studio_cards::LargerCards",
       "-": "studio_cards::SmallerCards"
     }

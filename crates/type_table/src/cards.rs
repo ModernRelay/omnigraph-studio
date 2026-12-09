@@ -34,7 +34,8 @@ use graph_store::{GraphSession, HeadWatch, Loadable, NetChange, SessionEvent};
 use serde_json::Value;
 use studio_actions::cards::{
     Cancel, CopyIds, LargerCards, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveUp,
-    OpenCover, OpenPage, PickAll, Refresh, ShowNextCover, ShowOnCanvas, SmallerCards, TogglePick,
+    OpenCover, OpenPage, PickAll, Refresh, Retry, ShowNextCover, ShowOnCanvas, SmallerCards,
+    TogglePick,
 };
 use studio_actions::graph::{
     OpenBlob, OpenNodePage, OpenType, ResultNode, ShowNodeOnCanvas, ShowSetInCards, ShowSetInTree,
@@ -772,6 +773,27 @@ impl TypeCards {
     fn count_listed(&mut self) {
         if self.ids.is_some() && self.paging.exhausted {
             self.count = Loadable::Loaded(self.rows.len() as i64);
+        }
+    }
+
+    /// Whether a read failed that [`Retry`] reads again: the first page, or the next.
+    fn failed(&self) -> bool {
+        matches!(self.first_page, Loadable::Failed(_)) || self.more_error.is_some()
+    }
+
+    /// Retry, from the body, the status bar or its key: what failed is read again at the commit
+    /// it was asked at. A first page that failed (a filter or an order changed, or the tab
+    /// opened) is read again at its reading's first snapshot, the pin of a read again, so a tab
+    /// that follows its branch does not move to a newer head (constitution II); Refresh is what
+    /// moves it there. A later page is read again at the pin ([`Self::retry_page`]).
+    pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.first_page, Loadable::Failed(_)) {
+            self.first_page = Loadable::Loading;
+            let snapshot = self.first_snapshot.clone();
+            self.read_page(snapshot, true, cx);
+            cx.notify();
+        } else if self.more_error.is_some() {
+            self.retry_page(cx);
         }
     }
 
@@ -2414,8 +2436,11 @@ impl TypeCards {
                     reason.clone(),
                 )
                 .child(
-                    studio_ui::ds::state_action("cards-retry", "Retry", &Refresh, &focus, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    // At the commit the failed read asked for, as the key does.
+                    div().debug_selector(|| "cards-retry-first".into()).child(
+                        studio_ui::ds::state_action("cards-retry", "Retry", &Retry, &focus, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
+                    ),
                 )
                 .into_any_element();
             }
@@ -2432,8 +2457,8 @@ impl TypeCards {
                     // The page that failed, again at the pin: a read from the start would move
                     // to the branch head and forget the properties the commit lacks.
                     div().debug_selector(|| "cards-retry-page".into()).child(
-                        studio_ui::ds::state_action("cards-retry", "Retry", &Refresh, &focus, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.retry_page(cx))),
+                        studio_ui::ds::state_action("cards-retry", "Retry", &Retry, &focus, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                     ),
                 )
                 .into_any_element();
@@ -3417,10 +3442,11 @@ impl Item for TypeCards {
                 studio_ui::ds::row_button("cards-retry-more", "Retry")
                     .style(ButtonStyle::Subtle)
                     .start_icon(Icon::new(IconName::Warning))
-                    .tip(studio_ui::ds::tooltip(format!(
-                        "The next page could not be read: {error}"
-                    )))
-                    .on_click(cx.listener(|this, _, _, cx| this.retry_page(cx)))
+                    .tip(studio_ui::ds::tooltip_for_action(
+                        format!("The next page could not be read: {error}"),
+                        &Retry,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
                     .into_any_element(),
             );
         }
@@ -3550,6 +3576,10 @@ impl Render for TypeCards {
                 this.set_size(size, cx)
             }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            // Offered only while something failed (constitution VIII).
+            .when(self.failed(), |cards| {
+                cards.on_action(cx.listener(|this, _: &Retry, _, cx| this.retry(cx)))
+            })
             .child(self.render_toolbar(cx))
             .children(filter_bar)
             .child(

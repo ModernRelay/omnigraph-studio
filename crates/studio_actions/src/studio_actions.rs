@@ -1143,6 +1143,12 @@ pub mod cards {
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::Refresh"])]
     pub struct Refresh;
+
+    /// Read again what could not be read, the first page or the next, at the commit the cards
+    /// show; Refresh is what moves them to the branch head.
+    #[derive(Clone, Debug, Default, PartialEq, Action)]
+    #[action(namespace = studio_cards)]
+    pub struct Retry;
 }
 
 pub mod blob {

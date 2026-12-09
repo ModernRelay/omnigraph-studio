@@ -86,6 +86,7 @@ fn init(cx: &mut TestAppContext) {
             KeyBinding::new("-", SmallerCards, Some("Cards && !editing")),
             KeyBinding::new("escape", Cancel, Some("Cards")),
             KeyBinding::new("cmd-r", Refresh, Some("Cards")),
+            KeyBinding::new("r", Retry, Some("Cards && !editing")),
             KeyBinding::new("cmd-f", AddFilter, Some("Cards")),
             KeyBinding::new("cmd-shift-f", FilterInWords, Some("Cards")),
             KeyBinding::new("cmd-alt-backspace", ClearFilters, Some("Cards")),
@@ -4378,4 +4379,84 @@ async fn a_preset_is_resolved_once_for_every_page_of_a_reading(cx: &mut TestAppC
     let last = served.sent("studio_page").last().cloned().expect("a page");
     assert_eq!(last["params"]["f0"], json!("2026-12-09"));
     crate::filter_bar::set_clock(None);
+}
+
+/// Codex review of #173 (and #171's Retry): a first page that failed after a filter changed is
+/// read again by Retry at the commit the tab shows, not at the head another writer moved it
+/// to; the key, the body's button and the status bar are one action, offered only while
+/// something failed. Refresh is still what moves the tab to the head.
+#[gpui::test]
+async fn retry_reads_a_failed_first_page_at_the_pin_not_the_head(cx: &mut TestAppContext) {
+    init(cx);
+    let answer = notes_answering(12);
+    let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refuse = refusals.clone();
+    let (session, writer, served) = session_served(
+        NOTES,
+        move |request: &Value| {
+            // The filtered reads fail while the test says so.
+            let filtered = !request["params"]["f0"].is_null();
+            if request["name"] == "studio_page"
+                && filtered
+                && refuse
+                    .fetch_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |left| left.checked_sub(1),
+                    )
+                    .is_ok()
+            {
+                return json!({ "refuse": "the server was busy" });
+            }
+            answer(request)
+        },
+        cx,
+    );
+    let (cards, cx) = open(session.clone(), opening("Note"), cx);
+    writer.commit("c2", vec![changed("node", "Note", "n001", None)]);
+    session.update(cx, |session, cx| session.check_heads(cx));
+    cx.run_until_parked();
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.paging.pinned.as_deref(), Some("c1"));
+        assert!(cards.newer, "Refresh is offered");
+        assert!(!cards.failed(), "nothing to retry");
+    });
+
+    // Two failures: the click's retry fails once more, the key's reads.
+    refusals.store(2, std::sync::atomic::Ordering::SeqCst);
+    write_filter(&cards, "title", FilterOp::Contains, "1", cx);
+    cards.read_with(cx, |cards, _| {
+        assert!(matches!(cards.first_page, Loadable::Failed(_)), "it failed");
+        assert!(cards.failed());
+    });
+    let before = served.sent("studio_page").len();
+    let retry = cx.debug_bounds("cards-retry-first").expect("Retry shown");
+    cx.simulate_click(retry.center(), gpui::Modifiers::none());
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert!(matches!(cards.first_page, Loadable::Failed(_)), "failed again");
+    });
+    cards.update_in(cx, |cards, window, cx| window.focus(&cards.focus_handle, cx));
+    cx.simulate_keystrokes("r");
+    settle(cx);
+    let pages = served.sent("studio_page");
+    assert_eq!(pages.len(), before + 2, "one read a retry");
+    for page in &pages[before..] {
+        assert_eq!(page["snapshot"], json!("c1"), "asked at the pin: {page}");
+        assert_eq!(page["at"], json!("c1"), "answered there");
+    }
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.first_page, Loadable::Loaded(()));
+        assert_eq!(cards.paging.pinned.as_deref(), Some("c1"), "still at c1");
+        assert!(cards.newer, "and Refresh still offered");
+        assert!(!cards.failed());
+        assert!(!cards.rows.is_empty());
+    });
+
+    // Refresh is what reads the head.
+    cx.simulate_keystrokes("cmd-r");
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.paging.pinned.as_deref(), Some("c2"));
+    });
 }
