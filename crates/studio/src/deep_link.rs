@@ -247,17 +247,22 @@ fn address(get: &dyn Fn(&str) -> Option<String>) -> Result<Address, String> {
     let need = |key: &str| get(key).ok_or_else(|| format!("The link has no {key}."));
     let url = |key: &str, what: &str| -> Result<String, String> {
         let value = need(key)?;
-        url::Url::parse(&value)
+        let at = url::Url::parse(&value)
             .ok()
-            .filter(|at| {
-                matches!(at.scheme(), "https" | "http")
-                    && at.host_str().is_some()
-                    && at.username().is_empty()
-                    && at.password().is_none()
-                    && at.query().is_none()
-                    && at.fragment().is_none()
-            })
-            .and_then(|_| graph_store::graph_list::canonical(&value))
+            .filter(|at| matches!(at.scheme(), "https" | "http") && at.query().is_none())
+            .ok_or_else(|| format!("The link's {key} is not {what}."))?;
+        // The one rule for what Studio sends to: a link cannot point it anywhere else.
+        if !address::is_sendable(&at) {
+            return Err(if at.scheme() == "http" && at.host().is_some() {
+                format!(
+                    "This link names {value}, on another computer over http://. Studio reaches \
+                     another computer only over https://, so it does not open it."
+                )
+            } else {
+                format!("The link's {key} is not {what}.")
+            });
+        }
+        graph_store::graph_list::canonical(&value)
             .ok_or_else(|| format!("The link's {key} is not {what}."))
     };
     let at = match (get("server"), get("api")) {
@@ -565,29 +570,39 @@ mod tests {
     #[test]
     fn a_link_missing_a_part_or_of_another_kind_is_refused_with_the_reason() {
         assert_eq!(
-            parse("omnigraph-studio://graph?server=http://x"),
+            parse("omnigraph-studio://graph?server=https://x"),
             Err("The link has no graph.".into())
         );
         assert_eq!(
-            parse("omnigraph-studio://node?server=http://x&graph=g&type=Person"),
+            parse("omnigraph-studio://node?server=https://x&graph=g&type=Person"),
             Err("The link has no id.".into())
         );
+        // A link cannot point Studio at another computer over http://.
+        assert!(
+            parse("omnigraph-studio://graph?server=http%3A%2F%2Fgraphs.example.com&graph=g")
+                .unwrap_err()
+                .contains("only over https://")
+        );
+        assert!(matches!(
+            parse("omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A8787&graph=g"),
+            Ok(DeepLink::Graph(_))
+        ));
         assert_eq!(
             parse("https://example.com/graph"),
             Err("Studio opens omnigraph-studio:// links only.".into())
         );
         assert_eq!(
-            parse("omnigraph-studio://run?server=http://x&graph=g"),
+            parse("omnigraph-studio://run?server=https://x&graph=g"),
             Err("Studio cannot open “run” links.".into())
         );
         let long = format!(
-            "omnigraph-studio://query?server=http://x&graph=g&text={}",
+            "omnigraph-studio://query?server=https://x&graph=g&text={}",
             "a".repeat(QUERY_TEXT_MAX + 1)
         );
         assert!(parse(&long).unwrap_err().contains("longer than"));
         // The longest text, every byte encoded, still reads; a link past that is refused unread.
         let encoded = format!(
-            "omnigraph-studio://query?server=http://x&graph=g&text={}",
+            "omnigraph-studio://query?server=https://x&graph=g&text={}",
             "%41".repeat(QUERY_TEXT_MAX)
         );
         assert!(matches!(parse(&encoded), Ok(DeepLink::Query { .. })));

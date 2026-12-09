@@ -9213,6 +9213,7 @@ dependencies = [
 name = "studio"
 version = "0.4.16"
 dependencies = [
+ "address",
  "command_palette",
  "control_client",
  "editor",
