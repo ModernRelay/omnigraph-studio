@@ -420,8 +420,20 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
    read. A server's certificate authority is `servers."<address>".certificate_authority` in
    Studio's settings, a PEM file trusted for that origin alone beside the system's roots. Every
    request Studio makes goes through one client that routes by origin
-   (`graph_store::transport::Transport`), so none can leave a server's authority out; an
-   authority that cannot be read fails every request to its origin and says why.
+   (`graph_store::transport::Transport`), so none can leave its origin's rules out:
+   - an authority that cannot be read fails every request to its origin and says why, and its
+     file is read again when it changes, so a repaired or rotated file takes effect on the
+     next request;
+   - an authority belongs to the origin: settings that name two for one origin are refused,
+     and so is an `https://` proxy, whose TLS would trust the authority too;
+   - this machine is reached directly, never through a proxy, which would carry a request and
+     its token off it;
+   - no request follows a redirect: it is answered to its caller, and a next request is routed
+     again by its own origin.
+
+   A server on another computer is reached only over `https://` (`address::is_sendable`, which
+   `graph_client` checks when it makes a client), so neither a token nor what a server serves
+   crosses a network in the clear.
 3. **The move's rule 2 for a managed target** also needs the target's `endpoint` to be the old
    key's URL, as a server target's must be: the old key was the endpoint, and a name given to
    another target must not take a graph's state. A managed target without one resolves nothing.
@@ -595,3 +607,32 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     each place that reached a server, so a server behind a private authority (issue #120) could
     be reached by none of them. Every request now goes through `Transport`, which takes each
     origin's authority from Studio's settings (Correction 2).
+31. **What a request may cross** (2026-12-09, from review). Three ways a request left its
+    origin's rules: `graph_client` checked a root only for its scheme, so a server on another
+    computer added as `http://` got its token in the clear; requests to this machine went
+    through the system's proxy, which then carried them and their tokens off it; and an
+    authority was read once, on the main thread, keyed by its path, so a repaired file stayed
+    refused and two settings for one origin silently shared one. A root is now one Studio sends
+    to (`address::is_sendable`), and the transport reaches this machine directly, reads an
+    authority again when its file changes, off the main thread, refuses two for one origin or
+    one under an `https://` proxy, and follows no redirect (Correction 2).
+32. **Every reason a control plane gives no token is typed** (2026-12-09, from review).
+    Correction 28 kept the control plane's refusal of a data token, but a sign-in that could not
+    be refreshed (its service did not answer, or the sign-in ended), the minute's pause after a
+    refusal, and a malformed answer still reached the page with no cause, which then said "ask
+    an admin". Each now carries one as a `ControlError`: the page says it and offers what ends
+    it, and a passing one is titled as passing ("can't give Studio access … right now").
+33. **What answers, and what ends a failure** (2026-12-09, from review).
+    - A failed read in By cluster was a note with nothing to run: a refused sign-in offered no
+      "Sign in with another account" there. A note now carries what ends its failure, by
+      `ControlError::remedy` (sign in, sign in as another account, try again), as a row and a
+      button; one an admin or the operator ends is said with nothing to run.
+    - A graph the server says must be recovered (`recovery_required`, disposition `recover`)
+      showed "try again shortly". A failure is now read by its code, then by the disposition the
+      server states (`session::FAILURE_OF_ACTION`), then its status; it shows "needs recovery",
+      with no Try again.
+    - Add by address took any JSON health answer for an Omnigraph server. Only the contract
+      header says an answer is one; anything else goes on to the control-plane check.
+    - A control plane's metadata was looked for under its path. It is now at RFC 9728's place,
+      the well-known path between the host and the path (`oauth_client::well_known`, which
+      RFC 8414's discovery uses too), so a control plane under a path is found.

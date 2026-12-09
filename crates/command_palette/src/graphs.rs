@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use control_client::ClusterView;
+use control_client::{ClusterView, ControlError, Remedy};
 use editor::Editor;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, Focusable, SharedString, Subscription, Task,
@@ -60,6 +60,7 @@ impl Need {
                     OpenFailure::TokenNotReceived => "Token not received",
                     OpenFailure::NotFound { .. } => "Not found",
                     OpenFailure::Unavailable => "Unavailable",
+                    OpenFailure::NeedsRecovery => "Needs recovery",
                     OpenFailure::Unreachable { .. } => "Not answering",
                     OpenFailure::Unreadable => "Can't be read",
                 }
@@ -154,6 +155,8 @@ pub(crate) enum GraphRow {
         says: String,
         command: Option<String>,
         waitlist: bool,
+        /// What ends it, when the person can: ↵ runs it.
+        act: Option<NoteAct>,
     },
     /// A graph of a cluster shown: ↵ adds it when it is not listed, and opens it.
     ClusterGraph {
@@ -164,6 +167,43 @@ pub(crate) enum GraphRow {
         graph: String,
         listed: bool,
     },
+}
+
+/// What a note's row runs: what ends a failed read, by who can end it ([`Remedy`]).
+#[derive(Clone)]
+pub(crate) struct NoteAct {
+    pub(crate) plane: Entity<ControlPlane>,
+    pub(crate) label: &'static str,
+    /// Signs in (again, or as another account); else reads the organizations again.
+    pub(crate) sign_in: bool,
+}
+
+impl NoteAct {
+    /// What ends `error` from `plane`, when the person can: sign in, sign in as another account,
+    /// or read again. One an admin or the operator ends is said in the note, with nothing to run.
+    pub(crate) fn ending(plane: &Entity<ControlPlane>, error: &ControlError) -> Option<Self> {
+        let (label, sign_in) = match error.remedy() {
+            Remedy::SignIn => ("Sign in", true),
+            Remedy::AnotherAccount => ("Sign in with another account", true),
+            Remedy::TryAgain => ("Try again", false),
+            Remedy::OrganizationAdmin | Remedy::PlaneOperator | Remedy::Gone => return None,
+        };
+        Some(Self {
+            plane: plane.clone(),
+            label,
+            sign_in,
+        })
+    }
+
+    fn run(&self, cx: &mut App) {
+        self.plane.update(cx, |plane, cx| {
+            if self.sign_in {
+                plane.sign_in(cx);
+            } else {
+                plane.read_clusters(cx);
+            }
+        });
+    }
 }
 
 impl GraphRow {
@@ -313,6 +353,7 @@ fn asks_the_person(failure: &OpenFailure) -> bool {
     !matches!(
         failure,
         OpenFailure::Unavailable
+            | OpenFailure::NeedsRecovery
             | OpenFailure::Unreachable { .. }
             | OpenFailure::NotFound { .. }
             | OpenFailure::Unreadable
@@ -834,7 +875,12 @@ fn cluster_rows(
 ) {
     out.push(show_row(View::Graphs, "", Group::Cluster));
     let managed = registry.operator().managed();
-    let note = |organization_name: String, title: String, says: String, command, waitlist| {
+    let note = |organization_name: String,
+                title: String,
+                says: String,
+                command,
+                waitlist,
+                act: Option<NoteAct>| {
         let key = format!("note:{organization_name}:{title}");
         (
             GraphRow::Note {
@@ -842,6 +888,7 @@ fn cluster_rows(
                 says,
                 command,
                 waitlist,
+                act,
             },
             Candidate {
                 label: title,
@@ -864,6 +911,7 @@ fn cluster_rows(
                     crate::organizations::failure(error, &p.name()),
                     None,
                     false,
+                    NoteAct::ending(plane, error),
                 ));
                 continue;
             }
@@ -877,6 +925,7 @@ fn cluster_rows(
                 crate::organizations::no_organizations(p, &account),
                 None,
                 crate::waitlist::offered(p),
+                None,
             ));
             continue;
         }
@@ -892,6 +941,7 @@ fn cluster_rows(
                         crate::organizations::failure(error, &organization_name),
                         None,
                         false,
+                        NoteAct::ending(plane, error),
                     ));
                     continue;
                 }
@@ -916,6 +966,7 @@ fn cluster_rows(
                     crate::organizations::NO_CLUSTERS.into(),
                     Some(crate::organizations::create_command()),
                     false,
+                    None,
                 ));
             }
             for cluster in clusters {
@@ -982,6 +1033,7 @@ fn cluster_rows(
                     "A purged cluster's data is gone; the control plane still lists it.".into(),
                     None,
                     false,
+                    None,
                 ));
             }
         }
@@ -1096,6 +1148,7 @@ impl CommandPalette {
             GraphRow::Cluster {
                 expanded: false, ..
             } => ("Show graphs", false),
+            GraphRow::Note { act: Some(act), .. } => (act.label, false),
             GraphRow::Local | GraphRow::Note { .. } => return None,
         })
     }
@@ -1119,6 +1172,7 @@ impl CommandPalette {
             GraphRow::AddAddress { url } => self.add_address(url, window, cx),
             GraphRow::SignIn { plane } => plane.update(cx, |plane, cx| plane.sign_in(cx)),
             GraphRow::Show(view) => self.show_view(view, window, cx),
+            GraphRow::Note { act: Some(act), .. } => act.run(cx),
             // The panel shows the recipe, the note's words and command, or what the server needs.
             GraphRow::Local | GraphRow::Note { .. } | GraphRow::Server { .. } => {}
             GraphRow::Cluster {
@@ -1856,9 +1910,17 @@ impl CommandPalette {
                 says,
                 command,
                 waitlist,
+                act,
                 ..
             } => {
                 lines.push(text(says.clone()));
+                if let Some(act) = act {
+                    let act = act.clone();
+                    buttons.push(
+                        button("note-act", act.label, ButtonStyle::Filled)
+                            .on_click(move |_, _, cx| act.run(cx)),
+                    );
+                }
                 if let Some(command) = command {
                     rows.push(
                         ds::command_field("command-note", command.clone(), cx).into_any_element(),

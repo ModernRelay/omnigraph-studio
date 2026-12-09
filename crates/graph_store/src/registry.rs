@@ -1190,12 +1190,19 @@ impl ConnectionRegistry {
                         continue;
                     }
                 };
-                match client.health().await {
+                // Only the contract header says an answer is an Omnigraph server's: a refusal
+                // and another contract carry it, and a success must too.
+                let answer = match client.health().await {
+                    Ok(health) if health.contract.is_none() => Err(
+                        "it answers, but not as an Omnigraph server: no contract header".to_owned(),
+                    ),
                     Ok(_)
                     | Err(graph_client::ReadError::Refused(_))
-                    | Err(graph_client::ReadError::ContractMismatch { served: Some(_) }) => {
-                        return Ok(Found::Server(url.clone()));
-                    }
+                    | Err(graph_client::ReadError::ContractMismatch { served: Some(_) }) => Ok(()),
+                    Err(error) => Err(error.to_string()),
+                };
+                match answer {
+                    Ok(()) => return Ok(Found::Server(url.clone())),
                     Err(error) => {
                         if control_plane::is_control_plane(http.clone(), url).await {
                             return Ok(Found::ControlPlane(url.clone()));

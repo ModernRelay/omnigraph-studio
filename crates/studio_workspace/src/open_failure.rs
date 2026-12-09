@@ -120,6 +120,8 @@ pub enum OpenFailure {
     NotFound { listed: Option<Vec<String>> },
     /// The server answered that it cannot serve now, and to try again.
     Unavailable,
+    /// The server answered that the graph must be recovered by its operator first.
+    NeedsRecovery,
     /// The server did not answer.
     Unreachable { loopback: bool },
     /// The server's answer could not be read.
@@ -289,12 +291,12 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
             };
             let mut offers = offers;
             offers.push(Offer::OpenGraph);
-            page(
-                IconName::UserCheck,
-                format!("{at} did not give Studio access to {graph}"),
-                format!("{says}.{who}"),
-                offers,
-            )
+            let title = if refusal.is_passing() {
+                format!("{at} can't give Studio access to {graph} right now")
+            } else {
+                format!("{at} did not give Studio access to {graph}")
+            };
+            page(IconName::UserCheck, title, format!("{says}.{who}"), offers)
         }
         OpenFailure::ServerSignIn { says, waiting } => page(
             IconName::UserCheck,
@@ -375,6 +377,15 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
             format!("{at} can't serve {graph} right now"),
             "It said to try again shortly.".to_owned(),
             vec![Offer::TryAgain, Offer::OpenGraph],
+        ),
+        OpenFailure::NeedsRecovery => page(
+            IconName::Server,
+            format!("{graph} needs recovery"),
+            format!(
+                "{at} said {graph} must be recovered before it can be read. Its operator recovers \
+                 it; trying again before that does not help."
+            ),
+            vec![Offer::OpenGraph],
         ),
         OpenFailure::Unreadable => page(
             IconName::Server,
@@ -467,27 +478,11 @@ pub fn plane_failure(connection: &Connection, refused: bool, cx: &App) -> Option
         .token_unread
         .as_ref()
         .and_then(|no| no.refusal.clone());
+    let signed_in = |plane: &ControlPlane| {
+        plane.holds_sign_in() || matches!(plane.sign_in_state(), SignIn::SignedIn { .. })
+    };
     Some(match plane {
-        // The control plane refused the data token: its reason, not a guess at one.
-        Some(plane) if let Some(refusal) = refusal => OpenFailure::PlaneRefused {
-            refusal,
-            holder: Holder::Person {
-                name: plane.account_name(),
-            },
-        },
-        Some(plane)
-            if plane.holds_sign_in()
-                || matches!(plane.sign_in_state(), SignIn::SignedIn { .. }) =>
-        {
-            // The account is refused the whole cluster: no graph there opens with it.
-            OpenFailure::NoAccess {
-                holder: Holder::Person {
-                    name: plane.account_name(),
-                },
-                principal: None,
-                readable: Vec::new(),
-            }
-        }
+        // Signing in, or signed out: the sign-in decides, whatever the last token's cause.
         Some(plane)
             if matches!(
                 plane.sign_in_state(),
@@ -496,7 +491,24 @@ pub fn plane_failure(connection: &Connection, refused: bool, cx: &App) -> Option
         {
             OpenFailure::PlaneSigningIn
         }
-        _ => OpenFailure::PlaneSignedOut,
+        Some(plane) if !signed_in(plane) => OpenFailure::PlaneSignedOut,
+        // Signed in: why the control plane gave no data token, as it said it, not a guess.
+        Some(plane) if let Some(refusal) = refusal => OpenFailure::PlaneRefused {
+            refusal,
+            holder: Holder::Person {
+                name: plane.account_name(),
+            },
+        },
+        // Signed in, given a token, and the cluster refused it: the account is refused the
+        // whole cluster, so no graph there opens with it.
+        Some(plane) => OpenFailure::NoAccess {
+            holder: Holder::Person {
+                name: plane.account_name(),
+            },
+            principal: None,
+            readable: Vec::new(),
+        },
+        None => OpenFailure::PlaneSignedOut,
     })
 }
 
@@ -571,6 +583,7 @@ pub fn open_failure_of(session: &GraphSession, cx: &App) -> Option<OpenFailure> 
             loopback: graph_client::is_loopback(&connection.server.url),
         },
         SchemaFailure::Unavailable => OpenFailure::Unavailable,
+        SchemaFailure::NeedsRecovery => OpenFailure::NeedsRecovery,
         SchemaFailure::Other => OpenFailure::Unreadable,
     })
 }
@@ -1197,6 +1210,21 @@ mod tests {
         );
         assert_eq!(member.offers, [Offer::CopyAccessRequest, Offer::OpenGraph]);
 
+        let unanswered = page(
+            &refused(ControlError::Unavailable {
+                status: None,
+                why: "timed out".into(),
+            }),
+            "strategy",
+            &cloud(),
+        );
+        assert!(
+            unanswered.title.contains("right now"),
+            "{}",
+            unanswered.title
+        );
+        assert_eq!(unanswered.offers, [Offer::TryAgain, Offer::OpenGraph]);
+
         let sign_in = page(
             &refused(ControlError::SignInRefused(None)),
             "strategy",
@@ -1264,6 +1292,7 @@ mod tests {
             (OpenFailure::TokenNotReceived, false),
             (OpenFailure::NotFound { listed: None }, false),
             (OpenFailure::Unavailable, true),
+            (OpenFailure::NeedsRecovery, false),
             (OpenFailure::Unreachable { loopback: true }, true),
             (OpenFailure::Unreadable, true),
         ];

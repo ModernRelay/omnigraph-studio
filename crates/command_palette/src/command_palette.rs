@@ -2986,7 +2986,7 @@ mod tests {
         })
     }
 
-    /// A registry over a server at `http://server.test` that lists `knowledge` and `notes`, with
+    /// A registry over a server at `https://server.test` that lists `knowledge` and `notes`, with
     /// `knowledge` in the list, and that server's connection: what the Graphs scope opens on.
     /// `token` is what the server asks of a request: none, or a 401 to every one without it.
     fn listed_server(token: bool, cx: &mut TestAppContext) -> Entity<Connection> {
@@ -3024,7 +3024,7 @@ mod tests {
                     .unwrap())
             }
         });
-        let address = graph_store::graph_list::Address::server("http://server.test", "knowledge")
+        let address = graph_store::graph_list::Address::server("https://server.test", "knowledge")
             .expect("a server's address");
         let mut list = graph_store::graph_list::GraphList::new();
         list.add(graph_store::graph_list::Entry::new(
@@ -3060,7 +3060,7 @@ mod tests {
         let (palette, cx) = palette(Scope::Graphs, session, cx);
         assert_eq!(
             listed(&palette, cx),
-            vec!["graph:server:http://server.test/knowledge", "show:add"]
+            vec!["graph:server:https://server.test/knowledge", "show:add"]
         );
         let label = palette.read_with(cx, |palette, _| {
             palette.candidates[palette.matches[0].index].label.clone()
@@ -3072,7 +3072,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             listed(&palette, cx),
-            vec!["show:graphs", "offer:server:http://server.test/notes"]
+            vec!["show:graphs", "offer:server:https://server.test/notes"]
         );
         let title = palette.read_with(cx, |palette, cx| {
             palette.layout(cx).iter().find_map(|shown| match shown {
@@ -3114,7 +3114,7 @@ mod tests {
         let rows = listed(&palette, cx);
         let at = rows
             .iter()
-            .position(|key| key == "server:http://server.test")
+            .position(|key| key == "server:https://server.test")
             .unwrap_or_else(|| panic!("the server's row: {rows:?}"));
         palette.update_in(cx, |palette, _, cx| palette.select(at, cx));
         let mark = palette.read_with(cx, |palette, _| match palette.selected_graph_row() {
@@ -3142,7 +3142,7 @@ mod tests {
         type_text(&palette, "notes", cx);
         assert_eq!(
             listed(&palette, cx).first().map(String::as_str),
-            Some("offer:server:http://server.test/notes")
+            Some("offer:server:https://server.test/notes")
         );
         palette.update_in(cx, |palette, window, cx| {
             palette.run_selected(false, window, cx)
@@ -3150,7 +3150,7 @@ mod tests {
         cx.run_until_parked();
         let listed = cx.update(|_, cx| {
             ConnectionRegistry::global(cx).read(cx).lists(
-                &graph_store::graph_list::Address::server("http://server.test", "notes").unwrap(),
+                &graph_store::graph_list::Address::server("https://server.test", "notes").unwrap(),
             )
         });
         assert!(listed, "the graph offered joins the list");
@@ -3196,7 +3196,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             listed(&palette, cx).first().map(String::as_str),
-            Some("graph:server:http://server.test/knowledge")
+            Some("graph:server:https://server.test/knowledge")
         );
         palette.update_in(cx, |palette, window, cx| {
             palette.run_selected(false, window, cx)
@@ -3303,10 +3303,20 @@ mod tests {
                         organization_id: "org_2".into(),
                         name: Some("Quiet".into()),
                     },
+                    control_client::OrganizationSummary {
+                        organization_id: "org_3".into(),
+                        name: Some("Refused".into()),
+                    },
                 ],
                 vec![
                     ("org_1".into(), graph_store::Listing::Listed(acme)),
                     ("org_2".into(), graph_store::Listing::Listed(empty)),
+                    (
+                        "org_3".into(),
+                        graph_store::Listing::Failed(control_client::ControlError::SignInRefused(
+                            None,
+                        )),
+                    ),
                 ],
                 cx,
             )
@@ -3318,13 +3328,28 @@ mod tests {
         });
         cx.run_until_parked();
         let rows = listed(&palette, cx);
-        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows.len(), 4, "{rows:?}");
         assert_eq!(rows[0], "show:graphs");
         assert!(
             rows[1].starts_with("cluster:") && rows[1].ends_with("/org_1/01C"),
             "{rows:?}"
         );
         assert_eq!(rows[2], "note:Quiet:No clusters yet");
+        // A read the control plane refused offers what ends it.
+        assert_eq!(rows[3], "note:Refused:Refused's clusters could not be read");
+        palette.update_in(cx, |palette, _, cx| palette.select(3, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            palette.update_in(cx, |palette, window, cx| palette.enter_says(window, cx)),
+            Some(("Sign in with another account", false))
+        );
+        palette.update_in(cx, |palette, _, cx| palette.select(2, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            palette.update_in(cx, |palette, window, cx| palette.enter_says(window, cx)),
+            None,
+            "a note with nothing to run runs nothing"
+        );
         palette.update_in(cx, |palette, _, cx| palette.select(1, cx));
         cx.run_until_parked();
         assert!(

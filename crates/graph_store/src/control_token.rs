@@ -108,10 +108,12 @@ impl TokenSource for ControlTokenSource {
                 && asked
                     .is_some_and(|at| now.duration_since(at).unwrap_or_default() < REFUSED_PAUSE)
             {
-                return futures::future::ready(Err(NoToken::passing(
-                    "The cluster refused the control plane's token a moment ago; Studio asks \
-                     again in a minute",
-                )))
+                return futures::future::ready(Err(failed(ControlError::Unavailable {
+                    status: None,
+                    why: "the cluster refused the control plane's token a moment ago; Studio \
+                          asks again in a minute"
+                        .to_owned(),
+                })))
                 .boxed();
             }
             *asked = Some(now);
@@ -137,17 +139,16 @@ impl TokenSource for ControlTokenSource {
                     answer => answer,
                 };
             }
-            let answer = answer.map_err(|error| NoToken {
-                why: format!("The control plane gave no data token: {error}"),
-                passing: error.is_passing(),
-                refusal: Some(error),
-            })?;
+            let answer = answer.map_err(failed)?;
             if let Some(answered) = &answer.meta.cluster_id
                 && *answered != cluster_id
             {
-                return Err(NoToken::lasting(
-                    "The control plane gave a data token for a different cluster",
-                ));
+                return Err(NoToken {
+                    why: "The control plane gave a data token for a different cluster".to_owned(),
+                    ..failed(ControlError::Unreadable(
+                        "a data token for a different cluster".to_owned(),
+                    ))
+                });
             }
             // The answer names the incarnation its token is for. Another one is the cluster made
             // again under its id: not the one opened, so its token is dropped, as one for
@@ -172,7 +173,18 @@ impl TokenSource for ControlTokenSource {
 }
 
 fn no_sign_in() -> NoToken {
-    NoToken::lasting("Sign in to the organization's control plane to reach this cluster")
+    failed(ControlError::Unauthenticated(None))
+}
+
+/// Why the control plane gave no data token, as the error that says it and who can end it
+/// ([`ControlError::remedy`]): every way this source gives none carries one, so a page never
+/// guesses at the reason.
+fn failed(error: ControlError) -> NoToken {
+    NoToken {
+        why: format!("The control plane gave no data token: {error}"),
+        passing: error.is_passing(),
+        refusal: Some(error),
+    }
 }
 
 /// What a cluster made again under its id says (the 021 amendment): its control plane's token
@@ -182,12 +194,31 @@ pub const REMADE: &str = "The control plane's token is for a newer cluster with 
                           organization's clusters";
 
 fn another_incarnation() -> NoToken {
-    NoToken::lasting(REMADE)
+    NoToken {
+        why: REMADE.to_owned(),
+        ..failed(ControlError::NotFound(None))
+    }
 }
 
-/// The control plane's access token from its sign-in; the sign-in's own reason when it has none.
+/// The control plane's access token from its sign-in. When it has none, the sign-in's own reason
+/// as a control-plane error: its service did not answer (try again), or the sign-in ended or was
+/// refused (sign in).
 async fn access(source: &OAuthSource) -> Result<Token, NoToken> {
-    source.token(Arc::new(AtomicBool::new(false))).await
+    source
+        .token(Arc::new(AtomicBool::new(false)))
+        .await
+        .map_err(|no| {
+            let mut failure = failed(if no.passing {
+                ControlError::Unavailable {
+                    status: None,
+                    why: no.why.clone(),
+                }
+            } else {
+                ControlError::Unauthenticated(None)
+            });
+            failure.why = no.why;
+            failure
+        })
 }
 
 /// One `POST /v1/clusters/{id}/tokens`, with the control plane's access token. Never retried
@@ -210,8 +241,11 @@ async fn issue(
 fn leased(credential: DataCredential) -> Result<Token, NoToken> {
     let expires_at = chrono::DateTime::parse_from_rfc3339(&credential.expires_at)
         .map(SystemTime::from)
-        .map_err(|_| {
-            NoToken::lasting("The control plane gave a data token that does not say when it ends")
+        .map_err(|_| NoToken {
+            why: "The control plane gave a data token that does not say when it ends".to_owned(),
+            ..failed(ControlError::Unreadable(
+                "a data token that does not say when it ends".to_owned(),
+            ))
         })?;
     let now = SystemTime::now();
     let lives = expires_at.duration_since(now).unwrap_or_default();

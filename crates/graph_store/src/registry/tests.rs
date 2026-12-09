@@ -220,7 +220,7 @@ fn graphs_are_added_by_address_from_their_source(cx: &mut TestAppContext) {
         assert!(!registry.offers_server("https://unknown.test"));
     });
     let environment = registry.update(cx, |registry, cx| {
-        registry.add_server_for_tests("environment", "http://dev.test", None, cx)
+        registry.add_server_for_tests("environment", "https://dev.test", None, cx)
     });
     registry.update(cx, |registry, cx| {
         registry.add_graph(&environment, "dev", cx);
@@ -414,6 +414,26 @@ async fn an_address_is_a_server_or_a_control_plane(cx: &mut TestAppContext) {
                         .status(200)
                         .body(AsyncBody::from(metadata("https://elsewhere.example")))
                         .unwrap()
+                } else if path == "/.well-known/oauth-protected-resource/cp"
+                    && host == "tenant.example"
+                {
+                    // A control plane under a path, its metadata where RFC 9728 places it.
+                    response
+                        .status(200)
+                        .body(AsyncBody::from(metadata("https://tenant.example/cp")))
+                        .unwrap()
+                } else if path == "/healthz" && host == "generic.example" {
+                    // Any service's health check, with no contract header.
+                    response
+                        .status(200)
+                        .body(AsyncBody::from(r#"{"status":"ok","version":"1.2.3"}"#))
+                        .unwrap()
+                } else if path == "/healthz" && host == "control.example" {
+                    // A control plane whose health check reads as one: still not a server.
+                    response
+                        .status(200)
+                        .body(AsyncBody::from(r#"{"status":"ok","version":"2"}"#))
+                        .unwrap()
                 } else if host == "graphs.test" {
                     response
                         .status(200)
@@ -450,7 +470,12 @@ async fn an_address_is_a_server_or_a_control_plane(cx: &mut TestAppContext) {
         probe("https://control.example", cx).await,
         Ok(Found::ControlPlane("https://control.example".into()))
     );
-    assert!(probe("http://nothing.test", cx).await.is_err());
+    assert_eq!(
+        probe("https://tenant.example/cp", cx).await,
+        Ok(Found::ControlPlane("https://tenant.example/cp".into()))
+    );
+    assert!(probe("https://generic.example", cx).await.is_err());
+    assert!(probe("https://nothing.test", cx).await.is_err());
     assert!(probe("https://website.example", cx).await.is_err());
     assert!(probe("https://other.example", cx).await.is_err());
 }

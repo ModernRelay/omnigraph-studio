@@ -1414,7 +1414,7 @@ mod start_tests {
         let servers = registry.update(cx, |registry, cx| {
             ["a", "b", "c"]
                 .map(|name| {
-                    registry.add_server_for_tests(name, &format!("http://{name}.test"), None, cx)
+                    registry.add_server_for_tests(name, &format!("https://{name}.test"), None, cx)
                 })
                 .to_vec()
         });
@@ -1442,7 +1442,7 @@ mod start_tests {
         });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         cx.update(|window, cx| ask_for_graph(&workspace, window, cx));
-        cx.update(|_, cx| open_link("omnigraph-studio://graph?server=http://c.test&graph=g", cx));
+        cx.update(|_, cx| open_link("omnigraph-studio://graph?server=https://c.test&graph=g", cx));
         cx.run_until_parked();
         assert_eq!(
             connected(&servers, cx),
@@ -1473,8 +1473,8 @@ mod start_tests {
         let (_registry, servers, asked) = studio_with_servers(cx);
         let saved: SavedWindow = serde_json::from_value(serde_json::json!({
             "graphs": [
-                {"address": {"server": "http://a.test", "graph": "notes"}, "branch": "main"},
-                {"address": {"server": "http://b.test", "graph": "people"}, "branch": "main"},
+                {"address": {"server": "https://a.test", "graph": "notes"}, "branch": "main"},
+                {"address": {"server": "https://b.test", "graph": "people"}, "branch": "main"},
             ],
             "shown": 1,
         }))
@@ -1947,7 +1947,7 @@ mod start_tests {
     #[gpui::test]
     fn a_link_to_an_unknown_server_at_a_start_leaves_the_open_dialog(cx: &mut TestAppContext) {
         refused_at_a_start(
-            "omnigraph-studio://graph?server=http://unknown.test&graph=g",
+            "omnigraph-studio://graph?server=https://unknown.test&graph=g",
             cx,
         );
     }
@@ -2009,11 +2009,11 @@ mod start_tests {
             .downcast::<Workspace>()
             .unwrap();
         let gone: SavedWindow = serde_json::from_value(serde_json::json!({
-            "graphs": [{"address": {"server": "http://gone.test", "graph": "g"}, "branch": "main"}],
+            "graphs": [{"address": {"server": "https://gone.test", "graph": "g"}, "branch": "main"}],
             "shown": 0,
         }))
         .unwrap();
-        cx.update(|_, cx| open_link("omnigraph-studio://graph?server=http://c.test&graph=g", cx));
+        cx.update(|_, cx| open_link("omnigraph-studio://graph?server=https://c.test&graph=g", cx));
         registry.update(cx, |registry, cx| {
             registry.set_sources_read_for_tests(true, cx)
         });
@@ -2058,7 +2058,7 @@ mod start_tests {
             registry.control_planes = vec![cloud.clone()]
         });
         assert_eq!(note("https://graph.example.com", cx), None);
-        assert_eq!(note("http://a.test", cx), None);
+        assert_eq!(note("https://a.test", cx), None);
         for loopback in [
             "http://127.0.0.1:8787",
             "http://localhost:8787",
@@ -2138,7 +2138,7 @@ mod start_tests {
         assert_eq!(
             deep_link::parse(&copied.unwrap()),
             Ok(deep_link::DeepLink::Graph(deep_link::Target {
-                address: Address::server("http://a.test", "knowledge").unwrap(),
+                address: Address::server("https://a.test", "knowledge").unwrap(),
                 branch: Some("main".into()),
             }))
         );
@@ -2160,7 +2160,7 @@ mod start_tests {
         assert_eq!(
             deep_link::parse(&copied.unwrap()),
             Ok(deep_link::DeepLink::Graph(deep_link::Target {
-                address: Address::server("http://a.test", "knowledge").unwrap(),
+                address: Address::server("https://a.test", "knowledge").unwrap(),
                 branch: Some("review".into()),
             }))
         );

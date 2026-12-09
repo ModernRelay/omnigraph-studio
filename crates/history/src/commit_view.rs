@@ -1575,6 +1575,7 @@ mod tests {
                 }),
                 challenge: None,
                 unauthorized: None,
+                disposition: None,
             })
         };
         let lasting = crate::counts::lasting;

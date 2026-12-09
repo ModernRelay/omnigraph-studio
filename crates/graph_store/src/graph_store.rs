@@ -77,12 +77,9 @@ pub(crate) const USER_AGENT: &str = concat!("Omnigraph-Studio/", env!("CARGO_PKG
 /// goes through one [`Transport`](transport::Transport), which reaches each server's origin
 /// with the certificate authority its settings name.
 pub fn init(cx: &mut App) {
-    let transport = Arc::new(transport::Transport::new(
-        Arc::new(
-            reqwest_client::ReqwestClient::user_agent(USER_AGENT).expect("the HTTP client starts"),
-        ),
-        USER_AGENT,
-    ));
+    let transport = Arc::new(
+        transport::Transport::with_user_agent(USER_AGENT).expect("the HTTP client starts"),
+    );
     let take_authorities = {
         let transport = transport.clone();
         move |cx: &mut App| {

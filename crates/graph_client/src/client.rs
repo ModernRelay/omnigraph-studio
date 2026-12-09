@@ -94,6 +94,9 @@ pub struct ApiErrorSummary {
     pub challenge: Option<Box<Challenge>>,
     /// What a 401 says of the token the read carried; `None` for any other status.
     pub unauthorized: Option<Unauthorized>,
+    /// What the server says to do next (since 0.14.0): retry, recover, fix. `None` from an
+    /// older server or an answer Studio could not read.
+    pub disposition: Option<crate::api::DispositionOutput>,
 }
 
 /// A refusal's message, naming the code when it is one this build does not know: `slow down
@@ -504,8 +507,10 @@ pub fn server_root(input: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Whether a URL can be a server's root: `http` or `https`, with a host, and no user name or
-/// password in it (a token is given separately, never in the address).
+/// Whether a URL can be a server's root: one Studio sends anything to ([`address::is_sendable`]):
+/// `https`, or `http` to this machine, with a host and no user name, password or fragment. A
+/// server on another machine is reached only over `https`, so neither its token nor what it
+/// serves crosses a network in the clear.
 fn check_root(url: &Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() || url.host().is_none() {
         return Err(format!(
@@ -517,6 +522,11 @@ fn check_root(url: &Url) -> Result<(), String> {
             "A server address cannot hold a user name or password; give the token separately"
                 .into(),
         );
+    }
+    if !address::is_sendable(url) {
+        return Err(format!(
+            "Studio reaches a server on another computer only over https://, not “{url}”"
+        ));
     }
     Ok(())
 }
@@ -1588,6 +1598,7 @@ impl GraphClient {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: None,
+                    disposition: None,
                 }))
             }
             _ => Err(refusal(&raw)),
@@ -2116,6 +2127,7 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
             change_diff_refusal: error.change_diff_refusal.map(Box::new),
             challenge,
             unauthorized,
+            disposition: error.disposition,
         },
         Err(_) => ApiErrorSummary {
             status: status.as_u16(),
@@ -2128,6 +2140,7 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
             change_diff_refusal: None,
             challenge,
             unauthorized,
+            disposition: None,
         },
     }
 }
@@ -3591,7 +3604,7 @@ mod tests {
         };
         // `.invalid` never resolves (RFC 6761).
         assert!(matches!(
-            write("http://studio-test.invalid"),
+            write("https://studio-test.invalid"),
             WriteOutcome::NotSent { .. }
         ));
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4303,6 +4316,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                disposition: None,
             }
             .historical_gap()
         };
@@ -4820,6 +4834,32 @@ mod tests {
         assert!(server_root("").is_err());
         assert!(server_root("ftp://graph.example.com").is_err());
         assert!(server_root("mailto:someone@example.com").is_err());
+        // A server on another computer only over https, whatever is typed.
+        assert!(server_root("http://graph.example.com").is_err());
+        assert!(server_root("http://localhost:8080").is_ok());
+    }
+
+    /// A client is never made for a server reached in the clear from another computer, so no
+    /// request, and no token, can go to one.
+    #[test]
+    fn no_client_reaches_another_computer_without_tls() {
+        let http: Arc<dyn HttpClient> = http_client::FakeHttpClient::with_404_response();
+        for base in [
+            "http://graphs.example.com",
+            "http://graphs.example.com:8787/prefix",
+        ] {
+            assert!(
+                GraphClient::new(base, Some("secret".into()), http.clone()).is_err(),
+                "{base}"
+            );
+        }
+        for base in [
+            "https://graphs.example.com",
+            "http://127.0.0.1:8787",
+            "http://[::1]:1",
+        ] {
+            assert!(GraphClient::new(base, None, http.clone()).is_ok(), "{base}");
+        }
     }
 
     #[test]

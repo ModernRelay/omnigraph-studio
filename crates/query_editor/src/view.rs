@@ -7934,6 +7934,7 @@ mod tests {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: Some(unauthorized),
+                    disposition: None,
                 });
                 Failure::from_read(&refused, SourceMap::default(), "")
                     .hint
@@ -7973,6 +7974,7 @@ mod tests {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: None,
+                    disposition: None,
                 });
                 let sent = prepared.sent.clone();
                 let at = ReadAt::Branch("main".into());
@@ -8023,6 +8025,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                disposition: None,
             });
             let sent = prepared.sent.clone();
             let read_at = ReadAt::Branch("main".into());

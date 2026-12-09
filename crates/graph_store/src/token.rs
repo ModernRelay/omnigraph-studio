@@ -76,8 +76,9 @@ pub struct NoToken {
     /// (`Connection` keeps it while it lives). Otherwise the source answered that it has no
     /// token to give: none is configured, the target changed, the sign-in ended.
     pub passing: bool,
-    /// The control plane's refusal of a cluster's data token, as it came: what the page says,
-    /// and who can end it ([`ControlError::remedy`]).
+    /// A cluster's: why its control plane gave no data token, as the error that says it and
+    /// who can end it ([`ControlError::remedy`]). Every way a control plane gives none carries
+    /// one, so a page never guesses at the reason.
     pub refusal: Option<ControlError>,
 }
 

@@ -7052,7 +7052,7 @@ mod tests {
         });
         let server = graph_store::ServerEntry {
             name: "test".into(),
-            url: "http://studio.test".into(),
+            url: "https://studio.test".into(),
             source: graph_store::ServerSource::Environment,
             cluster: None,
             known_graphs: Vec::new(),
@@ -7117,7 +7117,7 @@ mod tests {
         });
         let server = graph_store::ServerEntry {
             name: "test".into(),
-            url: "http://studio.test".into(),
+            url: "https://studio.test".into(),
             source: graph_store::ServerSource::Environment,
             cluster: None,
             known_graphs: Vec::new(),
@@ -7241,7 +7241,7 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let session = idle_session("http://a.test", "notes", cx);
+        let session = idle_session("https://a.test", "notes", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         let close_left = WindowButtonLayout {
             left: [Some(WindowButton::Close), None, None],
@@ -7351,7 +7351,7 @@ mod tests {
         });
         let server = graph_store::ServerEntry {
             name: "until-labs".into(),
-            url: "http://studio.test".into(),
+            url: "https://studio.test".into(),
             source: graph_store::ServerSource::Environment,
             cluster: None,
             known_graphs: Vec::new(),
@@ -7464,7 +7464,7 @@ mod tests {
         });
         let server = graph_store::ServerEntry {
             name: "test".into(),
-            url: "http://studio.test".into(),
+            url: "https://studio.test".into(),
             source: graph_store::ServerSource::Environment,
             cluster: None,
             known_graphs: Vec::new(),
@@ -7517,7 +7517,7 @@ mod tests {
         });
         let server = graph_store::ServerEntry {
             name: "test".into(),
-            url: "http://studio.test".into(),
+            url: "https://studio.test".into(),
             source: graph_store::ServerSource::Environment,
             cluster: None,
             known_graphs: Vec::new(),
@@ -7671,7 +7671,7 @@ mod tests {
         });
         let server = graph_store::ServerEntry {
             name: "test".into(),
-            url: "http://studio.test".into(),
+            url: "https://studio.test".into(),
             source: graph_store::ServerSource::Environment,
             cluster: None,
             known_graphs: Vec::new(),
@@ -7700,8 +7700,8 @@ mod tests {
         assert!(read_only(cx), "main is read only");
         let actor = session.read_with(cx, |session, _| session.actor().map(str::to_owned));
         assert_eq!(
-            connection_tooltip("http://studio.test", "ready", actor.as_deref()),
-            "http://studio.test · ready · as act-ada · Switch graph"
+            connection_tooltip("https://studio.test", "ready", actor.as_deref()),
+            "https://studio.test · ready · as act-ada · Switch graph"
         );
     }
 
@@ -7719,7 +7719,7 @@ mod tests {
         });
         let server = graph_store::ServerEntry {
             name: "test".into(),
-            url: "http://studio.test".into(),
+            url: "https://studio.test".into(),
             source: graph_store::ServerSource::Environment,
             cluster: None,
             known_graphs: Vec::new(),
@@ -8378,7 +8378,7 @@ mod tests {
             cx.set_global(StudioSettings::default());
             register_node_inspector(cx, |_, _, cx| cx.new(|_| Field).into());
         });
-        let session = idle_session("http://studio.test", "notes", cx);
+        let session = idle_session("https://studio.test", "notes", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         let tab = workspace.update_in(cx, |workspace, window, cx| {
             workspace.set_session(session.clone(), window, cx);
@@ -8504,7 +8504,7 @@ mod tests {
             cx.set_global(StudioSettings::default());
         });
         // A graph shown, for the status bar's panel buttons.
-        let session = idle_session("http://studio.test", "notes", cx);
+        let session = idle_session("https://studio.test", "notes", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         let source = workspace.update_in(cx, |workspace, _, cx| {
             workspace.graph_order.push(session.entity_id());
@@ -8622,7 +8622,7 @@ mod tests {
             studio_settings::init_test(cx);
         });
         // A graph shown, for the pane's buttons.
-        let session = idle_session("http://studio.test", "notes", cx);
+        let session = idle_session("https://studio.test", "notes", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         let tab = workspace.update_in(cx, |workspace, window, cx| {
             workspace.graph_order.push(session.entity_id());
@@ -8746,7 +8746,7 @@ mod tests {
                 gpui::KeyBinding::new("escape", ToggleFocusMode, Some("Workspace && focus_mode")),
             ]);
         });
-        let session = idle_session("http://studio.test", "notes", cx);
+        let session = idle_session("https://studio.test", "notes", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         let (first, second) = workspace.update_in(cx, |workspace, window, cx| {
             workspace.graph_order.push(session.entity_id());
@@ -9090,7 +9090,7 @@ mod tests {
         });
         let server = graph_store::ServerEntry {
             name: "test".into(),
-            url: "http://studio.test".into(),
+            url: "https://studio.test".into(),
             source: graph_store::ServerSource::Environment,
             cluster: None,
             known_graphs: Vec::new(),
@@ -9141,7 +9141,7 @@ mod tests {
             assert_eq!(workspace.open_graphs().len(), 2);
             // The graph under the server's other name is the one open: found by its address,
             // and not opened a second time.
-            let found = workspace.open_session_for("http://studio.test", "crm", cx);
+            let found = workspace.open_session_for("https://studio.test", "crm", cx);
             assert_eq!(found.map(|s| s.entity_id()), Some(behind.entity_id()));
             workspace.add_behind(behind_again.clone(), None, cx);
             assert_eq!(workspace.open_graphs().len(), 2);
@@ -9800,8 +9800,8 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let notes = idle_session("http://a.test", "notes", cx);
-        let people = idle_session("http://b.test", "people", cx);
+        let notes = idle_session("https://a.test", "notes", cx);
+        let people = idle_session("https://b.test", "people", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         // Where each follow-up ran: the action, the graph shown and the branch it acts on.
         type Ran = Vec<(&'static str, String, String)>;
@@ -10045,7 +10045,7 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let people = idle_session("http://b.test", "people", cx);
+        let people = idle_session("https://b.test", "people", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         workspace.update(cx, |workspace, cx| {
             workspace.graph_order.push(people.entity_id());
@@ -10165,7 +10165,7 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let people = idle_session("http://b.test", "people", cx);
+        let people = idle_session("https://b.test", "people", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         workspace.update(cx, |workspace, cx| {
             workspace.graph_order.push(people.entity_id());
@@ -10244,7 +10244,7 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let people = idle_session("http://b.test", "people", cx);
+        let people = idle_session("https://b.test", "people", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         workspace.update(cx, |workspace, cx| {
             workspace.graph_order.push(people.entity_id());
@@ -10343,8 +10343,8 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let notes = idle_session("http://a.test", "notes", cx);
-        let people = idle_session("http://b.test", "people", cx);
+        let notes = idle_session("https://a.test", "notes", cx);
+        let people = idle_session("https://b.test", "people", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         workspace.update(cx, |workspace, cx| {
             workspace.graph_order.push(people.entity_id());
@@ -10462,9 +10462,9 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let notes = idle_session("http://a.test", "notes", cx);
-        let people = idle_session("http://b.test", "people", cx);
-        let ops = idle_session("http://c.test", "ops", cx);
+        let notes = idle_session("https://a.test", "notes", cx);
+        let people = idle_session("https://b.test", "people", cx);
+        let ops = idle_session("https://c.test", "ops", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         workspace.update(cx, |workspace, cx| {
             workspace.graph_order.push(people.entity_id());
@@ -10574,7 +10574,7 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let people = idle_session("http://b.test", "people", cx);
+        let people = idle_session("https://b.test", "people", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         workspace.update(cx, |workspace, cx| {
             workspace.graph_order.push(people.entity_id());
@@ -10654,8 +10654,8 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
         });
-        let notes = idle_session("http://a.test", "notes", cx);
-        let people = idle_session("http://b.test", "people", cx);
+        let notes = idle_session("https://a.test", "notes", cx);
+        let people = idle_session("https://b.test", "people", cx);
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         let split = |cx: &mut Context<Split>| Split {
             field: cx.new(|_| Field),

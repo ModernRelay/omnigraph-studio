@@ -14,7 +14,7 @@ mod token;
 pub use callback::{Callback, CallbackError};
 pub use discovery::{
     AuthorizationServer, ClientIdentities, Clients, ProtectedResource, authorization_server,
-    protected_resource,
+    protected_resource, protected_resource_metadata, well_known,
 };
 pub use pkce::{Pkce, random_token};
 pub use token::{Account, Expected, TokenError, Tokens, exchange, refresh, revoke};

@@ -938,12 +938,10 @@ pub fn key(route: &str) -> String {
 }
 
 /// Where the control plane at `route` describes itself (CP1.1: RFC 9728 metadata naming `route`
-/// as its resource).
-fn metadata_of(route: &str) -> String {
-    format!(
-        "{}/.well-known/oauth-protected-resource",
-        route.trim_end_matches('/')
-    )
+/// as its resource), at RFC 9728's place for it: the well-known path between the host and
+/// `route`'s own path.
+fn metadata_of(route: &url::Url) -> String {
+    oauth_client::protected_resource_metadata(route).to_string()
 }
 
 /// Whether `resource`, as a control plane's metadata writes it, is `route` itself.
@@ -958,8 +956,9 @@ pub(crate) async fn is_control_plane(http: Arc<dyn HttpClient>, route: &str) -> 
     let Ok(at) = url::Url::parse(route) else {
         return false;
     };
+    let metadata = metadata_of(&at);
     let clients = Clients::new(at, http.clone(), http);
-    oauth_client::protected_resource(&clients, &metadata_of(route))
+    oauth_client::protected_resource(&clients, &metadata)
         .await
         .is_ok_and(|found| names_itself(&found.resource, route))
 }
@@ -968,7 +967,7 @@ pub(crate) async fn is_control_plane(http: Arc<dyn HttpClient>, route: &str) -> 
 /// itself as the resource) and its sign-in service's, through Studio's own client.
 async fn discover(context: &SignInContext, route: &str) -> Result<Service, Refusal> {
     let at = url::Url::parse(route).map_err(|error| Refusal::lasting(error.to_string()))?;
-    let metadata = metadata_of(route);
+    let metadata = metadata_of(&at);
     let clients = Clients::new(at, context.elsewhere.clone(), context.elsewhere.clone());
     let service = sign_in::discover(
         clients,
@@ -1580,6 +1579,31 @@ mod tests {
         let refused = smol::block_on(source.token(Arc::default())).unwrap_err();
         let refusal = refused.refusal.expect("the control plane's refusal");
         assert_eq!(refusal.remedy(), control_client::Remedy::PlaneOperator);
+        assert!(!refused.passing);
+    }
+
+    /// A sign-in that ends while a cluster asks for its token says so, with the remedy that
+    /// ends it (sign in), never a refusal left for the page to guess at.
+    #[gpui::test]
+    fn a_sign_in_that_ends_asks_for_a_sign_in(cx: &mut TestAppContext) {
+        use crate::control_token::ControlTokenSource;
+        cx.executor().allow_parking();
+        let served = Arc::new(Mutex::new(Served::default()));
+        let (plane, _) = kept(&served, cx);
+        served.lock().unwrap().refresh.clear();
+        let handle = plane.read_with(cx, |p, _| p.handle()).unwrap();
+        let source = ControlTokenSource::of_plane(
+            ORG.into(),
+            handle,
+            "01C".into(),
+            "01I".into(),
+            "https://acme.graphs.test".into(),
+        );
+        let refused = smol::block_on(source.token(Arc::default())).unwrap_err();
+        let cause = refused
+            .refusal
+            .expect("the cause, as the control plane's error");
+        assert_eq!(cause.remedy(), control_client::Remedy::SignIn);
         assert!(!refused.passing);
     }
 

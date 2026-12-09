@@ -17,9 +17,9 @@ use gq_language::{BuiltQuery, NodeType, RelationshipGroup, SchemaModel, builder}
 use graph_client::api::{
     AccessAction, BranchCreateOutput, BranchCreateRequest, BranchDeleteOutput, BranchDetailOutput,
     BranchListOutput, BranchMergeOutcome, BranchMergeOutput, BranchMergeRequest, ChangeFeedOutput,
-    ChangeOutput, ChangeRequest, CommitKind, CommitOutput, DiffOutput, EntityKind, ErrorCode,
-    InvokeStoredQueryRequest, MergeBaseOutput, QueryCatalogEntry, QueryRequest, ReadOutput,
-    ReadTargetOutput,
+    ChangeOutput, ChangeRequest, CommitKind, CommitOutput, DiffOutput, DispositionAction,
+    EntityKind, ErrorCode, InvokeStoredQueryRequest, MergeBaseOutput, QueryCatalogEntry,
+    QueryRequest, ReadOutput, ReadTargetOutput,
 };
 use graph_client::{
     ApiErrorSummary, BlobAt, BlobCell, BlobMeta, CommitChanges, FeedAt, GraphClient, ReadError,
@@ -663,6 +663,9 @@ pub enum SchemaFailure {
     /// The server answered that it cannot serve now and says to try again: it is busy, the
     /// graph is not served yet, or its admission snapshot has expired (503 with `Retry-After`).
     Unavailable,
+    /// The server answered that the graph must be recovered before it is read (`recover`): its
+    /// operator recovers it, and trying again before that cannot help.
+    NeedsRecovery,
     /// No answer from the server: refused, timed out, DNS, TLS, or a proxy's error.
     Unreachable,
     /// Anything else: an answer Studio could not read, another contract, too large.
@@ -670,13 +673,21 @@ pub enum SchemaFailure {
 }
 
 /// The server's error codes that decide a failure whatever status carries them; a refusal with
-/// any other code, or none, is read by its status ([`SchemaFailure::of`]).
+/// any other code, or none, is read by its disposition, then its status ([`SchemaFailure::of`]).
 const FAILURE_OF_CODE: &[(ErrorCode, SchemaFailure)] = &[
     (ErrorCode::NotAdmitted, SchemaFailure::NotAdmitted),
     (ErrorCode::ServiceUnavailable, SchemaFailure::Unavailable),
     (ErrorCode::GraphUnavailable, SchemaFailure::Unavailable),
     (ErrorCode::TooManyRequests, SchemaFailure::Unavailable),
     (ErrorCode::RequestTimeout, SchemaFailure::Unavailable),
+    (ErrorCode::RecoveryRequired, SchemaFailure::NeedsRecovery),
+];
+
+/// What the server says to do next that decides a failure, where its code does not
+/// ([`SchemaFailure::of`]): a server since 0.14.0 states one on every error.
+const FAILURE_OF_ACTION: &[(DispositionAction, SchemaFailure)] = &[
+    (DispositionAction::Retry, SchemaFailure::Unavailable),
+    (DispositionAction::Recover, SchemaFailure::NeedsRecovery),
 ];
 
 impl SchemaFailure {
@@ -687,7 +698,14 @@ impl SchemaFailure {
                     .iter()
                     .find(|(code, _)| refusal.code == Some(*code))
                     .map(|(_, failure)| *failure);
-                by_code.unwrap_or(match refusal.status {
+                let by_action = || {
+                    let action = refusal.disposition?.action;
+                    FAILURE_OF_ACTION
+                        .iter()
+                        .find(|(stated, _)| *stated == action)
+                        .map(|(_, failure)| *failure)
+                };
+                by_code.or_else(by_action).unwrap_or(match refusal.status {
                     404 => Self::NotFound,
                     401 => Self::Unauthorized,
                     403 => Self::Forbidden,
@@ -10665,6 +10683,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                disposition: None,
             })
         };
         assert_eq!(
@@ -10685,6 +10704,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                disposition: None,
             })
         };
         for (status, code) in [
@@ -10702,6 +10722,23 @@ mod tests {
         assert_eq!(
             SchemaFailure::of(&answered(500, Some(ErrorCode::Internal))),
             SchemaFailure::Other
+        );
+        // A graph to recover is not a wait: its code says so, and so does its disposition from
+        // a code this build does not know.
+        assert_eq!(
+            SchemaFailure::of(&answered(503, Some(ErrorCode::RecoveryRequired))),
+            SchemaFailure::NeedsRecovery
+        );
+        let ReadError::Refused(mut stated) = answered(503, None) else {
+            unreachable!()
+        };
+        stated.disposition = Some(graph_client::api::DispositionOutput {
+            action: DispositionAction::Recover,
+            effects: graph_client::api::DispositionEffects::None,
+        });
+        assert_eq!(
+            SchemaFailure::of(&ReadError::Refused(stated)),
+            SchemaFailure::NeedsRecovery
         );
     }
 
