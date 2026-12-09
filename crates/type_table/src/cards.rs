@@ -571,6 +571,8 @@ impl TypeCards {
         }
         let snapshot = self.at_commit.clone().or_else(|| self.opened_at.take());
         self.first_snapshot = snapshot.clone();
+        // One reading of the set: its pages and its count ask for the same days.
+        self.resolve_presets_now();
         self.read_page(snapshot, true, cx);
         self.read_diff(cx);
         cx.notify();
@@ -1164,6 +1166,7 @@ impl TypeCards {
         }
         self.span_read = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.resolve_presets_now();
         self.read_page(pin, true, cx);
         // A diff still being read was for the reads before: it is asked for again.
         if self.diff_pending {

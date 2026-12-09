@@ -52,7 +52,35 @@ pub(crate) struct FilterBar {
     choices: Rc<Vec<(String, String, IconName)>>,
     /// The Filter menu's entries over [`Self::choices`].
     menu: Rc<Vec<FilterMenuEntry>>,
+    /// The moment the host's date presets ("today", "this week") are resolved at: taken when
+    /// the host starts reading its set from the first page ([`FilterHost::resolve_presets_now`]),
+    /// so every page and the count of one reading ask for the same days, and a keyset reading
+    /// that crosses midnight neither skips rows nor counts others.
+    pub(crate) presets_at: chrono::DateTime<chrono::Local>,
     _editor_events: Subscription,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The time [`local_now`] gives in this test's thread, when a test sets one.
+    static CLOCK: std::cell::Cell<Option<chrono::DateTime<chrono::Local>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Now, in local time: what a date preset is resolved against. A test may set it
+/// ([`set_clock`]).
+pub(crate) fn local_now() -> chrono::DateTime<chrono::Local> {
+    #[cfg(test)]
+    if let Some(now) = CLOCK.with(std::cell::Cell::get) {
+        return now;
+    }
+    chrono::Local::now()
+}
+
+/// Sets the time [`local_now`] gives in this thread, or puts the clock back with `None`.
+#[cfg(test)]
+pub(crate) fn set_clock(now: Option<chrono::DateTime<chrono::Local>>) {
+    CLOCK.with(|clock| clock.set(now));
 }
 
 impl FilterBar {
@@ -89,6 +117,7 @@ impl FilterBar {
             node_labels: HashMap::new(),
             choices: Default::default(),
             menu: Default::default(),
+            presets_at: local_now(),
             _editor_events: editor_events,
         }
     }
@@ -492,8 +521,16 @@ pub(crate) trait FilterHost: Sized + 'static {
     /// A draft was asked for and no column can be filtered: the host says so.
     fn nothing_to_filter(&self, _cx: &mut Context<Self>) {}
 
-    /// The filters with each date preset's days computed now, in local time: a preset holds no
-    /// value of its own, so a row is judged against these, as the engine is asked with them.
+    /// Takes now as the moment the date presets are resolved at ([`FilterBar::presets_at`]):
+    /// the host calls it as it starts reading its set from the first page, and not for a
+    /// later page or the count, which are of the same reading.
+    fn resolve_presets_now(&mut self) {
+        self.bar_mut().presets_at = local_now();
+    }
+
+    /// The filters with each date preset's days computed at the moment the reading of the set
+    /// began ([`FilterBar::presets_at`]), in local time: a preset holds no value of its own,
+    /// so a row is judged against these, as the engine is asked with them.
     fn resolved_filters(&self) -> Vec<Filter> {
         // Reading the local time zone is not free: only a preset needs it.
         if !self
@@ -503,7 +540,7 @@ pub(crate) trait FilterHost: Sized + 'static {
         {
             return self.filters().to_vec();
         }
-        let now = chrono::Local::now();
+        let now = self.bar().presets_at;
         self.filters()
             .iter()
             .map(|filter| {

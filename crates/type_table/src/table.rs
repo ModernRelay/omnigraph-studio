@@ -3659,6 +3659,8 @@ impl TypeTable {
     /// Reads the rows [`Self::forget_rows`] let go of: the sections of a grouping, else the
     /// first page.
     fn read_rows(&mut self, cx: &mut Context<Self>) {
+        // One reading of the set: its pages, sections and counts ask for the same days.
+        self.resolve_presets_now();
         if self.grouping.is_some() {
             self.read_groups(cx);
         } else {

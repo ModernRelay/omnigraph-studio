@@ -4293,3 +4293,89 @@ async fn a_narrow_tab_leaves_the_toolbars_labels_out(cx: &mut TestAppContext) {
         assert_eq!(cards.chip_tip("Sort", about), about);
     });
 }
+
+// ---- fixes from the Codex review of the Cards stack (#168, #171–#175) ----
+
+/// Events with a day each, for a date preset that pages: `total` of them, each on the day the
+/// filter asks for, so the server answers every page.
+const EVENTS: &str = "node Event {\n  id: String @key\n  name: String\n  day: Date?\n}\n";
+
+fn events_answering(total: usize) -> impl Fn(&Value) -> Value + Send + Sync + 'static {
+    move |request: &Value| {
+        let text = request["query"].as_str().unwrap_or_default();
+        let limit = text
+            .split("limit ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(total);
+        match request["name"].as_str().unwrap_or_default() {
+            "studio_count" => json!([{ "n": total }]),
+            "studio_page" => {
+                let from = request["params"]["after"].as_str().map_or(0, |after| {
+                    after.trim_start_matches('e').parse::<usize>().unwrap_or(0) + 1
+                });
+                let day = request["params"]["f0"].clone();
+                Value::from(
+                    (from..total)
+                        .take(limit)
+                        .map(|i| {
+                            let id = format!("e{i:04}");
+                            json!({"n": {"@id": id, "id": id, "name": format!("Event {i}"), "day": day}})
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+            _ => json!([]),
+        }
+    }
+}
+
+/// Codex review of #173: a date preset is resolved once a reading of the set, not once a page.
+/// The first page is read a minute before midnight and the next a minute after: both pages
+/// and the count ask for the first day, so the keyset that page one ended at goes on in the
+/// same set. Read again (⌘R), the next day is asked for.
+#[gpui::test]
+async fn a_preset_is_resolved_once_for_every_page_of_a_reading(cx: &mut TestAppContext) {
+    use chrono::TimeZone;
+    init(cx);
+    let before_midnight = chrono::Local
+        .with_ymd_and_hms(2026, 12, 8, 23, 59, 0)
+        .single()
+        .expect("a local time");
+    let after_midnight = before_midnight + chrono::Duration::minutes(2);
+    crate::filter_bar::set_clock(Some(before_midnight));
+    let (session, _, served) = session_served(EVENTS, events_answering(5000), cx);
+    let mut saved = opening("Event");
+    saved.filters = Some(json!([{ "property": "day", "op": "Today", "value": null }]));
+    let (cards, cx) = open(session, saved, cx);
+    let days = |read: &Value| json!([read["params"]["f0"], read["params"]["f0_end"]]);
+    let pages = served.sent("studio_page");
+    let read_before = pages.len();
+    assert_eq!(pages[0]["params"]["f0"], json!("2026-12-08"));
+    let first = days(&pages[0]);
+
+    // Past midnight, the next page is read.
+    crate::filter_bar::set_clock(Some(after_midnight));
+    for _ in 0..8 {
+        if served.sent("studio_page").len() > read_before {
+            break;
+        }
+        scroll_to_end(&cards, cx);
+    }
+    let pages = served.sent("studio_page");
+    assert!(pages.len() > read_before, "the next page was read");
+    for page in &pages {
+        assert_eq!(days(page), first, "every page asks for the same day");
+    }
+    for count in served.sent("studio_count") {
+        assert_eq!(days(&count), first, "and so does the count");
+    }
+
+    // A new reading resolves it again.
+    cx.simulate_keystrokes("cmd-r");
+    settle(cx);
+    let last = served.sent("studio_page").last().cloned().expect("a page");
+    assert_eq!(last["params"]["f0"], json!("2026-12-09"));
+    crate::filter_bar::set_clock(None);
+}
