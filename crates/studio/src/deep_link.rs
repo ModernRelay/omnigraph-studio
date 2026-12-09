@@ -232,6 +232,13 @@ pub fn parse(link: &str) -> Result<DeepLink, String> {
             })
         }
         "" => Err("The link names nothing to open.".into()),
+        // What an Omnigraph CLI before `protocols.studio` 2 sent: a target by name and digests of
+        // the computer that made it, which no other Studio can resolve.
+        "open" | "open-cluster" => Err(
+            "This link is from an older Omnigraph CLI. Update the CLI, then run `omnigraph studio` \
+             again."
+                .into(),
+        ),
         other => Err(format!("Studio cannot open “{other}” links.")),
     }
 }
@@ -557,7 +564,11 @@ mod tests {
                     "omnigraph-studio://{route}?api=https://c.test&organization=o&cluster=c\
                      &incarnation=i&graph=g"
                 )),
-                Err(format!("Studio cannot open “{route}” links."))
+                Err(
+                    "This link is from an older Omnigraph CLI. Update the CLI, then run \
+                     `omnigraph studio` again."
+                        .into()
+                )
             );
         }
     }
