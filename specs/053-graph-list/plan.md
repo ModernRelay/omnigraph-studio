@@ -1,8 +1,8 @@
 # 053: Studio's graph list, where graphs come from, and links to them
 
-Status: built · 2026-12-04, in a draft pull request whose `omnigraph-config` is a commit of
-ModernRelay/omnigraph#1664 until an Omnigraph release carries it (`script/check-pins.py` fails
-until then). Corrections below.
+Status: built · 2026-12-04. Its `omnigraph-config` is ModernRelay/omnigraph#1664, merged as
+`140d90bd` on `main` (2026-12-09), linked at that commit until an Omnigraph release carries it
+(`script/check-pins.py` fails until then). Corrections below.
 
 Supersedes, once accepted: in [003](../003-connections/plan.md), servers from the CLI's targets,
 a server added through the CLI, tokens from `credentials export`, and "Links from the CLI"; in

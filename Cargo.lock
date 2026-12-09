@@ -6509,7 +6509,7 @@ dependencies = [
 [[package]]
 name = "omnigraph-config"
 version = "0.18.1"
-source = "git+https://github.com/ragnorc/omnigraph?rev=41384ebcfa85f76d51f7ee5742d7e5a85454bf73#41384ebcfa85f76d51f7ee5742d7e5a85454bf73"
+source = "git+https://github.com/ModernRelay/omnigraph?rev=140d90bd8f44869ff1006fa266b66b22f55cdbac#140d90bd8f44869ff1006fa266b66b22f55cdbac"
 dependencies = [
  "libyaml-rs",
  "serde",
