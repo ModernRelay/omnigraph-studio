@@ -4652,3 +4652,55 @@ async fn branch_marks_are_read_at_the_commit_the_cards_show(cx: &mut TestAppCont
         assert!(cards.render_diff_counts().is_some(), "the toolbar says so");
     });
 }
+
+/// Codex review of #171: a tab restored before the session has read its schema keeps the
+/// cover its format names, here the type's second file, and reads that file once the schema
+/// lands; it does not fall back to the first file.
+#[gpui::test]
+async fn a_tab_restored_before_the_schema_keeps_its_cover(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_under(3), None, cx);
+    for i in 0..3 {
+        blobs.set(&format!("Note/n{i:03}/attachment"), &png(40, 30, false));
+        blobs.set(&format!("Note/n{i:03}/scan"), &png(30, 40, false));
+    }
+    let format = CardFormat {
+        cover: CardCover::Property("scan".into()),
+        ..CardFormat::default()
+    };
+    // Opened as a restart opens it: before the session's first reads are in.
+    assert!(
+        session.read_with(cx, |session, _| session.schema_model().is_none()),
+        "the schema is not read yet"
+    );
+    let kept = format.clone();
+    let (cards, cx) = cx.add_window_view(|window, cx| {
+        let cards = TypeCards::new(
+            WeakEntity::new_invalid(),
+            session,
+            opening("Note"),
+            Some(kept.clone()),
+            window,
+            cx,
+        );
+        assert!(cards.schema.is_none(), "made before the schema is read");
+        assert_eq!(cards.format, kept, "kept as written meanwhile");
+        cards
+    });
+    settle(cx);
+    cards.read_with(cx, |cards, cx| {
+        assert_eq!(cards.cover.as_deref(), Some("scan"));
+        assert_eq!(cards.format, format);
+        let saved = Item::serialize(cards, cx).expect("saved");
+        assert_eq!(saved.data["format"]["cover"], json!({ "property": "scan" }));
+    });
+    let reads = blobs.reads.lock().unwrap().clone();
+    assert!(
+        reads.iter().any(|read| read.contains("scan")),
+        "the second file was read: {reads:?}"
+    );
+    assert!(
+        !reads.iter().any(|read| read.contains("attachment")),
+        "the first was not: {reads:?}"
+    );
+}
