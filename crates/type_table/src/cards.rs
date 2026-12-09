@@ -2722,11 +2722,13 @@ impl TypeCards {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus_handle.clone();
         // What the tab is, its view strip, type and counts, gives way in a tab too narrow for
-        // the whole toolbar, cut at its end, so the controls after it, and the chip that offers
+        // the whole toolbar, after the sentence field, cut at its end, so the controls after it, and the chip that offers
         // newer data, stay whole and inside the tab (Codex review of #175).
         let what = h_flex()
             .min_w_0()
-            .flex_shrink(1.)
+            // Last to give way: the sentence field shrinks to its least first (its weight is
+            // a thousand times this, base sizes alike).
+            .flex_shrink(0.001)
             .overflow_hidden()
             .gap(px(space::CONTROLS))
             .items_center()
