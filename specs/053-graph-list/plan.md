@@ -636,3 +636,9 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     - A control plane's metadata was looked for under its path. It is now at RFC 9728's place,
       the well-known path between the host and the path (`oauth_client::well_known`, which
       RFC 8414's discovery uses too), so a control plane under a path is found.
+34. **A link to a server the operator file has just gained** (2026-12-09). The onboarding guide,
+    which the first run now hands to the person's coding agent (spec 029, Corrections), ends with
+    `omnigraph target add` and then `omnigraph studio`. Its link could arrive before Studio's
+    two-second poll of the operator file and be refused as an unknown server. Before refusing a
+    server no source offers, Studio reads the file again (`ConnectionRegistry::read_sources_again`)
+    and resolves the link against it as it is now (Resolving a link, rule 3).

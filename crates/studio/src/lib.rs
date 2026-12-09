@@ -840,20 +840,38 @@ fn open_parsed(link: DeepLink, cx: &mut App) {
     }
     match target.address.at.clone() {
         At::Server(url) => {
-            if !registry.read(cx).offers_server(&url) {
-                return tell(
-                    cx,
-                    ToastKind::Error,
-                    format!(
-                        "This link names {url}, which Studio doesn't know. Add it with Add by \
-                         address if you trust it."
-                    ),
-                );
+            let known = registry.read(cx).offers_server(&url);
+            let ask_or_refuse = move |cx: &mut App| {
+                if !ConnectionRegistry::global(cx).read(cx).offers_server(&url) {
+                    return tell(
+                        cx,
+                        ToastKind::Error,
+                        format!(
+                            "This link names {url}, which Studio doesn't know. Add it with Add \
+                             by address if you trust it."
+                        ),
+                    );
+                }
+                let name = graph_store::graph_list::server_name(&url);
+                let question = format!("Add {} from {name} to your graphs?", target.address.graph);
+                let entry = Entry::new(target.address.clone(), Origin::Link);
+                ask_to_add(question, entry, target, action, cx);
+            };
+            if known {
+                return ask_or_refuse(cx);
             }
-            let name = graph_store::graph_list::server_name(&url);
-            let question = format!("Add {} from {name} to your graphs?", target.address.graph);
-            let entry = Entry::new(target.address.clone(), Origin::Link);
-            ask_to_add(question, entry, target, action, cx);
+            // The operator file may have just gained it (`omnigraph target add`, then
+            // `omnigraph studio`): read it as it is now before refusing.
+            let reread = registry.update(cx, |registry, cx| registry.read_sources_again(cx));
+            cx.default_global::<LinksWaiting>().count += 1;
+            cx.spawn(async move |cx| {
+                reread.await;
+                cx.update(|cx| {
+                    ask_or_refuse(cx);
+                    link_opened(cx);
+                });
+            })
+            .detach();
         }
         At::Cluster(cluster) => open_cluster_link(target, cluster, action, cx),
     }
@@ -939,6 +957,9 @@ fn ask_to_add(
 /// How long a link waits for the person to sign in to the control plane it names.
 const LINK_SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// How often a link that waits for a control plane's sign-in checks whether it is held.
+const SIGN_IN_CHECK_EVERY: Duration = Duration::from_secs(2);
+
 /// Rule 2: a managed graph not in the list. Its control plane must be one Studio holds; signed
 /// in (asking for the sign-in first), Studio reads the cluster from it (`GET
 /// /v1/clusters/{id}`, which checks the person may see it), then asks to add the graph.
@@ -969,10 +990,8 @@ fn open_cluster_link(
             cx.update(|cx| ask_for_sign_in(&plane, cx));
             let mut waited = Duration::ZERO;
             while !cx.update(|cx| plane.read(cx).holds_sign_in()) && waited < LINK_SIGN_IN_WAIT {
-                cx.background_executor()
-                    .timer(command_palette::first_run::WAIT_EVERY)
-                    .await;
-                waited += command_palette::first_run::WAIT_EVERY;
+                cx.background_executor().timer(SIGN_IN_CHECK_EVERY).await;
+                waited += SIGN_IN_CHECK_EVERY;
             }
         }
         let reading = cx.update(|cx| {
@@ -1540,6 +1559,20 @@ mod start_tests {
         operator: &str,
         cx: &mut TestAppContext,
     ) -> Entity<ConnectionRegistry> {
+        // A file of its own, absolute as the reader requires, holding what the test gives: Studio
+        // reads it again from disk before refusing a link.
+        let path = tempfile::tempdir().unwrap().keep().join("config.yaml");
+        std::fs::write(&path, operator).unwrap();
+        studio_with_list_at(list, path, operator, cx)
+    }
+
+    /// [`studio_with_list`], its operator file read from `path`.
+    fn studio_with_list_at(
+        list: GraphList,
+        path: std::path::PathBuf,
+        operator: &str,
+        cx: &mut TestAppContext,
+    ) -> Entity<ConnectionRegistry> {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
@@ -1557,10 +1590,6 @@ mod start_tests {
                     .unwrap())
             })
         });
-        // Absolute on every system, as the reader requires.
-        let path = std::env::temp_dir()
-            .join("omnigraph-home")
-            .join("config.yaml");
         let operator = OperatorFile::parse(path, operator);
         let registry = cx.update(|cx| {
             ConnectionRegistry::init_with_for_tests(
@@ -1853,6 +1882,39 @@ mod start_tests {
             .read(|cx| studio_workspace::window_with_graph(&added, cx))
             .expect("opened");
         assert_ne!(window, gpui::VisualContext::window_handle(cx));
+    }
+
+    /// A link to a server the operator file gained a moment ago (`omnigraph target add`, then
+    /// `omnigraph studio`, as the onboarding guide ends) is asked about, not refused: Studio
+    /// reads the file as it is before refusing a server no source offers.
+    #[gpui::test]
+    fn a_link_to_a_server_just_added_to_the_operator_file_is_asked_about(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.yaml");
+        std::fs::write(&path, "version: 1\n").unwrap();
+        studio_with_list_at(GraphList::new(), path.clone(), "version: 1\n", cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.run_until_parked();
+        std::fs::write(
+            &path,
+            "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: http://127.0.0.1:8080\n    auth: {provider: anonymous}\n",
+        )
+        .unwrap();
+        cx.cx.update(|cx| {
+            open_link(
+                "omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A8080&graph=knowledge",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace
+                    .active_modal::<studio_workspace::Confirm>()
+                    .is_some(),
+                "asked to add it, not refused"
+            );
+        });
     }
 
     /// A managed graph not in the list is read from its control plane, which decides: another

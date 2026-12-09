@@ -1831,51 +1831,13 @@ impl CommandPalette {
             GraphRow::Show(_) => {}
             GraphRow::Local => {
                 lines.push(text(
-                    "Run these with the Omnigraph CLI: Studio runs none of them. Then Open it \
-                     adds the graph to your graphs and opens it."
+                    "Paste this into your coding agent. It installs Omnigraph, makes a graph on \
+                     this computer and opens it here."
                         .into(),
                 ));
-                for (index, step) in crate::first_run::steps(cfg!(windows))
-                    .into_iter()
-                    .enumerate()
-                {
-                    let command = step.command.clone();
-                    lines.push(
-                        h_flex()
-                            .w_full()
-                            .gap(px(space::SM))
-                            .justify_between()
-                            .child(ds::text::meta(format!("{}. {}", index + 1, step.says)))
-                            .child(
-                                button(&format!("local-step-{index}"), "Copy", ButtonStyle::Subtle)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            command.clone(),
-                                        ));
-                                        if let Some(state) = this.graphs.as_mut() {
-                                            state.said = Some(("Copied.".into(), false));
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                buttons.push(
-                    button("local-open", "Open it", ButtonStyle::Filled).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            let Some(address) = Address::server(
-                                crate::first_run::LOCAL_ADDRESS,
-                                crate::first_run::LOCAL_GRAPH,
-                            ) else {
-                                return;
-                            };
-                            ConnectionRegistry::global(cx).update(cx, |registry, cx| {
-                                registry.add_entry(Entry::new(address.clone(), Origin::Manual), cx)
-                            });
-                            this.open_address(&address, false, window, cx);
-                        },
-                    )),
+                rows.push(
+                    ds::command_field("local-prompt", crate::first_run::PROMPT.to_owned(), cx)
+                        .into_any_element(),
                 );
             }
             GraphRow::Cluster { cluster, .. } => {

@@ -397,3 +397,12 @@ E1 (`omnigraph studio`) would replace the local recipe.
   Data panel silent on why, and Try again only for a failure that can pass by itself.
 - **The agent's sign-in restarts the agent's conversation** once the agent accepts it, on the same
   agent process, which the panel holds while the sign-in runs.
+- **The local recipe is one prompt** (2026-12-09). Four commands to copy, with a lock to release
+  by a `sed` pipe, were Studio holding steps that omnigraph.dev's onboarding guide already holds,
+  and they went stale with every CLI change. "Make a graph on this computer" now shows one
+  prompt to paste into a coding agent: omnigraph.dev's onboarding prompt, asking it also to serve
+  the graph and open it in Studio (`command_palette::first_run::PROMPT`). The guide installs the
+  CLI, makes and serves the graph, registers it as a target and ends with `omnigraph studio`,
+  whose link opens it here (spec 053); a link to a server the operator file has just gained is
+  resolved against the file as it is now, so it is asked about, not refused. Studio no longer
+  waits on `127.0.0.1:8787`, and E45 no longer shapes anything Studio shows.

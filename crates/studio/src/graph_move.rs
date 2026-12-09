@@ -36,8 +36,12 @@ const SESSION_FILE: &str = "session.json";
 /// (`graph_store`'s `known_graphs.json`): `{"targets": {<target>: [<graph id>, …]}}`.
 const KNOWN_GRAPHS_FILE: &str = "known_graphs.json";
 
-/// The CLI target an earlier first run added for the server its recipe starts
-/// ([`command_palette::first_run::LOCAL_ADDRESS`]).
+/// Where an earlier first run's recipe started its server, and the graph it declared.
+const EARLIER_LOCAL_ADDRESS: &str = "http://127.0.0.1:8787";
+const EARLIER_LOCAL_GRAPH: &str = "knowledge";
+
+/// The CLI target an earlier first run added for the server its recipe started
+/// ([`EARLIER_LOCAL_ADDRESS`]).
 const EARLIER_LOCAL_TARGET: &str = "local";
 
 /// Where an earlier Studio's state and the operator file are: Studio's own
@@ -195,7 +199,7 @@ impl Resolver {
 
 /// Rule 3: a key at the first run's server is that server's graph, added by hand.
 fn by_first_run(old: &OldKey) -> Option<Entry> {
-    let local = graph_list::canonical(command_palette::first_run::LOCAL_ADDRESS);
+    let local = graph_list::canonical(EARLIER_LOCAL_ADDRESS);
     if graph_list::canonical(&old.url) != local {
         return None;
     }
@@ -599,9 +603,9 @@ fn known_servers_and_graphs(
     }
     servers.insert((
         EARLIER_LOCAL_TARGET.to_owned(),
-        command_palette::first_run::LOCAL_ADDRESS.to_owned(),
+        EARLIER_LOCAL_ADDRESS.to_owned(),
     ));
-    graphs.insert(command_palette::first_run::LOCAL_GRAPH.to_owned());
+    graphs.insert(EARLIER_LOCAL_GRAPH.to_owned());
     if let Some((config, _)) = &resolver.operator {
         for (name, target) in &config.targets {
             let endpoint = match target {

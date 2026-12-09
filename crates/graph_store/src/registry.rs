@@ -442,12 +442,14 @@ impl ConnectionRegistry {
         }));
     }
 
-    /// Reads the operator file again now, as the Open dialog does when it opens.
-    pub fn read_sources_again(&mut self, cx: &mut Context<Self>) {
+    /// Reads the operator file again now, without waiting for its next poll: a link that names a
+    /// server the file may have just gained (`omnigraph target add`, then `omnigraph studio`)
+    /// is resolved against the file as it is. Resolves once the reading is applied.
+    pub fn read_sources_again(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(path) = self.operator.path.clone() else {
-            return;
+            return Task::ready(());
         };
-        let task = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let read_path = path.clone();
             let (stamp, read) = cx
                 .background_executor()
@@ -470,8 +472,7 @@ impl ConnectionRegistry {
                 cx.notify();
             })
             .ok();
-        });
-        task.detach();
+        })
     }
 
     fn apply_operator(&mut self, operator: OperatorFile, cx: &mut Context<Self>) {
