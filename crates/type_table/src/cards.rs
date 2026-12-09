@@ -396,8 +396,7 @@ pub struct TypeCards {
     /// What each row's fields show, by row id, made as its card is first drawn.
     field_text: RefCell<HashMap<String, Rc<RowFields>>>,
     /// Now, and its minute, as of the frame being drawn: what a date reads relative to.
-    frame_now: chrono::DateTime<chrono::Local>,
-    frame_minute: i64,
+    clock: crate::model::FrameClock,
     /// The Fields menu, so its chip says what it is only while the menu is closed.
     fields_menu: PopoverMenuHandle<ContextMenu>,
     schema: Option<Arc<SchemaModel>>,
@@ -572,8 +571,7 @@ impl TypeCards {
             cover: None,
             files: Vec::new(),
             field_text: RefCell::default(),
-            frame_now: chrono::Local::now(),
-            frame_minute: 0,
+            clock: crate::model::FrameClock::now(),
             fields_menu: PopoverMenuHandle::default(),
             schema: None,
             rows: Vec::new(),
@@ -2655,14 +2653,14 @@ impl TypeCards {
             .field_text
             .borrow()
             .get(&row.id)
-            .filter(|made| made.minute.is_none_or(|minute| minute == self.frame_minute))
+            .filter(|made| self.clock.keeps(made.minute))
         {
             return made.clone();
         }
-        let (shown, temporal) = fields_shown(&self.fields, row, self.frame_now);
+        let (shown, temporal) = fields_shown(&self.fields, row, self.clock.now);
         let made = Rc::new(RowFields {
             shown,
-            minute: temporal.then_some(self.frame_minute),
+            minute: self.clock.stamp(temporal),
         });
         self.field_text
             .borrow_mut()
@@ -3212,8 +3210,7 @@ impl TypeCards {
             self.laid_out_last = drawn.len();
         }
         // A date reads relative to now, as of this frame.
-        self.frame_now = chrono::Local::now();
-        self.frame_minute = self.frame_now.timestamp().div_euclid(60);
+        self.clock = crate::model::FrameClock::now();
         // The fields' names take one width, the widest of them and a third of the card at
         // most, so every value starts on one edge.
         let card_width = self.masonry.width();

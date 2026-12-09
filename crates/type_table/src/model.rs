@@ -1291,6 +1291,37 @@ pub fn chips_that_fit(labels: &[&str], count: i64, available: f32) -> usize {
     labels.len()
 }
 
+/// Now and its minute, as of the frame being drawn: what a date or a time reads relative to
+/// ("3 h ago"), and what says a value's text made in an earlier minute is made again. One clock
+/// for the table's cells and a card's fields, each of which keeps its own text.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameClock {
+    pub(crate) now: chrono::DateTime<chrono::Local>,
+    pub(crate) minute: i64,
+}
+
+impl FrameClock {
+    /// The clock as of now. Reading the local time zone is not free: once a frame.
+    pub(crate) fn now() -> Self {
+        let now = chrono::Local::now();
+        Self {
+            now,
+            minute: now.timestamp().div_euclid(60),
+        }
+    }
+
+    /// The minute to stamp text made now with: `None` for text that reads no time, which stands
+    /// whatever the minute.
+    pub(crate) fn stamp(&self, temporal: bool) -> Option<i64> {
+        temporal.then_some(self.minute)
+    }
+
+    /// Whether text stamped `made` still stands this frame.
+    pub(crate) fn keeps(&self, made: Option<i64>) -> bool {
+        made.is_none_or(|minute| minute == self.minute)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

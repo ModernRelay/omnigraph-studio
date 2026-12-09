@@ -694,8 +694,7 @@ pub struct TypeTable {
     resizing: Option<ColumnResize<String>>,
     /// The time relative dates are read against, taken once a frame rather than once a cell
     /// (reading the local time zone is not free), and its minute since the epoch.
-    frame_now: chrono::DateTime<chrono::Local>,
-    frame_minute: i64,
+    clock: crate::model::FrameClock,
     /// The grid as a view of its own, drawn again whenever the table notifies.
     grid: Entity<TableGrid>,
     /// Where the grid drew the cell being edited; the cell's editor is drawn over it from
@@ -1361,8 +1360,7 @@ impl TypeTable {
             frame_drawn: Vec::new(),
             #[cfg(test)]
             frames_rows_drawn: Vec::new(),
-            frame_now: chrono::Local::now(),
-            frame_minute: 0,
+            clock: crate::model::FrameClock::now(),
             grid,
             edit_slot: Default::default(),
             wheel_gesture: Default::default(),
@@ -8411,8 +8409,7 @@ impl TypeTable {
     }
 
     fn render_body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        self.frame_now = chrono::Local::now();
-        self.frame_minute = self.frame_now.timestamp().div_euclid(60);
+        self.clock = crate::model::FrameClock::now();
         self.edit_slot.clear();
         if self.missing {
             return studio_ui::ds::empty_state(
@@ -10126,7 +10123,7 @@ impl TypeTable {
             .borrow()
             .get(&row.id)
             .and_then(|cells| cells.get(&column.key))
-            .filter(|made| made.minute.is_none_or(|minute| minute == self.frame_minute))
+            .filter(|made| self.clock.keeps(made.minute))
         {
             return made.clone();
         }
@@ -10134,16 +10131,16 @@ impl TypeTable {
         let temporal = property.is_some_and(|property| {
             !property.list && matches!(property.kind, ScalarKind::Date | ScalarKind::DateTime)
         });
-        let made = match crate::model::relative_value(property, value, self.frame_now) {
+        let made = match crate::model::relative_value(property, value, self.clock.now) {
             Some((shown, exact)) => CellText {
                 shown: shown.into(),
                 exact: Some(exact.into()),
-                minute: Some(self.frame_minute),
+                minute: self.clock.stamp(true),
             },
             None => CellText {
                 shown: display_value(property, value).into(),
                 exact: None,
-                minute: temporal.then_some(self.frame_minute),
+                minute: self.clock.stamp(temporal),
             },
         };
         self.cell_text
@@ -17807,7 +17804,7 @@ mod tests {
                 cells.get("p1").and_then(|cells| cells.get("seen")).cloned()
             };
             let made_then = made(table).expect("made as the row drew");
-            assert_eq!(made_then.minute, Some(table.frame_minute));
+            assert_eq!(made_then.minute, Some(table.clock.minute));
             assert_eq!(made_then.shown.as_ref(), "2020-01-02");
             assert_eq!(
                 made_then.exact.as_deref(),
@@ -17829,10 +17826,10 @@ mod tests {
                 table.cell_text_of(&row, &column, &value).shown.as_ref(),
                 "kept"
             );
-            table.frame_minute += 1;
+            table.clock.minute += 1;
             let again = table.cell_text_of(&row, &column, &value);
             assert_eq!(again.shown.as_ref(), "2020-01-02");
-            assert_eq!(again.minute, Some(table.frame_minute));
+            assert_eq!(again.minute, Some(table.clock.minute));
             cx.notify();
         });
     }
