@@ -45,13 +45,14 @@ pub fn links_in_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<
         .collect()
 }
 
-/// The longest query text a link may fill in; a longer one is refused rather than cut.
-pub const QUERY_TEXT_MAX: usize = 64 * 1024;
+/// The longest query text a link may fill in; a longer one is refused rather than cut. The
+/// Omnigraph CLI's limit too: `omnigraph-config` holds it for both.
+pub use omnigraph_config::STUDIO_LINK_QUERY_TEXT_MAX as QUERY_TEXT_MAX;
 
-/// The longest link read at all: the longest query text, each of its bytes percent-encoded as
-/// three, and room for the rest. A longer one is refused before it is parsed, whose cost grows
-/// with it.
-const LINK_MAX: usize = QUERY_TEXT_MAX * 3 + 4 * 1024;
+/// The longest link read at all, and the longest the CLI writes: the longest query text, each of
+/// its bytes percent-encoded as three, and room for the rest. A longer one is refused before it
+/// is parsed, whose cost grows with it.
+use omnigraph_config::STUDIO_LINK_MAX as LINK_MAX;
 
 /// Where a link points: a graph, by its address, and optionally a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,10 +60,6 @@ pub struct Target {
     pub address: Address,
     pub branch: Option<String>,
 }
-
-/// The longest id a link names (an organization's, a cluster's, an incarnation's), as the CLI
-/// bounds an organization's.
-const ID_MAX: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLink {
@@ -168,7 +165,7 @@ pub fn link_to(target: &Target, link: Option<&Link>) -> String {
 pub fn parse(link: &str) -> Result<DeepLink, String> {
     if link.len() > LINK_MAX {
         return Err(format!(
-            "The link is longer than {} KB; open its query from a file instead.",
+            "The link is longer than {} KB, the longest Studio reads.",
             LINK_MAX / 1024
         ));
     }
@@ -273,10 +270,8 @@ fn address(get: &dyn Fn(&str) -> Option<String>) -> Result<Address, String> {
         (None, Some(_)) => {
             let id = |key: &str| -> Result<String, String> {
                 let value = need(key)?;
-                let plain = value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-                if !plain || value.len() > ID_MAX {
+                // The control plane's rule for its ids, as the operator file holds it.
+                if !omnigraph_config::is_managed_id(&value) {
                     return Err(format!("The link's {key} is not an id."));
                 }
                 Ok(value)
