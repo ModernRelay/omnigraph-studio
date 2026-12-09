@@ -43,7 +43,8 @@ use studio_actions::cards::{
     ToggleCardsWithoutFile, ToggleCoverShape, TogglePick,
 };
 use studio_actions::graph::{
-    OpenBlob, OpenNodePage, OpenType, ResultNode, ShowNodeOnCanvas, ShowSetInCards, ShowSetInTree,
+    OpenAsCanvas, OpenBlob, OpenNodePage, OpenType, ResultNode, ShowNodeOnCanvas, ShowSetInCards,
+    ShowSetInTree,
 };
 use studio_actions::table::{AddFilter, ClearFilters, ConfirmEdit, FilterInWords};
 use studio_actions::workspace::ToggleInspector;
@@ -2449,13 +2450,13 @@ impl TypeCards {
         );
     }
 
-    /// G: a canvas walking from the node under the cursor, the one the strip's Canvas opens.
+    /// G: a canvas walking from the cursor's node, as the strip's Canvas opens it. The workspace
+    /// opens a view of the tab in front (`OpenAsCanvas`, spec 020), keeping this tab when it is
+    /// the pane's preview: one way to open a view, whichever key or entry asks.
     fn show_on_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(action) = Item::view_action(self, ViewKind::Canvas, cx) else {
-            return;
-        };
-        self.keep_tab(cx);
-        window.dispatch_action(action, cx);
+        if Item::view_action(self, ViewKind::Canvas, cx).is_some() {
+            window.dispatch_action(Box::new(OpenAsCanvas), cx);
+        }
     }
 
     /// Keeps this tab when it is its pane's preview: a view opened from it must not take its

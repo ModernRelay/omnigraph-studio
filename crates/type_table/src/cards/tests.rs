@@ -917,11 +917,8 @@ async fn enter_opens_the_page_alt_enter_the_cover_and_g_the_canvas(cx: &mut Test
             ));
         });
         let log = heard.clone();
-        cx.on_action(move |show: &ShowNodeOnCanvas, _| {
-            log.borrow_mut().push(format!(
-                "canvas {} {} preview {}",
-                show.type_name, show.id, show.preview
-            ));
+        cx.on_action(move |_: &studio_actions::graph::OpenAsCanvas, _| {
+            log.borrow_mut().push("open as canvas".to_owned());
         });
     });
     let (cards, cx) = open_fixed(session, opening("Note"), cx);
@@ -938,9 +935,11 @@ async fn enter_opens_the_page_alt_enter_the_cover_and_g_the_canvas(cx: &mut Test
         said(cx),
         ["file Note n001 attachment at Some(\"c1\") held false"]
     );
+    // G asks the workspace for the tab's Canvas view, as the strip's entry does
+    // (`g_opens_the_canvas_through_the_workspace`).
     cx.simulate_keystrokes("g");
-    assert_eq!(said(cx), ["canvas Note n001 preview true"]);
-    // The same action the strip's Canvas dispatches.
+    assert_eq!(said(cx), ["open as canvas"]);
+    // The action the strip's Canvas opens.
     cards.read_with(cx, |cards, cx| {
         let strip = Item::view_action(cards, ViewKind::Canvas, cx).expect("a canvas to open");
         assert!(strip.partial_eq(&ShowNodeOnCanvas {
@@ -5499,4 +5498,63 @@ async fn a_relationship_field_shown_reads_the_cards_in_view(cx: &mut TestAppCont
             "row {row} read, {laid_out:?} laid out"
         );
     }
+}
+
+/// Codex review of #171: G opens the canvas the way every view of a tab is opened, through the
+/// workspace (`OpenAsCanvas`): the strip's action for the cursor's node, and the Cards tab, a
+/// preview, is kept.
+#[gpui::test]
+async fn g_opens_the_canvas_through_the_workspace(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(crate::init);
+    cx.update(|cx| {
+        cx.bind_keys([KeyBinding::new(
+            "g",
+            ShowOnCanvas,
+            Some("Cards && !editing"),
+        )])
+    });
+    let (session, _) = session_with_files(NOTES, notes_under(12), None, cx);
+    cx.run_until_parked();
+    let shown: Rc<RefCell<Vec<ShowNodeOnCanvas>>> = Rc::default();
+    let log = shown.clone();
+    cx.update(|cx| {
+        cx.on_action(move |show: &ShowNodeOnCanvas, _| log.borrow_mut().push(show.clone()));
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.start_with_no_saved_tabs();
+        workspace.set_session(session.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    let opening = ShowSetInCards {
+        preview: true,
+        ..opening("Note")
+    };
+    let cards = workspace
+        .update_in(cx, |workspace, window, cx| {
+            crate::open_cards(workspace, opening, Some(fixed()), window, cx)
+        })
+        .expect("a Cards tab opens");
+    settle(cx);
+    cards.update_in(cx, |cards, window, cx| {
+        window.focus(&cards.focus_handle, cx)
+    });
+    assert!(workspace.read_with(cx, |workspace, _| workspace.active_tab_is_preview()));
+    cx.simulate_keystrokes("g");
+    cx.run_until_parked();
+    let id = cards.read_with(cx, |cards, _| cards.selected_row_id().unwrap().to_owned());
+    assert_eq!(
+        *shown.borrow(),
+        [ShowNodeOnCanvas {
+            type_name: "Note".into(),
+            id,
+            at_commit: None,
+            preview: true,
+        }]
+    );
+    assert!(
+        workspace.read_with(cx, |workspace, _| !workspace.active_tab_is_preview()),
+        "the Cards tab is kept"
+    );
 }
