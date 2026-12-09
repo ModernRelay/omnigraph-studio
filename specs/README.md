@@ -65,10 +65,10 @@ Add tasks, contracts or data-model files only for large features.
 | 032 | [Agents drive Studio's window](032-ui-tools/plan.md) | removed 2026-12-02 |
 | 033 | [One way to show a change](033-diff-ux/plan.md) | built 2026-11-17 |
 | 034 | [Omnigraph 0.15](034-omnigraph-0.15/plan.md) | built 2026-11-18 |
-| 035 | [A gallery of a type's files](035-gallery/plan.md) | superseded by 048; out of the app since 048's slice 1 (2026-11-23) |
+| 035 | [A gallery of a type's files](035-gallery/plan.md) | superseded by 048 (2026-12-09), which holds what it built |
 | 046 | [A node's history](046-node-history/plan.md) | step 1 built 2026-11-20 |
 | 047 | [Studio without Omnigraph Cloud, and the Cloud waitlist](047-cloud-onboarding/plan.md) | built 2026-11-21 |
-| 048 | [Cards, a view of a type's nodes](048-cards/plan.md) | accepted 2026-11-23; built 2026-11-23, every slice |
+| 048 | [Cards, a view of a type's nodes](048-cards/plan.md) | built 2026-12-09: every slice, and Gallery's strengths as parts of a card's format |
 | 049 | [Column edges, widths and wrapped text](049-grid-columns/plan.md) | in progress |
 | 052 | [Server compatibility](052-server-compatibility/plan.md) | stage 1 implemented 2026-12-02 |
 | 053 | [Studio's graph list, where graphs come from, and links to them](053-graph-list/plan.md) | built 2026-12-04; draft until Omnigraph releases `omnigraph-config` |

@@ -7,10 +7,16 @@ for every node type and from a tree of a set. 3 and 4: the table's filter bar in
 own, behind `FilterHost`. 5: that bar and a Sort chip in Cards, a change read at the commit the
 tab shows. 6: a relationship as a card's field, read by the table's relationship reads, moved
 to a module both tabs call. 7: "Filter in words" in Cards, the table's sentence field moved to
-a module both tabs call) · supersedes
-[035](../035-gallery/plan.md), whose Gallery left the app with slice 1 · Studio's claims checked
-against `7f3e7e92` on 2026-11-23; Omnigraph's are spec 035's, checked against `v0.15.0` on
-2026-11-18 and not rechecked
+a module both tabs call) · amended 2026-12-09, the owner's call: Cards replaces Gallery as one
+view and Gallery's strengths are parts of a card's format, not a second view: the cover's shape
+is a format setting (Fixed, the box; or Picture's shape, Gallery's masonry), the cards of rows
+without a file can be hidden (W), as #188's gallery did, and one masonry places every card
+(Layout). The seven slices, rebased on main, the Codex review's findings fixed and this
+amendment landed together in one pull request, which superseded #168 and #171 to #175 ·
+supersedes [035](../035-gallery/plan.md), whose Gallery left the app with slice 1 and whose
+#188 behaviour is Cards' since 2026-12-09 · Studio's claims checked against `7f3e7e92` on
+2026-11-23 and the amendment's against `dee82ce2` on 2026-12-09; Omnigraph's are spec 035's,
+checked against `v0.15.0` on 2026-11-18 and not rechecked
 
 ## Problem
 
@@ -40,9 +46,12 @@ card format among others.
 - II: a Cards tab reads one commit: the commit of the table it was opened from, or the head.
   Every card's values, cover and relationships are read at that commit. A filter or an order
   changed in the tab reads again at the same commit.
-- V: cards never move. Every card of a tab shows the same fields, each on one line, and the
-  cover sits in a box of one shape, so every card is one size and a value, a picture or a
-  relationship landing fills its place. Rows a later page brings are placed after the last one.
+- V: cards never move. Every card of a tab shows the same fields, each on one line, so a value
+  or a relationship landing fills its place. A card is placed, in row order, once its height is
+  known, and stays there: with covers of one shape at once, unread; in a picture's shape (or
+  with the cards of rows without a file hidden) once its file's first bytes are read. Rows a
+  later page brings are placed after the last one. A format change lays the cards out again and
+  keeps the card first in view where it was.
 - VI: every control shows its key; the Fields chip, the size control and each state say what
   they are in their tooltips. A control that cannot act says why.
 - VII: cards appear as they are read, without motion; the cursor moves instantly.
@@ -174,23 +183,42 @@ configuration describes a view, a layout or a card.
   lines in the code face; other bytes, an image or PDF over 8 MiB or 40 megapixels, an
   external reference and a failed read as an icon; an empty value "Empty"; a null a dash. With
   the cover set to None no card has the box.
-- **One size.** A card's height is the cover box, the title line and one line a field, from
-  `ds` tokens. Every card of a tab is that height, whatever it holds.
+- **The cover's shape** (amended 2026-12-09) is a format setting. **Fixed**: the box 4 by 3,
+  so a card's height is the box, the title line and one line a field, from `ds` tokens, and
+  every card of a tab is that height whatever it holds. **Picture's shape**: each cover takes
+  its picture's own shape, held between 0.4 and 2.2 high a unit wide (`masonry::MIN_RATIO`,
+  `MAX_RATIO`), as Gallery's tiles did; a file that is no picture (text, bytes, a PDF where
+  its page is not drawn, a reference, a failed read) and a row with no file shown are short
+  covers half as high as wide (`tile::shape::COMPACT`), with the kind's icon, never a broken
+  image (#188). The other kinds are drawn as above in either shape.
 - The cursor's card has the focus ring; a picked card the picked fill and a check in its
   corner; both as tiles have them today.
 
-### The grid
+### The layout
+
+(Amended 2026-12-09; slice 1 built a uniform grid, Decisions.)
 
 - Columns of one width: at least Small, Medium (default) or Large (`ds::size::CARD_SMALL`,
   `CARD`, `CARD_LARGE`: 180, 240 and 340 pixels, settled by snapshot in slice 1; Corrections),
   as many as fit the tab less `space::EDGE` either side and `space::LG` between, grown to fill
-  it.
-- Cards are placed in row order, left to right, then down. Card *i* of *c* columns is in line
-  *i ÷ c*, column *i mod c*. Nothing is measured before a card is placed.
-- One scroll area as tall as its lines. A frame lays out only the cards of the lines that meet
-  the view and half a screen either side.
-- `=` and `−` (and the toolbar's S · M · L) change the size; a resize or a size change flows
-  the columns again with no read.
+  it. A tab narrow enough for one column but wide enough for two Small cards gets two (#188).
+- One placement rule (`masonry.rs`): cards in row order, each into the shortest column, the
+  first of equals. Cards of one height (Fixed, or no cover) make the grid slice 1 built: card
+  *i* of *c* columns is in line *i ÷ c*, column *i mod c*, and nothing is measured before a
+  card is placed. In a picture's shape the columns are Gallery's masonry: a card is placed once
+  its cover's first bytes say its shape, read a screen ahead of the view, and a band under the
+  columns says what is still being read.
+- **Cards without a file** (W): a card whose cover's file is empty or missing can be left out,
+  taking no room, the rows after it keeping their order. A query cannot filter on a file (GQ
+  has no test on a Blob, E56), so each row's `HEAD` is read before its card is placed. The
+  toolbar counts the rows read that have none ("12 without a file", a button that shows them);
+  after 200 rows in a row without one (`LOOK_RUN`) the tab stops and a band offers **Read on**
+  and **Show cards without a file** (constitution IX); a set where no row has a file says so,
+  with the same exit. The cursor and the picks are always on a card.
+- One scroll area as tall as the tallest column. A frame lays out only the cards that meet the
+  view and half a screen either side, found by a search in each column.
+- `=` and `−` (and the toolbar's S · M · L) change the size; a resize or a size change lays
+  the cards out again from what was measured, with no read.
 
 ### Format
 
@@ -200,6 +228,8 @@ A format is which fields a card shows and in what order, its cover, and its size
 |---|---|---|
 | Fields | Column keys in order: a property's name, or a relationship's key (`out:FiledUnder`) from slice 6. At most 8 | The first three properties in schema order, leaving out the name property, the key, files and vectors |
 | Cover | None, or one of the type's file properties | The type's first file property; none when it has no file property |
+| Cover shape | Fixed, Picture's shape | Picture's shape for a picture card (a cover and no field), else Fixed |
+| Cards without a file | Shown, hidden | Hidden for a picture card, else shown |
 | Size | Small, Medium, Large | Medium |
 
 - The default needs no setup and holds for any graph, which matters because a format is
@@ -272,6 +302,9 @@ copies it. Esc, ⌘R, ⌘F and ⌘⌥⌫ are bound in `Cards` and act in both.
 | Esc | `Cancel` | closes the filter draft; else takes every pick out |
 | ⌘C | `CopyIds` | the picked nodes' ids, a line each, else the cursor's |
 | F | `ShowNextCover` | the next file property as the cover, then none |
+| S | `ToggleCoverShape` | the cover's other shape: Fixed or Picture's shape (amended 2026-12-09) |
+| W | `ToggleCardsWithoutFile` | shows the cards of rows without a file, or hides them (#188; alias `studio_gallery::ToggleRowsWithoutFile`) |
+| R | `Retry` | reads again what failed, the first page or the next, at the commit the tab shows (offered only then) |
 | = and − | `LargerCards`, `SmallerCards` | the card size |
 | ⌘F, ⌘⌥⌫ | `studio_table::AddFilter`, `ClearFilters` | as in the table |
 | ⌘⇧F | `studio_table::FilterInWords` | the keyboard goes to the sentence field; ↵ there asks, Esc leaves it |
@@ -313,7 +346,10 @@ The toolbar counts them ("+3 ~2 −1"). Nothing is placed until the diff is read
 |---|---|
 | Reading the first page | "Reading…" (`ds::loading_state`) |
 | No rows | "No rows", or "No rows match" under filters or a list |
-| A page that failed | the error, and Retry (⌘R) |
+| A page that failed | the error, and Retry (R), at the commit the read asked for |
+| No row has a file, cards without one hidden | "No Note has a file" and Show cards without a file (W) |
+| 200 rows in a row without a file | a band: "No file in the last 200 rows", Read on, Show cards without a file |
+| The branch's diff could not be read | "Changes not read" in the toolbar, with why and Refresh; the cards unmarked |
 | Held at a commit | "Read only" and the commit, in the toolbar, as the table |
 | The head moved | "Newer data · Refresh" |
 
@@ -333,6 +369,11 @@ filter's field, and a move through its suggestions, draws it no times.
   caps, the preview drawing, the `Item` implementation and the cached grid. Removed: the
   masonry, the shapes read ahead, the waiting bands, the File chip, `tile::shape`. New: the
   uniform grid (a pure module, tested alone), the format, the fields, the Fields menu.
+  Amended 2026-12-09: the masonry, the shapes read ahead (only where the layout needs them),
+  the waiting bands and `tile::shape` came back from main's gallery, with #188's rows with a
+  file (`tile::Class`, `tile::Scope`, the cap on a run without a file, the pixel budget,
+  eviction by drawn stamps), and `card_grid.rs` went: `masonry.rs` places card heights, and
+  equal heights are its grid.
 - **The filter bar is shared through a host trait.** The table's filter methods move to
   `crates/type_table/src/filter_bar.rs` as the provided methods of `FilterHost`, with the
   draft, its field, its menus and its choices in a `FilterBar` each host holds. A host keeps
@@ -392,7 +433,8 @@ filter's field, and a move through its suggestions, draws it no times.
 | Decision | Rejected alternatives | Why |
 |---|---|---|
 | Cards replaces Gallery | Keep both in the strip; keep Gallery for file types only | The requester's call (2026-11-23). A card with a cover shows what a tile showed, so two views would answer one question |
-| A uniform grid | A masonry, as Gallery is (spec 035's decision of 2026-11-19, reversed) | The requester's call. One size needs no shape read ahead and no waiting band, arrows go straight, and nothing can move (V) |
+| ~~A uniform grid~~ (reversed 2026-12-09) | A masonry, as Gallery is (spec 035's decision of 2026-11-19, reversed) | The requester's call of 2026-11-23. One size needs no shape read ahead and no waiting band, arrows go straight, and nothing can move (V) |
+| The layout is a format setting: the cover's shape, Fixed or Picture's shape, and whether the cards of rows without a file are shown; one masonry places both (2026-12-09) | A uniform grid only (the row above); Gallery kept as a second view for pictures | The owner's call (2026-12-09): Cards replaces Gallery as one view, and Gallery's strengths, #188's among them, become parts of a card's format. One placement rule serves both, since cards of one height in a masonry are the grid; V holds because a card is placed only once its height is known. The default follows the card: a picture card (a cover and no field) is Gallery's, any other a card first |
 | A format is fields, their order, a cover and a size | Per-field options (label, lines); a free-form template | The requester's call for the first version. The others are Deferred |
 | Its own tab | A rows-or-cards switch inside the table | The requester's call, and XIII: it has filters, a format, a selection and reads of its own. A closed branch (`feat/ux-p9-type-layouts`) drew cards as a toggle of the table |
 | Last in the strip | Second, beside Table | ⌘⌥2 stays Tree and ⌘⌥3 Canvas on a table as on a node's page; ⌘⌥4 is where Gallery was |
@@ -621,6 +663,26 @@ Part B, the field in Cards:
 `type_table` after the slice: the 348 names of before, each with the result it had, and 10 new.
 `cards::tests` holds 57 tests, none of the 48 edited but for one key their `init` binds.
 
+### Landing on main, the review's fixes and the amendment (2026-12-09)
+
+Built on `feat/cards`, on main at `dee82ce2`: the seven slices' thirteen commits replayed onto
+main, Andrew Altshuler's authorship kept, then the fixes and the amendment. A Linux dev box
+(Debian, 32 cores, run as root), Rust 1.98.1, debug builds; Omnigraph CLI and server 0.16.0.
+
+| Date | Claim | Check | Result |
+|---|---|---|---|
+| 2026-12-09 | The slices run on main as they ran on their base | Each replayed commit built (`cargo check --workspace`); after the thirteenth, `cargo test --workspace --lib --bins --tests` | Pass but two tests that need a folder root cannot write (`studio_update` `a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced`, `studio_workspace` `a_state_write_that_failed_is_remembered_until_one_lands`): the box runs as root. Adapted to main: `Item::keeps_preview` (removed by #199) is `Workspace::keep_tab` by id, restored; `OpenNodePage::new` (#185); `Thing::views` and links (#187) name Cards, and a link's `view=gallery` opens Cards |
+| 2026-12-09 | A format edit keeps what this schema lacks (Codex, #172 and #174) | `card_format::tests::an_edit_under_a_schema_without_a_kept_field_keeps_it` | Pass; fails with the edits made from `shown_fields` |
+| 2026-12-09 | A date preset is resolved once a reading (Codex, #173) | `cards::tests::a_preset_is_resolved_once_for_every_page_of_a_reading`: a first page at 23:59, the next at 00:01 | Pass: every page and the count ask for the first day; ⌘R the next. Fails with `Local::now()` a page. The table takes the moment in `read_rows` |
+| 2026-12-09 | Retry reads what failed at its commit (Codex, #173, #171) | `retry_reads_a_failed_first_page_at_the_pin_not_the_head`: a filter's read fails at `c1`, the head moves to `c2`, the button and R | Pass: both retries ask `snapshot: c1`; Refresh then reads `c2`. Fails with Retry calling Refresh |
+| 2026-12-09 | What an answer in words made is kept by what stands (Codex, #175) | `a_filter_written_by_hand_stays_even_equal_to_an_answers`, `a_late_answer_leaves_a_draft_the_person_is_writing` | Pass; both fail on the code the review read |
+| 2026-12-09 | A branch's marks are of the commit the view shows (Codex, #168) | `branch_marks_are_read_at_the_commit_the_cards_show` (the head at `c2`, the page at `c1`), `table::tests::branch_marks_are_read_at_the_tables_pin`; the same Cards test with `/diff` failing | Pass: `/diff` asked `to=c1`, `c1`'s mark and not `c2`'s; a failed diff says "Changes not read". Both fail reading the tip |
+| 2026-12-09 | A restored tab keeps its cover with the schema late (Codex, #171) | `a_tab_restored_before_the_schema_keeps_its_cover` | Pass on the slices' code (slice 2's format answers it); fails with the cover reset while the schema is missing |
+| 2026-12-09 | A format change keeps the card in view (Codex, #172) | `a_format_change_keeps_the_card_in_view_and_not_the_cursor`: 300 tasks scrolled to the middle; a field moved, then one shown | Pass: the moved field leaves the scroll; the shown one keeps the first card at its place in the view. Fails with the jump to the cursor |
+| 2026-12-09 | The review's other findings | `a_keymap_written_for_the_gallery_acts_on_the_cards_and_not_in_a_field`, `a_double_click_on_a_card_at_the_edge_opens_that_card`, `a_taller_window_at_the_end_draws_the_cards_it_shows`, `a_filter_the_builder_refuses_says_why`, `a_relationship_that_could_not_be_read_says_why`, `a_relationship_field_shown_reads_the_cards_in_view`, `a_relationship_fields_tags_are_drawn`, `g_opens_the_canvas_through_the_workspace`, `a_narrow_toolbar_draws_its_last_control_inside_the_tab` | Pass. The narrow toolbar's test failed first: Refresh at x = 1287 in an 836 px tab with "Newer data · Refresh" showing; what the tab is now gives way |
+| 2026-12-09 | One masonry is the grid for cards of one height | `masonry::tests::cards_of_one_height_are_a_grid`: the places and every arrow of slice 1's grid | Pass, card for card |
+| 2026-12-09 | Gallery's behaviour in Cards (#188) | Ported: `a_picture_cards_cover_takes_its_pictures_shape`, `rows_without_a_file_do_not_lead_the_cards`, `a_set_with_no_file_says_so`, `a_placed_card_keeps_its_place_when_later_shapes_arrive`, `the_cursor_and_picks_are_always_on_cards`, `opened_at_a_row_without_a_file_the_cursor_goes_to_the_nearest_card`, `a_long_run_of_rows_without_a_file_is_read_to_a_cap_with_an_exit`, `letting_previews_go_does_not_scale_with_the_rows_read`, `previews_past_the_cap_are_let_go_farthest_first`; new: `the_cover_shape_and_the_cards_without_a_file_follow_the_format`, `the_arrows_in_columns_of_pictures` | Pass. The grid's tests run on an explicit Fixed format (`fixed()`): `Note` of the tests is a picture card by default |
+
 ## Corrections
 
 - 2026-11-23 · **The card widths are 180, 240 and 340**, not 200, 260 and 340. Columns grow to
@@ -792,3 +854,27 @@ Slice 7:
   a restored tab's next sentence adds to them, as it adds to filters written by hand.
 - 2026-11-23 · **The module is `words_field.rs`**: `filter_words` is the crate that holds the
   question and the answer's types, which `type_table` names `words`.
+
+The landing (2026-12-09):
+
+- 2026-12-09 · **Gallery's strengths are Cards' format, by the owner's call.** The cover's
+  shape (Fixed, Picture's shape) and the cards of rows without a file are format settings, S and
+  W, in the Fields menu, kept with the tab and as the type's format; their defaults follow from
+  the card (a cover and no field is a picture card). Decisions has the row; "A uniform grid" is
+  reversed.
+- 2026-12-09 · **A format change lays the cards out again and keeps the card first in view**
+  where it was; it scrolled to the cursor. What the new card needs read is asked for by the
+  next frame, from its layout.
+- 2026-12-09 · **Retry has a key of its own (R)**, offered only while a read failed; the body's
+  and the status bar's buttons are that action. They advertised ⌘R, which moves to the head.
+- 2026-12-09 · **A branch's marks are read at the pin**, by the reader both views share; the
+  merge-base route names branches, so the base is the branch's now. A diff that cannot be read
+  says so in the toolbar.
+- 2026-12-09 · **A click puts the cursor on a card without scrolling**; keys still show the
+  cursor's card whole.
+- 2026-12-09 · **The `Gallery` key context is the cards' alone**, not a field's: a binding a
+  person wrote for the gallery acted while they typed.
+- 2026-12-09 · **What the tab is, in a narrow toolbar, gives way** (cut at its end) so that
+  "Newer data · Refresh" and the controls stay inside the tab. The table's toolbar has the same
+  shape and was not changed.
+
