@@ -847,7 +847,7 @@ fn main() {
             continue;
         }
         // `fill:<label>|<action>[=json]` dispatches the action, then draws frames as the app
-        // would while reads land, and prints when the gallery had its first tile placed, its
+        // would while reads land, and prints when the Cards tab had its first card placed, its
         // first image, its first screen filled (or stopped, or ended), and was settled with no
         // read out. The clock starts at the dispatch.
         if let Some(rest) = spec.strip_prefix("fill:") {
@@ -867,7 +867,7 @@ fn main() {
             );
             let start = Instant::now();
             dispatch(&mut cx, handle, &name, data);
-            let (mut tile, mut image, mut filled, mut settled) = (None, None, None, None);
+            let (mut card, mut image, mut filled, mut settled) = (None, None, None, None);
             let mut why = "";
             let mut clock = Instant::now();
             let mut frames = 0;
@@ -887,13 +887,13 @@ fn main() {
                 worst = worst.max(frame.elapsed());
                 frames += 1;
                 let Some(stats) =
-                    cx.update(|cx| cx.try_global::<type_table::GalleryStats>().copied())
+                    cx.update(|cx| cx.try_global::<type_table::CardsStats>().copied())
                 else {
                     continue;
                 };
                 let at = start.elapsed();
                 if stats.placed > 0 {
-                    tile.get_or_insert(at);
+                    card.get_or_insert(at);
                 }
                 if stats.held > 0 {
                     image.get_or_insert(at);
@@ -921,8 +921,8 @@ fn main() {
             let show =
                 |d: Option<Duration>| d.map_or("-".to_owned(), |d| format!("{} ms", d.as_millis()));
             eprintln!(
-                "fill {label}: first tile {}, first image {}, first screen {} ({why}), settled {} | {frames} frames, slowest {:.0?}",
-                show(tile),
+                "fill {label}: first card {}, first image {}, first screen {} ({why}), settled {} | {frames} frames, slowest {:.0?}",
+                show(card),
                 show(image),
                 show(filled),
                 show(settled),
@@ -1016,12 +1016,12 @@ fn main() {
             eprintln!("rss {label}: {}", process_memory());
             continue;
         }
-        // `gallery:<label>` prints what the gallery drawn last holds and has done
-        // (`type_table::GalleryStats`).
-        if let Some(label) = spec.strip_prefix("gallery:") {
-            match cx.update(|cx| cx.try_global::<type_table::GalleryStats>().copied()) {
-                Some(stats) => eprintln!("gallery {label}: {stats:?}"),
-                None => eprintln!("gallery {label}: no gallery drawn"),
+        // `cards:<label>` prints what the Cards tab drawn last holds and has done
+        // (`type_table::CardsStats`).
+        if let Some(label) = spec.strip_prefix("cards:") {
+            match cx.update(|cx| cx.try_global::<type_table::CardsStats>().copied()) {
+                Some(stats) => eprintln!("cards {label}: {stats:?}"),
+                None => eprintln!("cards {label}: no cards drawn"),
             }
             continue;
         }

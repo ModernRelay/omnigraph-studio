@@ -380,6 +380,11 @@ fn a_keymap_naming_the_gallery_still_loads(cx: &mut HeadlessAppContext) {
         ("studio_gallery::LargerTiles", "studio_cards::LargerCards"),
         ("studio_gallery::SmallerTiles", "studio_cards::SmallerCards"),
         ("studio_gallery::Refresh", "studio_cards::Refresh"),
+        // Released in 0.4.16 with the gallery's rows with a file (#188).
+        (
+            "studio_gallery::ToggleRowsWithoutFile",
+            "studio_cards::ToggleCardsWithoutFile",
+        ),
         ("studio_graph::OpenAsGallery", "studio_graph::OpenAsCards"),
     ];
     let bindings: Vec<String> = renamed

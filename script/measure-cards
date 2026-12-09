@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Measure Studio's gallery against a gallery stress graph (script/gallery-server), one scenario
-a type, through script/latency-proxy.py, which counts what goes over the wire.
+"""Measure Studio's Cards against the Cards stress graph (script/cards-server), one scenario a
+type, through script/latency-proxy.py, which counts what goes over the wire. The graph's types
+show picture cards by default (a cover and no field: each cover in its picture's shape, rows
+without a file left out), the case that measures and places cards as their files are read.
 
-    script/gallery-server &                                      # in another shell
-    script/measure-gallery --snapshot target/release-fast/examples/snapshot \\
+    script/cards-server &                                        # in another shell
+    script/measure-cards --snapshot target/release-fast/examples/snapshot \\
         --label branch --out branch.json Photo Sparse Docs Broken Extreme Big
-    script/measure-gallery --compare main.json branch.json       # side by side
+    script/measure-cards --compare main.json branch.json       # side by side
 
-Per type it opens the table (so the table's own reads are not the gallery's), marks the proxy's
-log, opens the gallery and times it (`fill:` in the snapshot tool): the first tile placed, the
+Per type it opens the table (so the table's own reads are not the cards'), marks the proxy's
+log, opens Cards and times it (`fill:` in the snapshot tool): the first card placed, the
 first image held, the first screen filled, and settled with no read out. It then measures
 resident memory, an idle second, a fling of `--fling` frames down the columns (every frame a
 scroll, a draw, and what landed meanwhile: the snapshot tool's `measure:...,live,onward`), the
-scope switch (key W) in the middle of it, the way back up, memory and idle CPU again, and a
+cards without a file shown and hidden again (key W) in the middle of it, the way back up, memory and idle CPU again, and a
 resize. From the proxy's log it reports requests, HEADs, range reads, bytes, the most in flight,
 answers written to a client that had gone (reads Studio dropped) and repeats of one range.
 
@@ -37,26 +39,26 @@ def steps_for(kind, url, fling, extra):
     s = [
         f'studio_graph::OpenType={{"type_name":"{t}"}}',
         "wait:1500",
-        f"run:curl -s -o /dev/null {url}/__mark_gallery",
+        f"run:curl -s -o /dev/null {url}/__mark_cards",
         "rss:table",
-        "fill:open|studio_graph::OpenAsGallery",
-        "gallery:filled",
+        "fill:open|studio_graph::OpenAsCards",
+        "cards:filled",
         "rss:filled",
         "idle:2000",
     ]
     s += extra
     s += [
         f"measure:{fling},scroll=-400,live,onward",
-        "gallery:flung",
+        "cards:flung",
         "rss:flung",
         "idle:2000",
         "key:w",
         "measure:40,live",
-        "gallery:toggled",
+        "cards:toggled",
         "key:w",
         "measure:40,live",
         f"measure:{fling},scroll=400,live,onward",
-        "gallery:back",
+        "cards:back",
         "rss:back",
         "idle:2000",
         "resize:700x800",
@@ -72,12 +74,12 @@ KV = re.compile(r"(\w+): ([\w.\-]+)")
 def parse(stderr):
     out = {"measure": []}
     for line in stderr.splitlines():
-        if m := re.match(r"fill (\w+): first tile (\S+ ?m?s?|-), first image (.+?), first screen (.+?) \((.*?)\), settled (.+?) \| (\d+) frames, slowest (.+)", line):
-            out["fill"] = {"first_tile": m[2], "first_image": m[3], "first_screen": m[4], "why": m[5], "settled": m[6], "frames": int(m[7]), "slowest": m[8]}
+        if m := re.match(r"fill (\w+): first card (\S+ ?m?s?|-), first image (.+?), first screen (.+?) \((.*?)\), settled (.+?) \| (\d+) frames, slowest (.+)", line):
+            out["fill"] = {"first_card": m[2], "first_image": m[3], "first_screen": m[4], "why": m[5], "settled": m[6], "frames": int(m[7]), "slowest": m[8]}
         elif m := re.match(r"rss (\w+): resident (\d+) kB, peak (\d+) kB", line):
             out.setdefault("rss", {})[m[1]] = {"resident_mb": int(m[2]) // 1024, "peak_mb": int(m[3]) // 1024}
-        elif m := re.match(r"gallery (\w[\w-]*): GalleryStats \{(.*)\}", line):
-            out.setdefault("gallery", {})[m[1]] = {k: (float(v) if "." in v else (v == "true" if v in ("true", "false") else int(v))) for k, v in KV.findall(m[2])}
+        elif m := re.match(r"cards (\w[\w-]*): CardsStats \{(.*)\}", line):
+            out.setdefault("cards", {})[m[1]] = {k: (float(v) if "." in v else (v == "true" if v in ("true", "false") else int(v))) for k, v in KV.findall(m[2])}
         elif m := re.match(r"idle (\d+) ms: cpu (.+?) = ([\d.]+)% of one core", line):
             out.setdefault("idle", []).append(float(m[3]))
         elif m := re.match(r"measure(?: \((\w+)\))?: frames over 16.7 ms: (\d+) of (\d+), over 33 ms: (\d+), over 100 ms: (\d+)", line):
@@ -91,10 +93,10 @@ def parse(stderr):
 
 
 def wire(log_path):
-    """The gallery's requests: those after the mark."""
+    """The Cards tab's requests: those after the mark."""
     with open(log_path) as log:
         rows = [json.loads(line) for line in log if line.strip()]
-    mark = next((i for i, r in enumerate(rows) if r["path"].startswith("/__mark_gallery")), None)
+    mark = next((i for i, r in enumerate(rows) if r["path"].startswith(("/__mark_cards", "/__mark_gallery"))), None)
     rows = rows[mark + 1:] if mark is not None else rows
     blobs = [r for r in rows if "/blob?" in r["path"]]
     seen = collections.Counter((r["method"], r["path"], r["range"]) for r in blobs)
@@ -116,7 +118,7 @@ def run(args, kind):
     log = tempfile.mktemp(suffix=".log")
     proxy, url = start_proxy(args.server, args.delay_ms, args.rate_mb, log)
     env = dict(os.environ, OMNIGRAPH_STUDIO_SERVER=url, OMNIGRAPH_STUDIO_TOKEN="dev-token",
-               OMNIGRAPH_STUDIO_GRAPH="gallery", OMNIGRAPH_HOME=tempfile.mkdtemp(), SNAPSHOT_WAIT_MS="500",
+               OMNIGRAPH_STUDIO_GRAPH="cards", OMNIGRAPH_HOME=tempfile.mkdtemp(), SNAPSHOT_WAIT_MS="500",
                SNAPSHOT_SIZE="1440x900", FILL_CAP_S=str(args.cap))
     cmd = [args.snapshot, os.path.join(tempfile.mkdtemp(), "out.png")] + steps_for(kind, url, args.fling, args.extra)
     began = time.time()
@@ -132,13 +134,15 @@ def run(args, kind):
 
 def table(label, results):
     cols = [
-        ("first tile", lambda r: r["fill"]["first_tile"]), ("first screen", lambda r: r["fill"]["first_screen"]),
+        # A run of script/measure-gallery before Cards (main at 2a4dd97) wrote its results with
+        # the gallery's names: compared side by side, it reads as one.
+        ("first card", lambda r: r["fill"].get("first_card", r["fill"].get("first_tile"))), ("first screen", lambda r: r["fill"]["first_screen"]),
         ("settled", lambda r: r["fill"]["settled"]), ("HEAD", lambda r: r["wire"]["heads"]),
         ("range", lambda r: r["wire"]["range_reads"]), ("MB", lambda r: r["wire"]["bytes_mb"]),
         ("in flight", lambda r: r["wire"]["peak_blob_inflight"]),
         ("RSS MB (filled)", lambda r: r["rss"]["filled"]["resident_mb"]),
         ("peak RSS MB", lambda r: r["rss"]["end"]["peak_mb"]), ("RSS back", lambda r: r["rss"]["back"]["resident_mb"]),
-        ("held MB (peak)", lambda r: round(r["gallery"]["flung"]["peak_held"] / 1048576, 1)),
+        ("held MB (peak)", lambda r: round(r.get("cards", r.get("gallery"))["flung"]["peak_held"] / 1048576, 1)),
         ("fling >16.7ms", lambda r: f'{r["measure"][0]["over16"]}/{r["measure"][0]["frames"]}'),
         ("fling p99", lambda r: r["measure"][0].get("p99", "?")), ("idle %", lambda r: r["idle"][0]),
     ]
@@ -156,7 +160,7 @@ def table(label, results):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("types", nargs="*", help="node types of the gallery graph")
+    ap.add_argument("types", nargs="*", help="node types of the cards graph")
     ap.add_argument("--snapshot", help="the snapshot example's binary")
     ap.add_argument("--server", default="http://127.0.0.1:8790")
     ap.add_argument("--label", default="run")
