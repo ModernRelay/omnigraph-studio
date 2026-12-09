@@ -1899,8 +1899,7 @@ impl TypeCards {
     /// Whether the tab shows another card than the default one: what the Fields chip's × and
     /// "Reset to the default" undo.
     fn format_changed(&self) -> bool {
-        self.card_type()
-            .is_some_and(|of| card_format::is_changed(&self.format, of))
+        card_format::is_changed(&self.format)
     }
 
     /// Takes `format` as the tab's: every card is drawn again at its new height in its place,

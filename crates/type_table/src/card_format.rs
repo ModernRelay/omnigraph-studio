@@ -189,7 +189,18 @@ pub fn face<'a>(format: &CardFormat, of: impl Into<CardType<'a>>) -> CardFace {
     }
 }
 
-/// `format` showing `fields` on `node`: kept as the list, or as no list when it is the one the
+/// The names a format's edits work on: the list it keeps, as written, with the names the
+/// schema it is read under lacks kept where they are; or the default rule's when it keeps none.
+/// An edit made under one schema so leaves what another schema has (a branch with a field this
+/// one lacks) as it was, in the tab and in the type's format.
+fn kept_fields(format: &CardFormat, node: &NodeType) -> Vec<String> {
+    format
+        .fields
+        .clone()
+        .unwrap_or_else(|| default_fields(node))
+}
+
+/// `format` keeping `fields` on `node`: as the list, or as no list when it is the one the
 /// default rule gives, so a card put back as it was is the default card again.
 fn with_fields(format: &CardFormat, node: &NodeType, fields: Vec<String>) -> CardFormat {
     CardFormat {
@@ -206,13 +217,15 @@ pub fn with_field_shown<'a>(
     name: &str,
 ) -> Option<CardFormat> {
     let of = of.into();
-    let mut fields = shown_fields(format, of);
-    if fields.len() >= CardFormat::MOST_FIELDS
-        || fields.iter().any(|field| field == name)
+    let shown = shown_fields(format, of);
+    if shown.len() >= CardFormat::MOST_FIELDS
+        || shown.iter().any(|field| field == name)
         || !of.has_field(name)
     {
         return None;
     }
+    let mut fields = kept_fields(format, of.node);
+    fields.retain(|field| field != name);
     fields.push(name.to_owned());
     Some(with_fields(format, of.node, fields))
 }
@@ -224,14 +237,17 @@ pub fn with_field_hidden<'a>(
     name: &str,
 ) -> Option<CardFormat> {
     let of = of.into();
-    let mut fields = shown_fields(format, of);
-    let at = fields.iter().position(|field| field == name)?;
-    fields.remove(at);
+    if !shown_fields(format, of).iter().any(|field| field == name) {
+        return None;
+    }
+    let mut fields = kept_fields(format, of.node);
+    fields.retain(|field| field != name);
     Some(with_fields(format, of.node, fields))
 }
 
-/// `format` with the field `name` moved `by` places in card order (−1 up, 1 down). `None` when
-/// it is not shown or is at that end already.
+/// `format` with the field `name` moved `by` places in card order (−1 up, 1 down): it changes
+/// places with the shown field it passes, and a name the schema lacks between them stays where
+/// it is. `None` when it is not shown or is at that end already.
 pub fn with_field_moved<'a>(
     format: &CardFormat,
     of: impl Into<CardType<'a>>,
@@ -239,10 +255,13 @@ pub fn with_field_moved<'a>(
     by: isize,
 ) -> Option<CardFormat> {
     let of = of.into();
-    let mut fields = shown_fields(format, of);
-    let at = fields.iter().position(|field| field == name)?;
-    let to = at.checked_add_signed(by).filter(|&to| to < fields.len())?;
-    fields.swap(at, to);
+    let shown = shown_fields(format, of);
+    let at = shown.iter().position(|field| field == name)?;
+    let to = at.checked_add_signed(by).filter(|&to| to < shown.len())?;
+    let mut fields = kept_fields(format, of.node);
+    let from = fields.iter().position(|field| field == name)?;
+    let past = fields.iter().position(|field| *field == shown[to])?;
+    fields.swap(from, past);
     Some(with_fields(format, of.node, fields))
 }
 
@@ -276,13 +295,13 @@ pub fn with_next_cover(format: &CardFormat, node: &NodeType) -> Option<CardForma
     with_cover(format, node, next.map(String::as_str))
 }
 
-/// Whether `format` shows another card than the default one on a type: other fields, another
-/// order, or another cover. Its size is not the card's: the size control says it.
-pub fn is_changed<'a>(format: &CardFormat, of: impl Into<CardType<'a>>) -> bool {
-    let of = of.into();
-    let default = CardFormat::default();
-    shown_fields(format, of) != default_fields(of.node)
-        || shown_cover(format, of.node) != shown_cover(&default, of.node)
+/// Whether `format` keeps anything but the default card: other fields, another order or
+/// another cover, as written, whether or not the schema it is read under has them. Reset is
+/// offered for a format that only differs where this schema cannot show it (a field another
+/// branch has), so a dormant choice can be cleared. Its size is not the card's: the size
+/// control says it.
+pub fn is_changed(format: &CardFormat) -> bool {
+    *format != reset(format)
 }
 
 /// `format` showing the default card, at the size it has.
@@ -416,13 +435,13 @@ mod tests {
     fn fields_are_shown_hidden_and_moved_within_eight() {
         let note = node(NOTE, "Note");
         let default = CardFormat::default();
-        assert!(!is_changed(&default, &note));
+        assert!(!is_changed(&default));
         let shown = with_field_shown(&default, &note, "tags").unwrap();
         assert_eq!(
             shown.fields.as_deref(),
             Some(&["body", "written", "rating", "tags"].map(String::from)[..])
         );
-        assert!(is_changed(&shown, &note));
+        assert!(is_changed(&shown));
         assert_eq!(
             with_field_shown(&shown, &note, "tags"),
             None,
@@ -486,7 +505,7 @@ mod tests {
             }
         );
         assert!(
-            !is_changed(&reset(&large), &wide),
+            !is_changed(&reset(&large)),
             "a size is not the card's"
         );
     }
@@ -502,7 +521,7 @@ mod tests {
         let none = with_next_cover(&second, &note).unwrap();
         assert_eq!(none.cover, CardCover::None);
         assert_eq!(shown_cover(&none, &note), None);
-        assert!(is_changed(&none, &note));
+        assert!(is_changed(&none));
         let again = with_next_cover(&none, &note).unwrap();
         assert_eq!(again, first, "the first file is the default cover");
         assert_eq!(
@@ -529,10 +548,9 @@ mod tests {
             with_cover(&first, &topic, None).unwrap().cover,
             CardCover::None
         );
-        assert!(
-            !is_changed(&with_cover(&first, &topic, None).unwrap(), &topic),
-            "no file either way"
-        );
+        // No file either way, but the choice is kept: Reset clears it, for when the type has
+        // a file again.
+        assert!(is_changed(&with_cover(&first, &topic, None).unwrap()));
     }
 
     /// A relationship is a field a format names by its key. The choices list the type's
@@ -586,7 +604,7 @@ mod tests {
         // No relationship is a field until it is chosen.
         let default = CardFormat::default();
         assert_eq!(names(&face(&default, note)), ["body", "written"]);
-        assert!(!is_changed(&default, note));
+        assert!(!is_changed(&default));
 
         // Shown last, by its key; moved, hidden and reset as any field.
         let shown = with_field_shown(&default, note, "out:FiledUnder").expect("it can be shown");
@@ -600,7 +618,7 @@ mod tests {
                 ][..]
             )
         );
-        assert!(is_changed(&shown, note));
+        assert!(is_changed(&shown));
         assert!(
             with_field_shown(&shown, note, "out:FiledUnder").is_none(),
             "shown already"
@@ -678,4 +696,75 @@ mod tests {
         assert_eq!(names(&face(&kept, note.node)), ["title"]);
         assert_eq!(kept.fields.as_ref().map(Vec::len), Some(4));
     }
+
+    /// Codex review of #172 and #174: an edit under a schema that lacks a field the format
+    /// keeps (a property, or a relationship, on another branch) leaves that field in the
+    /// format where it was. Read again under a schema that has it, the card shows it; and a
+    /// format that only differs where this schema cannot show it can still be reset.
+    #[test]
+    fn an_edit_under_a_schema_without_a_kept_field_keeps_it() {
+        const WITH: &str = "node Note {\n  slug: String @key\n  title: String\n  body: String?\n  \
+            written: Date?\n  rating: I32?\n}\nnode Topic {\n  slug: String @key\n}\n\
+            edge FiledUnder: Note -> Topic @card(0..)\n";
+        const WITHOUT: &str = "node Note {\n  slug: String @key\n  title: String\n  body: String?\n  \
+            rating: I32?\n}\nnode Topic {\n  slug: String @key\n}\n";
+        let with = SchemaModel::parse(WITH).expect("the schema parses");
+        let without = SchemaModel::parse(WITHOUT).expect("the schema parses");
+        fn on(schema: &SchemaModel) -> CardType<'_> {
+            CardType {
+                node: schema.node("Note").unwrap(),
+                relationships: schema.relationships_of("Note"),
+            }
+        }
+        let kept = CardFormat {
+            fields: Some(
+                ["body", "written", "out:FiledUnder", "rating"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            ..CardFormat::default()
+        };
+        assert_eq!(names(&face(&kept, on(&without))), ["body", "rating"]);
+
+        // Each edit, made where `written` and `out:FiledUnder` are not.
+        let shown = with_field_shown(&kept, on(&without), "title").unwrap();
+        assert_eq!(
+            shown.fields.as_deref(),
+            Some(&["body", "written", "out:FiledUnder", "rating", "title"].map(String::from)[..])
+        );
+        let moved = with_field_moved(&shown, on(&without), "rating", -1).unwrap();
+        assert_eq!(
+            moved.fields.as_deref(),
+            Some(&["rating", "written", "out:FiledUnder", "body", "title"].map(String::from)[..]),
+            "rating passes body; the fields between stay"
+        );
+        assert_eq!(
+            names(&face(&moved, on(&without))),
+            ["rating", "body", "title"]
+        );
+        let hidden = with_field_hidden(&moved, on(&without), "body").unwrap();
+        assert_eq!(
+            hidden.fields.as_deref(),
+            Some(&["rating", "written", "out:FiledUnder", "title"].map(String::from)[..])
+        );
+
+        // Read where they are, they are shown.
+        assert_eq!(
+            names(&face(&hidden, on(&with))),
+            ["rating", "written", "out:FiledUnder", "title"]
+        );
+
+        // A format that shows the default card here, but keeps a field this schema lacks, can
+        // be reset.
+        let dormant = CardFormat {
+            fields: Some(["body", "rating", "written"].map(String::from).to_vec()),
+            ..CardFormat::default()
+        };
+        assert_eq!(
+            names(&face(&dormant, on(&without))),
+            names(&face(&CardFormat::default(), on(&without)))
+        );
+        assert!(is_changed(&dormant), "Reset is offered");
+    }
+
 }
