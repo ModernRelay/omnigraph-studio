@@ -683,7 +683,6 @@ impl ReviewView {
         } else {
             None
         };
-        let hover_fill = studio_ui::ds::surface::hover(cx);
         let mut end = h_flex()
             .flex_none()
             .gap(px(space::WITHIN))
@@ -733,8 +732,8 @@ impl ReviewView {
             .gap(px(space::SM))
             .items_center()
             .rounded(px(radii(cx).sm))
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover_fill))
+            .cursor_pointer();
+        let element = studio_ui::ds::list_row(element, false, cx)
             .child(
                 h_flex()
                     .w(px(studio_ui::ds::size::ROW_ICON))
@@ -812,7 +811,6 @@ impl ReviewView {
             selected,
             cx,
         );
-        let hover_fill = studio_ui::ds::surface::hover(cx);
         let element = h_flex()
             .id(("outline", row))
             .role(Role::TreeItem)
@@ -827,13 +825,8 @@ impl ReviewView {
             .gap(px(space::SM))
             .items_center()
             .rounded(px(radii(cx).sm))
-            .cursor_pointer()
-            .when(selected, |row| {
-                row.bg(studio_ui::ds::surface::selected_document(cx))
-            })
-            .when(!selected, |row| {
-                row.hover(move |style| style.bg(hover_fill))
-            })
+            .cursor_pointer();
+        let element = studio_ui::ds::list_row(element, selected, cx)
             .when(mixed, |row| {
                 row.child(h_flex().w(px(space::MD)).flex_none().children(glyph))
             })

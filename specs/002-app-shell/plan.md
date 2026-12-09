@@ -722,7 +722,13 @@ than styling one-off elements.
   tree's). A row in a list, tree, table or the inspector hovers on `surface::hover`; a
   control, a tab, a pill and a menu's or picker's highlighted row on `surface::highlight`.
   A selected row is `surface::selected_document` in a document and `selected_chrome` in a
-  sidebar. Work under way turns `ds::spinner()` (muted) wherever it shows, a running session
+  sidebar. Selection is the persistent state, so it is clearly darker than hover: the theme's
+  selection grey, about twice the hover fill (since 2026-12-08: it had been 80 % of the hover
+  grey, and a review's selected and hovered rows looked alike). A list's rows keep
+  `space::ROW_GAP` between their fills (`ds::list_row`, as Zed's list rows keep a little room),
+  so two highlighted rows never merge. A button draws its keys at `text::KEY_HINT`, muted,
+  whatever binding its caller passes: Zed's default is its 14 px size, which stood larger than a
+  button's 12 px label. Work under way turns `ds::spinner()` (muted) wherever it shows, a running session
   or proposal included.
 - **Notices, chips and checkboxes** (since 2026-10-19). Zed's `Banner`, `Callout`, `Chip`
   and `Checkbox` draw their own corners (4 px, 4 px, 2 px), tones and spacing, which the
@@ -833,8 +839,11 @@ than styling one-off elements.
   `size::PILL` (`BAR_BUTTON`'s 22 px: a filter's pill, a toolbar's chips, a shared type's
   pill; the round button at a pill's end is a row button's 18 px, 2 px inside it),
   `size::BAR_BUTTON` (22 px: every button, a segment, the status bar's items), `size::TAG`
-  (18 px: tags, count badges, a write target), `size::DOT` (7 px: every status dot,
-  `ds::dot`, a type's and a live one; Zed's 6 px `Indicator` is not used) and
+  (18 px: tags, count badges, a write target), `size::DOT` (6 px, Zed's
+  `Indicator::dot` size: every status dot, `ds::dot`, a type's and a live one, a tab's unsaved
+  dot, the drafts bar's, and an icon button's indicator, which sits in a hairline ring with the
+  dot's edge on the icon's lower right corner, as Zed's `IconWithIndicator` sets its dot; since
+  2026-12-08, when a 7 px dot in a 2 px ring, 11 px across, looked heavy on a 14 px icon) and
   `size::DISCLOSURE`. Every single-line field is `ds::field_frame` (the scale's `sm` corner at a control's height, a
   `shadow-custom` (below; its border clear), the error border with the drops alone when
   invalid)
@@ -1099,7 +1108,8 @@ link carries and no more, so it opens in a Studio that knows the server (since 2
 
 | Date | Claim | Check | Result |
 | 2026-12-07 | A panel button's reason reaches a screen reader, and an open tooltip follows it (review of #202) | `studio_workspace` `a_panel_asks_for_attention_from_its_source`, extended: the tooltip opened over the dot, then the count set to 0 while it shows; fails with the tooltip built once, as before (the reason stayed); `studio_ui` `a_following_tooltip_says_what_its_source_holds_now` (2, 1, then none waiting, while shown). The accessible name and description are set with GPUI's `aria_label` and `aria_description` at the Zed pin; no test reads them: the test platform's `a11y_init` is the default no-op, so a test window's tree is never active (`Window::debug_a11y_tree_json` answers `None`) | Before, the panel buttons had no accessible name, and the dot no accessible meaning |
-| 2026-12-04 | Any panel may ask for attention, and its button shows it | `studio_workspace` `a_panel_asks_for_attention_from_its_source` (a panel whose source counts things waiting: no dot at 0; at 2 a dot on its button and on no other, lit or not and moved between docks, the reason held; none again at 0); `review` `the_branches_button_marks_a_branch_besides_main`; offscreen snapshots of the status bar before and after | Zed's 6 px `Indicator` is not used: Studio's buttons are `ds::IconButton`, which takes the indicator with the 7 px `ds::dot` in Zed's place and ring (`ui` `IconWithIndicator` at the Zed pin) |
+| 2026-12-08 | An icon button's indicator is a 6 px dot in a 1 px ring on the icon's corner | `studio_ui` `ds::button::tests::an_indicator_is_a_dot_in_a_hairline_ring_on_the_icons_corner` (the badge `size::DOT` + 2 hairlines square, its edge one hairline past the icon's right and bottom); offscreen snapshots of the status bar's Branches button with a branch besides main, in light, dark and glass, before and after | Before: a 7 px dot in a 2 px ring, 11 px across and 2 px past the corner, the ring a pale cut through the icon's strokes. After: 6 px in 1 px, 8 px across and 1 px past. Zed's `IconWithIndicator` draws a 2 px ring (`size_2p5().border_2()`); Studio keeps its dot and placement and takes `Indicator`'s 1 px border. Every `ds::dot` is 6 px with it (tabs, the drafts bar, types, status, the review's changed property) |
+| 2026-12-04 | Any panel may ask for attention, and its button shows it | `studio_workspace` `a_panel_asks_for_attention_from_its_source` (a panel whose source counts things waiting: no dot at 0; at 2 a dot on its button and on no other, lit or not and moved between docks, the reason held; none again at 0); `review` `the_branches_button_marks_a_branch_besides_main`; offscreen snapshots of the status bar before and after | Zed's 6 px `Indicator` is not used: Studio's buttons are `ds::IconButton`, which takes the indicator with the 7 px `ds::dot` in Zed's place and ring (`ui` `IconWithIndicator` at the Zed pin); 6 px in a 1 px ring since 2026-12-08 (above) |
 | 2026-11-18 | A link copied on main opens on main, in a window already on another branch (Devin's review of #142) | `studio` `copy_link_copies_where_the_window_is`, extended: a window on knowledge at main copies a link naming `branch=main` | Before, a link copied on main named no branch, and `show_graph_in` keeps an open session's branch when a link names none: opened in a window on review, it showed review. Now a copied link always names its branch |
 | 2026-11-18 | Copy Link copies a link that opens where the window is | `studio` `deep_link::tests::a_copied_link_opens_what_it_was_copied_from` (a graph, a branch with spaces and `&`, a node id with `?&=`, each read back by `parse`); `copy_link_copies_where_the_window_is` (a window on knowledge at review: the clipboard holds its graph link); offscreen snapshot of the palette finding it with Ctrl-Alt-C | Studio opened links and the CLI made them, but nothing in Studio made one: to send someone a node, a person wrote the URL by hand |
 | 2026-11-15 | A page's group still being read when its neighbours' type is named otherwise lands renamed (review of #111) | `type_table` `a_group_read_out_when_nodes_are_named_otherwise_lands_renamed`: Ada's page, her companies' read held, Company named by `code`, then the read let go; failing with the check removed | Before: the group showed "Analytical Engines" for good, since only groups already read were renamed. Now a group's first read and its next page carry the schema they were built under, and land renamed when it names their type by another property than the view's (`NodePeek::rename_if_named_otherwise`), as a table's relationship cells do. The next page goes the same way; it has no test of its own |

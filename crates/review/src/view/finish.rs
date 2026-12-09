@@ -141,8 +141,8 @@ impl ReviewView {
             return Some("Checking what a merge would do…".to_owned());
         }
         match plan {
-            Plan::Delete if self.branch == "main" => Some("main is not deleted".to_owned()),
-            Plan::Delete => self.delete_refusal(cx),
+            Plan::Delete(_) if self.branch == "main" => Some("main is not deleted".to_owned()),
+            Plan::Delete(_) => self.delete_refusal(cx),
             Plan::Merge(counts) => {
                 let unplaced = self.unplaced_conflicts();
                 if let Some(first) = unplaced.first() {
@@ -181,7 +181,7 @@ impl ReviewView {
         let mut unseen = 0;
         let mut parts = Vec::new();
         match plan {
-            Plan::Delete => {
+            Plan::Delete(_) => {
                 let lost = if data.commits_capped.is_some() {
                     "Its commits since the fork are".to_owned()
                 } else {
@@ -246,7 +246,7 @@ impl ReviewView {
             let folded = data.folded.clone();
             let conflicts = match plan {
                 Plan::Merge(counts) => counts.conflicts,
-                Plan::Delete => 0,
+                Plan::Delete(_) => 0,
             };
             finishing._task = Some(cx.spawn(async move |this, cx| {
                 let built = cx
@@ -685,7 +685,7 @@ impl ReviewView {
         let finishing = self.finishing.as_ref()?;
         let focus = self.focus_handle.clone();
         let title = match finishing.plan {
-            Plan::Delete => "Delete the branch".to_owned(),
+            Plan::Delete(_) => "Delete the branch".to_owned(),
             Plan::Merge(_) => format!("Merge into {}", self.target),
         };
         let running = finishing.running();
@@ -762,7 +762,7 @@ impl ReviewView {
             studio_ui::ds::button(
                 "finish-confirm",
                 match finishing.plan {
-                    Plan::Delete => "Delete",
+                    Plan::Delete(_) => "Delete",
                     Plan::Merge(_) => "Merge",
                 },
             )
@@ -802,6 +802,29 @@ impl ReviewView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The footer's progress: how much was looked at, then what the action's label leaves out,
+    /// what is undone and what keeps the target's version (spec 054, Footer).
+    pub(super) fn progress(&self, plan: Plan) -> String {
+        let total = self.data.as_ref().map_or(0, |data| data.leaves.len());
+        let mut progress = format!(
+            "{} of {} looked at",
+            group_digits(self.digest.looked),
+            group_digits(total)
+        );
+        let counts = plan.plan();
+        if counts.undone > 0 {
+            progress.push_str(&format!(" · {} rejected", group_digits(counts.undone)));
+        }
+        if counts.conflicts > 0 {
+            progress.push_str(&format!(
+                " · {} keep {}'s version",
+                studio_ui::plural(counts.conflicts, "conflict", "conflicts"),
+                self.target
+            ));
+        }
+        progress
     }
 
     /// Under the changes: how much was looked at, whether the merge deletes the branch, and the
@@ -851,20 +874,7 @@ impl ReviewView {
                     .w(gpui::relative(fraction(rejected)))
                     .bg(Color::Deleted.color(cx)),
             );
-        let mut progress = format!(
-            "{} of {} looked at",
-            group_digits(looked),
-            group_digits(total)
-        );
-        if let Plan::Merge(counts) = plan
-            && counts.conflicts > 0
-        {
-            progress.push_str(&format!(
-                " · {} keep {}'s version",
-                studio_ui::plural(counts.conflicts, "conflict", "conflicts"),
-                self.target
-            ));
-        }
+        let progress = self.progress(plan);
         let next = (looked < total).then(|| {
             studio_ui::ds::button("next-unseen", "Next unseen")
                 .style(ButtonStyle::Subtle)
@@ -877,7 +887,7 @@ impl ReviewView {
                 .gap(px(space::SM))
                 .items_center()
                 .child(studio_ui::ds::icon::meta(IconName::Check).color(Color::Success))
-                .child(studio_ui::ds::text::meta(words))
+                .child(studio_ui::ds::text::muted(words))
                 .into_any_element()
         };
         let checking = match &self.preview {
@@ -886,7 +896,7 @@ impl ReviewView {
                     .gap(px(space::SM))
                     .items_center()
                     .child(studio_ui::ds::spinner())
-                    .child(studio_ui::ds::text::meta("Checking the merge…"))
+                    .child(studio_ui::ds::text::muted("Checking the merge…"))
                     .into_any_element(),
             ),
             Preview::Merges(BranchMergeOutcome::FastForward) => Some(merges_cleanly(format!(
@@ -905,6 +915,7 @@ impl ReviewView {
         };
         let blocked = self.finish_blocked(cx);
         let action = studio_ui::ds::button("finish", plan.label(&self.target))
+            .aria_description(plan.description(&self.target))
             .style(ButtonStyle::Filled)
             .when(blocked.is_none(), |button| {
                 button.key_binding(KeyBinding::for_action_in(&Finish, &focus, cx))
@@ -920,7 +931,7 @@ impl ReviewView {
         let delete_refused = self.delete_refusal(cx);
         Some(
             row.child(bar)
-                .child(studio_ui::ds::text::meta(progress))
+                .child(studio_ui::ds::text::muted(progress))
                 .children(next)
                 .children(checking)
                 .child(div().flex_1())

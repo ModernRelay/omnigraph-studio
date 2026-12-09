@@ -223,6 +223,8 @@ struct Base {
     cursor_style: CursorStyle,
     visible_on_hover: Option<SharedString>,
     aria_label: Option<SharedString>,
+    /// More than the name, read after it: what a short label leaves to the text around it.
+    aria_description: Option<SharedString>,
 }
 
 impl Base {
@@ -242,6 +244,7 @@ impl Base {
             cursor_style: CursorStyle::PointingHand,
             visible_on_hover: None,
             aria_label: None,
+            aria_description: None,
         }
     }
 
@@ -254,6 +257,9 @@ impl Base {
             .id(self.id)
             .role(Role::Button)
             .when_some(self.aria_label, |this, label| this.aria_label(label))
+            .when_some(self.aria_description, |this, description| {
+                this.aria_description(description)
+            })
             .flex()
             .flex_none()
             .items_center()
@@ -406,6 +412,13 @@ impl Button {
         self.label_hidden = hidden;
         self
     }
+
+    /// What a screen reader says after the label: the whole of what a short label leaves to
+    /// the text beside it (WCAG 1.3.1), such as what else a merge undoes.
+    pub fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.base.aria_description = Some(description.into());
+        self
+    }
 }
 
 impl Toggleable for Button {
@@ -546,9 +559,14 @@ impl RenderOnce for Button {
                                     .weight(ds::text::weight::BODY)
                                     .size(label_size(size))
                             }))
-                            .children(self.key_binding.map(|key| match key_ink {
-                                Some(ink) => key.color(ink),
-                                None => key,
+                            // One size for every button's keys, a step under its label,
+                            // muted; Zed's own default is its larger body size.
+                            .children(self.key_binding.map(|key| {
+                                let key = key.size(rems_from_px(ds::text::KEY_HINT));
+                                match key_ink {
+                                    Some(ink) => key.color(ink),
+                                    None => key,
+                                }
                             })),
                     )
                 })
@@ -567,16 +585,17 @@ pub struct IconButton {
     icon_size: Option<IconSize>,
     icon_color: Option<Color>,
     selected_icon: Option<IconName>,
-    /// The dot's colour, and what it means said to a screen reader.
-    indicator: Option<(Color, SharedString)>,
+    /// The dot's colour; what it means is the button's accessible description.
+    indicator: Option<Color>,
     indicator_border_color: Option<Hsla>,
 }
 
-/// The ring an icon button's indicator dot is parted from its icon by, and how far past the
-/// icon's lower right corner the ringed dot sits: Zed's `IconWithIndicator` (2 px each), around
-/// Studio's dot ([`ds::size::DOT`]) where Zed's is its 6 px `Indicator`.
-const INDICATOR_RING: f32 = 2.;
-const INDICATOR_OVERHANG: f32 = 2.;
+/// The ring an icon button's indicator dot is parted from its icon by: a hairline, as Zed's
+/// `Indicator` draws its border (`border_1`). The ringed dot sits as Zed's `IconWithIndicator`
+/// sets it, the dot's own edge on the icon's lower right corner and only the ring past it, so
+/// the ring is also how far it overhangs. Zed's icon-button ring is 2 px, which on a 14 px icon
+/// cut a pale gap into the icon's strokes; Studio takes the 1 px one.
+const INDICATOR_RING: f32 = ds::size::HAIRLINE;
 
 impl IconButton {
     pub fn new(id: impl Into<ElementId>, icon: IconName) -> Self {
@@ -601,7 +620,8 @@ impl IconButton {
     /// as the button's accessible description, so a screen reader hears what the dot shows
     /// (WCAG 1.1.1); the tooltip should say it too.
     pub fn indicator(mut self, color: Color, description: impl Into<SharedString>) -> Self {
-        self.indicator = Some((color, description.into()));
+        self.indicator = Some(color);
+        self.base.aria_description = Some(description.into());
         self
     }
 
@@ -729,14 +749,14 @@ impl RenderOnce for IconButton {
         let icon_size = self
             .icon_size
             .unwrap_or_else(|| icon_button_icon_size(self.base.size));
-        let (dot, description) = self.indicator.unzip();
-        let indicator = dot.map(|dot| {
+        let icon_id = self.base.id.clone();
+        let indicator = self.indicator.map(|dot| {
             let id = self.base.id.clone();
             div()
                 .debug_selector(move || format!("{id}-indicator"))
                 .absolute()
-                .bottom(px(-INDICATOR_OVERHANG))
-                .right(px(-INDICATOR_OVERHANG))
+                .bottom(px(-INDICATOR_RING))
+                .right(px(-INDICATOR_RING))
                 .size(px(ds::size::DOT + 2. * INDICATOR_RING))
                 .flex()
                 .items_center()
@@ -748,11 +768,9 @@ impl RenderOnce for IconButton {
         self.base
             .frame(paint, cx)
             .when_some(side, |this, side| this.w(px(side)))
-            .when_some(description, |this, description| {
-                this.aria_description(description)
-            })
             .child(
                 div()
+                    .debug_selector(move || format!("{icon_id}-icon"))
                     .relative()
                     .child(Icon::new(icon).size(icon_size).color(color))
                     .children(indicator),
@@ -1213,5 +1231,155 @@ mod tests {
             Variant::from(ButtonStyle::Tinted(TintColor::Error)),
             Variant::Destructive
         );
+    }
+
+    /// Rows a list highlights, and a property row led by a mark (spec 054's outline and record).
+    struct RowsProbe;
+
+    impl gpui::Render for RowsProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use ui::prelude::*;
+            let long = "A sentence long enough to wrap onto several lines in a narrow column, \
+                        and then some more words after it so that it wraps again.";
+            let row = crate::PropertyRow::new(
+                "brief",
+                Some(&serde_json::json!(long)),
+                Some(&serde_json::json!(format!("{long} Changed."))),
+            );
+            v_flex()
+                .w(px(320.))
+                .child(
+                    v_flex()
+                        .child(ds::list_row(
+                            div()
+                                .debug_selector(|| "row-selected".into())
+                                .id("selected")
+                                .h(px(ds::size::ROW)),
+                            true,
+                            cx,
+                        ))
+                        .child(ds::list_row(
+                            div()
+                                .debug_selector(|| "row-hovered".into())
+                                .id("hovered")
+                                .h(px(ds::size::ROW)),
+                            false,
+                            cx,
+                        )),
+                )
+                .child(
+                    crate::property_row_led(
+                        &row,
+                        crate::ChangeKind::Changed,
+                        None,
+                        Some(
+                            div()
+                                .debug_selector(|| "lead".into())
+                                .child(ds::dot(Color::Accent))
+                                .into_any_element(),
+                        ),
+                        cx,
+                    )
+                    .debug_selector(|| "led-row".into()),
+                )
+        }
+    }
+
+    /// Two rows of a list keep `space::ROW_GAP` between their fills, so a selected row and a
+    /// hovered one beside it never read as one; and a selected row is clearly darker than a
+    /// hovered one (spec 054: the outline's two looked alike).
+    #[gpui::test]
+    fn rows_keep_apart_and_selection_outweighs_hover(cx: &mut TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| RowsProbe);
+        cx.run_until_parked();
+        let selected = cx.debug_bounds("row-selected").expect("drawn");
+        let hovered = cx.debug_bounds("row-hovered").expect("drawn");
+        assert_eq!(f32::from(selected.size.height), ds::size::ROW);
+        assert_eq!(
+            f32::from(hovered.top() - selected.bottom()),
+            ds::space::ROW_GAP,
+            "the fills keep apart"
+        );
+        cx.update(|_, cx| {
+            let (selected, hover) = (ds::surface::selected_document(cx), ds::surface::hover(cx));
+            assert!(
+                selected.a >= 1.5 * hover.a,
+                "selection {} outweighs hover {}",
+                selected.a,
+                hover.a
+            );
+        });
+    }
+
+    /// A property row's lead (a changed property's dot) is centred on its name's line, at any
+    /// text size, and stays on the first line when the value wraps to several (spec 054: the
+    /// record's dot sat low, set by a fixed offset).
+    #[gpui::test]
+    fn a_lead_is_centred_on_the_first_line_of_its_name(cx: &mut TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| RowsProbe);
+        let mut heights = Vec::new();
+        for rem in [16., 22.] {
+            cx.update(|window, _| {
+                window.set_rem_size(gpui::px(rem));
+                window.refresh();
+            });
+            cx.run_until_parked();
+            let lead = cx.debug_bounds("lead").expect("drawn");
+            let name = cx.debug_bounds("property-name").expect("drawn");
+            let row = cx.debug_bounds("led-row").expect("drawn");
+            let middle = |b: gpui::Bounds<gpui::Pixels>| f32::from(b.top() + b.size.height / 2.);
+            assert!(
+                (middle(lead) - middle(name)).abs() <= 0.5,
+                "at {rem} px a rem, the lead's middle {} and the name's {}",
+                middle(lead),
+                middle(name)
+            );
+            assert!(
+                row.size.height > name.size.height * 2.,
+                "the value wraps: {:?} under a name {:?} tall",
+                row.size.height,
+                name.size.height
+            );
+            heights.push(name.size.height);
+        }
+        assert!(heights[1] > heights[0], "the text grew: {heights:?}");
+    }
+
+    /// An icon button's indicator: a dot of `size::DOT` in a hairline ring, the dot's edge on
+    /// the icon's lower right corner and only the ring past it, as Zed's `IconWithIndicator`
+    /// sets its dot; before, a 7 px dot in a 2 px ring, 11 px across on a 14 px icon.
+    #[gpui::test]
+    fn an_indicator_is_a_dot_in_a_hairline_ring_on_the_icons_corner(cx: &mut TestAppContext) {
+        struct Ringed;
+        impl gpui::Render for Ringed {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                use ui::prelude::*;
+                div().p(px(ds::space::LG)).child(
+                    ds::icon_button("ringed", ui::IconName::GitBranch)
+                        .indicator(Color::Accent, "A branch besides main")
+                        .indicator_border_color(Some(ds::surface::status_bar(cx))),
+                )
+            }
+        }
+        cx.update(studio_theme::init_test);
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| Ringed);
+        cx.run_until_parked();
+        let ring = cx.debug_bounds("ringed-indicator").expect("drawn");
+        let icon = cx.debug_bounds("ringed-icon").expect("drawn");
+        let side = ds::size::DOT + 2. * ds::size::HAIRLINE;
+        assert_eq!(f32::from(ring.size.width), side);
+        assert_eq!(f32::from(ring.size.height), side);
+        assert_eq!(f32::from(ring.right() - icon.right()), ds::size::HAIRLINE);
+        assert_eq!(f32::from(ring.bottom() - icon.bottom()), ds::size::HAIRLINE);
     }
 }

@@ -386,16 +386,17 @@ pub(crate) struct Mark {
     pub unseen: bool,
 }
 
-/// What the footer's one action does with a draft (spec 054, Footer).
+/// What the footer's one action does with a draft (spec 054, Footer), and the counts that
+/// come to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Finish {
     /// Nothing lands: the branch goes, and nothing is written to the target.
-    Delete,
+    Delete(Plan),
     /// Undoes what does not land on the branch, then merges.
     Merge(Plan),
 }
 
-/// The counts a merge's label and summary say.
+/// The counts a finish's label, the footer's progress and the summary say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
     /// Leaves that land.
@@ -428,52 +429,61 @@ impl Finish {
         }
         plan.conflicts = conflicts.len();
         if plan.lands == 0 && !fates.is_empty() {
-            Finish::Delete
+            Finish::Delete(plan)
         } else {
             Finish::Merge(plan)
         }
     }
 
-    /// The footer's label.
+    /// The counts, whichever the action.
+    pub(crate) fn plan(self) -> Plan {
+        match self {
+            Finish::Delete(plan) | Finish::Merge(plan) => plan,
+        }
+    }
+
+    /// The footer's label: the act, and what goes into the target. What is undone and what
+    /// keeps the target's version the progress beside it says, and the summary before
+    /// anything is written; [`Self::description`] says all of it.
     pub(crate) fn label(self, target: &str) -> String {
         match self {
-            Finish::Delete => "Delete branch".to_owned(),
-            Finish::Merge(Plan {
-                lands: 0,
-                undone: 0,
-                conflicts: 0,
-                ..
-            }) => format!("Merge into {target}"),
-            Finish::Merge(Plan {
-                lands,
-                undone: 0,
-                conflicts: 0,
-                ..
-            }) => format!(
-                "Merge into {target} · {}",
+            Finish::Delete(_) => "Delete branch".to_owned(),
+            Finish::Merge(Plan { lands: 0, .. }) => format!("Merge into {target}"),
+            Finish::Merge(Plan { lands, .. }) => {
+                format!("Merge {}", studio_ui::plural(lands, "change", "changes"))
+            }
+        }
+    }
+
+    /// The whole of what the action does, as one sentence: the label's accessible
+    /// description, since a screen reader reaches the button without the progress beside it.
+    pub(crate) fn description(self, target: &str) -> String {
+        let Plan {
+            lands,
+            undone,
+            conflicts,
+            ..
+        } = self.plan();
+        let act = match self {
+            Finish::Delete(_) => return format!("Delete the branch; nothing goes into {target}"),
+            Finish::Merge(_) if lands == 0 => format!("Merge into {target}; it changes nothing"),
+            Finish::Merge(_) => format!(
+                "Merge {} into {target}",
                 studio_ui::plural(lands, "change", "changes")
             ),
-            Finish::Merge(Plan {
-                lands,
-                undone,
-                conflicts,
-                ..
-            }) => {
-                let mut label = format!("Merge {}", studio_ui::group_digits(lands));
-                if undone > 0 {
-                    label.push_str(&format!(
-                        " · undo {} rejected",
-                        studio_ui::group_digits(undone)
-                    ));
-                }
-                if conflicts > 0 {
-                    label.push_str(&format!(
-                        " · keep {target}'s version of {}",
-                        studio_ui::plural(conflicts, "conflict", "conflicts")
-                    ));
-                }
-                label
-            }
+        };
+        let undo =
+            (undone > 0).then(|| format!("undo {} rejected", studio_ui::group_digits(undone)));
+        let keep = (conflicts > 0).then(|| {
+            format!(
+                "keep {target}'s version of {}",
+                studio_ui::plural(conflicts, "conflict", "conflicts")
+            )
+        });
+        match (undo, keep) {
+            (None, None) => act,
+            (Some(one), None) | (None, Some(one)) => format!("{act} and {one}"),
+            (Some(undo), Some(keep)) => format!("{act}, {undo}, and {keep}"),
         }
     }
 }
@@ -869,10 +879,11 @@ mod tests {
                 conflicts: 0
             })
         );
-        assert_eq!(finish.label("main"), "Merge into main · 7 changes");
+        assert_eq!(finish.label("main"), "Merge 7 changes");
+        assert_eq!(finish.description("main"), "Merge 7 changes into main");
         draft.look(&leaves, &[leaf(&leaves, 1, None)], true);
         let finish = Finish::of(&leaves, &draft.fates(&leaves, &none));
-        assert_eq!(finish.label("main"), "Merge into main · 7 changes");
+        assert_eq!(finish.label("main"), "Merge 7 changes");
         let Finish::Merge(plan) = finish else {
             panic!()
         };
@@ -880,17 +891,31 @@ mod tests {
         let looked = |draft: &Draft| all.iter().filter(|&&l| draft.looked_at(&leaves, l)).count();
         assert_eq!(looked(&draft), 1);
         draft.reject(&leaves, &none, &[leaf(&leaves, 0, Some("title"))]);
+        let finish = Finish::of(&leaves, &draft.fates(&leaves, &none));
+        // The label names what goes in; the progress beside it, what is undone.
+        assert_eq!(finish.label("main"), "Merge 6 changes");
         assert_eq!(
-            Finish::of(&leaves, &draft.fates(&leaves, &none)).label("main"),
-            "Merge 6 · undo 1 rejected"
+            finish.description("main"),
+            "Merge 6 changes into main and undo 1 rejected"
         );
         // Everything rejected deletes the branch; the same again takes it back, and it all
         // lands, seen as far as it was looked at: a rejection is a look, taken back with it.
         draft.reject(&leaves, &none, &all);
         assert_eq!(looked(&draft), 7);
+        let finish = Finish::of(&leaves, &draft.fates(&leaves, &none));
         assert_eq!(
-            Finish::of(&leaves, &draft.fates(&leaves, &none)),
-            Finish::Delete
+            finish,
+            Finish::Delete(Plan {
+                lands: 0,
+                unseen: 0,
+                undone: 7,
+                conflicts: 0
+            })
+        );
+        assert_eq!(finish.label("main"), "Delete branch");
+        assert_eq!(
+            finish.description("main"),
+            "Delete the branch; nothing goes into main"
         );
         draft.reject(&leaves, &none, &all);
         assert_eq!(looked(&draft), 1);
@@ -1048,9 +1073,10 @@ mod tests {
                 conflicts: 2
             })
         );
+        assert_eq!(finish.label("main"), "Merge 3 changes");
         assert_eq!(
-            finish.label("main"),
-            "Merge 3 · undo 1 rejected · keep main's version of 2 conflicts"
+            finish.description("main"),
+            "Merge 3 changes into main, undo 1 rejected, and keep main's version of 2 conflicts"
         );
         // Rejecting one property of the conflicting node rejects it whole.
         draft.reject(&leaves, &conflicted, &[leaf(&leaves, 0, Some("title"))]);
@@ -1073,14 +1099,37 @@ mod tests {
                 undone,
                 conflicts,
             })
-            .label("main")
         };
+        assert_eq!(plan(1_696, 0, 10).label("main"), "Merge 1,696 changes");
         assert_eq!(
-            plan(1_696, 0, 10),
-            "Merge 1,696 · keep main's version of 10 conflicts"
+            plan(1_696, 0, 10).description("main"),
+            "Merge 1,696 changes into main and keep main's version of 10 conflicts"
         );
-        assert_eq!(plan(924, 13_567, 0), "Merge 924 · undo 13,567 rejected");
-        assert_eq!(plan(30_259, 0, 0), "Merge into main · 30,259 changes");
+        assert_eq!(
+            plan(924, 13_567, 0).description("main"),
+            "Merge 924 changes into main and undo 13,567 rejected"
+        );
+        assert_eq!(plan(30_259, 0, 0).label("main"), "Merge 30,259 changes");
+    }
+
+    /// The label names the act and what goes in, and nothing else: one change is singular,
+    /// and a branch whose changes cancel out merges only its history.
+    #[test]
+    fn a_label_names_only_what_goes_in() {
+        let merge = |lands, undone| {
+            Finish::Merge(Plan {
+                lands,
+                unseen: 0,
+                undone,
+                conflicts: 0,
+            })
+        };
+        assert_eq!(merge(1, 3).label("main"), "Merge 1 change");
+        assert_eq!(merge(0, 0).label("main"), "Merge into main");
+        assert_eq!(
+            merge(0, 0).description("main"),
+            "Merge into main; it changes nothing"
+        );
     }
 
     #[test]

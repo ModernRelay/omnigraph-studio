@@ -24,7 +24,7 @@ pub mod window_buttons;
 
 pub use changes::{
     ChangeKind, PropertyRow, RelationshipLine, TextFolds, change_counts, changed_value,
-    property_body, property_row,
+    property_body, property_row, property_row_led,
 };
 pub use ds::cell_text::{CellText, cell_text, shown_part};
 pub use grid_places::{GridPlace, columns_in_view, grid_places, scrolled_within};
