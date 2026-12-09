@@ -1836,7 +1836,7 @@ impl CommandPalette {
                         .into(),
                 ));
                 rows.push(
-                    ds::command_field("local-prompt", crate::first_run::PROMPT.to_owned(), cx)
+                    ds::prompt_field("local-prompt", crate::first_run::PROMPT, cx)
                         .into_any_element(),
                 );
             }

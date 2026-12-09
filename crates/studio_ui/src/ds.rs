@@ -1899,6 +1899,25 @@ pub fn command_field(id: impl Into<ElementId>, command: impl Into<SharedString>,
     )
 }
 
+/// A prompt to paste into an agent, with Copy: a [`command_field`] for prose, its text shown in
+/// full, wrapped, since a prompt cut short is not one the person can read before pasting.
+pub fn prompt_field(id: impl Into<ElementId>, prompt: impl Into<SharedString>, cx: &App) -> Div {
+    let prompt = prompt.into();
+    let copied = prompt.clone();
+    field_row(
+        field_frame(false, cx)
+            .h_auto()
+            .py(px(space::SM))
+            .child(div().flex_1().min_w_0().child(text::body(prompt))),
+        [button(id, "Copy")
+            .style(ButtonStyle::Outlined)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.to_string()))
+            })],
+    )
+    .items_start()
+}
+
 /// A field's editor, filling what its [`field_frame`] leaves.
 pub fn field_input(editor: impl IntoElement) -> Div {
     div().flex_1().min_w_0().child(editor)
