@@ -1723,17 +1723,15 @@ impl TypeTable {
             .drawn_relationships()
             .into_iter()
             .map(|group| {
-                let key = builder::relationship_key(&group);
-                let missing = near
+                // The rows the lines show; which of them still need a read is the reads' own
+                // test (`Relations::pending`).
+                let ids: Vec<String> = near
                     .iter()
                     .filter_map(|&ix| self.rows.get(ix))
-                    .map(|row| (row.id.clone(), key.clone()))
-                    .filter(|asked| !self.relations.asked.contains(asked))
-                    .map(|(id, _)| id)
+                    .map(|row| row.id.clone())
                     .collect();
-                (group, missing)
+                (group, ids)
             })
-            .filter(|(_, missing): &(RelationshipGroup, Vec<String>)| !missing.is_empty())
             .collect();
         for (group, ids) in groups {
             self.read_relations_of(&group, &ids, cx);

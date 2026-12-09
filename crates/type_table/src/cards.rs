@@ -1906,16 +1906,15 @@ impl TypeCards {
             return;
         }
         let near = self.laid_out();
+        // The cards' rows; which of them still need a read is the reads' own test
+        // (`Relations::pending`).
+        let ids: Vec<String> = near
+            .iter()
+            .map(|&row| &self.rows[row])
+            .filter(|row| !self.is_removed(&row.id))
+            .map(|row| row.id.clone())
+            .collect();
         for group in groups {
-            let key = builder::relationship_key(&group);
-            let ids: Vec<String> = near
-                .iter()
-                .map(|&row| &self.rows[row])
-                .filter(|row| !self.is_removed(&row.id))
-                .map(|row| (row.id.clone(), key.clone()))
-                .filter(|asked| !self.relations.asked.contains(asked))
-                .map(|(id, _)| id)
-                .collect();
             self.read_relations_of(&group, &ids, cx);
         }
     }
@@ -3436,7 +3435,14 @@ impl TypeCards {
                     let related = matches!(shown, FieldShown::Related).then(|| {
                         related_shown(self.relations.get(&row.id, &field.name), value_width)
                     });
-                    self.render_field(&field.title, shown, related, label_width, cx)
+                    self.render_field(
+                        &field.title,
+                        shown,
+                        related,
+                        label_width,
+                        (ix, &field.name),
+                        cx,
+                    )
                 })
                 .collect()
         };
@@ -3513,6 +3519,7 @@ impl TypeCards {
         shown: &FieldShown,
         related: Option<RelatedShown>,
         label_width: f32,
+        (card, key): (usize, &str),
         cx: &App,
     ) -> AnyElement {
         let dash = || {
@@ -3529,6 +3536,11 @@ impl TypeCards {
                 RelatedShown::None => dash(),
                 // The tags fill the rest of the line and centre themselves in its height.
                 RelatedShown::Chips(chips, more) => div()
+                    // For the tests: where card `card`'s neighbours through `key` are drawn.
+                    .debug_selector({
+                        let key = key.to_owned();
+                        move || format!("card-{card}-{key}")
+                    })
                     .flex_1()
                     .min_w_0()
                     .h_full()

@@ -185,6 +185,17 @@ impl Relations {
         self.cells.contains(row, key)
     }
 
+    /// Of rows `ids`, those whose relationship `key` is neither read at this commit nor being
+    /// read: what a read of it asks for. One test for every host (Codex review of #174).
+    pub(crate) fn pending(&self, key: &str, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter(|id| {
+                !self.contains(id, key) && !self.asked.contains(&((*id).clone(), key.to_owned()))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The id of a read about to go out.
     pub(crate) fn next_task(&mut self) -> u64 {
         self.next_task += 1;
@@ -247,7 +258,12 @@ pub(crate) trait RelationHost: Sized + 'static {
         ids: &[String],
         cx: &mut Context<Self>,
     ) {
-        for chunk in ids.chunks(RELATION_READ_CHUNK) {
+        // Chunked from the rows still to read, so a read is a hundred of them, not a hundred
+        // rows of which some were read.
+        let pending = self
+            .relations()
+            .pending(&builder::relationship_key(group), ids);
+        for chunk in pending.chunks(RELATION_READ_CHUNK) {
             self.load_relation_groups(vec![group.clone()], chunk.to_vec(), cx);
         }
     }
@@ -274,17 +290,7 @@ pub(crate) trait RelationHost: Sized + 'static {
         for group in groups {
             let key = builder::relationship_key(&group);
             // Rows whose relationship was read at this commit, or is being read, need no read.
-            let ids: Vec<String> = ids
-                .iter()
-                .filter(|id| {
-                    !self.relations().contains(id, &key)
-                        && !self
-                            .relations()
-                            .asked
-                            .contains(&((*id).clone(), key.clone()))
-                })
-                .cloned()
-                .collect();
+            let ids = self.relations().pending(&key, &ids);
             if ids.is_empty() {
                 continue;
             }

@@ -5558,3 +5558,35 @@ async fn g_opens_the_canvas_through_the_workspace(cx: &mut TestAppContext) {
         "the Cards tab is kept"
     );
 }
+
+/// Codex review of #174: a relationship field draws its neighbours as tags on the card, and a
+/// card with none draws a dash and no tags; what `a_card_shows_a_relationships_neighbours`
+/// works out is what the frame draws.
+#[gpui::test]
+async fn a_relationship_fields_tags_are_drawn(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _, _) = session_served(FILED, filed_answering(12), cx);
+    let (cards, cx) = open_with(session, opening("Note"), Some(filed_format(false)), cx);
+    let counts: Vec<usize> = cards.read_with(cx, |cards, _| {
+        (0..4)
+            .map(|row| {
+                match related_shown(cards.relations.get(&cards.rows[row].id, FILED_UNDER), 300.) {
+                    RelatedShown::Chips(chips, _) => chips.len(),
+                    _ => 0,
+                }
+            })
+            .collect()
+    });
+    for (row, chips) in counts.into_iter().enumerate() {
+        let drawn = cx.debug_bounds(Box::leak(
+            format!("card-{row}-{FILED_UNDER}").into_boxed_str(),
+        ));
+        match chips {
+            0 => assert!(drawn.is_none(), "card {row} has no neighbour: no tags"),
+            _ => {
+                let bounds = drawn.unwrap_or_else(|| panic!("card {row}'s tags are drawn"));
+                assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+            }
+        }
+    }
+}
