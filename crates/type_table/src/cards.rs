@@ -717,9 +717,11 @@ impl TypeCards {
     }
 
     /// The next page's query, and for listed rows how far into the list it reads; the list
-    /// moves on only once the page is read, so a page that failed is asked again.
-    fn page_query(&self, size: u32) -> Option<(BuiltQuery, Option<usize>)> {
-        let schema = self.schema.clone()?;
+    /// moves on only once the page is read, so a page that failed is asked again. Why the
+    /// query cannot be made, in the builder's words, when it cannot (a filter it refuses).
+    fn page_query(&self, size: u32) -> Result<(BuiltQuery, Option<usize>), String> {
+        let missing = || format!("The schema has no node type {} to read.", self.type_name);
+        let schema = self.schema.clone().ok_or_else(missing)?;
         let without: Vec<String> = self.absent.keys().cloned().collect();
         match &self.ids {
             Some(ids) => {
@@ -730,7 +732,8 @@ impl TypeCards {
                     builder::nodes_by_ids(&schema, &self.type_name, listed)
                 } else {
                     let properties: Vec<String> = schema
-                        .node(&self.type_name)?
+                        .node(&self.type_name)
+                        .ok_or_else(missing)?
                         .properties
                         .iter()
                         .filter(|p| p.projectable() && !without.contains(&p.name))
@@ -738,7 +741,9 @@ impl TypeCards {
                         .collect();
                     builder::nodes_fields_by_id(&schema, &self.type_name, listed, &properties)
                 };
-                query.ok().map(|query| (query, Some(to)))
+                query
+                    .map(|query| (query, Some(to)))
+                    .map_err(|error| error.to_string())
             }
             None if without.is_empty() => builder::node_page(
                 &schema,
@@ -748,8 +753,8 @@ impl TypeCards {
                 &self.paging.start,
                 size,
             )
-            .ok()
-            .map(|query| (query, None)),
+            .map(|query| (query, None))
+            .map_err(|error| error.to_string()),
             None => builder::node_page_fields(
                 &schema,
                 &self.type_name,
@@ -759,8 +764,8 @@ impl TypeCards {
                 size,
                 &without,
             )
-            .ok()
-            .map(|query| (query, None)),
+            .map(|query| (query, None))
+            .map_err(|error| error.to_string()),
         }
     }
 
@@ -768,12 +773,19 @@ impl TypeCards {
     fn read_page(&mut self, snapshot: Option<String>, first: bool, cx: &mut Context<Self>) {
         let base = self.page_size(cx);
         let size = self.paging.next_page_size(base);
-        let Some((query, listed_to)) = self.page_query(size) else {
-            self.first_page = Loadable::Failed(format!(
-                "The schema has no node type {} to read.",
-                self.type_name
-            ));
-            return;
+        let (query, listed_to) = match self.page_query(size) {
+            Ok(query) => query,
+            // Said where a read that failed is: the first page's state, or the next page's,
+            // with Retry.
+            Err(error) => {
+                if first {
+                    self.first_page = Loadable::Failed(error);
+                } else {
+                    self.more_error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
         };
         let generation = self.generation;
         let read = self.read_shown(&query, snapshot, cx);
@@ -1847,6 +1859,29 @@ impl TypeCards {
         self.cover_queue = wanted.into_iter().collect();
         self.read_queued(cx);
         self.read_relationship_fields(cx);
+    }
+
+    /// Why a relationship field of the cards laid out could not be read, for the status bar:
+    /// the first such field and its error. `None` while every one shown was read or waits.
+    fn relations_failed(&self) -> Option<String> {
+        let fields: Vec<&CardField> = self
+            .fields
+            .iter()
+            .filter(|field| field.relationship().is_some())
+            .collect();
+        if fields.is_empty() {
+            return None;
+        }
+        self.laid_out().into_iter().find_map(|row| {
+            let id = &self.rows[row].id;
+            fields.iter().find_map(|field| {
+                let error = self.relations.get(id, &field.name)?.count.as_ref().err()?;
+                Some(format!(
+                    "{} could not be read, so its cards show ?: {error}",
+                    field.title
+                ))
+            })
+        })
     }
 
     /// Whether the format shows a relationship as a field.
@@ -4217,6 +4252,18 @@ impl Item for TypeCards {
                         &Retry,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
+                    .into_any_element(),
+            );
+        }
+        // A relationship field whose counts could not be read shows "?" on its cards, which
+        // carry no tooltip of their own: the reason is here, with Refresh, which reads them again.
+        if let Some(why) = self.relations_failed() {
+            start.push(
+                studio_ui::ds::row_button("cards-relations-failed", "Relationships not read")
+                    .style(ButtonStyle::Subtle)
+                    .start_icon(Icon::new(IconName::Warning))
+                    .tip(studio_ui::ds::tooltip_for_action(why, &Refresh))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
                     .into_any_element(),
             );
         }

@@ -5410,3 +5410,93 @@ async fn a_taller_window_at_the_end_draws_the_cards_it_shows(cx: &mut TestAppCon
     let top = cards.read_with(cx, |cards, _| cards.shown_range().start);
     assert!(card_bounds(top, cx).is_some(), "card {top} is drawn");
 }
+
+/// Codex review of #173: a filter the query builder refuses is said in its own words where the
+/// read would have failed, not as a type the schema lacks.
+#[gpui::test]
+async fn a_filter_the_builder_refuses_says_why(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _, served) = session_served(NOTES, notes_under(12), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
+    let before = served.sent("studio_page").len();
+    cards.update(cx, |cards, cx| {
+        cards.filters = vec![Filter {
+            property: String::new(),
+            op: FilterOp::Expr,
+            value: json!(""),
+        }];
+        cards.read_again(cx);
+    });
+    settle(cx);
+    cards.read_with(cx, |cards, _| match &cards.first_page {
+        Loadable::Failed(why) => {
+            assert_eq!(why, "Enter a condition", "the builder's words");
+        }
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(served.sent("studio_page").len(), before, "nothing was sent");
+}
+
+/// Codex review of #174: a relationship field whose counts could not be read shows "?" on its
+/// cards and says why in the status bar, with Refresh; the field itself stays passive.
+#[gpui::test]
+async fn a_relationship_that_could_not_be_read_says_why(cx: &mut TestAppContext) {
+    init(cx);
+    let notes = filed_answering(12);
+    let answer = move |request: &Value| match request["name"].as_str() {
+        Some("studio_page_degrees") => json!({ "refuse": "the server was busy" }),
+        _ => notes(request),
+    };
+    let (session, _, _) = session_served(FILED, answer, cx);
+    let (cards, cx) = open_with(session, opening("Note"), Some(filed_format(false)), cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(
+            related_shown(cards.relations.get("n001", FILED_UNDER), 300.),
+            RelatedShown::Failed,
+            "the card shows ?"
+        );
+        let why = cards.relations_failed().expect("the status bar says why");
+        assert!(why.starts_with("filedUnder → could not be read"), "{why}");
+        assert!(why.contains("busy"), "{why}");
+    });
+}
+
+/// Codex review of #174: a relationship field shown while the cards are scrolled away from the
+/// cursor reads the cards the new layout lays out, from the frame that lays them out, and not
+/// the cards the old one did around the old span.
+#[gpui::test]
+async fn a_relationship_field_shown_reads_the_cards_in_view(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _, served) = session_served(FILED, filed_answering(600), cx);
+    let format = CardFormat {
+        fields: Some(Vec::new()),
+        cover: CardCover::None,
+        ..fixed()
+    };
+    let (cards, cx) = open_with(session, opening("Note"), Some(format), cx);
+    cards.update(cx, |cards, cx| {
+        let middle = cards.masonry.height() / 2.;
+        cards.scroll.set_offset(point(px(0.), px(-middle)));
+        cx.notify();
+    });
+    settle(cx);
+    cards.update(cx, |cards, cx| cards.show_field(FILED_UNDER, cx));
+    settle(cx);
+    let laid_out = cards.read_with(cx, |cards, _| cards.laid_out_range());
+    assert!(
+        laid_out.start > 50,
+        "scrolled away from the cursor: {laid_out:?}"
+    );
+    let asked: Vec<usize> = rows_asked(&served, "studio_page_degrees")
+        .concat()
+        .iter()
+        .map(|id| id.trim_start_matches('n').parse().unwrap())
+        .collect();
+    assert!(!asked.is_empty());
+    for row in &asked {
+        assert!(
+            laid_out.contains(row),
+            "row {row} read, {laid_out:?} laid out"
+        );
+    }
+}
