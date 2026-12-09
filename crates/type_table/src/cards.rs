@@ -2721,7 +2721,15 @@ impl TypeCards {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus_handle.clone();
-        studio_ui::ds::toolbar(cx)
+        // What the tab is, its view strip, type and counts, gives way in a tab too narrow for
+        // the whole toolbar, cut at its end, so the controls after it, and the chip that offers
+        // newer data, stay whole and inside the tab (Codex review of #175).
+        let what = h_flex()
+            .min_w_0()
+            .flex_shrink(1.)
+            .overflow_hidden()
+            .gap(px(space::CONTROLS))
+            .items_center()
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
             .child(studio_ui::kind_swatch(
                 &self.type_name,
@@ -2739,7 +2747,9 @@ impl TypeCards {
                     format!("Read only · {}", studio_ui::short_commit_id(commit)),
                     cx,
                 ))
-            })
+            });
+        studio_ui::ds::toolbar(cx)
+            .child(what)
             .when(self.newer, |bar| {
                 bar.child(
                     studio_ui::ds::button("cards-newer", "Newer data · Refresh")
@@ -2774,11 +2784,13 @@ impl TypeCards {
                     )
                     .child(self.render_sizes(cx))
                     .child(
-                        studio_ui::ds::icon_button("cards-refresh", IconName::RotateCw)
-                            .tip(studio_ui::ds::tooltip_for_action_in(
-                                "Refresh", &Refresh, &focus,
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                        div().debug_selector(|| "cards-refresh".into()).child(
+                            studio_ui::ds::icon_button("cards-refresh", IconName::RotateCw)
+                                .tip(studio_ui::ds::tooltip_for_action_in(
+                                    "Refresh", &Refresh, &focus,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                        ),
                     ),
             )
     }
@@ -2788,79 +2800,32 @@ impl TypeCards {
     /// first, down to its least; then the chips are their icons, what each is set to still
     /// showing, and their tooltips name them. Not before the tab is measured.
     fn compact_toolbar(&self) -> bool {
-        let width = self.width.get();
-        width > 0. && width < COMPACT_TOOLBAR_BELOW
+        crate::filter_bar::compact_toolbar(self.width.get(), COMPACT_TOOLBAR_BELOW)
     }
 
     /// A toolbar chip's tooltip: what the chip does, after its name while its label is left out.
     fn chip_tip(&self, name: &str, about: &str) -> String {
-        if self.compact_toolbar() {
-            format!("{name} · {about}")
-        } else {
-            about.to_owned()
-        }
+        crate::filter_bar::chip_tip(self.compact_toolbar(), name, about)
     }
 
     /// The Sort chip, with the table's menu: the properties the rows can be ordered by, then
     /// the direction. Off while the tab holds listed rows, which keep the order they were
     /// listed in.
-    fn render_sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let choices = crate::model::sort_choices(&self.all_columns);
-        let current = self.sort.clone();
-        let current_label = current
-            .as_ref()
-            .map(|sort| SharedString::from(crate::model::sort_label(&choices, sort)));
-        let sorted = current.is_some();
-        let listed = self.listed_note();
-        let cards = cx.entity().downgrade();
-        let open = self.sort_menu.is_deployed();
-        let menu = PopoverMenu::new("cards-sort-menu")
-            .anchor(gpui::Anchor::TopRight)
-            .with_handle(self.sort_menu.clone())
-            .trigger(
-                studio_ui::ds::chip_button(
-                    "cards-sort",
-                    IconName::ChevronUpDown,
-                    "Sort",
-                    current_label,
-                )
-                .label_hidden(self.compact_toolbar())
-                .disabled(choices.is_empty() || listed.is_some())
-                .when(!open, |button| {
-                    // Off, it says why rather than what it would do (constitution VI).
-                    let about = match &listed {
-                        Some(listed) => listed.clone(),
-                        None if choices.is_empty() => format!(
-                            "{} has no property its rows can be ordered by",
-                            self.type_name
-                        ),
-                        None => "Order the cards by a property".to_owned(),
-                    };
-                    button.tip(studio_ui::ds::tooltip(self.chip_tip("Sort", &about)))
-                }),
-            )
-            .menu(move |window, cx| {
-                let (cards, current, choices) = (cards.clone(), current.clone(), choices.clone());
-                let set: studio_ui::ds::SetSort = Rc::new(move |sort, cx| {
-                    let sort = sort.map(|(property, descending)| Sort {
-                        property,
-                        descending,
-                    });
-                    cards.update(cx, |cards, cx| cards.set_sort(sort, cx)).ok();
-                });
-                let current = current
-                    .as_ref()
-                    .map(|sort| (sort.property.clone(), sort.descending));
-                Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    studio_ui::ds::sort_menu(menu, &choices, current.clone(), set.clone())
-                }))
-            });
-        studio_ui::ds::control_chip("cards-sort-chip", menu).when(sorted, |chip| {
-            chip.on_clear(
-                "Stop ordering the cards: they follow their ids",
-                cx.listener(|this, _, _, cx| this.set_sort(None, cx)),
-            )
-        })
+    fn render_sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        crate::filter_bar::sort_chip(
+            self,
+            crate::filter_bar::SortChip {
+                prefix: "cards-",
+                handle: self.sort_menu.clone(),
+                current: self.sort.clone(),
+                compact: self.compact_toolbar(),
+                off: self.listed_note(),
+                about: "Order the cards by a property",
+                clear: "Stop ordering the cards: they follow their ids",
+            },
+            |cards, sort, cx| cards.set_sort(sort, cx),
+            cx,
+        )
     }
 
     /// The Filters chip, as the table's: a click opens a filter to write, it says how many

@@ -66,6 +66,113 @@ pub(crate) struct FilterBar {
     _editor_events: Subscription,
 }
 
+/// Whether a toolbar `width` wide (0 until measured) leaves its chips' labels out: under
+/// `below`, where each host's toolbar with every label would not fit (the table's and a Cards
+/// tab's differ in what they hold). The sentence field gives way first; then the chips are their
+/// icons, what each is set to still showing, and their tooltips name them.
+pub(crate) fn compact_toolbar(width: f32, below: f32) -> bool {
+    width > 0. && width < below
+}
+
+/// A toolbar chip's tooltip: what the chip does, after its name while its label is left out.
+pub(crate) fn chip_tip(compact: bool, name: &str, about: &str) -> String {
+    if compact {
+        format!("{name} · {about}")
+    } else {
+        about.to_owned()
+    }
+}
+
+/// What a host's Sort chip says (spec 004, spec 048), beside the order it holds: its element
+/// ids' prefix, its menu's handle, whether its label is left out, why it is off when it is, what
+/// it does, and what its × says.
+pub(crate) struct SortChip {
+    pub(crate) prefix: &'static str,
+    pub(crate) handle: PopoverMenuHandle<ContextMenu>,
+    pub(crate) current: Option<gq_language::Sort>,
+    pub(crate) compact: bool,
+    pub(crate) off: Option<String>,
+    pub(crate) about: &'static str,
+    pub(crate) clear: &'static str,
+}
+
+/// A host's Sort chip: the properties its rows can be ordered by (`model::sort_choices`), then
+/// the direction, in `studio_ui::ds::sort_menu`; the chip says the order and its × takes it
+/// off. One chip for the table and a Cards tab, each passing its words and its setter.
+pub(crate) fn sort_chip<H: FilterHost>(
+    host: &H,
+    chip: SortChip,
+    set: fn(&mut H, Option<gq_language::Sort>, &mut Context<H>),
+    cx: &mut Context<H>,
+) -> impl IntoElement + use<H> {
+    let choices = crate::model::sort_choices(host.all_columns());
+    let SortChip {
+        prefix,
+        handle,
+        current,
+        compact,
+        off,
+        about,
+        clear,
+    } = chip;
+    let current_label = current
+        .as_ref()
+        .map(|sort| SharedString::from(crate::model::sort_label(&choices, sort)));
+    let sorted = current.is_some();
+    let entity = cx.entity().downgrade();
+    let open = handle.is_deployed();
+    let type_name = host.type_name().to_owned();
+    let menu = PopoverMenu::new(SharedString::from(format!("{prefix}sort-menu")))
+        .anchor(gpui::Anchor::TopRight)
+        .with_handle(handle)
+        .trigger(
+            studio_ui::ds::chip_button(
+                SharedString::from(format!("{prefix}sort")),
+                IconName::ChevronUpDown,
+                "Sort",
+                current_label,
+            )
+            .label_hidden(compact)
+            .disabled(choices.is_empty() || off.is_some())
+            .when(!open, |button| {
+                // Off, it says why rather than what it would do (constitution VI).
+                let about = match off {
+                    Some(off) => off,
+                    None if choices.is_empty() => {
+                        format!("{type_name} has no property its rows can be ordered by")
+                    }
+                    None => about.to_owned(),
+                };
+                button.tip(studio_ui::ds::tooltip(chip_tip(compact, "Sort", &about)))
+            }),
+        )
+        .menu(move |window, cx| {
+            let (entity, current, choices) = (entity.clone(), current.clone(), choices.clone());
+            let set: studio_ui::ds::SetSort = Rc::new(move |sort, cx| {
+                let sort = sort.map(|(property, descending)| gq_language::Sort {
+                    property,
+                    descending,
+                });
+                entity.update(cx, |host, cx| set(host, sort, cx)).ok();
+            });
+            let current = current
+                .as_ref()
+                .map(|sort| (sort.property.clone(), sort.descending));
+            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                studio_ui::ds::sort_menu(menu, &choices, current.clone(), set.clone())
+            }))
+        });
+    studio_ui::ds::control_chip(SharedString::from(format!("{prefix}sort-chip")), menu).when(
+        sorted,
+        |chip| {
+            chip.on_clear(
+                clear,
+                cx.listener(move |host, _, _, cx| set(host, None, cx)),
+            )
+        },
+    )
+}
+
 /// Keeps in `made` only the filters that still stand in `filters`, each as often as it stands
 /// there: what an answer made and the person since removed or changed is no answer's.
 pub(crate) fn keep_standing(made: &mut Vec<Filter>, filters: &[Filter]) {

@@ -5590,3 +5590,35 @@ async fn a_relationship_fields_tags_are_drawn(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// Codex review of #175: in a tab as narrow as one beside the inspector in a window of the
+/// default size, with "Newer data · Refresh" and a sort's label showing, the toolbar's last
+/// control is drawn inside the tab, not cut off.
+#[gpui::test]
+async fn a_narrow_toolbar_draws_its_last_control_inside_the_tab(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, writer, _) = session_served(NOTES, notes_under(12), cx);
+    let (cards, cx) = open_fixed(session.clone(), opening("Note"), cx);
+    cards.update(cx, |cards, cx| {
+        cards.set_sort(
+            Some(Sort {
+                property: "title".into(),
+                descending: true,
+            }),
+            cx,
+        )
+    });
+    writer.commit("c2", vec![changed("node", "Note", "n001", None)]);
+    session.update(cx, |session, cx| session.check_heads(cx));
+    cx.simulate_resize(gpui::size(px(836.), px(900.)));
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert!(cards.newer, "Newer data · Refresh shows");
+        assert!(cards.compact_toolbar());
+    });
+    let refresh = cx.debug_bounds("cards-refresh").expect("Refresh is drawn");
+    assert!(
+        refresh.right() <= px(836.) && refresh.size.width > px(0.),
+        "cut off: {refresh:?}"
+    );
+}

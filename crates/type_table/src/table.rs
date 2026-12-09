@@ -3316,57 +3316,21 @@ impl TypeTable {
 
     /// The toolbar's Sort menu: the properties the rows can be ordered by, then the direction.
     /// A column header's menu orders by its column as well.
-    fn render_sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let choices = crate::model::sort_choices(&self.all_columns);
-        let current = self.sort.clone();
-        let current_label = current
-            .as_ref()
-            .map(|sort| SharedString::from(crate::model::sort_label(&choices, sort)));
-        let sorted = current.is_some();
-        let table = cx.entity().downgrade();
-        let open = self.toolbar_menus[3].is_deployed();
-        let menu = PopoverMenu::new("sort-menu")
-            .anchor(gpui::Anchor::TopRight)
-            .with_handle(self.toolbar_menus[3].clone())
-            .trigger(
-                studio_ui::ds::chip_button("sort", IconName::ChevronUpDown, "Sort", current_label)
-                    .label_hidden(self.compact_toolbar())
-                    .disabled(choices.is_empty())
-                    .when(!open, |button| {
-                        let about = if choices.is_empty() {
-                            format!(
-                                "{} has no property its rows can be ordered by",
-                                self.type_name
-                            )
-                        } else {
-                            "Order the rows by a property · a column's header orders by it too"
-                                .to_owned()
-                        };
-                        button.tip(studio_ui::ds::tooltip(self.chip_tip("Sort", &about)))
-                    }),
-            )
-            .menu(move |window, cx| {
-                let (table, current, choices) = (table.clone(), current.clone(), choices.clone());
-                let set: studio_ui::ds::SetSort = Rc::new(move |sort, cx| {
-                    let sort = sort.map(|(property, descending)| Sort {
-                        property,
-                        descending,
-                    });
-                    table.update(cx, |table, cx| table.set_sort(sort, cx)).ok();
-                });
-                let current = current
-                    .as_ref()
-                    .map(|sort| (sort.property.clone(), sort.descending));
-                Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    studio_ui::ds::sort_menu(menu, &choices, current.clone(), set.clone())
-                }))
-            });
-        studio_ui::ds::control_chip("sort-chip", menu).when(sorted, |chip| {
-            chip.on_clear(
-                "Stop ordering the rows: they follow their ids",
-                cx.listener(|this, _, _, cx| this.set_sort(None, cx)),
-            )
-        })
+    fn render_sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        crate::filter_bar::sort_chip(
+            self,
+            crate::filter_bar::SortChip {
+                prefix: "",
+                handle: self.toolbar_menus[3].clone(),
+                current: self.sort.clone(),
+                compact: self.compact_toolbar(),
+                off: None,
+                about: "Order the rows by a property · a column's header orders by it too",
+                clear: "Stop ordering the rows: they follow their ids",
+            },
+            |table, sort, cx| table.set_sort(sort, cx),
+            cx,
+        )
     }
 
     /// The toolbar's Views menu: this type's saved views, then save and delete.
@@ -8200,17 +8164,12 @@ impl TypeTable {
     /// first, down to [`crate::words_field::WORDS_FIELD_MIN`]; then the chips are their icons, what each is set to
     /// still showing, and their tooltips name them.
     fn compact_toolbar(&self) -> bool {
-        let width = self.toolbar_width.get();
-        width > 0. && width < COMPACT_TOOLBAR_BELOW
+        crate::filter_bar::compact_toolbar(self.toolbar_width.get(), COMPACT_TOOLBAR_BELOW)
     }
 
     /// A toolbar chip's tooltip: what the chip does, after its name while its label is left out.
     fn chip_tip(&self, name: &str, about: &str) -> String {
-        if self.compact_toolbar() {
-            format!("{name} · {about}")
-        } else {
-            about.to_owned()
-        }
+        crate::filter_bar::chip_tip(self.compact_toolbar(), name, about)
     }
 
     /// Reads the toolbar's width as it is laid out; a new one draws the table again once this
