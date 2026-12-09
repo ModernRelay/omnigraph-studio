@@ -456,8 +456,10 @@ pub struct TypeCards {
     diff_pending: bool,
     /// A draw owed for covers that landed, [`LANDING_DELAY`] after the first of them.
     _landing: Option<Task<()>>,
-    /// The grid's width as last laid out; 0 until it is.
+    /// The grid's width and height as last laid out; 0 until it is. A change of either draws
+    /// the cards again, so a frame never lays out the cards of the size before.
     width: Rc<Cell<f32>>,
+    height: Rc<Cell<f32>>,
     diff: Option<Arc<BranchDiff>>,
     /// The merge base the branch's diff is read from: a removed row's file is read there.
     diff_base: Option<String>,
@@ -609,6 +611,7 @@ impl TypeCards {
             diff_pending: false,
             _landing: None,
             width: Rc::new(Cell::new(0.)),
+            height: Rc::new(Cell::new(0.)),
             diff: None,
             diff_base: None,
             diff_at: None,
@@ -1691,13 +1694,11 @@ impl TypeCards {
             .meeting((self.span.start - screen / 2.)..(self.span.end + screen / 2.))
     }
 
-    /// The height of the view, as last drawn.
+    /// The height of the view, as last measured.
     fn screen_height(&self) -> f32 {
-        let height = f32::from(self.scroll.bounds().size.height);
-        if height > 0. {
-            height
-        } else {
-            studio_ui::ds::size::WINDOW_HEIGHT
+        match self.height.get() {
+            measured if measured > 0. => measured,
+            _ => studio_ui::ds::size::WINDOW_HEIGHT,
         }
     }
 
@@ -2257,6 +2258,20 @@ impl TypeCards {
         }
     }
 
+    /// Puts the cursor on the card the pointer chose, where it is: a card partly out of view
+    /// is not scrolled in, which would move the cards under the pointer between the clicks of a
+    /// double click (Codex review of #171). A key's move shows the card ([`Self::set_cursor`]).
+    fn point_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.is_shown(ix) {
+            return;
+        }
+        self.scroll_owed = false;
+        if self.cursor != Some(ix) {
+            self.cursor = Some(ix);
+            cx.notify();
+        }
+    }
+
     fn move_to_start(&mut self, cx: &mut Context<Self>) {
         if let Some(first) = self.masonry.first() {
             self.set_cursor(first, cx);
@@ -2351,10 +2366,10 @@ impl TypeCards {
         let modifiers = event.modifiers();
         if modifiers.secondary(cx) || modifiers.shift {
             self.pick(ix, modifiers.shift, cx);
-            self.set_cursor(ix, cx);
+            self.point_at(ix, cx);
             return;
         }
-        self.set_cursor(ix, cx);
+        self.point_at(ix, cx);
         if event.click_count() >= 2 {
             self.open_page(window, cx);
         }
@@ -3104,13 +3119,14 @@ impl TypeCards {
             )
             .into_any_element();
         }
-        let width = self.width.clone();
+        let (width, tall) = (self.width.clone(), self.height.clone());
         let cards = cx.entity_id();
         let measure = gpui::canvas(
             move |bounds, _, cx| {
-                let now = f32::from(bounds.size.width);
-                if (width.get() - now).abs() > 0.5 {
-                    width.set(now);
+                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                if (width.get() - w).abs() > 0.5 || (tall.get() - h).abs() > 0.5 {
+                    width.set(w);
+                    tall.set(h);
                     cx.defer(move |cx| cx.notify(cards));
                 }
             },
@@ -3119,8 +3135,7 @@ impl TypeCards {
         .absolute()
         .top_0()
         .left_0()
-        .w_full()
-        .h(px(0.));
+        .size_full();
         let inset = space::EDGE;
         // The card the tab opened at, once the cards are measured and the view has a height.
         if self.scroll_owed
@@ -3130,13 +3145,9 @@ impl TypeCards {
             self.scroll_owed = false;
             self.scroll_to_card(cursor);
         }
-        let screen = {
-            let height = f32::from(self.scroll.bounds().size.height);
-            if height > 0. {
-                height
-            } else {
-                f32::from(window.viewport_size().height)
-            }
+        let screen = match self.height.get() {
+            measured if measured > 0. => measured,
+            _ => f32::from(window.viewport_size().height),
         };
         // Under the columns, while rows wait to be measured or the tab stopped measuring them:
         // a band where the next cards go, never a card's placeholder.
@@ -4267,14 +4278,17 @@ impl Render for TypeCards {
         }
         let mut context = KeyContext::new_with_defaults(cx.platform_info().os);
         context.add("Cards");
-        // The gallery's context too (spec 035), so the bindings a person wrote for it still act.
-        context.add("Gallery");
         // Keys typed into the filter's value field or the sentence field are text, not the
         // cards'; a draft with no field takes ↵ and Esc all the same, and the keys that act on
         // cards wait for one of them. The bar says which
         // (`FilterHost::filter_draft_takes_keys`), as for the table.
         if self.filter_draft_takes_keys(window, cx) || self.words_field_focused(window, cx) {
             context.add("editing");
+        } else {
+            // The gallery's context too (spec 035), so the bindings a person wrote for it still
+            // act on the cards. Only on them: the gallery had no field, so a binding written
+            // for it (`x` in `Gallery`) never meant a letter typed in one.
+            context.add("Gallery");
         }
         let filter_bar = self.render_filter_bar(window, cx);
         let grid = self.grid.clone();

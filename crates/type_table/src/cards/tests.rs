@@ -5287,3 +5287,126 @@ async fn a_format_change_keeps_the_card_in_view_and_not_the_cursor(cx: &mut Test
         );
     });
 }
+
+/// Codex review of #168: a binding a person wrote for the gallery (in the `Gallery` context)
+/// acts on the cards, and not while they write in a field, where its letter is text.
+#[gpui::test]
+async fn a_keymap_written_for_the_gallery_acts_on_the_cards_and_not_in_a_field(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    cx.update(|cx| cx.bind_keys([KeyBinding::new("q", TogglePick, Some("Gallery"))]));
+    let (session, _, _) = session_served(NOTES, notes_under(12), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
+    cx.simulate_keystrokes("q");
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.picks.len(), 1, "the person's binding picks a card");
+    });
+    cx.simulate_keystrokes("cmd-f");
+    cx.run_until_parked();
+    cards.update_in(cx, |cards, window, cx| {
+        cards.set_draft_property("title".into(), window, cx);
+        cards.set_draft_op(FilterOp::Contains, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("q");
+    cx.simulate_keystrokes("q");
+    cx.run_until_parked();
+    cards.read_with(cx, |cards, cx| {
+        assert_eq!(cards.picks.len(), 1, "nothing picked from the field");
+        assert_eq!(
+            cards.bar().editor.read(cx).text(cx),
+            "qq",
+            "the letters are text"
+        );
+    });
+}
+
+/// Codex review of #171: the first click of a double click on a card the view cuts off does not
+/// scroll it in, so the second click opens the same card's page, not the one moved under the
+/// pointer. The arrows still show the cursor's card whole.
+#[gpui::test]
+async fn a_double_click_on_a_card_at_the_edge_opens_that_card(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _) = session_with_files(NOTES, notes_answering(200), None, cx);
+    let opened: Rc<RefCell<Vec<String>>> = Rc::default();
+    cx.update(|cx| {
+        let log = opened.clone();
+        cx.on_action(move |open: &OpenNodePage, _| log.borrow_mut().push(open.id.clone()));
+    });
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
+    // The view cut off at the foot of a card: 30 px of it shown.
+    let (row, offset) = cards.update(cx, |cards, cx| {
+        let screen = cards.screen_height();
+        // The first card of a line well below the first screen.
+        let row = (0..cards.masonry.placed())
+            .find(|&row| cards.masonry.place_of(row).unwrap().top > 2. * screen)
+            .expect("a card below");
+        let place = *cards.masonry.place_of(row).unwrap();
+        let to = place.top + space::EDGE + 30. - screen;
+        cards.scroll.set_offset(point(px(0.), px(-to)));
+        cx.notify();
+        (row, to)
+    });
+    settle(cx);
+    let bounds = card_bounds(row, cx).expect("drawn");
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let position = gpui::point(
+        bounds.center().x,
+        (bounds.top() + viewport.height.min(bounds.bottom())) / 2.,
+    );
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count,
+        });
+        cx.run_until_parked();
+        let now = cards.read_with(cx, |cards, _| -f32::from(cards.scroll.offset().y));
+        assert_eq!(now, offset, "click {click_count} scrolled the cards");
+    }
+    let id = format!("n{row:03}");
+    assert_eq!(*opened.borrow(), [id], "the card clicked");
+    cards.read_with(cx, |cards, _| assert_eq!(cards.cursor, Some(row)));
+    // A key shows it whole.
+    cx.simulate_keystrokes("right left");
+    let now = cards.read_with(cx, |cards, _| -f32::from(cards.scroll.offset().y));
+    assert!(now > offset, "the key scrolled the card into view");
+}
+
+/// Codex review of #171: a window made taller while the cards are scrolled to their end draws
+/// the cards the taller view shows, in the frame of the resize: the cards a frame lays out are
+/// chosen from the height it is drawn at, not the one before.
+#[gpui::test]
+async fn a_taller_window_at_the_end_draws_the_cards_it_shows(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _) = session_with_files(NOTES, notes_answering(150), None, cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
+    scroll_to_end(&cards, cx);
+    let (first_before, height) = cards.read_with(cx, |cards, _| {
+        (cards.laid_out_range().start, cards.screen_height())
+    });
+    let size = cx.update(|window, _| window.viewport_size());
+    cx.simulate_resize(gpui::size(size.width, size.height * 2.));
+    cx.run_until_parked();
+    cards.read_with(cx, |cards, _| {
+        assert!(cards.screen_height() > height, "measured taller");
+        assert_eq!(cards.laid_out_range().end, 150, "still at the end");
+        assert!(
+            cards.laid_out_range().start < first_before,
+            "more cards above, as tall as the view: {:?}",
+            cards.laid_out_range()
+        );
+    });
+    // The card at the top of the taller view is drawn.
+    let top = cards.read_with(cx, |cards, _| cards.shown_range().start);
+    assert!(card_bounds(top, cx).is_some(), "card {top} is drawn");
+}
