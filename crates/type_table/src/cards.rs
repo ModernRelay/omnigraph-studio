@@ -358,6 +358,10 @@ pub struct TypeCards {
     diff: Option<Arc<BranchDiff>>,
     /// The merge base the branch's diff is read from: a removed row's file is read there.
     diff_base: Option<String>,
+    /// The commit the diff describes: the pin, once the first page set it (constitution II).
+    diff_at: Option<String>,
+    /// Why the branch's diff could not be read: the toolbar says the cards are not marked.
+    diff_error: Option<String>,
     _diff: Option<Task<()>>,
     newer: bool,
     scope: Option<ReadScope>,
@@ -491,6 +495,8 @@ impl TypeCards {
             width: Rc::new(Cell::new(0.)),
             diff: None,
             diff_base: None,
+            diff_at: None,
+            diff_error: None,
             _diff: None,
             newer: false,
             scope,
@@ -558,6 +564,8 @@ impl TypeCards {
         self.newer = false;
         self.diff = None;
         self.diff_base = None;
+        self.diff_at = None;
+        self.diff_error = None;
         self.diff_pending = false;
         self.span_read = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
@@ -750,6 +758,11 @@ impl TypeCards {
             self.first_page = Loadable::Loaded(());
             self.compare_head(cx);
             self.read_count(cx);
+            // A diff read before the pin was known, for another commit, is read again at it.
+            if !self.diff_pending && self.diff.is_some() && !self.diff_matches_pin() {
+                self.diff = None;
+                self.read_diff(cx);
+            }
             self.put_removed_first();
             cx.emit(ItemEvent::UpdateTab);
         }
@@ -924,7 +937,11 @@ impl TypeCards {
     }
 
     /// What the branch changed in the type, against its target (spec 033), read as the table
-    /// reads it: on a branch other than the target, following it.
+    /// reads it: on a branch other than the target, following it, at the commit the cards show
+    /// (the pin, or the snapshot the first page is asked at). A diff that lands for another
+    /// commit than the first page's (the page was read at the head, which moved meanwhile) is
+    /// read again at the pin, and nothing is placed until it is ([`Self::diff_matches_pin`]).
+    /// One that cannot be read leaves the cards unmarked and the toolbar says so.
     fn read_diff(&mut self, cx: &mut Context<Self>) {
         self._diff = None;
         if self.branch == TARGET || self.at_commit.is_some() {
@@ -935,25 +952,35 @@ impl TypeCards {
             self.branch.clone(),
             self.type_name.clone(),
         );
+        let at = self
+            .paging
+            .pinned
+            .clone()
+            .or_else(|| self.first_snapshot.clone());
         let generation = self.generation;
         self.diff_pending = true;
+        self.diff_error = None;
         self._diff = Some(cx.spawn(async move |this, cx| {
-            let Some((base, folded)) =
-                crate::table::read_branch_diff_from(&session, &branch, cx).await
-            else {
-                // Unread, the cards are placed unmarked, as a table shows its rows unmarked.
-                this.update(cx, |this, cx| {
-                    if this.generation == generation {
-                        this.diff_pending = false;
-                        this.find_cursor_row();
-                        this.want_more(cx);
-                        this.read_covers(cx);
-                        cx.notify();
-                    }
-                })
-                .ok();
-                return;
+            let changes = crate::table::read_branch_diff_at(&session, &branch, at, cx).await;
+            let changes = match changes {
+                Ok(changes) => changes,
+                Err(error) => {
+                    // Unread, the cards are placed unmarked, and the toolbar says why.
+                    this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.diff_pending = false;
+                            this.diff_error = Some(error);
+                            this.find_cursor_row();
+                            this.want_more(cx);
+                            this.read_covers(cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                    return;
+                }
             };
+            let folded = changes.folded;
             let diff =
                 cx.background_executor()
                     .spawn(async move {
@@ -965,7 +992,12 @@ impl TypeCards {
                     return;
                 }
                 this.diff = Some(Arc::new(diff));
-                this.diff_base = Some(base);
+                this.diff_base = Some(changes.base);
+                this.diff_at = Some(changes.at);
+                if !this.diff_matches_pin() {
+                    this.read_diff(cx);
+                    return;
+                }
                 this.diff_pending = false;
                 this.put_removed_first();
                 this.count_listed();
@@ -976,6 +1008,15 @@ impl TypeCards {
             })
             .ok();
         }));
+    }
+
+    /// Whether the diff held describes the commit the cards show: true until the first page
+    /// has set the pin, which is what a diff is checked against.
+    fn diff_matches_pin(&self) -> bool {
+        match (&self.diff_at, &self.paging.pinned) {
+            (Some(at), Some(pin)) => at == pin,
+            _ => true,
+        }
     }
 
     /// Puts the rows the branch removed first, once the first page and the diff are both in:
@@ -2294,6 +2335,22 @@ impl TypeCards {
     }
 
     fn render_diff_counts(&self) -> Option<AnyElement> {
+        if let Some(error) = &self.diff_error {
+            return Some(
+                div()
+                    .id("cards-diff-counts")
+                    .tip(studio_ui::ds::tooltip_for_action(
+                        format!(
+                            "What {} changed against {TARGET} could not be read, so no card is \
+                             marked: {error}",
+                            self.branch
+                        ),
+                        &Refresh,
+                    ))
+                    .child(studio_ui::ds::text::muted("Changes not read").color(Color::Warning))
+                    .into_any_element(),
+            );
+        }
         let (added, changed, removed) = self.diff.as_ref()?.counts();
         if added + changed + removed == 0 {
             return None;

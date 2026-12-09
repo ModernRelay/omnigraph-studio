@@ -339,8 +339,10 @@ impl TypeTable {
         let branch = self.branch.clone();
         let session = self.session.clone();
         let (kind, type_name) = (self.entity_kind(), self.type_name.clone());
+        // At the commit the rows were read at (constitution II).
+        let at = self.paging.pinned.clone();
         self.diff_task = Some(cx.spawn(async move |this, cx| {
-            let folded = read_branch_diff(&session, &branch, cx).await;
+            let folded = read_branch_diff(&session, &branch, at, cx).await;
             let diff = cx
                 .background_executor()
                 .spawn(
@@ -455,34 +457,54 @@ impl TypeTable {
     }
 }
 
-/// The net changes from `branch`'s merge base with the target to its head, folded off the main
-/// thread, up to [`DIFF_CHANGE_CAP`]; `None` when they cannot be read, as a table shows its rows
-/// either way.
+/// What a branch changed against its target at one commit of it (spec 033): the merge base it
+/// was read from, which is where a removed row last was (a removed card's cover is read there,
+/// spec 048), the commit it describes, and the net changes, up to [`DIFF_CHANGE_CAP`].
+pub(crate) struct BranchChanges {
+    pub(crate) base: String,
+    pub(crate) at: String,
+    pub(crate) folded: graph_store::FoldedChanges,
+}
+
+/// [`read_branch_diff_at`], or `None` when it cannot be read, as a table shows its rows either
+/// way.
 async fn read_branch_diff(
     session: &Entity<GraphSession>,
     branch: &str,
+    at: Option<String>,
     cx: &mut gpui::AsyncApp,
 ) -> Option<graph_store::FoldedChanges> {
-    read_branch_diff_from(session, branch, cx)
+    read_branch_diff_at(session, branch, at, cx)
         .await
-        .map(|(_, folded)| folded)
+        .ok()
+        .map(|changes| changes.folded)
 }
 
-/// [`read_branch_diff`], with the merge base it read from: where a removed row last was (a
-/// removed card's cover is read there, spec 048).
-pub(crate) async fn read_branch_diff_from(
+/// The net changes from `branch`'s merge base with the target to `at`, the commit the view
+/// shows, folded off the main thread; to the branch's head when the view has no commit yet.
+/// A view pinned to a commit so marks what that commit changed, not what the branch has
+/// changed since (constitution II). The merge base is the branch's as it is now: the route
+/// names branches, not commits, so a branch that took its target in after `at` is diffed
+/// from that newer base. Why it could not be read, when it could not.
+pub(crate) async fn read_branch_diff_at(
     session: &Entity<GraphSession>,
     branch: &str,
+    at: Option<String>,
     cx: &mut gpui::AsyncApp,
-) -> Option<(String, graph_store::FoldedChanges)> {
+) -> Result<BranchChanges, String> {
     let base = session
         .update(cx, |session, cx| session.merge_base(branch, TARGET, cx))
         .await
-        .ok()?;
-    let (from, to) = (base.merge_base.graph_commit_id, base.source_commit_id);
+        .map_err(|error| error.to_string())?;
+    let from = base.merge_base.graph_commit_id;
+    let to = at.unwrap_or(base.source_commit_id);
     let mut fold = ChangeFold::new();
     if from == to {
-        return Some((from, fold.finish()));
+        return Ok(BranchChanges {
+            base: from,
+            at: to,
+            folded: fold.finish(),
+        });
     }
     let cause = graph_client::api::ChangeCauseOutput {
         graph_commit_id: to.clone(),
@@ -500,7 +522,7 @@ pub(crate) async fn read_branch_diff_from(
                 session.diff(&from, &to, token.take(), limit, cx)
             })
             .await
-            .ok()?;
+            .map_err(|error| error.to_string())?;
         let block = graph_client::api::ChangeBlockOutput {
             cause: cause.clone(),
             changes: page.changes,
@@ -522,7 +544,11 @@ pub(crate) async fn read_branch_diff_from(
         .background_executor()
         .spawn(async move { fold.finish() })
         .await;
-    Some((from, folded))
+    Ok(BranchChanges {
+        base: from,
+        at: to,
+        folded,
+    })
 }
 
 /// The hover group of a grid row, for the actions its cells show under the pointer.
@@ -5201,11 +5227,11 @@ impl TypeTable {
         let Ok(query) = self.page_query(&PageStart::First, size, None) else {
             return;
         };
-        let read = self.read_shown(&query, Some(head), cx);
+        let read = self.read_shown(&query, Some(head.clone()), cx);
         let diff = (self.branch != TARGET).then(|| {
             let (session, branch) = (self.session.clone(), self.branch.clone());
             let (kind, type_name) = (self.entity_kind(), self.type_name.clone());
-            (session, branch, kind, type_name)
+            (session, branch, kind, type_name, head)
         });
         let (sent, pin, branch) = (
             self.own_writes,
@@ -5215,8 +5241,8 @@ impl TypeTable {
         self.live_task = Some(cx.spawn(async move |this, cx| {
             let page = read.await;
             let diff = match diff {
-                Some((session, branch, kind, type_name)) => {
-                    let folded = read_branch_diff(&session, &branch, cx).await;
+                Some((session, branch, kind, type_name, head)) => {
+                    let folded = read_branch_diff(&session, &branch, Some(head), cx).await;
                     let diff = cx
                         .background_executor()
                         .spawn(async move {
@@ -11243,6 +11269,57 @@ mod tests {
         shown.read_with(cx, |table, _| {
             assert!(!table.rows.is_empty(), "drawn, it reads")
         });
+    }
+
+    /// Codex review of #168, as it applies to the table: the branch's marks are read at the
+    /// commit the rows were read at, not at the branch's head, which another writer moved.
+    #[gpui::test]
+    async fn branch_marks_are_read_at_the_tables_pin(cx: &mut TestAppContext) {
+        use serde_json::json;
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let rows = json!([
+            {"n": {"@id": "p1", "slug": "p1", "name": "Ada"}},
+            {"n": {"@id": "p2", "slug": "p2", "name": "Grace"}},
+        ]);
+        let person = json!({ "id": "Person", "name": "Person" });
+        let inserted = |id: &str| {
+            json!([{ "kind": "node", "type": person, "id": id, "op": "insert",
+                "before": null, "after": { "properties": { "slug": id, "name": id } } }])
+        };
+        let (session, route) =
+            crate::test_support::session_with_branch_diff(PEOPLE, rows, inserted("p1"), cx);
+        *route.tip.lock().unwrap() = Some("c2".into());
+        route
+            .changes_to
+            .lock()
+            .unwrap()
+            .push(("c2".into(), inserted("p2")));
+        cx.run_until_parked();
+        session.update(cx, |session, cx| session.set_branch("fix".into(), cx));
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session.clone(),
+                "Person".into(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.paging.pinned.as_deref(), Some("c1"));
+            assert_eq!(table.row_change("p1"), Some(NetChange::Added), "c1's mark");
+            assert_eq!(table.row_change("p2"), None, "not the head's");
+        });
+        let asked = route.diff_queries.lock().unwrap().clone();
+        assert!(
+            asked.iter().all(|query| query.contains("to=c1")),
+            "{asked:?}"
+        );
     }
 
     /// On a branch, the rows the branch removed show first, struck through and not for

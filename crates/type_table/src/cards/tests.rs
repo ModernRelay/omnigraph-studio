@@ -4589,3 +4589,66 @@ async fn a_late_answer_leaves_a_draft_the_person_is_writing(cx: &mut TestAppCont
         "{note}"
     );
 }
+
+/// Codex review of #168: the branch's marks describe the commit the cards show. The branch's
+/// head moves to `c2` after the cards' first page was read at `c1`: the diff is read to `c1`,
+/// its marks are `c1`'s, and nothing is placed meanwhile. A diff that cannot be read leaves
+/// the cards unmarked, and the toolbar says so.
+#[gpui::test]
+async fn branch_marks_are_read_at_the_commit_the_cards_show(cx: &mut TestAppContext) {
+    init(cx);
+    let note_type = json!({ "id": "Note", "name": "Note" });
+    let inserted = |id: &str| {
+        json!([{ "kind": "node", "type": note_type, "id": id, "op": "insert",
+            "before": null, "after": { "properties": { "slug": id, "title": id } } }])
+    };
+    let (session, _, diff) = crate::test_support::session_with_files_and_diff(
+        NOTES,
+        notes_under(12),
+        Some(inserted("n001")),
+        cx,
+    );
+    let diff = diff.expect("the diff's route");
+    // The branch's head is c2 by the time the diff is asked for; c2 added n002 too.
+    *diff.tip.lock().unwrap() = Some("c2".into());
+    diff.changes_to
+        .lock()
+        .unwrap()
+        .push(("c2".into(), inserted("n002")));
+    cx.run_until_parked();
+    session.update(cx, |session, cx| session.set_branch("fix".into(), cx));
+    let (cards, cx) = open(session, opening("Note"), cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(
+            cards.paging.pinned.as_deref(),
+            Some("c1"),
+            "the page's commit"
+        );
+        assert!(!cards.diff_pending);
+        assert_eq!(cards.diff_at.as_deref(), Some("c1"));
+        assert_eq!(cards.change_of("n001"), Some(NetChange::Added), "c1's mark");
+        assert_eq!(cards.change_of("n002"), None, "not the head's");
+    });
+    let asked = diff.diff_queries.lock().unwrap().clone();
+    assert!(
+        asked.last().is_some_and(|query| query.contains("to=c1")),
+        "{asked:?}"
+    );
+
+    // A diff that fails: no mark, and the toolbar says so.
+    diff.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_keystrokes("cmd-r");
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert!(!cards.diff_pending, "the cards are placed");
+        assert!(cards.diff.is_none());
+        assert!(
+            cards.diff_error.is_some(),
+            "and why they are not marked is kept"
+        );
+        assert!(!cards.rows.is_empty());
+    });
+    cards.read_with(cx, |cards, _| {
+        assert!(cards.render_diff_counts().is_some(), "the toolbar says so");
+    });
+}
