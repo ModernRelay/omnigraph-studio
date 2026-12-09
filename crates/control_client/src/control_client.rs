@@ -15,4 +15,4 @@ pub use api::{
     OperationKind, OrganizationList, OrganizationSummary, Problem, Provenance, RequestedSource,
     ServiceObservation, ServingHealth,
 };
-pub use client::{ControlClient, ControlError, DATA_TOKEN_SECONDS, Limits, ORGANIZATION_HEADER};
+pub use client::{ControlClient, ControlError, Limits, ORGANIZATION_HEADER, REFUSALS, Remedy};

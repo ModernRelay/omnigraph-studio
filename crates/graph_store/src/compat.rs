@@ -2,7 +2,7 @@
 //! use on a connection (specs 003 and 052).
 //!
 //! This module is the one owner of the supported range: the floor, the releases CI proves
-//! ([`TESTED`]), the CLI's first releases, and the table of features ([`FEATURES`]). Prose that
+//! ([`TESTED`]), the agent's CLI's first release, and the table of features ([`FEATURES`]). Prose that
 //! states any of it (`AGENTS.md`, the docs, the release notes, the constitution) is checked
 //! against it by `script/check-compat-docs.py`, and CI's rows and the live test's by tests
 //! below and in `tests/live_compat.rs`. Nothing else types a release number as a claim.
@@ -36,14 +36,6 @@ pub const FLOOR: &str = "0.14.0";
 /// pins. What Studio claims to support is this set; a release outside it, newer or between, is
 /// taken on the strength of the contract and the table, and reported as untested.
 pub const TESTED: &[&str] = &["0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1", "0.18.0"];
-
-/// The first CLI release Studio drives for a server's targets (`omnigraph version --json`
-/// reports the protocols in [`CLI_PROTOCOLS`]).
-pub const CLI_FIRST_RELEASE: &str = "0.14.0";
-
-/// The protocols a CLI's `version --json` reports, with the one number of each Studio drives.
-/// Exact equality today; a set of numbers is stage 2.
-pub const CLI_PROTOCOLS: &[(&str, u64)] = &[("target", 2), ("credential", 2), ("access", 2)];
 
 /// A server feature Studio uses where the server serves it, and does without otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -615,12 +607,6 @@ mod tests {
     fn the_tested_set_begins_at_the_floor() {
         assert_eq!(TESTED[0], FLOOR);
         assert!(TESTED.windows(2).all(|w| version(w[0]) < version(w[1])));
-    }
-
-    /// The CLI Studio drives for targets is no older than the oldest tested release.
-    #[test]
-    fn the_targets_cli_is_no_older_than_the_oldest_release() {
-        assert!(version(CLI_FIRST_RELEASE) >= oldest());
     }
 
     fn features(version: &str) -> ServerFeatures {

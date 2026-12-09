@@ -18,11 +18,15 @@ studio_settings = { workspace = true }
 studio_actions = { workspace = true }
 studio_workspace = { workspace = true }
 graph_store = { workspace = true }
+control_client = { workspace = true }
+url = { workspace = true }
 gq_language = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+serde_norway = { workspace = true }
+graph_store = { workspace = true, features = ["test-support"] }
 futures = { workspace = true }
 gpui = { workspace = true, features = ["test-support"] }
 graph_client = { workspace = true }

@@ -14,12 +14,12 @@ mod token;
 pub use callback::{Callback, CallbackError};
 pub use discovery::{
     AuthorizationServer, ClientIdentities, Clients, ProtectedResource, authorization_server,
-    protected_resource,
+    protected_resource, protected_resource_metadata, well_known,
 };
 pub use pkce::{Pkce, random_token};
 pub use token::{Account, Expected, TokenError, Tokens, exchange, refresh, revoke};
 
-use url::{Host, Url};
+use url::Url;
 
 /// How long the person has to finish signing in once the browser opens (spec 016, Limits).
 pub const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -92,27 +92,6 @@ impl std::fmt::Display for Refusal {
 }
 
 impl std::error::Error for Refusal {}
-
-/// Whether `url` names this machine: `127.0.0.1` and the rest of `127.0.0.0/8`, `[::1]`, or
-/// `localhost`.
-pub fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
-}
-
-/// Whether Studio sends anything of a sign-in to `url`: HTTPS, or HTTP to this machine, with no
-/// user name or password in it and no fragment.
-fn reachable(url: &Url) -> bool {
-    (url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url)))
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-}
 
 /// The host of `url` as the person reads it, with its port when it has one.
 pub fn host_of(url: &str) -> String {

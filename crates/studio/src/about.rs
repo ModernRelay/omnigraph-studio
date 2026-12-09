@@ -105,10 +105,10 @@ impl Render for AboutWindow {
                     .child(ds::text::body(version_line())),
             )
             // One line under the version while Studio offers the waitlist (spec 047).
-            .when(crate::waitlist::offered_now(cx), |about| {
-                about.child(crate::waitlist::note(
-                    crate::waitlist::Surface::About,
-                    crate::waitlist::PREVIEW_SHORT,
+            .when(command_palette::waitlist::offered_now(cx), |about| {
+                about.child(command_palette::waitlist::note(
+                    command_palette::waitlist::Surface::About,
+                    command_palette::waitlist::PREVIEW_SHORT,
                 ))
             })
             .child(
@@ -193,7 +193,9 @@ mod tests {
         cx.simulate_click(note.center(), gpui::Modifiers::none());
         assert_eq!(
             cx.opened_url().as_deref(),
-            Some(crate::waitlist::url(crate::waitlist::Surface::About).as_str())
+            Some(
+                command_palette::waitlist::url(command_palette::waitlist::Surface::About).as_str()
+            )
         );
         cloud.update(cx, |plane, cx| {
             plane.signed_in_for_test(

@@ -6,8 +6,6 @@
 mod access;
 pub mod carry;
 mod changes;
-pub mod cli_config;
-mod cli_tokens;
 mod compat;
 mod connection;
 pub mod control_plane;
@@ -17,19 +15,22 @@ pub mod deletes;
 mod entity_groups;
 mod exploration;
 pub mod fixes;
+pub mod graph_list;
 pub mod ledger;
 mod memo;
 pub mod node_history;
 pub mod node_search;
+pub mod operator_file;
 mod refusal;
 mod registry;
 pub mod scope;
+pub mod server_token;
 mod session;
 pub mod sign_in;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_server;
-#[cfg(test)]
-mod test_tls;
+pub mod token;
+mod transport;
 
 use std::sync::Arc;
 
@@ -41,13 +42,13 @@ pub use changes::{
     REVIEW_CHANGE_CAP, TypeCounts, contains_merge_of, summary_sentence,
 };
 pub use compat::{
-    CLI_FIRST_RELEASE, CLI_PROTOCOLS, FEATURES, FLOOR, Served, ServerFeature, ServerFeatures,
-    TESTED, legacy_capabilities,
+    FEATURES, FLOOR, Served, ServerFeature, ServerFeatures, TESTED, legacy_capabilities,
 };
 pub use connection::{
     Connection, ConnectionEvent, ConnectionState, ConnectionWatch, GraphListing, HeldRefusal,
     PromptAction, ServerEntry, ServerSource, SignInPrompt,
 };
+pub use control_client::OrganizationSummary;
 pub use control_plane::{ClusterIdentity, ClusterRead, ControlPlane, Listing, Organizations};
 pub use degrees::page_counts;
 pub use entity_groups::{
@@ -61,13 +62,8 @@ pub use fixes::{
 };
 pub use graph_client::api::{AccessAction, EntityKind};
 pub use refusal::CardViolation;
-pub use registry::ConnectionRegistry;
+pub use registry::{ConnectionRegistry, Found};
 
-/// The Omnigraph CLI as Studio finds, checks and runs it for its servers and tokens
-/// (spec 003): what a window needs of it outside this crate.
-pub mod cli {
-    pub use crate::cli_tokens::{INSTALL, TargetDigests};
-}
 pub use session::{
     BranchStart, DraftEntry, DraftKey, FollowUp, GraphSession, HeadWatch, HeldAs, LastChange,
     Loadable, MergeEntry, MergeSent, MergeSettled, NAME_LIMIT, OutcomeEntry, OutcomeKind,
@@ -77,11 +73,28 @@ pub use session::{
 /// The user agent of Studio's requests.
 pub(crate) const USER_AGENT: &str = concat!("Omnigraph-Studio/", env!("CARGO_PKG_VERSION"));
 
-/// Sets up the HTTP client and loads every known server. Call once at startup.
+/// Sets up the HTTP client and loads every known server. Call once at startup. Every request
+/// goes through one [`Transport`](transport::Transport), which reaches each server's origin
+/// with the certificate authority its settings name.
 pub fn init(cx: &mut App) {
-    let http: Arc<dyn http_client::HttpClient> = Arc::new(
-        reqwest_client::ReqwestClient::user_agent(USER_AGENT).expect("the HTTP client starts"),
+    let transport = Arc::new(
+        transport::Transport::with_user_agent(USER_AGENT).expect("the HTTP client starts"),
     );
+    let take_authorities = {
+        let transport = transport.clone();
+        move |cx: &mut App| {
+            let Some(settings) = cx.try_global::<studio_settings::StudioSettings>() else {
+                return;
+            };
+            transport.set_authorities(settings.servers.iter().filter_map(|(address, server)| {
+                Some((address.as_str(), server.certificate_authority.as_deref()?))
+            }));
+        }
+    };
+    take_authorities(cx);
+    cx.observe_global::<studio_settings::StudioSettings>(take_authorities)
+        .detach();
+    let http: Arc<dyn http_client::HttpClient> = transport;
     cx.set_http_client(http.clone());
     ConnectionRegistry::init(http, cx);
 }

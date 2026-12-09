@@ -215,8 +215,8 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
         false
     }
 
-    /// The tab shows what the window's graph reads from its server, so while the server asks
-    /// for a sign-in nobody holds its pane shows the sign-in instead ([`crate::sign_in_prompt`]).
+    /// The tab shows what the window's graph reads from its server, so while a credential is
+    /// missing its pane shows the graph's page instead ([`crate::open_failure`]).
     /// A tab that reads nothing from it (settings) is drawn as it is.
     fn reads_graph(&self) -> bool {
         true

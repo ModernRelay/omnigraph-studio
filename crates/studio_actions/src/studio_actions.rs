@@ -395,11 +395,38 @@ pub mod workspace {
     }
 
     /// Open an `omnigraph-studio://` link: a graph, a node, or a query to read. A link never
-    /// runs a query or adds a server.
+    /// runs a query or writes, and adds a graph to your list only after asking.
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
     #[action(namespace = studio)]
     pub struct OpenLink {
         pub url: String,
+    }
+
+    /// Open a graph of your list, by its address's key (spec 053): in this window, or in a
+    /// window of its own with `new_window`. A graph a window has open already is shown there.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio)]
+    pub struct OpenListedGraph {
+        pub key: String,
+        #[serde(default)]
+        pub new_window: bool,
+    }
+
+    /// Take a graph out of your list, by its address's key, and delete what Studio keeps of it
+    /// on this computer: its tabs, drafts and saved queries. The graph itself is not touched.
+    /// Asked first, where it is offered.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio)]
+    pub struct RemoveListedGraph {
+        pub key: String,
+    }
+
+    /// Give a graph of your list the address its source names now (spec 053, a changed
+    /// source), by its address's key; what Studio keeps of it moves with it.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio)]
+    pub struct UpdateListedGraph {
+        pub key: String,
     }
 
     /// Show a panel in its dock and give it the keyboard: `types`, `queries`, `branches`,
@@ -458,12 +485,22 @@ pub mod workspace {
 }
 
 pub mod palette {
-    use gpui::Action;
+    use gpui::{Action, actions};
     use schemars::JsonSchema;
     use serde::Deserialize;
 
-    /// Show one scope of the palette: 0 All, 1 Types, 2 Nodes, 3 Queries, 4 Branches,
-    /// 5 Commands.
+    actions!(
+        studio_palette,
+        [
+            /// Show the palette's next scope.
+            NextScope,
+            /// Show the palette's previous scope.
+            PreviousScope,
+        ]
+    );
+
+    /// Show one scope of the palette: 0 All, 1 Graphs, 2 Types, 3 Nodes, 4 Queries,
+    /// 5 Branches, 6 Commands.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_palette)]
     pub struct ShowScope {

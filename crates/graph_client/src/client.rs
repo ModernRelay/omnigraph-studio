@@ -94,6 +94,9 @@ pub struct ApiErrorSummary {
     pub challenge: Option<Box<Challenge>>,
     /// What a 401 says of the token the read carried; `None` for any other status.
     pub unauthorized: Option<Unauthorized>,
+    /// What the server says to do next (since 0.14.0): retry, recover, fix. `None` from an
+    /// older server or an answer Studio could not read.
+    pub disposition: Option<crate::api::DispositionOutput>,
 }
 
 /// A refusal's message, naming the code when it is one this build does not know: `slow down
@@ -475,15 +478,10 @@ const QUERY_ANSWER_MAX: usize = 32 * 1024 * 1024;
 /// decode, which for a write is an unknown outcome.
 const READ_ANSWER_MAX: usize = QUERY_ANSWER_MAX;
 
-/// Whether the server at `url` is on this machine: `localhost`, `127.0.0.0/8` or `[::1]`. A
-/// text that is not an address is not.
+/// Whether the server at `url` is on this machine ([`address::is_loopback`]). A text that is not
+/// an address is not.
 pub fn is_loopback(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| match url.host() {
-        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    })
+    Url::parse(url).is_ok_and(|url| address::is_loopback(&url))
 }
 
 /// A server address as typed, made into the root URL a client is built on: trimmed, without a
@@ -501,12 +499,7 @@ pub fn server_root(input: &str) -> Result<String, String> {
         // (`127.example.com`, `[::ffff:203.0.113.7]`) is another host, reached over https.
         let loopback = Url::parse(&format!("http://{text}"))
             .ok()
-            .is_some_and(|url| match url.host() {
-                Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(address)) => address.is_loopback() || address.is_unspecified(),
-                Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                None => false,
-            });
+            .is_some_and(|url| address::is_loopback(&url));
         format!("{}://{text}", if loopback { "http" } else { "https" })
     };
     let url = Url::parse(&text).map_err(|error| format!("“{input}” is not an address: {error}"))?;
@@ -514,8 +507,10 @@ pub fn server_root(input: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Whether a URL can be a server's root: `http` or `https`, with a host, and no user name or
-/// password in it (a token is given separately, never in the address).
+/// Whether a URL can be a server's root: one Studio sends anything to ([`address::is_sendable`]):
+/// `https`, or `http` to this machine, with a host and no user name, password or fragment. A
+/// server on another machine is reached only over `https`, so neither its token nor what it
+/// serves crosses a network in the clear.
 fn check_root(url: &Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() || url.host().is_none() {
         return Err(format!(
@@ -527,6 +522,11 @@ fn check_root(url: &Url) -> Result<(), String> {
             "A server address cannot hold a user name or password; give the token separately"
                 .into(),
         );
+    }
+    if !address::is_sendable(url) {
+        return Err(format!(
+            "Studio reaches a server on another computer only over https://, not “{url}”"
+        ));
     }
     Ok(())
 }
@@ -889,7 +889,7 @@ impl GraphClient {
     }
 
     /// Replaces the server's transport for this client, every clone of it and every holder of
-    /// [`Self::transport`], as when the CLI target's proxy or certificate authority changed;
+    /// [`Self::transport`], as when a test changes how the server answers;
     /// requests sent after this go through it, and one under way finishes through the one it
     /// started with.
     pub fn set_http(&self, http: Arc<dyn HttpClient>) {
@@ -913,7 +913,7 @@ impl GraphClient {
         self.retired.get().map(String::as_str)
     }
 
-    /// Stops the client and every clone of it for good, as when its CLI target is gone or names
+    /// Stops the client and every clone of it for good, as when its server is let go or names
     /// a transport Studio cannot use: every request after fails with `why`, and nothing is sent,
     /// a request waiting for the next token, a read slot or out a 429 included, at once. What
     /// was read is read again, and fails so. The first reason given stands.
@@ -1598,6 +1598,7 @@ impl GraphClient {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: None,
+                    disposition: None,
                 }))
             }
             _ => Err(refusal(&raw)),
@@ -2126,6 +2127,7 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
             change_diff_refusal: error.change_diff_refusal.map(Box::new),
             challenge,
             unauthorized,
+            disposition: error.disposition,
         },
         Err(_) => ApiErrorSummary {
             status: status.as_u16(),
@@ -2138,6 +2140,7 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
             change_diff_refusal: None,
             challenge,
             unauthorized,
+            disposition: None,
         },
     }
 }
@@ -2461,6 +2464,7 @@ mod tests {
             "http://127.0.0.1:8787",
             "http://localhost:80",
             "http://[::1]:8080/",
+            "http://0.0.0.0:8080",
         ] {
             assert!(is_loopback(url), "{url}");
         }
@@ -3600,7 +3604,7 @@ mod tests {
         };
         // `.invalid` never resolves (RFC 6761).
         assert!(matches!(
-            write("http://studio-test.invalid"),
+            write("https://studio-test.invalid"),
             WriteOutcome::NotSent { .. }
         ));
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4312,6 +4316,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                disposition: None,
             }
             .historical_gap()
         };
@@ -4829,6 +4834,32 @@ mod tests {
         assert!(server_root("").is_err());
         assert!(server_root("ftp://graph.example.com").is_err());
         assert!(server_root("mailto:someone@example.com").is_err());
+        // A server on another computer only over https, whatever is typed.
+        assert!(server_root("http://graph.example.com").is_err());
+        assert!(server_root("http://localhost:8080").is_ok());
+    }
+
+    /// A client is never made for a server reached in the clear from another computer, so no
+    /// request, and no token, can go to one.
+    #[test]
+    fn no_client_reaches_another_computer_without_tls() {
+        let http: Arc<dyn HttpClient> = http_client::FakeHttpClient::with_404_response();
+        for base in [
+            "http://graphs.example.com",
+            "http://graphs.example.com:8787/prefix",
+        ] {
+            assert!(
+                GraphClient::new(base, Some("secret".into()), http.clone()).is_err(),
+                "{base}"
+            );
+        }
+        for base in [
+            "https://graphs.example.com",
+            "http://127.0.0.1:8787",
+            "http://[::1]:1",
+        ] {
+            assert!(GraphClient::new(base, None, http.clone()).is_ok(), "{base}");
+        }
     }
 
     #[test]

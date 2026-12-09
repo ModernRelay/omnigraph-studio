@@ -534,12 +534,20 @@
         {
           "index": 5
         }
+      ],
+      "alt-7": [
+        "studio_palette::ShowScope",
+        {
+          "index": 6
+        }
       ]
     }
   },
   {
     "context": "CommandPalette > Editor",
     "bindings": {
+      "tab": "studio_palette::NextScope",
+      "shift-tab": "studio_palette::PreviousScope",
       "ctrl-enter": "menu::SecondaryConfirm"
     }
   }

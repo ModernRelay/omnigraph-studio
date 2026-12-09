@@ -53,10 +53,8 @@ pub struct SettingsView {
     key_test: Option<Task<()>>,
     /// The settings as values, read again when they change rather than at every frame.
     values: SettingsValues,
-    /// Omnigraph Cloud's sign-in, under its address, and the Clusters page (spec 021).
+    /// Omnigraph Cloud's sign-in, under its address (spec 021).
     cloud: Entity<crate::cloud_settings::CloudPage>,
-    /// Which of those pages showed at the last draw: the lists are held only while Clusters does.
-    cloud_shown: Option<crate::cloud_settings::Part>,
     /// The window's graph changing, which the tab follows.
     _workspace_subscription: Option<Subscription>,
     /// How a file the tab could not write is said ([`Tell`]).
@@ -81,9 +79,6 @@ const NODE_NAMES: &str = "Node names";
 /// The section of the Omnigraph Cloud address, which also shows its sign-in (spec 021, The
 /// settings pages).
 pub(crate) const CLOUD: &str = "Omnigraph Cloud";
-
-/// Every control plane's clusters, Omnigraph Cloud's or not (spec 021, The settings pages).
-const CLUSTERS: &str = "Clusters";
 
 /// A text setting's field. It writes when the person presses Enter or leaves it, not on every
 /// key, and when the tab closes or Studio quits with typing in it; it shows the setting's value
@@ -224,7 +219,6 @@ impl SettingsView {
             key_test: None,
             values: SettingsValues::of(StudioSettings::get(cx)),
             cloud: cx.new(crate::cloud_settings::CloudPage::new),
-            cloud_shown: None,
             _workspace_subscription: None,
             tell,
             _session_subscription: None,
@@ -232,20 +226,6 @@ impl SettingsView {
         };
         this.show_text_values(window, cx);
         this
-    }
-
-    /// Shows one section, clearing a search.
-    pub fn show_section(
-        &mut self,
-        section: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.section = Some(section);
-        self.scope = Scope::All;
-        self.search
-            .update(cx, |search, cx| search.clear(window, cx));
-        cx.notify();
     }
 
     /// Each text field shows its setting's value in the current scope, unless it holds typing
@@ -451,33 +431,37 @@ impl SettingsView {
                     .gap(px(space::SM))
                     .items_center()
                     .child(ds::text::muted(status).color(color))
-                    .child(
-                        ds::field_frame(false, cx)
-                            .key_context("SettingsField")
-                            .w(px(ds::size::FIELD))
-                            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                                this.store_key(window, cx)
-                            }))
-                            .child(ds::field_input(self.key_editor.clone())),
-                    )
-                    .child(
-                        ds::button("store-key", "Store").disabled(!typing).on_click(
-                            cx.listener(|this, _, window, cx| this.store_key(window, cx)),
-                        ),
-                    )
-                    .when(stored, |row| {
-                        row.child(
-                            ds::button("test-key", "Test")
-                                .disabled(self.key_test.is_some())
-                                .tip(studio_ui::ds::tooltip(
-                                    "Ask the fast model for one word, with this key",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| this.test_key(cx))),
+                    .child({
+                        // The field and what acts on its key, one row of one height
+                        // (`ds::field_row`).
+                        let mut buttons =
+                            vec![ds::button("store-key", "Store").disabled(!typing).on_click(
+                                cx.listener(|this, _, window, cx| this.store_key(window, cx)),
+                            )];
+                        if stored {
+                            buttons.push(
+                                ds::button("test-key", "Test")
+                                    .disabled(self.key_test.is_some())
+                                    .tip(studio_ui::ds::tooltip(
+                                        "Ask the fast model for one word, with this key",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| this.test_key(cx))),
+                            );
+                            buttons.push(
+                                ds::button("remove-key", "Remove")
+                                    .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
+                            );
+                        }
+                        ds::field_row(
+                            ds::field_frame(false, cx)
+                                .key_context("SettingsField")
+                                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                                    this.store_key(window, cx)
+                                }))
+                                .child(ds::field_input(self.key_editor.clone())),
+                            buttons,
                         )
-                        .child(
-                            ds::button("remove-key", "Remove")
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
-                        )
+                        .w(px(ds::size::FIELD * 2.))
                     }),
             )
             .child(
@@ -602,8 +586,10 @@ impl Target {
     }
 }
 
-/// A stepper within the field's range.
+/// A stepper within the field's range, in a segmented control's track, so it is as tall as the
+/// other settings' controls and shows the edge they line up on.
 fn stepper(
+    cx: &App,
     target: &Target,
     value: f64,
     min: f64,
@@ -624,8 +610,7 @@ fn stepper(
         }
     };
     let (down, up) = (target.clone(), target.clone());
-    h_flex()
-        .gap(px(space::XS))
+    ds::segmented_track(cx)
         .child(
             studio_ui::ds::icon_button(target.id("down"), IconName::Dash)
                 .disabled(value <= min)
@@ -659,11 +644,7 @@ fn dropdown(target: &Target, current: Value, options: Options) -> AnyElement {
         .unwrap_or_else(|| current.as_str().unwrap_or_default().to_owned().into());
     let target = target.clone();
     PopoverMenu::new(target.id("menu"))
-        .trigger(
-            studio_ui::ds::button(target.id("trigger"), shown)
-                .style(ButtonStyle::Outlined)
-                .end_icon(Icon::new(IconName::ChevronDown)),
-        )
+        .trigger(studio_ui::ds::control_select(target.id("trigger"), shown))
         .menu(move |window, cx| {
             let options = options.clone();
             let current = current.clone();
@@ -792,7 +773,7 @@ fn control(
     let current = values.value_in(&target.scope, target.field).clone();
     match &target.field.kind {
         FieldKind::Choice(choices) if choices.len() <= 4 => {
-            let mut segments = ds::segmented(cx);
+            let mut segments = ds::segmented_track(cx);
             for choice in choices {
                 let choice_target = target.clone();
                 let value = Value::from(choice.value.clone());
@@ -821,6 +802,7 @@ fn control(
             step,
             integer,
         } => stepper(
+            cx,
             target,
             current.as_f64().unwrap_or_default(),
             *min,
@@ -872,7 +854,7 @@ impl SettingsView {
         let (key, name) = self.graph.clone()?;
         let all = self.scope == Scope::All;
         Some(
-            ds::segmented(cx)
+            ds::segmented_track(cx)
                 .child(
                     ds::segment("scope-all", "All graphs", all, cx)
                         .tip(studio_ui::ds::tooltip("Settings for every graph"))
@@ -909,15 +891,6 @@ impl Render for SettingsView {
                     .any(|f| f.section == *section)
             })
             .collect();
-        // Clusters follows Omnigraph Cloud: it has no setting of its own, so a graph's scope,
-        // which lists only what a graph may override, leaves it out.
-        if scope == Scope::All {
-            let at = sections
-                .iter()
-                .position(|section| *section == CLOUD)
-                .map_or(sections.len(), |at| at + 1);
-            sections.insert(at, CLUSTERS);
-        }
         let named = self.named_graph(cx);
         if named.is_some() {
             sections.push(NODE_NAMES);
@@ -1013,19 +986,9 @@ impl Render for SettingsView {
             })
             .filter(|(_, rows)| !rows.is_empty());
         let scoped = scope_applies(chosen, searching, &scope);
-        // The Clusters page holds its lists only while it shows.
-        let cloud_shown = match chosen {
-            _ if searching => None,
-            CLOUD => Some(crate::cloud_settings::Part::Account),
-            CLUSTERS => Some(crate::cloud_settings::Part::Clusters),
-            _ => None,
-        };
-        if cloud_shown != self.cloud_shown {
-            self.cloud_shown = cloud_shown;
-            let cloud = self.cloud.clone();
-            cx.defer(move |cx| cloud.update(cx, |page, cx| page.set_shown(cloud_shown, cx)));
-        }
-        let empty = groups.is_empty() && node_names.is_none() && cloud_shown.is_none();
+        // Omnigraph Cloud's sign-in shows under its address.
+        let cloud_shown = !searching && chosen == CLOUD;
+        let empty = groups.is_empty() && node_names.is_none() && !cloud_shown;
         let body = v_flex()
             .w_full()
             .max_w(px(ds::size::READING_WIDTH))
@@ -1102,7 +1065,7 @@ impl Render for SettingsView {
                     )))
                     .child(ds::card(cx).px(px(space::XL)).children(rows))
             }))
-            .when(cloud_shown.is_some(), |body| body.child(self.cloud.clone()))
+            .when(cloud_shown, |body| body.child(self.cloud.clone()))
             .when(empty, |body| {
                 body.child(
                     div()
@@ -1286,11 +1249,11 @@ mod tests {
         );
     }
 
-    fn cli_field(view: &SettingsView) -> usize {
+    fn plane_field(view: &SettingsView) -> usize {
         view.text_inputs
             .iter()
-            .position(|input| input.field.path.join(".") == "omnigraph_cli")
-            .expect("the CLI path is a text setting")
+            .position(|input| input.field.path.join(".") == "default_control_plane")
+            .expect("the control plane's address is a text setting")
     }
 
     /// A value drawn again while a field holds typing not yet written (a control pressed
@@ -1306,15 +1269,15 @@ mod tests {
         let (view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
             SettingsView::new(Some(("k".into(), "Graph".into())), crate::tell, window, cx)
         });
-        let index = view.read_with(cx, |view, _| cli_field(view));
+        let index = view.read_with(cx, |view, _| plane_field(view));
         let editor = view.read_with(cx, |view, _| view.text_inputs[index].editor.clone());
         let section = view.read_with(cx, |view, _| view.text_inputs[index].field.section.clone());
-        assert_eq!(section, "Connection");
-        // The Connection section of an active window, where the field is drawn and hears its
-        // focus come and go.
+        assert_eq!(section, CLOUD);
+        // The Omnigraph Cloud section of an active window, where the field is drawn and hears
+        // its focus come and go.
         cx.update(|window, _| window.activate_window());
         view.update(cx, |view, cx| {
-            view.section = Some("Connection");
+            view.section = Some(CLOUD);
             cx.notify();
         });
         cx.run_until_parked();
@@ -1323,12 +1286,12 @@ mod tests {
         // Focused without typing: a change elsewhere shows.
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
         let settings = StudioSettings {
-            omnigraph_cli: Some("/usr/local/bin/omnigraph".into()),
+            default_control_plane: "https://control.example".into(),
             ..StudioSettings::default()
         };
         cx.update(|_, cx| cx.set_global(settings));
         cx.run_until_parked();
-        assert_eq!(text(cx), "/usr/local/bin/omnigraph");
+        assert_eq!(text(cx), "https://control.example");
 
         // Typing; then a control is pressed, which moves the focus and draws the values before
         // the field hears it lost focus.
@@ -1343,11 +1306,11 @@ mod tests {
             view.update(cx, |view, cx| view.show_text_values(window, cx));
             editor.read(cx).text(cx)
         });
-        assert_eq!(kept, "/usr/local/bin/omnigraph2", "the typing stays");
+        assert_eq!(kept, "https://control.example2", "the typing stays");
         // The field then writes; this test's settings refuse every write, so it shows the
         // value they hold.
         cx.run_until_parked();
-        assert_eq!(text(cx), "/usr/local/bin/omnigraph");
+        assert_eq!(text(cx), "https://control.example");
     }
 
     /// A key stored while a test of the key before is out drops that test: its answer, about
@@ -1422,10 +1385,10 @@ mod tests {
             let writes = writes.clone();
             cx.observe_global::<StudioSettings>(move |_| writes.set(writes.get() + 1))
         });
-        let index = view.read_with(cx, |view, _| cli_field(view));
+        let index = view.read_with(cx, |view, _| plane_field(view));
         let editor = view.read_with(cx, |view, _| view.text_inputs[index].editor.clone());
         editor.update_in(cx, |editor, window, cx| {
-            editor.set_text("/opt/omnigraph", window, cx)
+            editor.set_text("https://control.example", window, cx)
         });
         cx.run_until_parked();
         assert_eq!(writes.get(), 0, "typing alone writes nothing");

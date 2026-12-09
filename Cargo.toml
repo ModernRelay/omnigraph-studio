@@ -22,6 +22,7 @@ members = [
     "crates/history",
     "crates/studio_update",
     "crates/oauth_client",
+    "crates/address",
     "crates/model",
     "grammars/tree-sitter-gq",
     "grammars/tree-sitter-pg",
@@ -60,6 +61,7 @@ control_client = { path = "crates/control_client" }
 graph_store = { path = "crates/graph_store" }
 studio_update = { path = "crates/studio_update" }
 oauth_client = { path = "crates/oauth_client" }
+address = { path = "crates/address" }
 model = { path = "crates/model" }
 gq_language = { path = "crates/gq_language" }
 command_palette = { path = "crates/command_palette" }
@@ -94,6 +96,8 @@ assets = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
 
 # Omnigraph's parser and type checker. MIT; no Lance dependency.
 omnigraph-compiler = { git = "https://github.com/ModernRelay/omnigraph", tag = "v0.18.0" }
+# The operator file's one reader (spec 053), from Omnigraph PR #1664 until a release carries it.
+omnigraph-config = { git = "https://github.com/ModernRelay/omnigraph", rev = "140d90bd8f44869ff1006fa266b66b22f55cdbac" }
 
 # Third party
 anyhow = "1"

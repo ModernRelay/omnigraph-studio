@@ -6099,6 +6099,7 @@ mod tests {
                 name: "dev".into(),
                 url: "http://127.0.0.1:8787".into(),
                 source: ServerSource::Environment,
+                cluster: None,
                 known_graphs: Vec::new(),
             };
             let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -7933,6 +7934,7 @@ mod tests {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: Some(unauthorized),
+                    disposition: None,
                 });
                 Failure::from_read(&refused, SourceMap::default(), "")
                     .hint
@@ -7972,6 +7974,7 @@ mod tests {
                     change_diff_refusal: None,
                     challenge: None,
                     unauthorized: None,
+                    disposition: None,
                 });
                 let sent = prepared.sent.clone();
                 let at = ReadAt::Branch("main".into());
@@ -8022,6 +8025,7 @@ mod tests {
                 change_diff_refusal: None,
                 challenge: None,
                 unauthorized: None,
+                disposition: None,
             });
             let sent = prepared.sent.clone();
             let read_at = ReadAt::Branch("main".into());

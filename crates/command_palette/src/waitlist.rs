@@ -12,19 +12,17 @@ use studio_ui::ds::{self, Variant, space};
 use ui::prelude::*;
 
 /// What Omnigraph Cloud is today, said in full: the sign-in pane and Settings.
-pub(crate) const PREVIEW: &str =
+pub const PREVIEW: &str =
     "Omnigraph Cloud is in private preview. Invitations go out from the waitlist.";
 /// The same, short, before a link: the About window, the local recipe and the Copy Link toast.
-pub(crate) const PREVIEW_SHORT: &str = "Omnigraph Cloud: private preview";
-/// The same under Omnigraph Cloud's own name: its sidebar row.
-pub(crate) const PREVIEW_UNDER_NAME: &str = "Private preview";
+pub const PREVIEW_SHORT: &str = "Omnigraph Cloud: private preview";
 /// The link's label everywhere.
-pub(crate) const JOIN: &str = "Join the waitlist";
+pub const JOIN: &str = "Join the waitlist";
 
 /// The place in Studio a waitlist link is shown, which its page address names
 /// (`utm_content`), and nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Surface {
+pub enum Surface {
     /// The Omnigraph Cloud row of the Open dialog's Get started.
     GetStarted,
     /// Omnigraph Cloud's sign-in pane in the Open dialog.
@@ -46,7 +44,7 @@ pub(crate) enum Surface {
 }
 
 impl Surface {
-    pub(crate) const ALL: [Surface; 9] = [
+    pub const ALL: [Surface; 9] = [
         Surface::GetStarted,
         Surface::SignIn,
         Surface::NoOrganizations,
@@ -58,7 +56,7 @@ impl Surface {
         Surface::LocalRecipe,
     ];
 
-    pub(crate) fn content(self) -> &'static str {
+    pub fn content(self) -> &'static str {
         match self {
             Surface::GetStarted => "get-started",
             Surface::SignIn => "sign-in",
@@ -75,7 +73,7 @@ impl Surface {
     /// The surface an action names (`JoinCloudWaitlist::from`): Help, unless it names
     /// another by its `utm_content`. Anything else is Help, so the address never carries text
     /// from outside this list.
-    pub(crate) fn named(from: Option<&str>) -> Surface {
+    pub fn named(from: Option<&str>) -> Surface {
         from.and_then(|from| {
             Surface::ALL
                 .into_iter()
@@ -87,7 +85,7 @@ impl Surface {
 
 /// The page a link on `surface` opens: Omnigraph Cloud's page at its form, with a constant
 /// query. It holds no version, no ID and nothing about the person or their graphs.
-pub(crate) fn url(surface: Surface) -> String {
+pub fn url(surface: Surface) -> String {
     format!(
         "{}?utm_source=omnigraph-studio&utm_medium=app&utm_content={}#join",
         studio_settings::OMNIGRAPH_CLOUD_WAITLIST,
@@ -96,11 +94,11 @@ pub(crate) fn url(surface: Surface) -> String {
 }
 
 /// Whether `plane` offers the waitlist, the one rule every place follows: it is Omnigraph Cloud
-/// (the plane at the `omnigraph_cloud` address) at Omnigraph Cloud's own address, not another
-/// control plane the setting or a CLI profile names, and the person holds no sign-in there that
+/// (the plane at the `default_control_plane` address) at Omnigraph Cloud's own address, not
+/// another control plane Studio holds, and the person holds no sign-in there that
 /// is a member of an organization. A plane signed in to whose organizations are not read yet
 /// offers none, so the link never comes and goes while they are read.
-pub(crate) fn offered(plane: &ControlPlane) -> bool {
+pub fn offered(plane: &ControlPlane) -> bool {
     plane.is_default()
         && is_cloud_address(&plane.route)
         && match plane.sign_in_state() {
@@ -113,14 +111,14 @@ pub(crate) fn offered(plane: &ControlPlane) -> bool {
 }
 
 /// Whether `route` is Omnigraph Cloud's own address (`OMNIGRAPH_CLOUD`), whatever its last `/`.
-pub(crate) fn is_cloud_address(route: &str) -> bool {
+fn is_cloud_address(route: &str) -> bool {
     route.trim().trim_end_matches('/') == studio_settings::OMNIGRAPH_CLOUD.trim_end_matches('/')
 }
 
 /// Whether Studio offers the waitlist at all now: [`offered`] for the registry's Omnigraph Cloud
 /// plane; never while Cloud is off, when there is none. What places outside a plane's own views
 /// follow: Help, About, the local recipe, the Copy Link toast.
-pub(crate) fn offered_now(cx: &App) -> bool {
+pub fn offered_now(cx: &App) -> bool {
     ConnectionRegistry::try_global(cx).is_some_and(|registry| {
         registry
             .read(cx)
@@ -132,7 +130,7 @@ pub(crate) fn offered_now(cx: &App) -> bool {
 
 /// "Join the waitlist ↗": opens the page for `surface` in the browser. A quiet link beside a
 /// primary Sign in, or `primary` where it is the one way on.
-pub(crate) fn link(id: impl Into<ElementId>, surface: Surface, primary: bool) -> ds::Button {
+pub fn link(id: impl Into<ElementId>, surface: Surface, primary: bool) -> ds::Button {
     opens(
         ds::button(id, JOIN).variant(if primary {
             Variant::Primary
@@ -154,7 +152,7 @@ fn opens(button: ds::Button, surface: Surface) -> ds::Button {
 
 /// A muted line, `lead · Join the waitlist ↗`, under what it is about: the sidebar row, the
 /// About window, the local recipe. Found in tests by `waitlist-<utm_content>`.
-pub(crate) fn note(surface: Surface, lead: &'static str) -> AnyElement {
+pub fn note(surface: Surface, lead: &'static str) -> AnyElement {
     let selector = format!("waitlist-{}", surface.content());
     h_flex()
         .debug_selector(move || selector.clone())
@@ -239,7 +237,7 @@ mod tests {
     /// The copy states facts: no question, no exclamation, no pitch.
     #[test]
     fn the_copy_is_plain() {
-        for text in [PREVIEW, PREVIEW_SHORT, PREVIEW_UNDER_NAME, JOIN] {
+        for text in [PREVIEW, PREVIEW_SHORT, JOIN] {
             assert!(!text.contains('?') && !text.contains('!'), "{text}");
             assert!(!text.to_lowercase().contains("for you"), "{text}");
         }
@@ -256,7 +254,7 @@ mod tests {
 
     /// Omnigraph Cloud offers the waitlist while signed out, and while signed in to no
     /// organization; not once signed in to one, nor while its organizations are read; never on
-    /// another address, or on a plane only a CLI profile names.
+    /// another address, or on another control plane Studio holds.
     #[gpui::test]
     fn the_waitlist_is_offered_only_where_it_answers(cx: &mut TestAppContext) {
         let cloud = plane(studio_settings::OMNIGRAPH_CLOUD, true, cx);
@@ -293,10 +291,10 @@ mod tests {
             !elsewhere.read_with(cx, |p, _| offered(p)),
             "the setting at another address"
         );
-        let profile = plane(studio_settings::OMNIGRAPH_CLOUD, false, cx);
+        let held = plane(studio_settings::OMNIGRAPH_CLOUD, false, cx);
         assert!(
-            !profile.read_with(cx, |p, _| offered(p)),
-            "a plane a CLI profile names"
+            !held.read_with(cx, |p, _| offered(p)),
+            "a plane held for another reason, not the default"
         );
     }
 }

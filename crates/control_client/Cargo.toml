@@ -9,6 +9,7 @@ publish.workspace = true
 path = "src/control_client.rs"
 
 [dependencies]
+address = { workspace = true }
 anyhow = { workspace = true }
 futures = { workspace = true }
 http_client = { workspace = true }

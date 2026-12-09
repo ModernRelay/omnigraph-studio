@@ -9,6 +9,7 @@ publish.workspace = true
 path = "src/graph_store.rs"
 
 [dependencies]
+address = { workspace = true }
 futures = { workspace = true }
 gpui = { workspace = true }
 graph_client = { workspace = true }
@@ -22,19 +23,20 @@ reqwest = { workspace = true }
 studio_settings = { workspace = true }
 studio_ui = { workspace = true }
 anyhow = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 semver = { workspace = true }
 smol = { workspace = true }
 unicode-normalization = { workspace = true }
 url = { workspace = true }
+omnigraph-config = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
 graph_client = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
-futures-rustls = { workspace = true }
-rcgen = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 # The fake server (`test_server`), for the tests of crates that show a session.

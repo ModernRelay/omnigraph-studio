@@ -7,39 +7,45 @@ mod cloud_settings;
 pub mod deep_link;
 #[cfg(debug_assertions)]
 mod design_gallery;
-mod first_run;
+// Unused until startup, Remove and Update call it (spec 053).
+#[allow(dead_code)]
+mod graph_move;
+#[cfg(test)]
+mod joint_tests;
 mod keymaps;
+mod listed_graphs;
+use command_palette::{organizations, waitlist};
 pub mod logging;
 mod menus;
-mod open_graph;
-mod organizations;
 mod reduce_motion;
 mod settings_view;
 mod update_status;
-mod waitlist;
 
 use std::collections::HashSet;
 use std::time::Duration;
 
-use deep_link::{CliLink, ClusterLink, DeepLink};
+use deep_link::DeepLink;
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, Global, Window, WindowBounds,
     WindowHandle, WindowOptions, px, size,
 };
-use graph_store::{ConnectionRegistry, ServerSource, open_session, open_session_behind};
+use graph_store::graph_list::{At, Entry, Origin};
+use graph_store::{ConnectionRegistry, open_session, open_session_behind};
 use studio_actions::offered;
 use studio_actions::update::{CheckForUpdates, DownloadUpdate, RestartToUpdate, ViewReleaseNotes};
 use studio_actions::workspace::{
-    About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenGraph, OpenLink, OpenSettings, Quit,
+    About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenLink, OpenSettings, Quit,
     ResetFontSize, RevealLog,
 };
 use studio_update::{UpdateState, Updater};
 use studio_workspace::{SavedGraph, SavedWindow, ToastKind, Workspace};
 
-pub use open_graph::OpenGraphModal;
-
 /// Sets up settings, themes, the editor, keymaps, the server registry and every feature.
 pub fn init(cx: &mut App) {
+    // Once, before the settings and the graph list are read: what an earlier Studio saved under
+    // its CLI targets' names moves to the graph list's addresses (spec 053). A later start finds
+    // `graphs.json` and moves nothing.
+    graph_move::move_once(&graph_move::Places::real());
     studio_theme::init_settings_store(cx);
     studio_settings::init(cx);
     // Before anything draws, so nothing moves that the person asked to keep still.
@@ -55,6 +61,7 @@ pub fn init(cx: &mut App) {
     keymaps::load(cx);
 
     command_palette::init(cx);
+    listed_graphs::init(cx);
     type_table::init(cx);
     relationship_tree::init(cx);
     graph_canvas::init(cx);
@@ -220,21 +227,6 @@ pub fn init(cx: &mut App) {
                 window.cycle_debug_frame_overlay_mode();
             },
         );
-        workspace.register_action(|workspace, _: &OpenGraph, window, cx| {
-            let handle = cx.entity().downgrade();
-            // The window's own server is the one chosen: the page for a graph it would not open
-            // sends the person here for a new token or another graph (spec 029).
-            let shown = workspace
-                .session()
-                .map(|session| session.read(cx).connection.clone());
-            workspace.toggle_modal(window, cx, |window, cx| {
-                let mut modal = OpenGraphModal::new(handle, open_cloud_settings, window, cx);
-                if let Some(connection) = shown.filter(|c| modal.lists(c)) {
-                    modal.select(connection, window, cx);
-                }
-                modal
-            });
-        });
     })
     .detach();
 }
@@ -263,18 +255,18 @@ fn copy_link(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
     };
     let session = session.read(cx);
     let target = deep_link::Target {
-        server: session.connection.read(cx).server.url.clone(),
-        graph: session.graph_id.clone(),
+        address: session.address.clone(),
         // Named even when it is main: a link without one keeps a window already showing the
         // graph on its own branch (`show_graph_in`), so it would open somewhere else there.
         branch: Some(session.branch.clone()),
     };
+    let server = session.connection.read(cx).server.url.clone();
     // Every tab says what it is a link to; one that shows no thing links to the graph.
     let link = workspace.active_item().and_then(|item| item.link(cx));
     let link = deep_link::link_to(&target, link.as_ref());
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
     // A copy is silent, unless the link reaches no one else: a server on this computer.
-    if let Some((message, waitlist)) = copied_link_note(&target.server, cx) {
+    if let Some((message, waitlist)) = copied_link_note(&server, cx) {
         match waitlist {
             Some(follow_up) => workspace.show_toast_with_action(
                 ToastKind::Info,
@@ -312,22 +304,6 @@ fn copied_link_note(
     } else {
         (here.to_owned(), None)
     })
-}
-
-/// Opens Settings at Omnigraph Cloud: what the Open
-/// dialog's link to the setting does in place of naming where it is (spec 047). The dialog is
-/// handed it ([`open_graph::OpenCloudSettings`]): the app opens Settings, and the dialog knows
-/// nothing of it.
-fn open_cloud_settings(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    if let Some(view) = open_settings(workspace, window, cx) {
-        view.update(cx, |view, cx| {
-            view.show_section(settings_view::CLOUD, window, cx)
-        });
-    }
 }
 
 /// Opens the settings tab, offering the workspace's graph as a scope. The tab says a file it
@@ -445,12 +421,16 @@ fn remove_telemetry_files(data_dir: &std::path::Path) {
 }
 
 /// Opens Studio's windows: one for `OMNIGRAPH_STUDIO_GRAPH` when it is set, else every window
-/// the last run had open with a graph on a target the CLI still lists at its address, or on a
-/// managed cluster of a control plane Studio holds, each where it was, else one window asking
-/// for a graph. The CLI's targets are listed off the main thread
-/// ([`ConnectionRegistry::when_listed`]), so the saved windows open at once, where they were,
-/// and take their graphs once the targets are listed.
+/// the last run had open with a graph still in the graph list, each where it was, else one
+/// window asking for a graph. A managed graph's window waits, briefly, for its control plane's
+/// kept sign-in, and no window shows until it can show its graphs: an empty one would flash
+/// "No graph open" first. Links that come meanwhile, by argument or by the platform's open-URL
+/// event, wait for the windows and open after them ([`Restoring`]), so a reopened window never
+/// takes or closes a link's.
 pub fn open_windows(cx: &mut App) {
+    if cx.default_global::<Restoring>().running {
+        return;
+    }
     if environment_graph(cx).is_some() {
         // A run for the environment's graph opens that alone, and keeps the windows the last
         // ordinary run saved for the next one.
@@ -465,6 +445,29 @@ pub fn open_windows(cx: &mut App) {
             .ok();
         return;
     }
+    cx.default_global::<Restoring>().running = true;
+    let reading = planes_reading(&saved, cx);
+    if reading.is_empty() {
+        reopen_saved(saved, cx);
+        return;
+    }
+    cx.spawn(async move |cx| {
+        // The control planes the saved clusters name take up the sign-in their keychain items
+        // kept before a cluster of theirs is asked for anything.
+        let patience = cx.background_executor().timer(KEPT_SIGN_IN_PATIENCE);
+        let read = async {
+            for plane in reading {
+                plane.await;
+            }
+        };
+        smol::future::or(read, patience).await;
+        cx.update(|cx| reopen_saved(saved, cx));
+    })
+    .detach();
+}
+
+/// Opens the saved windows and gives each its graphs, then the links that waited.
+fn reopen_saved(saved: Vec<SavedWindow>, cx: &mut App) {
     let opened: Vec<_> = saved
         .into_iter()
         .filter_map(|saved| {
@@ -475,57 +478,45 @@ pub fn open_windows(cx: &mut App) {
             Some((handle, saved))
         })
         .collect();
-    let registry = ConnectionRegistry::global(cx);
-    if registry.read(cx).listed() && planes_reading(&opened, cx).is_empty() {
-        fill_reopened(opened, cx);
-        return;
-    }
-    let listed = registry.update(cx, |registry, _| registry.when_listed());
-    cx.spawn(async move |cx| {
-        listed.await;
-        // The control planes the saved clusters name, a CLI profile's among them, are held
-        // by now: each takes up the sign-in its keychain item kept before a cluster of it is
-        // asked for anything.
-        let reading = cx.update(|cx| planes_reading(&opened, cx));
-        if !reading.is_empty() {
-            let patience = cx.background_executor().timer(KEPT_SIGN_IN_PATIENCE);
-            let read = async {
-                for plane in reading {
-                    plane.await;
-                }
-            };
-            smol::future::or(read, patience).await;
-        }
-        cx.update(|cx| fill_reopened(opened, cx));
-    })
-    .detach();
+    fill_reopened(opened, cx);
+    restored(cx);
 }
 
-/// What a start waits for before it reopens windows on managed clusters no server Studio
-/// lists is named for: each control plane those clusters name still reading the sign-in its
-/// keychain item kept ([`ControlPlane::when_kept_read`]). Empty when none is, so a start with
-/// no such window waits for nothing.
+/// The windows the last run left open are being reopened: the links that come meanwhile wait,
+/// and open once they are ([`restored`]).
+#[derive(Default)]
+struct Restoring {
+    running: bool,
+    links: Vec<String>,
+}
+
+impl Global for Restoring {}
+
+/// The saved windows are open: each link that waited for them opens now, in the window that has
+/// its graph or a new one ([`open_link_graph`]).
+fn restored(cx: &mut App) {
+    let restoring = cx.default_global::<Restoring>();
+    restoring.running = false;
+    for link in std::mem::take(&mut restoring.links) {
+        open_link(&link, cx);
+        link_opened(cx);
+    }
+}
+
+/// What a start waits for before it reopens windows on managed clusters: each control plane
+/// those clusters name still reading the sign-in its keychain item kept
+/// ([`ControlPlane::when_kept_read`]). Empty when none is, so a start with no such window waits
+/// for nothing.
 ///
 /// [`ControlPlane::when_kept_read`]: graph_store::ControlPlane::when_kept_read
-fn planes_reading(
-    opened: &[(WindowHandle<Workspace>, SavedWindow)],
-    cx: &mut App,
-) -> Vec<impl Future<Output = ()> + use<>> {
+fn planes_reading(saved: &[SavedWindow], cx: &mut App) -> Vec<impl Future<Output = ()> + use<>> {
     let registry = ConnectionRegistry::global(cx);
     let mut planes = Vec::new();
-    for graph in opened.iter().flat_map(|(_, saved)| &saved.session.graphs) {
-        let Some(cluster) = &graph.cluster else {
+    for graph in saved.iter().flat_map(|saved| &saved.session.graphs) {
+        let Some(route) = graph.address.at.route() else {
             continue;
         };
-        let registry = registry.read(cx);
-        let named = registry.connections.iter().any(|connection| {
-            let server = &connection.read(cx).server;
-            server.name == graph.target && server.url == graph.url
-        });
-        if named && !graph.plane_owned {
-            continue;
-        }
-        if let Some(plane) = registry.plane_at(&cluster.route, cx)
+        if let Some(plane) = registry.read(cx).plane_at(route, cx)
             && !plane.read(cx).kept_read()
             && !planes.contains(&plane)
         {
@@ -538,12 +529,11 @@ fn planes_reading(
         .collect()
 }
 
-/// Gives each window a start reopened the graphs it had on targets the CLI lists, each at the
-/// address it had, and on managed clusters of the control planes Studio holds
-/// ([`ConnectionRegistry::connection_for_saved`]), a graph listed by two windows in the first
-/// alone. A window left with none closes, unless no window has a graph: the first then asks for
-/// one ([`ask_for_graph`]), once the links that came meanwhile are opened and only if they
-/// leave it without a graph.
+/// Gives each window a start reopened the graphs it had that are in the graph list, each on the
+/// connection its address names ([`ConnectionRegistry::connection_for`]), a graph listed by two
+/// windows in the first alone. A window left with none closes, unless no window has a graph: the
+/// first then asks for one ([`ask_for_graph`]), once the links that came meanwhile are opened
+/// and only if they leave it without a graph.
 fn fill_reopened(opened: Vec<(WindowHandle<Workspace>, SavedWindow)>, cx: &mut App) {
     let registry = ConnectionRegistry::global(cx);
     let mut taken = HashSet::new();
@@ -551,17 +541,12 @@ fn fill_reopened(opened: Vec<(WindowHandle<Workspace>, SavedWindow)>, cx: &mut A
     let mut filled = false;
     for (handle, saved) in opened {
         let server_of = |graph: &SavedGraph| {
-            let connection = registry.update(cx, |registry, cx| {
-                registry.connection_for_saved(
-                    &graph.target,
-                    &graph.url,
-                    graph.cluster.as_ref(),
-                    graph.plane_owned,
-                    cx,
-                )
-            })?;
-            let address = connection.read(cx).server.url.clone();
-            Some((address, connection))
+            registry.update(cx, |registry, cx| {
+                if !registry.lists(&graph.address) {
+                    return None;
+                }
+                registry.connection_for(&graph.address, cx)
+            })
         };
         let Some((saved, servers)) = reopenable(saved, server_of, &mut taken) else {
             empty.push(handle);
@@ -607,29 +592,26 @@ fn new_workspace(window: &mut Window, cx: &mut App) -> Entity<Workspace> {
     workspace
 }
 
-/// `window` with only its graphs whose server `server_of` finds (a CLI target listed at its
-/// address, or a managed cluster) and not `taken` by a window before it, each with its server,
-/// or `None` when it is left with none. `server_of` answers the server's address with it: a
-/// graph is open in one window at a time, since its tabs and drafts are saved by graph, so two
-/// windows holding it would each write over the other's. One listed by two windows from an
-/// earlier session reopens in the first.
+/// `window` with only its graphs whose connection `server_of` finds (a graph in the list) and
+/// not `taken` by a window before it, each with its connection, or `None` when it is left with
+/// none. A graph is open in one window at a time, since its tabs and drafts are saved by graph,
+/// so two windows holding it would each write over the other's. One listed by two windows from
+/// an earlier session reopens in the first.
 fn reopenable<S>(
     mut window: SavedWindow,
-    mut server_of: impl FnMut(&SavedGraph) -> Option<(String, S)>,
-    taken: &mut HashSet<(String, String)>,
+    mut server_of: impl FnMut(&SavedGraph) -> Option<S>,
+    taken: &mut HashSet<graph_store::graph_list::Address>,
 ) -> Option<(SavedWindow, Vec<S>)> {
     let shown = window.session.graphs.get(window.session.shown).cloned();
     let mut servers = Vec::new();
     window.session.graphs.retain(|graph| {
-        let Some((address, server)) = server_of(graph) else {
-            return false;
-        };
-        if !taken.insert((
-            address.trim_end_matches('/').to_owned(),
-            graph.graph.clone(),
-        )) {
+        if taken.contains(&graph.address) {
             return false;
         }
+        let Some(server) = server_of(graph) else {
+            return false;
+        };
+        taken.insert(graph.address.clone());
         servers.push(server);
         true
     });
@@ -639,9 +621,9 @@ fn reopenable<S>(
     (!window.session.graphs.is_empty()).then_some((window, servers))
 }
 
-/// Reopens a saved window's graphs, each on its server of `servers` ([`reopenable`]), showing
-/// the one it showed. The shown graph's server is connected first, and its token is the one
-/// asked for first (the graph waits for it); the parked graphs' servers after, each asked
+/// Reopens a saved window's graphs, each on its connection of `servers` ([`reopenable`]),
+/// showing the one it showed. The shown graph's server is connected first, and its token is the
+/// one asked for first (the graph waits for it); the parked graphs' servers after, each asked
 /// nothing by its graph until it is shown.
 fn reopen_window(
     workspace: &Entity<Workspace>,
@@ -656,7 +638,7 @@ fn reopen_window(
     for (index, (graph, connection)) in saved.session.graphs.iter().zip(servers).enumerate() {
         let connection = connection.clone();
         connection.update(cx, |connection, cx| connection.connect_if_idle(cx));
-        let (graph_id, branch) = (graph.graph.clone(), graph.branch.clone());
+        let (graph_id, branch) = (graph.address.graph.clone(), graph.branch.clone());
         if index == saved.session.shown {
             let session = open_session(connection, graph_id, branch, cx);
             workspace.update(cx, |workspace, cx| {
@@ -681,7 +663,7 @@ fn environment_graph(cx: &App) -> Option<(Entity<graph_store::Connection>, Strin
     Some((connection, graph))
 }
 
-/// Links that came while the CLI's targets were not yet listed, still to open, and the windows
+/// Links that came while the operator file was not yet read, still to open, and the windows
 /// that would have asked for a graph meanwhile: a link opens one, so they wait for the links,
 /// and ask once the last is opened, if they still have none ([`link_opened`]).
 #[derive(Default)]
@@ -692,23 +674,21 @@ struct LinksWaiting {
 
 impl Global for LinksWaiting {}
 
-/// Shows "Open a graph" in `workspace`'s window, once the CLI's targets are listed: at a start
-/// they are listed off the main thread. It is not shown over a graph or a dialog the window has
-/// by then. While links that came meanwhile wait to open, it waits for them: one opens a graph,
-/// and the dialog would connect every server only for the link to hide it. One that does not
-/// open (a link from `omnigraph studio`, a server Studio does not know) leaves the window
-/// without a graph, which then asks.
+/// Shows "Open a graph" in `workspace`'s window, once the operator file is read: at a start it
+/// is read off the main thread. It is not shown over a graph or a dialog the window has by then.
+/// While links that came meanwhile wait to open, it waits for them: one opens a graph. One that
+/// does not open leaves the window without a graph, which then asks.
 fn ask_for_graph(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
     let registry = ConnectionRegistry::global(cx);
-    if registry.read(cx).listed() {
+    if registry.read(cx).sources_read() {
         ask_unless_busy(workspace, window, cx);
         return;
     }
-    let listed = registry.update(cx, |registry, _| registry.when_listed());
+    let read = registry.update(cx, |registry, _| registry.when_sources_read());
     let workspace = workspace.downgrade();
     window
         .spawn(cx, async move |cx| {
-            listed.await;
+            read.await;
             cx.update(|window, cx| {
                 if let Some(workspace) = workspace.upgrade() {
                     ask_unless_busy(&workspace, window, cx);
@@ -719,7 +699,7 @@ fn ask_for_graph(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut Ap
         .detach();
 }
 
-/// [`ask_for_graph`] once the CLI's targets are listed: the dialog, unless the window has a graph
+/// [`ask_for_graph`] once the operator file is read: the dialog, unless the window has a graph
 /// or a dialog, or links still wait to open.
 fn ask_unless_busy(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
     let busy = {
@@ -737,9 +717,9 @@ fn ask_unless_busy(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut 
     show_open_dialog(workspace, window, cx);
 }
 
-/// A link that waited for the CLI's targets has been opened, or refused: once it is the last, each
-/// window that waited to ask for a graph asks now if it still has none, so a refused link leaves
-/// the dialog rather than an empty window.
+/// A link that waited has been opened, or refused: once it is the last, each window that waited
+/// to ask for a graph asks now if it still has none, so a refused link leaves the dialog rather
+/// than an empty window.
 fn link_opened(cx: &mut App) {
     let waiting = cx.default_global::<LinksWaiting>();
     waiting.count -= 1;
@@ -756,41 +736,15 @@ fn link_opened(cx: &mut App) {
     }
 }
 
-/// Opens the general picker and probes its listed servers. Managed CLI targets connect when
-/// the person selects one. A link or a reopened window can open its own graph without the picker.
+/// Opens "Open a graph", the palette's Graphs scope, which checks the servers it lists.
 fn show_open_dialog(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
-    let registry = ConnectionRegistry::global(cx);
-    for connection in registry.read(cx).connections.clone() {
-        probe_listed(&connection, cx);
-    }
-    let handle = workspace.downgrade();
     workspace.update(cx, |workspace, cx| {
-        workspace.toggle_modal(window, cx, |window, cx| {
-            OpenGraphModal::new(handle, open_cloud_settings, window, cx)
-        });
+        command_palette::open_graphs(workspace, command_palette::GraphsAt::Graphs, window, cx)
     });
 }
 
-/// Listing a managed CLI target does not select its credential. A click, a keyboard selection,
-/// or reopening a graph the person selected connects it through the normal connection path.
-fn probe_listed(connection: &Entity<graph_store::Connection>, cx: &mut App) {
-    let server = &connection.read(cx).server;
-    if server.source == ServerSource::Cli
-        && ConnectionRegistry::try_global(cx).is_some_and(|registry| {
-            registry
-                .read(cx)
-                .managed_targets
-                .iter()
-                .any(|target| target.name == server.name)
-        })
-    {
-        return;
-    }
-    connection.update(cx, |connection, cx| connection.connect_if_idle(cx));
-}
-
-/// Opens `OMNIGRAPH_STUDIO_GRAPH` on the environment server when both are set, else the first
-/// window the last run had open, else shows "Open a graph".
+/// Opens `OMNIGRAPH_STUDIO_GRAPH` on the environment server when both are set, else shows
+/// "Open a graph".
 fn open_initial_graph(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
     if let Some((connection, graph)) = environment_graph(cx) {
         connection.update(cx, |connection, cx| connection.connect(cx));
@@ -804,20 +758,27 @@ fn open_initial_graph(workspace: &Entity<Workspace>, window: &mut Window, cx: &m
     }
 }
 
-/// Opens an `omnigraph-studio://` link (`deep_link`): in the window that already has its graph
-/// open, else in the active window, else in a new one. What the link names is shown, never run;
-/// a server Studio does not know is refused rather than added. A link that comes at a start,
-/// before the CLI's targets are listed, opens once they are: they say which servers Studio
-/// knows. A window that waited for it to ask for a graph asks then, if the link left it with
+/// Opens an `omnigraph-studio://` link (`deep_link`), as spec 053 resolves it: a graph in the
+/// list opens; a managed graph under a control plane Studio holds is read from that control
+/// plane, then offered to the list; a server's graph is offered only when a source on this
+/// computer offers that server; anything else is refused, never added. What the link names is
+/// shown, never run. A link that comes at a start, before the operator file is read, opens once
+/// it is. A window that waited for it to ask for a graph asks then, if the link left it with
 /// none ([`link_opened`]).
 pub fn open_link(link: &str, cx: &mut App) {
-    let registry = ConnectionRegistry::global(cx);
-    if !registry.read(cx).listed() {
+    let restoring = cx.default_global::<Restoring>();
+    if restoring.running {
+        restoring.links.push(link.to_owned());
         cx.default_global::<LinksWaiting>().count += 1;
-        let listed = registry.update(cx, |registry, _| registry.when_listed());
+        return;
+    }
+    let registry = ConnectionRegistry::global(cx);
+    if !registry.read(cx).sources_read() {
+        cx.default_global::<LinksWaiting>().count += 1;
+        let read = registry.update(cx, |registry, _| registry.when_sources_read());
         let link = link.to_owned();
         cx.spawn(async move |cx| {
-            listed.await;
+            read.await;
             cx.update(|cx| {
                 open_link(&link, cx);
                 link_opened(cx);
@@ -827,225 +788,30 @@ pub fn open_link(link: &str, cx: &mut App) {
         return;
     }
     match deep_link::parse(link) {
-        Ok(DeepLink::Open(open)) => open_cli_link(open, cx),
-        Ok(DeepLink::OpenCluster(open)) => open_cluster_link(open, cx),
         Ok(link) => open_parsed(link, cx),
         Err(message) => tell(cx, ToastKind::Error, message),
     }
 }
 
-/// Opens a link from `omnigraph studio`, which names a CLI target: the target's server, once
-/// the digests the link carries match what this computer's CLI reports for the target (its
-/// `binding`, of what the name resolves to, and `home`, of the operator file it was read
-/// from), so a link made elsewhere, or before the target changed, opens nothing. The check
-/// asks the CLI, off the main thread; a start's window waits for it as for any link.
-fn open_cli_link(open: CliLink, cx: &mut App) {
-    let registry = ConnectionRegistry::global(cx);
-    let known = registry.read(cx).connections.iter().any(|connection| {
-        let server = &connection.read(cx).server;
-        server.source == ServerSource::Cli && server.name == open.target
-    });
-    if !known {
-        return tell(
-            cx,
-            ToastKind::Error,
-            format!(
-                "Studio does not know a CLI target named {}. Add it with `omnigraph target add` \
-                 and refresh under “Open a graph”; a link never adds a server.",
-                open.target
-            ),
-        );
+/// What a link opens in its graph: its page, as the tab of that thing would.
+fn link_action(link: &DeepLink) -> Option<Box<dyn gpui::Action>> {
+    match link {
+        // The one way to go to a thing: its tab if it is open, else the preview slot.
+        DeepLink::Thing {
+            thing,
+            view,
+            at_commit,
+            ..
+        } => Some(thing.go_to(*view, at_commit.as_deref(), false)),
+        DeepLink::Query { text, .. } => Some(Box::new(studio_actions::graph::NewQueryWithText {
+            text: text.clone(),
+        })),
+        DeepLink::Graph(_) | DeepLink::Connect => None,
     }
-    cx.default_global::<LinksWaiting>().count += 1;
-    let digests = registry.read(cx).target_digests(&open.target);
-    cx.spawn(async move |cx| {
-        let digests = digests.await;
-        cx.update(|cx| {
-            match digests.and_then(|digests| link_target(&open, digests, cx)) {
-                Ok((connection, graph)) => open_link_graph(connection, graph, None, None, cx),
-                Err(message) => tell(cx, ToastKind::Error, message),
-            }
-            link_opened(cx);
-        });
-    })
-    .detach();
 }
 
-/// Opens a link from `omnigraph studio` for a managed target, which names a cluster as its
-/// control plane does and no target (spec 021, Reopening a cluster). Each link opens the
-/// cluster as its control plane answers for it under Studio's current sign-in. That
-/// control plane must be one Studio holds, with a sign-in held: a link adds no control plane and
-/// signs in to none. The incarnation must be the link's, so a link made before the cluster was
-/// deleted and made again opens nothing. A start's window waits for it as for any link.
-fn open_cluster_link(open: ClusterLink, cx: &mut App) {
-    let registry = ConnectionRegistry::global(cx);
-    let Some(plane) = registry.read(cx).plane_at(&open.cluster.route, cx) else {
-        return tell(
-            cx,
-            ToastKind::Error,
-            format!(
-                "Studio does not know the control plane at {}. A link never adds one: Omnigraph \
-                 Cloud's address is in the settings, and another is one a CLI profile names.",
-                organizations::plane_name(&open.cluster.route, false)
-            ),
-        );
-    };
-    cx.default_global::<LinksWaiting>().count += 1;
-    let kept = plane.update(cx, |plane, _| plane.when_kept_read());
-    cx.spawn(async move |cx| {
-        let patience = cx.background_executor().timer(KEPT_SIGN_IN_PATIENCE);
-        smol::future::or(kept, patience).await;
-        let reading = cx.update(|cx| {
-            plane
-                .read(cx)
-                .read_cluster(&open.cluster.organization, &open.cluster.cluster_id, cx)
-        });
-        let answer = match reading {
-            Some(reading) => Some(reading.await),
-            None => None,
-        };
-        cx.update(|cx| {
-            let answer = answer.and_then(|read| read.into_current(plane.read(cx)));
-            match link_cluster(&open, &plane, answer, cx) {
-                Ok(connection) => open_cluster_graph(connection, open.graph.clone(), cx),
-                Err(message) => tell(cx, ToastKind::Error, message),
-            }
-            link_opened(cx);
-        });
-    })
-    .detach();
-}
-
-/// The server of a cluster link's cluster, opened from what its control plane `answer`ed for it
-/// (`None` without a sign-in held, when nothing was asked): otherwise why not.
-fn link_cluster(
-    open: &ClusterLink,
-    plane: &Entity<graph_store::ControlPlane>,
-    answer: Option<
-        Result<
-            control_client::Envelope<control_client::ClusterDetail>,
-            control_client::ControlError,
-        >,
-    >,
-    cx: &mut App,
-) -> Result<Entity<graph_store::Connection>, String> {
-    let name = organizations::plane_name(&open.cluster.route, plane.read(cx).is_default());
-    let cluster = match answer {
-        None => {
-            return Err(format!(
-                "Sign in to {name} under “Open a graph”, then open the link again; a link never \
-                 signs in."
-            ));
-        }
-        Some(Err(error)) => {
-            return Err(format!(
-                "{name} did not answer for the link's cluster: {error}"
-            ));
-        }
-        Some(Ok(answer)) => answer.data.cluster,
-    };
-    if cluster.cluster_id != open.cluster.cluster_id {
-        return Err(format!(
-            "{name} answered for a different cluster. Open the link again."
-        ));
-    }
-    if cluster.incarnation != open.cluster.incarnation {
-        return Err(format!(
-            "{} was deleted and made again since the link was made. Make the link again with \
-             `omnigraph studio`.",
-            cluster.name
-        ));
-    }
-    ConnectionRegistry::global(cx)
-        .update(cx, |registry, cx| {
-            registry.open_cluster(plane, &open.cluster.organization, &cluster, cx)
-        })
-        .ok_or_else(|| {
-            format!(
-                "{} has no data endpoint to open yet: it is {}.",
-                cluster.name,
-                cluster.state.replace('_', " ")
-            )
-        })
-}
-
-/// Shows a cluster link's graph on `connection`, the cluster's server: the graph it names, else
-/// the first known on the server, else "Open a graph" with the server chosen, to pick one.
-fn open_cluster_graph(
-    connection: Entity<graph_store::Connection>,
-    graph: Option<String>,
-    cx: &mut App,
-) {
-    let known = connection.read(cx).server.known_graphs.first().cloned();
-    if let Some(graph) = graph.or(known) {
-        return open_link_graph(connection, graph, None, None, cx);
-    }
-    connection.update(cx, |connection, cx| connection.connect_if_idle(cx));
-    let choose = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
-        let handle = workspace.downgrade();
-        workspace.update(cx, |workspace, cx| {
-            workspace.hide_modal(window, cx);
-            workspace.toggle_modal(window, cx, |window, cx| {
-                OpenGraphModal::for_connection(handle, open_cloud_settings, connection, window, cx)
-            });
-        });
-        window.activate_window();
-    };
-    match link_window(cx) {
-        Some(handle) => {
-            cx.update_window(handle, |root, window, cx| {
-                if let Ok(workspace) = root.downcast::<Workspace>() {
-                    choose(&workspace, window, cx);
-                }
-            })
-            .ok();
-        }
-        None => {
-            cx.open_window(window_options(None, cx), move |window, cx| {
-                let workspace = new_workspace(window, cx);
-                choose(&workspace, window, cx);
-                workspace
-            })
-            .ok();
-        }
-    }
-    cx.activate(true);
-}
-
-/// Where an `open` link points once its digests match `digests`, the CLI's for its target: the
-/// target's server, and the graph the link names, else the target's default graph, else the
-/// first graph known on the server.
-fn link_target(
-    open: &CliLink,
-    digests: graph_store::cli::TargetDigests,
-    cx: &App,
-) -> Result<(Entity<graph_store::Connection>, String), String> {
-    deep_link::verify(open, &digests.binding, &digests.home)?;
-    let connection = ConnectionRegistry::global(cx)
-        .read(cx)
-        .connections
-        .iter()
-        .find(|connection| {
-            let server = &connection.read(cx).server;
-            server.source == ServerSource::Cli && server.name == open.target
-        })
-        .ok_or_else(|| format!("Studio no longer knows the CLI target {}.", open.target))?;
-    let server = &connection.read(cx).server;
-    let graph = open
-        .graph
-        .clone()
-        .or(digests.default_graph)
-        .or_else(|| server.known_graphs.first().cloned())
-        .ok_or_else(|| {
-            format!(
-                "Target {} names no graph; open one on {} from “Open a graph”.",
-                open.target, server.name
-            )
-        })?;
-    Ok((connection.clone(), graph))
-}
-
-/// Resolves a graph, node or query link that carries only a server address.
+/// Resolves a parsed link (spec 053, Resolving a link): rule 1 for a graph in the list (and the
+/// environment's development server), rule 2 for a cluster's graph, rule 3 for a server's.
 fn open_parsed(link: DeepLink, cx: &mut App) {
     let Some(target) = link.target().cloned() else {
         return tell(
@@ -1056,29 +822,314 @@ fn open_parsed(link: DeepLink, cx: &mut App) {
                 .into(),
         );
     };
-    let connection = match link_connection(&target, cx) {
-        Ok(connection) => connection,
-        Err(message) => return tell(cx, ToastKind::Error, message),
-    };
-    let action: Option<Box<dyn gpui::Action>> = match link {
-        // The one way to go to a thing: its tab if it is open, else the preview slot.
-        DeepLink::Thing {
-            thing,
-            view,
-            at_commit,
-            ..
-        } => Some(thing.go_to(view, at_commit.as_deref(), false)),
-        DeepLink::Query { text, .. } => {
-            Some(Box::new(studio_actions::graph::NewQueryWithText { text }))
+    let action = link_action(&link);
+    let registry = ConnectionRegistry::global(cx);
+    if let Some(connection) = listed_connection(&target.address, cx) {
+        return open_link_graph(connection, target.address.graph, target.branch, action, cx);
+    }
+    if registry.read(cx).lists(&target.address) {
+        let route = target.address.at.route().unwrap_or_default().to_owned();
+        return tell(
+            cx,
+            ToastKind::Error,
+            format!(
+                "Studio cannot reach {} now: it holds no control plane at {route}.",
+                target.address.graph
+            ),
+        );
+    }
+    match target.address.at.clone() {
+        At::Server(url) => {
+            let known = registry.read(cx).offers_server(&url);
+            let ask_or_refuse = move |cx: &mut App| {
+                if !ConnectionRegistry::global(cx).read(cx).offers_server(&url) {
+                    return tell(
+                        cx,
+                        ToastKind::Error,
+                        format!(
+                            "This link names {url}, which Studio doesn't know. Add it with Add \
+                             by address if you trust it."
+                        ),
+                    );
+                }
+                let name = graph_store::graph_list::server_name(&url);
+                let question = format!("Add {} from {name} to your graphs?", target.address.graph);
+                let entry = Entry::new(target.address.clone(), Origin::Link);
+                ask_to_add(question, entry, target, action, cx);
+            };
+            if known {
+                return ask_or_refuse(cx);
+            }
+            // The operator file may have just gained it (`omnigraph target add`, then
+            // `omnigraph studio`): read it as it is now before refusing.
+            let reread = registry.update(cx, |registry, cx| registry.read_sources_again(cx));
+            cx.default_global::<LinksWaiting>().count += 1;
+            cx.spawn(async move |cx| {
+                reread.await;
+                cx.update(|cx| {
+                    ask_or_refuse(cx);
+                    link_opened(cx);
+                });
+            })
+            .detach();
         }
-        _ => None,
-    };
-    open_link_graph(connection, target.graph, target.branch, action, cx);
+        At::Cluster(cluster) => open_cluster_link(target, cluster, action, cx),
+    }
 }
 
-/// Delivers a resolved link without choosing its credential again. Tabs and drafts for one
-/// graph are held by one window, so an existing session on another connection must be closed
-/// explicitly before it can be opened on this one.
+/// The connection a link's graph opens on without asking: a graph in the list, or one on the
+/// environment's development server.
+fn listed_connection(
+    address: &graph_store::graph_list::Address,
+    cx: &mut App,
+) -> Option<Entity<graph_store::Connection>> {
+    let registry = ConnectionRegistry::global(cx);
+    if let At::Server(url) = &address.at
+        && let Some(environment) = registry.read(cx).connections.iter().find(|connection| {
+            let server = &connection.read(cx).server;
+            server.source == graph_store::ServerSource::Environment && server.url == *url
+        })
+    {
+        return Some(environment.clone());
+    }
+    if !registry.read(cx).lists(address) {
+        return None;
+    }
+    registry.update(cx, |registry, cx| registry.connection_for(address, cx))
+}
+
+/// Asks the link question, "Add … to your graphs?" · Add and open · Cancel, in the window the
+/// link opens in; on Add and open, adds `entry` and opens the link's page.
+fn ask_to_add(
+    question: String,
+    entry: Entry,
+    target: deep_link::Target,
+    action: Option<Box<dyn gpui::Action>>,
+    cx: &mut App,
+) {
+    let ask = move |window: &mut Window, cx: &mut App| {
+        studio_workspace::confirm(
+            window,
+            cx,
+            question,
+            "It opens with your own access: the link grants nothing.",
+            "Add and open",
+            move |_, cx| {
+                let registry = ConnectionRegistry::global(cx);
+                let address = entry.address.clone();
+                registry.update(cx, |registry, cx| registry.add_entry(entry, cx));
+                let connection =
+                    registry.update(cx, |registry, cx| registry.connection_for(&address, cx));
+                match connection {
+                    Some(connection) => {
+                        // Deferred: the question's window is held while it answers.
+                        cx.defer(move |cx| {
+                            open_link_graph(connection, address.graph, target.branch, action, cx)
+                        });
+                    }
+                    None => tell(
+                        cx,
+                        ToastKind::Error,
+                        format!("Studio cannot reach {} now.", address.graph),
+                    ),
+                }
+            },
+        );
+        window.activate_window();
+    };
+    match link_window(cx) {
+        Some(handle) => {
+            cx.update_window(handle, |_, window, cx| ask(window, cx))
+                .ok();
+        }
+        None => {
+            cx.open_window(window_options(None, cx), move |window, cx| {
+                let workspace = new_workspace(window, cx);
+                ask(window, cx);
+                workspace
+            })
+            .ok();
+        }
+    }
+    cx.activate(true);
+}
+
+/// How long a link waits for the person to sign in to the control plane it names.
+const LINK_SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// How often a link that waits for a control plane's sign-in checks whether it is held.
+const SIGN_IN_CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// Rule 2: a managed graph not in the list. Its control plane must be one Studio holds; signed
+/// in (asking for the sign-in first), Studio reads the cluster from it (`GET
+/// /v1/clusters/{id}`, which checks the person may see it), then asks to add the graph.
+fn open_cluster_link(
+    target: deep_link::Target,
+    cluster: graph_store::ClusterIdentity,
+    action: Option<Box<dyn gpui::Action>>,
+    cx: &mut App,
+) {
+    let registry = ConnectionRegistry::global(cx);
+    let Some(plane) = registry.read(cx).plane_at(&cluster.route, cx) else {
+        return tell(
+            cx,
+            ToastKind::Error,
+            format!(
+                "This link names the control plane {}, which Studio doesn't know. Add it with Add \
+                 by address if you trust it.",
+                cluster.route
+            ),
+        );
+    };
+    cx.default_global::<LinksWaiting>().count += 1;
+    let kept = plane.update(cx, |plane, _| plane.when_kept_read());
+    cx.spawn(async move |cx| {
+        let patience = cx.background_executor().timer(KEPT_SIGN_IN_PATIENCE);
+        smol::future::or(kept, patience).await;
+        if !cx.update(|cx| plane.read(cx).holds_sign_in()) {
+            cx.update(|cx| ask_for_sign_in(&plane, cx));
+            let mut waited = Duration::ZERO;
+            while !cx.update(|cx| plane.read(cx).holds_sign_in()) && waited < LINK_SIGN_IN_WAIT {
+                cx.background_executor().timer(SIGN_IN_CHECK_EVERY).await;
+                waited += SIGN_IN_CHECK_EVERY;
+            }
+        }
+        let reading = cx.update(|cx| {
+            plane
+                .read(cx)
+                .read_cluster(&cluster.organization, &cluster.cluster_id, cx)
+        });
+        let answer = match reading {
+            Some(reading) => Some(reading.await),
+            None => None,
+        };
+        // The organization as the person knows it, when the control plane names it.
+        let naming = cx.update(|cx| {
+            plane
+                .read(cx)
+                .read_organization_name(&cluster.organization, cx)
+        });
+        let organization = match naming {
+            Some(naming) => naming.await,
+            None => None,
+        };
+        cx.update(|cx| {
+            let answer = answer.and_then(|read| read.into_current(plane.read(cx)));
+            let organization = organization.unwrap_or_else(|| cluster.organization.clone());
+            match link_cluster(&target.address, &cluster, &plane, &organization, answer, cx) {
+                Ok((question, entry)) => ask_to_add(question, entry, target, action, cx),
+                Err(message) => tell(cx, ToastKind::Error, message),
+            }
+            link_opened(cx);
+        });
+    })
+    .detach();
+}
+
+/// Shows "Open a graph" at `plane`'s sign-in: what a link to one of its clusters asks for first.
+fn ask_for_sign_in(plane: &Entity<graph_store::ControlPlane>, cx: &mut App) {
+    let key = plane.read(cx).key();
+    let show = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
+        workspace.update(cx, |workspace, cx| {
+            command_palette::open_graphs(
+                workspace,
+                command_palette::GraphsAt::SignIn(key.clone()),
+                window,
+                cx,
+            )
+        });
+        window.activate_window();
+    };
+    match link_window(cx) {
+        Some(handle) => {
+            cx.update_window(handle, |root, window, cx| {
+                if let Ok(workspace) = root.downcast::<Workspace>() {
+                    show(&workspace, window, cx);
+                }
+            })
+            .ok();
+        }
+        None => {
+            cx.open_window(window_options(None, cx), move |window, cx| {
+                let workspace = new_workspace(window, cx);
+                show(&workspace, window, cx);
+                workspace
+            })
+            .ok();
+        }
+    }
+    cx.activate(true);
+}
+
+/// The question a cluster link asks, and the entry it adds, from what the control plane
+/// `answer`ed for the cluster (`None` without a sign-in held): otherwise why not.
+fn link_cluster(
+    address: &graph_store::graph_list::Address,
+    cluster: &graph_store::ClusterIdentity,
+    plane: &Entity<graph_store::ControlPlane>,
+    organization: &str,
+    answer: Option<
+        Result<
+            control_client::Envelope<control_client::ClusterDetail>,
+            control_client::ControlError,
+        >,
+    >,
+    cx: &mut App,
+) -> Result<(String, Entry), String> {
+    let plane_name = organizations::plane_name(&cluster.route, plane.read(cx).is_default());
+    let detail = match answer {
+        None => {
+            return Err(format!(
+                "Sign in to {plane_name} under “Open a graph”, then open the link again."
+            ));
+        }
+        Some(Err(
+            control_client::ControlError::Forbidden(_) | control_client::ControlError::NotFound(_),
+        )) => {
+            return Err(format!(
+                "You don't have access to this cluster in {organization}. Ask someone in the \
+                 organization to add you."
+            ));
+        }
+        Some(Err(error)) => {
+            return Err(format!(
+                "{plane_name} did not answer for the link's cluster: {error}"
+            ));
+        }
+        Some(Ok(answer)) => answer.data.cluster,
+    };
+    if detail.cluster_id != cluster.cluster_id {
+        return Err(format!(
+            "{plane_name} answered for a different cluster. Open the link again."
+        ));
+    }
+    if detail.incarnation != cluster.incarnation {
+        return Err(format!(
+            "{} was deleted and made again since the link was made: it is another cluster now. \
+             Ask for a new link.",
+            detail.name
+        ));
+    }
+    let Some(endpoint) = detail.data_endpoint.clone() else {
+        return Err(format!(
+            "{} has no data endpoint to open yet: it is {}.",
+            detail.name,
+            detail.state.replace('_', " ")
+        ));
+    };
+    let mut entry = Entry::new(address.clone(), Origin::Link);
+    entry.endpoint = Some(endpoint);
+    entry.cluster_name = Some(detail.name.clone());
+    let question = format!(
+        "Add {} from {organization} / {} to your graphs?",
+        address.graph, detail.name
+    );
+    Ok((question, entry))
+}
+
+/// Delivers a resolved link: the graph on `connection`, in the window that has it open, else a
+/// window with no graph, else a new one; then its page. A link never takes a window that has
+/// another graph open: that window's graph and tabs are the person's work.
 fn open_link_graph(
     connection: Entity<graph_store::Connection>,
     graph: String,
@@ -1091,9 +1142,9 @@ fn open_link_graph(
             if let Err(message) = check_graph_connection(&connection, &session, cx) {
                 return tell(cx, ToastKind::Error, message);
             }
-            Some(handle.into())
+            Some(handle)
         }
-        None => link_window(cx),
+        None => graphless_window(cx),
     };
     let open_in = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
         // The link is what the person asked for now: a dialog in the window ("Open a graph",
@@ -1158,58 +1209,8 @@ fn open_link_graph(
     cx.activate(true);
 }
 
-/// The known server a link's `target` opens with, matched by its address
-/// (`graph_client::server_root`): the one server there, or, of two CLI targets at one address,
-/// each with its own credential, the one a window has the graph open on. The link names only
-/// the address, so it picks no credential the person has not: otherwise why not, naming them.
-fn link_connection(
-    target: &deep_link::Target,
-    cx: &App,
-) -> Result<Entity<graph_store::Connection>, String> {
-    let wanted = graph_client::server_root(&target.server).unwrap_or(target.server.clone());
-    let at: Vec<Entity<graph_store::Connection>> = ConnectionRegistry::global(cx)
-        .read(cx)
-        .connections
-        .iter()
-        .filter(|connection| {
-            let url = &connection.read(cx).server.url;
-            graph_client::server_root(url).as_deref().unwrap_or(url) == wanted
-        })
-        .cloned()
-        .collect();
-    match at.as_slice() {
-        [] => Err(format!(
-            "Studio does not know the server {}. Add it under “Open a graph” first; a link never \
-             adds a server.",
-            target.server
-        )),
-        [one] => Ok(one.clone()),
-        several => several
-            .iter()
-            .find(|connection| {
-                window_holding(connection, &target.graph, cx)
-                    .is_some_and(|(_, session)| session.read(cx).connection == **connection)
-            })
-            .cloned()
-            .ok_or_else(|| {
-                let names: Vec<String> = several
-                    .iter()
-                    .map(|connection| connection.read(cx).server.name.clone())
-                    .collect();
-                format!(
-                    "Studio knows {} servers at {}: {}. A link names only the address, so open \
-                     {} from “Open a graph”, which says which.",
-                    several.len(),
-                    target.server,
-                    names.join(", "),
-                    target.graph
-                )
-            }),
-    }
-}
-
-/// A session at the same endpoint may belong to a CLI target, a different managed cluster,
-/// or a server with another credential. Its drafts and any in-flight writes stay with it.
+/// A session at the same endpoint may be on another connection (the environment's development
+/// server, say). Its drafts and any in-flight writes stay with it.
 fn check_graph_connection(
     wanted: &Entity<graph_store::Connection>,
     open: &Entity<graph_store::GraphSession>,
@@ -1233,17 +1234,13 @@ pub(crate) fn window_holding(
     connection: &Entity<graph_store::Connection>,
     graph: &str,
     cx: &App,
-) -> Option<(
-    gpui::WindowHandle<Workspace>,
-    Entity<graph_store::GraphSession>,
-)> {
-    cx.windows()
+) -> Option<(gpui::AnyWindowHandle, Entity<graph_store::GraphSession>)> {
+    let url = &connection.read(cx).server.url;
+    studio_workspace::workspaces(cx)
         .into_iter()
-        .filter_map(|window| window.downcast::<Workspace>())
-        .find_map(|handle| {
-            let url = &connection.read(cx).server.url;
-            let session = handle.read(cx).ok()?.open_session_for(url, graph, cx)?;
-            Some((handle, session))
+        .find_map(|(workspace, window)| {
+            let session = workspace.read(cx).open_session_for(url, graph, cx)?;
+            Some((window, session))
         })
 }
 
@@ -1279,7 +1276,20 @@ pub(crate) fn show_graph_in(
     }
 }
 
-/// The workspace window a link opens in: the active one, else any.
+/// A workspace window with no graph open, the active one first: where a link's graph opens when
+/// no window has it.
+fn graphless_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
+    let active = cx.active_window();
+    let mut empty: Vec<_> = studio_workspace::workspaces(cx)
+        .into_iter()
+        .filter(|(workspace, _)| workspace.read(cx).open_graphs().is_empty())
+        .map(|(_, window)| window)
+        .collect();
+    empty.sort_by_key(|window| Some(*window) != active);
+    empty.into_iter().next()
+}
+
+/// The workspace window a link's question or message shows in: the active one, else any.
 fn link_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
     let is_workspace = |window: &gpui::AnyWindowHandle| window.downcast::<Workspace>().is_some();
     cx.active_window()
@@ -1340,11 +1350,11 @@ pub(crate) fn tell(cx: &mut App, kind: ToastKind, message: String) {
 #[cfg(test)]
 mod reopen_tests {
     use super::*;
+    use graph_store::graph_list::Address;
 
     /// A graph two saved windows listed reopens in the first alone; the second shows what is
-    /// left, and a window left with nothing is not reopened. Graphs are taken by their CLI
-    /// target at its address: one on a target the CLI no longer lists is not reopened, nor one
-    /// on a target whose name the CLI now gives another server, whose saved state it is not.
+    /// left, and a window left with nothing is not reopened. A graph is taken by its address,
+    /// while it is in the graph list: one no longer in it is not reopened.
     #[test]
     fn a_graph_two_windows_listed_reopens_in_the_first() {
         let saved = |graphs: &[&str], url: &str, shown: usize| -> SavedWindow {
@@ -1352,9 +1362,7 @@ mod reopen_tests {
                 "graphs": graphs
                     .iter()
                     .map(|graph| serde_json::json!({
-                        "target": "studio",
-                        "url": url,
-                        "graph": graph,
+                        "address": {"server": url, "graph": graph},
                         "branch": "main",
                     }))
                     .collect::<Vec<_>>(),
@@ -1363,22 +1371,16 @@ mod reopen_tests {
             .unwrap()
         };
         let window = |graphs: &[&str], shown: usize| saved(graphs, "https://studio.test", shown);
-        let elsewhere: SavedWindow = serde_json::from_value(serde_json::json!({
-            "graphs": [{"target": "gone", "url": "https://gone.test", "graph": "crm", "branch": "main"}],
-            "shown": 0,
-        }))
-        .unwrap();
         let listed = |graph: &SavedGraph| {
-            (graph.target == "studio" && graph.url == "https://studio.test")
-                .then(|| (graph.url.clone(), ()))
+            (graph.address == Address::server("https://studio.test", &graph.address.graph).unwrap())
+                .then_some(())
         };
         let mut taken = HashSet::new();
         let windows: Vec<SavedWindow> = [
             window(&["crm", "notes"], 0),
             window(&["notes", "ops"], 1),
             window(&["crm"], 0),
-            elsewhere,
-            saved(&["people"], "https://studio-before.test", 0),
+            saved(&["people"], "https://gone.test", 0),
         ]
         .into_iter()
         .filter_map(|window| reopenable(window, listed, &mut taken))
@@ -1394,7 +1396,7 @@ mod reopen_tests {
                     .session
                     .graphs
                     .iter()
-                    .map(|g| g.graph.as_str())
+                    .map(|g| g.address.graph.as_str())
                     .collect()
             })
             .collect();
@@ -1405,18 +1407,19 @@ mod reopen_tests {
 
 #[cfg(test)]
 mod start_tests {
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use gpui::TestAppContext;
-    use graph_store::{Connection, ConnectionState};
+    use graph_store::graph_list::{Address, GraphList};
+    use graph_store::operator_file::OperatorFile;
+    use graph_store::{Connection, ConnectionState, ServerSource};
 
     use super::*;
 
     /// The host of every request sent, in order.
     type Asked = Arc<Mutex<Vec<String>>>;
 
-    /// Studio with servers `a`, `b` and `c` the CLI lists, none connected yet; and the host of
+    /// Studio with development servers `a`, `b` and `c`, none connected yet; and the host of
     /// every request sent.
     fn studio_with_servers(
         cx: &mut TestAppContext,
@@ -1430,7 +1433,7 @@ mod start_tests {
         let servers = registry.update(cx, |registry, cx| {
             ["a", "b", "c"]
                 .map(|name| {
-                    registry.add_server_for_tests(name, &format!("http://{name}.test"), None, cx)
+                    registry.add_server_for_tests(name, &format!("https://{name}.test"), None, cx)
                 })
                 .to_vec()
         });
@@ -1447,25 +1450,29 @@ mod start_tests {
         })
     }
 
-    /// A link that opens Studio connects the server it names alone, once the CLI's targets
-    /// are listed: the start's window does not ask for a graph, so the other servers are not
-    /// connected. Before, the start connected every server the CLI lists, a link or not.
+    /// A link that opens Studio connects the server it names alone, once the operator file is
+    /// read: the start's window does not ask for a graph, so the other servers are not
+    /// connected.
     #[gpui::test]
     fn a_link_at_a_start_connects_its_server_alone(cx: &mut TestAppContext) {
         let (registry, servers, asked) = studio_with_servers(cx);
-        registry.update(cx, |registry, cx| registry.set_listed_for_tests(false, cx));
+        registry.update(cx, |registry, cx| {
+            registry.set_sources_read_for_tests(false, cx)
+        });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         cx.update(|window, cx| ask_for_graph(&workspace, window, cx));
-        cx.update(|_, cx| open_link("omnigraph-studio://graph?server=http://c.test&graph=g", cx));
+        cx.update(|_, cx| open_link("omnigraph-studio://graph?server=https://c.test&graph=g", cx));
         cx.run_until_parked();
         assert_eq!(
             connected(&servers, cx),
             [false, false, false],
-            "waiting for the list"
+            "waiting for the sources"
         );
         assert!(asked.lock().unwrap().is_empty());
 
-        registry.update(cx, |registry, cx| registry.set_listed_for_tests(true, cx));
+        registry.update(cx, |registry, cx| {
+            registry.set_sources_read_for_tests(true, cx)
+        });
         cx.run_until_parked();
         assert_eq!(connected(&servers, cx), [false, false, true]);
         let hosts = std::mem::take(&mut *asked.lock().unwrap());
@@ -1478,91 +1485,6 @@ mod start_tests {
         });
     }
 
-    /// Studio with CLI target `law` at `http://law.test`, default graph `law`, whose CLI
-    /// reports digests of all b and all a for it.
-    fn studio_with_a_cli_target(cx: &mut TestAppContext) -> (Entity<Connection>, Asked) {
-        let (registry, _servers, asked) = studio_with_servers(cx);
-        let law = registry.update(cx, |registry, cx| {
-            registry.set_target_digests_for_tests(HashMap::from([(
-                "law".to_owned(),
-                Ok(graph_store::cli::TargetDigests {
-                    binding: format!("sha256:{}", "b".repeat(64)),
-                    home: format!("sha256:{}", "a".repeat(64)),
-                    default_graph: Some("law".into()),
-                }),
-            )]));
-            registry.add_cli_target_for_tests("law", "http://law.test", "law", cx)
-        });
-        (law, asked)
-    }
-
-    fn cli_link(target: &str, binding: char, home: char, graph: Option<&str>) -> String {
-        let graph = graph
-            .map(|graph| format!("&graph={graph}"))
-            .unwrap_or_default();
-        format!(
-            "omnigraph-studio://open?target={target}&binding=sha256:{}&home=sha256:{}{graph}",
-            binding.to_string().repeat(64),
-            home.to_string().repeat(64)
-        )
-    }
-
-    /// A link from `omnigraph studio` names a CLI target; once the digests it carries are what
-    /// this computer's CLI reports for the target, its server opens, on the graph the link names,
-    /// else the target's default graph. The check runs after the link is parsed, so a start's
-    /// window waits for it as for any link.
-    #[gpui::test]
-    fn a_link_from_the_cli_opens_its_target_once_the_digests_match(cx: &mut TestAppContext) {
-        let (law, asked) = studio_with_a_cli_target(cx);
-        let (workspace, cx) = cx.add_window_view(Workspace::new);
-        cx.cx
-            .update(|cx| open_link(&cli_link("law", 'b', 'a', None), cx));
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            assert!(workspace.toast_messages().is_empty(), "nothing refused");
-            let session = workspace.session().unwrap().read(cx);
-            assert_eq!(session.graph_id, "law", "the target's default graph");
-            assert_eq!(session.connection, law);
-        });
-        let hosts = std::mem::take(&mut *asked.lock().unwrap());
-        assert!(hosts.iter().all(|host| host == "law.test"), "{hosts:?}");
-
-        cx.cx
-            .update(|cx| open_link(&cli_link("law", 'b', 'a', Some("cases")), cx));
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            let session = workspace.session().unwrap().read(cx);
-            assert_eq!(session.graph_id, "cases", "the graph the link names");
-        });
-    }
-
-    /// A link whose digests are not the CLI's here (made on another computer, or before the target
-    /// changed), or whose target the CLI does not list, opens nothing and says which differs.
-    #[gpui::test]
-    fn a_link_from_the_cli_is_refused_when_its_digests_differ(cx: &mut TestAppContext) {
-        let (_law, _asked) = studio_with_a_cli_target(cx);
-        let (workspace, cx) = cx.add_window_view(Workspace::new);
-        for (link, said) in [
-            (cli_link("law", 'c', 'a', None), "binding digest differs"),
-            (cli_link("law", 'b', 'c', None), "home digest differs"),
-            (
-                cli_link("tax", 'b', 'a', None),
-                "does not know a CLI target named tax",
-            ),
-        ] {
-            cx.cx.update(|cx| open_link(&link, cx));
-            cx.run_until_parked();
-            workspace.read_with(cx, |workspace, _| {
-                assert!(workspace.session().is_none(), "{link}");
-                let toasts = workspace.toast_messages();
-                assert!(
-                    toasts.last().is_some_and(|toast| toast.contains(said)),
-                    "{link}: {toasts:?}"
-                );
-            });
-        }
-    }
-
     /// A reopened window connects its own graphs' servers and no other; the Open dialog,
     /// listing every server, connects the rest.
     #[gpui::test]
@@ -1570,8 +1492,8 @@ mod start_tests {
         let (_registry, servers, asked) = studio_with_servers(cx);
         let saved: SavedWindow = serde_json::from_value(serde_json::json!({
             "graphs": [
-                {"target": "a", "url": "http://a.test", "graph": "notes", "branch": "main"},
-                {"target": "b", "url": "http://b.test", "graph": "people", "branch": "main"},
+                {"address": {"server": "https://a.test", "graph": "notes"}, "branch": "main"},
+                {"address": {"server": "https://b.test", "graph": "people"}, "branch": "main"},
             ],
             "shown": 1,
         }))
@@ -1630,37 +1552,83 @@ mod start_tests {
         .unwrap()
     }
 
-    /// A window that had a graph of a managed cluster open reopens it at the next start with no
-    /// CLI target naming the cluster, on the server it had, and names the cluster again when it
-    /// is saved; a window on a cluster of a control plane Studio does not hold is not reopened
-    /// (spec 021, Reopening a cluster). Before, a cluster opened from the control plane's list
-    /// was open for that run only, and the next start showed whatever a CLI target named.
-    #[gpui::test]
-    fn a_window_on_a_cluster_reopens_without_a_cli_target(cx: &mut TestAppContext) {
-        let (registry, _servers, _asked) = studio_with_servers(cx);
+    /// Studio over `list` and the operator file `operator`, holding the default control plane at
+    /// [`CLOUD`], with no sign-in kept.
+    fn studio_with_list(
+        list: GraphList,
+        operator: &str,
+        cx: &mut TestAppContext,
+    ) -> Entity<ConnectionRegistry> {
+        // A file of its own, absolute as the reader requires, holding what the test gives: Studio
+        // reads it again from disk before refusing a link.
+        let path = tempfile::tempdir().unwrap().keep().join("config.yaml");
+        std::fs::write(&path, operator).unwrap();
+        studio_with_list_at(list, path, operator, cx)
+    }
+
+    /// [`studio_with_list`], its operator file read from `path`.
+    fn studio_with_list_at(
+        list: GraphList,
+        path: std::path::PathBuf,
+        operator: &str,
+        cx: &mut TestAppContext,
+    ) -> Entity<ConnectionRegistry> {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            editor::init(cx);
+        });
+        let (scratch, _) = cx.update(ConnectionRegistry::init_for_tests);
+        let http = scratch.read_with(cx, |_, _| {
+            http_client::FakeHttpClient::create(|_| async {
+                Ok(http_client::Response::builder()
+                    .status(200)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(http_client::AsyncBody::from(
+                        r#"{"status":"ok","version":"0.17.1","internal_schema_version":18}"#,
+                    ))
+                    .unwrap())
+            })
+        });
+        let operator = OperatorFile::parse(path, operator);
+        let registry = cx.update(|cx| {
+            ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                list,
+                operator,
+                cx,
+            )
+        });
         registry.update(cx, |registry, cx| {
             registry.hold_cloud_for_tests(CLOUD, cx);
         });
-        let saved = |route: &str| -> SavedWindow {
+        registry
+    }
+
+    /// A window that had a managed graph of the list open reopens it at the next start on the
+    /// endpoint the list keeps, without the network, and saves it by its address again; a graph
+    /// no longer in the list is not reopened (spec 053).
+    #[gpui::test]
+    fn a_window_on_a_cluster_reopens_from_the_list(cx: &mut TestAppContext) {
+        let managed = Address::new(At::Cluster(cluster_identity("01I")), "notes");
+        let mut list = GraphList::new();
+        let mut entry = Entry::new(managed.clone(), Origin::ControlPlane);
+        entry.endpoint = Some("https://acme.graphs.test".into());
+        entry.label = Some("acme".into());
+        list.add(entry);
+        let registry = studio_with_list(list, "version: 1\n", cx);
+        let saved = |address: &Address| -> SavedWindow {
             serde_json::from_value(serde_json::json!({
-                "graphs": [{
-                    "target": "acme", "url": "https://acme.graphs.test", "graph": "notes",
-                    "branch": "main",
-                    "cluster": {"route": route, "organization": "org_1", "cluster_id": "01C",
-                                "incarnation": "01I"},
-                }],
+                "graphs": [{"address": address, "branch": "main"}],
                 "shown": 0,
             }))
             .unwrap()
         };
+        let removed = Address::new(At::Cluster(cluster_identity("01I")), "gone");
         let kept = cx.add_window(Workspace::new);
         let gone = cx.add_window(Workspace::new);
-        cx.update(|cx| {
-            fill_reopened(
-                vec![(kept, saved(CLOUD)), (gone, saved("https://other.test"))],
-                cx,
-            )
-        });
+        cx.update(|cx| fill_reopened(vec![(kept, saved(&managed)), (gone, saved(&removed))], cx));
         cx.run_until_parked();
         let connection = kept
             .read_with(cx, |workspace, cx| {
@@ -1670,103 +1638,317 @@ mod start_tests {
             })
             .unwrap();
         connection.read_with(cx, |connection, _| {
-            assert_eq!(connection.server.name, "acme");
             assert_eq!(connection.server.url, "https://acme.graphs.test");
             assert_eq!(connection.server.source, ServerSource::ControlPlane);
+            assert_eq!(connection.server.cluster, Some(cluster_identity("01I")));
         });
-        // What the window saves next names the cluster again, under the name and at the
-        // address it had.
         let saved_again = kept
             .read_with(cx, |workspace, cx| workspace.session_snapshot(cx))
             .unwrap();
-        let mut expected = saved(CLOUD).session;
-        expected.graphs[0].plane_owned = true;
-        assert_eq!(saved_again, expected);
-        assert_eq!(saved_again.graphs[0].cluster, Some(cluster_identity("01I")));
-        // The other window's control plane is not one Studio holds: it had nothing to reopen.
+        assert_eq!(saved_again, saved(&managed).session);
         assert!(gone.read_with(cx, |_, _| ()).is_err(), "closed");
+        assert!(registry.read_with(cx, |registry, _| registry.lists(&managed)));
     }
 
-    /// A link from `omnigraph studio` for a managed target names the cluster as its control
-    /// plane does. A matching CLI target or previously opened cluster cannot select another
-    /// credential. The control-plane answer selects the connection for the picker and graph.
-    /// An existing graph opened with another credential keeps its session and its drafts.
-    #[gpui::test]
-    fn a_link_from_the_cli_opens_a_managed_cluster(cx: &mut TestAppContext) {
-        let (registry, _servers, _asked) = studio_with_servers(cx);
-        let plane = registry.update(cx, |registry, cx| registry.hold_cloud_for_tests(CLOUD, cx));
-        plane.update(cx, |plane, _| {
-            plane.profiles.push(("work".into(), Some("org_1".into())));
-        });
-        let cli = registry.update(cx, |registry, cx| {
-            let cli =
-                registry.add_cli_target_for_tests("cli", "https://acme.graphs.test", "notes", cx);
-            registry
-                .managed_targets
-                .push(graph_store::cli_config::ManagedTarget {
-                    name: "cli".into(),
-                    profile: "work".into(),
-                    cluster_id: "01C".into(),
-                    cluster_incarnation: "01I".into(),
-                    default_graph: Some("notes".into()),
-                    endpoint: Some("https://acme.graphs.test".into()),
-                });
-            // It is also the first target the normal startup picker would display.
-            registry.connections.rotate_right(1);
-            cli
-        });
-        let (workspace, cx) = cx.add_window_view(Workspace::new);
-        let link = |api: &str| {
-            format!(
-                "omnigraph-studio://open-cluster?api={api}&organization=org_1&cluster=01C\
-                 &incarnation=01I&graph=notes"
-            )
-        };
-        let last_toast = |cx: &mut gpui::VisualTestContext| {
-            workspace.read_with(cx, |workspace, _| {
-                workspace
-                    .toast_messages()
-                    .last()
-                    .cloned()
-                    .unwrap_or_default()
-            })
-        };
+    /// The graphs each workspace window has open, the shown one first, by window.
+    fn windows_graphs(cx: &mut TestAppContext) -> Vec<Vec<String>> {
+        cx.read(|cx| {
+            studio_workspace::workspaces(cx)
+                .into_iter()
+                .map(|(workspace, _)| {
+                    let workspace = workspace.read(cx);
+                    let mut graphs: Vec<(bool, String)> = workspace
+                        .open_graphs()
+                        .into_iter()
+                        .map(|(session, shown)| (!shown, session.read(cx).graph_id.clone()))
+                        .collect();
+                    graphs.sort();
+                    graphs.into_iter().map(|(_, graph)| graph).collect()
+                })
+                .filter(|graphs: &Vec<String>| !graphs.is_empty())
+                .collect()
+        })
+    }
 
-        // A control plane Studio does not hold: a link adds none.
-        cx.cx
-            .update(|cx| open_link(&link("https://other.test"), cx));
+    /// A list with `strategy` and `knowledge` on the server at 127.0.0.1:8787, and a saved window
+    /// that had `strategy` open.
+    fn two_graphs(cx: &mut TestAppContext) -> (Entity<ConnectionRegistry>, SavedWindow) {
+        let mut list = GraphList::new();
+        for graph in ["strategy", "knowledge"] {
+            list.add(Entry::new(
+                Address::server("http://127.0.0.1:8787", graph).unwrap(),
+                Origin::Manual,
+            ));
+        }
+        let registry = studio_with_list(list, "version: 1\n", cx);
+        let saved: SavedWindow = serde_json::from_value(serde_json::json!({
+            "graphs": [{"address": {"server": "http://127.0.0.1:8787", "graph": "strategy"}, "branch": "main"}],
+            "shown": 0,
+        }))
+        .unwrap();
+        (registry, saved)
+    }
+
+    const KNOWLEDGE_LINK: &str =
+        "omnigraph-studio://graph?server=http://127.0.0.1:8787&graph=knowledge";
+
+    /// A link that starts Studio, by its argument or the platform's open-URL event, comes while
+    /// the saved windows reopen: it waits for them, then opens in a window of its own, which the
+    /// reopened window neither takes nor closes. No window shows before the reopened ones.
+    #[gpui::test]
+    fn a_link_that_starts_studio_survives_the_reopened_windows(cx: &mut TestAppContext) {
+        let (_registry, saved) = two_graphs(cx);
+        cx.update(|cx| cx.default_global::<Restoring>().running = true);
+        cx.update(|cx| open_link(KNOWLEDGE_LINK, cx));
         cx.run_until_parked();
         assert!(
-            last_toast(cx).contains("does not know the control plane at other.test"),
-            "{}",
-            last_toast(cx)
+            cx.read(|cx| cx.windows().is_empty()),
+            "no blank window first"
         );
-        cx.update(|window, cx| show_open_dialog(&workspace, window, cx));
+        cx.update(|cx| reopen_saved(vec![saved], cx));
         cx.run_until_parked();
         assert_eq!(
-            cli.read_with(cx, |c, _| c.state.clone()),
-            ConnectionState::Idle,
-            "listing a managed CLI target must not connect it"
+            windows_graphs(cx),
+            [vec!["strategy".to_owned()], vec!["knowledge".to_owned()]]
         );
+        assert!(!cx.read(|cx| cx.global::<Restoring>().running));
+    }
 
-        // Held, with no sign-in: nothing is asked of it, and a link signs in to nothing.
-        cx.cx.update(|cx| open_link(&link(CLOUD), cx));
+    /// A link to a graph no window has opens it in a new window: the window the person works in
+    /// keeps its graph and tabs. A link to a graph a window has open shows it there.
+    #[gpui::test]
+    fn a_link_never_takes_a_window_with_another_graph(cx: &mut TestAppContext) {
+        let (_registry, saved) = two_graphs(cx);
+        cx.update(|cx| reopen_saved(vec![saved], cx));
         cx.run_until_parked();
-        assert!(
-            last_toast(cx).contains("Sign in to Omnigraph Cloud"),
-            "{}",
-            last_toast(cx)
+        cx.update(|cx| open_link(KNOWLEDGE_LINK, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            windows_graphs(cx),
+            [vec!["strategy".to_owned()], vec!["knowledge".to_owned()]]
         );
-        workspace.read_with(cx, |workspace, _| assert!(workspace.session().is_none()));
+        cx.update(|cx| open_link(KNOWLEDGE_LINK, cx));
+        cx.run_until_parked();
+        assert_eq!(windows_graphs(cx).len(), 2, "shown where it is open");
+    }
 
-        // What the control plane answered decides.
-        let open = ClusterLink {
-            cluster: cluster_identity("01I"),
-            graph: Some("notes".into()),
-        };
-        let answered = |answer, cx: &mut gpui::VisualTestContext| {
-            cx.cx
-                .update(|cx| link_cluster(&open, &plane, Some(answer), cx))
+    /// A cluster's graph restored from the graph list, its control plane signed out, ends at the
+    /// page that asks for that control plane's sign-in, not at a token question: every path that
+    /// opens a cluster address reaches its credential the same way (spec 053, Credentials).
+    #[gpui::test]
+    fn a_restored_cluster_graph_asks_for_its_control_planes_sign_in(cx: &mut TestAppContext) {
+        let managed = Address::new(At::Cluster(cluster_identity("01I")), "gtm");
+        let mut list = GraphList::new();
+        let mut entry = Entry::new(managed.clone(), Origin::ControlPlane);
+        entry.endpoint = Some("https://acme.graphs.test".into());
+        list.add(entry);
+        let _registry = studio_with_list(list, "version: 1\n", cx);
+        let saved: SavedWindow = serde_json::from_value(serde_json::json!({
+            "graphs": [{"address": managed, "branch": "main"}],
+            "shown": 0,
+        }))
+        .unwrap();
+        let window = cx.add_window(Workspace::new);
+        cx.update(|cx| fill_reopened(vec![(window, saved)], cx));
+        cx.run_until_parked();
+        let page = window
+            .read_with(cx, |workspace, cx| {
+                let session = workspace.session().expect("reopened").read(cx);
+                let failure = studio_workspace::open_failure::open_failure_of(session, cx)
+                    .expect("it cannot be read yet");
+                assert_eq!(
+                    failure,
+                    studio_workspace::open_failure::OpenFailure::PlaneSignedOut
+                );
+                studio_workspace::open_failure::page(
+                    &failure,
+                    &studio_workspace::open_failure::graph_name(session, cx),
+                    &studio_workspace::open_failure::place_of(session, cx),
+                )
+            })
+            .unwrap();
+        assert_eq!(page.title, "Sign in to Omnigraph Cloud to open gtm");
+        assert_eq!(
+            page.offers,
+            [
+                studio_workspace::open_failure::Offer::SignInToPlane,
+                studio_workspace::open_failure::Offer::OpenGraph
+            ]
+        );
+    }
+
+    /// The last toast `workspace` said.
+    fn last_toast(workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> String {
+        workspace.read_with(cx, |workspace, _| {
+            workspace
+                .toast_messages()
+                .last()
+                .map(|toast| toast.to_string())
+                .unwrap_or_default()
+        })
+    }
+
+    /// A link resolves as spec 053 says: a graph in the list opens; a server a source on this
+    /// computer offers is asked about, then added and opened; any other server, and a control
+    /// plane Studio does not hold, is refused with the words to trust it, and nothing is added.
+    #[gpui::test]
+    fn a_link_opens_a_listed_graph_and_asks_before_adding_one(cx: &mut TestAppContext) {
+        let listed = Address::server("https://listed.test", "crm").unwrap();
+        let mut list = GraphList::new();
+        list.add(Entry::new(listed.clone(), Origin::Manual));
+        let registry = studio_with_list(
+            list,
+            "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: http://127.0.0.1:8787\n    auth: {provider: anonymous}\n",
+            cx,
+        );
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+
+        // Rule 1: in the list.
+        cx.cx.update(|cx| {
+            open_link(
+                "omnigraph-studio://node?server=https%3A%2F%2FLISTED.test%2F&graph=crm&type=Person&id=p-17",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let session = workspace.session().expect("opened").read(cx);
+            assert_eq!(session.graph_id, "crm");
+            assert_eq!(session.address, listed);
+        });
+
+        // Rule 3: a server no source offers is refused.
+        cx.cx.update(|cx| {
+            open_link(
+                "omnigraph-studio://graph?server=https://elsewhere.test&graph=g",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            last_toast(&workspace, cx),
+            "This link names https://elsewhere.test, which Studio doesn't know. Add it with Add by \
+             address if you trust it."
+        );
+        // Rule 2: a control plane Studio does not hold is refused.
+        cx.cx.update(|cx| {
+            open_link(
+                "omnigraph-studio://graph?api=https://other.test&organization=org_1&cluster=01C\
+                 &incarnation=01I&graph=notes",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            last_toast(&workspace, cx),
+            "This link names the control plane https://other.test, which Studio doesn't know. Add \
+             it with Add by address if you trust it."
+        );
+        assert_eq!(
+            registry.read_with(cx, |registry, _| registry.entries().len()),
+            1,
+            "nothing added"
+        );
+
+        // Rule 3: the operator file offers this server, so the link asks; Add and open adds it,
+        // from a link, and opens it.
+        cx.cx.update(|cx| {
+            open_link(
+                "omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A8787&graph=knowledge",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace
+                    .active_modal::<studio_workspace::Confirm>()
+                    .is_some(),
+                "the question"
+            );
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        let added = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
+        registry.read_with(cx, |registry, _| {
+            assert_eq!(registry.entry(&added).unwrap().origin, Origin::Link);
+        });
+        // In a window of its own: the window that answered keeps its graph.
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.session().unwrap().read(cx).graph_id, "crm");
+        });
+        let (window, _) = cx
+            .cx
+            .read(|cx| studio_workspace::window_with_graph(&added, cx))
+            .expect("opened");
+        assert_ne!(window, gpui::VisualContext::window_handle(cx));
+    }
+
+    /// A link to a server the operator file gained a moment ago (`omnigraph target add`, then
+    /// `omnigraph studio`, as the onboarding guide ends) is asked about, not refused: Studio
+    /// reads the file as it is before refusing a server no source offers.
+    #[gpui::test]
+    fn a_link_to_a_server_just_added_to_the_operator_file_is_asked_about(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.yaml");
+        std::fs::write(&path, "version: 1\n").unwrap();
+        studio_with_list_at(GraphList::new(), path.clone(), "version: 1\n", cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.run_until_parked();
+        std::fs::write(
+            &path,
+            "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: http://127.0.0.1:8080\n    auth: {provider: anonymous}\n",
+        )
+        .unwrap();
+        cx.cx.update(|cx| {
+            open_link(
+                "omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A8080&graph=knowledge",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace
+                    .active_modal::<studio_workspace::Confirm>()
+                    .is_some(),
+                "asked to add it, not refused"
+            );
+        });
+    }
+
+    /// A managed graph not in the list is read from its control plane, which decides: another
+    /// cluster, the cluster made again, one with no data endpoint yet and one the person may not
+    /// see are refused with what to do; one it answers for is asked about, with the
+    /// organization's and the cluster's names, and added with its endpoint.
+    #[gpui::test]
+    fn a_cluster_link_asks_its_control_plane_first(cx: &mut TestAppContext) {
+        let registry = studio_with_list(GraphList::new(), "version: 1\n", cx);
+        let plane = registry
+            .read_with(cx, |registry, cx| registry.plane_at(CLOUD, cx))
+            .unwrap();
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(
+                vec![control_client::OrganizationSummary {
+                    organization_id: "org_1".into(),
+                    name: Some("Acme".into()),
+                }],
+                Vec::new(),
+                cx,
+            )
+        });
+        let address = Address::new(At::Cluster(cluster_identity("01I")), "notes");
+        let answered = |answer, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                link_cluster(
+                    &address,
+                    &cluster_identity("01I"),
+                    &plane,
+                    "Acme",
+                    Some(answer),
+                    cx,
+                )
+            })
         };
         let mut wrong_id = cluster_detail("01I", Some("https://acme.graphs.test"));
         wrong_id.data.cluster.cluster_id = "other".into();
@@ -1786,86 +1968,39 @@ mod start_tests {
                 .unwrap_err()
                 .contains("no data endpoint to open yet: it is provisioning")
         );
-        let unanswered = answered(Err(control_client::ControlError::NotFound(None)), cx);
-        assert!(
-            unanswered
-                .unwrap_err()
-                .starts_with("Omnigraph Cloud did not answer")
-        );
-        assert_eq!(
-            registry.read_with(cx, |r, _| r.connections.len()),
-            4,
-            "none opened"
-        );
-        let connection = answered(
+        for refused in [
+            control_client::ControlError::NotFound(None),
+            control_client::ControlError::Forbidden(None),
+        ] {
+            assert_eq!(
+                answered(Err(refused), cx).unwrap_err(),
+                "You don't have access to this cluster in Acme. Ask someone in the organization \
+                 to add you."
+            );
+        }
+        let (question, entry) = answered(
             Ok(cluster_detail("01I", Some("https://acme.graphs.test/"))),
             cx,
         )
-        .expect("opened");
-        connection.read_with(cx, |connection, _| {
-            assert_eq!(
-                connection.server.url.trim_end_matches('/'),
-                "https://acme.graphs.test"
-            );
-            assert_eq!(connection.server.source, ServerSource::ControlPlane);
+        .unwrap();
+        assert_eq!(question, "Add notes from Acme / acme to your graphs?");
+        assert_eq!(entry.address, address);
+        assert_eq!(entry.cluster_name.as_deref(), Some("acme"));
+        assert_eq!(entry.origin, Origin::Link);
+        assert_eq!(entry.endpoint.as_deref(), Some("https://acme.graphs.test/"));
+        let unsigned = cx.update(|cx| {
+            link_cluster(&address, &cluster_identity("01I"), &plane, "Acme", None, cx)
         });
-
-        // The connection is known, but a fresh link still requires Studio to be signed in.
-        cx.cx.update(|cx| open_link(&link(CLOUD), cx));
-        cx.run_until_parked();
-        assert!(last_toast(cx).contains("Sign in to Omnigraph Cloud"));
-        workspace.read_with(cx, |workspace, _| assert!(workspace.session().is_none()));
-
-        // Without a graph the picker stays on the control-plane connection at this address.
-        cx.cx
-            .update(|cx| open_cluster_graph(connection.clone(), None, cx));
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            let picker = workspace
-                .active_modal::<OpenGraphModal>()
-                .expect("graph picker");
-            assert!(picker.read(cx).lists(&connection));
-            assert!(!picker.read(cx).lists(&cli));
-        });
-
-        // Exercise the graph handoff after a successful control-plane response, including a
-        // second connection with another credential at the same endpoint.
-        cx.cx
-            .update(|cx| open_cluster_graph(connection.clone(), Some("notes".into()), cx));
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            let session = workspace.session().expect("opened").read(cx);
-            assert_eq!(session.graph_id, "notes");
-            assert_eq!(session.connection, connection);
-        });
-        assert_eq!(
-            cli.read_with(cx, |c, _| c.state.clone()),
-            ConnectionState::Idle
-        );
-
-        // The one-window-per-graph rule protects tabs and drafts. Reusing an open session
-        // on another credential would let the managed link display its data.
-        cx.update(|window, cx| {
-            show_graph_in(&workspace, cli.clone(), "other".into(), None, window, cx)
-        });
-        cx.cx
-            .update(|cx| open_cluster_graph(connection.clone(), Some("other".into()), cx));
-        cx.run_until_parked();
         assert!(
-            last_toast(cx).contains("another connection"),
-            "{}",
-            last_toast(cx)
+            unsigned
+                .unwrap_err()
+                .starts_with("Sign in to Omnigraph Cloud")
         );
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(workspace.session().unwrap().read(cx).connection, cli);
-        });
     }
 
     /// A link that opens Studio and cannot be opened leaves its window asking for a graph: the
-    /// window waited for the link rather than ask, and asks once it is refused, whatever was
-    /// wrong with it (one from `omnigraph studio`, a server Studio does not know, which is how a
-    /// target that needs a token reads on Windows). The refusal is said too. Before, the window
-    /// stayed empty with no dialog, and the toast pointed at "Open a graph", which was not there.
+    /// window waited for the link rather than ask, and asks once it is refused. The refusal is
+    /// said too.
     #[gpui::test]
     fn a_link_refused_at_a_start_leaves_the_open_dialog(cx: &mut TestAppContext) {
         refused_at_a_start("omnigraph-studio://connect?code=abc", cx);
@@ -1874,14 +2009,13 @@ mod start_tests {
     #[gpui::test]
     fn a_link_to_an_unknown_server_at_a_start_leaves_the_open_dialog(cx: &mut TestAppContext) {
         refused_at_a_start(
-            "omnigraph-studio://graph?server=http://unknown.test&graph=g",
+            "omnigraph-studio://graph?server=https://unknown.test&graph=g",
             cx,
         );
     }
 
     /// A link refused while no window is open (on macOS Studio runs on with none) opens a window
-    /// that says why and asks for a graph. Before, the new window showed the refusal alone, and
-    /// it pointed at "Open a graph", which was not there.
+    /// that says why and asks for a graph.
     #[gpui::test]
     fn a_link_refused_with_no_window_asks_for_a_graph(cx: &mut TestAppContext) {
         let _studio = studio_with_servers(cx);
@@ -1901,11 +2035,15 @@ mod start_tests {
     /// `link` opens Studio, whose one window would ask for a graph, and is refused.
     fn refused_at_a_start(link: &str, cx: &mut TestAppContext) {
         let (registry, servers, _asked) = studio_with_servers(cx);
-        registry.update(cx, |registry, cx| registry.set_listed_for_tests(false, cx));
+        registry.update(cx, |registry, cx| {
+            registry.set_sources_read_for_tests(false, cx)
+        });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         cx.update(|window, cx| ask_for_graph(&workspace, window, cx));
         cx.update(|_, cx| open_link(link, cx));
-        registry.update(cx, |registry, cx| registry.set_listed_for_tests(true, cx));
+        registry.update(cx, |registry, cx| {
+            registry.set_sources_read_for_tests(true, cx)
+        });
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.session().is_none());
@@ -1919,28 +2057,28 @@ mod start_tests {
         );
     }
 
-    /// A start that reopens no window asks for a graph only after the links that came while
-    /// the CLI's targets were listed: one that opens its graph keeps the dialog away, and with
-    /// it every server but its own unconnected. Before, the reopened windows' path showed the
-    /// dialog at once, connecting every server, and the link then hid it.
+    /// A start that reopens no window asks for a graph only after the links that came while the
+    /// operator file was read: one that opens its graph keeps the dialog away, and with it every
+    /// server but its own unconnected.
     #[gpui::test]
     fn a_link_at_a_reopened_start_keeps_the_dialog_away(cx: &mut TestAppContext) {
         let (registry, servers, asked) = studio_with_servers(cx);
-        registry.update(cx, |registry, cx| registry.set_listed_for_tests(false, cx));
+        registry.update(cx, |registry, cx| {
+            registry.set_sources_read_for_tests(false, cx)
+        });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
         let handle = gpui::VisualContext::window_handle(cx)
             .downcast::<Workspace>()
             .unwrap();
         let gone: SavedWindow = serde_json::from_value(serde_json::json!({
-            "graphs": [{"target": "gone", "url": "http://gone.test", "graph": "g", "branch": "main"}],
+            "graphs": [{"address": {"server": "https://gone.test", "graph": "g"}, "branch": "main"}],
             "shown": 0,
         }))
         .unwrap();
-        cx.update(|_, cx| open_link("omnigraph-studio://graph?server=http://c.test&graph=g", cx));
-        // Listed, and the reopened windows filled before the link opens, as at a start: from the
-        // app, as a start fills them, since inside the window's own update `fill_reopened`
-        // could not update the window, and would ask nothing.
-        registry.update(cx, |registry, cx| registry.set_listed_for_tests(true, cx));
+        cx.update(|_, cx| open_link("omnigraph-studio://graph?server=https://c.test&graph=g", cx));
+        registry.update(cx, |registry, cx| {
+            registry.set_sources_read_for_tests(true, cx)
+        });
         cx.cx.update(|cx| fill_reopened(vec![(handle, gone)], cx));
         assert_eq!(
             connected(&servers, cx),
@@ -1955,49 +2093,6 @@ mod start_tests {
             assert!(!workspace.has_modal(), "no dialog over the link's graph");
             assert_eq!(workspace.session().unwrap().read(cx).graph_id, "g");
         });
-    }
-
-    /// A link names a server by its address alone. Of two CLI targets there, each with its own
-    /// credential, it opens with the one a window has the graph open on, and with neither open
-    /// it is refused, naming both. Before, it took whichever was listed first.
-    #[gpui::test]
-    fn a_link_to_two_servers_at_one_address_picks_no_credential(cx: &mut TestAppContext) {
-        let (registry, _servers, _asked) = studio_with_servers(cx);
-        let (work, admin) = registry.update(cx, |registry, cx| {
-            registry.set_listed_for_tests(true, cx);
-            (
-                registry.add_server_for_tests("work", "http://shared.test", None, cx),
-                registry.add_server_for_tests("admin", "http://shared.test", None, cx),
-            )
-        });
-        let (workspace, cx) = cx.add_window_view(Workspace::new);
-        let link = "omnigraph-studio://graph?server=http://shared.test&graph=g";
-        // From the app, as `OpenLink` defers it: a toast cannot be put in a window being updated.
-        cx.cx.update(|cx| open_link(link, cx));
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, _| {
-            assert!(workspace.session().is_none(), "nothing opened");
-            let said = workspace.toast_messages();
-            assert_eq!(said.len(), 1);
-            assert!(said[0].contains("work, admin"), "{said:?}");
-        });
-
-        // The graph open on `admin`: the link opens there.
-        cx.update(|window, cx| {
-            show_graph_in(&workspace, admin.clone(), "g".into(), None, window, cx)
-        });
-        cx.cx.update(|cx| open_link(link, cx));
-        cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
-            let session = workspace.session().unwrap().read(cx);
-            assert_eq!(session.graph_id, "g");
-            assert_eq!(session.connection.read(cx).server.name, "admin");
-        });
-        assert_eq!(
-            work.read_with(cx, |work, _| work.state.clone()),
-            ConnectionState::Idle,
-            "the other credential is not used"
-        );
     }
 
     /// Copy Link stays silent for a server others reach. For one on this computer it says the
@@ -2025,7 +2120,7 @@ mod start_tests {
             registry.control_planes = vec![cloud.clone()]
         });
         assert_eq!(note("https://graph.example.com", cx), None);
-        assert_eq!(note("http://a.test", cx), None);
+        assert_eq!(note("https://a.test", cx), None);
         for loopback in [
             "http://127.0.0.1:8787",
             "http://localhost:8787",
@@ -2105,8 +2200,7 @@ mod start_tests {
         assert_eq!(
             deep_link::parse(&copied.unwrap()),
             Ok(deep_link::DeepLink::Graph(deep_link::Target {
-                server: "http://a.test".into(),
-                graph: "knowledge".into(),
+                address: Address::server("https://a.test", "knowledge").unwrap(),
                 branch: Some("main".into()),
             }))
         );
@@ -2128,8 +2222,7 @@ mod start_tests {
         assert_eq!(
             deep_link::parse(&copied.unwrap()),
             Ok(deep_link::DeepLink::Graph(deep_link::Target {
-                server: "http://a.test".into(),
-                graph: "knowledge".into(),
+                address: Address::server("https://a.test", "knowledge").unwrap(),
                 branch: Some("review".into()),
             }))
         );
@@ -2154,6 +2247,63 @@ mod start_tests {
         let (_workspace, cx) = cx.add_window_view(Workspace::new);
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
+    }
+
+    /// `graph` on `server`, put in the list by hand.
+    fn listed(server: &Entity<Connection>, graph: &str, cx: &mut TestAppContext) -> Address {
+        let registry = cx.update(|cx| ConnectionRegistry::global(cx));
+        registry.update(cx, |registry, cx| {
+            let address = Address::new(server.read(cx).server.at(), graph);
+            let entry = graph_store::graph_list::Entry::new(
+                address.clone(),
+                graph_store::graph_list::Origin::Manual,
+            );
+            registry.add_entry(entry, cx);
+            address
+        })
+    }
+
+    /// The list's actions run from a window, as the palette dispatches them: each reads every
+    /// window's workspace, the one dispatching included, so none may run inside its update.
+    /// Opening a graph no window holds, removing one, and refusing to remove the one shown.
+    #[gpui::test]
+    fn the_lists_actions_run_from_a_window(cx: &mut TestAppContext) {
+        let (registry, servers, _asked) = studio_with_servers(cx);
+        cx.update(listed_graphs::init);
+        let shown = listed(&servers[0], "notes", cx);
+        let other = listed(&servers[1], "people", cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        let open = |address: &Address| studio_actions::workspace::OpenListedGraph {
+            key: address.key(),
+            new_window: false,
+        };
+
+        cx.dispatch_action(open(&shown));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.session().unwrap().read(cx).graph_id, "notes");
+        });
+
+        cx.dispatch_action(studio_actions::workspace::RemoveListedGraph { key: other.key() });
+        cx.run_until_parked();
+        cx.dispatch_action(studio_actions::workspace::RemoveListedGraph { key: shown.key() });
+        cx.run_until_parked();
+        let left: Vec<Address> = registry.read_with(cx, |registry, _| {
+            registry
+                .entries()
+                .iter()
+                .map(|entry| entry.address.clone())
+                .collect()
+        });
+        assert_eq!(
+            left,
+            [shown],
+            "the graph shown stays until its window closes it"
+        );
     }
 }
 

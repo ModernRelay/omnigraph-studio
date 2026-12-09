@@ -302,9 +302,10 @@ what was last saved at most every 250 ms rather than serializing every tab on ev
 - Lists only `window.available_actions` from the focused element, ranked by recent use
   (persisted), with the winning binding shown. Focus returns to the previous element before the
   action runs.
-- Scope tabs: All ⌘1, Types ⌘2, Nodes ⌘3, Queries ⌘4, Branches ⌘5, Commands ⌘6. Tab hands the
-  text to the agent ("Ask") once spec 011 lands.
-  Built: text tabs under the search field (`ds::segmented`); ⌘1–⌘6 (Alt elsewhere) inside the
+- Scope tabs: All ⌘1, Graphs ⌘2, Types ⌘3, Nodes ⌘4, Queries ⌘5, Branches ⌘6, Commands ⌘7;
+  Tab shows the next scope and ⇧Tab the previous, round the tabs, except while a field of the
+  Graphs panel has the keyboard.
+  Built: text tabs under the search field (`ds::segmented`); ⌘1–⌘7 (Alt elsewhere) inside the
   palette. ⌘K opens All, ⌘P Nodes, ⌘⇧B Branches; Branches starts on the window's branch and
   every other scope on its first row, so ↵ straight after ⌘K never switches to the branch
   shown. In an open palette ⌘P and ⌘⇧B change the scope and keep the text, rather than
@@ -452,9 +453,7 @@ Its action is not registered, so the palette and the keyboard button's list leav
     field hears it lost focus), and the scope switch writes it to the scope it was typed in
     before showing the other. A
     doc comment's lines read as one paragraph. Only `agent.env` (a map) and `graphs` stay in
-    `settings.json` alone. The Omnigraph CLI (`omnigraph_cli`), the CLI Studio and the agent
-    look for first (specs 003 and 013), is under Connection (since 2026-10-22; before,
-    `agent.omnigraph_cli` under Agent, which no longer sets anything). The nav counts changed settings per section;
+    `settings.json` alone. The nav counts changed settings per section;
     search spans every section; the search box has focus when the tab opens.
   - Per-graph overrides: `graphs."<target>/<graph id>"`, the graph's one key (its CLI target's
     name and its id), which also files its saved queries (spec 007), agent conversations (spec
@@ -759,11 +758,18 @@ than styling one-off elements.
 - **Round ends only for buttons with a label.** A text button, a labelled menu trigger (a
   select, the composer's agent picker), a filter chip and a property's value, a button whose
   click edits, copies or opens it (an endpoint's node), are pills (`Shape::Pill`); everything
-  else takes the scale's corner: icon buttons (`Shape::Rounded`), fields, segments and tabs,
+  else takes the scale's corner: icon buttons (`Shape::Rounded`), fields, a labelled button
+  beside a field, or among the buttons of a panel, a graph's page or a table's selection bar
+  that holds one
+  (`ds::control_button`, a control's height and at least `size::CONTROL_BUTTON` wide, as the
+  field is: `ds::field_row` puts a field and its buttons on one line of one height and corner,
+  and `ds::command_field` is a command to copy drawn so), segments and tabs,
   the status bar's pickers and panel buttons, floating bars and the buttons set into them
   (`ds::bar_button`), chips, key caps and icon tiles (`xs`), inset panels
   (`Radii::inset_panel`, concentric in their tray) and their rows (`Radii::inset_row`), cards
-  and grid cards (`md`), drag previews. Dots and count badges stay round.
+  and grid cards (`md`), drag previews. Dots and count badges stay round. A pill among controls
+  that line up at a control's height, as a setting's do, stays a pill at that height
+  (`ds::control_pill`, `ds::control_select`).
 - **Trays, inset panels, tiles and key caps** (since 2026-10-21, after the reference command
   palette). A tray (`surface::tray`: white less 4 % in a light theme, the elevated surface in a
   dark one) holds white inset panels (`ds::inset_panel`: the document's fill inside the ring's

@@ -22,31 +22,32 @@ first: choose More info, then Run anyway. Every version is on the
 
 ## Open a graph
 
-Studio reaches your graphs through the `omnigraph` CLI, so install it first:
+Studio keeps its own list of graphs. File → Open Graph… shows them, the servers your
+`omnigraph` CLI's operator file names (`~/.omnigraph/config.yaml`, which Studio reads and never
+writes), and the clusters of Omnigraph Cloud once you sign in. Add by address takes a server's
+URL and a graph id, or another control plane's address. A server that asks for a token gets one
+from you, kept in Studio's own keychain item.
+
+A graph has a link that opens it on any computer whose Studio can reach it, with that person's
+own access: Copy Link (⌘⌥C) copies the one to the tab in front, and the CLI opens one too:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/install.sh | bash
+omnigraph studio --target <target> --graph <graph>
 ```
 
-`omnigraph target list` shows the servers the CLI knows. Open one of their graphs in Studio:
-
-```bash
-omnigraph studio --target <server> --graph <graph>
-```
-
-`omnigraph studio` (CLI 0.15 or later) launches Studio through an `omnigraph-studio://` link.
-For a server target the link names the target and graph. Studio gets the token from the CLI.
-Without `--target` the command uses your default target. The released 0.15.0 CLI opens server
-targets. A CLI that supports managed targets opens them with your Studio sign-in, even when both
-apps know the cluster. If Studio asks you to sign in to the control plane, sign in and open the
-link again. If Studio says it cannot open “open-cluster” links, update Studio and retry. On Linux,
+That needs a CLI that sends links by address (`protocols.studio` 2 in `omnigraph version
+--json`). A link to a graph in your list opens it. One to a cluster of a control plane you hold,
+or to a server your operator file names, asks before adding the graph; any other is refused.
+On Linux,
 the link reaches Studio once its desktop entry handles the scheme: copy `share/applications/omnigraph-studio.desktop` from the tarball to
 `~/.local/share/applications`, put `omnigraph-studio` on your `PATH`, then run
 `xdg-mime default omnigraph-studio.desktop x-scheme-handler/omnigraph-studio`. The Windows
 installer registers the scheme itself.
 
-Studio also lists every server target when it starts, and File → Open Graph… adds a new one.
 The server needs to run Omnigraph 0.14 or later.
+
+A server that asks for a token gets it from Studio's own keychain item for that server: type it
+where Studio asks. A token never goes in a link or an argument.
 
 ## What you can do
 

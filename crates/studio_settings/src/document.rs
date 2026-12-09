@@ -30,8 +30,10 @@ const MOST_PROBLEMS: usize = 100;
 /// Settings Studio once had, by their keys from the document's root, and all that is under them.
 /// A person's file may still name them, and nothing they could do there is worth an error at
 /// every start, so they are not reported. Their text stays, as any other key's.
-const RETIRED: [&[&str]; 8] = [
+const RETIRED: &[&[&str]] = &[
     &["agent"],
+    // The Omnigraph CLI Studio once ran (spec 053: no Studio code runs it now).
+    &["omnigraph_cli"],
     &["models"],
     &["panels"],
     &["studio", "window_style"],
@@ -789,6 +791,7 @@ mod tests {
         assert!(!is_retired(&keys(&["studio", "window_styles"])));
         assert!(is_retired(&keys(&["agent"])));
         assert!(is_retired(&keys(&["agent", "omnigraph_cli"])));
+        assert!(is_retired(&keys(&["omnigraph_cli"])));
         assert!(!is_retired(&keys(&["agents"])));
         assert!(!is_retired(&keys(&["graphs", "models"])));
     }

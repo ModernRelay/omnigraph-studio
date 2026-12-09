@@ -9,6 +9,8 @@ publish.workspace = true
 path = "src/studio_update.rs"
 
 [dependencies]
+address = { workspace = true }
+url = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }

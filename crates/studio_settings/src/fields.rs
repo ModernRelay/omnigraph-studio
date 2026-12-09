@@ -434,8 +434,7 @@ mod tests {
                 "studio.health_check_seconds",
                 "studio.show_performance",
                 "studio.auto_update",
-                "omnigraph_cli",
-                "omnigraph_cloud",
+                "default_control_plane",
                 "models.fast",
                 "models.filter",
                 "models.careful",
@@ -492,12 +491,8 @@ mod tests {
             FieldKind::Custom("font".into())
         );
         // A doc comment's lines are one paragraph.
-        assert!(!field("omnigraph_cli").description.contains('\n'));
+        assert!(!field("default_control_plane").description.contains('\n'));
         assert_eq!(field("studio.auto_update").title, "Update automatically");
-        let cli = field("omnigraph_cli");
-        assert_eq!(cli.title, "Omnigraph CLI");
-        assert_eq!(cli.kind, FieldKind::Text { nullable: true });
-        assert_eq!(cli.section, "Connection");
     }
 
     #[test]

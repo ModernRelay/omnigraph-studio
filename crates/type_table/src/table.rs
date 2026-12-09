@@ -2485,23 +2485,26 @@ impl TypeTable {
         } else if let Some(reason) = refused {
             // The set stays in view, disabled, saying what the credential lacks.
             bar = bar.child(
-                studio_ui::ds::button("bulk-property-button", "Set a property ▾")
-                    .style(ButtonStyle::Outlined)
-                    .disabled(true)
-                    .tip(studio_ui::ds::tooltip(reason)),
+                studio_ui::ds::control_button(studio_ui::ds::button(
+                    "bulk-property-button",
+                    "Set a property ▾",
+                ))
+                .style(ButtonStyle::Outlined)
+                .disabled(true)
+                .tip(studio_ui::ds::tooltip(reason)),
             );
         } else {
             bar = bar
                 .child(
                     PopoverMenu::new("bulk-property")
                         .trigger(
-                            studio_ui::ds::button(
+                            studio_ui::ds::control_button(studio_ui::ds::button(
                                 "bulk-property-button",
                                 match &chosen {
                                     Some(name) => format!("Set {name} ▾"),
                                     None => "Set a property ▾".to_owned(),
                                 },
-                            )
+                            ))
                             .style(ButtonStyle::Outlined),
                         )
                         .menu(move |window, cx| {
@@ -2535,14 +2538,14 @@ impl TypeTable {
                             .child(studio_ui::ds::field_input(self.bulk_editor.clone())),
                     )
                     .child(
-                        studio_ui::ds::button(
+                        studio_ui::ds::control_button(studio_ui::ds::button(
                             "bulk-set",
                             if saving {
                                 format!("Setting {count}…")
                             } else {
                                 format!("Set on {count} rows")
                             },
-                        )
+                        ))
                         .style(ButtonStyle::Tinted(TintColor::Accent))
                         .disabled(saving)
                         .tip(studio_ui::ds::tooltip(format!(
@@ -2556,22 +2559,25 @@ impl TypeTable {
         // A model fills the chosen property from the row's other columns (spec 019).
         if !read_only && can_fill && chosen.is_some() && self.fill.is_none() {
             bar = bar.child(
-                studio_ui::ds::button("bulk-fill", "Fill with a model…")
-                    .style(ButtonStyle::Outlined)
-                    .tip_fn(|_, cx| {
-                        studio_ui::ds::tooltip_for_action_view(
-                            "Suggest each selected row's value from its other columns",
-                            &FillColumn,
-                            cx,
-                        )
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.open_fill(window, cx))),
+                studio_ui::ds::control_button(studio_ui::ds::button(
+                    "bulk-fill",
+                    "Fill with a model…",
+                ))
+                .style(ButtonStyle::Outlined)
+                .tip_fn(|_, cx| {
+                    studio_ui::ds::tooltip_for_action_view(
+                        "Suggest each selected row's value from its other columns",
+                        &FillColumn,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.open_fill(window, cx))),
             );
         }
         // Deleting asks first, naming the rows, in its own dialog.
         let delete_refused = self.write_refusal(cx);
         bar = bar.child(
-            studio_ui::ds::button("bulk-delete", "Delete…")
+            studio_ui::ds::control_button(studio_ui::ds::button("bulk-delete", "Delete…"))
                 .style(ButtonStyle::Outlined)
                 .disabled(delete_refused.is_some())
                 .tip(studio_ui::ds::tooltip(delete_refused.unwrap_or_else(
@@ -2587,7 +2593,7 @@ impl TypeTable {
             }))
             .child(div().flex_1())
             .child(
-                studio_ui::ds::button("bulk-clear", "Clear")
+                studio_ui::ds::control_button(studio_ui::ds::button("bulk-clear", "Clear"))
                     .style(ButtonStyle::Subtle)
                     .tip(studio_ui::ds::tooltip("Clear the selection (Esc)"))
                     .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
@@ -2891,9 +2897,12 @@ impl TypeTable {
             .child(
                 PopoverMenu::new("fill-sources")
                     .trigger(
-                        studio_ui::ds::button("fill-sources-button", sources_label)
-                            .style(ButtonStyle::Outlined)
-                            .disabled(running),
+                        studio_ui::ds::control_button(studio_ui::ds::button(
+                            "fill-sources-button",
+                            sources_label,
+                        ))
+                        .style(ButtonStyle::Outlined)
+                        .disabled(running),
                     )
                     .menu(move |window, cx| {
                         let choices = choices.clone();
@@ -2937,10 +2946,10 @@ impl TypeTable {
             FillPhase::Typing => {
                 let count = self.selection.len().min(fill::MAX_ROWS);
                 row = row.child(
-                    studio_ui::ds::button(
+                    studio_ui::ds::control_button(studio_ui::ds::button(
                         "fill-run",
                         format!("Fill {}", studio_ui::plural(count, "row", "rows")),
-                    )
+                    ))
                     .style(ButtonStyle::Tinted(TintColor::Accent))
                     .tip(studio_ui::ds::tooltip(if self.needs_key {
                         models::needs_key_tip("Fill with a model")
@@ -2988,7 +2997,7 @@ impl TypeTable {
             }
         }
         row.child(div().flex_1()).child(
-            studio_ui::ds::button("fill-close", "Close")
+            studio_ui::ds::control_button(studio_ui::ds::button("fill-close", "Close"))
                 .style(ButtonStyle::Subtle)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.fill = None;

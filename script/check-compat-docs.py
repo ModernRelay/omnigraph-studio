@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every statement of what Studio supports of an Omnigraph server or CLI is checked against the
-one owner, crates/graph_store/src/compat.rs (spec 052): FLOOR, TESTED, and
-CLI_FIRST_RELEASE. Also checks that CI's rows (.github/workflows/compat.yml) and the live
+one owner, crates/graph_store/src/compat.rs (spec 052): FLOOR and TESTED. Also checks that CI's
+rows (.github/workflows/compat.yml) and the live
 test's (crates/graph_store/tests/live_compat.rs) are the TESTED set (both files must exist), that
 the floor's OpenAPI document is the floor release's, and that each statement of the range is present in
 full (a half-edited sentence fails, whichever clause of it still reads right).
@@ -24,14 +24,12 @@ def const(name):
 
 
 floor = const("FLOOR")
-cli = const("CLI_FIRST_RELEASE")
 tested_text = re.search(r"pub const TESTED: &\[&str\] = &\[([^\]]*)\]", COMPAT)
 tested = re.findall(r'"([^"]+)"', tested_text.group(1)) if tested_text else sys.exit("no TESTED")
 pin = re.search(r'^omnigraph-compiler\s*=.*tag = "v([0-9][^"]*)"', (ROOT / "Cargo.toml").read_text(), re.M)
 values = {
     "floor": floor,
     "floor_minor": ".".join(floor.split(".")[:2]),
-    "cli": cli,
     "pin": pin.group(1) if pin else sys.exit("Cargo.toml: no omnigraph-compiler tag"),
 }
 
@@ -54,9 +52,8 @@ STATEMENTS = [
     ),
     (
         "docs/development.md",
-        "- For the servers of the CLI's targets and the sample graph, the `omnigraph` CLI of "
-        "`v{cli}` or later (`graph_store::compat`). "
-        "Omnigraph's installer puts it in `~/.local/bin`:",
+        "- For the sample graph, the `omnigraph` CLI of `v{floor}` or later "
+        "(`graph_store::compat`). Omnigraph's installer puts it in `~/.local/bin`:",
     ),
     (
         "docs/deferred-engine-changes.md",
@@ -67,8 +64,7 @@ STATEMENTS = [
     (
         ".github/workflows/release.yml",
         "Studio connects to an Omnigraph server of v{floor} or later (HTTP contract 0.14); see "
-        "the README for connecting and for a sample graph. The servers of your \\`omnigraph\\` "
-        "CLI's targets need that CLI at v{cli} or later.",
+        "the README for connecting and for a sample graph.",
     ),
 ]
 

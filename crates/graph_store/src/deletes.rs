@@ -602,6 +602,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -673,6 +674,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
@@ -803,6 +805,7 @@ mod tests {
                 name: "dev".into(),
                 url: "http://127.0.0.1:8787".into(),
                 source: ServerSource::Environment,
+                cluster: None,
                 known_graphs: Vec::new(),
             };
             let http = http.clone();
@@ -1010,6 +1013,7 @@ mod tests {
             name: "dev".into(),
             url: "http://127.0.0.1:8787".into(),
             source: ServerSource::Environment,
+            cluster: None,
             known_graphs: Vec::new(),
         };
         let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());

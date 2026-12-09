@@ -207,18 +207,27 @@ impl Pattern {
 /// Which group a row belongs to; earlier groups come first when scores tie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
-    /// Studio's own actions.
-    Studio,
-    /// Quick-open rows for node and edge types.
-    Type,
+    /// The graphs of the person's list (spec 053).
+    Graph,
+    /// Quick-open rows for node types, then edge types, as the sidebar lists them.
+    NodeType,
+    EdgeType,
     /// The graph's saved views (spec 024).
     View,
     /// Open query tabs.
     Query,
-    /// Nodes found by id or label (⌘P).
-    Node,
     /// The session's branches (⌘⇧B).
     Branch,
+    /// Nodes found by id or label (⌘P).
+    Node,
+    /// Studio's own actions.
+    Studio,
+    /// The ways to add more: an address, a control plane's sign-in, the clusters.
+    Way,
+    /// What a source offers to add.
+    Offer,
+    /// Each control plane's clusters and their graphs.
+    Cluster,
     /// Actions from Zed's crates, such as the editor's.
     Other,
 }
@@ -240,7 +249,8 @@ pub struct Ranked {
 }
 
 /// Orders the candidates `include` keeps for a query. With no query: recently run first (most
-/// recent first), then Studio's actions, types and the rest, each alphabetically. With a query:
+/// recent first), then each kind in [`Group`]'s order (the graphs and what is in the graph
+/// before the commands), each alphabetically. With a query:
 /// matches only, by score plus a bonus for recent use, then the same tie-breaks.
 pub fn rank(
     candidates: &[Candidate],
@@ -372,7 +382,7 @@ mod tests {
             Candidate {
                 label: "Person".into(),
                 key: "type:Person".into(),
-                group: Group::Type,
+                group: Group::NodeType,
             },
         ]
     }
@@ -385,15 +395,15 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_query_lists_recent_then_studio_then_types_then_the_rest() {
+    fn an_empty_query_lists_recent_then_each_kind_in_its_order() {
         let candidates = candidates();
         let recent = vec!["studio::ToggleSidebar".to_owned()];
         assert_eq!(
             labels(&rank(&candidates, "", &recent, |_| true), &candidates),
             [
                 "Studio: toggle sidebar",
-                "Graph: new query",
                 "Person",
+                "Graph: new query",
                 "Editor: select all"
             ]
         );
@@ -410,7 +420,7 @@ mod tests {
         let ranked = labels(&rank(&candidates, "s", &recent, |_| true), &candidates);
         assert_eq!(ranked[0], "Studio: toggle sidebar");
         // A scope ranks only what it includes.
-        let types = |c: &Candidate| c.group == Group::Type;
+        let types = |c: &Candidate| c.group == Group::NodeType;
         assert_eq!(
             labels(&rank(&candidates, "", &recent, types), &candidates),
             ["Person"]

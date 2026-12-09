@@ -19,11 +19,14 @@ use crate::{MAX_ACCESS_SECONDS, shown};
 /// The longest access token Studio keeps, in bytes: the server refuses a longer one.
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
-/// Whom a token was issued to: its subject, which is the account, and its organization.
+/// Whom a token was issued to: its subject, which is the account, its organization, and what
+/// the person is called when the token says (its `email` claim, else its `name`): opaque ids
+/// are no name to show them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub subject: String,
     pub organization: Option<String>,
+    pub name: Option<String>,
 }
 
 /// What a token answer gave, checked.
@@ -54,10 +57,10 @@ pub struct Expected<'a> {
     pub issuer: &'a str,
     pub resource: &'a str,
     pub client_id: &'a str,
-    /// The organization the target names, which `org_id` must equal; `None` when it names none,
-    /// and the server checks it alone.
+    /// The organization `org_id` must equal, a managed cluster's; `None` when there is none, and
+    /// the server checks it alone.
     pub organization: Option<&'a str>,
-    /// What names that organization, as the refusal says it: "this target", "this profile".
+    /// What names that organization, as the refusal says it: "this cluster".
     pub organization_of: &'a str,
 }
 
@@ -330,6 +333,12 @@ fn checked(
         account: Account {
             subject: subject.to_owned(),
             organization,
+            name: ["email", "name"]
+                .into_iter()
+                .filter_map(|claim| claims.get(claim).and_then(Value::as_str))
+                .map(str::trim)
+                .find(|name| !name.is_empty())
+                .map(shown),
         },
     })
 }
@@ -374,7 +383,7 @@ mod tests {
             resource: RESOURCE,
             client_id: CLIENT,
             organization,
-            organization_of: "this target",
+            organization_of: "this cluster",
         }
     }
 
@@ -400,6 +409,7 @@ mod tests {
         let secs = 1_000_000;
         let tokens = checked(&answer(good(secs), 300), expected(Some("org_1")), now).unwrap();
         assert_eq!(tokens.account.subject, "user_1");
+        assert_eq!(tokens.account.name, None, "an id is no name");
         assert_eq!(tokens.refresh_token.as_deref(), Some("r2"));
         assert_eq!(tokens.expires_at, now + Duration::from_secs(300));
 
@@ -427,10 +437,33 @@ mod tests {
         assert!(refused(client, 300, None).contains("another client"));
         assert!(refused(good(secs), 301, None).contains("at most 300"));
         assert!(
-            refused(good(secs), 300, Some("org_2")).contains("org_1, and this target is in org_2")
+            refused(good(secs), 300, Some("org_2")).contains("org_1, and this cluster is in org_2")
         );
         let mut no_expiry = good(secs);
         no_expiry.as_object_mut().unwrap().remove("exp");
         assert!(refused(no_expiry, 300, None).contains("does not say when it expires"));
+    }
+
+    /// The person is named by the token's `email`, else its `name`, cleaned as any text from
+    /// the service is; a token with neither names nobody, and its subject is not taken for a name.
+    #[test]
+    fn a_token_names_the_person_by_email_else_name() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let named = |claims: &[(&str, &str)]| {
+            let mut token = good(1_000_000);
+            for (claim, value) in claims {
+                token[*claim] = json!(value);
+            }
+            checked(&answer(token, 300), expected(None), now)
+                .unwrap()
+                .account
+                .name
+        };
+        assert_eq!(
+            named(&[("email", "ada@example.com"), ("name", "Ada")]).as_deref(),
+            Some("ada@example.com")
+        );
+        assert_eq!(named(&[("name", "Ada\u{7}")]).as_deref(), Some("Ada"));
+        assert_eq!(named(&[("email", " ")]), None);
     }
 }

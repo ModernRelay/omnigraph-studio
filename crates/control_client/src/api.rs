@@ -209,11 +209,11 @@ pub struct DeploymentView {
     pub observation: serde_json::Value,
 }
 
-/// The body of `POST /v1/clusters/{id}/tokens`.
+/// The body of `POST /v1/clusters/{id}/tokens`. It names no lifetime: the control plane's policy
+/// decides it (DEC-08-144), and Studio renews by the answer's `expires_at`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct IdentityRequest {
     pub version: i32,
-    pub ttl_seconds: Option<i64>,
 }
 
 /// A cluster's data token. Its `Debug` withholds the token (no token is ever logged).
@@ -360,7 +360,7 @@ mod contract_tests {
                 "observation",
             ],
         ),
-        ("IdentityRequest", &["version", "ttl_seconds"]),
+        ("IdentityRequest", &["version"]),
         (
             "DataCredential",
             &["version", "token", "endpoint", "expires_at", "kid", "actor"],
@@ -507,16 +507,15 @@ mod contract_tests {
         }
     }
 
-    /// The token request is version 2 with a TTL Studio's 900 s is within.
+    /// The token request is version 2, and the lifetime it leaves out is optional there.
     #[test]
     fn the_token_request_is_within_the_document() {
         let contract = contract();
-        let schema = &contract["components"]["schemas"]["IdentityRequest"]["properties"];
-        assert_eq!(schema["version"]["minimum"], json!(2));
-        assert_eq!(schema["version"]["maximum"], json!(2));
-        let ttl = crate::DATA_TOKEN_SECONDS as i64;
-        assert!(schema["ttl_seconds"]["minimum"].as_i64().unwrap() <= ttl);
-        assert!(schema["ttl_seconds"]["maximum"].as_i64().unwrap() >= ttl);
+        let request = &contract["components"]["schemas"]["IdentityRequest"];
+        assert_eq!(request["properties"]["version"]["minimum"], json!(2));
+        assert_eq!(request["properties"]["version"]["maximum"], json!(2));
+        let required = request["required"].as_array().cloned().unwrap_or_default();
+        assert!(!required.contains(&json!("ttl_seconds")));
     }
 
     /// Answers shaped as the live service sends them decode, unknown fields and values

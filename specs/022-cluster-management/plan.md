@@ -7,8 +7,8 @@ Status: draft; waits on CP5 (Studio's sign-in allowed to make lifecycle writes) 
 Studio lists every cluster of every organization the person is a member of (spec 021), shows each
 one's state, and copies its MCP link. To change a cluster the person still leaves Studio for the
 CLI: creating one, deleting one and undoing that within its retention window, pushing its
-configuration and deploying it, and seeing who may reach it. The Settings page's Manage section
-gives the CLI command for each (constitution VI). This plan makes those changes in Studio.
+configuration and deploying it, and seeing who may reach it. This plan makes those changes in
+Studio.
 
 ## Principles
 
@@ -40,9 +40,7 @@ gives the CLI command for each (constitution VI). This plan makes those changes 
   issues data tokens. Its client names the organization of each request
   (`Omnigraph-Organization`).
 - The Omnigraph Cloud page of Settings (`crates/studio/src/cloud_settings.rs`) lists each
-  organization's clusters, and a cluster's Manage section shows its state and latest delivery
-  (`ClusterCard`, read every 30 s while open) and copies the CLI commands for status, history,
-  push, plan, apply and delete.
+  organization's clusters, and a cluster's panel copies its MCP link, endpoint and id.
 - The control plane's document (checked 2026-11-06) has:
   - `POST /v1/clusters` (`CreateRequest`: `name`, 1–64 characters, and an optional `binding`),
     `202` with the created cluster, "accepted; not yet ready".
@@ -62,7 +60,7 @@ gives the CLI command for each (constitution VI). This plan makes those changes 
 
 ## Design
 
-Each action is on the cluster's Manage section in Settings, and Create cluster is on its
+Each action is on the cluster's panel in Open a graph, and Create cluster is on its
 organization's card. The connection chip's card links to the same section.
 
 ### Create
@@ -109,7 +107,7 @@ the list again"). A `422` shows the problem's `detail` next to the field it name
 | ↵ or Delete confirms Delete, after a description that says what goes and how long Undo lasts, or that it cannot be undone | Typing the name | Constitution 1.6.0, IV: nothing is confirmed by typing (Ragnor, 2026-11-24: typing was annoying). Was "typing the name" before it |
 | An unknown outcome is read, not resent | Resending with the same `Idempotency-Key` | Constitution III; a replay is the control plane's guarantee, not a reason for Studio to send twice |
 | Members read-only | Invitations and roles | They are the organization's, not the cluster's; the web console owns them |
-| Actions in Settings' Manage section | A cluster window of its own | It is where the clusters are listed; a cluster page can follow if people manage many |
+| Actions on the cluster's panel | A cluster window of its own | It is where the clusters are listed; a cluster page can follow if people manage many |
 
 ## Deferred
 

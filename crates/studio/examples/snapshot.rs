@@ -10,6 +10,8 @@
 //! line); it is `editor::HandleInput` with the text. `click:<x>,<y>` clicks at a point in
 //! window pixels (half the PNG's, which is drawn at 2x), with `,cmd` or `,shift` held when
 //! added, `,right` for the secondary button and `,double` for a double click; `hover:<x>,<y>` moves the pointer there and rests; `scroll:<dx>,<dy>[,at=<x>:<y>]` scrolls once by that many pixels at the window's centre (or at that point) and rests, to set a case up without measuring; `key:<keystroke>` presses keys as the keymap sees them (`key:tab`, `key:cmd-4`);
+//! `signed-in` draws every control plane Studio holds signed in to a sample organization;
+//! `cluster-graphs` then has its first cluster answer with two graphs.
 //! `drag:<x1>,<y1>,<x2>,<y2>` presses at
 //! the first point, moves to the second in steps, and releases (`,shift` or `,cmd` held); `wait:<ms>` lets that long pass
 //! (for a write from outside to land between steps); `shot:<path>` saves the window as it
@@ -1242,6 +1244,85 @@ fn main() {
         if let Some(path) = spec.strip_prefix("shot:") {
             let image = cx.capture_screenshot(handle).expect("render the window");
             image.save(path).expect("write the PNG");
+            continue;
+        }
+        // `signed-in`: every control plane Studio holds is drawn signed in, to the organization
+        // Acme with two clusters, as the dialog's tests hold one: a sign-in a snapshot cannot make
+        // (it keeps no keychain and opens no browser).
+        if spec == "signed-in" {
+            cx.update(|cx| {
+                let Some(registry) = graph_store::ConnectionRegistry::try_global(cx) else {
+                    return;
+                };
+                let listed: Vec<serde_json::Value> = ["gtm", "research"]
+                    .map(|name| {
+                        serde_json::json!({
+                            "cluster_id": format!("01{}", name.to_uppercase()), "name": name,
+                            "incarnation": "01I", "canonical_root": "s3://b/c",
+                            "binding": {"mode": "github", "repository": "acme/graphs"},
+                            "state": "ready", "cell": {"namespace": "ns", "cluster": "cell"},
+                            "created_by": "u", "created_at": "2026-11-01T00:00:00Z",
+                            "data_endpoint": format!("https://{name}.graphs.example"),
+                        })
+                    })
+                    .to_vec();
+                let clusters: control_client::Envelope<control_client::ClusterList> =
+                    serde_json::from_value(serde_json::json!({
+                        "data": {"clusters": listed},
+                        "meta": {"provenance": "service_db", "assurance": "observed",
+                                 "stale": false, "observed_at": "2026-12-04T00:00:00Z"},
+                    }))
+                    .expect("a cluster list");
+                for plane in registry.read(cx).control_planes.clone() {
+                    let clusters = clusters.clone();
+                    plane.update(cx, |plane, cx| {
+                        plane.signed_in_for_test(
+                            vec![control_client::OrganizationSummary {
+                                organization_id: "org_1".into(),
+                                name: Some("Acme".into()),
+                            }],
+                            vec![("org_1".into(), graph_store::Listing::Listed(clusters))],
+                            cx,
+                        )
+                    });
+                }
+            });
+            rest(&mut cx, handle, &mut recorder, wait);
+            continue;
+        }
+        // `cluster-graphs`: the first cluster each signed-in control plane lists in `org_1`
+        // answers with the graphs `knowledge` and `notes`, as a cluster a sign-in reaches would:
+        // a list a snapshot cannot read without one.
+        if spec == "cluster-graphs" {
+            cx.update(|cx| {
+                let Some(registry) = graph_store::ConnectionRegistry::try_global(cx) else {
+                    return;
+                };
+                for plane in registry.read(cx).control_planes.clone() {
+                    let cluster = match plane.read(cx).listing("org_1") {
+                        Some(graph_store::Listing::Listed(listed)) => {
+                            listed.data.clusters.first().cloned()
+                        }
+                        _ => None,
+                    };
+                    let Some(cluster) = cluster else {
+                        continue;
+                    };
+                    let connection = registry.update(cx, |registry, cx| {
+                        registry.open_cluster(&plane, "org_1", &cluster, cx)
+                    });
+                    if let Some(connection) = connection {
+                        connection.update(cx, |connection, cx| {
+                            connection.graphs = graph_store::GraphListing::Discovered(vec![
+                                "knowledge".into(),
+                                "notes".into(),
+                            ]);
+                            cx.notify();
+                        });
+                    }
+                }
+            });
+            rest(&mut cx, handle, &mut recorder, wait);
             continue;
         }
         if let Some(ms) = spec.strip_prefix("wait:") {

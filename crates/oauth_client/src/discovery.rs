@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::fetch::{self, METADATA_TIMEOUT};
-use crate::{Refusal, host_of, reachable};
+use crate::{Refusal, host_of};
+use address::is_sendable;
 
 /// The clients a sign-in's requests go through: the target's own (its proxy and certificate
 /// authority, spec 003) for anything at the endpoint's origin, and Studio's ordinary client for
@@ -69,7 +70,7 @@ pub async fn protected_resource(
     let endpoint = clients.endpoint();
     let url = Url::parse(metadata_url)
         .ok()
-        .filter(|url| reachable(url) && url.origin() == endpoint.origin())
+        .filter(|url| is_sendable(url) && url.origin() == endpoint.origin())
         .ok_or_else(|| {
             Refusal::lasting(format!(
                 "The server named its sign-in details at {}, not on its own address, so Studio \
@@ -85,7 +86,7 @@ pub async fn protected_resource(
         .ok_or_else(|| Refusal::lasting("The server's sign-in details name no resource."))?;
     Url::parse(resource)
         .ok()
-        .filter(|url| reachable(url) && url.origin() == endpoint.origin())
+        .filter(|url| is_sendable(url) && url.origin() == endpoint.origin())
         .ok_or_else(|| {
             Refusal::lasting(format!(
                 "The server asks for tokens issued for {}, which is not the server's own \
@@ -106,7 +107,7 @@ pub async fn protected_resource(
              through one."
         }));
     };
-    if Url::parse(issuer).map_or(true, |url| url.scheme() != "https" || !reachable(&url)) {
+    if Url::parse(issuer).map_or(true, |url| url.scheme() != "https" || !is_sendable(&url)) {
         return Err(Refusal::lasting(format!(
             "The server names a sign-in service at {issuer}, which is not an HTTPS address."
         )));
@@ -153,6 +154,22 @@ impl AuthorizationServer {
     }
 }
 
+/// Where `at` publishes the well-known document `suffix`, as RFC 8414 §3.1 and RFC 9728 §3.1 both
+/// place it: `/.well-known/<suffix>` inserted between the host and `at`'s path, its terminating
+/// slash removed, so `https://host/tenant` gives `https://host/.well-known/<suffix>/tenant`.
+pub fn well_known(at: &Url, suffix: &str) -> Url {
+    let mut url = at.clone();
+    let path = at.path().trim_end_matches('/');
+    url.set_path(&format!("/.well-known/{suffix}{path}"));
+    url.set_fragment(None);
+    url
+}
+
+/// Where the protected resource `resource` publishes its metadata (RFC 9728 §3.1).
+pub fn protected_resource_metadata(resource: &Url) -> Url {
+    well_known(resource, "oauth-protected-resource")
+}
+
 /// Fetches and checks the metadata of `issuer`: RFC 8414's well-known path, inserted after the
 /// host, else OpenID Connect discovery's, appended to the issuer. Its `issuer` must be exactly
 /// the one the resource named.
@@ -165,9 +182,7 @@ pub async fn authorization_server(
             "The sign-in service's address, {issuer}, cannot be read."
         ))
     })?;
-    let path = named.path().trim_end_matches('/');
-    let mut oauth = named.clone();
-    oauth.set_path(&format!("/.well-known/oauth-authorization-server{path}"));
+    let oauth = well_known(&named, "oauth-authorization-server");
     let openid = Url::parse(&format!(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
@@ -245,7 +260,7 @@ fn described(
             Some(value) => value
                 .as_str()
                 .and_then(|url| Url::parse(url).ok())
-                .filter(reachable)
+                .filter(is_sendable)
                 .map(Some)
                 .ok_or_else(|| {
                     Refusal::lasting(format!(
@@ -755,6 +770,25 @@ mod tests {
         assert!(
             failed.passing && failed.why.contains("does not accept"),
             "{failed}"
+        );
+    }
+
+    /// The well-known path goes between the host and the path, as RFC 9728 §3.1 and RFC 8414
+    /// §3.1 place it; a resource at the root has none after it.
+    #[test]
+    fn well_known_documents_sit_between_the_host_and_the_path() {
+        let at = |text: &str| protected_resource_metadata(&Url::parse(text).unwrap()).to_string();
+        assert_eq!(
+            at("https://resource.example.com/resource1"),
+            "https://resource.example.com/.well-known/oauth-protected-resource/resource1"
+        );
+        assert_eq!(
+            at("https://platform.example/"),
+            "https://platform.example/.well-known/oauth-protected-resource"
+        );
+        assert_eq!(
+            at("https://host:8443/tenant/v1/"),
+            "https://host:8443/.well-known/oauth-protected-resource/tenant/v1"
         );
     }
 }

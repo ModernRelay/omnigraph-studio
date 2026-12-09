@@ -1,6 +1,6 @@
 //! What a workspace remembers between runs (spec 002): the window's bounds, and per graph (its
-//! one key, `<target>@<address>/<graph>`) the open tabs, the active tab and which panels are
-//! shown. Plain JSON under Studio's data directory; no database.
+//! one key, its address's, `graph_list::Address::key`) the open tabs, the active tab and which
+//! panels are shown. Plain JSON under Studio's data directory; no database.
 //!
 //! A tab is remembered only if its item returns [`SavedItem`] from `Item::serialize`, and comes
 //! back only if a feature registered its kind with `register_item_kind`: this module keeps what
@@ -67,11 +67,20 @@ fn saving() -> bool {
     !cfg!(test) && restore_enabled()
 }
 
+/// The folder of the data directory that holds each graph's tabs and drafts.
+const WORKSPACES: &str = "workspaces";
+
 fn workspaces_dir() -> PathBuf {
-    studio_settings::data_dir().join("workspaces")
+    studio_settings::data_dir().join(WORKSPACES)
 }
 
-/// A file name for a graph's key (`<target>@<address>/<graph>`, `GraphSession::overrides_key`):
+/// The file under the data directory `data` that holds the tabs and drafts of the graph whose
+/// key is `key`: `workspaces/<its name>` ([`file_name`]).
+pub fn workspace_file(data: &Path, key: &str) -> PathBuf {
+    data.join(WORKSPACES).join(file_name(key))
+}
+
+/// A file name for a graph's key (`GraphSession::overrides_key`):
 /// a stable FNV-1a hash, so names need no escaping.
 fn file_name(key: &str) -> String {
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
@@ -204,26 +213,12 @@ pub struct SavedSession {
     pub shown: usize,
 }
 
-/// A graph a window had open, by its server's name and address and its id (spec 002), as
-/// its saved state is filed (`GraphSession::overrides_key`): a window whose target the CLI no
-/// longer lists at that address is not reopened, so a name given to another server does not
-/// reopen the graphs of the server that had it. A managed cluster is named by its control plane
-/// too, so its window reopens whether or not a CLI target names the cluster (spec 021,
-/// Reopening a cluster).
+/// A graph a window had open, by its address and the branch it was on (spec 053): the window
+/// reopens it at the next start while it is in the graph list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedGraph {
-    pub target: String,
-    /// The target's address (`ServerEntry::url`).
-    pub url: String,
-    pub graph: String,
+    pub address: graph_store::graph_list::Address,
     pub branch: String,
-    /// The managed cluster the server was, as its control plane names it; none for a server
-    /// that is no managed cluster, and in a file an earlier Studio wrote.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cluster: Option<graph_store::ClusterIdentity>,
-    /// This window used Studio’s sign-in to the cluster’s control plane.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub plane_owned: bool,
 }
 
 /// A window to reopen at the next start: its graphs and where it was.
@@ -593,12 +588,9 @@ mod tests {
 
     fn graph(name: &str) -> SavedGraph {
         SavedGraph {
-            target: "example".into(),
-            url: "https://example.test".into(),
-            graph: name.into(),
+            address: graph_store::graph_list::Address::server("https://example.test", name)
+                .unwrap(),
             branch: "main".into(),
-            cluster: None,
-            plane_owned: false,
         }
     }
 
@@ -639,9 +631,8 @@ mod tests {
         assert_eq!(parse_session(&text), Some(windows));
         assert_eq!(parse_session("{}"), Some(Vec::new()));
         assert_eq!(parse_session("not json"), None);
-        // A graph of a managed cluster names the cluster as its control plane does, so its
-        // window reopens with no CLI target naming it (spec 021); a graph without one, as every
-        // graph in a file an earlier Studio wrote, reads as before and writes no `cluster`.
+        // A graph is saved by its address: a managed cluster's names the cluster as its control
+        // plane does (spec 053).
         let cluster = graph_store::ClusterIdentity {
             route: "https://control.test".into(),
             organization: "org_1".into(),
@@ -649,32 +640,29 @@ mod tests {
             incarnation: "01I".into(),
         };
         let on_cluster = SavedGraph {
-            cluster: Some(cluster),
-            plane_owned: true,
-            ..graph("crm")
+            address: graph_store::graph_list::Address::new(
+                graph_store::graph_list::At::Cluster(cluster),
+                "crm",
+            ),
+            branch: "main".into(),
         };
         let text = serde_json::to_string(&on_cluster).unwrap();
-        assert!(text.contains(r#""cluster":{"route":"https://control.test","organization":"org_1","cluster_id":"01C","incarnation":"01I"}"#), "{text}");
+        assert_eq!(
+            text,
+            r#"{"address":{"cluster":{"route":"https://control.test","organization":"org_1","cluster_id":"01C","incarnation":"01I"},"graph":"crm"},"branch":"main"}"#
+        );
         assert_eq!(
             serde_json::from_str::<SavedGraph>(&text).unwrap(),
             on_cluster
         );
-        let legacy = text.replace(r#","plane_owned":true"#, "");
-        let restored = serde_json::from_str::<SavedGraph>(&legacy).unwrap();
-        assert!(!restored.plane_owned);
-        assert_eq!(restored.cluster, on_cluster.cluster);
-        let before =
-            r#"{"target":"example","url":"https://example.test","graph":"crm","branch":"main"}"#;
         assert_eq!(
-            serde_json::from_str::<SavedGraph>(before).unwrap(),
-            graph("crm")
+            serde_json::to_string(&graph("crm")).unwrap(),
+            r#"{"address":{"server":"https://example.test","graph":"crm"},"branch":"main"}"#
         );
-        assert_eq!(serde_json::to_string(&graph("crm")).unwrap(), before);
-        // An earlier build's file names its graphs by their server's address alone, or by
-        // their target's name alone: it is set aside.
+        // A file that names its graphs in another shape is set aside.
         for graph in [
             r#"{"server_url":"http://a","graph":"g","branch":"main"}"#,
-            r#"{"target":"a","graph":"g","branch":"main"}"#,
+            r#"{"target":"a","url":"http://a","graph":"g","branch":"main"}"#,
         ] {
             let file = format!(r#"{{"windows":[{{"graphs":[{graph}]}}]}}"#);
             assert_eq!(parse_session(&file), None, "{graph}");
@@ -693,7 +681,7 @@ mod tests {
             windows
                 .saved()
                 .iter()
-                .map(|window| window.session.graphs[0].graph.clone())
+                .map(|window| window.session.graphs[0].address.graph.clone())
                 .collect()
         };
         assert_eq!(
@@ -748,7 +736,7 @@ mod tests {
                     .windows
                     .saved()
                     .iter()
-                    .map(|window| window.session.graphs[0].graph.clone())
+                    .map(|window| window.session.graphs[0].address.graph.clone())
                     .collect()
             })
         };

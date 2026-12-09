@@ -8,6 +8,11 @@ card; Omnigraph Cloud as a default control plane, which reaches clusters without
 so on Windows · 2026-11-05. A cluster reopened at the next start by the window that had it
 open, and opened from `omnigraph studio`'s link: [the amendment](reopening.md) · 2026-11-10
 
+Superseded in part by [spec 053](../053-graph-list/plan.md): a managed graph is an entry of
+Studio's graph list, under its control plane's route, so "Studio keeps no list" and the
+`open-cluster` link no longer describe Studio; the control planes Studio holds are derived from
+the `default_control_plane` setting, the operator file's profiles, the list and Add by address.
+
 ## Problem
 
 Studio reaches a managed cluster only through the Omnigraph CLI. It knows the clusters the CLI
@@ -75,10 +80,11 @@ token. The control plane answers all of this over HTTP; Studio does not ask it.
   - `GET /v1/clusters/{id}` adds `service_observation`; `GET /v1/clusters/{id}/status` returns
     `source`, `requested`, `delivery` (the latest deployment) and `observed`, which the
     document leaves untyped.
-  - `POST /v1/clusters/{id}/tokens` with `{"version": 2, "ttl_seconds": 60–86400}` (default
-    3600) returns `{version, token, endpoint, expires_at, actor, kid}`. It needs the person's
-    explicit admission to the cluster, refuses an `Idempotency-Key`, and caps its body at
-    64 KiB. This is the exchange the CLI makes for Studio today.
+  - `POST /v1/clusters/{id}/tokens` with `{"version": 2, "ttl_seconds": 60–86400}`, default
+    and capped at 300 s for every principal (DEC-08-144), returns `{version, token, endpoint,
+    expires_at, actor, kid}`. A person is eligible by active membership of the organization; a
+    client such as Studio also needs `tokens` in the ceiling its operator allowed it, else 403
+    `cluster_admission_missing`. It refuses an `Idempotency-Key` and caps its body at 64 KiB. This is the exchange the CLI makes for Studio today.
   - The rest is configuration, deployments (plans, delivery, a 60 s event stream, cancel,
     history, the change lease), cluster lifecycle (create, adopt, delete, undo) and the
     organization's members and invitations.
@@ -146,17 +152,16 @@ typed (Deferred).
 
 ### The data token
 
-While the control plane holds a sign-in, Studio asks it for a managed cluster's data token in
-place of `credentials export`, whether or not the cluster's 401 offers a sign-in of its own:
+While the control plane holds a sign-in, Studio asks it for a managed cluster's data token,
+whether or not the cluster's 401 offers a sign-in of its own:
 
-- `POST /v1/clusters/{id}/tokens` with `{"version": 2, "ttl_seconds": 900}`, 15 s, at most
-  64 KiB. The token is kept in memory only and sent only to the returned `endpoint`, which must
-  equal the cluster's `data_endpoint`; any other is refused and the token dropped.
+- `POST /v1/clusters/{id}/tokens` with `{"version": 2}`, 15 s, at most 64 KiB. It names no
+  lifetime: the control plane's policy decides it, and Studio renews by `expires_at`. The token
+  is kept in memory only and sent only to the returned `endpoint`, which must equal the
+  cluster's `data_endpoint`; any other is refused and the token dropped.
 - It is asked for again 60 s before `expires_at`, and on a 401 from the cluster once per
   minute at most. A request whose answer is lost is not re-sent on its own; the next read that
   needs the token asks again.
-- Without a control-plane sign-in, the CLI's export stays the token source (spec 003).
-- This makes managed clusters usable on Windows, where the CLI exports no token.
 
 The control plane's token is preferred over the cluster's own sign-in (spec 016), so one
 sign-in serves every organization's clusters. A cluster's own sign-in binds the person's one
@@ -165,39 +170,43 @@ a sign-in on the web for each organization. Without a control-plane sign-in, a c
 offers its own is signed in to as before. When the plane signs in later, a cluster that asked
 for its own sign-in and holds none takes the plane's token; one that holds a sign-in keeps it.
 
-### The settings pages
+### Where clusters are shown
 
-Omnigraph Cloud and the clusters are two sections of Settings, since clusters need not be
-Omnigraph Cloud's: a CLI profile may name another control plane (2026-11-06; the first version
-put both on one page).
+Settings has one section for this, **Omnigraph Cloud**: the `default_control_plane` address
+(spec 053), and under it Omnigraph Cloud's sign-in: what it holds, with Sign in, Cancel, or Sign
+out and Refresh. Nothing is listed there.
 
-- **Omnigraph Cloud**: the `omnigraph_cloud` address, and under it Omnigraph Cloud's sign-in:
-  what it holds, with Sign in, Cancel, or Sign out and Refresh, and the CLI profiles that use
-  it. Nothing is listed here.
-- **Clusters**, after it: every control plane Studio holds, each under its name ("Omnigraph
-  Cloud", or its host). A plane not signed in to shows its Sign in; another plane than
-  Omnigraph Cloud shows its sign-in over its organizations, since it has no section of its own.
-- **Each organization**, by name, with the CLI profiles in it, and a card of its clusters (purged
-  ones counted, not listed). A cluster shows its state and CLI target, Copy MCP link, and its MCP
-  link, data endpoint, id and repository, each copied with a click.
-- **Manage**, on each cluster, opens a section under it, one cluster at a time: its state and
-  latest delivery, read as the connection chip's card reads them while the section is open, and
-  the CLI command for each change Studio does not make (VI): status, history, push, plan, apply
-  and delete, through the CLI target that names the cluster, or first the `omnigraph target add`
-  that keeps it as one. Making these changes in Studio is spec 022.
+Every control plane's organizations and clusters are in Open a graph, the palette's Graphs scope,
+under By cluster (spec 053, Open a graph; 2026-12-05, where the first versions had a Clusters
+section of Settings):
 
-The lists are read when Clusters shows and let go when it no longer does, as the Open dialog's
-are. Nothing is read on a timer.
+- **Each organization**, by name, with its clusters (purged ones counted, not listed); an
+  organization with none says how one is made, with the CLI command; a sign-in in no
+  organization says why, with Omnigraph Cloud's waitlist where it is offered (spec 047).
+- **A cluster** shows its state and the operator file's target that names it; its panel copies
+  its MCP link, data endpoint and id.
+- Changing a cluster is the CLI's, outside Studio; making those changes in Studio is spec 022.
+
+The lists are read when By cluster shows. Nothing is read on a timer.
 
 ### Errors
 
-| Answer | Shown |
-|---|---|
-| 401 (`unauthenticated`, an expired or refused token) | The control plane's row: "Sign in needed"; one silent refresh first |
-| 403 `scope_missing` | "Your role in <organization> does not allow this", with the problem's `detail` |
-| 404 on a cluster | "This cluster is no longer in <organization>" |
-| 503, 5xx, no answer | "Control plane unreachable · Retry"; graph reads to a cluster whose token is held go on |
-| A 2xx that is not `{data, meta}` | "The control plane answered in a form Studio does not read" |
+A refusal keeps the control plane's answer as it came (`ControlError`), from the request to the
+page that shows it: a cluster's page and the palette say what it is and offer what ends it, by
+who can (`Remedy`). The 403s Studio tells apart are rows of one table (`control_client::REFUSALS`),
+keyed by the problem's `type`; a new kind is a row.
+
+| Answer | Shown | Who ends it, and the offer |
+|---|---|---|
+| 401 (`unauthenticated`) | "Sign in needed", after one silent refresh | The person: Sign in |
+| 401 to the refreshed token | "This control plane refused the sign-in": the application or account is refused, not expired | The person: Sign in with another account |
+| 403 `membership_required` | "You are not a member of <organization>" | An admin of the organization: Copy access request |
+| 403 `cluster_admission_missing` | "The control plane's operator has not let Omnigraph Studio open its clusters" | The control plane's operator: Try again |
+| 403 `person_required` | "Only a person's sign-in can do this" | The person: Sign in with another account |
+| 403, any other `type` | "Your role in <organization> does not allow this", with the problem's `detail` | An admin of the organization: Copy access request |
+| 404 on a cluster | "This cluster is no longer in <organization>" | Nobody: Open a graph |
+| 503, 5xx, no answer | "Control plane unreachable"; graph reads to a cluster whose token is held go on | Nobody: Try again |
+| A 2xx that is not `{data, meta}`, another 4xx | "The control plane answered in a form Studio does not read", "The control plane refused this (<status>)" | The control plane's operator: Try again |
 
 ### The crate
 
@@ -220,7 +229,7 @@ only to the endpoint it names." `docs/architecture.md`'s layer table gains the c
 | Auth config and metadata | 10 s, 64 KiB |
 | Cluster list | 10 s, 2 MiB, once per Open dialog and on Refresh |
 | Cluster status | 10 s, 2 MiB, every 30 s while its card is open |
-| Data token | 15 s, 64 KiB, TTL 900 s, renewed 60 s before expiry |
+| Data token | 15 s, 64 KiB; the lifetime is the control plane's (300 s today); renewed 60 s before `expires_at` |
 | Token after a cluster's 401 | Once a minute at most |
 
 ### Omnigraph Cloud by default
@@ -279,7 +288,7 @@ of the client, cluster sign-ins included.
 | The control plane found through `credentials status`'s `route` | Parse `~/.omnigraph/config.yaml` | Spec 003: Studio reads no operator file. The profile already names its route and organization, without a secret |
 | Omnigraph Cloud as a default control plane, besides the profiles' | Only the profiles' routes, as at first | Without the CLI, or on Windows, nobody could reach Omnigraph Cloud from Studio. One shipped address is a setting, not a server list, and the token names the organization |
 | A cluster without a CLI target opens from the control plane, and the window that has it open reopens it (amended 2026-11-10, [the amendment](reopening.md); at first it opened for the run only) | Register it as a target from Studio | Studio keeps no server list (spec 003); registering is the CLI's, and Studio shows its command. A window naming the cluster it had open is not a list |
-| Data tokens of 900 s | The 3600 s default, or 86400 s like a cached `cluster token` | Removing admission does not retract a data token; the shorter it lives, the sooner a removal holds |
+| The request names no lifetime | Studio asks for one, such as 300 s | The lifetime is the control plane's policy (DEC-08-144, a token outlives the membership that issued it until it expires); a copy in Studio went stale once, from 3600 s to 300 s |
 | Read only, plus the data token, in the first slice | Deployments, members and cluster lifecycle | Each is a write with its own outcome rules, and the CLI already does them; reading first shows whether people want them here |
 
 ## Deferred
@@ -340,8 +349,9 @@ of the client, cluster sign-ins included.
 2. Settled (2026-11-03): the OAuth server signs with the same key as the control plane's own
    sign-in.
 3. How a person in several organizations signs in to the profile's (spec 016, question 4).
-4. Whether the list should show clusters the person may see but not open (no admission): the
-   control plane lists them; `POST /tokens` then answers 403.
+4. Settled by the control plane (2026-11-23): there is no per-cluster admission for a person;
+   membership makes every listed cluster openable, and a client also needs the `tokens`
+   ceiling. A person without `status` sees none listed rather than a refusal.
 5. Settled (2026-11-05): an account in several organizations does not choose at sign-in;
    each request names its organization (CP4), so one sign-in serves them all.
 
@@ -370,7 +380,7 @@ of the client, cluster sign-ins included.
 | 2026-11-05 | The authorize request cannot name an organization | WorkOS Connect reference, `GET /oauth2/authorize` | Parameters: `client_id`, `nonce`, `redirect_uri`, `response_type`, `scope`, `state`, PKCE. No organization, no `prompt`: `prompt=login` asking is undocumented |
 | 2026-11-05 | A person has one organization through Studio's client at a time, and every token of it follows | WorkOS Connect reference, token exchange ("`org_id` reflects the organization currently associated with the user's consent"); a live experiment: a sign-in in A, a second choosing B, then a refresh of each | Both sign-ins shared one consent (`sid`); the refresh of the token issued in A named B. Cluster sign-ins (spec 016) use the same client and consent |
 | 2026-11-05 | The control plane scopes every request to the token's `org_id` | Its source, read with its owners' access | Membership of `org_id` checked; no request names an organization; nothing lists a person's organizations |
-| 2026-11-06 | The settings page copies a cluster's MCP link and lets its lists go | `cargo test -p studio the_page_copies_a_clusters_mcp_link` | The click puts `https://acme.test/mcp` on the clipboard; hidden, the plane holds no organizations |
+| 2026-11-06 | The settings page copies a cluster's MCP link and lets its lists go | `cargo test -p studio the_page_copies_a_clusters_mcp_link` (since 2026-12-05 the clusters are in By cluster: `cargo test -p command_palette by_cluster_lists_clusters_and_manages_one`) | The click puts `https://acme.test/mcp` on the clipboard; hidden, the plane holds no organizations |
 | 2026-11-06 | A control plane's sign-in is preferred over a cluster's own | `cargo test -p graph_store a_control_plane_sign_in_is_preferred`, which fails with the preference removed | The plane's token connects a cluster that offers its own sign-in, made before or after the plane signed in, and one that offered its own already; nothing opens a browser |
 
 ## Corrections
