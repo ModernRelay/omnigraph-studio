@@ -590,11 +590,12 @@ pub struct IconButton {
     indicator_border_color: Option<Hsla>,
 }
 
-/// The ring an icon button's indicator dot is parted from its icon by, and how far past the
-/// icon's lower right corner the ringed dot sits: Zed's `IconWithIndicator` (2 px each), around
-/// Studio's dot ([`ds::size::DOT`]) where Zed's is its 6 px `Indicator`.
-const INDICATOR_RING: f32 = 2.;
-const INDICATOR_OVERHANG: f32 = 2.;
+/// The ring an icon button's indicator dot is parted from its icon by: a hairline, as Zed's
+/// `Indicator` draws its border (`border_1`). The ringed dot sits as Zed's `IconWithIndicator`
+/// sets it, the dot's own edge on the icon's lower right corner and only the ring past it, so
+/// the ring is also how far it overhangs. Zed's icon-button ring is 2 px, which on a 14 px icon
+/// cut a pale gap into the icon's strokes; Studio takes the 1 px one.
+const INDICATOR_RING: f32 = ds::size::HAIRLINE;
 
 impl IconButton {
     pub fn new(id: impl Into<ElementId>, icon: IconName) -> Self {
@@ -748,13 +749,14 @@ impl RenderOnce for IconButton {
         let icon_size = self
             .icon_size
             .unwrap_or_else(|| icon_button_icon_size(self.base.size));
+        let icon_id = self.base.id.clone();
         let indicator = self.indicator.map(|dot| {
             let id = self.base.id.clone();
             div()
                 .debug_selector(move || format!("{id}-indicator"))
                 .absolute()
-                .bottom(px(-INDICATOR_OVERHANG))
-                .right(px(-INDICATOR_OVERHANG))
+                .bottom(px(-INDICATOR_RING))
+                .right(px(-INDICATOR_RING))
                 .size(px(ds::size::DOT + 2. * INDICATOR_RING))
                 .flex()
                 .items_center()
@@ -768,6 +770,7 @@ impl RenderOnce for IconButton {
             .when_some(side, |this, side| this.w(px(side)))
             .child(
                 div()
+                    .debug_selector(move || format!("{icon_id}-icon"))
                     .relative()
                     .child(Icon::new(icon).size(icon_size).color(color))
                     .children(indicator),
@@ -1346,5 +1349,37 @@ mod tests {
             heights.push(name.size.height);
         }
         assert!(heights[1] > heights[0], "the text grew: {heights:?}");
+    }
+
+    /// An icon button's indicator: a dot of `size::DOT` in a hairline ring, the dot's edge on
+    /// the icon's lower right corner and only the ring past it, as Zed's `IconWithIndicator`
+    /// sets its dot; before, a 7 px dot in a 2 px ring, 11 px across on a 14 px icon.
+    #[gpui::test]
+    fn an_indicator_is_a_dot_in_a_hairline_ring_on_the_icons_corner(cx: &mut TestAppContext) {
+        struct Ringed;
+        impl gpui::Render for Ringed {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                use ui::prelude::*;
+                div().p(px(ds::space::LG)).child(
+                    ds::icon_button("ringed", ui::IconName::GitBranch)
+                        .indicator(Color::Accent, "A branch besides main")
+                        .indicator_border_color(Some(ds::surface::status_bar(cx))),
+                )
+            }
+        }
+        cx.update(studio_theme::init_test);
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| Ringed);
+        cx.run_until_parked();
+        let ring = cx.debug_bounds("ringed-indicator").expect("drawn");
+        let icon = cx.debug_bounds("ringed-icon").expect("drawn");
+        let side = ds::size::DOT + 2. * ds::size::HAIRLINE;
+        assert_eq!(f32::from(ring.size.width), side);
+        assert_eq!(f32::from(ring.size.height), side);
+        assert_eq!(f32::from(ring.right() - icon.right()), ds::size::HAIRLINE);
+        assert_eq!(f32::from(ring.bottom() - icon.bottom()), ds::size::HAIRLINE);
     }
 }

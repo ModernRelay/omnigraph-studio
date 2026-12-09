@@ -268,8 +268,10 @@ pub mod size {
     pub const ZED_TOOLTIP_INSET: (f32, f32) = (8., 10.);
     /// A disclosure chevron (`IconSize::XSmall`).
     pub const DISCLOSURE: f32 = 12.;
-    /// A status or type dot.
-    pub const DOT: f32 = 7.;
+    /// A status or type dot, and an icon button's indicator: Zed's `Indicator::dot` (`w_1p5`),
+    /// one size wherever a dot is drawn (a tab's unsaved work, the drafts bar, a type, a
+    /// connection, a changed property).
+    pub const DOT: f32 = 6.;
     /// A tag, a count badge, a write target: the small chips inside rows and headers. Also a
     /// switch's height.
     pub const TAG: f32 = 18.;
