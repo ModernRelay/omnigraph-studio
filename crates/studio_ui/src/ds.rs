@@ -303,6 +303,9 @@ pub mod size {
     pub const CARD_TITLE: f32 = 28.;
     /// One field's line on a card: its name, then its value, a [`TAG`] high at most.
     pub const CARD_LINE: f32 = 22.;
+    /// The band under a Cards tab's columns while rows wait to be measured or read, and the
+    /// one that says the tab stopped measuring rows without a file (spec 048, first spec 035).
+    pub const CARD_BAND: f32 = 48.;
     /// A short label before a value ("From", "To").
     pub const SHORT_LABEL: f32 = 40.;
     /// The tallest a modal grows before its body scrolls.

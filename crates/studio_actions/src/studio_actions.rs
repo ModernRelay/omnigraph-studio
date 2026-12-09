@@ -1129,6 +1129,19 @@ pub mod cards {
     #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::ShowNextFile"])]
     pub struct ShowNextCover;
 
+    /// Show each cover in its picture's shape, or every cover in a box of one shape.
+    #[derive(Clone, Debug, Default, PartialEq, Action)]
+    #[action(namespace = studio_cards)]
+    pub struct ToggleCoverShape;
+
+    /// Show or hide the cards of rows that have no file.
+    #[derive(Clone, Debug, Default, PartialEq, Action)]
+    #[action(
+        namespace = studio_cards,
+        deprecated_aliases = ["studio_gallery::ToggleRowsWithoutFile"]
+    )]
+    pub struct ToggleCardsWithoutFile;
+
     /// Make the cards larger.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::LargerTiles"])]

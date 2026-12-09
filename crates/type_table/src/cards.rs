@@ -1,7 +1,11 @@
-//! A type's nodes as cards (spec 048): a grid of columns of one width and cards of one size,
-//! each its cover (one of the node's files, fitted inside a box of one shape, when the format
-//! has one), its title and a line a field, placed in row order and never moved, one tab per
-//! set, read a page at a time at one commit. The tab keeps filters and an order of its own
+//! A type's nodes as cards (spec 048): columns of one width, each card its cover (one of the
+//! node's files, when the format has one), its title and a line a field, placed in row order
+//! into the shortest column and never moved (`masonry`), one tab per set, read a page at a
+//! time at one commit. The cover is a box of one shape, so every card is one height and the
+//! cards are a grid, or each picture's own shape, as Gallery's masonry was (spec 035); and the
+//! cards of rows with no file can be left out (W), which a query cannot do, so the cover's file
+//! is measured before such a card is placed, a screen ahead of the view, and a long run of rows
+//! without one stops and offers to read on. The tab keeps filters and an order of its own
 //! after it opens, with the table's filter bar (`filter_bar`): a change reads the set again at
 //! the commit the tab shows, and so does an answer to a sentence written in the toolbar's
 //! "Filter in words" field, which is the table's too (`words_field`): in Cards it sets the
@@ -9,9 +13,10 @@
 //! whose neighbours are read as a table's relationship column reads them (`relations`), for
 //! the cards near the view. What a card shows is the tab's format
 //! (`card_format`): the tab saves it, and a change is kept as the type's in the settings. Each
-//! card's cover is read on its own through the Blob route once scrolling pauses, at most four
-//! at once, only for the cards a frame lays out, and drawn from a preview decoded and scaled
-//! off the main thread; the previews held are capped. It grew out of spec 035's gallery.
+//! card's cover is read on its own through the Blob route once scrolling pauses, a few at once,
+//! only for the cards a frame lays out, and drawn from a preview decoded and scaled off the
+//! main thread, within a budget of pixels decoded at once; the previews held are capped. It
+//! grew out of spec 035's gallery, which it replaced.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -35,7 +40,7 @@ use serde_json::Value;
 use studio_actions::cards::{
     Cancel, CopyIds, LargerCards, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveUp,
     OpenCover, OpenPage, PickAll, Refresh, Retry, ShowNextCover, ShowOnCanvas, SmallerCards,
-    TogglePick,
+    ToggleCardsWithoutFile, ToggleCoverShape, TogglePick,
 };
 use studio_actions::graph::{
     OpenBlob, OpenNodePage, OpenType, ResultNode, ShowNodeOnCanvas, ShowSetInCards, ShowSetInTree,
@@ -43,7 +48,7 @@ use studio_actions::graph::{
 use studio_actions::table::{AddFilter, ClearFilters, ConfirmEdit, FilterInWords};
 use studio_actions::workspace::ToggleInspector;
 use studio_actions::{ViewKind, ViewLink};
-use studio_settings::{CardFormat, CardSize, StudioSettings};
+use studio_settings::{CardFormat, CardSize, CoverShape, StudioSettings};
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_ui::ds::{Tipped, space};
 use studio_ui::{ChangeKind, plural};
@@ -55,24 +60,34 @@ use ui::{PopoverMenu, PopoverMenuHandle};
 
 use crate::branch_diff::{BranchDiff, TARGET};
 use crate::card_format::{self, CardFace, CardField, CardType, FieldOf};
-use crate::card_grid::{COVER_RATIO, CardGrid, Step};
 use crate::filter_bar::{FilterBar, FilterHost, filter_stands};
+use crate::masonry::{self, Fit, Masonry, Place, Step};
 use crate::model::{ColumnSpec, Paging, Row, TableKind, field_rows, node_columns, node_rows};
 use crate::peek::{NodePeek, PeekSubject};
 use crate::relations::{Relation, RelationHost, Relations};
-use crate::tile::{self, FIRST_READ, Facts, Look};
+use crate::tile::{self, FIRST_READ, Facts, Look, Scope};
 use crate::words;
 use crate::words_field::{WordsField, WordsHost};
 
 /// How long scrolling rests before the covers of the cards laid out are read, as the table's
 /// Blob cells wait.
 const READ_AFTER: Duration = Duration::from_millis(120);
-/// How many covers are read at once: half the connection's slots
-/// (`graph_client::READ_CONCURRENCY`), so pages, counts and the inspector never wait behind them.
-pub(crate) const READS_AT_ONCE: usize = 4;
-/// The most the previews held may take; past it the cards farthest from the lines drawn let
-/// theirs go, and read it again if they come back.
+/// How many covers are read at once: three quarters of the connection's slots
+/// (`graph_client::READ_CONCURRENCY`, so six of eight), which leaves two for pages, counts and
+/// the inspector. A cover takes two or three round trips (its `HEAD`, its first bytes, the
+/// rest), so on a slow link the number at once is what sets how fast the screen fills:
+/// measured at 700 ms a request, 4 filled the first screen in 4.4 s (spec 035, #188).
+pub(crate) const READS_AT_ONCE: usize = graph_client::READ_CONCURRENCY * 3 / 4;
+/// The most the previews held may take; past it the cards drawn longest ago let theirs go,
+/// and read it again if they come back.
 pub(crate) const PREVIEWS_HELD: usize = 64 * 1024 * 1024;
+/// How many rows in a row without a card (no file, while those are hidden) a Cards tab measures
+/// before it stops and offers to read on (constitution IX): a type whose rows hold few files
+/// would otherwise be read to its end, one `HEAD` a row, to fill a screen. One page of the
+/// table's size.
+pub(crate) const LOOK_RUN: usize = 200;
+/// A cover's box, height over width, where covers are of one shape: 4 wide by 3 high.
+pub(crate) const COVER_RATIO: f32 = 3. / 4.;
 /// How long after a cover's read lands the grid draws it, taking every other landing meanwhile
 /// in the same draw (the command palette's landing delay): covers land in bursts as a screen is
 /// read, and one draw each would draw the grid dozens of times.
@@ -96,14 +111,47 @@ fn size_label(size: CardSize) -> &'static str {
     }
 }
 
-/// The grid for a tab `width` wide and cards of at least `edge`, each with a cover's box when
-/// `cover` and `fields` lines under its title: the tab's edges keep [`space::EDGE`], and
-/// columns and lines are [`space::LG`] apart.
-pub(crate) fn grid_for(width: f32, edge: f32, cover: bool, fields: usize) -> CardGrid {
-    CardGrid::fit(width - 2. * space::EDGE, edge, space::LG, |width| {
-        card_height(width, cover, fields)
-    })
+/// The columns of a tab `width` wide for cards of `size`, and how wide each is: the tab's edges
+/// keep [`space::EDGE`], and columns and cards are [`space::LG`] apart
+/// ([`masonry::columns_for`]).
+pub(crate) fn columns_of(width: f32, size: CardSize) -> (usize, f32) {
+    masonry::columns_for(
+        width - 2. * space::EDGE,
+        size_edge(size),
+        studio_ui::ds::size::CARD_SMALL,
+        space::LG,
+    )
 }
+
+/// What the Cards tab holds and has done, published as a global each time its cards are drawn,
+/// for `script/measure-cards` (the snapshot tool's `cards:` step). Counters and sizes only,
+/// kept up to date as they change, so publishing costs a copy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CardsStats {
+    pub rows: usize,
+    pub placed: usize,
+    pub covers: usize,
+    /// Bytes of previews and first bytes held, against the cap.
+    pub held: usize,
+    pub peak_held: usize,
+    pub reads_in_flight: usize,
+    pub peak_reads_in_flight: usize,
+    /// Reads started, and those dropped before they landed because their card scrolled away.
+    pub reads_started: u64,
+    pub reads_dropped: u64,
+    pub stalled: bool,
+    pub columns: usize,
+    pub content_height: f32,
+    /// Where the shortest column ends, and the height of the view: the first screen is filled
+    /// once the first is past the second.
+    pub shortest: f32,
+    pub screen: f32,
+    pub exhausted: bool,
+    /// The most pixels decoding at once so far.
+    pub peak_decode_pixels: u64,
+}
+
+impl gpui::Global for CardsStats {}
 
 /// The tab width under which the toolbar's chips are their icons alone
 /// ([`TypeCards::compact_toolbar`]), as a table's are in a narrow tab. With every label, the
@@ -117,10 +165,10 @@ fn card_inset() -> f32 {
     studio_ui::ds::size::ACCENT_LINE + space::XS
 }
 
-/// How tall the cover of a card `width` wide is: a box 4 wide by 3 high across the card, on
-/// whole pixels.
-fn cover_height(width: f32) -> f32 {
-    ((width - 2. * card_inset()) * COVER_RATIO).round()
+/// How tall the cover of a card `width` wide is, for a cover `ratio` high a unit wide across
+/// the card ([`COVER_RATIO`], or a picture's shape), on whole pixels.
+fn cover_height(width: f32, ratio: f32) -> f32 {
+    ((width - 2. * card_inset()) * ratio).round()
 }
 
 /// The space under a card's last field, so its lines sit as far from the card's foot as its
@@ -129,10 +177,10 @@ fn fields_foot(fields: usize) -> f32 {
     if fields > 0 { space::XS } else { 0. }
 }
 
-/// How tall a card `width` wide is, whatever its values hold: the cover's box when the format
-/// has a cover, its title line and a line a field, inside the ring.
-pub(crate) fn card_height(width: f32, cover: bool, fields: usize) -> f32 {
-    let cover = if cover { cover_height(width) } else { 0. };
+/// How tall a card `width` wide is, whatever its values hold: its cover, `cover` high a unit
+/// wide when the format has one, its title line and a line a field, inside the ring.
+pub(crate) fn card_height(width: f32, cover: Option<f32>, fields: usize) -> f32 {
+    let cover = cover.map_or(0., |ratio| cover_height(width, ratio));
     2. * card_inset()
         + cover
         + studio_ui::ds::size::CARD_TITLE
@@ -228,13 +276,30 @@ pub(crate) fn fields_shown(
     (shown, temporal)
 }
 
+/// A cover's shape in its picture's shape (height over width) and what its cell is: known
+/// together, or not at all.
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    shape: f32,
+    class: tile::Class,
+}
+
 /// What is known of one card's cover.
 #[derive(Debug)]
 struct Cover {
     meta: Loadable<BlobMeta>,
     /// What its first bytes said.
     facts: Option<Facts>,
+    /// What the cell is and its picture's shape, once known: kept for the tab's life, so the
+    /// cards are laid out again without a read, and one value so a cover is never half measured.
+    fit: Option<Measured>,
+    /// The first bytes of a file measured ahead of the view, kept for its preview's read to go
+    /// on from.
+    head: Option<Vec<u8>>,
     look: Loadable<Look>,
+    /// The last frame (`TypeCards::frame`) that drew its card among those laid out; 0 when
+    /// none has: what eviction orders by.
+    drawn: u64,
 }
 
 impl Default for Cover {
@@ -242,19 +307,31 @@ impl Default for Cover {
         Self {
             meta: Loadable::NotLoaded,
             facts: None,
+            fit: None,
+            head: None,
             look: Loadable::NotLoaded,
+            drawn: 0,
         }
     }
 }
 
 impl Cover {
-    /// What it holds against [`PREVIEWS_HELD`].
+    /// What it holds against [`PREVIEWS_HELD`]: its preview and the first bytes it keeps.
     fn held(&self) -> usize {
-        match &self.look {
+        let look = match &self.look {
             Loadable::Loaded(look) => look.held(),
             _ => 0,
-        }
+        };
+        look + self.head.as_ref().map_or(0, Vec::len)
     }
+}
+
+/// What a cover's read is for: its shape alone (a card below the view, to place it), or its
+/// preview too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Want {
+    Shape,
+    Preview,
 }
 
 /// A cover: a row, by id, and the property shown of it.
@@ -338,10 +415,36 @@ pub struct TypeCards {
     picks: IndexSet<String>,
     pick_anchor: Option<usize>,
     covers: HashMap<CoverKey, Cover>,
-    cover_tasks: HashMap<CoverKey, Task<()>>,
-    cover_queue: VecDeque<CoverKey>,
+    cover_tasks: HashMap<CoverKey, (Want, Task<()>)>,
+    cover_queue: VecDeque<(CoverKey, Want)>,
     /// What the previews held take, against [`PREVIEWS_HELD`].
     held: usize,
+    /// The covers that hold bytes (a preview or first bytes), which is all eviction looks at:
+    /// its cost is what is held (at most the cap, a few hundred covers), never what was read.
+    holders: HashSet<CoverKey>,
+    /// The pixels decoding at once, bounded ([`tile::DECODE_PIXELS_AT_ONCE`]).
+    budget: tile::PixelBudget,
+    /// Counts the frames the cards drew, to stamp the covers laid out.
+    frame: u64,
+    /// The columns and where each card placed so far is (`masonry`), for the width last laid
+    /// out and the format: laid out again from what is known when either changes, no read.
+    masonry: Masonry,
+    /// The cover's shape and which rows have a card, as the format says ([`CardFace`]).
+    shape: CoverShape,
+    shows: Scope,
+    /// How many of the rows placed have no file, whether or not their cards are shown.
+    without_file: usize,
+    /// How many more rows without a card have been allowed past [`LOOK_RUN`], by Read on.
+    look_more: usize,
+    /// What it has done, for [`CardsStats`].
+    peak_reads: usize,
+    peak_held: usize,
+    reads_started: u64,
+    reads_dropped: u64,
+    /// The card that was first in view and how far its top was below the view's, kept when the
+    /// cards are laid out again for another format or width, so that card stays where it was
+    /// (constitution V) rather than the view jumping to the cursor.
+    scroll_anchor: Option<(usize, f32)>,
     /// The span of the grid the view showed last, top to bottom from the first line's top
     /// (empty until it is drawn), and the one whose covers were asked for, with the width it
     /// was laid out at: at another width other cards meet the same span.
@@ -487,6 +590,19 @@ impl TypeCards {
             cover_tasks: HashMap::new(),
             cover_queue: VecDeque::new(),
             held: 0,
+            holders: HashSet::new(),
+            budget: tile::PixelBudget::default(),
+            frame: 0,
+            masonry: Masonry::new(1, 0., space::LG),
+            shape: CoverShape::Fixed,
+            shows: Scope::All,
+            without_file: 0,
+            look_more: 0,
+            peak_reads: 0,
+            peak_held: 0,
+            reads_started: 0,
+            reads_dropped: 0,
+            scroll_anchor: None,
             span: 0.0..0.0,
             span_read: None,
             _read_wait: None,
@@ -555,6 +671,7 @@ impl TypeCards {
         self.generation += 1;
         self.release_all(cx);
         self.rows.clear();
+        self.clear_layout();
         self.paging = Paging::default();
         self.listed_asked = 0;
         self.first_page = Loadable::Loading;
@@ -748,11 +865,16 @@ impl TypeCards {
                 );
             }
         }
-        // A row the branch removed is shown first already; it is not read twice.
-        let shown: HashSet<String> = self.rows.iter().map(|row| row.id.clone()).collect();
+        // A row the branch removed is shown first already; it is not read twice. Only such a
+        // row can be: the check costs what the branch removed, never the rows read.
         let before = self.rows.len();
-        self.rows
-            .extend(page.into_iter().filter(|row| !shown.contains(&row.id)));
+        let fresh: Vec<Row> = page
+            .into_iter()
+            .filter(|row| {
+                !(self.is_removed(&row.id) && self.rows.iter().any(|shown| shown.id == row.id))
+            })
+            .collect();
+        self.rows.extend(fresh);
         let added = self.rows.len() > before;
         if first {
             self.first_page = Loadable::Loaded(());
@@ -822,12 +944,10 @@ impl TypeCards {
     /// cursor's before a read again) once that row is read; meanwhile there is none, and pages
     /// are read on to find it. Once the set is read whole without it, the first card.
     fn find_cursor_row(&mut self) {
+        // With no row to open at, the cursor is the first card, once there is one
+        // (`settle_cursor`): never a row that may have none.
         let Some(id) = self.select_on_load.clone() else {
-            if self.cursor.is_none() && !self.rows.is_empty() {
-                // The first row the branch still has: rows it removed are shown before it.
-                let first = self.rows.iter().position(|row| !self.is_removed(&row.id));
-                self.cursor = Some(first.unwrap_or(0));
-            }
+            self.place_known();
             return;
         };
         if let Some(row) = self.rows.iter().position(|row| row.id == id) {
@@ -836,8 +956,8 @@ impl TypeCards {
             self.scroll_owed = true;
         } else if self.paging.exhausted && !self.diff_pending {
             self.select_on_load = None;
-            self.cursor = (!self.rows.is_empty()).then_some(0);
         }
+        self.place_known();
     }
 
     /// Notes a property the commit read does not hold under its current name, so the rows are
@@ -884,7 +1004,16 @@ impl TypeCards {
         if !matches!(self.first_page, Loadable::Loaded(())) || self.more_error.is_some() {
             return;
         }
-        let wanted = self.laid_out().end;
+        if self.stalled() && self.select_on_load.is_none() {
+            return;
+        }
+        // The rows the cards laid out reach, and, while cards are placed only once measured,
+        // those measured ahead of the last placed one.
+        let ahead = match self.ahead_rows() {
+            0 => 0,
+            rows => self.masonry.placed() + rows,
+        };
+        let wanted = self.laid_out().last().map_or(0, |row| row + 1).max(ahead);
         // The row the cursor opens at is not read yet: the pages are read on to it.
         let finding = self.select_on_load.is_some() && !self.loading_more && !self.paging.exhausted;
         if finding
@@ -1211,6 +1340,7 @@ impl TypeCards {
         self.scroll_owed = false;
         self.pick_anchor = None;
         self.rows.clear();
+        self.clear_layout();
         self.field_text.borrow_mut().clear();
         self.paging.restart();
         self.listed_asked = 0;
@@ -1285,44 +1415,280 @@ impl TypeCards {
 
     // ---- cards and their covers ----
 
-    /// The grid for the width last laid out and the card size: where every card is, from its
-    /// index alone.
-    fn card_grid(&self) -> CardGrid {
+    /// The columns for the width last laid out and the card size.
+    fn columns(&self) -> (usize, f32) {
         let width = self.width.get();
         let width = if width > 0. {
             width
         } else {
             studio_ui::ds::size::WINDOW_WIDTH - studio_ui::ds::size::SIDEBAR_WIDTH
         };
-        grid_for(
-            width,
-            size_edge(self.format.size),
-            self.cover.is_some(),
-            self.fields.len(),
-        )
+        columns_of(width, self.format.size)
     }
 
-    /// How many rows are placed as cards: every row read, once the first page is in, and on a
-    /// branch its diff with it, since the rows it removed go first.
+    /// How many rows are decided, placed as cards or left out: rows `0..placed()`. None until
+    /// the first page is in, and on a branch its diff with it, since the rows it removed go
+    /// first.
+    #[cfg(test)]
     fn placed(&self) -> usize {
-        if self.diff_pending || !matches!(self.first_page, Loadable::Loaded(())) {
-            0
+        self.masonry.placed()
+    }
+
+    /// How tall a card of the format is in a box of one shape, at the width laid out: every
+    /// card's height while covers are of one shape.
+    #[cfg(test)]
+    fn card_height_now(&self) -> f32 {
+        self.height_of(self.masonry.width(), None)
+    }
+
+    /// The cards laid out, and those in view, as the rows from the first to the last: what a
+    /// grid's are, where every card is placed.
+    #[cfg(test)]
+    fn laid_out_range(&self) -> Range<usize> {
+        let rows = self.laid_out();
+        rows.first().map_or(0..0, |&first| {
+            first..rows.last().map_or(first, |&last| last + 1)
+        })
+    }
+
+    #[cfg(test)]
+    fn shown_range(&self) -> Range<usize> {
+        let rows = self.masonry.meeting(self.span.clone());
+        rows.first().map_or(0..0, |&first| {
+            first..rows.last().map_or(first, |&last| last + 1)
+        })
+    }
+
+    /// Whether row `ix` has a card: a row the format leaves out (no file, while those are
+    /// hidden) is neither moved to nor picked.
+    fn is_shown(&self, ix: usize) -> bool {
+        self.masonry.place_of(ix).is_some()
+    }
+
+    /// Whether the cover's file must be measured before a card is placed: its shape, in a
+    /// picture's shape, or whether it has a file at all, while the cards of rows without one
+    /// are hidden. A card of one shape that shows every row is placed at once, unread.
+    fn measures(&self) -> bool {
+        self.cover.is_some() && (self.shape == CoverShape::Picture || self.shows != Scope::All)
+    }
+
+    /// How tall card `row` is, `width` wide, its cover `measured` as it was where its shape
+    /// matters: the format's fields and cover, the cover a box of one shape, or the picture's.
+    fn height_of(&self, width: f32, measured: Option<Measured>) -> f32 {
+        let ratio = self.cover.as_ref().map(|_| match (self.shape, measured) {
+            (CoverShape::Picture, Some(measured)) => {
+                measured.shape.clamp(masonry::MIN_RATIO, masonry::MAX_RATIO)
+            }
+            _ => COVER_RATIO,
+        });
+        card_height(width, ratio, self.fields.len())
+    }
+
+    /// What row `row` takes in the columns, once what it needs is known: a card of its height,
+    /// or no place when the format leaves out a row without a file.
+    fn fit_of(&self, row: usize) -> Option<Fit> {
+        let width = self.masonry.width();
+        if !self.measures() {
+            return Some(Fit::Card(self.height_of(width, None)));
+        }
+        let measured = self.measured(row)?;
+        Some(if self.shows.shows(measured.class) {
+            Fit::Card(self.height_of(width, Some(measured)))
         } else {
-            self.rows.len()
+            Fit::Skip
+        })
+    }
+
+    /// What is known of row `row`'s cover: its class and its picture's shape.
+    fn measured(&self, row: usize) -> Option<Measured> {
+        let property = self.cover.as_ref()?;
+        let id = &self.rows.get(row)?.id;
+        self.covers.get(&(id.clone(), property.clone()))?.fit
+    }
+
+    /// Whether row `row` has no file to show, as far as is known.
+    fn is_without_file(&self, row: usize) -> bool {
+        self.measured(row)
+            .is_some_and(|measured| measured.class == tile::Class::Absent)
+    }
+
+    /// Whether the tab stopped measuring rows: [`LOOK_RUN`] rows in a row (and what Read on
+    /// added) left no card, and more rows remain. The band at the cards' end says so and
+    /// offers the exits.
+    fn stalled(&self) -> bool {
+        self.masonry.skip_run() >= LOOK_RUN + self.look_more
+            && (self.masonry.placed() < self.rows.len() || !self.paging.exhausted)
+    }
+
+    /// Read on: one more run of rows without a card.
+    pub(crate) fn look_on(&mut self, cx: &mut Context<Self>) {
+        self.look_more += LOOK_RUN;
+        self.want_more(cx);
+        self.read_covers(cx);
+        cx.notify();
+    }
+
+    /// Lays the cards out again for the width, the card size and the format, from what is
+    /// known: no read. `always` empties the columns even when they fit (a read from the start,
+    /// another format). The card first in view keeps its place in the view.
+    fn relayout(&mut self, always: bool) {
+        let (columns, width) = self.columns();
+        if !always && self.masonry.fits(columns, width) {
+            return;
+        }
+        if self.scroll_anchor.is_none() {
+            self.scroll_anchor = self.first_in_view();
+        }
+        self.masonry = Masonry::new(columns, width, space::LG);
+        self.without_file = 0;
+        self.place_known();
+        // Other cards meet the same span now: they are asked for at the next draw.
+        self.span_read = None;
+    }
+
+    /// The card whose top is first in view, and how far below the view's top it starts.
+    fn first_in_view(&self) -> Option<(usize, f32)> {
+        let top = self.span.start;
+        let row = *self.masonry.meeting(self.span.clone()).first()?;
+        let place = self.masonry.place_of(row)?;
+        Some((row, place.top - top))
+    }
+
+    /// Puts the card the view held first back where it was, once it is placed again.
+    fn keep_anchor(&mut self) {
+        let Some((row, below)) = self.scroll_anchor else {
+            return;
+        };
+        let Some(place) = self.masonry.place_of(row).copied() else {
+            // Not placed yet; or never again (its row is left out now).
+            if row < self.masonry.placed() {
+                self.scroll_anchor = None;
+            }
+            return;
+        };
+        self.scroll_anchor = None;
+        // The span is the cards' own, from the first line's top; the scroll area's starts
+        // [`space::EDGE`] above it.
+        let start = place.top - below;
+        let to = (start + space::EDGE).max(0.);
+        self.scroll.set_offset(point(px(0.), px(-to)));
+        self.span = start..start + (self.span.end - self.span.start);
+    }
+
+    /// Places the rows whose cards are ready, in row order, up to the first that is not;
+    /// nothing while the first page or the branch's diff is out, since the rows it removed go
+    /// first.
+    fn place_known(&mut self) -> usize {
+        if self.diff_pending || !matches!(self.first_page, Loadable::Loaded(())) {
+            return 0;
+        }
+        let from = self.masonry.placed();
+        let fits: Vec<Option<Fit>> = (from..self.rows.len())
+            .map(|row| self.fit_of(row))
+            .collect();
+        let placed = self.masonry.place_known(self.rows.len(), |row| {
+            fits.get(row - from).copied().flatten()
+        });
+        self.without_file += (from..from + placed)
+            .filter(|&row| self.is_without_file(row))
+            .count();
+        self.settle_cursor();
+        self.drop_hidden_picks(from, from + placed);
+        self.keep_anchor();
+        // The card the tab opened at, once placed, is scrolled to.
+        if self.scroll_owed
+            && self.width.get() > 0.
+            && let Some(cursor) = self.cursor.filter(|&row| self.is_shown(row))
+        {
+            self.scroll_owed = false;
+            self.scroll_to_card(cursor);
+        }
+        placed
+    }
+
+    /// The one owner of "the cursor is on a card". Run whenever rows are placed, so every key,
+    /// the inspector and ↵ act on what the tab shows: a cursor with no row goes to the first
+    /// card the branch still has; one on a row the format left out goes to the nearest card
+    /// after it, else before it; one on a row not decided yet waits. Not while the row to open
+    /// at is still being looked for.
+    fn settle_cursor(&mut self) {
+        if self.select_on_load.is_some() {
+            return;
+        }
+        let next = match self.cursor {
+            Some(row) if row >= self.masonry.placed() || self.is_shown(row) => return,
+            Some(row) => match self.masonry.next_shown(row) {
+                Some(next) => Some(next),
+                // Rows after it are still being measured: the nearest card after may be one.
+                None if self.stalled() || self.is_decided_to_the_end() => {
+                    self.masonry.prev_shown(row)
+                }
+                None => return,
+            },
+            // The first card a row can be read from: rows the branch removed come first and
+            // have no inspector.
+            None => (0..self.masonry.placed())
+                .find(|&row| self.is_shown(row) && !self.is_removed(&self.rows[row].id))
+                .or_else(|| self.masonry.first()),
+        };
+        if next != self.cursor {
+            self.cursor = next;
         }
     }
 
-    /// The cards a frame lays out: those of the lines that meet the view and half a screen
-    /// either side, so a scroll shows them drawn. None before the view is drawn.
-    fn laid_out(&self) -> Range<usize> {
+    /// Whether every row of the set is read and decided.
+    fn is_decided_to_the_end(&self) -> bool {
+        self.paging.exhausted && self.masonry.placed() >= self.rows.len()
+    }
+
+    /// Takes a pick out when its row, decided now (`from..to`), has no card (the format left it
+    /// out): a pick is of what is shown. Only the rows just decided are looked at, so a long
+    /// tab costs what a landing placed, not what is placed.
+    fn drop_hidden_picks(&mut self, from: usize, to: usize) {
+        if self.picks.is_empty() || from >= to {
+            return;
+        }
+        let hidden: Vec<&str> = (from..to.min(self.rows.len()))
+            .filter(|&ix| !self.is_shown(ix))
+            .map(|ix| self.rows[ix].id.as_str())
+            .collect();
+        if hidden.is_empty() {
+            return;
+        }
+        self.picks.retain(|id| !hidden.contains(&id.as_str()));
+        if self
+            .pick_anchor
+            .is_some_and(|ix| (from..to).contains(&ix) && !self.is_shown(ix))
+        {
+            self.pick_anchor = None;
+        }
+    }
+
+    /// How many rows below the last placed one are measured ahead: a screen's worth of square
+    /// cards and a line more, while the shortest column ends within a screen of the view's
+    /// bottom. None while nothing needs measuring, or the tab stopped.
+    fn ahead_rows(&self) -> usize {
+        if !self.measures() || self.stalled() {
+            return 0;
+        }
+        let screen = self.screen_height();
+        if self.masonry.placed() > 0 && self.masonry.shortest() > self.span.end + screen {
+            return 0;
+        }
+        let columns = self.masonry.columns();
+        let lines = (screen / self.masonry.width().max(1.)).ceil() as usize;
+        columns * (lines + 1)
+    }
+
+    /// The cards a frame lays out: those meeting the view and half a screen either side, so a
+    /// scroll shows them drawn. None before the view is drawn.
+    fn laid_out(&self) -> Vec<usize> {
         let screen = self.span.end - self.span.start;
         if screen <= 0. {
-            return 0..0;
+            return Vec::new();
         }
-        self.card_grid().meeting(
-            (self.span.start - screen / 2.)..(self.span.end + screen / 2.),
-            self.placed(),
-        )
+        self.masonry
+            .meeting((self.span.start - screen / 2.)..(self.span.end + screen / 2.))
     }
 
     /// The height of the view, as last drawn.
@@ -1344,10 +1710,41 @@ impl TypeCards {
         self.paging.pinned.clone()
     }
 
-    /// The view showed `span` of the grid: the next page is read when the cards laid out near
-    /// the end of the rows read, and their covers once scrolling rests.
+    /// The view showed `span` of the cards: the next page is read when the rows needed below
+    /// near the end of those read, and the covers once scrolling rests. The covers of the
+    /// cards laid out are stamped with this frame, and what the tab holds is published.
     fn saw(&mut self, span: Range<f32>, cx: &mut Context<Self>) {
         self.span = span.clone();
+        self.frame += 1;
+        if !self.holders.is_empty()
+            && let Some(property) = self.cover.clone()
+        {
+            for row in self.laid_out() {
+                let key = (self.rows[row].id.clone(), property.clone());
+                if let Some(cover) = self.covers.get_mut(&key) {
+                    cover.drawn = self.frame;
+                }
+            }
+        }
+        self.peak_held = self.peak_held.max(self.held);
+        cx.set_global(CardsStats {
+            rows: self.rows.len(),
+            placed: self.masonry.placed(),
+            covers: self.covers.len(),
+            held: self.held,
+            peak_held: self.peak_held,
+            reads_in_flight: self.cover_tasks.len(),
+            peak_reads_in_flight: self.peak_reads,
+            reads_started: self.reads_started,
+            reads_dropped: self.reads_dropped,
+            stalled: self.stalled(),
+            columns: self.masonry.columns(),
+            content_height: self.masonry.height(),
+            shortest: self.masonry.shortest(),
+            screen: self.screen_height(),
+            exhausted: self.paging.exhausted,
+            peak_decode_pixels: self.budget.peak(),
+        });
         self.want_more(cx);
         let key = (
             span.start.round() as i32,
@@ -1365,58 +1762,85 @@ impl TypeCards {
         }));
     }
 
-    /// The covers the view wants read: those of the cards it shows, in row order, then those
-    /// of the cards laid out below it and above it. None while there is no cover, or before the
-    /// view is drawn.
-    fn wanted(&self) -> Vec<CoverKey> {
+    /// What the view wants read: the covers of the cards it shows, in row order, then those of
+    /// the cards laid out below it and above it; then, where a card is placed only once its
+    /// cover is measured, the shapes of the rows a screen below the last placed one.
+    fn wanted(&self) -> Vec<(CoverKey, Want)> {
         let Some(property) = &self.cover else {
             return Vec::new();
         };
+        let key = |row: usize| (self.rows[row].id.clone(), property.clone());
         let near = self.laid_out();
-        if near.is_empty() {
-            return Vec::new();
-        }
-        // What is laid out holds what is shown: its span is the view's and half a screen more.
-        let shown = self.card_grid().meeting(self.span.clone(), self.placed());
-        let shown = shown.start.clamp(near.start, near.end)..shown.end.clamp(near.start, near.end);
-        shown
-            .clone()
-            .chain(shown.end..near.end)
-            .chain(near.start..shown.start)
-            .map(|row| (self.rows[row].id.clone(), property.clone()))
-            .collect()
+        let shown: HashSet<usize> = self
+            .masonry
+            .meeting(self.span.clone())
+            .into_iter()
+            .collect();
+        let first_shown = near.iter().position(|row| shown.contains(row));
+        let mut wanted: Vec<(CoverKey, Want)> = match first_shown {
+            // Those shown, then those below, then those above.
+            Some(at) => near[at..]
+                .iter()
+                .chain(&near[..at])
+                .map(|&row| (key(row), Want::Preview))
+                .collect(),
+            None => near.iter().map(|&row| (key(row), Want::Preview)).collect(),
+        };
+        let from = self.masonry.placed();
+        // The cursor's row, not placed yet (the row the tab opened at), is measured to as
+        // well: every row before it is placed first.
+        let to_cursor = self
+            .cursor
+            .filter(|_| self.scroll_owed && self.measures())
+            .map_or(0, |cursor| cursor + 1);
+        let to = (from + self.ahead_rows())
+            .max(to_cursor)
+            .min(self.rows.len());
+        wanted.extend((from..to).map(|row| (key(row), Want::Shape)));
+        wanted
     }
 
-    /// Whether a cover is still to be read.
-    fn needs(&self, key: &CoverKey) -> bool {
+    /// Whether a cover still needs what `want` asks.
+    fn needs(&self, key: &CoverKey, want: Want) -> bool {
         match self.covers.get(key) {
             None => true,
             Some(cover) if matches!(cover.meta, Loadable::Failed(_)) => false,
-            Some(cover) => !matches!(cover.look, Loadable::Loaded(_) | Loadable::Failed(_)),
+            Some(cover) => match want {
+                Want::Shape => cover.fit.is_none(),
+                Want::Preview => !matches!(cover.look, Loadable::Loaded(_) | Loadable::Failed(_)),
+            },
         }
     }
 
-    /// Reads the covers the view wants, those shown first. A read out for a card no longer laid
-    /// out is dropped, which stops its request, and asked again when the card comes back.
+    /// Reads what the view wants, the covers shown first. A preview's read out for a card no
+    /// longer laid out is dropped, which stops its request, and asked again when the card
+    /// comes back; a read out for a shape finishes, and its preview is asked after when it is
+    /// shown.
     pub(crate) fn read_covers(&mut self, cx: &mut Context<Self>) {
-        let wanted: Vec<CoverKey> = self
+        let wanted: Vec<(CoverKey, Want)> = self
             .wanted()
             .into_iter()
-            .filter(|key| self.needs(key))
+            .filter(|(key, want)| self.needs(key, *want))
             .collect();
-        let wants: HashSet<&CoverKey> = wanted.iter().collect();
+        let wants: HashSet<&CoverKey> = wanted.iter().map(|(key, _)| key).collect();
+        // A shape's read out is let finish: one bounded read, wanted again as soon as the
+        // columns reach its row, and dropped it would be sent twice.
         let gone: Vec<CoverKey> = self
             .cover_tasks
-            .keys()
-            .filter(|key| !wants.contains(key))
-            .cloned()
+            .iter()
+            .filter(|(key, (want, _))| *want == Want::Preview && !wants.contains(key))
+            .map(|(key, _)| key.clone())
             .collect();
         for key in gone {
+            self.reads_dropped += 1;
             self.cover_tasks.remove(&key);
-            if let Some(cover) = self.covers.get_mut(&key)
-                && matches!(cover.look, Loadable::Loading)
-            {
-                cover.look = Loadable::NotLoaded;
+            if let Some(cover) = self.covers.get_mut(&key) {
+                if matches!(cover.meta, Loadable::Loading) {
+                    cover.meta = Loadable::NotLoaded;
+                }
+                if matches!(cover.look, Loadable::Loading) {
+                    cover.look = Loadable::NotLoaded;
+                }
             }
         }
         self.cover_queue = wanted.into_iter().collect();
@@ -1449,8 +1873,9 @@ impl TypeCards {
         let near = self.laid_out();
         for group in groups {
             let key = builder::relationship_key(&group);
-            let ids: Vec<String> = self.rows[near.clone()]
+            let ids: Vec<String> = near
                 .iter()
+                .map(|&row| &self.rows[row])
                 .filter(|row| !self.is_removed(&row.id))
                 .map(|row| (row.id.clone(), key.clone()))
                 .filter(|asked| !self.relations.asked.contains(asked))
@@ -1462,21 +1887,28 @@ impl TypeCards {
 
     fn read_queued(&mut self, cx: &mut Context<Self>) {
         while self.cover_tasks.len() < READS_AT_ONCE {
-            let Some(key) = self.cover_queue.pop_front() else {
+            let Some((key, want)) = self.cover_queue.pop_front() else {
                 break;
             };
-            if self.cover_tasks.contains_key(&key) || !self.needs(&key) {
+            if self.cover_tasks.contains_key(&key) || !self.needs(&key, want) {
                 continue;
             }
-            self.covers.entry(key.clone()).or_default().look = Loadable::Loading;
-            let task = self.read_cover(key.clone(), cx);
-            self.cover_tasks.insert(key, task);
+            let cover = self.covers.entry(key.clone()).or_default();
+            if want == Want::Preview {
+                cover.look = Loadable::Loading;
+            }
+            let task = self.read_cover(key.clone(), want, cx);
+            self.cover_tasks.insert(key, (want, task));
+            self.reads_started += 1;
+            self.peak_reads = self.peak_reads.max(self.cover_tasks.len());
         }
     }
 
-    /// One cover's read: what the cell holds; its first bytes, which say what the file is; the
-    /// rest of a file drawn whole; then its preview, made off the main thread.
-    fn read_cover(&mut self, key: CoverKey, cx: &mut Context<Self>) -> Task<()> {
+    /// One cover's read: what the cell holds; its first bytes, which say what the file is and
+    /// its shape; and, for a card laid out, the rest of a file drawn whole, then its preview,
+    /// made off the main thread within the budget of pixels decoded at once. A file whose first
+    /// bytes are all of it has its preview made at once, wherever its card is.
+    fn read_cover(&mut self, key: CoverKey, want: Want, cx: &mut Context<Self>) -> Task<()> {
         let cell = BlobCell {
             edge: false,
             type_name: self.type_name.clone(),
@@ -1488,12 +1920,16 @@ impl TypeCards {
         let scope = (!self.is_removed(&key.0))
             .then(|| self.scope.clone())
             .flatten();
-        let known = self
-            .covers
-            .get(&key)
-            .and_then(|cover| cover.meta.loaded().cloned());
+        let (known, head) = match self.covers.get_mut(&key) {
+            Some(cover) => (cover.meta.loaded().cloned(), cover.head.take()),
+            None => (None, None),
+        };
+        if let Some(head) = &head {
+            self.held = self.held.saturating_sub(head.len());
+        }
         let session = self.session.downgrade();
         let generation = self.generation;
+        let budget = self.budget.clone();
         cx.spawn(async move |this, cx| {
             let meta = match known {
                 Some(meta) => Ok(meta),
@@ -1522,7 +1958,15 @@ impl TypeCards {
                     match meta {
                         Ok(meta) => {
                             if size.is_none() {
-                                // No file, an empty one or a reference: said at once.
+                                // No file, an empty one or a reference: said at once, as a
+                                // short cover in a picture's shape.
+                                cover.fit = Some(Measured {
+                                    shape: tile::shape::COMPACT,
+                                    class: match meta {
+                                        BlobMeta::External { .. } => tile::Class::File,
+                                        _ => tile::Class::Absent,
+                                    },
+                                });
                                 cover.look = Loadable::Loaded(match meta {
                                     BlobMeta::Managed { .. } => Look::Empty,
                                     _ => Look::Icon,
@@ -1531,6 +1975,10 @@ impl TypeCards {
                             cover.meta = Loadable::Loaded(meta);
                         }
                         Err(error) => {
+                            cover.fit = Some(Measured {
+                                shape: tile::shape::COMPACT,
+                                class: tile::Class::File,
+                            });
                             cover.meta = Loadable::Failed(error.clone());
                             cover.look = Loadable::Failed(error);
                         }
@@ -1544,33 +1992,58 @@ impl TypeCards {
             let (Some(size), true) = (size, go_on) else {
                 return;
             };
-            let to = size.min(FIRST_READ);
-            let first =
-                match read_bytes(&session, &cell, &snapshot, scope.as_ref(), 0, to, cx).await {
-                    Ok(first) => first,
-                    Err(error) => {
-                        this.update(cx, |this, cx| {
-                            if this.generation != generation {
-                                return;
-                            }
-                            if let Some(cover) = this.covers.get_mut(&key) {
-                                cover.look = Loadable::Failed(error);
-                            }
-                            this.cover_landed(&key, cx);
-                        })
-                        .ok();
-                        return;
-                    }
-                };
+            let first = match head {
+                Some(head) => Ok(head),
+                None => {
+                    let to = size.min(FIRST_READ);
+                    read_bytes(&session, &cell, &snapshot, scope.as_ref(), 0, to, cx).await
+                }
+            };
+            let first = match first {
+                Ok(first) => first,
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return;
+                        }
+                        if let Some(cover) = this.covers.get_mut(&key) {
+                            cover.fit.get_or_insert(Measured {
+                                shape: tile::shape::COMPACT,
+                                class: tile::Class::File,
+                            });
+                            cover.look = Loadable::Failed(error);
+                        }
+                        this.cover_landed(&key, cx);
+                    })
+                    .ok();
+                    return;
+                }
+            };
             let facts = Facts::of(&first);
             let whole = first.len() as u64 >= size;
+            // Measured ahead and not whole: its first bytes wait for its preview's read.
+            let measured_only = want == Want::Shape && !whole;
             let stop = this
-                .update(cx, |this, _| {
+                .update(cx, |this, cx| {
                     if this.generation != generation {
                         return true;
                     }
-                    this.covers.entry(key.clone()).or_default().facts = Some(facts);
-                    false
+                    let cover = this.covers.entry(key.clone()).or_default();
+                    cover.facts = Some(facts);
+                    cover.fit = Some(Measured {
+                        shape: facts.shape(),
+                        class: facts.class(),
+                    });
+                    if measured_only {
+                        cover.head = Some(first.clone());
+                        if matches!(cover.look, Loadable::Loading) {
+                            cover.look = Loadable::NotLoaded;
+                        }
+                        this.held += first.len();
+                        this.holders.insert(key.clone());
+                        this.cover_landed(&key, cx);
+                    }
+                    measured_only
                 })
                 .unwrap_or(true);
             if stop {
@@ -1587,6 +2060,12 @@ impl TypeCards {
                     })
             } else {
                 Ok(first)
+            };
+            // A picture decodes when its pixels fit the budget beside those already decoding:
+            // kept, dropped with the read if the card scrolls away while it waits.
+            let _decoding = match (&bytes, tile::draws_whole(&facts, size)) {
+                (Ok(_), true) => Some(budget.take(facts.decode_pixels()).await),
+                _ => None,
             };
             let look = match bytes {
                 Ok(bytes) => {
@@ -1608,6 +2087,7 @@ impl TypeCards {
                     cover.look = match look {
                         Ok(look) => {
                             this.held += look.held();
+                            this.holders.insert(key.clone());
                             Loadable::Loaded(look)
                         }
                         Err(error) => Loadable::Failed(error),
@@ -1620,12 +2100,18 @@ impl TypeCards {
         })
     }
 
-    /// A cover's read ended: the next read starts, and the grid draws what landed
-    /// [`LANDING_DELAY`] from the first landing not yet drawn, with every other that lands
-    /// meanwhile.
+    /// A cover's read ended: what it made known is placed, the next read starts, and the grid
+    /// draws what landed [`LANDING_DELAY`] from the first landing not yet drawn, with every
+    /// other that lands meanwhile.
     fn cover_landed(&mut self, key: &CoverKey, cx: &mut Context<Self>) {
         self.cover_tasks.remove(key);
-        self.read_queued(cx);
+        if self.place_known() > 0 {
+            // The columns grew: rows further below, or covers now shown, may be wanted.
+            self.want_more(cx);
+            self.read_covers(cx);
+        } else {
+            self.read_queued(cx);
+        }
         self.draw_what_landed(cx);
     }
 
@@ -1645,43 +2131,26 @@ impl TypeCards {
         }));
     }
 
-    /// Frees the previews of the cards farthest from the span shown while they hold more than
-    /// [`PREVIEWS_HELD`]; each is read again if its card comes back into view. The cards laid
-    /// out keep theirs, so a screen that alone holds more is not read again and again. A
-    /// preview of a file that is no longer the cover goes first, and so does one of a row the
-    /// filters no longer show (kept through the change: it is the same file at the same
-    /// commit if the row comes back).
+    /// Frees what the covers hold while they hold more than [`PREVIEWS_HELD`]: those not drawn
+    /// by the last frame, the longest undrawn first (never drawn before all), so a preview of a
+    /// file that is no longer the cover, or of a row the filters no longer show, goes early,
+    /// and the cards laid out keep theirs. Each is read again if its card comes back. It looks
+    /// only at the covers that hold bytes, so it costs what is held, never what was read.
     fn let_go_past_cap(&mut self, cx: &mut App) {
         if self.held <= PREVIEWS_HELD {
             return;
         }
-        let shown = self.laid_out();
-        let grid = self.card_grid();
-        let middle = (self.span.start + self.span.end) / 2.;
-        let place: HashMap<&str, usize> = self
-            .rows
+        let mut held: Vec<((bool, u64), CoverKey)> = self
+            .holders
             .iter()
-            .enumerate()
-            .map(|(ix, row)| (row.id.as_str(), ix))
-            .collect();
-        let mut held: Vec<(f32, CoverKey)> = self
-            .covers
-            .iter()
-            .filter(|(_, cover)| cover.held() > 0)
-            .filter_map(|(key, _)| {
-                if self.cover.as_ref() != Some(&key.1) {
-                    return Some((f32::MAX, key.clone()));
-                }
-                let Some(row) = place.get(key.0.as_str()).copied() else {
-                    return Some((f32::MAX, key.clone()));
-                };
-                if shown.contains(&row) {
-                    return None;
-                }
-                Some(((grid.middle_of(row) - middle).abs(), key.clone()))
+            .filter_map(|key| {
+                let cover = self.covers.get(key)?;
+                let shown = self.cover.as_ref() == Some(&key.1);
+                (cover.held() > 0 && !(shown && cover.drawn == self.frame))
+                    .then(|| ((shown, cover.drawn), key.clone()))
             })
             .collect();
-        held.sort_by(|a, b| b.0.total_cmp(&a.0));
+        held.sort_by_key(|(order, _)| *order);
         for (_, key) in held {
             if self.held <= PREVIEWS_HELD {
                 break;
@@ -1689,6 +2158,9 @@ impl TypeCards {
             let Some(cover) = self.covers.get_mut(&key) else {
                 continue;
             };
+            if let Some(head) = cover.head.take() {
+                self.held = self.held.saturating_sub(head.len());
+            }
             if let Loadable::Loaded(look) = std::mem::replace(&mut cover.look, Loadable::NotLoaded)
             {
                 self.held = self.held.saturating_sub(look.held());
@@ -1697,6 +2169,9 @@ impl TypeCards {
                 }
             }
         }
+        let covers = &self.covers;
+        self.holders
+            .retain(|key| covers.get(key).is_some_and(|cover| cover.held() > 0));
     }
 
     /// Frees every preview and drops every read: a read from the start, or the tab closed.
@@ -1710,6 +2185,7 @@ impl TypeCards {
         self.cover_tasks.clear();
         self.cover_queue.clear();
         self.held = 0;
+        self.holders.clear();
         self.relations.clear();
     }
 
@@ -1735,15 +2211,14 @@ impl TypeCards {
 
     /// Scrolls the least that shows card `row` whole, once it is placed; whether it scrolled.
     fn scroll_to_card(&self, row: usize) -> bool {
-        if row >= self.placed() {
+        let Some(place) = self.masonry.place_of(row) else {
             return false;
-        }
-        let grid = self.card_grid();
+        };
         let height = self.screen_height();
         let top = -f32::from(self.scroll.offset().y);
-        // The grid starts [`space::EDGE`] down the scroll area, and ends as far above its end.
-        let card_top = grid.place_of(row).1;
-        let card_bottom = card_top + grid.card_height() + 2. * space::EDGE;
+        // The cards start [`space::EDGE`] down the scroll area, and end as far above its end.
+        let card_top = place.top;
+        let card_bottom = place.bottom() + 2. * space::EDGE;
         let to = if card_top < top {
             card_top
         } else if card_bottom > top + height {
@@ -1755,24 +2230,23 @@ impl TypeCards {
         true
     }
 
-    /// Moves the cursor by an arrow: to the card before or after in row order, or a line up or
-    /// down ([`CardGrid::step`]). A cursor on a row not placed goes to the first card.
+    /// Moves the cursor by an arrow ([`Masonry::step`]): ← and → to the card before or after
+    /// in row order, ↑ and ↓ in its column. A cursor on a row with no card goes to the first
+    /// card.
     pub(crate) fn move_cursor(&mut self, step: Step, cx: &mut Context<Self>) {
-        let placed = self.placed();
-        if placed == 0 {
-            return;
-        }
-        let next = match self.cursor.filter(|&row| row < placed) {
-            None => 0,
-            Some(row) => self.card_grid().step(row, step, placed),
+        let next = match self.cursor.filter(|&row| self.is_shown(row)) {
+            None => self.masonry.first(),
+            Some(row) => self.masonry.step(row, step),
         };
-        self.set_cursor(next, cx);
+        if let Some(next) = next {
+            self.set_cursor(next, cx);
+        }
     }
 
     /// Puts the cursor on card `ix` and shows it whole: a key that leaves the cursor where it
     /// is (Home on the first card) still brings its card back into view.
     fn set_cursor(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix >= self.placed() {
+        if !self.is_shown(ix) {
             return;
         }
         let moved = self.cursor != Some(ix);
@@ -1783,25 +2257,32 @@ impl TypeCards {
         }
     }
 
+    fn move_to_start(&mut self, cx: &mut Context<Self>) {
+        if let Some(first) = self.masonry.first() {
+            self.set_cursor(first, cx);
+        }
+    }
+
     fn move_to_end(&mut self, cx: &mut Context<Self>) {
-        if let Some(last) = self.placed().checked_sub(1) {
+        if let Some(last) = self.masonry.last() {
             self.set_cursor(last, cx);
         }
     }
 
     /// Picks the card at `ix`, or takes it out; with `range`, picks from the last card picked.
+    /// A row the branch removed, or one with no card, is not picked.
     fn pick(&mut self, ix: usize, range: bool, cx: &mut Context<Self>) {
         let Some(id) = self.rows.get(ix).map(|row| row.id.clone()) else {
             return;
         };
-        if self.is_removed(&id) {
+        if self.is_removed(&id) || !self.is_shown(ix) {
             return;
         }
         match self.pick_anchor.filter(|_| range) {
             Some(anchor) => {
                 for ix in anchor.min(ix)..=anchor.max(ix).min(self.rows.len() - 1) {
                     let id = self.rows[ix].id.clone();
-                    if !self.is_removed(&id) {
+                    if !self.is_removed(&id) && self.is_shown(ix) {
                         self.picks.insert(id);
                     }
                 }
@@ -1820,8 +2301,9 @@ impl TypeCards {
         let ids: Vec<String> = self
             .rows
             .iter()
-            .filter(|row| !self.is_removed(&row.id))
-            .map(|row| row.id.clone())
+            .enumerate()
+            .filter(|(ix, row)| self.is_shown(*ix) && !self.is_removed(&row.id))
+            .map(|(_, row)| row.id.clone())
             .collect();
         self.picks.extend(ids);
         cx.notify();
@@ -1959,7 +2441,22 @@ impl TypeCards {
         };
         self.fields = face.fields;
         self.cover = face.cover;
+        self.shape = face.shape;
+        self.shows = if face.hide_without_file {
+            Scope::WithFile
+        } else {
+            Scope::All
+        };
         self.files = files;
+    }
+
+    /// Forgets where the cards were placed: the rows are read again from the start.
+    fn clear_layout(&mut self) {
+        let (columns, width) = self.columns();
+        self.masonry = Masonry::new(columns, width, space::LG);
+        self.without_file = 0;
+        self.look_more = 0;
+        self.scroll_anchor = None;
     }
 
     /// Whether the tab shows another card than the default one: what the Fields chip's × and
@@ -1976,22 +2473,19 @@ impl TypeCards {
         if self.format == format {
             return;
         }
-        let cover = self.cover.clone();
         self.format = format;
         self.read_format();
         self.field_text.borrow_mut().clear();
-        // Other cards meet the same span at another height or size.
+        // Every card is laid out again from what is known, and the card first in view stays
+        // where it was: a change that keeps the cards' places (a field moved) moves nothing,
+        // and one that changes them does not jump to the cursor (constitution V). Rows left
+        // out before may be shown now: the run of them is counted again.
+        self.scroll_anchor = self.first_in_view();
+        self.look_more = 0;
+        self.relayout(true);
+        // What the new card needs read, its covers and the relationships it shows, is asked
+        // for by the next frame, from the places it lays out: the span read is forgotten.
         self.span_read = None;
-        if let Some(cursor) = self.cursor {
-            self.scroll_to_card(cursor);
-        }
-        // What the new card needs read, at once: its covers, and with them or alone the
-        // relationships it now shows.
-        if self.cover != cover {
-            self.read_covers(cx);
-        } else {
-            self.read_relationship_fields(cx);
-        }
         self.keep_format(cx);
         self.person_changed(cx);
         cx.notify();
@@ -2062,6 +2556,26 @@ impl TypeCards {
     fn show_next_cover(&mut self, cx: &mut Context<Self>) {
         self.change_format(
             |format, of| card_format::with_next_cover(format, of.node),
+            cx,
+        );
+    }
+
+    /// S: the cover's other shape, a box of one shape or each picture's own.
+    pub(crate) fn toggle_cover_shape(&mut self, cx: &mut Context<Self>) {
+        if self.cover.is_none() {
+            return;
+        }
+        self.change_format(
+            |format, of| Some(card_format::with_other_shape(format, of)),
+            cx,
+        );
+    }
+
+    /// W: shows the cards of rows with no file, or hides them. Placed again from the first row,
+    /// from what is known: the rows measured are read no more.
+    pub(crate) fn toggle_without_file(&mut self, cx: &mut Context<Self>) {
+        self.change_format(
+            |format, of| card_format::with_other_without_file(format, of),
             cx,
         );
     }
@@ -2169,6 +2683,7 @@ impl TypeCards {
             ))
             .child(studio_ui::ds::text::title(self.type_name.clone()))
             .child(studio_ui::ds::text::muted(self.count_text()))
+            .children(self.render_without_file(cx))
             .children(self.render_diff_counts())
             .when_some(self.at_commit.as_ref(), |bar, commit| {
                 bar.child(studio_ui::ds::meta_code(
@@ -2334,6 +2849,35 @@ impl TypeCards {
         })
     }
 
+    /// The rows read with no file, as a count that shows their cards or hides them (W): a
+    /// count of those read so far, never a leading run of empty cards (spec 035, #188).
+    fn render_without_file(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.without_file == 0 {
+            return None;
+        }
+        let rows = plural(self.without_file, "row", "rows");
+        let (label, tip) = match self.shows {
+            Scope::WithFile => (
+                format!("{} without a file", self.without_file),
+                format!("Show the cards of the {rows} read that have no file"),
+            ),
+            Scope::All => (
+                format!("Hide {} without a file", self.without_file),
+                format!("Show only cards with a file; {rows} read have none"),
+            ),
+        };
+        Some(
+            studio_ui::ds::button("cards-without-file", label)
+                .style(ButtonStyle::Subtle)
+                .tip(studio_ui::ds::tooltip_for_action(
+                    tip,
+                    &ToggleCardsWithoutFile,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_without_file(cx)))
+                .into_any_element(),
+        )
+    }
+
     fn render_diff_counts(&self) -> Option<AnyElement> {
         if let Some(error) = &self.diff_error {
             return Some(
@@ -2391,6 +2935,8 @@ impl TypeCards {
             hidden,
             files: self.files.clone(),
             cover: self.cover.clone(),
+            shape: self.shape,
+            hide_without_file: self.shows == Scope::WithFile,
             changed: self.format_changed(),
         }
     }
@@ -2534,6 +3080,30 @@ impl TypeCards {
             };
             return studio_ui::ds::empty_state(IconName::Image, title).into_any_element();
         }
+        // The cards are laid out for the width and the format; a change of either lays them out
+        // again from what is known, no read.
+        self.relayout(false);
+        // Every row read has no file, while those are hidden: said, with the way to see them,
+        // not a blank view.
+        if self.is_decided_to_the_end() && self.masonry.first().is_none() {
+            return studio_ui::ds::empty_state(
+                IconName::Image,
+                format!("No {} has a file", self.type_name),
+            )
+            .child(
+                div().debug_selector(|| "cards-show-all".into()).child(
+                    studio_ui::ds::state_action(
+                        "cards-show-all",
+                        "Show cards without a file",
+                        &ToggleCardsWithoutFile,
+                        &focus,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_without_file(cx))),
+                ),
+            )
+            .into_any_element();
+        }
         let width = self.width.clone();
         let cards = cx.entity_id();
         let measure = gpui::canvas(
@@ -2552,12 +3122,10 @@ impl TypeCards {
         .w_full()
         .h(px(0.));
         let inset = space::EDGE;
-        let grid = self.card_grid();
-        let placed = self.placed();
-        // The card the tab opened at, once the grid is measured and the view has a height.
+        // The card the tab opened at, once the cards are measured and the view has a height.
         if self.scroll_owed
             && self.width.get() > 0.
-            && let Some(cursor) = self.cursor.filter(|&row| row < placed)
+            && let Some(cursor) = self.cursor.filter(|&row| self.is_shown(row))
         {
             self.scroll_owed = false;
             self.scroll_to_card(cursor);
@@ -2570,18 +3138,26 @@ impl TypeCards {
                 f32::from(window.viewport_size().height)
             }
         };
-        let height = 2. * inset + grid.height(placed);
+        // Under the columns, while rows wait to be measured or the tab stopped measuring them:
+        // a band where the next cards go, never a card's placeholder.
+        let waiting =
+            self.measures() && (self.masonry.placed() < self.rows.len() || !self.paging.exhausted);
+        let band = if waiting {
+            space::LG + studio_ui::ds::size::CARD_BAND
+        } else {
+            0.
+        };
+        let height = 2. * inset + self.masonry.height() + band;
         // Where the scroll will be held: GPUI holds the offset within the range only as it lays
-        // the frame out, so cards that now take fewer lines (a wider window, a smaller size)
+        // the frame out, so cards that now take less height (a wider window, a smaller size)
         // would be chosen from an offset past their end, and none drawn.
         let top = f32::from(studio_ui::scrolled_within(
             -self.scroll.offset().y,
             px(height),
             px(screen),
         ));
-        // The span of the grid in view; the cards of the lines half a screen either side are
-        // laid out too, so a scroll shows them drawn. A frame lays out those and no others,
-        // whatever is read.
+        // The span of the cards in view; those half a screen either side are laid out too, so
+        // a scroll shows them drawn. A frame lays out those and no others, whatever is read.
         self.saw((top - inset)..(top - inset + screen), cx);
         let drawn = self.laid_out();
         #[cfg(test)]
@@ -2593,7 +3169,8 @@ impl TypeCards {
         self.frame_minute = self.frame_now.timestamp().div_euclid(60);
         // The fields' names take one width, the widest of them and a third of the card at
         // most, so every value starts on one edge.
-        let third = ((grid.width() - 2. * card_inset()) / 3.).floor();
+        let card_width = self.masonry.width();
+        let third = ((card_width - 2. * card_inset()) / 3.).floor();
         let label_width = self
             .fields
             .iter()
@@ -2603,8 +3180,16 @@ impl TypeCards {
             .fold(0., f32::max)
             .min(third);
         let cards: Vec<AnyElement> = drawn
-            .filter_map(|row| self.render_card(row, &grid, label_width, cx))
+            .into_iter()
+            .filter_map(|row| self.render_card(row, label_width, cx))
             .collect();
+        let bands = waiting.then(|| {
+            if self.stalled() {
+                vec![self.render_stall(cx)]
+            } else {
+                self.render_bands(cx)
+            }
+        });
         div()
             .relative()
             .size_full()
@@ -2615,9 +3200,89 @@ impl TypeCards {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(div().relative().w_full().h(px(height)).children(cards)),
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(height))
+                            .children(cards)
+                            .children(bands.into_iter().flatten()),
+                    ),
             )
             .into_any_element()
+    }
+
+    /// The exit when the tab stopped measuring rows ([`LOOK_RUN`] rows in a row without a
+    /// card): one band across the columns' end that says so and offers to read on or to show
+    /// the cards without a file.
+    fn render_stall(&self, cx: &mut Context<Self>) -> AnyElement {
+        let radius = studio_ui::ds::radii(cx).md;
+        h_flex()
+            .debug_selector(|| "cards-stalled".into())
+            .absolute()
+            .left(px(space::EDGE))
+            .right(px(space::EDGE))
+            .top(px(space::EDGE + self.masonry.height() + space::LG))
+            .h(px(studio_ui::ds::size::CARD_BAND))
+            .px(px(space::LG))
+            .gap(px(space::LG))
+            .rounded(px(radius))
+            .bg(studio_ui::ds::surface::highlight(cx))
+            .items_center()
+            .child(studio_ui::ds::text::meta(format!(
+                "No file in the last {} rows",
+                self.masonry.skip_run()
+            )))
+            .child(
+                studio_ui::ds::row_button("cards-look-on", "Read on")
+                    .on_click(cx.listener(|this, _, _, cx| this.look_on(cx))),
+            )
+            .child(
+                studio_ui::ds::row_button("cards-show-all-rows", "Show cards without a file")
+                    .tip(studio_ui::ds::tooltip_for_action(
+                        "Show the cards of rows that have no file",
+                        &ToggleCardsWithoutFile,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_without_file(cx))),
+            )
+            .into_any_element()
+    }
+
+    /// Under each column, while rows wait to be measured: a quiet band where the next cards go,
+    /// never a card's placeholder. The shortest column's says what is being read.
+    fn render_bands(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let bottoms = self.masonry.bottoms().to_vec();
+        let shortest = (0..bottoms.len())
+            .min_by(|a, b| bottoms[*a].total_cmp(&bottoms[*b]))
+            .unwrap_or(0);
+        let radius = studio_ui::ds::radii(cx).md;
+        bottoms
+            .iter()
+            .enumerate()
+            .map(|(column, bottom)| {
+                // A run of rows with no file is being measured one `HEAD` a row: said, so a
+                // slow link shows progress (the cap is `LOOK_RUN`).
+                let says = (column == shortest).then(|| match self.masonry.skip_run() {
+                    0 => studio_ui::ds::text::meta("Reading…"),
+                    run => studio_ui::ds::text::meta(format!(
+                        "Reading… {run} rows without a file so far"
+                    )),
+                });
+                div()
+                    .absolute()
+                    .left(px(self.masonry.left(column, space::EDGE)))
+                    .top(px(space::EDGE + bottom))
+                    .w(px(self.masonry.width()))
+                    .h(px(studio_ui::ds::size::CARD_BAND))
+                    .rounded(px(radius))
+                    .bg(studio_ui::ds::surface::highlight(cx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(says)
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// One card: its cover, a box of one shape across it, when the format has one; the node's
@@ -2628,13 +3293,12 @@ impl TypeCards {
     fn render_card(
         &self,
         ix: usize,
-        grid: &CardGrid,
         label_width: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let place: Place = *self.masonry.place_of(ix)?;
         let row = self.rows.get(ix)?;
-        let (left, top) = grid.place_of(ix);
-        let width = grid.width();
+        let width = self.masonry.width();
         let radii = studio_ui::ds::radii(cx);
         let cover = self.cover.as_ref().map(|property| {
             (
@@ -2679,7 +3343,9 @@ impl TypeCards {
         };
         let title = studio_ui::cell_text(name, cx).weight(studio_ui::ds::text::weight::HEADING);
         let well = cover.map(|(_, cover)| {
-            let cover_height = cover_height(width);
+            // What the card is past its title and fields: its cover, a box of one shape or its
+            // picture's.
+            let cover_height = place.height - card_height(width, None, self.fields.len());
             div()
                 .relative()
                 .flex_none()
@@ -2735,10 +3401,10 @@ impl TypeCards {
                 .id(("card", ix))
                 .debug_selector(move || format!("card-{ix}"))
                 .absolute()
-                .left(px(space::EDGE + left))
-                .top(px(space::EDGE + top))
+                .left(px(self.masonry.left(place.column, space::EDGE)))
+                .top(px(space::EDGE + place.top))
                 .w(px(width))
-                .h(px(grid.card_height()))
+                .h(px(place.height))
                 .p(px(space::XS))
                 .rounded(px(outer))
                 .border(px(studio_ui::ds::size::ACCENT_LINE))
@@ -3201,6 +3867,9 @@ pub(crate) struct FieldChoices {
     /// The type's file properties, and the one that is the cover.
     pub files: Vec<String>,
     pub cover: Option<String>,
+    /// The cover's shape, and whether the cards of rows without a file are hidden.
+    pub shape: CoverShape,
+    pub hide_without_file: bool,
     /// The card is other than the default one.
     pub changed: bool,
 }
@@ -3283,18 +3952,53 @@ fn fields_menu(
                 },
             );
         }
-        let cards = cards.clone();
+        let none = cards.clone();
         menu = menu.toggleable_entry(
             "None",
             choices.cover.is_none(),
             ui::IconPosition::Start,
             None,
             move |_, cx| {
-                cards
-                    .update(cx, |cards, cx| cards.show_cover(None, cx))
-                    .ok();
+                none.update(cx, |cards, cx| cards.show_cover(None, cx)).ok();
             },
         );
+        // The cover's shape, and the cards without a file: settings of a card with a cover.
+        if choices.cover.is_some() {
+            menu = menu.header("Cover shape");
+            for (shape, label) in [
+                (CoverShape::Fixed, "Fixed"),
+                (CoverShape::Picture, "Picture's shape"),
+            ] {
+                let cards = cards.clone();
+                menu = menu.toggleable_entry(
+                    label,
+                    choices.shape == shape,
+                    ui::IconPosition::Start,
+                    Some(Box::new(ToggleCoverShape)),
+                    move |_, cx| {
+                        cards
+                            .update(cx, |cards, cx| {
+                                if cards.shape != shape {
+                                    cards.toggle_cover_shape(cx);
+                                }
+                            })
+                            .ok();
+                    },
+                );
+            }
+            let cards = cards.clone();
+            menu = menu.separator().toggleable_entry(
+                "Hide cards without a file",
+                choices.hide_without_file,
+                ui::IconPosition::Start,
+                Some(Box::new(ToggleCardsWithoutFile)),
+                move |_, cx| {
+                    cards
+                        .update(cx, |cards, cx| cards.toggle_without_file(cx))
+                        .ok();
+                },
+            );
+        }
     }
     menu.separator().item(
         ContextMenuEntry::new("Reset to the default")
@@ -3583,7 +4287,7 @@ impl Render for TypeCards {
             .on_action(cx.listener(|this, _: &MoveRight, _, cx| this.move_cursor(Step::Right, cx)))
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_cursor(Step::Up, cx)))
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_cursor(Step::Down, cx)))
-            .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| this.set_cursor(0, cx)))
+            .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| this.move_to_start(cx)))
             .on_action(cx.listener(|this, _: &MoveToLast, _, cx| this.move_to_end(cx)))
             .on_action(cx.listener(|this, _: &OpenPage, window, cx| this.open_page(window, cx)))
             .on_action(cx.listener(|this, _: &OpenCover, window, cx| this.open_cover(window, cx)))
@@ -3631,6 +4335,18 @@ impl Render for TypeCards {
                 this.set_size(size, cx)
             }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            // A cover's shape and the cards without a file mean something only with a cover.
+            .when(self.cover.is_some(), |cards| {
+                cards
+                    .on_action(
+                        cx.listener(|this, _: &ToggleCoverShape, _, cx| {
+                            this.toggle_cover_shape(cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &ToggleCardsWithoutFile, _, cx| {
+                        this.toggle_without_file(cx)
+                    }))
+            })
             // Offered only while something failed (constitution VIII).
             .when(self.failed(), |cards| {
                 cards.on_action(cx.listener(|this, _: &Retry, _, cx| this.retry(cx)))

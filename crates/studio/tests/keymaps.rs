@@ -307,7 +307,7 @@ fn the_cards_letter_keys_are_text_in_a_field(cx: &mut HeadlessAppContext) {
         letters.sort();
         assert_eq!(
             letters,
-            ["-", "=", "f", "g", "r", "space", "x"],
+            ["-", "=", "f", "g", "r", "s", "space", "w", "x"],
             "{platform}: the Cards keys that type"
         );
         let named = |keys: &[(&str, &str)]| {

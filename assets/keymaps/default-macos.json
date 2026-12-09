@@ -243,6 +243,8 @@
       "x": "studio_cards::TogglePick",
       "f": "studio_cards::ShowNextCover",
       "r": "studio_cards::Retry",
+      "s": "studio_cards::ToggleCoverShape",
+      "w": "studio_cards::ToggleCardsWithoutFile",
       "=": "studio_cards::LargerCards",
       "-": "studio_cards::SmallerCards"
     }

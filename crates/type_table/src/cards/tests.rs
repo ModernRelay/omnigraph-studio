@@ -8,7 +8,7 @@ use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
 
 use studio_actions::table::{SelectNextSuggestion, SelectPreviousSuggestion};
-use studio_settings::CardCover;
+use studio_settings::{CardCover, CoverShape};
 
 use super::*;
 use crate::test_support::{changed, session_served, session_with_files};
@@ -87,6 +87,8 @@ fn init(cx: &mut TestAppContext) {
             KeyBinding::new("escape", Cancel, Some("Cards")),
             KeyBinding::new("cmd-r", Refresh, Some("Cards")),
             KeyBinding::new("r", Retry, Some("Cards && !editing")),
+            KeyBinding::new("s", ToggleCoverShape, Some("Cards && !editing")),
+            KeyBinding::new("w", ToggleCardsWithoutFile, Some("Cards && !editing")),
             KeyBinding::new("cmd-f", AddFilter, Some("Cards")),
             KeyBinding::new("cmd-shift-f", FilterInWords, Some("Cards")),
             KeyBinding::new("cmd-alt-backspace", ClearFilters, Some("Cards")),
@@ -189,7 +191,7 @@ fn card_bounds(ix: usize, cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> 
 /// Scrolls the cards to their end, as far as GPUI lets the offset go.
 fn scroll_to_end(cards: &Entity<TypeCards>, cx: &mut VisualTestContext) {
     cards.update(cx, |cards, cx| {
-        let bottom = cards.card_grid().height(cards.placed());
+        let bottom = cards.masonry.height();
         cards.scroll.set_offset(point(px(0.), px(-bottom)));
         cx.notify();
     });
@@ -232,39 +234,58 @@ fn cover_key(row: usize) -> CoverKey {
 /// box, and with no field no line.
 #[test]
 fn the_columns_fill_the_width() {
-    let edge = studio_ui::ds::size::CARD;
-    let grid = grid_for(1200., edge, true, 0);
-    assert_eq!(grid.columns(), 4);
-    let columns = grid.columns() as f32;
-    let used = columns * grid.width() + (columns - 1.) * space::LG + 2. * space::EDGE;
+    let (columns, width) = columns_of(1200., CardSize::Medium);
+    assert_eq!(columns, 4);
+    let used = columns as f32 * width + (columns as f32 - 1.) * space::LG + 2. * space::EDGE;
     assert!((used - 1200.).abs() < 0.01, "{used}");
-    assert!(grid.width() >= edge);
-    let cover = grid.card_height() - 2. * card_inset() - studio_ui::ds::size::CARD_TITLE;
-    let inner = grid.width() - 2. * card_inset();
+    assert!(width >= studio_ui::ds::size::CARD);
+    let boxed = card_height(width, Some(COVER_RATIO), 0);
+    let cover = boxed - 2. * card_inset() - studio_ui::ds::size::CARD_TITLE;
+    let inner = width - 2. * card_inset();
     assert!((cover - inner * 3. / 4.).abs() <= 0.5, "{cover} of {inner}");
     assert_eq!(cover.fract(), 0., "on whole pixels");
-    let narrow = grid_for(100., edge, true, 0);
-    assert_eq!((narrow.columns(), narrow.width()), (1, edge));
-    assert!(grid_for(1200., studio_ui::ds::size::CARD_LARGE, true, 0).columns() < 4);
-    assert!(grid_for(1200., studio_ui::ds::size::CARD_SMALL, true, 0).columns() > 4);
-    // The same columns whatever a card holds; each field is one line more, and the cover's box
-    // is there or not.
+    assert_eq!(
+        columns_of(100., CardSize::Medium),
+        (1, studio_ui::ds::size::CARD),
+        "one column runs past a tab narrower than a card"
+    );
+    assert!(columns_of(1200., CardSize::Large).0 < 4);
+    assert!(columns_of(1200., CardSize::Small).0 > 4);
+    // A tab with room for two of the smallest cards and one of these: two of the smallest.
+    assert_eq!(columns_of(450., CardSize::Large).0, 2);
+    // Each field is one line more, and the cover's box is there or not.
     let (title, line) = (
         studio_ui::ds::size::CARD_TITLE,
         studio_ui::ds::size::CARD_LINE,
     );
-    let bare = grid_for(1200., edge, false, 0);
-    assert_eq!(bare.columns(), 4);
-    assert_eq!(bare.card_height(), 2. * card_inset() + title);
-    assert_eq!(grid.card_height() - bare.card_height(), cover);
-    let three = grid_for(1200., edge, false, 3);
-    let eight = grid_for(1200., edge, false, 8);
-    assert_eq!(eight.card_height() - three.card_height(), 5. * line);
-    assert!(three.card_height() - bare.card_height() >= 3. * line);
-    assert_eq!(
-        grid_for(1200., edge, true, 3).card_height() - three.card_height(),
-        cover
-    );
+    let bare = card_height(width, None, 0);
+    assert_eq!(bare, 2. * card_inset() + title);
+    assert_eq!(boxed - bare, cover);
+    let three = card_height(width, None, 3);
+    let eight = card_height(width, None, 8);
+    assert_eq!(eight - three, 5. * line);
+    assert!(three - bare >= 3. * line);
+    assert_eq!(card_height(width, Some(COVER_RATIO), 3) - three, cover);
+}
+
+/// A format whose covers are a box of one shape and which shows every row's card: the uniform
+/// grid that slice 1 built, which the tests of the grid's mechanics read. A type whose default
+/// card is a picture card (a cover and no field) takes its pictures' shapes otherwise.
+fn fixed() -> CardFormat {
+    CardFormat {
+        shape: Some(CoverShape::Fixed),
+        without_file: Some(studio_settings::WithoutFile::Show),
+        ..CardFormat::default()
+    }
+}
+
+/// As [`open`], restored with the [`fixed`] format.
+fn open_fixed(
+    session: Entity<GraphSession>,
+    opening: ShowSetInCards,
+    cx: &mut TestAppContext,
+) -> (Entity<TypeCards>, &mut VisualTestContext) {
+    open_with(session, opening, Some(fixed()), cx)
 }
 
 /// Every card is one size, whatever its cover holds: a tall picture, a wide one, a page and no
@@ -278,8 +299,8 @@ async fn every_card_is_one_size_whatever_its_cover(cx: &mut TestAppContext) {
     blobs.set("Note/n001/attachment", &png(400, 100, false));
     blobs.set("Note/n002/attachment", b"%PDF-1.4\n%a page\n");
     // n003 holds none.
-    let (cards, cx) = open(session, opening("Note"), cx);
-    let grid = cards.read_with(cx, |cards, _| {
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
+    let (height, width, places) = cards.read_with(cx, |cards, _| {
         assert_eq!(cards.placed(), 4);
         assert!(matches!(
             cards.covers[&cover_key(0)].look,
@@ -289,21 +310,26 @@ async fn every_card_is_one_size_whatever_its_cover(cx: &mut TestAppContext) {
             cards.covers[&cover_key(3)].meta,
             Loadable::Loaded(BlobMeta::Null)
         ));
-        cards.card_grid()
+        let places: Vec<(f32, f32)> = (0..4)
+            .map(|ix| {
+                let place = cards.masonry.place_of(ix).expect("placed");
+                (cards.masonry.left(place.column, 0.), place.top)
+            })
+            .collect();
+        (cards.card_height_now(), cards.masonry.width(), places)
     });
     let first = card_bounds(0, cx).expect("the first card is drawn");
     // A column's width is a fraction of a pixel, which GPUI lays out on the device's pixels:
-    // within one of what the grid says. Heights and tops are whole pixels.
+    // within one of what the layout says. Heights and tops are whole pixels.
     let near = |drawn: Pixels, said: f32| (f32::from(drawn) - said).abs() < 1.;
-    for ix in 0..4 {
+    for (ix, (left, top)) in places.into_iter().enumerate() {
         let bounds = card_bounds(ix, cx).expect("drawn");
         assert_eq!(
             bounds.size.height, first.size.height,
             "card {ix} is another height"
         );
-        assert_eq!(f32::from(bounds.size.height), grid.card_height());
-        assert!(near(bounds.size.width, grid.width()), "{bounds:?}");
-        let (left, top) = grid.place_of(ix);
+        assert_eq!(f32::from(bounds.size.height), height);
+        assert!(near(bounds.size.width, width), "{bounds:?}");
         assert!(near(bounds.origin.x - first.origin.x, left), "{bounds:?}");
         assert_eq!(f32::from(bounds.origin.y - first.origin.y), top);
     }
@@ -322,8 +348,8 @@ async fn the_arrows_move_in_row_order_and_by_lines(cx: &mut TestAppContext) {
         let (w, h) = [(100, 200), (100, 100), (200, 100)][i % 3];
         blobs.set(&format!("Note/n{i:03}/attachment"), &png(w, h, false));
     }
-    let (cards, cx) = open(session, opening("Note"), cx);
-    let (columns, placed) = cards.read_with(cx, |c, _| (c.card_grid().columns(), c.placed()));
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
+    let (columns, placed) = cards.read_with(cx, |c, _| (c.masonry.columns(), c.placed()));
     assert!((3..20).contains(&columns), "{columns} columns");
     assert_eq!(placed, 41);
     let cursor = |cx: &mut VisualTestContext| cards.read_with(cx, |c, _| c.cursor.unwrap());
@@ -391,7 +417,7 @@ async fn the_arrows_move_in_row_order_and_by_lines(cx: &mut TestAppContext) {
     cards.read_with(cx, |cards, _| {
         assert_eq!(cards.format.size, CardSize::Small);
         assert!(
-            cards.card_grid().columns() > columns,
+            cards.masonry.columns() > columns,
             "narrower columns, more of them"
         );
         assert_eq!(cards.placed(), 41);
@@ -400,31 +426,28 @@ async fn the_arrows_move_in_row_order_and_by_lines(cx: &mut TestAppContext) {
     settle(cx);
     cards.read_with(cx, |cards, _| {
         assert_eq!(cards.format.size, CardSize::Large);
-        assert!(cards.card_grid().columns() < columns);
+        assert!(cards.masonry.columns() < columns);
     });
     let reads = blobs.reads.lock().unwrap().clone();
     let once: HashSet<&String> = reads.iter().collect();
     assert_eq!(once.len(), reads.len(), "a cover was read twice: {reads:?}");
 
     // F goes round the type's files, then no cover, then the first file again.
-    let with_cover = cards.read_with(cx, |c, _| c.card_grid().card_height());
+    let with_cover = cards.read_with(cx, |c, _| c.card_height_now());
     cx.simulate_keystrokes("f");
     cards.read_with(cx, |c, _| assert_eq!(c.cover.as_deref(), Some("scan")));
     cx.simulate_keystrokes("f");
     cards.read_with(cx, |c, _| {
         assert_eq!(c.cover, None, "after the last file, none");
         assert_eq!(c.format.cover, CardCover::None);
-        assert!(
-            c.card_grid().card_height() < with_cover,
-            "no card has the box"
-        );
+        assert!(c.card_height_now() < with_cover, "no card has the box");
         assert!(c.wanted().is_empty(), "and no file is read");
     });
     cx.simulate_keystrokes("f");
     cards.read_with(cx, |c, _| {
         assert_eq!(c.cover.as_deref(), Some("attachment"));
         assert_eq!(c.format.cover, CardCover::First, "the default again");
-        assert_eq!(c.card_grid().card_height(), with_cover);
+        assert_eq!(c.card_height_now(), with_cover);
     });
 }
 
@@ -442,7 +465,7 @@ async fn a_card_is_placed_before_its_cover_and_stays_there(cx: &mut TestAppConte
         blobs.set(&format!("Note/n{i:03}/attachment"), &png(w, h, false));
     }
     let held = blobs.hold_reads("Note/n003/attachment");
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     cards.read_with(cx, |cards, _| {
         assert_eq!(cards.placed(), 8, "every row read is a card");
         assert!(
@@ -482,16 +505,11 @@ async fn covers_are_read_for_the_cards_laid_out_and_no_others(cx: &mut TestAppCo
     for i in 0..120 {
         blobs.set(&format!("Note/n{i:03}/attachment"), &big);
     }
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     let reads = blobs.reads.lock().unwrap().clone();
     let (shown, laid_out) = cards.read_with(cx, |cards, _| {
         assert_eq!(cards.placed(), cards.rows.len(), "every row read is placed");
-        (
-            cards
-                .card_grid()
-                .meeting(cards.span.clone(), cards.placed()),
-            cards.laid_out(),
-        )
+        (cards.shown_range(), cards.laid_out_range())
     });
     assert!(!shown.is_empty());
     assert!(
@@ -532,14 +550,14 @@ async fn covers_are_read_for_the_cards_laid_out_and_no_others(cx: &mut TestAppCo
     let (near, far) = cards.update(cx, |cards, cx| {
         cards.release_all(cx);
         cards.span = 0.0..400.;
-        let near = cards.laid_out();
+        let near = cards.laid_out_range();
         cards.read_covers(cx);
         assert_eq!(cards.cover_tasks.len(), READS_AT_ONCE, "four at once");
-        let bottom = cards.card_grid().height(cards.placed());
+        let bottom = cards.masonry.height();
         cards.span = (bottom - 400.)..bottom;
-        let far = cards.laid_out();
+        let far = cards.laid_out_range();
         cards.read_covers(cx);
-        let wanted: HashSet<CoverKey> = cards.wanted().into_iter().collect();
+        let wanted: HashSet<CoverKey> = cards.wanted().into_iter().map(|(key, _)| key).collect();
         assert!(cards.cover_tasks.keys().all(|key| wanted.contains(key)));
         (near, far)
     });
@@ -564,14 +582,14 @@ async fn covers_are_read_for_the_cards_laid_out_and_no_others(cx: &mut TestAppCo
 async fn pages_are_read_as_the_cards_near_the_end(cx: &mut TestAppContext) {
     init(cx);
     let (session, _) = session_with_files(NOTES, notes_answering(5_000), None, cx);
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     let opened = cards.read_with(cx, |cards, _| {
         assert!(
             cards.rows.len() >= 200,
             "a first page is two of the graph's pages"
         );
         assert!(cards.rows.len() < 5_000, "{} read", cards.rows.len());
-        assert!(cards.laid_out().end < cards.rows.len());
+        assert!(cards.laid_out_range().end < cards.rows.len());
         assert!(!cards.paging.exhausted);
         assert_eq!(cards.paging.pinned.as_deref(), Some("c1"));
         assert_eq!(cards.count, Loadable::Loaded(5_000));
@@ -609,19 +627,18 @@ async fn pages_are_read_as_the_cards_near_the_end(cx: &mut TestAppContext) {
 async fn a_frame_lays_out_only_the_lines_near_the_view(cx: &mut TestAppContext) {
     init(cx);
     let (session, _) = session_with_files(NOTES, notes_answering(5_000), None, cx);
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     for _ in 0..80 {
         scroll_to_end(&cards, cx);
     }
     let check = |cx: &mut VisualTestContext, at: &str| {
         let (laid_out, drawn, shown, columns) = cards.read_with(cx, |cards, _| {
             assert_eq!(cards.placed(), 5_000, "{at}");
-            let grid = cards.card_grid();
             (
-                cards.laid_out(),
+                cards.laid_out_range(),
                 cards.laid_out_last,
-                grid.meeting(cards.span.clone(), 5_000),
-                grid.columns(),
+                cards.shown_range(),
+                cards.masonry.columns(),
             )
         });
         assert_eq!(
@@ -651,7 +668,7 @@ async fn a_frame_lays_out_only_the_lines_near_the_view(cx: &mut TestAppContext) 
     assert_eq!(end.end, 5_000);
     assert!(end.start > 4_800);
     cards.update(cx, |cards, cx| {
-        let middle = cards.card_grid().height(cards.placed()) / 2.;
+        let middle = cards.masonry.height() / 2.;
         cards.scroll.set_offset(point(px(0.), px(-middle)));
         cx.notify();
     });
@@ -674,7 +691,7 @@ async fn cards_of_listed_rows_hold_them_in_their_order(cx: &mut TestAppContext) 
         select: Some("n002".into()),
         ..opening("Note")
     };
-    let (cards, cx) = open(session, listed, cx);
+    let (cards, cx) = open_fixed(session, listed, cx);
     cards.read_with(cx, |cards, _| {
         let ids: Vec<&str> = cards.rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["n007", "n002", "n015"]);
@@ -685,36 +702,58 @@ async fn cards_of_listed_rows_hold_them_in_their_order(cx: &mut TestAppContext) 
     });
 }
 
-/// Past the cap, the previews held farthest from the span shown are let go, a preview of a
-/// file that is no longer the cover first; those of the cards laid out stay, even past the
-/// cap. Adapted from the gallery's test of the same name, which also held the first bytes of
-/// rows measured ahead.
+/// Past the cap, what the covers hold is let go: a file that is no longer the cover first, then
+/// the covers drawn longest ago, those never drawn (rows measured ahead, the first bytes they
+/// keep) before all; the cards laid out keep theirs, even past the cap; every measured shape
+/// stays, and a cover let go is read again when its card comes back. Merged from the gallery's
+/// test of the same name (#188) and slice 1's.
 #[gpui::test]
 async fn previews_past_the_cap_are_let_go_farthest_first(cx: &mut TestAppContext) {
     init(cx);
     let (session, _) = session_with_files(NOTES, notes_answering(2_000), None, cx);
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     cards.update(cx, |cards, cx| {
-        let laid_out = cards.laid_out();
+        let laid_out = cards.laid_out_range();
         let near = laid_out.start;
         let far = cards.placed() - 1;
+        let unplaced = far + 1;
         assert!(!laid_out.contains(&far));
         let other = (format!("n{near:03}"), "scan".to_owned());
-        let each = PREVIEWS_HELD / 3;
-        for key in [cover_key(near), cover_key(far), other.clone()] {
+        let each = PREVIEWS_HELD / 4;
+        cards.frame = 10;
+        for (key, drawn) in [
+            (cover_key(near), 10),
+            (cover_key(far), 4),
+            (other.clone(), 10),
+        ] {
             let image = crate::blob::ShownImage::from_rgba(1, 1, vec![0; 4]).unwrap();
-            let cover = cards.covers.entry(key).or_default();
+            let cover = cards.covers.entry(key.clone()).or_default();
             cover.look = Loadable::Loaded(Look::Image { image, bytes: each });
+            cover.fit = Some(Measured {
+                shape: 1.,
+                class: tile::Class::Picture,
+            });
+            cover.drawn = drawn;
+            cards.holders.insert(key);
         }
-        cards.held = 3 * each + each / 2;
-        cards.let_go_past_cap(cx);
+        cards.covers.entry(cover_key(unplaced)).or_default().head = Some(vec![0; each]);
+        cards.holders.insert(cover_key(unplaced));
         let held = |cards: &TypeCards, key: &CoverKey| cards.covers[key].held();
+        cards.held = 4 * each + each / 2;
+        cards.let_go_past_cap(cx);
         assert_eq!(
             held(cards, &other),
             0,
             "a file that is not the cover goes first"
         );
-        assert!(held(cards, &cover_key(near)) > 0 && held(cards, &cover_key(far)) > 0);
+        assert!(held(cards, &cover_key(unplaced)) > 0 && held(cards, &cover_key(far)) > 0);
+        cards.held = 4 * each + each / 2;
+        cards.let_go_past_cap(cx);
+        assert_eq!(
+            held(cards, &cover_key(unplaced)),
+            0,
+            "then a cover never drawn"
+        );
         cards.held = 2 * PREVIEWS_HELD;
         cards.let_go_past_cap(cx);
         assert!(
@@ -723,8 +762,17 @@ async fn previews_past_the_cap_are_let_go_farthest_first(cx: &mut TestAppContext
         );
         assert_eq!(held(cards, &cover_key(far)), 0);
         assert!(
-            cards.needs(&cover_key(far)),
+            cards.covers[&cover_key(far)].fit.is_some(),
+            "its shape stays"
+        );
+        assert!(
+            cards.needs(&cover_key(far), Want::Preview),
             "it is read again when its card comes back"
+        );
+        assert_eq!(
+            cards.holders.len(),
+            1,
+            "only the cover that still holds bytes is tracked"
         );
     });
 }
@@ -749,7 +797,7 @@ async fn a_branch_marks_its_cards_and_puts_removed_rows_first(cx: &mut TestAppCo
     blobs.set("Note/n900/attachment", b"what it held");
     cx.run_until_parked();
     session.update(cx, |session, cx| session.set_branch("fix".into(), cx));
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     cards.read_with(cx, |cards, _| {
         let ids: Vec<&str> = cards.rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["n900", "n000", "n001", "n002"]);
@@ -786,9 +834,12 @@ async fn a_branch_marks_its_cards_and_puts_removed_rows_first(cx: &mut TestAppCo
     // While a branch's diff is out, nothing is placed, whatever is read.
     cards.update(cx, |cards, _| {
         cards.diff_pending = true;
+        cards.relayout(true);
         assert_eq!(cards.placed(), 0);
-        assert!(cards.laid_out().is_empty() && cards.wanted().is_empty());
+        assert!(cards.laid_out_range().is_empty() && cards.wanted().is_empty());
         cards.diff_pending = false;
+        cards.relayout(true);
+        assert_eq!(cards.placed(), 4);
     });
 }
 
@@ -834,7 +885,7 @@ async fn a_key_draws_the_cards_once_and_covers_land_together(cx: &mut TestAppCon
     cx.run_until_parked();
     let landed = cards.read_with(cx, |cards, _| {
         assert!(cards.cover_tasks.is_empty());
-        cards.laid_out().len()
+        cards.laid_out_range().len()
     });
     assert_eq!(grid_renders(&cards, cx), before, "not drawn as they land");
     cx.executor().advance_clock(LANDING_DELAY);
@@ -873,7 +924,7 @@ async fn enter_opens_the_page_alt_enter_the_cover_and_g_the_canvas(cx: &mut Test
             ));
         });
     });
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     let said = |cx: &mut VisualTestContext| {
         cx.run_until_parked();
         std::mem::take(&mut *heard.borrow_mut())
@@ -917,7 +968,7 @@ async fn a_click_selects_and_a_second_opens_the_page(cx: &mut TestAppContext) {
         let log = opened.clone();
         cx.on_action(move |open: &OpenBlob, _| log.borrow_mut().push(format!("file {}", open.id)));
     });
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     let at = |ix: usize, cx: &mut VisualTestContext| card_bounds(ix, cx).unwrap().center();
     let position = at(2, cx);
     cx.simulate_click(position, Modifiers::none());
@@ -1036,6 +1087,8 @@ async fn a_saved_gallery_tab_comes_back_as_cards(cx: &mut TestAppContext) {
             CardFormat {
                 fields: None,
                 cover: CardCover::Property("scan".into()),
+                shape: None,
+                without_file: None,
                 size: CardSize::Large,
             },
             "and the default fields"
@@ -1137,6 +1190,8 @@ async fn a_saved_gallery_tab_comes_back_as_cards(cx: &mut TestAppContext) {
             CardFormat {
                 fields: None,
                 cover: CardCover::Property("scan".into()),
+                shape: None,
+                without_file: None,
                 size: CardSize::Small,
             }
         );
@@ -1150,6 +1205,8 @@ async fn a_saved_gallery_tab_comes_back_as_cards(cx: &mut TestAppContext) {
         Some(CardFormat {
             fields: None,
             cover: CardCover::Property("scan".into()),
+            shape: None,
+            without_file: None,
             size: CardSize::Large,
         })
     );
@@ -1341,14 +1398,14 @@ async fn the_cursor_opens_on_its_row_past_the_first_page(cx: &mut TestAppContext
         select: Some("n350".into()),
         ..opening("Note")
     };
-    let (cards, cx) = open(session, at, cx);
+    let (cards, cx) = open_fixed(session, at, cx);
     let cursor = cards.read_with(cx, |cards, _| {
         let cursor = cards.cursor.expect("a cursor");
         assert_eq!(cards.rows[cursor].id, "n350");
         assert!(cursor < cards.placed(), "its card is placed");
         assert!(!cards.scroll_owed, "and was scrolled to");
         assert!(-f32::from(cards.scroll.offset().y) > 0.);
-        assert!(cards.laid_out().contains(&cursor));
+        assert!(cards.laid_out_range().contains(&cursor));
         cursor
     });
     // Whole in the view: inside the window, under the toolbar.
@@ -1377,7 +1434,7 @@ async fn the_cursor_opens_on_a_removed_row_once_it_is_placed(cx: &mut TestAppCon
         select: Some("n900".into()),
         ..opening("Note")
     };
-    let (cards, cx) = open(session, at, cx);
+    let (cards, cx) = open_fixed(session, at, cx);
     cards.read_with(cx, |cards, _| {
         assert_eq!(cards.cursor, Some(0));
         assert_eq!(cards.rows[0].id, "n900");
@@ -1396,13 +1453,13 @@ async fn a_resize_reads_the_covers_it_brings_into_view(cx: &mut TestAppContext) 
         blobs.set(&format!("Note/n{i:03}/attachment"), &big);
     }
     let (cards, cx) = open(session, opening("Note"), cx);
-    let (columns, before) = cards.read_with(cx, |c, _| (c.card_grid().columns(), c.laid_out()));
+    let (columns, before) = cards.read_with(cx, |c, _| (c.masonry.columns(), c.laid_out_range()));
     let size = cx.update(|window, _| window.viewport_size());
     cx.simulate_resize(gpui::size(size.width * 2., size.height));
     settle(cx);
     cards.read_with(cx, |cards, _| {
-        assert!(cards.card_grid().columns() > columns, "wider, more columns");
-        let laid_out = cards.laid_out();
+        assert!(cards.masonry.columns() > columns, "wider, more columns");
+        let laid_out = cards.laid_out_range();
         assert!(laid_out.end > before.end, "more cards in the same span");
         let unread: Vec<usize> = laid_out
             .filter(|&row| {
@@ -1426,18 +1483,18 @@ async fn a_resize_reads_the_covers_it_brings_into_view(cx: &mut TestAppContext) 
 async fn a_widened_window_at_the_end_still_draws_the_last_cards(cx: &mut TestAppContext) {
     init(cx);
     let (session, _) = session_with_files(NOTES, notes_answering(150), None, cx);
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     scroll_to_end(&cards, cx);
     let before = cards.read_with(cx, |cards, _| {
-        assert_eq!(cards.laid_out().end, 150, "at the end");
-        cards.card_grid().height(150)
+        assert_eq!(cards.laid_out_range().end, 150, "at the end");
+        cards.masonry.height()
     });
     let size = cx.update(|window, _| window.viewport_size());
     cx.simulate_resize(gpui::size(size.width * 2., size.height));
     cx.run_until_parked();
     cards.read_with(cx, |cards, _| {
-        assert!(cards.card_grid().height(150) < before, "fewer lines");
-        assert_eq!(cards.laid_out().end, 150, "still at the end");
+        assert!(cards.masonry.height() < before, "fewer lines");
+        assert_eq!(cards.laid_out_range().end, 150, "still at the end");
         assert!(cards.laid_out_last > 0, "the frame drew cards");
     });
     assert!(card_bounds(149, cx).is_some(), "the last card is drawn");
@@ -1587,7 +1644,19 @@ fn tasks_answering(total: usize) -> impl Fn(&Value) -> Value + Send + Sync + 'st
             let from = request["params"]["after"].as_str().map_or(0, |after| {
                 after.trim_start_matches('t').parse::<usize>().unwrap_or(0) + 1
             });
-            Value::from((from..total).map(task).collect::<Vec<_>>())
+            // Ordered by points, the tasks with points come first and those without after
+            // (an even task holds them): each half is its own read.
+            let query = request["query"].as_str().unwrap_or_default();
+            let half = |i: &usize| {
+                if query.contains("$n.points is not null") {
+                    i.is_multiple_of(2)
+                } else if query.contains("$n.points is null") {
+                    !i.is_multiple_of(2)
+                } else {
+                    true
+                }
+            };
+            Value::from((from..total).filter(half).map(task).collect::<Vec<_>>())
         }
         _ => json!([]),
     }
@@ -1624,7 +1693,7 @@ async fn every_card_is_one_height_with_fields_whatever_they_hold(cx: &mut TestAp
     let (cards, cx) = open(session, opening("Task"), cx);
     let line = studio_ui::ds::size::CARD_LINE;
     let heights = |cx: &mut VisualTestContext| {
-        let said = cards.read_with(cx, |cards, _| cards.card_grid().card_height());
+        let said = cards.read_with(cx, |cards, _| cards.card_height_now());
         for ix in 0..12 {
             let bounds = card_bounds(ix, cx).expect("drawn");
             assert_eq!(f32::from(bounds.size.height), said, "card {ix}");
@@ -1653,9 +1722,12 @@ async fn every_card_is_one_height_with_fields_whatever_they_hold(cx: &mut TestAp
         assert!(!temporal);
         let (empty, _) = fields_shown(&cards.fields, &cards.rows[1], now);
         assert_eq!(empty, vec![FieldShown::Null; 3]);
-        let width = cards.card_grid().width();
-        assert_eq!(cards.card_grid().card_height(), card_height(width, true, 3));
-        cards.card_grid().card_height()
+        let width = cards.masonry.width();
+        assert_eq!(
+            cards.card_height_now(),
+            card_height(width, Some(COVER_RATIO), 3)
+        );
+        cards.card_height_now()
     });
     assert_eq!(heights(cx), default);
     assert!(
@@ -1703,8 +1775,8 @@ async fn every_card_is_one_height_with_fields_whatever_they_hold(cx: &mut TestAp
     settle(cx);
     let bare = heights(cx);
     cards.read_with(cx, |cards, _| {
-        let width = cards.card_grid().width();
-        assert_eq!(bare, card_height(width, false, 8));
+        let width = cards.masonry.width();
+        assert_eq!(bare, card_height(width, None, 8));
         assert!(cards.wanted().is_empty() && cards.cover_tasks.is_empty());
     });
     scroll_to_end(&cards, cx);
@@ -1734,6 +1806,8 @@ async fn the_fields_menu_shows_hides_moves_and_resets(cx: &mut TestAppContext) {
             full: false,
             files: vec!["shot".into()],
             cover: Some("shot".into()),
+            shape: CoverShape::Fixed,
+            hide_without_file: false,
             changed: false,
         },
         "the fields in card order, the rest in schema order, files apart"
@@ -1864,6 +1938,8 @@ async fn a_new_tab_takes_the_types_format_and_a_restored_tab_keeps_its_own(
     let kept = CardFormat {
         fields: Some(vec!["gone".into(), "points".into(), "owner".into()]),
         cover: CardCover::Property("thumbnail".into()),
+        shape: None,
+        without_file: None,
         size: CardSize::Large,
     };
     let written = (graph.clone(), kept.clone());
@@ -1897,6 +1973,8 @@ async fn a_new_tab_takes_the_types_format_and_a_restored_tab_keeps_its_own(
     let own = CardFormat {
         fields: Some(vec!["due".into()]),
         cover: CardCover::None,
+        shape: None,
+        without_file: None,
         size: CardSize::Small,
     };
     let saved = json!({ "title": "Task", "type_name": "Task", "format": own });
@@ -1992,11 +2070,8 @@ async fn a_type_with_no_file_has_cards_without_a_cover(cx: &mut TestAppContext) 
         assert_eq!(cards.placed(), 3);
         assert_eq!(field_names(cards), ["about"]);
         assert_eq!((cards.cover.as_deref(), cards.files.len()), (None, 0));
-        let width = cards.card_grid().width();
-        assert_eq!(
-            cards.card_grid().card_height(),
-            card_height(width, false, 1)
-        );
+        let width = cards.masonry.width();
+        assert_eq!(cards.card_height_now(), card_height(width, None, 1));
         let choices = cards.field_choices();
         assert!(choices.files.is_empty() && !choices.changed);
         assert_eq!(choices.hidden, ["slug", "name"]);
@@ -2193,7 +2268,7 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 async fn a_filter_reads_again_at_the_pin_and_not_at_the_head(cx: &mut TestAppContext) {
     init(cx);
     let (session, writer, served) = session_served(NOTES, notes_under(12), cx);
-    let (cards, cx) = open(session.clone(), opening("Note"), cx);
+    let (cards, cx) = open_fixed(session.clone(), opening("Note"), cx);
     cards.update_in(cx, |cards, window, cx| {
         assert_eq!(cards.paging.pinned.as_deref(), Some("c1"));
         assert_eq!(cards.rows.len(), 12);
@@ -2305,7 +2380,7 @@ async fn a_filter_reads_again_at_the_pin_and_not_at_the_head(cx: &mut TestAppCon
 async fn sort_orders_the_cards_and_reads_at_the_pin(cx: &mut TestAppContext) {
     init(cx);
     let (session, writer, served) = session_served(NOTES, notes_under(8), cx);
-    let (cards, cx) = open(session.clone(), opening("Note"), cx);
+    let (cards, cx) = open_fixed(session.clone(), opening("Note"), cx);
     head_moves_to("c2", &session, &writer, &cards, cx);
     cx.simulate_keystrokes("right right");
     cards.read_with(cx, |cards, _| {
@@ -2550,7 +2625,7 @@ async fn a_tab_of_selected_rows_says_so_until_its_pill_is_cleared(cx: &mut TestA
     let mut listed = opening("Note");
     listed.title = "Note, 3 selected rows".into();
     listed.ids = Some(vec!["n003".into(), "n001".into(), "n002".into()]);
-    let (cards, cx) = open(session.clone(), listed, cx);
+    let (cards, cx) = open_fixed(session.clone(), listed, cx);
     head_moves_to("c2", &session, &writer, &cards, cx);
     assert_eq!(row_ids(&cards, cx), ["n003", "n001", "n002"]);
     cards.update_in(cx, |cards, window, cx| {
@@ -2658,7 +2733,7 @@ async fn keys_typed_in_the_value_field_are_the_texts(cx: &mut TestAppContext) {
             log.borrow_mut().push(format!("canvas {}", show.id));
         });
     });
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     cx.simulate_keystrokes("right x");
     cx.simulate_keystrokes("cmd-f");
     cx.run_until_parked();
@@ -2734,7 +2809,7 @@ async fn keys_typed_in_the_value_field_are_the_texts(cx: &mut TestAppContext) {
 async fn esc_closes_the_draft_first_and_clears_the_picks_second(cx: &mut TestAppContext) {
     init(cx);
     let (session, _, served) = session_served(NOTES, notes_under(12), cx);
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     cx.simulate_keystrokes("x right x");
     cx.simulate_keystrokes("cmd-f");
     cx.run_until_parked();
@@ -3390,7 +3465,7 @@ async fn relationship_fields_cost_two_reads_a_hundred_cards(cx: &mut TestAppCont
     cards.update(cx, |cards, cx| cards.show_field(FILED_UNDER, cx));
     settle(cx);
     let laid_out: Vec<String> = cards.read_with(cx, |cards, _| {
-        cards.rows[cards.laid_out()]
+        cards.rows[cards.laid_out_range()]
             .iter()
             .map(|row| row.id.clone())
             .collect()
@@ -3420,7 +3495,7 @@ async fn only_the_cards_near_the_view_read_their_relationships(cx: &mut TestAppC
     let (session, _, served) = session_served(FILED, filed_answering(400), cx);
     let (cards, cx) = open_with(session, opening("Note"), Some(filed_format(true)), cx);
     let (rows, near) = cards.read_with(cx, |cards, _| {
-        let near: Vec<String> = cards.rows[cards.laid_out()]
+        let near: Vec<String> = cards.rows[cards.laid_out_range()]
             .iter()
             .map(|row| row.id.clone())
             .collect();
@@ -3548,7 +3623,7 @@ async fn relationship_fields_land_in_place_and_draw_the_cards_once(cx: &mut Test
     let (height, placed) = cards.read_with(cx, |cards, _| {
         assert_eq!(cards.relations.tasks.len(), 1, "one read out, held");
         assert!(cards.relations.get("n001", FILED_UNDER).is_none());
-        (cards.card_grid().card_height(), cards.laid_out().len())
+        (cards.card_height_now(), cards.laid_out_range().len())
     });
     assert!(placed > 8 && placed <= 100, "{placed} cards laid out");
     let drawn = |cx: &mut VisualTestContext| -> Vec<Bounds<Pixels>> {
@@ -3785,7 +3860,7 @@ async fn a_sentence_sets_the_filters_and_the_order_and_reads_at_the_pin(cx: &mut
         cx,
     );
     let (session, writer, served) = session_served(NOTES, notes_under(12), cx);
-    let (cards, cx) = open(session.clone(), opening("Note"), cx);
+    let (cards, cx) = open_fixed(session.clone(), opening("Note"), cx);
     head_moves_to("c2", &session, &writer, &cards, cx);
     assert!(
         cx.debug_bounds("filter-words").is_some(),
@@ -4085,7 +4160,7 @@ async fn keys_typed_in_the_sentence_field_are_its_text(cx: &mut TestAppContext) 
         });
     });
     let (session, _, served) = session_served(NOTES, notes_under(12), cx);
-    let (cards, cx) = open(session, opening("Note"), cx);
+    let (cards, cx) = open_fixed(session, opening("Note"), cx);
     cx.simulate_keystrokes("right x");
     let state = |cx: &mut VisualTestContext| {
         cards.read_with(cx, |cards, _| {
@@ -4703,4 +4778,512 @@ async fn a_tab_restored_before_the_schema_keeps_its_cover(cx: &mut TestAppContex
         !reads.iter().any(|read| read.contains("attachment")),
         "the first was not: {reads:?}"
     );
+}
+
+// ---- Gallery's strengths in Cards (spec 048, owner's call 2026-12-09; first #188) ----
+
+/// The format that shows every row's card: a picture card that keeps its pictures' shapes and
+/// shows the rows without a file too.
+fn showing_all() -> CardFormat {
+    CardFormat {
+        without_file: Some(studio_settings::WithoutFile::Show),
+        ..CardFormat::default()
+    }
+}
+
+/// How tall row `row`'s cover is drawn: its card less its title and fields.
+fn cover_drawn(cards: &TypeCards, row: usize) -> f32 {
+    let width = cards.masonry.width();
+    cards.masonry.place_of(row).expect("placed").height
+        - card_height(width, None, cards.fields.len())
+}
+
+/// The cover of a card `width` wide whose cover is `ratio` high a unit wide.
+fn cover_of(width: f32, ratio: f32) -> f32 {
+    ((width - 2. * card_inset()) * ratio).round()
+}
+
+/// Each row's place, by row, as the tab holds them.
+fn places(cards: &Entity<TypeCards>, cx: &mut VisualTestContext) -> Vec<Option<Place>> {
+    cards.read_with(cx, |cards, _| {
+        (0..cards.masonry.placed())
+            .map(|row| cards.masonry.place_of(row).copied())
+            .collect()
+    })
+}
+
+/// A card that shows a cover and no field is a picture card: its cover takes its picture's
+/// shape, held to the masonry's bounds, a file that is no picture a short typed cover, and a
+/// row with no file no card. Shown on request (W), it is a short cover in its place. With the
+/// format's cover shape set to Fixed (S), every cover is the box again: one height, and the
+/// row without a file is a card too only while shown. In place of the gallery's
+/// `a_tile_is_as_tall_as_its_files_shape`.
+#[gpui::test]
+async fn a_picture_cards_cover_takes_its_pictures_shape(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(4), None, cx);
+    blobs.set("Note/n000/attachment", &png(200, 400, false));
+    blobs.set("Note/n001/attachment", &png(400, 100, false));
+    blobs.set("Note/n002/attachment", b"%PDF-1.4\n%a page\n");
+    // n003 holds none.
+    let (cards, cx) = open(session, opening("Note"), cx);
+    cards.read_with(cx, |cards, _| {
+        assert!(cards.fields.is_empty(), "a cover and no field");
+        assert_eq!(cards.shape, CoverShape::Picture, "the default rule");
+        assert_eq!(cards.shows, Scope::WithFile);
+        let m = &cards.masonry;
+        assert_eq!(m.placed(), 4);
+        let width = m.width();
+        assert_eq!(cover_drawn(cards, 0), cover_of(width, 2.), "a tall picture");
+        assert_eq!(
+            cover_drawn(cards, 1),
+            cover_of(width, masonry::MIN_RATIO),
+            "a wide one, held to the bound"
+        );
+        let page = if tile::PAGES_DRAWN {
+            tile::shape::DOCUMENT_PAGE
+        } else {
+            tile::shape::COMPACT
+        };
+        assert_eq!(cover_drawn(cards, 2), cover_of(width, page), "a PDF");
+        assert!(m.place_of(3).is_none(), "no file, no card");
+        assert_eq!((cards.without_file, m.skipped()), (1, 1));
+    });
+    cx.simulate_keystrokes("w");
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        let width = cards.masonry.width();
+        assert_eq!(
+            cover_drawn(cards, 3),
+            cover_of(width, tile::shape::COMPACT),
+            "no file, on request"
+        );
+        assert_eq!(
+            cards.format.without_file,
+            Some(studio_settings::WithoutFile::Show)
+        );
+    });
+    cx.simulate_keystrokes("s");
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.shape, CoverShape::Fixed);
+        assert_eq!(
+            cards.format.shape,
+            Some(CoverShape::Fixed),
+            "kept in the format"
+        );
+        let height = cards.card_height_now();
+        for row in 0..4 {
+            assert_eq!(
+                cards.masonry.place_of(row).unwrap().height,
+                height,
+                "row {row}"
+            );
+        }
+    });
+    // S again is the default rule's shape: kept as no choice.
+    cx.simulate_keystrokes("s");
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(
+            (cards.shape, cards.format.shape),
+            (CoverShape::Picture, None)
+        );
+    });
+}
+
+/// The default rule: a card that shows fields is a card first, its cover a box of one shape and
+/// every row a card; one with a cover and no field is a picture card. The keys and the Fields
+/// menu change either; Reset puts the rule back.
+#[gpui::test]
+async fn the_cover_shape_and_the_cards_without_a_file_follow_the_format(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(TASKS, tasks_answering(6), None, cx);
+    blobs.set("Task/t000/shot", &png(300, 100, false));
+    let (cards, cx) = open(session, opening("Task"), cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(field_names(cards), ["notes", "state", "tags"]);
+        assert_eq!((cards.shape, cards.shows), (CoverShape::Fixed, Scope::All));
+        assert_eq!(cards.masonry.placed(), 6, "every task, none measured first");
+        let choices = cards.field_choices();
+        assert_eq!(choices.shape, CoverShape::Fixed);
+        assert!(!choices.hide_without_file);
+    });
+    // The fields hidden: a picture card.
+    for field in ["notes", "state", "tags"] {
+        cards.update(cx, |cards, cx| cards.hide_field(field, cx));
+    }
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(
+            (cards.shape, cards.shows),
+            (CoverShape::Picture, Scope::WithFile)
+        );
+        let shown: Vec<usize> = (0..6).filter(|&row| cards.is_shown(row)).collect();
+        assert_eq!(shown, [0], "the one task with a file");
+    });
+    // A field shown again, and the picture's shape chosen: kept, whatever the rule says.
+    cards.update(cx, |cards, cx| {
+        cards.show_field("notes", cx);
+        cards.toggle_cover_shape(cx);
+        cards.toggle_without_file(cx);
+    });
+    settle(cx);
+    cards.read_with(cx, |cards, cx| {
+        assert_eq!(
+            (cards.shape, cards.shows),
+            (CoverShape::Picture, Scope::WithFile)
+        );
+        assert_eq!(cards.format.shape, Some(CoverShape::Picture));
+        let saved = Item::serialize(cards, cx).expect("saved");
+        assert_eq!(saved.data["format"]["shape"], json!("picture"));
+        assert_eq!(saved.data["format"]["without_file"], json!("hide"));
+    });
+    cards.update(cx, |cards, cx| cards.reset_format(cx));
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!((cards.shape, cards.shows), (CoverShape::Fixed, Scope::All));
+        assert_eq!(
+            (cards.format.shape, cards.format.without_file),
+            (None, None)
+        );
+    });
+}
+
+/// The set leads with eight rows that hold no file: the cards lead with the first picture, in
+/// the set's order, with no empty card before it; every key and pick passes over the rows left
+/// out; the toolbar's count says how many there are; and the same order returns with them
+/// shown. The gallery's test of the same name (#188).
+#[gpui::test]
+async fn rows_without_a_file_do_not_lead_the_cards(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(14), None, cx);
+    for i in [8, 9, 11, 13] {
+        blobs.set(
+            &format!("Note/n{i:03}/attachment"),
+            &png(100, 150 + i as u32, false),
+        );
+    }
+    blobs.set("Note/n010/attachment", &[0, 1, 2, 3]);
+    blobs.set("Note/n012/attachment", b"plain text");
+    let (cards, cx) = open(session, opening("Note"), cx);
+    cards.read_with(cx, |cards, _| {
+        let m = &cards.masonry;
+        assert_eq!((m.placed(), m.skipped()), (14, 8));
+        assert_eq!((m.first(), m.last()), (Some(8), Some(13)));
+        assert_eq!(cards.without_file, 8);
+        // Files that are no picture are in, short, in their place in the order.
+        let shown: Vec<usize> = (0..14).filter(|&r| m.place_of(r).is_some()).collect();
+        assert_eq!(shown, [8, 9, 10, 11, 12, 13]);
+        let width = m.width();
+        assert_eq!(
+            cover_drawn(cards, 10),
+            cover_of(width, tile::shape::COMPACT)
+        );
+    });
+    cards.update(cx, |cards, cx| {
+        cards.cursor = None;
+        cards.move_cursor(Step::Right, cx);
+        assert_eq!(
+            cards.cursor,
+            Some(8),
+            "a cursor with no card goes to the first one"
+        );
+        cards.pick(2, false, cx);
+        assert!(cards.picks.is_empty(), "a row left out cannot be picked");
+        cards.pick_all(cx);
+        assert_eq!(cards.picks.len(), 6);
+        cards.move_to_start(cx);
+        assert_eq!(cards.cursor, Some(8));
+        cards.move_to_end(cx);
+        assert_eq!(cards.cursor, Some(13));
+        assert!(
+            cards.render_without_file(cx).is_some(),
+            "the count is in the toolbar"
+        );
+    });
+    cards.update(cx, |cards, cx| cards.toggle_without_file(cx));
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        let m = &cards.masonry;
+        assert_eq!((m.placed(), m.skipped()), (14, 0));
+        assert_eq!((m.first(), m.last()), (Some(0), Some(13)));
+        assert_eq!(cards.without_file, 8, "counted once, not again");
+    });
+}
+
+/// A set in which no row has a file says so, with the way to see the cards, not a blank view.
+#[gpui::test]
+async fn a_set_with_no_file_says_so(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _blobs) = session_with_files(NOTES, notes_answering(3), None, cx);
+    let (cards, cx) = open(session, opening("Note"), cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.masonry.first(), None);
+        assert_eq!(cards.masonry.placed(), cards.rows.len());
+    });
+    assert!(cx.debug_bounds("cards-show-all").is_some());
+}
+
+/// A placed card keeps its place when later shapes arrive: with the fourth file's bytes held,
+/// the three before it are placed and nothing after it, whatever landed, and a band waits
+/// under the columns; once they come, the rest are placed after them, and the first three are
+/// where they were (constitution V). The gallery's test of the same name.
+#[gpui::test]
+async fn a_placed_card_keeps_its_place_when_later_shapes_arrive(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(8), None, cx);
+    for i in 0..8 {
+        let (w, h) = [(100, 160), (160, 100), (100, 100), (100, 220)][i % 4];
+        blobs.set(&format!("Note/n{i:03}/attachment"), &png(w, h, false));
+    }
+    let held = blobs.hold_reads("Note/n003/attachment");
+    let (cards, cx) = open(session, opening("Note"), cx);
+    let early = places(&cards, cx);
+    assert_eq!(early.len(), 3, "placed up to the shape not known");
+    cards.read_with(cx, |cards, _| {
+        let key = |i: usize| (format!("n{i:03}"), "attachment".to_owned());
+        assert!(
+            cards.covers.get(&key(5)).is_some_and(|c| c.fit.is_some()),
+            "a later shape landed and waits"
+        );
+        assert!(cards.masonry.placed() < cards.rows.len());
+    });
+    drop(held);
+    settle(cx);
+    let all = places(&cards, cx);
+    assert_eq!(all.len(), 8);
+    assert_eq!(&all[..3], &early[..], "a placed card moved");
+}
+
+/// In a picture card's columns ↑ and ↓ stay in a column and ← and → go in row order; in the
+/// fixed case they are the grid's (`the_arrows_move_in_row_order_and_by_lines`).
+#[gpui::test]
+async fn the_arrows_in_columns_of_pictures(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(20), None, cx);
+    for i in 0..20 {
+        let (w, h) = [(100, 220), (100, 100), (220, 100)][i % 3];
+        blobs.set(&format!("Note/n{i:03}/attachment"), &png(w, h, false));
+    }
+    let (cards, cx) = open(session, opening("Note"), cx);
+    let (column_of_0, below_0) = cards.read_with(cx, |cards, _| {
+        let column = cards.masonry.place_of(0).unwrap().column;
+        let below = (1..20)
+            .find(|&row| cards.masonry.place_of(row).unwrap().column == column)
+            .unwrap();
+        (column, below)
+    });
+    cards.update(cx, |cards, cx| cards.set_cursor(0, cx));
+    cx.simulate_keystrokes("down");
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.cursor, Some(below_0), "down the column");
+        assert_eq!(cards.masonry.place_of(below_0).unwrap().column, column_of_0);
+    });
+    cx.simulate_keystrokes("up right");
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.cursor, Some(1), "row order")
+    });
+    cx.simulate_keystrokes("left");
+    cards.read_with(cx, |cards, _| assert_eq!(cards.cursor, Some(0)));
+}
+
+/// The cursor is always on a card: at opening it is the first card, so the inspector, ↵ and ⌘↵
+/// act on what is on screen, and showing or hiding the cards without a file moves it off a row
+/// that has none and drops picks of rows left out. The gallery's test of the same name.
+#[gpui::test]
+async fn the_cursor_and_picks_are_always_on_cards(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(14), None, cx);
+    for i in [8, 9, 11, 13] {
+        blobs.set(&format!("Note/n{i:03}/attachment"), &png(100, 150, false));
+    }
+    let (cards, cx) = open(session, opening("Note"), cx);
+    let on_a_card = |cards: &TypeCards| {
+        let row = cards.cursor.expect("a cursor");
+        assert!(cards.is_shown(row), "cursor on row {row}, no card");
+        assert_eq!(cards.selected_row_id(), Some(cards.rows[row].id.as_str()));
+    };
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.cursor, Some(8), "the first card, not row 0");
+        on_a_card(cards);
+    });
+    cards.update(cx, |cards, cx| cards.toggle_without_file(cx));
+    settle(cx);
+    cards.update(cx, |cards, cx| {
+        cards.set_cursor(3, cx);
+        cards.pick(3, false, cx);
+        cards.pick(9, false, cx);
+        assert_eq!(cards.picks.len(), 2);
+        cards.toggle_without_file(cx);
+    });
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.cursor, Some(8), "the next card after the hidden row");
+        on_a_card(cards);
+        let picked: Vec<&str> = cards.picks.iter().map(String::as_str).collect();
+        assert_eq!(picked, ["n009"], "a pick of a hidden row is dropped");
+    });
+}
+
+/// Opened at a table row that has no file, the cursor goes to the nearest card after it, else
+/// before it.
+#[gpui::test]
+async fn opened_at_a_row_without_a_file_the_cursor_goes_to_the_nearest_card(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(14), None, cx);
+    for i in [2, 12] {
+        blobs.set(&format!("Note/n{i:03}/attachment"), &png(100, 150, false));
+    }
+    let at = |row: &str| ShowSetInCards {
+        select: Some(row.into()),
+        ..opening("Note")
+    };
+    let (cards, cx) = open(session.clone(), at("n005"), cx);
+    cards.read_with(cx, |cards, _| assert_eq!(cards.cursor, Some(12)));
+    let (cards, cx) = open(session, at("n013"), cx);
+    cards.read_with(cx, |cards, _| assert_eq!(cards.cursor, Some(12)));
+}
+
+/// Hiding the cards without a file reads a bounded run of rows with none and then stops with an
+/// exit (constitution IX): one `HEAD` a row for a whole type of 3,000 rows without a file was
+/// read before #188. "Read on" asks for one more run; the other exit shows every card.
+#[gpui::test]
+async fn a_long_run_of_rows_without_a_file_is_read_to_a_cap_with_an_exit(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, blobs) = session_with_files(NOTES, notes_answering(3_000), None, cx);
+    let heads = |blobs: &crate::test_support::Blobs| {
+        blobs
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|read| read.starts_with("HEAD "))
+            .count()
+    };
+    let (cards, cx) = open(session, opening("Note"), cx);
+    for _ in 0..40 {
+        settle(cx);
+    }
+    let first = heads(&blobs);
+    cards.read_with(cx, |cards, _| {
+        assert!(cards.stalled(), "stopped, with an exit");
+        let looked = cards.masonry.placed();
+        assert!(
+            (LOOK_RUN..LOOK_RUN + 2 * READS_AT_ONCE * 8).contains(&looked),
+            "read a run of rows, not the type: {looked}"
+        );
+        assert!(cards.rows.len() < 1_000, "{} rows read", cards.rows.len());
+    });
+    assert!(first < 1_000, "{first} HEADs");
+    assert!(
+        cx.debug_bounds("cards-stalled").is_some(),
+        "the exit is drawn"
+    );
+    // Read on: one more run, then it stops again.
+    cards.update(cx, |cards, cx| cards.look_on(cx));
+    for _ in 0..40 {
+        settle(cx);
+    }
+    let second = heads(&blobs);
+    cards.read_with(cx, |cards, _| {
+        assert!(cards.stalled());
+        assert!(cards.masonry.placed() >= 2 * LOOK_RUN);
+    });
+    assert!(
+        second > first && second < first + 2 * LOOK_RUN,
+        "{first} then {second}"
+    );
+    // The other exit: every row is a card, and nothing is stalled.
+    cards.update(cx, |cards, cx| cards.toggle_without_file(cx));
+    settle(cx);
+    cards.read_with(cx, |cards, _| assert!(!cards.stalled()));
+}
+
+/// Letting previews go past the cap costs what is held, not what was read: with 100,000 rows
+/// read, 200 passes over 300 covers that hold bytes finish in a fraction of a second (#188).
+#[gpui::test]
+async fn letting_previews_go_does_not_scale_with_the_rows_read(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _) = session_with_files(NOTES, notes_answering(2_000), None, cx);
+    let (cards, cx) = open_with(session, opening("Note"), Some(showing_all()), cx);
+    cards.update(cx, |cards, cx| {
+        cards
+            .rows
+            .extend((2_000..100_000).map(|i| crate::model::Row {
+                id: format!("n{i:06}"),
+                values: Default::default(),
+                dimmed: false,
+            }));
+        let key = |row: usize| (cards.rows[row].id.clone(), "attachment".to_owned());
+        let keys: Vec<CoverKey> = (0..300).map(key).collect();
+        cards.frame = 500;
+        for (ix, key) in keys.iter().enumerate() {
+            let cover = cards.covers.entry(key.clone()).or_default();
+            cover.head = Some(vec![0; 64 * 1024]);
+            cover.drawn = ix as u64;
+            cards.holders.insert(key.clone());
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            // Over the cap by one cover each time: one goes, the oldest.
+            cards.held = PREVIEWS_HELD + 1;
+            cards.let_go_past_cap(cx);
+        }
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_millis(400),
+            "200 passes took {took:?}"
+        );
+        assert_eq!(cards.holders.len(), 100, "the oldest 200 went, one a pass");
+    });
+}
+
+/// Codex review of #172: a format change does not move the view to the cursor. Scrolled away
+/// from the cursor's card, a field moved (the same places) leaves the scroll where it was; a
+/// field shown (taller cards) keeps the card first in view at the same place in the view.
+#[gpui::test]
+async fn a_format_change_keeps_the_card_in_view_and_not_the_cursor(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _) = session_with_files(TASKS, tasks_answering(300), None, cx);
+    let (cards, cx) = open(session, opening("Task"), cx);
+    let offset = |cx: &mut VisualTestContext| {
+        cards.read_with(cx, |cards, _| -f32::from(cards.scroll.offset().y))
+    };
+    // Scrolled to the middle, the cursor on the first card.
+    cards.update(cx, |cards, cx| {
+        let middle = cards.masonry.height() / 2.;
+        cards.scroll.set_offset(point(px(0.), px(-middle)));
+        cx.notify();
+    });
+    settle(cx);
+    let (top, first) = cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.cursor, Some(0));
+        let first = cards.first_in_view().expect("a card in view");
+        (-f32::from(cards.scroll.offset().y), first)
+    });
+    assert!(top > 1_000., "scrolled away: {top}");
+    cards.update(cx, |cards, cx| cards.move_field("tags", -1, cx));
+    settle(cx);
+    assert_eq!(
+        offset(cx),
+        top,
+        "a moved field moves no card and not the view"
+    );
+    cards.update(cx, |cards, cx| cards.show_field("points", cx));
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        let (row, below) = first;
+        let place = cards.masonry.place_of(row).expect("placed");
+        let now = -f32::from(cards.scroll.offset().y);
+        assert!(now > 1_000., "not back at the cursor: {now}");
+        // The scroll area starts [`space::EDGE`] above the cards' first line.
+        assert!(
+            (place.top - (now - space::EDGE) - below).abs() < 1.,
+            "card {row} where it was in the view: {} {now} {below}",
+            place.top
+        );
+    });
 }

@@ -235,11 +235,13 @@ pub struct GraphOverrides {
     pub cards: BTreeMap<String, CardFormat>,
 }
 
-/// What a type's cards show (spec 048, "Format"): their fields in order, their cover and
-/// their size. A preference kept on this computer: Omnigraph has no notion of a card.
+/// What a type's cards show (spec 048, "Format"): their fields in order, their cover, the
+/// cover's shape, whether cards without a file are shown, and their size. A preference kept on
+/// this computer: Omnigraph has no notion of a card.
 ///
 /// ```json
-/// { "fields": ["body", "written"], "cover": { "property": "attachment" }, "size": "large" }
+/// { "fields": ["body", "written"], "cover": { "property": "attachment" }, "shape": "picture",
+///   "without_file": "hide", "size": "large" }
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -252,8 +254,55 @@ pub struct CardFormat {
     /// The file a card shows as its cover. Absent, the type's first file property.
     #[serde(skip_serializing_if = "CardCover::is_first")]
     pub cover: CardCover,
+    /// The cover's shape: one box for every card, or each picture's own. Absent, the default
+    /// rule chooses: a picture's own when a card shows a cover and no field, else the box.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<CoverShape>,
+    /// Whether the cards of rows with no file are shown. Absent, by the same rule as the shape:
+    /// hidden when a card shows a cover and no field, else shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub without_file: Option<WithoutFile>,
     #[serde(skip_serializing_if = "CardSize::is_medium")]
     pub size: CardSize,
+}
+
+/// The shape a card's cover takes (spec 048, owner's call 2026-12-09): `"fixed"`, a box 4 wide
+/// by 3 high on every card, so every card of a tab is one height and the cards are a grid; or
+/// `"picture"`, each cover in its own picture's shape, the cards in columns as Gallery's
+/// masonry was. Either way cards are placed in row order, each into the shortest column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverShape {
+    Fixed,
+    Picture,
+}
+
+impl CoverShape {
+    pub fn other(self) -> Self {
+        match self {
+            CoverShape::Fixed => CoverShape::Picture,
+            CoverShape::Picture => CoverShape::Fixed,
+        }
+    }
+}
+
+/// Whether a Cards tab shows the cards of rows whose cover file is empty or missing (spec 048):
+/// `"show"` or `"hide"`. A query cannot filter on a file, so this is decided as the cards are
+/// read, not by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WithoutFile {
+    Show,
+    Hide,
+}
+
+impl WithoutFile {
+    pub fn other(self) -> Self {
+        match self {
+            WithoutFile::Show => WithoutFile::Hide,
+            WithoutFile::Hide => WithoutFile::Show,
+        }
+    }
 }
 
 impl CardFormat {
@@ -2106,6 +2155,8 @@ mod tests {
         let chosen = CardFormat {
             fields: Some(vec!["body".into(), "written".into()]),
             cover: CardCover::Property("attachment".into()),
+            shape: Some(CoverShape::Picture),
+            without_file: Some(WithoutFile::Hide),
             size: CardSize::Large,
         };
         settings.set_card_format("dev/notes", "Note", Some(chosen.clone()));
@@ -2136,6 +2187,8 @@ mod tests {
                 "Note": {
                     "fields": ["body", "written"],
                     "cover": { "property": "attachment" },
+                    "shape": "picture",
+                    "without_file": "hide",
                     "size": "large",
                 },
                 "Topic": { "cover": "none" },
@@ -2162,6 +2215,8 @@ mod tests {
             Some(CardFormat {
                 fields: Some(vec!["body".into()]),
                 cover: CardCover::First,
+                shape: None,
+                without_file: None,
                 size: CardSize::Medium,
             })
         );
@@ -2214,6 +2269,8 @@ mod tests {
             Some(CardFormat {
                 fields: Some(vec!["written".into()]),
                 cover: CardCover::None,
+                shape: Some(CoverShape::Fixed),
+                without_file: Some(WithoutFile::Show),
                 size: CardSize::Small,
             }),
         );
@@ -2227,6 +2284,8 @@ mod tests {
             Some(CardFormat {
                 fields: Some(vec!["written".into(), "body".into()]),
                 cover: CardCover::None,
+                shape: Some(CoverShape::Fixed),
+                without_file: Some(WithoutFile::Show),
                 size: CardSize::Small,
             }),
         );

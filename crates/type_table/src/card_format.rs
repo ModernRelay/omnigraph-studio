@@ -5,7 +5,7 @@
 //! keeps by graph and type and a Cards tab saves with itself.
 
 use gq_language::{NodeType, Property, RelationshipGroup, ScalarKind, builder};
-use studio_settings::{CardCover, CardFormat};
+use studio_settings::{CardCover, CardFormat, CoverShape, WithoutFile};
 
 /// How many fields the default card shows.
 const DEFAULT_FIELDS: usize = 3;
@@ -78,7 +78,7 @@ pub fn relationship_title(key: &str) -> String {
 }
 
 /// What a card of one type shows under a format: resolved against the schema.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CardFace {
     /// The fields in card order: properties and relationships the type has, at most
     /// [`CardFormat::MOST_FIELDS`].
@@ -86,6 +86,22 @@ pub struct CardFace {
     /// The file property shown as the cover; `None` when the format says none or the type has
     /// no file.
     pub cover: Option<String>,
+    /// The cover's shape: a box of one shape, or each picture's own.
+    pub shape: CoverShape,
+    /// Whether the cards of rows with no file are left out. Only a card with a cover can say a
+    /// row has none: without one, every card is shown.
+    pub hide_without_file: bool,
+}
+
+impl Default for CardFace {
+    fn default() -> Self {
+        Self {
+            fields: Vec::new(),
+            cover: None,
+            shape: CoverShape::Fixed,
+            hide_without_file: false,
+        }
+    }
 }
 
 /// Whether a property can be a card's field: every property but a file, which a card shows as
@@ -164,10 +180,93 @@ pub fn shown_cover(format: &CardFormat, node: &NodeType) -> Option<String> {
     }
 }
 
+/// Whether `format` makes picture cards of a type: a cover and no field. Its defaults follow
+/// Gallery's (spec 035): each cover in its picture's shape, and no card for a row without a
+/// file. Any other card is a card first, its cover a box of one shape, every row shown.
+fn is_picture_card<'a>(format: &CardFormat, of: impl Into<CardType<'a>>) -> bool {
+    let of = of.into();
+    shown_cover(format, of.node).is_some() && shown_fields(format, of).is_empty()
+}
+
+/// The cover's shape a format gives cards of a type: its own choice, else the default rule's
+/// ([`is_picture_card`]).
+pub fn shown_shape<'a>(format: &CardFormat, of: impl Into<CardType<'a>>) -> CoverShape {
+    let of = of.into();
+    format.shape.unwrap_or(if is_picture_card(format, of) {
+        CoverShape::Picture
+    } else {
+        CoverShape::Fixed
+    })
+}
+
+/// Whether a format leaves out the cards of rows with no file: its own choice, else the default
+/// rule's ([`is_picture_card`]). A format with no cover shows every card.
+pub fn hides_without_file<'a>(format: &CardFormat, of: impl Into<CardType<'a>>) -> bool {
+    let of = of.into();
+    if shown_cover(format, of.node).is_none() {
+        return false;
+    }
+    let default = if is_picture_card(format, of) {
+        WithoutFile::Hide
+    } else {
+        WithoutFile::Show
+    };
+    format.without_file.unwrap_or(default) == WithoutFile::Hide
+}
+
+/// `format` with the cover's other shape. Kept as no choice when it is the one the default rule
+/// gives, so a card put back as it was is the default card again.
+pub fn with_other_shape<'a>(format: &CardFormat, of: impl Into<CardType<'a>>) -> CardFormat {
+    let of = of.into();
+    let next = shown_shape(format, of).other();
+    let default = shown_shape(
+        &CardFormat {
+            shape: None,
+            ..format.clone()
+        },
+        of,
+    );
+    CardFormat {
+        shape: (next != default).then_some(next),
+        ..format.clone()
+    }
+}
+
+/// `format` showing the cards of rows with no file if it hid them, or hiding them if it showed
+/// them. Kept as no choice when it is the default rule's. `None` when the card has no cover,
+/// which shows every row.
+pub fn with_other_without_file<'a>(
+    format: &CardFormat,
+    of: impl Into<CardType<'a>>,
+) -> Option<CardFormat> {
+    let of = of.into();
+    shown_cover(format, of.node)?;
+    let next = if hides_without_file(format, of) {
+        WithoutFile::Show
+    } else {
+        WithoutFile::Hide
+    };
+    let unset = CardFormat {
+        without_file: None,
+        ..format.clone()
+    };
+    let default = if hides_without_file(&unset, of) {
+        WithoutFile::Hide
+    } else {
+        WithoutFile::Show
+    };
+    Some(CardFormat {
+        without_file: (next != default).then_some(next),
+        ..format.clone()
+    })
+}
+
 /// What a card of a type shows under `format`.
 pub fn face<'a>(format: &CardFormat, of: impl Into<CardType<'a>>) -> CardFace {
     let of = of.into();
     CardFace {
+        shape: shown_shape(format, of),
+        hide_without_file: hides_without_file(format, of),
         fields: shown_fields(format, of)
             .into_iter()
             .filter_map(|name| {
@@ -392,6 +491,8 @@ mod tests {
                 "slug".into(),
             ]),
             cover: CardCover::Property("thumbnail".into()),
+            shape: None,
+            without_file: None,
             size: CardSize::Large,
         };
         let before = kept.clone();

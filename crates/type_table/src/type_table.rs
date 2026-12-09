@@ -8,13 +8,14 @@ mod blob_view;
 mod blob_write;
 mod branch_diff;
 mod card_format;
-mod card_grid;
 mod cards;
+pub use cards::CardsStats;
 mod cell_select;
 mod dialogs;
 mod fill;
 mod filter_bar;
 mod grouping;
+mod masonry;
 mod model;
 mod node_page;
 mod offers;
@@ -265,6 +266,8 @@ pub(crate) fn saved_cards(data: &Value) -> Option<(ShowSetInCards, Option<CardFo
                 Some(property) => CardCover::Property(property),
                 None => CardCover::First,
             },
+            shape: None,
+            without_file: None,
             size: data
                 .get("size")
                 .cloned()
