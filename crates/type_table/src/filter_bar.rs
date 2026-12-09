@@ -57,7 +57,38 @@ pub(crate) struct FilterBar {
     /// so every page and the count of one reading ask for the same days, and a keyset reading
     /// that crosses midnight neither skips rows nor counts others.
     pub(crate) presets_at: chrono::DateTime<chrono::Local>,
+    /// The filters the last "Filter in words" answer made that still stand as it made them,
+    /// which the next answer replaces (spec 019). A multiset of the host's filters, kept so by
+    /// every change ([`FilterHost::filters_edited`]): a filter the person removes or edits is
+    /// no answer's from then on, and one they add is theirs even when it is equal to one an
+    /// answer made.
+    pub(crate) from_words: Vec<Filter>,
     _editor_events: Subscription,
+}
+
+/// Keeps in `made` only the filters that still stand in `filters`, each as often as it stands
+/// there: what an answer made and the person since removed or changed is no answer's.
+pub(crate) fn keep_standing(made: &mut Vec<Filter>, filters: &[Filter]) {
+    let mut standing: Vec<&Filter> = filters.iter().collect();
+    made.retain(
+        |filter| match standing.iter().position(|left| *left == filter) {
+            Some(at) => {
+                standing.swap_remove(at);
+                true
+            }
+            None => false,
+        },
+    );
+}
+
+/// Takes one copy of each of `made` out of `filters`, the first that stands: an answer's
+/// filters go, and an equal one the person added after it stays.
+pub(crate) fn take_out_once(filters: &mut Vec<Filter>, made: &[Filter]) {
+    for filter in made {
+        if let Some(at) = filters.iter().position(|left| left == filter) {
+            filters.remove(at);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +149,7 @@ impl FilterBar {
             choices: Default::default(),
             menu: Default::default(),
             presets_at: local_now(),
+            from_words: Vec::new(),
             _editor_events: editor_events,
         }
     }
@@ -497,8 +529,18 @@ pub(crate) trait FilterHost: Sized + 'static {
     /// Where the keyboard goes back to when the draft closes.
     fn host_focus(&self) -> FocusHandle;
 
-    /// The filters changed: the host reads its rows again.
+    /// The filters changed: the host reads its rows again. The bar calls it through
+    /// [`Self::filters_edited`].
     fn filters_changed(&mut self, cx: &mut Context<Self>);
+
+    /// The bar, or an answer in words, changed the filters: what an answer made that no longer
+    /// stands as it made it is no answer's from now on ([`FilterBar::from_words`]), and the host
+    /// reads again.
+    fn filters_edited(&mut self, cx: &mut Context<Self>) {
+        let filters = self.filters().to_vec();
+        keep_standing(&mut self.bar_mut().from_words, &filters);
+        self.filters_changed(cx);
+    }
 
     /// The property a new draft starts on, when the host has one in hand (a table's cursor
     /// is on its column); the first that can be filtered otherwise.
@@ -1155,7 +1197,7 @@ pub(crate) trait FilterHost: Sized + 'static {
             }
             self.bar_mut().draft = None;
             window.focus(&self.host_focus(), cx);
-            self.filters_changed(cx);
+            self.filters_edited(cx);
             // The draft is gone from the bar and from the host's keys, which a host that
             // already had the keyboard (a draft with no value field) would not draw otherwise.
             cx.notify();
@@ -1183,7 +1225,7 @@ pub(crate) trait FilterHost: Sized + 'static {
             None => self.filters_mut().push(filter),
         }
         window.focus(&self.host_focus(), cx);
-        self.filters_changed(cx);
+        self.filters_edited(cx);
         cx.notify();
     }
 
@@ -1410,7 +1452,7 @@ pub(crate) trait FilterHost: Sized + 'static {
                                 .then(|| builder::group_filter(&key, &kept));
                             this.replace_filter(&filter, rest, cx);
                             this.filters_mut().push(own);
-                            this.filters_changed(cx);
+                            this.filters_edited(cx);
                         }))
                     };
                     let remove = edit(Rc::new(move |this, _, cx| {
@@ -1532,7 +1574,7 @@ pub(crate) trait FilterHost: Sized + 'static {
                 self.filters_mut().remove(index);
             }
         }
-        self.filters_changed(cx);
+        self.filters_edited(cx);
     }
 
     /// A draft whose key is a path from a group's relationship, applied into the group.
@@ -1583,7 +1625,7 @@ pub(crate) trait FilterHost: Sized + 'static {
     fn remove_filter(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.filters().len() {
             self.filters_mut().remove(index);
-            self.filters_changed(cx);
+            self.filters_edited(cx);
         }
     }
 
@@ -1591,7 +1633,7 @@ pub(crate) trait FilterHost: Sized + 'static {
         self.bar_mut().draft = None;
         if !self.filters().is_empty() {
             self.filters_mut().clear();
-            self.filters_changed(cx);
+            self.filters_edited(cx);
         }
         cx.notify();
     }

@@ -3846,7 +3846,7 @@ async fn a_sentence_sets_the_filters_and_the_order_and_reads_at_the_pin(cx: &mut
                 title_filter(FilterOp::StartsWith, "Note")
             ]
         );
-        assert_eq!(cards.words.made, cards.filters);
+        assert_eq!(cards.filter_bar.from_words, cards.filters);
         assert_eq!(
             cards.sort,
             Some(Sort {
@@ -3856,10 +3856,7 @@ async fn a_sentence_sets_the_filters_and_the_order_and_reads_at_the_pin(cx: &mut
         );
         assert_eq!(cards.paging.pinned.as_deref(), Some("c1"));
         assert_eq!(cards.cursor, Some(0));
-        assert!(
-            cards.changed,
-            "the tab is the person's now"
-        );
+        assert!(cards.changed, "the tab is the person's now");
         assert_eq!(Item::tab_title(cards, cx), "Cards: Note, 1, Note");
         assert!(cards.render_filter_bar(window, cx).is_some(), "its pills");
     });
@@ -3889,7 +3886,7 @@ async fn a_second_sentence_replaces_the_firsts_filters_and_keeps_a_hand_written_
     let by_hand = title_filter(FilterOp::StartsWith, "Note");
     cards.read_with(cx, |cards, _| {
         assert_eq!(cards.filters, [first.clone(), by_hand.clone()]);
-        assert_eq!(cards.words.made, std::slice::from_ref(&first));
+        assert_eq!(cards.filter_bar.from_words, std::slice::from_ref(&first));
     });
 
     // The second answer also names a grouping and a column, which a Cards tab has not.
@@ -3911,7 +3908,7 @@ async fn a_second_sentence_replaces_the_firsts_filters_and_keeps_a_hand_written_
             [by_hand.clone(), second.clone()],
             "the hand-written one stays, the first answer's goes"
         );
-        assert_eq!(cards.words.made, std::slice::from_ref(&second));
+        assert_eq!(cards.filter_bar.from_words, std::slice::from_ref(&second));
         assert!(cards.render_filter_bar(window, cx).is_some());
         assert!(cards.bar_note().is_some(), "the bar says what was left out");
     });
@@ -3944,7 +3941,7 @@ async fn a_failed_call_shows_and_changes_nothing(cx: &mut TestAppContext) {
     assert!(said.starts_with("failed: "), "{said}");
     cards.update_in(cx, |cards, window, cx| {
         assert!(cards.filters.is_empty() && cards.sort.is_none());
-        assert!(cards.words.made.is_empty());
+        assert!(cards.filter_bar.from_words.is_empty());
         assert!(
             cards.render_filter_bar(window, cx).is_some(),
             "shown in the bar"
@@ -4253,7 +4250,7 @@ async fn a_saved_tab_keeps_an_answers_filters_as_ordinary_ones(cx: &mut TestAppC
     let first = title_filter(FilterOp::Contains, "1");
     back.read_with(cx, |back, _| {
         assert_eq!(back.filters, std::slice::from_ref(&first));
-        assert!(back.words.made.is_empty(), "ordinary filters");
+        assert!(back.filter_bar.from_words.is_empty(), "ordinary filters");
         assert!(back.sort.is_some());
     });
     // A sentence in the restored tab leaves them, as it leaves filters written by hand.
@@ -4434,9 +4431,14 @@ async fn retry_reads_a_failed_first_page_at_the_pin_not_the_head(cx: &mut TestAp
     cx.simulate_click(retry.center(), gpui::Modifiers::none());
     settle(cx);
     cards.read_with(cx, |cards, _| {
-        assert!(matches!(cards.first_page, Loadable::Failed(_)), "failed again");
+        assert!(
+            matches!(cards.first_page, Loadable::Failed(_)),
+            "failed again"
+        );
     });
-    cards.update_in(cx, |cards, window, cx| window.focus(&cards.focus_handle, cx));
+    cards.update_in(cx, |cards, window, cx| {
+        window.focus(&cards.focus_handle, cx)
+    });
     cx.simulate_keystrokes("r");
     settle(cx);
     let pages = served.sent("studio_page");
@@ -4459,4 +4461,131 @@ async fn retry_reads_a_failed_first_page_at_the_pin_not_the_head(cx: &mut TestAp
     cards.read_with(cx, |cards, _| {
         assert_eq!(cards.paging.pinned.as_deref(), Some("c2"));
     });
+}
+
+/// Codex review of #175: which filters the last answer made is kept by what still stands as it
+/// made it, not by value. A filter the person adds that equals one the answer made is theirs,
+/// and stays when the next answer replaces the answer's; and one the person removed and wrote
+/// again by hand is theirs too.
+#[gpui::test]
+async fn a_filter_written_by_hand_stays_even_equal_to_an_answers(cx: &mut TestAppContext) {
+    init(cx);
+    let model = FakeModel::new(
+        json!({ "filters": [{ "property": "title", "op": "contains", "value": ["1"] }] }),
+        Some("sk-or-test"),
+        cx,
+    );
+    let (session, _, _) = session_served(NOTES, notes_under(12), cx);
+    let (cards, cx) = open(session, opening("Note"), cx);
+    let made = title_filter(FilterOp::Contains, "1");
+    let next = title_filter(FilterOp::Contains, "0");
+
+    // The same predicate, once by the answer and once by hand.
+    ask_in_words("notes about one", cx);
+    write_filter(&cards, "title", FilterOp::Contains, "1", cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.filters, [made.clone(), made.clone()]);
+        assert_eq!(cards.filter_bar.from_words, std::slice::from_ref(&made));
+    });
+    model
+        .answers(json!({ "filters": [{ "property": "title", "op": "contains", "value": ["0"] }] }));
+    ask_in_words("notes about zero", cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(
+            cards.filters,
+            [made.clone(), next.clone()],
+            "the hand-written copy stays"
+        );
+    });
+
+    // The answer's filter cleared, and written again by hand: the next answer leaves it.
+    cx.simulate_keystrokes("cmd-alt-backspace");
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert!(cards.filters.is_empty());
+        assert!(
+            cards.filter_bar.from_words.is_empty(),
+            "nothing an answer made stands"
+        );
+    });
+    write_filter(&cards, "title", FilterOp::Contains, "0", cx);
+    model
+        .answers(json!({ "filters": [{ "property": "title", "op": "contains", "value": ["1"] }] }));
+    ask_in_words("notes about one again", cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(
+            cards.filters,
+            [next.clone(), made.clone()],
+            "written by hand, it stays"
+        );
+        assert_eq!(cards.filter_bar.from_words, std::slice::from_ref(&made));
+    });
+}
+
+/// Codex review of #175: an answer that names a node several match, landing while the person
+/// writes a filter of their own, leaves that draft as it is; the note names the choices.
+#[gpui::test]
+async fn a_late_answer_leaves_a_draft_the_person_is_writing(cx: &mut TestAppContext) {
+    init(cx);
+    FakeModel::new(
+        json!({ "filters": [{ "property": FILED_UNDER, "op": "related_to", "value": ["de"] }] }),
+        Some("sk-or-test"),
+        cx,
+    );
+    let notes = filed_answering(12);
+    let answer = move |request: &Value| match request["name"].as_str() {
+        Some("studio_search_index") => json!([
+            { "id": "design", "p0": "Design" },
+            { "id": "decisions", "p0": "Decisions" },
+        ]),
+        _ => notes(request),
+    };
+    let (session, _, served) = session_served(FILED, answer, cx);
+    let (cards, cx) = open(session, opening("Note"), cx);
+    // The node search the answer asks for waits.
+    let release = served.hold(|read| read["name"] == "studio_search_index");
+    cx.simulate_keystrokes("cmd-shift-f");
+    cx.run_until_parked();
+    cx.simulate_input("notes filed under de");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(crate::suggest::NODE_SEARCH_DELAY);
+    cx.run_until_parked();
+
+    // Meanwhile the person writes a filter of their own.
+    cards.update_in(cx, |cards, window, cx| {
+        window.focus(&cards.focus_handle, cx)
+    });
+    cx.simulate_keystrokes("cmd-f");
+    cx.run_until_parked();
+    cards.update_in(cx, |cards, window, cx| {
+        cards.set_draft_property("title".into(), window, cx);
+        cards.set_draft_op(FilterOp::Contains, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("Note 3");
+    cx.run_until_parked();
+
+    drop(release);
+    settle(cx);
+    cards.update_in(cx, |cards, window, cx| {
+        let draft = cards
+            .bar()
+            .draft
+            .as_ref()
+            .expect("the person's draft stays");
+        assert_eq!(
+            (draft.property.as_str(), draft.op),
+            ("title", FilterOp::Contains)
+        );
+        assert_eq!(cards.bar().editor.read(cx).text(cx), "Note 3");
+        assert!(cards.bar().editor.focus_handle(cx).is_focused(window));
+        assert!(cards.filters.is_empty(), "nothing filtered by the answer");
+    });
+    let note = words_note(&cards, cx).expect("the note says why");
+    assert!(
+        note.contains("2 Topic nodes match \"de\"") && note.contains("Design"),
+        "{note}"
+    );
 }

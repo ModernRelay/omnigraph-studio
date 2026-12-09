@@ -504,10 +504,7 @@ mod tests {
                 ..CardFormat::default()
             }
         );
-        assert!(
-            !is_changed(&reset(&large)),
-            "a size is not the card's"
-        );
+        assert!(!is_changed(&reset(&large)), "a size is not the card's");
     }
 
     /// The cover goes round the type's files and then none; the first file is the default and
@@ -766,5 +763,4 @@ mod tests {
         );
         assert!(is_changed(&dormant), "Reset is offered");
     }
-
 }

@@ -7,13 +7,13 @@
 
 use editor::Editor;
 use gpui::{AnyElement, App, Context, Entity, Focusable, Subscription, Task, Window};
-use gq_language::{Filter, FilterOp, builder};
+use gq_language::{FilterOp, builder};
 use serde_json::Value;
 use studio_ui::ds::Tipped;
 use studio_workspace::models::{self, Error as ModelError, Models, Request as ModelRequest};
 use ui::prelude::*;
 
-use crate::filter_bar::{FilterHost, filter_placeholder};
+use crate::filter_bar::{FilterHost, filter_placeholder, keep_standing, take_out_once};
 use crate::model::TableKind;
 use crate::suggest;
 use crate::words;
@@ -39,12 +39,12 @@ fn words_placeholder(needs_key: bool) -> &'static str {
     }
 }
 
-/// What a view holds of its sentence field: the field, what its call is doing, the filters
-/// its last answer made, which the next answer replaces, and whether a key is stored.
+/// What a view holds of its sentence field: the field, what its call is doing, and whether a
+/// key is stored. The filters its last answer made are the bar's to keep
+/// ([`crate::filter_bar::FilterBar::from_words`]), since the bar makes every other change.
 pub(crate) struct WordsField {
     pub(crate) editor: Entity<Editor>,
     pub(crate) state: WordsState,
-    pub(crate) made: Vec<Filter>,
     /// No OpenRouter key is stored: the field says so before it is used, and follows the key
     /// when one is stored or removed.
     pub(crate) needs_key: bool,
@@ -71,7 +71,6 @@ impl WordsField {
         Self {
             editor,
             state: WordsState::Typing(None),
-            made: Vec::new(),
             needs_key,
             _key_changes: key_changes,
         }
@@ -81,7 +80,7 @@ impl WordsField {
 /// What the sentence field asks of the view that holds it, beside what the filter bar asks:
 /// what a sentence may set beside its filters, and how the view takes it. The answer's filters
 /// go into the host's own ([`FilterHost::filters_mut`]), and it reads again through
-/// [`FilterHost::filters_changed`].
+/// [`FilterHost::filters_edited`].
 pub(crate) trait WordsHost: FilterHost {
     fn words(&self) -> &WordsField;
     fn words_mut(&mut self) -> &mut WordsField;
@@ -285,10 +284,12 @@ pub(crate) trait WordsHost: FilterHost {
             let filters = judged;
             this.update_in(cx, |this, window, cx| {
                 this.bar_mut().node_labels.extend(labels);
-                // The last sentence's filters go; ones added by hand stay.
-                let made = std::mem::take(&mut this.words_mut().made);
-                this.filters_mut().retain(|filter| !made.contains(filter));
-                this.words_mut().made = filters.clone();
+                // The last sentence's filters go, one copy each, as far as they still stand as
+                // it made them; ones the person added or changed stay, equal to one or not.
+                let mut made = std::mem::take(&mut this.bar_mut().from_words);
+                keep_standing(&mut made, this.filters());
+                take_out_once(this.filters_mut(), &made);
+                this.bar_mut().from_words = filters.clone();
                 this.filters_mut().extend(filters);
                 // What the sentence says of the order, the grouping and the columns replaces
                 // the table's; what it does not say stays as it is.
@@ -306,7 +307,7 @@ pub(crate) trait WordsHost: FilterHost {
                     });
                 }
                 this.words_mut().state = WordsState::Typing(note);
-                this.filters_changed(cx);
+                this.filters_edited(cx);
                 cx.notify();
             })
             .ok();
@@ -319,7 +320,8 @@ pub(crate) trait WordsHost: FilterHost {
     /// the name in its value field and the nodes it names offered, best first, for the person
     /// to pick one. Nothing is filtered by it until they do. Whether the draft opened: a key
     /// the filter bar cannot test "related to" on (one reached through a relationship's
-    /// group) opens none, and the caller says so.
+    /// group) opens none, nor does one asked while a draft is open, which the person may be
+    /// writing; the caller says so, with the choices.
     fn ask_to_pick(
         &mut self,
         key: String,
@@ -328,7 +330,9 @@ pub(crate) trait WordsHost: FilterHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.ops_for(&key).contains(&FilterOp::RelatedTo) {
+        // A draft the person opened while the model was asked is theirs: it is not replaced,
+        // and the note names the choices instead.
+        if !self.ops_for(&key).contains(&FilterOp::RelatedTo) || self.bar().draft.is_some() {
             return false;
         }
         self.set_draft_property(key.clone(), window, cx);

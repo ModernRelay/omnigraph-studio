@@ -3336,7 +3336,6 @@ impl Item for TypeCards {
         }
     }
 
-
     /// The node of the card under the cursor, whole, with the values the cards read of it, as
     /// the table's peek shows a row.
     fn inspected(&mut self, cx: &mut Context<Self>) -> Option<Inspected> {
@@ -3427,7 +3426,6 @@ impl Item for TypeCards {
     fn is_stale(&self, _cx: &App) -> bool {
         self.newer
     }
-
 
     /// The cards' part of the status bar: a page or covers being read, a Retry when the next
     /// page could not be, how many cards are picked, and the keys, each from its action.
