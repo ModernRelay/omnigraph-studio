@@ -1,6 +1,9 @@
-// Gallery stress graph (script/gallery-graph.py writes its rows, script/gallery-server serves it
-// as `gallery`): one node type per case the gallery has to survive. Every type has a `slug` key,
-// a `title` and Blob properties; what is in the Blobs is the case.
+// Cards stress graph (script/cards-graph.py writes its rows, script/cards-server serves it
+// as `cards`): one node type per case a Cards tab of files has to survive (spec 048, first
+// spec 035's gallery). Every type has a `slug` key,
+// a `title` and Blob properties, so its default card is a picture card (a cover and no field):
+// each cover in its picture's shape, rows without a file left out. What is in the Blobs is
+// the case.
 
 // Many rows, a mix of pictures, PDFs, text, bytes and no file.
 node Photo {
@@ -56,7 +59,7 @@ node Big {
 }
 
 // Many-megapixel pictures that are small files (smooth, so they compress): 30 to 39 megapixels,
-// the most Studio decodes for a tile (40). Decoding is the cost, not the transfer.
+// the most Studio decodes for a cover (40). Decoding is the cost, not the transfer.
 node Huge {
   slug: String @key
   title: String

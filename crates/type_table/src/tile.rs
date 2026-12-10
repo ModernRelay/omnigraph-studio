@@ -1,6 +1,7 @@
-//! What a gallery tile shows of a file (spec 035): its kind, size and shape from its first
-//! bytes, and a preview made off the main thread at most [`THUMB_EDGE`] pixels on its long side.
-//! Pure but for the decoded image, which the gallery holds and frees; no reads.
+//! What a card's cover shows of a file (spec 048, first spec 035's gallery tile): its kind, size,
+//! class and shape from its first bytes, and a preview made off the main thread at most
+//! [`THUMB_EDGE`] pixels on its long side. Pure but for the decoded image, which the Cards tab
+//! holds and frees; no reads.
 
 use std::io::Cursor;
 
@@ -8,28 +9,30 @@ use gpui::{ImageFormat, SvgRenderer};
 
 use crate::blob::{IMAGE_MAX, KIND_PREFIX, ShownImage, ValueKind, text_prefix, value_kind};
 
-/// How much of a file a tile reads first: its kind, an image's header and a text's first lines
+/// How much of a file a cover reads first: its kind, an image's header and a text's first lines
 /// are in it, and most icons, diagrams and short texts are whole in it.
 pub const FIRST_READ: u64 = 64 * 1024;
-/// The long side of a tile's preview in pixels: twice the large tile, so it is sharp on a 2x
-/// display at every tile size and a size change needs no read.
-pub const THUMB_EDGE: u32 = (studio_ui::ds::size::TILE_LARGE * 2.) as u32;
-/// The most pixels an image may have to be decoded for a tile: past it, decoding would hold
-/// hundreds of megabytes for a moment, and the tile shows its kind and size.
+/// The long side of a cover's preview in pixels (spec 048, Reading): one preview serves every
+/// card size, so a size change needs no read. A small or medium card's cover is drawn from it
+/// at a 2x display's own pixels or more; a large card's is scaled up by about a third there.
+pub const THUMB_EDGE: u32 = 480;
+/// The most pixels an image may have to be decoded for a cover: past it, decoding would hold
+/// hundreds of megabytes for a moment, and the cover shows its kind's icon.
 pub const MAX_PIXELS: u64 = 40_000_000;
-/// The most pixels the gallery decodes at once (about 7 bytes each at the peak: the decoded
+/// The most pixels a Cards tab decodes at once (about 7 bytes each at the peak: the decoded
 /// image, its copy as RGBA, and the thumbnail): one 40-megapixel image and a 24-megapixel one,
-/// some 450 MB, however many tiles are read. A tile waits its turn, in order.
+/// some 450 MB, however many covers are read. A cover waits its turn, in order.
 pub const DECODE_PIXELS_AT_ONCE: u64 = 64_000_000;
-/// How much of a text a tile shows.
+/// How much of a text a cover shows.
 const TEXT_SHOWN: usize = 600;
 const TEXT_LINES: usize = 12;
 
-/// The shapes a tile takes, as height over width, where its file's first bytes say none
-/// (spec 035): each kind one shape, so the tile is placed as soon as its kind is known.
+/// The shapes a cover takes in its picture's shape (spec 048, first spec 035), as height over
+/// width, where its file's first bytes say none: each kind one shape, so the card is placed as
+/// soon as its kind is known.
 pub mod shape {
-    /// A tile that is a typed label, not a picture (a [`super::Class::File`], or a row without
-    /// a file shown on request): a short band, so it takes little room among pictures.
+    /// A cover that is a typed label, not a picture (a [`super::Class::File`], or a row without
+    /// a file shown): a short band, so it takes little room among pictures.
     pub const COMPACT: f32 = 0.5;
     /// A PDF's first page where it is drawn: a letter page upright.
     pub const DOCUMENT_PAGE: f32 = 11. / 8.5;
@@ -40,10 +43,11 @@ pub mod shape {
 /// Whether a PDF's first page is drawn, so that a PDF is a picture (`pdf::render`): on macOS.
 pub const PAGES_DRAWN: bool = cfg!(target_os = "macos");
 
-/// What an entity's cell is to the gallery: the one rule for what it has to show.
+/// What an entity's cell is to its card's cover: the one rule for what it has to show.
 ///
-/// A [`Class::Picture`] is drawn at its own shape; a [`Class::File`] is a compact typed tile
-/// (icon, kind, name) and never a broken image; a [`Class::Absent`] cell has nothing to show.
+/// A [`Class::Picture`] is drawn, in its own shape where the format asks for it; a
+/// [`Class::File`] is a typed cover (its kind's icon), a short one in a picture's shape, and
+/// never a broken image; a [`Class::Absent`] cell has nothing to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     /// A raster image or drawing, and a PDF where its first page is drawn.
@@ -54,19 +58,19 @@ pub enum Class {
     Absent,
 }
 
-/// Which entities the gallery places; the rest stay reachable by switching scope, never as
-/// empty tiles among the rest. Rows keep the set's order in every scope.
+/// Which entities a Cards tab places; the rest stay reachable by switching scope (W), never as
+/// empty cards among the rest. Rows keep the set's order in every scope.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Scope {
     /// Every entity with something to show: a picture or a file.
     #[default]
     WithFile,
-    /// Every entity, those with nothing to show as a short band.
+    /// Every entity.
     All,
 }
 
 impl Scope {
-    /// Whether a tile of `class` is placed in this scope.
+    /// Whether a card whose cover is of `class` is placed in this scope.
     pub fn shows(self, class: Class) -> bool {
         match (self, class) {
             (Scope::All, _) => true,
@@ -74,17 +78,10 @@ impl Scope {
             (Scope::WithFile, _) => true,
         }
     }
-
-    pub fn other(self) -> Self {
-        match self {
-            Scope::WithFile => Scope::All,
-            Scope::All => Scope::WithFile,
-        }
-    }
 }
 
-/// A budget of pixels being decoded at once, shared by every tile read of a gallery: a tile
-/// `take`s what its image needs before it decodes and holds it until it is done. Waiting tiles
+/// A budget of pixels being decoded at once, shared by every cover read of a Cards tab: a cover
+/// `take`s what its image needs before it decodes and holds it until it is done. Waiting covers
 /// are let in first come, first served, whenever what is held drops, so a big image is not
 /// starved by small ones. Single-threaded (the foreground's tasks), no locks.
 #[derive(Clone)]
@@ -103,8 +100,8 @@ struct Waiting {
     sender: futures::channel::oneshot::Sender<()>,
 }
 
-/// What a tile holds of the budget while it decodes; letting go of it (the decode done, or the
-/// tile's read dropped, even while it waited) gives it back and lets the next waiting tile in.
+/// What a cover holds of the budget while it decodes; letting go of it (the decode done, or the
+/// cover's read dropped, even while it waited) gives it back and lets the next waiting one in.
 pub struct Held {
     budget: PixelBudget,
     pixels: u64,
@@ -172,7 +169,7 @@ impl PixelBudget {
         self.admit(&mut state);
     }
 
-    /// Lets waiting tiles in, in order, while they fit; a tile whose read was dropped is passed.
+    /// Lets waiting covers in, in order, while they fit; one whose read was dropped is passed.
     fn admit(&self, state: &mut BudgetState) {
         while let Some(next) = state.waiting.front() {
             if next.sender.is_canceled() {
@@ -182,7 +179,7 @@ impl PixelBudget {
             if state.used != 0 && state.used + next.pixels > state.limit {
                 break;
             }
-            let next = state.waiting.pop_front().expect("a waiting tile");
+            let next = state.waiting.pop_front().expect("a waiting cover");
             state.used += next.pixels;
             state.peak = state.peak.max(state.used);
             next.granted.set(true);
@@ -228,8 +225,8 @@ impl Facts {
         }
     }
 
-    /// The tile's shape, height over width: an image's or a drawing's own, else its kind's
-    /// ([`shape`]).
+    /// The cover's shape in its picture's shape, height over width: an image's or a drawing's
+    /// own, else its kind's ([`shape`]).
     pub fn shape(&self) -> f32 {
         let own = match (self.pixels, self.drawing) {
             (Some((w, h)), _) if w > 0 && h > 0 => Some(h as f32 / w as f32),
@@ -254,7 +251,7 @@ impl Facts {
         }
     }
 
-    /// What the file is to the gallery ([`Class`]).
+    /// What the file is to its card's cover ([`Class`]).
     pub fn class(&self) -> Class {
         match self.kind {
             ValueKind::Image(_) | ValueKind::Svg => Class::Picture,
@@ -263,7 +260,7 @@ impl Facts {
         }
     }
 
-    /// The kind in a word, as a tile's meta line starts.
+    /// The kind in a word, as a cover's line in its card's tooltip starts.
     pub fn kind_word(&self) -> &'static str {
         kind_word(self.kind)
     }
@@ -361,7 +358,7 @@ pub fn draws_whole(facts: &Facts, size: u64) -> bool {
     drawn && size <= IMAGE_MAX && pixels_fit
 }
 
-/// A tile's preview, made from what was read of its file.
+/// A cover's preview, made from what was read of its file.
 #[derive(Debug, Clone)]
 pub enum Look {
     /// Drawn: decoded and scaled, held until freed. `bytes` is what it holds.
@@ -378,7 +375,7 @@ pub enum Look {
 }
 
 impl Look {
-    /// The bytes the look holds, against the gallery's cap.
+    /// The bytes the look holds, against the Cards tab's cap.
     pub fn held(&self) -> usize {
         match self {
             Look::Image { bytes, .. } => *bytes,
@@ -450,7 +447,7 @@ fn thumbnail(format: ImageFormat, bytes: &[u8]) -> Option<(ShownImage, usize)> {
     ShownImage::from_rgba(width, height, rgba).map(|image| (image, held))
 }
 
-/// A text's first lines, as a tile shows them: at most [`TEXT_LINES`] lines and
+/// A text's first lines, as a cover shows them: at most [`TEXT_LINES`] lines and
 /// [`TEXT_SHOWN`] bytes, cut on a character's edge.
 fn first_lines(text: &str) -> String {
     let end = text.floor_char_boundary(TEXT_SHOWN);
@@ -461,8 +458,8 @@ fn first_lines(text: &str) -> String {
         .join("\n")
 }
 
-/// A tile's meta line for a managed file: its kind, an image's pixel size and its size
-/// ("PNG · 640 × 400 · 2.6 KB"); past what a tile draws, "open to see it".
+/// What a managed file is, in a line: its kind, an image's pixel size and its size
+/// ("PNG · 640 × 400 · 2.6 KB"); past what a cover draws, "open to see it".
 pub fn meta_line(facts: Option<&Facts>, size: u64) -> String {
     let size_text = studio_ui::format_bytes(size);
     // An empty value has no kind: its preview says it is empty.
@@ -503,7 +500,7 @@ mod tests {
     }
 
     /// An image's size is read from its first bytes, before it is decoded, and an image is
-    /// held at most [`THUMB_EDGE`] on its long side: a large picture costs a tile under a
+    /// held at most [`THUMB_EDGE`] on its long side: a large picture costs a cover under a
     /// megabyte, a small one its own pixels.
     #[test]
     fn an_image_is_judged_by_its_header_and_held_small() {
@@ -527,7 +524,7 @@ mod tests {
     /// Only the first bytes of a drawn kind show its icon, not a broken image; text shows its
     /// first lines; bytes and an empty value say what they are.
     #[test]
-    fn a_tile_shows_what_was_read_for_its_kind() {
+    fn a_cover_shows_what_was_read_for_its_kind() {
         let picture = png(300, 300);
         let size = picture.len() as u64;
         assert!(matches!(
@@ -580,10 +577,10 @@ mod tests {
         assert_eq!(meta_line(Some(&Facts::of(b"")), 0), "0 B");
     }
 
-    /// A tile's shape is its picture's own, read from a header in the first bytes (a JPEG's
+    /// A cover's shape is its picture's own, read from a header in the first bytes (a JPEG's
     /// past its metadata too), or a drawing's from its root element; other kinds take theirs.
     #[test]
-    fn a_tiles_shape_comes_from_the_first_bytes_or_its_kind() {
+    fn a_covers_shape_comes_from_the_first_bytes_or_its_kind() {
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
             .encode_image(&image::RgbImage::from_pixel(
@@ -614,13 +611,13 @@ mod tests {
         let no_size = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100%"></svg>"#;
         assert_eq!(Facts::of(no_size).shape(), shape::PICTURE);
 
-        // A file that is not a picture is a compact typed tile, whatever its kind.
+        // A file that is not a picture is a short typed cover, whatever its kind.
         assert_eq!(Facts::of(b"some text").shape(), shape::COMPACT);
         assert_eq!(Facts::of(&[0, 1, 2, 255]).shape(), shape::COMPACT);
     }
 
-    /// The pixel budget lets tiles decode in order within its limit, gives back what a dropped
-    /// tile held or was waiting with, and lets one image in whatever its size.
+    /// The pixel budget lets covers decode in order within its limit, gives back what a
+    /// dropped cover held or was waiting with, and lets one image in whatever its size.
     #[test]
     fn the_pixel_budget_admits_in_order_within_its_limit() {
         use futures::FutureExt as _;
@@ -691,6 +688,5 @@ mod tests {
         }
         assert!(!Scope::WithFile.shows(Class::Absent));
         assert!(Scope::All.shows(Class::Absent));
-        assert_eq!(Scope::WithFile.other().other(), Scope::WithFile);
     }
 }

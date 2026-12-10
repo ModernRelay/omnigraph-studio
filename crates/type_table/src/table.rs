@@ -64,35 +64,29 @@ use crate::dialogs::{
     DeleteRowModal, DeleteTarget, InsertEdgeModal, InsertRowModal, SaveViewModal, TableLink, Told,
 };
 use crate::fill;
-use crate::filter_bar::{
-    FilterBar, FilterHost, direction_icon, filter_placeholder, floating_under,
-};
+use crate::filter_bar::{FilterBar, FilterHost, direction_icon, floating_under};
 use crate::grouping::{GROUP_LIMIT, Grouping, Line, Lines, SECTION_FIRST_PAGE};
 use crate::model::{
-    ColumnLayout, ColumnRole, ColumnSpec, Notice, Paging, RELATION_CHIPS_SHOWN,
-    RELATION_SAMPLE_BUDGET, Row, SaveResult, TableKind, Tone, changed_elsewhere, chips_that_fit,
-    display_value, edge_columns, edge_rows, edit_text, edited, field_rows, filter_parts,
+    ColumnLayout, ColumnRole, ColumnSpec, Notice, Paging, Row, SaveResult, TableKind, Tone,
+    changed_elsewhere, display_value, edge_columns, edge_rows, edit_text, edited, field_rows,
     insert_position, node_columns, node_rows, parse_input, published, reads_as_markdown,
-    relation_sample, row_matches,
+    row_matches,
 };
-use crate::peek::{
-    KnownRelation, NEIGHBOUR_LIMIT, Neighbour, NodePeek, PeekSubject, TableBlobs, TableWrote,
-};
+use crate::peek::{KnownRelation, Neighbour, NodePeek, PeekSubject, TableBlobs, TableWrote};
+use crate::relations::{CellMap, RELATION_READ_CHUNK, RelationHost, Relations};
 use crate::selection_summary::{self, SelectionSummary};
-use crate::suggest;
 use crate::words;
+use crate::words_field::{WordsField, WordsHost};
 use crate::write::{self, Bound};
 
 #[cfg(test)]
-use crate::filter_bar::{DraftTarget, FilterMenuEntry, filter_menu};
+use crate::filter_bar::{DraftTarget, FilterMenuEntry, filter_menu, filter_placeholder};
+#[cfg(test)]
+use crate::suggest;
 #[cfg(test)]
 use gq_language::builder::Quantifier;
 #[cfg(test)]
 use studio_actions::table::{SelectNextSuggestion, SelectPreviousSuggestion};
-
-/// Rows per neighbour read when a relationship column comes into view: a page's worth, as the
-/// page reads do.
-const RELATION_READ_CHUNK: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
@@ -132,14 +126,6 @@ struct Editing {
 struct SelectEdit {
     view: Entity<CellSelect>,
     _blur: Subscription,
-}
-
-/// The sentence field's state (spec 019): idle, with what the last answer could not use;
-/// calling; or failed, with why.
-enum WordsState {
-    Typing(Option<String>),
-    Running { _call: Task<()> },
-    Failed(String),
 }
 
 /// A row to fill: its id, what its target cell shows, and its source cells by column title.
@@ -353,8 +339,10 @@ impl TypeTable {
         let branch = self.branch.clone();
         let session = self.session.clone();
         let (kind, type_name) = (self.entity_kind(), self.type_name.clone());
+        // At the commit the rows were read at (constitution II).
+        let at = self.paging.pinned.clone();
         self.diff_task = Some(cx.spawn(async move |this, cx| {
-            let folded = read_branch_diff(&session, &branch, cx).await;
+            let folded = read_branch_diff(&session, &branch, at, cx).await;
             let diff = cx
                 .background_executor()
                 .spawn(
@@ -469,34 +457,54 @@ impl TypeTable {
     }
 }
 
-/// The net changes from `branch`'s merge base with the target to its head, folded off the main
-/// thread, up to [`DIFF_CHANGE_CAP`]; `None` when they cannot be read, as a table shows its rows
-/// either way.
+/// What a branch changed against its target at one commit of it (spec 033): the merge base it
+/// was read from, which is where a removed row last was (a removed card's cover is read there,
+/// spec 048), the commit it describes, and the net changes, up to [`DIFF_CHANGE_CAP`].
+pub(crate) struct BranchChanges {
+    pub(crate) base: String,
+    pub(crate) at: String,
+    pub(crate) folded: graph_store::FoldedChanges,
+}
+
+/// [`read_branch_diff_at`], or `None` when it cannot be read, as a table shows its rows either
+/// way.
 async fn read_branch_diff(
     session: &Entity<GraphSession>,
     branch: &str,
+    at: Option<String>,
     cx: &mut gpui::AsyncApp,
 ) -> Option<graph_store::FoldedChanges> {
-    read_branch_diff_from(session, branch, cx)
+    read_branch_diff_at(session, branch, at, cx)
         .await
-        .map(|(_, folded)| folded)
+        .ok()
+        .map(|changes| changes.folded)
 }
 
-/// [`read_branch_diff`], with the merge base it read from: where a removed row last was (a
-/// gallery reads a removed row's file there, spec 035).
-pub(crate) async fn read_branch_diff_from(
+/// The net changes from `branch`'s merge base with the target to `at`, the commit the view
+/// shows, folded off the main thread; to the branch's head when the view has no commit yet.
+/// A view pinned to a commit so marks what that commit changed, not what the branch has
+/// changed since (constitution II). The merge base is the branch's as it is now: the route
+/// names branches, not commits, so a branch that took its target in after `at` is diffed
+/// from that newer base. Why it could not be read, when it could not.
+pub(crate) async fn read_branch_diff_at(
     session: &Entity<GraphSession>,
     branch: &str,
+    at: Option<String>,
     cx: &mut gpui::AsyncApp,
-) -> Option<(String, graph_store::FoldedChanges)> {
+) -> Result<BranchChanges, String> {
     let base = session
         .update(cx, |session, cx| session.merge_base(branch, TARGET, cx))
         .await
-        .ok()?;
-    let (from, to) = (base.merge_base.graph_commit_id, base.source_commit_id);
+        .map_err(|error| error.to_string())?;
+    let from = base.merge_base.graph_commit_id;
+    let to = at.unwrap_or(base.source_commit_id);
     let mut fold = ChangeFold::new();
     if from == to {
-        return Some((from, fold.finish()));
+        return Ok(BranchChanges {
+            base: from,
+            at: to,
+            folded: fold.finish(),
+        });
     }
     let cause = graph_client::api::ChangeCauseOutput {
         graph_commit_id: to.clone(),
@@ -514,7 +522,7 @@ pub(crate) async fn read_branch_diff_from(
                 session.diff(&from, &to, token.take(), limit, cx)
             })
             .await
-            .ok()?;
+            .map_err(|error| error.to_string())?;
         let block = graph_client::api::ChangeBlockOutput {
             cause: cause.clone(),
             changes: page.changes,
@@ -536,7 +544,11 @@ pub(crate) async fn read_branch_diff_from(
         .background_executor()
         .spawn(async move { fold.finish() })
         .await;
-    Some((from, folded))
+    Ok(BranchChanges {
+        base: from,
+        at: to,
+        folded,
+    })
 }
 
 /// The hover group of a grid row, for the actions its cells show under the pointer.
@@ -559,111 +571,7 @@ const KEY_TEXT_INSET: f32 = KEY_INSET + studio_ui::ds::size::CHECK + KEY_INSET;
 /// a tab narrower than this cuts its last controls off, as beside the inspector in a window of
 /// the default size, where the tab is about 840 px wide.
 const COMPACT_TOOLBAR_BELOW: f32 = 1000.;
-/// The least the toolbar's sentence field is squeezed to before the chips after it are cut.
-const WORDS_FIELD_MIN: f32 = 140.;
-
-/// What the sentence field shows while it is empty: its name, or, while no OpenRouter key is
-/// stored, that it needs one, so nobody types a sentence to learn it (spec 019).
-fn words_placeholder(needs_key: bool) -> &'static str {
-    if needs_key {
-        models::WORDS_NEED_KEY
-    } else {
-        "Filter in words…"
-    }
-}
-
 use studio_workspace::property_icon;
-
-/// One row's neighbours through one relationship: how many, and the first few by id (as many
-/// as the peek shows; the cell shows `RELATION_CHIPS_SHOWN`). `whole` when the row's whole list
-/// was read, so these are its first ones and the peek needs no read.
-struct Relation {
-    count: Result<i64, String>,
-    neighbours: NeighbourList,
-    whole: bool,
-}
-
-/// Neighbours by id, each with its label when the other type has one.
-type NeighbourList = Vec<(String, Option<String>)>;
-
-/// A `page_neighbours` answer by row: how many neighbours it lists for each, and the first
-/// [`NEIGHBOUR_LIMIT`] of them, by id.
-struct NeighbourLists(HashMap<String, (i64, NeighbourList)>);
-
-impl NeighbourLists {
-    fn read(rows: &Value) -> Self {
-        let mut lists: HashMap<String, (i64, NeighbourList)> = HashMap::new();
-        for (id, other, label) in relation_samples(rows) {
-            let (listed, first) = lists.entry(id).or_default();
-            *listed += 1;
-            if first.len() < NEIGHBOUR_LIMIT as usize {
-                first.push((other, label));
-            }
-        }
-        Self(lists)
-    }
-
-    /// Rows `ids` split by whether the answer lists every neighbour `degrees` counts for them:
-    /// those it does with their first neighbours, and the rest, in the order given. A list the
-    /// read's limit cut short, or none, is not the row's.
-    fn split(
-        mut self,
-        ids: Vec<String>,
-        degrees: &HashMap<String, i64>,
-    ) -> (Vec<(String, NeighbourList)>, Vec<String>) {
-        let mut whole = Vec::new();
-        let mut rest = Vec::new();
-        for id in ids {
-            let degree = degrees.get(&id).copied().unwrap_or(0);
-            match self.0.remove(&id) {
-                Some((listed, first)) if listed == degree => whole.push((id, first)),
-                _ => rest.push(id),
-            }
-        }
-        (whole, rest)
-    }
-}
-
-/// Values by row id and column, looked up without copying either key: every cell drawn asks
-/// for its own.
-struct CellMap<V>(HashMap<String, HashMap<String, V>>);
-
-impl<V> Default for CellMap<V> {
-    fn default() -> Self {
-        Self(HashMap::new())
-    }
-}
-
-impl<V> CellMap<V> {
-    fn get(&self, row: &str, column: &str) -> Option<&V> {
-        self.0.get(row)?.get(column)
-    }
-
-    fn get_mut(&mut self, row: &str, column: &str) -> Option<&mut V> {
-        self.0.get_mut(row)?.get_mut(column)
-    }
-
-    fn contains(&self, row: &str, column: &str) -> bool {
-        self.get(row, column).is_some()
-    }
-
-    fn insert(&mut self, row: String, column: String, value: V) {
-        self.0.entry(row).or_default().insert(column, value);
-    }
-
-    fn remove(&mut self, row: &str, column: &str) -> Option<V> {
-        let cells = self.0.get_mut(row)?;
-        let removed = cells.remove(column);
-        if cells.is_empty() {
-            self.0.remove(row);
-        }
-        removed
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-}
 
 /// What a cell shows, made the first time it is drawn ([`TypeTable::cell_text`]): its text,
 /// and a date's or time's exact value, its tooltip. A date or a time reads relative to now, so
@@ -673,21 +581,6 @@ struct CellText {
     shown: SharedString,
     exact: Option<SharedString>,
     minute: Option<i64>,
-}
-
-/// `(id, other, label)` from a `page_neighbours` result.
-fn relation_samples(rows: &Value) -> Vec<(String, String, Option<String>)> {
-    rows.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            Some((
-                row.get("id")?.as_str()?.to_owned(),
-                row.get("other")?.as_str()?.to_owned(),
-                row.get("label").and_then(Value::as_str).map(str::to_owned),
-            ))
-        })
-        .collect()
 }
 
 /// What the Group menu offers for a table's columns, built once with them
@@ -801,8 +694,7 @@ pub struct TypeTable {
     resizing: Option<ColumnResize<String>>,
     /// The time relative dates are read against, taken once a frame rather than once a cell
     /// (reading the local time zone is not free), and its minute since the epoch.
-    frame_now: chrono::DateTime<chrono::Local>,
-    frame_minute: i64,
+    clock: crate::model::FrameClock,
     /// The grid as a view of its own, drawn again whenever the table notifies.
     grid: Entity<TableGrid>,
     /// Where the grid drew the cell being edited; the cell's editor is drawn over it from
@@ -825,14 +717,10 @@ pub struct TypeTable {
     toolbar_width: Rc<Cell<f32>>,
     /// The filter bar's own state: the filter being written, its value field and its menus.
     filter_bar: FilterBar,
-    /// Filter in words (spec 019): the toolbar's sentence field, what its call is doing, and
-    /// the filters its last answer made, which the next answer replaces.
-    words_editor: Entity<Editor>,
-    words: WordsState,
-    words_made: Vec<Filter>,
-    /// No OpenRouter key is stored: the sentence field and the fill say so before they are
-    /// used, and follow the key when one is stored or removed.
-    needs_key: bool,
+    /// Filter in words (spec 019): the toolbar's sentence field, what its call is doing, the
+    /// filters its last answer made, which the next answer replaces, and whether an OpenRouter
+    /// key is stored, which the fill asks of it too ([`WordsHost`]).
+    words: WordsField,
     /// Fill a column (spec 019): the instruction field and the fill under way, in the bulk bar.
     fill_editor: Entity<Editor>,
     fill: Option<FillState>,
@@ -874,18 +762,13 @@ pub struct TypeTable {
     /// Files still being stored to a branch the table left, by that branch: shown there again,
     /// and holding a second write of their cell back, when the table comes back to it.
     blob_edits_left: HashMap<String, HashMap<(String, String), BlobEdit>>,
-    /// Each row's neighbours in the relationship columns, by row id and relationship key;
-    /// read for each page at the page's commit.
-    relations: CellMap<Relation>,
-    /// Relationship reads out, each taking itself out when done; a reload drops them all.
-    relation_tasks: HashMap<u64, Task<()>>,
-    next_relation_task: u64,
+    /// Each row's neighbours in the relationship columns, by row id and relationship key,
+    /// read for each page at the page's commit; the reads out, and what was asked for
+    /// ([`RelationHost`]).
+    relations: Relations,
     /// The relationship columns rows drew in the last frame, by key. Only these read their
     /// neighbours: a type with dozens of relationships reads the few on screen (spec 015).
     relations_drawn: HashSet<String>,
-    /// Rows and relationship keys whose read is out or done, so a column scrolled back into
-    /// view is not asked again.
-    relations_asked: HashSet<(String, String)>,
     /// The lines the last frame drew, first to last: a relationship column reads the rows of
     /// the lines near them, not every row read so far. Ungrouped, a line is a row; grouped, a
     /// folded section's rows are on no line ([`Self::rows_of_lines`]).
@@ -989,6 +872,125 @@ impl Focusable for TypeTable {
     }
 }
 
+/// "Filter in words" is [`WordsHost`]'s: the table says what a sentence may order, group and
+/// show its rows by, and takes what an answer sets of them.
+impl WordsHost for TypeTable {
+    fn words(&self) -> &WordsField {
+        &self.words
+    }
+
+    fn words_mut(&mut self) -> &mut WordsField {
+        &mut self.words
+    }
+
+    /// What a sentence may order, group and show the rows by: the properties that can order
+    /// the table, what the Group menu offers, and the columns.
+    fn view_choices(&self) -> words::ViewChoices {
+        words::ViewChoices {
+            sorts: self
+                .all_columns
+                .iter()
+                .filter_map(ColumnSpec::property)
+                .filter(|property| Sort::allowed(property))
+                .map(|property| property.name.clone())
+                .collect(),
+            groups: self
+                .group_choices()
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect(),
+            columns: self
+                .all_columns
+                .iter()
+                .map(|column| column.key.clone())
+                .collect(),
+        }
+    }
+
+    /// Takes a sentence's order, grouping and columns ([`words::view`], checked against
+    /// [`Self::view_choices`]): each it sets replaces the table's, the columns as a saved view's
+    /// do, those named shown in the order named and the rest hidden. The caller reads the table
+    /// again.
+    fn apply_words_view(&mut self, view: words::View, cx: &mut Context<Self>) {
+        // Judged again as it lands: the schema can change while the model answers, and an
+        // order or a grouping by a property it no longer has would fail the read.
+        if let Some(sort) = view.sort.filter(|sort| self.can_sort_by(sort)) {
+            self.sort = Some(sort);
+        }
+        if let Some(key) = view.group_by.filter(|key| self.can_group_by(key))
+            && self.grouping.as_ref().map(|grouping| &grouping.property) != Some(&key)
+        {
+            self.grouping = Some(Grouping::new(key));
+        }
+        if let Some(shown) = view.columns {
+            // The pinned column always shows, first, as when a column is hidden by hand.
+            let pinned = self.all_columns.first().map(|column| column.key.clone());
+            let hidden = self
+                .all_columns
+                .iter()
+                .map(|column| column.key.clone())
+                .filter(|key| !shown.contains(key) && Some(key) != pinned.as_ref())
+                .collect();
+            let order = shown
+                .into_iter()
+                .filter(|key| Some(key) != pinned.as_ref())
+                .collect();
+            let widths = std::mem::take(&mut self.layout.widths);
+            self.layout = ColumnLayout::new(hidden, order);
+            self.layout.widths = widths;
+            self.show_columns(cx);
+        }
+    }
+}
+
+/// The relationship columns' reads are [`RelationHost`]'s: the table says which rows and
+/// columns to read ([`TypeTable::load_shown_relations`]) and holds what they answer.
+impl RelationHost for TypeTable {
+    fn relations(&self) -> &Relations {
+        &self.relations
+    }
+
+    fn relations_mut(&mut self) -> &mut Relations {
+        &mut self.relations
+    }
+
+    fn relation_rows(&self) -> Option<(Arc<SchemaModel>, &str)> {
+        let schema = self.schema.clone()?;
+        (self.kind == TableKind::Node).then_some((schema, self.type_name.as_str()))
+    }
+
+    fn relation_pin(&self) -> Option<String> {
+        self.paging.pinned.clone()
+    }
+
+    fn read_relations(
+        &self,
+        query: &BuiltQuery,
+        snapshot: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ReadOutput, ReadError>> {
+        self.read_shown(query, snapshot, cx)
+    }
+
+    /// When the schema names the neighbours' type otherwise since they were read (spec 002,
+    /// "Node names"), their names are read again under it.
+    fn neighbours_shown(
+        &mut self,
+        read_under: &Arc<SchemaModel>,
+        key: &str,
+        rows: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(now) = self.schema.clone()
+            && !Arc::ptr_eq(&now, read_under)
+            && now.source == read_under.source
+        {
+            let renamed = now.renamed_since(read_under);
+            self.rename_relations(&renamed, Some((key, rows)), cx);
+        }
+    }
+}
+
 impl FilterHost for TypeTable {
     fn bar(&self) -> &FilterBar {
         &self.filter_bar
@@ -1047,11 +1049,7 @@ impl FilterHost for TypeTable {
 
     /// What "Filter in words" could not use, or why its call failed (spec 019).
     fn bar_note(&self) -> Option<Label> {
-        match &self.words {
-            WordsState::Typing(Some(note)) => Some(studio_ui::ds::text::muted(note.clone())),
-            WordsState::Failed(why) => Some(studio_ui::ds::text::error(why.clone())),
-            _ => None,
-        }
+        self.words_note()
     }
 
     fn nothing_to_filter(&self, cx: &mut Context<Self>) {
@@ -1140,28 +1138,23 @@ impl Item for TypeTable {
             None => ViewLink::disabled_because(ViewKind::Canvas, "Select a row to walk from it"),
         };
         let mut views = vec![ViewLink::current(ViewKind::Table), tree, canvas];
-        // A type with files also shows them as tiles (spec 035).
-        if let Some(property) = self.gallery_property() {
-            let shown = if self.selection.is_empty() {
-                "these rows".to_owned()
-            } else {
-                format!(
-                    "the {}",
-                    studio_ui::plural(self.selection.len(), "selected row", "selected rows")
-                )
-            };
-            views.push(
-                ViewLink::to(ViewKind::Gallery)
-                    .saying(format!("Show {shown} as tiles of their {property}")),
-            );
-        }
+        // Every node type's rows are shown as cards too, last in the strip (spec 048).
+        let shown = if self.selection.is_empty() {
+            "these rows".to_owned()
+        } else {
+            format!(
+                "the {}",
+                studio_ui::plural(self.selection.len(), "selected row", "selected rows")
+            )
+        };
+        views.push(ViewLink::to(ViewKind::Cards).saying(format!("Show {shown} as cards")));
         views
     }
 
     fn view_action(&self, kind: ViewKind, cx: &App) -> Option<Box<dyn gpui::Action>> {
         match kind {
             ViewKind::Tree => Some(self.tree_action(cx)),
-            ViewKind::Gallery => self.gallery_action(),
+            ViewKind::Cards => self.cards_action(),
             ViewKind::Canvas => {
                 let row = self.cursor_row()?;
                 Some(Box::new(studio_actions::graph::ShowNodeOnCanvas {
@@ -1289,13 +1282,7 @@ impl TypeTable {
         let cell_editor = cx.new(|cx| Editor::single_line(window, cx));
         let cell_editor_events = cx.subscribe_in(&cell_editor, window, Self::on_cell_editor_event);
         let filter_bar = FilterBar::new(window, cx);
-        let needs_key = Models::needs_key(cx);
-        let words_editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text(words_placeholder(needs_key), window, cx);
-            editor.set_text_style_refinement(studio_ui::ds::field_text(cx));
-            editor
-        });
+        let words = WordsField::new(window, cx);
         let fill_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text(
@@ -1313,7 +1300,7 @@ impl TypeTable {
             editor
         });
         let grid = TableGrid::new(cx);
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             // The inspector shows the row under the cursor (spec 020): the workspace is told
             // when that is another row, however the cursor or the rows came to change.
             cx.observe_self(|this, cx| this.report_selection(cx)),
@@ -1333,12 +1320,6 @@ impl TypeTable {
                 }
             }),
         ];
-        // The sentence field says whether a key is stored, and follows the key.
-        if let Some(models) = Models::try_global(cx) {
-            subscriptions.push(cx.observe_in(&models, window, |this, _, window, cx| {
-                this.key_changed(window, cx)
-            }));
-        }
         let branch = session.read(cx).branch.clone();
         let table_state = cx.new(|cx| TableInteractionState::new(cx));
         let scope = at_commit.is_none().then(|| new_scope(&session, cx));
@@ -1379,8 +1360,7 @@ impl TypeTable {
             frame_drawn: Vec::new(),
             #[cfg(test)]
             frames_rows_drawn: Vec::new(),
-            frame_now: chrono::Local::now(),
-            frame_minute: 0,
+            clock: crate::model::FrameClock::now(),
             grid,
             edit_slot: Default::default(),
             wheel_gesture: Default::default(),
@@ -1391,10 +1371,7 @@ impl TypeTable {
             toolbar_menus: Default::default(),
             toolbar_width: Rc::default(),
             filter_bar,
-            words_editor,
-            words: WordsState::Typing(None),
-            needs_key,
-            words_made: Vec::new(),
+            words,
             fill_editor,
             fill: None,
             selection: IndexSet::default(),
@@ -1416,11 +1393,8 @@ impl TypeTable {
             blob_queue: Default::default(),
             blob_edits: HashMap::new(),
             blob_edits_left: HashMap::new(),
-            relations: CellMap::default(),
-            relation_tasks: HashMap::new(),
-            next_relation_task: 0,
+            relations: Relations::default(),
             relations_drawn: HashSet::new(),
-            relations_asked: HashSet::new(),
             lines_drawn: 0..0,
             relation_lines: None,
             frame_line_range: None,
@@ -1611,8 +1585,6 @@ impl TypeTable {
             });
             if by_neighbours {
                 self.relations.clear();
-                self.relation_tasks.clear();
-                self.relations_asked.clear();
                 self.relation_lines = None;
                 // Its sections are read again; the open edit's text stays, as the cell's draft.
                 if let Some(editing) = self.editing.take() {
@@ -1646,45 +1618,11 @@ impl TypeTable {
         };
         self.missing = false;
         let names: HashSet<&str> = columns.iter().map(|c| c.key.as_str()).collect();
-        // A filter stays while what it tests is still in the schema: its column, its
-        // relationship, or the neighbours' property it reaches through one. A condition stays
-        // whatever it names: the next read judges it against this schema, and says why it
-        // cannot run.
+        // A filter stays while what it tests is still in the schema
+        // ([`crate::filter_bar::filter_stands`]).
         let type_name = self.type_name.clone();
-        self.filters.retain(|f| {
-            if f.op == FilterOp::Expr || f.property == builder::ID_FILTER {
-                return true;
-            }
-            // A group stays while it can still be built against this schema.
-            if f.op == FilterOp::Where {
-                return builder::node_page(
-                    &schema,
-                    &type_name,
-                    std::slice::from_ref(f),
-                    None,
-                    &PageStart::First,
-                    1,
-                )
-                .is_ok();
-            }
-            match builder::parse_group_key(&f.property) {
-                builder::GroupKey::Relationship(_, edge) => schema.edge(edge).is_some(),
-                builder::GroupKey::NeighbourProperty {
-                    direction,
-                    edge,
-                    property,
-                } => schema.relationships_of(&type_name).iter().any(|group| {
-                    group.direction == direction
-                        && group.edge == edge
-                        && schema
-                            .node(&group.other_type)
-                            .is_some_and(|other| other.property(property).is_some())
-                }),
-                builder::GroupKey::Property(_) | builder::GroupKey::EndpointProperty { .. } => {
-                    names.contains(f.property.as_str())
-                }
-            }
-        });
+        self.filters
+            .retain(|f| crate::filter_bar::filter_stands(&schema, &type_name, &names, f));
         self.all_columns = columns;
         self.show_columns(cx);
         self.schema = Some(schema);
@@ -1785,22 +1723,18 @@ impl TypeTable {
             .drawn_relationships()
             .into_iter()
             .map(|group| {
-                let key = builder::relationship_key(&group);
-                let missing = near
+                // The rows the lines show; which of them still need a read is the reads' own
+                // test (`Relations::pending`).
+                let ids: Vec<String> = near
                     .iter()
                     .filter_map(|&ix| self.rows.get(ix))
-                    .map(|row| (row.id.clone(), key.clone()))
-                    .filter(|asked| !self.relations_asked.contains(asked))
-                    .map(|(id, _)| id)
+                    .map(|row| row.id.clone())
                     .collect();
-                (group, missing)
+                (group, ids)
             })
-            .filter(|(_, missing): &(RelationshipGroup, Vec<String>)| !missing.is_empty())
             .collect();
         for (group, ids) in groups {
-            for chunk in ids.chunks(RELATION_READ_CHUNK) {
-                self.load_relation_groups(vec![group.clone()], chunk.to_vec(), cx);
-            }
+            self.read_relations_of(&group, &ids, cx);
         }
     }
 
@@ -2951,7 +2885,7 @@ impl TypeTable {
                         format!("Fill {}", studio_ui::plural(count, "row", "rows")),
                     ))
                     .style(ButtonStyle::Tinted(TintColor::Accent))
-                    .tip(studio_ui::ds::tooltip(if self.needs_key {
+                    .tip(studio_ui::ds::tooltip(if self.words.needs_key {
                         models::needs_key_tip("Fill with a model")
                     } else {
                         format!(
@@ -3382,73 +3316,21 @@ impl TypeTable {
 
     /// The toolbar's Sort menu: the properties the rows can be ordered by, then the direction.
     /// A column header's menu orders by its column as well.
-    fn render_sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let choices: Vec<(String, String)> = self
-            .all_columns
-            .iter()
-            .filter_map(|column| {
-                column
-                    .property()
-                    .filter(|property| Sort::allowed(property))
-                    .map(|property| (property.name.clone(), column.title.clone()))
-            })
-            .collect();
-        let current = self.sort.clone();
-        let current_label = current.as_ref().map(|sort| {
-            let title = choices
-                .iter()
-                .find(|(name, _)| *name == sort.property)
-                .map_or(sort.property.as_str(), |(_, title)| title.as_str());
-            SharedString::from(format!(
-                "{title} {}",
-                if sort.descending { "↓" } else { "↑" }
-            ))
-        });
-        let sorted = current.is_some();
-        let table = cx.entity().downgrade();
-        let open = self.toolbar_menus[3].is_deployed();
-        let menu = PopoverMenu::new("sort-menu")
-            .anchor(gpui::Anchor::TopRight)
-            .with_handle(self.toolbar_menus[3].clone())
-            .trigger(
-                studio_ui::ds::chip_button("sort", IconName::ChevronUpDown, "Sort", current_label)
-                    .label_hidden(self.compact_toolbar())
-                    .disabled(choices.is_empty())
-                    .when(!open, |button| {
-                        let about = if choices.is_empty() {
-                            format!(
-                                "{} has no property its rows can be ordered by",
-                                self.type_name
-                            )
-                        } else {
-                            "Order the rows by a property · a column's header orders by it too"
-                                .to_owned()
-                        };
-                        button.tip(studio_ui::ds::tooltip(self.chip_tip("Sort", &about)))
-                    }),
-            )
-            .menu(move |window, cx| {
-                let (table, current, choices) = (table.clone(), current.clone(), choices.clone());
-                let set: studio_ui::ds::SetSort = Rc::new(move |sort, cx| {
-                    let sort = sort.map(|(property, descending)| Sort {
-                        property,
-                        descending,
-                    });
-                    table.update(cx, |table, cx| table.set_sort(sort, cx)).ok();
-                });
-                let current = current
-                    .as_ref()
-                    .map(|sort| (sort.property.clone(), sort.descending));
-                Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    studio_ui::ds::sort_menu(menu, &choices, current.clone(), set.clone())
-                }))
-            });
-        studio_ui::ds::control_chip("sort-chip", menu).when(sorted, |chip| {
-            chip.on_clear(
-                "Stop ordering the rows: they follow their ids",
-                cx.listener(|this, _, _, cx| this.set_sort(None, cx)),
-            )
-        })
+    fn render_sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        crate::filter_bar::sort_chip(
+            self,
+            crate::filter_bar::SortChip {
+                prefix: "",
+                handle: self.toolbar_menus[3].clone(),
+                current: self.sort.clone(),
+                compact: self.compact_toolbar(),
+                off: None,
+                about: "Order the rows by a property · a column's header orders by it too",
+                clear: "Stop ordering the rows: they follow their ids",
+            },
+            |table, sort, cx| table.set_sort(sort, cx),
+            cx,
+        )
     }
 
     /// The toolbar's Views menu: this type's saved views, then save and delete.
@@ -3573,10 +3455,7 @@ impl TypeTable {
     }
 
     fn can_sort_by(&self, sort: &Sort) -> bool {
-        self.all_columns
-            .iter()
-            .filter_map(ColumnSpec::property)
-            .any(|p| p.name == sort.property && Sort::allowed(p))
+        crate::model::can_sort_by(&self.all_columns, sort)
     }
 
     /// The count of the table's rows, through its filters (`filtered`) or of every row; `None`
@@ -3740,8 +3619,6 @@ impl TypeTable {
         // A file still being stored stays shown as going; why one did not land goes.
         self.blob_edits.retain(|_, edit| edit.is_saving());
         self.relations.clear();
-        self.relation_tasks.clear();
-        self.relations_asked.clear();
     }
 
     /// The connection's token changed ([`SessionEvent::CredentialChanged`]): the new one may
@@ -3768,6 +3645,8 @@ impl TypeTable {
     /// Reads the rows [`Self::forget_rows`] let go of: the sections of a grouping, else the
     /// first page.
     fn read_rows(&mut self, cx: &mut Context<Self>) {
+        // One reading of the set: its pages, sections and counts ask for the same days.
+        self.resolve_presets_now();
         if self.grouping.is_some() {
             self.read_groups(cx);
         } else {
@@ -4918,7 +4797,8 @@ impl TypeTable {
         let missing = rows.iter().filter_map(|&ix| self.rows.get(ix)).any(|row| {
             keys.iter().any(|key| {
                 !self
-                    .relations_asked
+                    .relations
+                    .asked
                     .contains(&(row.id.clone(), key.clone()))
             })
         });
@@ -4962,175 +4842,6 @@ impl TypeTable {
         }
     }
 
-    fn load_relation_groups(
-        &mut self,
-        groups: Vec<RelationshipGroup>,
-        ids: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(schema) = self.schema.clone() else {
-            return;
-        };
-        if ids.is_empty() || self.kind != TableKind::Node {
-            return;
-        }
-        let snapshot = self.paging.pinned.clone();
-        for group in groups {
-            let key = builder::relationship_key(&group);
-            // Rows whose relationship was read at this commit, or is being read, need no read.
-            let ids: Vec<String> = ids
-                .iter()
-                .filter(|id| {
-                    !self.relations.contains(id, &key)
-                        && !self.relations_asked.contains(&((*id).clone(), key.clone()))
-                })
-                .cloned()
-                .collect();
-            if ids.is_empty() {
-                continue;
-            }
-            self.relations_asked
-                .extend(ids.iter().map(|id| (id.clone(), key.clone())));
-            let Ok(degrees) = builder::page_degrees(&schema, &self.type_name, &group, &ids) else {
-                continue;
-            };
-            let degrees = self.read_shown(&degrees, snapshot.clone(), cx);
-            // The neighbours go out with the degrees, not after them: every neighbour of the
-            // rows, by row then neighbour, up to the budget. Most pages' rows are all in it.
-            // The degrees, in first, show the counts; the rows the answer holds whole show
-            // their chips as it lands; the rows it cut short (a hub, or rows after one that
-            // spent the budget) are read again, sized by their counts, so a hub never leaves
-            // the rows after it bare.
-            let first = builder::page_neighbours(
-                &schema,
-                &self.type_name,
-                &group,
-                &ids,
-                RELATION_SAMPLE_BUDGET as u32,
-            )
-            .ok()
-            .map(|query| self.read_shown(&query, snapshot.clone(), cx));
-            let ids = ids.clone();
-            let schema = schema.clone();
-            let type_name = self.type_name.clone();
-            let snapshot = snapshot.clone();
-            self.next_relation_task += 1;
-            let task_id = self.next_relation_task;
-            let task = cx.spawn(async move |this, cx| {
-                // How many neighbours each row has. An answer whose rows cannot be read fails
-                // the column's counts, as a failed read does, rather than counting such a row as
-                // having none.
-                let counts: Result<HashMap<String, i64>, String> = match degrees.await {
-                    Ok(output) => graph_store::page_counts(&output.rows)
-                        .map(|counts| {
-                            counts
-                                .into_iter()
-                                .map(|(id, n)| (id, i64::try_from(n).unwrap_or(i64::MAX)))
-                                .collect()
-                        })
-                        .ok_or_else(|| "The neighbour counts could not be read".to_owned()),
-                    Err(error) => Err(error.to_string()),
-                };
-                let shown = this.update(cx, |this, cx| {
-                    for id in &ids {
-                        let count = match &counts {
-                            Ok(counts) => Ok(counts.get(id).copied().unwrap_or(0)),
-                            Err(error) => Err(error.clone()),
-                        };
-                        let relation = Relation {
-                            count,
-                            neighbours: Vec::new(),
-                            whole: false,
-                        };
-                        this.relations.insert(id.clone(), key.clone(), relation);
-                    }
-                    if counts.is_err() {
-                        this.relation_tasks.remove(&task_id);
-                    }
-                    cx.notify();
-                });
-                let (Ok(counts), Ok(())) = (counts, shown) else {
-                    return;
-                };
-                // The rows that show chips: each whole list in page order while the budget
-                // lasts, none of more than a hub's.
-                let (sampled, _) = relation_sample(&ids, &counts);
-                let output = match first {
-                    Some(read) if !sampled.is_empty() => read.await.ok(),
-                    _ => None,
-                };
-                // Neither read nor wanted: the counts show alone, as a failed read leaves them.
-                let Some(output) = output else {
-                    this.update(cx, |this, _| this.relation_tasks.remove(&task_id))
-                        .ok();
-                    return;
-                };
-                let (whole, rest) = NeighbourLists::read(&output.rows).split(sampled, &counts);
-                let shown = this.update(cx, |this, cx| {
-                    this.show_neighbours(&schema, &key, whole, cx);
-                    if rest.is_empty() {
-                        this.relation_tasks.remove(&task_id);
-                    }
-                    cx.notify();
-                });
-                if rest.is_empty() || shown.is_err() {
-                    return;
-                }
-                let (rest, total) = relation_sample(&rest, &counts);
-                let read =
-                    builder::page_neighbours(&schema, &type_name, &group, &rest, total as u32)
-                        .ok()
-                        .and_then(|query| {
-                            this.update(cx, |this, cx| {
-                                this.read_shown(&query, snapshot.clone(), cx)
-                            })
-                            .ok()
-                        });
-                let output = match read {
-                    Some(read) => read.await.ok(),
-                    None => None,
-                };
-                this.update(cx, |this, cx| {
-                    this.relation_tasks.remove(&task_id);
-                    // A row this read does not hold whole either shows its count alone.
-                    if let Some(output) = output {
-                        let (whole, _) = NeighbourLists::read(&output.rows).split(rest, &counts);
-                        this.show_neighbours(&schema, &key, whole, cx);
-                        cx.notify();
-                    }
-                })
-                .ok();
-            });
-            self.relation_tasks.insert(task_id, task);
-        }
-    }
-
-    /// Shows the chips of rows whose whole lists of neighbours through relationship `key` were
-    /// read under `read_under`; their counts show already. When the schema names their type
-    /// otherwise since (spec 002, "Node names"), their names are read again under it.
-    fn show_neighbours(
-        &mut self,
-        read_under: &Arc<SchemaModel>,
-        key: &str,
-        whole: Vec<(String, NeighbourList)>,
-        cx: &mut Context<Self>,
-    ) {
-        let rows: Vec<String> = whole.iter().map(|(id, _)| id.clone()).collect();
-        for (id, neighbours) in whole {
-            if let Some(relation) = self.relations.get_mut(&id, key) {
-                relation.neighbours = neighbours;
-                relation.whole = true;
-            }
-        }
-        if let Some(now) = self.schema.clone()
-            && !Arc::ptr_eq(&now, read_under)
-            && now.source == read_under.source
-        {
-            let renamed = now.renamed_since(read_under);
-            self.rename_relations(&renamed, Some((key, &rows)), cx);
-        }
-    }
-
     /// The node type at the other end of relationship column `key`.
     fn relation_type<'a>(&self, schema: &'a SchemaModel, key: &str) -> Option<&'a str> {
         let (direction, edge) = builder::parse_relationship_key(key)?;
@@ -5158,7 +4869,7 @@ impl TypeTable {
         };
         let mut ends: Vec<(String, String)> = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
-        for (row, cells) in &self.relations.0 {
+        for (row, cells) in &self.relations.cells.0 {
             for (key, relation) in cells {
                 if only.is_some_and(|(column, rows)| column != key || !rows.contains(row)) {
                     continue;
@@ -5183,15 +4894,14 @@ impl TypeTable {
             let read = self.session.update(cx, |session, cx| {
                 session.node_names(chunk.to_vec(), snapshot.clone(), cx)
             });
-            self.next_relation_task += 1;
-            let task_id = self.next_relation_task;
+            let task_id = self.relations.next_task();
             // The schema the names are read under: a read that lands after another choice names
             // nothing of a type named otherwise since.
             let read_under = schema.clone();
             let task = cx.spawn(async move |this, cx| {
                 let (names, answered) = read.await;
                 this.update(cx, |this, cx| {
-                    this.relation_tasks.remove(&task_id);
+                    this.relations.tasks.remove(&task_id);
                     let Some(schema) = this.schema.clone() else {
                         return;
                     };
@@ -5201,7 +4911,7 @@ impl TypeTable {
                             .and_then(|node| node.label_property())
                             .map(str::to_owned)
                     };
-                    let mut cells = std::mem::take(&mut this.relations.0);
+                    let mut cells = std::mem::take(&mut this.relations.cells.0);
                     for row in cells.values_mut() {
                         for (key, relation) in row.iter_mut() {
                             let Some(other) = this.relation_type(&schema, key) else {
@@ -5225,12 +4935,12 @@ impl TypeTable {
                             }
                         }
                     }
-                    this.relations.0 = cells;
+                    this.relations.cells.0 = cells;
                     cx.notify();
                 })
                 .ok();
             });
-            self.relation_tasks.insert(task_id, task);
+            self.relations.tasks.insert(task_id, task);
         }
     }
 
@@ -5477,11 +5187,11 @@ impl TypeTable {
         let Ok(query) = self.page_query(&PageStart::First, size, None) else {
             return;
         };
-        let read = self.read_shown(&query, Some(head), cx);
+        let read = self.read_shown(&query, Some(head.clone()), cx);
         let diff = (self.branch != TARGET).then(|| {
             let (session, branch) = (self.session.clone(), self.branch.clone());
             let (kind, type_name) = (self.entity_kind(), self.type_name.clone());
-            (session, branch, kind, type_name)
+            (session, branch, kind, type_name, head)
         });
         let (sent, pin, branch) = (
             self.own_writes,
@@ -5491,8 +5201,8 @@ impl TypeTable {
         self.live_task = Some(cx.spawn(async move |this, cx| {
             let page = read.await;
             let diff = match diff {
-                Some((session, branch, kind, type_name)) => {
-                    let folded = read_branch_diff(&session, &branch, cx).await;
+                Some((session, branch, kind, type_name, head)) => {
+                    let folded = read_branch_diff(&session, &branch, Some(head), cx).await;
                     let diff = cx
                         .background_executor()
                         .spawn(async move {
@@ -5934,8 +5644,6 @@ impl TypeTable {
         // A deleted node took its relationships with it: the rows still shown read their
         // relationship chips again at the new commit, rather than listing it.
         self.relations.clear();
-        self.relation_tasks.clear();
-        self.relations_asked.clear();
         self.relation_lines = None;
         self.load_shown_relations(cx);
         self.recount(behind, -rows, -matching, cx);
@@ -6842,7 +6550,7 @@ impl TypeTable {
     }
 
     fn confirm_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.words_editor.focus_handle(cx).is_focused(window) {
+        if self.words_field_focused(window, cx) {
             self.run_words(window, cx);
             return;
         }
@@ -7994,12 +7702,7 @@ impl TypeTable {
     fn on_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         // Esc leaves the sentence field and clears what it said; a call under way is dropped,
         // and the filters it made stay as pills.
-        if self.words_editor.focus_handle(cx).is_focused(window)
-            || !matches!(self.words, WordsState::Typing(None))
-        {
-            self.words = WordsState::Typing(None);
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
+        if self.leave_words(window, cx) {
             return;
         }
         // Esc closes the fill; a fill under way stops, and the drafts it made stay.
@@ -8029,7 +7732,7 @@ impl TypeTable {
 
     /// Tab: save the open edit, if any, and move to the next cell in the row.
     fn tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bar().draft.is_some() && self.bar().editor.focus_handle(cx).is_focused(window) {
+        if self.filter_draft_takes_keys(window, cx) {
             return;
         }
         if self.editing.is_some() {
@@ -8165,21 +7868,9 @@ impl TypeTable {
         });
         let summary = match &nodes {
             Some(nodes) => studio_ui::plural(nodes.len(), "selected row", "selected rows"),
-            None => self
-                .filters
-                .iter()
-                .map(|filter| {
-                    let (property, op, value) = filter_parts(filter);
-                    value.unwrap_or_else(|| format!("{property} {op}"))
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
+            None => crate::model::filters_summary(&self.filters),
         };
-        let title = if summary.is_empty() {
-            self.type_name.clone()
-        } else {
-            format!("{}, {summary}", self.type_name)
-        };
+        let title = crate::model::set_title(&self.type_name, &summary);
         let total = match &self.count {
             Loadable::Loaded(count) if !picked => Some((*count).max(0) as u64),
             _ => None,
@@ -8198,29 +7889,16 @@ impl TypeTable {
         })
     }
 
-    /// The Blob property a gallery of this table's rows shows first (spec 035): the one under
-    /// the cursor, else the type's first; `None` for a type with no file, or an edge type.
-    fn gallery_property(&self) -> Option<String> {
+    /// What Cards opens from this table (spec 048): the selected rows, listed, or the rows
+    /// under the filters and in the table's order, at the commit the table read, the cursor's
+    /// row under the cursor. The filters go as the table keeps them, a date preset still a
+    /// preset: the tab resolves it at each read of its own, so "today" is the day it reads.
+    /// What a card shows is the type's format, not the table's to say: the file under the
+    /// cursor is no longer handed over as the cover.
+    fn cards_action(&self) -> Option<Box<dyn gpui::Action>> {
         if self.kind != TableKind::Node {
             return None;
         }
-        let is_file = |column: &ColumnSpec| {
-            column
-                .property()
-                .filter(|property| property.kind == ScalarKind::Blob)
-                .map(|property| property.name.clone())
-        };
-        self.cursor
-            .and_then(|cursor| self.columns.get(cursor.col))
-            .and_then(is_file)
-            .or_else(|| self.all_columns.iter().find_map(is_file))
-    }
-
-    /// What Gallery opens from this table (spec 035): the selected rows, listed, or the rows
-    /// under the filters and in the table's order, at the commit the table read, the cursor's
-    /// row under the cursor.
-    fn gallery_action(&self) -> Option<Box<dyn gpui::Action>> {
-        let property = self.gallery_property()?;
         let ids = (!self.selection.is_empty()).then(|| {
             self.rows
                 .iter()
@@ -8228,34 +7906,23 @@ impl TypeTable {
                 .map(|row| row.id.clone())
                 .collect::<Vec<_>>()
         });
-        let filters = self.resolved_filters();
+        let filters = &self.filters;
         let summary = match &ids {
             Some(ids) => studio_ui::plural(ids.len(), "selected row", "selected rows"),
-            None => filters
-                .iter()
-                .map(|filter| {
-                    let (property, op, value) = filter_parts(filter);
-                    value.unwrap_or_else(|| format!("{property} {op}"))
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
+            None => crate::model::filters_summary(filters),
         };
-        let title = if summary.is_empty() {
-            self.type_name.clone()
-        } else {
-            format!("{}, {summary}", self.type_name)
-        };
-        Some(Box::new(studio_actions::graph::ShowSetInGallery {
+        let title = crate::model::set_title(&self.type_name, &summary);
+        Some(Box::new(studio_actions::graph::ShowSetInCards {
             title,
             type_name: self.type_name.clone(),
             filters: (ids.is_none() && !filters.is_empty())
-                .then(|| serde_json::to_value(&filters).ok())
+                .then(|| serde_json::to_value(filters).ok())
                 .flatten(),
             sort: self.sort.as_ref().filter(|_| ids.is_none()).map(|sort| {
                 serde_json::json!({"property": sort.property, "descending": sort.descending})
             }),
             ids,
-            property: Some(property),
+            cover: None,
             at_commit: self.at_commit.clone(),
             snapshot: self.paging.pinned.clone().filter(|_| self.at_commit.is_none()),
             select: self.cursor_row().map(|row| row.id.clone()),
@@ -8446,348 +8113,6 @@ impl TypeTable {
 
     // ---- filter in words (spec 019) ----
 
-    fn open_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.words_editor.focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    /// What a sentence may order, group and show the rows by: the properties that can order
-    /// the table, what the Group menu offers, and the columns.
-    fn view_choices(&self) -> words::ViewChoices {
-        words::ViewChoices {
-            sorts: self
-                .all_columns
-                .iter()
-                .filter_map(ColumnSpec::property)
-                .filter(|property| Sort::allowed(property))
-                .map(|property| property.name.clone())
-                .collect(),
-            groups: self
-                .group_choices()
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect(),
-            columns: self
-                .all_columns
-                .iter()
-                .map(|column| column.key.clone())
-                .collect(),
-        }
-    }
-
-    /// Takes a sentence's order, grouping and columns ([`words::view`], checked against
-    /// [`Self::view_choices`]): each it sets replaces the table's, the columns as a saved view's
-    /// do, those named shown in the order named and the rest hidden. The caller reads the table
-    /// again.
-    fn apply_words_view(&mut self, view: words::View, cx: &mut Context<Self>) {
-        // Judged again as it lands: the schema can change while the model answers, and an
-        // order or a grouping by a property it no longer has would fail the read.
-        if let Some(sort) = view.sort.filter(|sort| self.can_sort_by(sort)) {
-            self.sort = Some(sort);
-        }
-        if let Some(key) = view.group_by.filter(|key| self.can_group_by(key))
-            && self.grouping.as_ref().map(|grouping| &grouping.property) != Some(&key)
-        {
-            self.grouping = Some(Grouping::new(key));
-        }
-        if let Some(shown) = view.columns {
-            // The pinned column always shows, first, as when a column is hidden by hand.
-            let pinned = self.all_columns.first().map(|column| column.key.clone());
-            let hidden = self
-                .all_columns
-                .iter()
-                .map(|column| column.key.clone())
-                .filter(|key| !shown.contains(key) && Some(key) != pinned.as_ref())
-                .collect();
-            let order = shown
-                .into_iter()
-                .filter(|key| Some(key) != pinned.as_ref())
-                .collect();
-            let widths = std::mem::take(&mut self.layout.widths);
-            self.layout = ColumnLayout::new(hidden, order);
-            self.layout.widths = widths;
-            self.show_columns(cx);
-        }
-    }
-
-    /// The keys the filter menu offers, with their operators and properties, for the model.
-    fn words_choices(&self) -> Vec<words::Choice> {
-        self.filter_choices()
-            .iter()
-            .cloned()
-            .map(|(key, label, _)| words::Choice {
-                ops: self.ops_for(&key),
-                property: self.property_for_key(&key),
-                other_type: self.related_type(&key),
-                traversal: builder::relationship_traversal(&key, builder::NODE_VAR, "$r"),
-                key,
-                label,
-            })
-            .collect()
-    }
-
-    /// ↵ in the sentence field: the sentence goes to the model, once the task is allowed.
-    fn run_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sentence = self.words_editor.read(cx).text(cx).trim().to_owned();
-        if sentence.is_empty() || matches!(self.words, WordsState::Running { .. }) {
-            return;
-        }
-        let Some(models) = Models::try_global(cx) else {
-            self.words = WordsState::Failed(ModelError::NoKey.to_string());
-            cx.notify();
-            return;
-        };
-        self.start_words(models, sentence, window, cx);
-    }
-
-    fn start_words(
-        &mut self,
-        models: Entity<Models>,
-        sentence: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let choices = self.words_choices();
-        let offered = self.view_choices();
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        // A node table's sentence may test one related record several ways, a relationship's
-        // own properties and further hops, as groups (spec 025).
-        let schema = self.schema.clone().filter(|_| self.kind == TableKind::Node);
-        let type_name = self.type_name.clone();
-        let reach = schema.as_deref().map(|schema| words::Reach {
-            schema,
-            type_name: &type_name,
-        });
-        let request = ModelRequest {
-            task: &words::TASK,
-            instructions: words::INSTRUCTIONS,
-            input: words::input_with(
-                &self.type_name,
-                &choices,
-                &offered,
-                &today,
-                &sentence,
-                reach,
-            ),
-            schema: words::schema_with(&choices, &offered, reach),
-        };
-        let call = models.read(cx).call::<words::Answer>(request, cx);
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let answer = match call.await {
-                Ok(answer) => answer,
-                Err(error) => {
-                    this.update(cx, |this, cx| {
-                        this.words = WordsState::Failed(error.to_string());
-                        cx.notify();
-                    })
-                    .ok();
-                    return;
-                }
-            };
-            let (view, mut refused) = words::view(&answer.value, &offered);
-            let reach = schema.as_deref().map(|schema| words::Reach {
-                schema,
-                type_name: &type_name,
-            });
-            let (mut filters, filters_refused) = words::filters_with(answer.value, &choices, reach);
-            refused.extend(filters_refused);
-            // A `related_to` names a record; the name becomes its id through the node search
-            // the filter's own value field uses, only when one node is named (spec 031): the
-            // only match, or the only one the name is exactly. When several are, the person
-            // picks among them in the filter's value field; when none, the sentence says so.
-            let mut labels: Vec<(String, String)> = Vec::new();
-            let mut to_pick: Option<(String, String, String, Vec<suggest::Suggestion>)> = None;
-            for filter in &mut filters {
-                if filter.op != FilterOp::RelatedTo {
-                    continue;
-                }
-                let Some(name) = filter.value.as_str().map(str::to_owned) else {
-                    continue;
-                };
-                let other = choices
-                    .iter()
-                    .find(|choice| choice.key == filter.property)
-                    .and_then(|choice| choice.other_type.clone());
-                let search = this
-                    .read_with(cx, |this, cx| {
-                        let other = other.as_deref()?;
-                        Some(suggest::search_nodes(
-                            &this.session,
-                            other,
-                            &name,
-                            this.paging.pinned.clone(),
-                            cx,
-                        ))
-                    })
-                    .ok()
-                    .flatten();
-                let other = other.unwrap_or_default();
-                let named = match search {
-                    Some(search) => search.await.map(|hits| suggest::named(&hits)),
-                    None => Ok(suggest::Named::None),
-                };
-                filter.value = Value::Null;
-                match named {
-                    Ok(suggest::Named::One(node)) => {
-                        if let Some(label) = node.label {
-                            labels.push((node.value.clone(), label));
-                        }
-                        filter.value = Value::String(node.value);
-                    }
-                    Ok(suggest::Named::None) => {
-                        refused.push(format!("no {other} matching \"{name}\""));
-                    }
-                    Ok(suggest::Named::Several(offers)) if to_pick.is_none() => {
-                        to_pick = Some((filter.property.clone(), name.clone(), other, offers));
-                    }
-                    Ok(suggest::Named::Several(offers)) => {
-                        refused.push(suggest::pick_note(false, &other, &name, &offers));
-                    }
-                    Err(error) => {
-                        refused.push(format!("{other} could not be searched ({error})"));
-                    }
-                }
-            }
-            filters.retain(|filter| filter.op != FilterOp::RelatedTo || !filter.value.is_null());
-            // A condition the model wrote is judged as a typed one is: by the compiler, before
-            // any read; one it refuses is dropped and the diagnostic named.
-            let mut judged = Vec::with_capacity(filters.len());
-            for filter in filters {
-                if filter.op == FilterOp::Expr {
-                    let text = filter.value.as_str().unwrap_or_default().to_owned();
-                    match this
-                        .read_with(cx, |this, _| this.check_condition(&text))
-                        .unwrap_or_else(|_| Err("The table was closed.".to_owned()))
-                    {
-                        Ok(()) => judged.push(filter),
-                        Err(why) => refused.push(format!("condition: {why}")),
-                    }
-                } else {
-                    judged.push(filter);
-                }
-            }
-            let filters = judged;
-            this.update_in(cx, |this, window, cx| {
-                this.bar_mut().node_labels.extend(labels);
-                // The last sentence's filters go; ones added by hand stay.
-                let made = std::mem::take(&mut this.words_made);
-                this.filters.retain(|filter| !made.contains(filter));
-                this.words_made = filters.clone();
-                this.filters.extend(filters);
-                // What the sentence says of the order, the grouping and the columns replaces
-                // the table's; what it does not say stays as it is.
-                this.apply_words_view(view, cx);
-                let mut note =
-                    (!refused.is_empty()).then(|| format!("Could not use: {}", refused.join("; ")));
-                if let Some((key, name, other, offers)) = to_pick {
-                    // The note says what the person sees: the choices in the filter when it
-                    // opened, else the choices themselves and what to do instead.
-                    let opened = this.ask_to_pick(key, name.clone(), offers.clone(), window, cx);
-                    let ask = suggest::pick_note(opened, &other, &name, &offers);
-                    note = Some(match note {
-                        Some(note) => format!("{ask} {note}"),
-                        None => ask,
-                    });
-                }
-                this.words = WordsState::Typing(note);
-                this.reload(true, cx);
-                cx.notify();
-            })
-            .ok();
-        });
-        self.words = WordsState::Running { _call: task };
-        cx.notify();
-    }
-
-    /// A sentence's "related to" named several nodes (spec 031): its filter opens as a draft,
-    /// the name in its value field and the nodes it names offered, best first, for the person
-    /// to pick one. Nothing is filtered by it until they do. Whether the draft opened: a key
-    /// the filter bar cannot test "related to" on (one reached through a relationship's
-    /// group) opens none, and the caller says so.
-    fn ask_to_pick(
-        &mut self,
-        key: String,
-        name: String,
-        offers: Vec<suggest::Suggestion>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.ops_for(&key).contains(&FilterOp::RelatedTo) {
-            return false;
-        }
-        self.set_draft_property(key.clone(), window, cx);
-        if self
-            .bar()
-            .draft
-            .as_ref()
-            .is_none_or(|draft| draft.property != key)
-        {
-            return false;
-        }
-        self.bar().editor.update(cx, |editor, cx| {
-            editor.set_text(name.clone(), window, cx);
-            editor.set_placeholder_text(filter_placeholder(FilterOp::RelatedTo), window, cx);
-        });
-        if let Some(draft) = &mut self.bar_mut().draft {
-            draft.op = FilterOp::RelatedTo;
-            draft.offers.set(offers, true);
-            draft.answers = Some(name);
-        }
-        self.redraw_offers(cx);
-        cx.notify();
-        true
-    }
-
-    /// A key was stored or removed, or the keychain answered: the sentence field says whether
-    /// it can be used, and the table draws again only when that changed.
-    fn key_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let needs_key = Models::needs_key(cx);
-        if needs_key == self.needs_key {
-            return;
-        }
-        self.needs_key = needs_key;
-        self.words_editor.update(cx, |editor, cx| {
-            editor.set_placeholder_text(words_placeholder(needs_key), window, cx)
-        });
-        cx.notify();
-    }
-
-    /// What the sentence field's tooltip says: why the last call failed, else that the field
-    /// needs a key while none is stored, else what a sentence sends and to which model.
-    fn words_about(&self, cx: &App) -> String {
-        match &self.words {
-            WordsState::Failed(why) => why.clone(),
-            _ if self.needs_key => models::needs_key_tip("Filter in words"),
-            _ => format!(
-                "Filter in words (↵): {} go to {}",
-                words::TASK.sends,
-                Models::model_for(words::TASK.tier, cx)
-            ),
-        }
-    }
-
-    /// The toolbar's sentence field (spec 019): a search field with the model's mark, its
-    /// spinner while the call is out, and the field's red line when the call failed; the
-    /// answer's filters are the bar's pills. ↵ asks, Esc leaves. Without a key it says so,
-    /// empty, and in its tooltip, before a sentence is typed.
-    fn render_words_field(&self, cx: &mut Context<Self>) -> AnyElement {
-        let running = matches!(self.words, WordsState::Running { .. });
-        let failed = matches!(self.words, WordsState::Failed(_));
-        let about = self.words_about(cx);
-        studio_ui::ds::pill_field("filter-words", failed, cx)
-            .key_context("FilterWords")
-            // As wide as a search field where there is room, and the first to give way where
-            // there is not, so the controls after it are not cut off.
-            .w(px(studio_ui::ds::size::FIELD_WIDE))
-            .min_w(px(WORDS_FIELD_MIN))
-            .flex_shrink(1.)
-            .tip(studio_ui::ds::tooltip(about))
-            .child(studio_ui::ds::icon::meta(IconName::ZedAssistant))
-            .child(studio_ui::ds::field_input(self.words_editor.clone()))
-            .when(running, |field| field.child(studio_ui::ds::spinner()))
-            .into_any_element()
-    }
-
     fn filter_by_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cursor) = self.cursor else {
             return;
@@ -8836,20 +8161,15 @@ impl TypeTable {
 
     /// Whether the toolbar leaves its chips' labels out: in a tab too narrow for them all, as
     /// beside the inspector in a window of the default size. The sentence field gives way
-    /// first, down to [`WORDS_FIELD_MIN`]; then the chips are their icons, what each is set to
+    /// first, down to [`crate::words_field::WORDS_FIELD_MIN`]; then the chips are their icons, what each is set to
     /// still showing, and their tooltips name them.
     fn compact_toolbar(&self) -> bool {
-        let width = self.toolbar_width.get();
-        width > 0. && width < COMPACT_TOOLBAR_BELOW
+        crate::filter_bar::compact_toolbar(self.toolbar_width.get(), COMPACT_TOOLBAR_BELOW)
     }
 
     /// A toolbar chip's tooltip: what the chip does, after its name while its label is left out.
     fn chip_tip(&self, name: &str, about: &str) -> String {
-        if self.compact_toolbar() {
-            format!("{name} · {about}")
-        } else {
-            about.to_owned()
-        }
+        crate::filter_bar::chip_tip(self.compact_toolbar(), name, about)
     }
 
     /// Reads the toolbar's width as it is laid out; a new one draws the table again once this
@@ -9046,8 +8366,7 @@ impl TypeTable {
     }
 
     fn render_body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        self.frame_now = chrono::Local::now();
-        self.frame_minute = self.frame_now.timestamp().div_euclid(60);
+        self.clock = crate::model::FrameClock::now();
         self.edit_slot.clear();
         if self.missing {
             return studio_ui::ds::empty_state(
@@ -10338,30 +9657,11 @@ impl TypeTable {
                 .color(Color::Disabled.color(cx))
                 .into_any_element();
         }
-        let labels: Vec<&str> = relation
-            .neighbours
-            .iter()
-            .take(RELATION_CHIPS_SHOWN)
-            .map(|(id, label)| label.as_deref().unwrap_or(id))
-            .collect();
-        let fit = chips_that_fit(&labels, count, available);
-        let more = count - fit as i64;
-        // The count stays in view; the tags give way, whole. One element lays out and paints
-        // them all: as boxes, each tag was two layout nodes and the cell three more, in every
-        // relationship cell of every frame.
-        let cell = studio_ui::tags(
-            labels[..fit]
-                .iter()
-                .map(|label| SharedString::from(label.to_string())),
-            (more > 0).then(|| {
-                SharedString::from(if fit == 0 {
-                    studio_ui::group_count(count)
-                } else {
-                    format!("+{}", studio_ui::group_count(more))
-                })
-            }),
-            cx,
-        );
+        // The count stays in view; the tags give way, whole ([`Relation::chips`]). One element
+        // lays out and paints them all: as boxes, each tag was two layout nodes and the cell
+        // three more, in every relationship cell of every frame.
+        let (chips, more) = relation.chips(count, available);
+        let cell = studio_ui::tags(chips, more, cx);
         if self.frame_pointer != Some((ix, col)) {
             return cell.into_any_element();
         }
@@ -10780,7 +10080,7 @@ impl TypeTable {
             .borrow()
             .get(&row.id)
             .and_then(|cells| cells.get(&column.key))
-            .filter(|made| made.minute.is_none_or(|minute| minute == self.frame_minute))
+            .filter(|made| self.clock.keeps(made.minute))
         {
             return made.clone();
         }
@@ -10788,16 +10088,16 @@ impl TypeTable {
         let temporal = property.is_some_and(|property| {
             !property.list && matches!(property.kind, ScalarKind::Date | ScalarKind::DateTime)
         });
-        let made = match crate::model::relative_value(property, value, self.frame_now) {
+        let made = match crate::model::relative_value(property, value, self.clock.now) {
             Some((shown, exact)) => CellText {
                 shown: shown.into(),
                 exact: Some(exact.into()),
-                minute: Some(self.frame_minute),
+                minute: self.clock.stamp(true),
             },
             None => CellText {
                 shown: display_value(property, value).into(),
                 exact: None,
-                minute: temporal.then_some(self.frame_minute),
+                minute: self.clock.stamp(temporal),
             },
         };
         self.cell_text
@@ -11373,9 +10673,9 @@ impl Render for TypeTable {
         // Keys typed into a field are text, not the table's: the cell editor, the filter
         // value and the bulk value alike.
         let typing = self.editing.is_some()
-            || self.bar().editor.focus_handle(cx).is_focused(window)
+            || self.filter_draft_takes_keys(window, cx)
             || self.bulk_editor.focus_handle(cx).is_focused(window)
-            || self.words_editor.focus_handle(cx).is_focused(window)
+            || self.words_field_focused(window, cx)
             || self.fill_editor.focus_handle(cx).is_focused(window);
         let mut context = KeyContext::new_with_defaults(cx.platform_info().os);
         context.add("TypeTable");
@@ -11653,6 +10953,7 @@ mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
 
+    use crate::model::filter_parts;
     use crate::test_support::{PEOPLE, changed, session, session_followed};
 
     fn grid_renders(table: &Entity<TypeTable>, cx: &mut VisualTestContext) -> usize {
@@ -11924,6 +11225,57 @@ mod tests {
         });
     }
 
+    /// Codex review of #168, as it applies to the table: the branch's marks are read at the
+    /// commit the rows were read at, not at the branch's head, which another writer moved.
+    #[gpui::test]
+    async fn branch_marks_are_read_at_the_tables_pin(cx: &mut TestAppContext) {
+        use serde_json::json;
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let rows = json!([
+            {"n": {"@id": "p1", "slug": "p1", "name": "Ada"}},
+            {"n": {"@id": "p2", "slug": "p2", "name": "Grace"}},
+        ]);
+        let person = json!({ "id": "Person", "name": "Person" });
+        let inserted = |id: &str| {
+            json!([{ "kind": "node", "type": person, "id": id, "op": "insert",
+                "before": null, "after": { "properties": { "slug": id, "name": id } } }])
+        };
+        let (session, route) =
+            crate::test_support::session_with_branch_diff(PEOPLE, rows, inserted("p1"), cx);
+        *route.tip.lock().unwrap() = Some("c2".into());
+        route
+            .changes_to
+            .lock()
+            .unwrap()
+            .push(("c2".into(), inserted("p2")));
+        cx.run_until_parked();
+        session.update(cx, |session, cx| session.set_branch("fix".into(), cx));
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session.clone(),
+                "Person".into(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.paging.pinned.as_deref(), Some("c1"));
+            assert_eq!(table.row_change("p1"), Some(NetChange::Added), "c1's mark");
+            assert_eq!(table.row_change("p2"), None, "not the head's");
+        });
+        let asked = route.diff_queries.lock().unwrap().clone();
+        assert!(
+            asked.iter().all(|query| query.contains("to=c1")),
+            "{asked:?}"
+        );
+    }
+
     /// On a branch, the rows the branch removed show first, struck through and not for
     /// picking or editing, and the rows it added or changed are marked, a changed row by its
     /// changed cells; on main nothing is read for it, and back on main the marks go.
@@ -12053,7 +11405,8 @@ mod tests {
     /// the head without reading again; one that wrote its type offers Refresh (spec 015).
     /// A table's Tree holds what it shows: the selected rows, or its rows under the filters. Its
     /// Canvas holds one node, the row under the cursor, and without one says why it cannot open
-    /// (spec 020).
+    /// (spec 020). Its Cards, last in the strip of every node table, a type with no file among
+    /// them, hold the same set as its Tree and say nothing of what a card shows (spec 048).
     #[gpui::test]
     async fn tree_holds_the_tables_rows_and_canvas_the_row_under_the_cursor(
         cx: &mut TestAppContext,
@@ -12079,10 +11432,32 @@ mod tests {
             let views = Item::views(table, cx);
             assert_eq!(
                 views.iter().map(|link| link.kind).collect::<Vec<_>>(),
-                [ViewKind::Table, ViewKind::Tree, ViewKind::Canvas]
+                [
+                    ViewKind::Table,
+                    ViewKind::Tree,
+                    ViewKind::Canvas,
+                    ViewKind::Cards
+                ],
+                "Person has no file: Cards all the same"
             );
             assert_eq!(views[1].disabled, None);
             assert_eq!(views[2].disabled, Some("Select a row to walk from it"));
+            assert_eq!(views[3].disabled, None);
+            assert_eq!(views[3].says.as_deref(), Some("Show these rows as cards"));
+            let cards = Item::view_action(table, ViewKind::Cards, cx).expect("its cards");
+            assert!(cards.partial_eq(&studio_actions::graph::ShowSetInCards {
+                title: "Person".into(),
+                type_name: "Person".into(),
+                filters: None,
+                sort: None,
+                ids: None,
+                cover: None,
+                at_commit: None,
+                snapshot: table.paging.pinned.clone(),
+                select: None,
+                preview: true,
+            }));
+            assert!(table.paging.pinned.is_some(), "the commit the table read");
             assert!(Item::view_action(table, ViewKind::Canvas, cx).is_none());
             let all = Item::view_action(table, ViewKind::Tree, cx).expect("the rows");
             let all = all
@@ -12117,6 +11492,20 @@ mod tests {
             assert_eq!(nodes.len(), 1);
             assert_eq!(nodes[0].id, "p1");
             assert_eq!(nodes[0].label.as_deref(), Some("Ada"));
+            // And the Cards': listed, the cursor's row under the cursor.
+            assert_eq!(
+                Item::views(table, cx)[3].says.as_deref(),
+                Some("Show the 1 selected row as cards")
+            );
+            let cards = Item::view_action(table, ViewKind::Cards, cx).expect("the picked");
+            let cards = cards
+                .as_any()
+                .downcast_ref::<studio_actions::graph::ShowSetInCards>()
+                .expect("a set");
+            assert_eq!(cards.title, "Person, 1 selected row");
+            assert_eq!(cards.ids, Some(vec!["p1".to_owned()]));
+            assert_eq!(cards.select.as_deref(), Some("p2"));
+            assert_eq!(cards.cover, None, "the format says what a card shows");
             let walk = Item::view_action(table, ViewKind::Canvas, cx).expect("a walk");
             assert!(walk.partial_eq(&studio_actions::graph::ShowNodeOnCanvas {
                 type_name: "Person".into(),
@@ -12396,7 +11785,8 @@ mod tests {
         let says = |cx: &mut VisualTestContext| {
             table.update(cx, |table, cx| {
                 let empty = table
-                    .words_editor
+                    .words
+                    .editor
                     .update(cx, |editor, cx| editor.placeholder_text(cx));
                 (empty.unwrap_or_default(), table.words_about(cx))
             })
@@ -15385,7 +14775,8 @@ mod tests {
         let read_for = |cx: &mut gpui::VisualTestContext| {
             table.read_with(cx, |table, _| {
                 let mut keys: Vec<String> = table
-                    .relations_asked
+                    .relations
+                    .asked
                     .iter()
                     .map(|(_, key)| key.clone())
                     .collect();
@@ -15424,10 +14815,11 @@ mod tests {
                 })
                 .collect();
             table.lines_drawn = 500..520;
-            table.relations_asked.clear();
+            table.relations.asked.clear();
             table.load_shown_relations(cx);
             let asked: HashSet<&str> = table
-                .relations_asked
+                .relations
+                .asked
                 .iter()
                 .map(|(id, _)| id.as_str())
                 .collect();
@@ -15948,7 +15340,7 @@ mod tests {
             let grace = table.relations.get("p2", &key).unwrap();
             assert_eq!(grace.neighbours.len(), 1);
             assert!(grace.whole);
-            assert!(table.relation_tasks.is_empty());
+            assert!(table.relations.tasks.is_empty());
         });
         assert_eq!(
             served.sent("studio_page_neighbours").len(),
@@ -16055,7 +15447,7 @@ mod tests {
             let grace = table.relations.get("p2", &key).unwrap();
             assert_eq!(grace.neighbours.len(), 3);
             assert!(grace.whole);
-            assert!(table.relation_tasks.is_empty());
+            assert!(table.relations.tasks.is_empty());
         });
     }
 
@@ -17891,6 +17283,26 @@ mod tests {
             )
         });
         cx.run_until_parked();
+        // Cards is handed the preset, not the days it means now (spec 048): the tab resolves
+        // it at each read of its own, as the table does.
+        table.read_with(cx, |table, _| {
+            assert!(
+                table.resolved_filters()[0].value.is_array(),
+                "the table reads under its days"
+            );
+            let cards = table.cards_action().expect("a node table opens Cards");
+            let cards = cards
+                .as_any()
+                .downcast_ref::<studio_actions::graph::ShowSetInCards>()
+                .expect("the Cards action");
+            assert_eq!(
+                cards.filters,
+                Some(serde_json::json!([
+                    { "property": "born", "op": "Today", "value": null }
+                ]))
+            );
+            assert_eq!(cards.title, "Person, born is today");
+        });
         type_in_name(&table, "Ada Lovelace", cx);
         table.update_in(cx, |table, window, cx| table.confirm_edit(window, cx));
         cx.run_until_parked();
@@ -18349,7 +17761,7 @@ mod tests {
                 cells.get("p1").and_then(|cells| cells.get("seen")).cloned()
             };
             let made_then = made(table).expect("made as the row drew");
-            assert_eq!(made_then.minute, Some(table.frame_minute));
+            assert_eq!(made_then.minute, Some(table.clock.minute));
             assert_eq!(made_then.shown.as_ref(), "2020-01-02");
             assert_eq!(
                 made_then.exact.as_deref(),
@@ -18371,10 +17783,10 @@ mod tests {
                 table.cell_text_of(&row, &column, &value).shown.as_ref(),
                 "kept"
             );
-            table.frame_minute += 1;
+            table.clock.minute += 1;
             let again = table.cell_text_of(&row, &column, &value);
             assert_eq!(again.shown.as_ref(), "2020-01-02");
-            assert_eq!(again.minute, Some(table.frame_minute));
+            assert_eq!(again.minute, Some(table.clock.minute));
             cx.notify();
         });
     }
@@ -18778,8 +18190,8 @@ mod tests {
             table.blobs.clear();
             table.blob_tasks.clear();
             table.relations.clear();
-            table.relation_tasks.clear();
-            table.relations_asked.clear();
+            table.relations.tasks.clear();
+            table.relations.asked.clear();
             table.relation_lines = None;
             table.blob_lines = None;
             cx.notify();
@@ -18797,12 +18209,13 @@ mod tests {
             let blob_reads: HashSet<String> = table.blobs.0.keys().cloned().collect();
             assert_eq!(blob_reads, shown, "Blob cells read");
             let related: HashSet<String> = table
-                .relations_asked
+                .relations
+                .asked
                 .iter()
                 .map(|(id, _)| id.clone())
                 .collect();
             assert_eq!(related, shown, "relationships read");
-            let asked = table.relations_asked.len();
+            let asked = table.relations.asked.len();
             assert_eq!(asked, shown.len() * table.relations_drawn.len());
         });
     }
@@ -19141,14 +18554,14 @@ mod tests {
             table.blobs.clear();
             table.blob_tasks.clear();
             table.relations.clear();
-            table.relation_tasks.clear();
-            table.relations_asked.clear();
+            table.relations.tasks.clear();
+            table.relations.asked.clear();
             table.lines_moved();
             cx.notify();
         });
         settle(cx);
         let read = |table: &TypeTable, id: &str| {
-            let related = table.relations_asked.iter().any(|(row, _)| row == id);
+            let related = table.relations.asked.iter().any(|(row, _)| row == id);
             (table.blobs.contains(id, "doc"), related)
         };
         let drawn = table.read_with(cx, |table, _| {
@@ -19380,5 +18793,237 @@ mod tests {
         assert_eq!(values.len(), sent, "each section read once");
         // More sections came into view than may read at once, and every one of them read.
         assert!(sent > SECTION_READS_OUT, "{sent}");
+    }
+
+    /// A Person table with a Date column, its keys bound as the keymaps bind them, the cursor
+    /// on the date of the first row.
+    fn born_table(cx: &mut TestAppContext) -> (Entity<TypeTable>, &mut VisualTestContext) {
+        const BORN: &str = "node Person {\n  slug: String @key\n  name: String\n  born: Date?\n}\n";
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("down", MoveDown, Some("TypeTable && !editing")),
+                gpui::KeyBinding::new("j", MoveDown, Some("TypeTable && !editing")),
+                gpui::KeyBinding::new("enter", EditCell, Some("TypeTable && !editing")),
+                gpui::KeyBinding::new("enter", ConfirmEdit, Some("TypeTable && editing")),
+                gpui::KeyBinding::new("escape", Cancel, Some("TypeTable")),
+                gpui::KeyBinding::new("cmd-f", AddFilter, Some("TypeTable")),
+                gpui::KeyBinding::new("tab", menu::SelectNext, Some("TypeTable")),
+            ]);
+        });
+        let session = session(BORN, cx);
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session,
+                "Person".into(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        table.update_in(cx, |table, window, cx| {
+            let col = table.column_index("born").expect("the date's column");
+            table.cursor = Some(Cursor { row: 0, col });
+            window.focus(&table.focus_handle, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (table, cx)
+    }
+
+    /// The draft ⌘F opens on a date: "born is today", a test that takes no value, so no value
+    /// field is drawn, and the table has the keyboard, not a field nobody can see.
+    fn open_a_draft_with_no_value_field(table: &Entity<TypeTable>, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("cmd-f");
+        cx.run_until_parked();
+        table.update_in(cx, |table, window, cx| {
+            let draft = table.bar().draft.as_ref().expect("⌘F opens a draft");
+            assert_eq!(
+                (draft.property.as_str(), draft.op),
+                ("born", FilterOp::Today)
+            );
+            assert!(
+                !table.bar().editor.focus_handle(cx).is_focused(window),
+                "a field that is not drawn has the keyboard"
+            );
+            assert!(table.focus_handle.is_focused(window), "the table has it");
+            assert!(table.filter_draft_takes_keys(window, cx));
+        });
+    }
+
+    /// A draft whose test takes no value takes ↵: opened on a date, it adds "is today". The
+    /// table's own keys wait meanwhile, as they do while a value field has the keyboard: ↓, J
+    /// and Tab move no cursor and ↵ edits no cell. Once it is added they are the table's again.
+    #[gpui::test]
+    async fn a_draft_with_no_value_field_takes_enter(cx: &mut TestAppContext) {
+        let (table, cx) = born_table(cx);
+        let cursor = table.read_with(cx, |table, _| table.cursor);
+        open_a_draft_with_no_value_field(&table, cx);
+        cx.simulate_keystrokes("down j tab");
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.cursor, cursor, "the table's keys wait");
+            assert!(table.bar().draft.is_some());
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        table.update_in(cx, |table, window, _| {
+            assert_eq!(
+                table.filters,
+                [Filter {
+                    property: "born".into(),
+                    op: FilterOp::Today,
+                    value: Value::Null,
+                }],
+                "↵ added it"
+            );
+            assert!(table.bar().draft.is_none());
+            assert!(table.editing.is_none(), "↵ opened no cell");
+            assert!(table.focus_handle.is_focused(window));
+        });
+        // The cursor went with the rows read again; the keys are the table's.
+        cx.simulate_keystrokes("down down");
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.cursor.map(|cursor| cursor.row), Some(1));
+        });
+    }
+
+    /// The same draft takes Esc: it closes, no filter is added, and the table's keys act.
+    #[gpui::test]
+    async fn a_draft_with_no_value_field_takes_esc(cx: &mut TestAppContext) {
+        let (table, cx) = born_table(cx);
+        open_a_draft_with_no_value_field(&table, cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        table.update_in(cx, |table, window, _| {
+            assert!(table.bar().draft.is_none(), "Esc closed it");
+            assert!(table.filters.is_empty());
+            assert!(table.focus_handle.is_focused(window));
+            assert_eq!(table.cursor.map(|cursor| cursor.row), Some(0));
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.cursor.map(|cursor| cursor.row), Some(1));
+        });
+    }
+
+    /// "Clear all" while a filter is being written closes the draft under its value field:
+    /// the table takes the keyboard back, and its keys act.
+    #[gpui::test]
+    async fn clear_all_with_a_draft_open_gives_the_table_its_keys(cx: &mut TestAppContext) {
+        let (table, cx) = born_table(cx);
+        table.update_in(cx, |table, window, cx| {
+            table.filters = vec![Filter {
+                property: "name".into(),
+                op: FilterOp::Contains,
+                value: serde_json::json!("a"),
+            }];
+            let col = table.column_index("name").expect("the name's column");
+            table.cursor = Some(Cursor { row: 0, col });
+            table.open_filter_draft(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("Ad");
+        table.update_in(cx, |table, window, cx| {
+            let draft = table.bar().draft.as_ref().expect("a draft is open");
+            assert!(draft.op.takes_value());
+            assert!(table.bar().editor.focus_handle(cx).is_focused(window));
+            assert!(table.filter_draft_takes_keys(window, cx));
+        });
+        // As the bar's "Clear all" and the toolbar chip's × call it.
+        table.update(cx, |table, cx| table.clear_filters(cx));
+        cx.run_until_parked();
+        table.update_in(cx, |table, window, cx| {
+            assert!(table.bar().draft.is_none() && table.filters.is_empty());
+            assert!(
+                !table.bar().editor.focus_handle(cx).is_focused(window),
+                "the field, no longer drawn, kept the keyboard"
+            );
+            assert!(table.focus_handle.is_focused(window), "the table has it");
+            assert!(!table.filter_draft_takes_keys(window, cx));
+            table.cursor = Some(Cursor { row: 0, col: 0 });
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.cursor.map(|cursor| cursor.row), Some(1));
+        });
+    }
+
+    /// The draft a sentence opens to pick among the nodes a name matches has the keyboard in
+    /// its value field, where the name is: ↵ takes the node offered first. The relationship's
+    /// own first test takes no value, and a draft of that has the table's keyboard, so the
+    /// keyboard is placed again once the test is "is related to".
+    #[gpui::test]
+    async fn a_pick_among_several_nodes_has_the_keyboard_in_its_field(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "enter",
+                ConfirmEdit,
+                Some("TypeTable && editing"),
+            )]);
+        });
+        let schema = "node Person {\n  slug: String @key\n  name: String\n}\n\
+            node Org {\n  slug: String @key\n  name: String\n}\n\
+            edge WorksAt: Person -> Org\n";
+        let session = session(schema, cx);
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session,
+                "Person".into(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let key = table.read_with(cx, |table, _| {
+            let schema = table.schema.clone().unwrap();
+            builder::relationship_key(&schema.relationships_of("Person")[0])
+        });
+        let offers = vec![
+            suggest::Suggestion {
+                value: "acme.com".into(),
+                label: Some("ACME Corp".into()),
+            },
+            suggest::Suggestion {
+                value: "acme-labs.ai".into(),
+                label: Some("Acme Labs".into()),
+            },
+        ];
+        table.update_in(cx, |table, window, cx| {
+            window.focus(&table.focus_handle, cx);
+            assert!(table.ask_to_pick(key.clone(), "Acme".into(), offers.clone(), window, cx));
+        });
+        cx.run_until_parked();
+        table.update_in(cx, |table, window, cx| {
+            assert!(
+                table.bar().editor.focus_handle(cx).is_focused(window),
+                "the value field has the keyboard"
+            );
+            assert!(table.filter_draft_takes_keys(window, cx));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(
+                table.filters,
+                [Filter {
+                    property: key.clone(),
+                    op: FilterOp::RelatedTo,
+                    value: serde_json::json!("acme.com"),
+                }],
+                "↵ took the node offered first"
+            );
+            assert!(table.bar().draft.is_none());
+        });
     }
 }

@@ -209,26 +209,44 @@
     }
   },
   {
-    "context": "Gallery",
+    "context": "Cards",
     "bindings": {
-      "left": "studio_gallery::MoveLeft",
-      "right": "studio_gallery::MoveRight",
-      "up": "studio_gallery::MoveUp",
-      "down": "studio_gallery::MoveDown",
-      "home": "studio_gallery::MoveToFirst",
-      "end": "studio_gallery::MoveToLast",
+      "escape": "studio_cards::Cancel",
+      "cmd-r": "studio_cards::Refresh",
+      "cmd-f": "studio_table::AddFilter",
+      "cmd-shift-f": "studio_table::FilterInWords",
+      "cmd-alt-backspace": "studio_table::ClearFilters"
+    }
+  },
+  {
+    "context": "Cards && editing",
+    "bindings": {
+      "enter": "studio_table::ConfirmEdit"
+    }
+  },
+  {
+    "context": "Cards && !editing",
+    "bindings": {
+      "left": "studio_cards::MoveLeft",
+      "right": "studio_cards::MoveRight",
+      "up": "studio_cards::MoveUp",
+      "down": "studio_cards::MoveDown",
+      "home": "studio_cards::MoveToFirst",
+      "end": "studio_cards::MoveToLast",
+      "enter": "studio_cards::OpenPage",
+      "cmd-enter": "studio_cards::OpenPage",
+      "alt-enter": "studio_cards::OpenCover",
+      "cmd-a": "studio_cards::PickAll",
+      "cmd-c": "studio_cards::CopyIds",
       "space": "studio::ToggleInspector",
-      "enter": "studio_gallery::OpenFile",
-      "cmd-enter": "studio_gallery::OpenRowPage",
-      "x": "studio_gallery::TogglePick",
-      "cmd-a": "studio_gallery::PickAll",
-      "escape": "studio_gallery::ClearPicks",
-      "cmd-c": "studio_gallery::CopyIds",
-      "f": "studio_gallery::ShowNextFile",
-      "w": "studio_gallery::ToggleRowsWithoutFile",
-      "=": "studio_gallery::LargerTiles",
-      "-": "studio_gallery::SmallerTiles",
-      "cmd-r": "studio_gallery::Refresh"
+      "g": "studio_cards::ShowOnCanvas",
+      "x": "studio_cards::TogglePick",
+      "f": "studio_cards::ShowNextCover",
+      "r": "studio_cards::Retry",
+      "s": "studio_cards::ToggleCoverShape",
+      "w": "studio_cards::ToggleCardsWithoutFile",
+      "=": "studio_cards::LargerCards",
+      "-": "studio_cards::SmallerCards"
     }
   },
   {

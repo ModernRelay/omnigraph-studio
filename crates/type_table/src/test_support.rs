@@ -477,22 +477,33 @@ pub(crate) fn session_with_blobs(
 
 /// A server with `schema`, each read answered with the rows `answer` gives for its request
 /// body, Blob cells it holds, and with `changes`, a branch's diff against main as
-/// [`session_with_branch_diff`] answers it: what a gallery reads (spec 035).
+/// [`session_with_branch_diff`] answers it: what a Cards tab reads (spec 048).
 pub(crate) fn session_with_files(
     schema: &str,
     answer: impl Fn(&Value) -> Value + Send + Sync + 'static,
     changes: Option<Value>,
     cx: &mut TestAppContext,
 ) -> (Entity<GraphSession>, Arc<Blobs>) {
+    let (session, blobs, _) = session_with_files_and_diff(schema, answer, changes, cx);
+    (session, blobs)
+}
+
+/// As [`session_with_files`], with the branch diff's route, to move its head or fail it.
+pub(crate) fn session_with_files_and_diff(
+    schema: &str,
+    answer: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    changes: Option<Value>,
+    cx: &mut TestAppContext,
+) -> (
+    Entity<GraphSession>,
+    Arc<Blobs>,
+    Option<Arc<BranchDiffRoute>>,
+) {
     let blobs = Arc::new(Blobs::default());
+    let diff = changes.map(|changes| Arc::new(BranchDiffRoute::new(changes)));
     let routes = Routes {
         blobs: blobs.clone(),
-        diff: changes.map(|changes| {
-            Arc::new(BranchDiffRoute {
-                changes,
-                reads: Mutex::new(Vec::new()),
-            })
-        }),
+        diff: diff.clone(),
         ..Routes::default()
     };
     let session = serve_blobs(
@@ -503,7 +514,7 @@ pub(crate) fn session_with_files(
         routes,
         cx,
     );
-    (session, blobs)
+    (session, blobs, diff)
 }
 
 /// What the access route answers for a credential that reads every branch and changes none.
@@ -864,6 +875,23 @@ struct Routes {
 pub(crate) struct BranchDiffRoute {
     changes: Value,
     pub(crate) reads: Mutex<Vec<String>>,
+    /// The branch's head the merge base names (`c1` while unset), and what `/diff` answers for
+    /// a diff to a commit, by the commit, where it differs from `changes`.
+    pub(crate) tip: Mutex<Option<String>>,
+    pub(crate) changes_to: Mutex<Vec<(String, Value)>>,
+    /// The query strings `/diff` was asked with, in order.
+    pub(crate) diff_queries: Mutex<Vec<String>>,
+    /// `/diff` answers 500 while set.
+    pub(crate) fails: std::sync::atomic::AtomicBool,
+}
+
+impl BranchDiffRoute {
+    fn new(changes: Value) -> Self {
+        Self {
+            changes,
+            ..Self::default()
+        }
+    }
 }
 
 /// As [`session_reading`], with the branch's diff against main answered by `changes`.
@@ -873,10 +901,7 @@ pub(crate) fn session_with_branch_diff(
     changes: Value,
     cx: &mut TestAppContext,
 ) -> (Entity<GraphSession>, Arc<BranchDiffRoute>) {
-    let route = Arc::new(BranchDiffRoute {
-        changes,
-        reads: Mutex::new(Vec::new()),
-    });
+    let route = Arc::new(BranchDiffRoute::new(changes));
     let routes = Routes {
         diff: Some(route.clone()),
         ..Routes::default()
@@ -1081,22 +1106,47 @@ fn serve_blobs(
                 .filter(|_| path.ends_with("/merge-base") || path.ends_with("/diff"))
             {
                 diff.reads.lock().unwrap().push(path.clone());
+                let tip = diff
+                    .tip
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "c1".to_owned());
                 if path.ends_with("/merge-base") {
                     let commit = |id: &str| json!({ "graph_commit_id": id, "graph_manifest_version": 1, "kind": "published", "created_at": 0 });
                     (
                         200,
                         json!({
                             "merge_base": commit("c0"),
-                            "source": "fix", "source_commit_id": "c1",
+                            "source": "fix", "source_commit_id": tip,
                             "target": "main", "target_commit_id": "c1",
                         }),
                     )
+                } else if diff.fails.load(std::sync::atomic::Ordering::SeqCst) {
+                    diff.diff_queries.lock().unwrap().push(query.clone());
+                    (
+                        500,
+                        json!({ "code": "internal", "message": "the diff failed" }),
+                    )
                 } else {
+                    diff.diff_queries.lock().unwrap().push(query.clone());
+                    let to = query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("to="))
+                        .unwrap_or("c1")
+                        .to_owned();
+                    let changes = diff
+                        .changes_to
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(at, _)| *at == to)
+                        .map_or_else(|| diff.changes.clone(), |(_, changes)| changes.clone());
                     (
                         200,
                         json!({
-                            "from_commit_id": "c0", "to_commit_id": "c1",
-                            "changes": diff.changes.clone(),
+                            "from_commit_id": "c0", "to_commit_id": to,
+                            "changes": changes,
                         }),
                     )
                 }

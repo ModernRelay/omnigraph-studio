@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Rows for the gallery stress graph (script/gallery-graph.pg), as JSONL on stdout.
+"""Rows for the Cards stress graph (script/cards-graph.pg), as JSONL on stdout.
 
-    script/gallery-graph.py --photo 10000 --sparse 1000 --lead 900 --docs 500 \\
+    script/cards-graph.py --photo 10000 --sparse 1000 --lead 900 --docs 500 \\
         --broken --extreme --big --multi 500 --chunk-dir chunks
 
 Each type is written only when asked for. Needs Pillow and NumPy (and pillow-heif for HEIC).

@@ -6,7 +6,7 @@
 //! holds it: the view keeps its filters and reads its rows again when they change, and all the
 //! bar does is the trait's provided methods, so every host has the same bar.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -52,7 +52,173 @@ pub(crate) struct FilterBar {
     choices: Rc<Vec<(String, String, IconName)>>,
     /// The Filter menu's entries over [`Self::choices`].
     menu: Rc<Vec<FilterMenuEntry>>,
+    /// The moment the host's date presets ("today", "this week") are resolved at: taken when
+    /// the host starts reading its set from the first page ([`FilterHost::resolve_presets_now`]),
+    /// so every page and the count of one reading ask for the same days, and a keyset reading
+    /// that crosses midnight neither skips rows nor counts others.
+    pub(crate) presets_at: chrono::DateTime<chrono::Local>,
+    /// The filters the last "Filter in words" answer made that still stand as it made them,
+    /// which the next answer replaces (spec 019). A multiset of the host's filters, kept so by
+    /// every change ([`FilterHost::filters_edited`]): a filter the person removes or edits is
+    /// no answer's from then on, and one they add is theirs even when it is equal to one an
+    /// answer made.
+    pub(crate) from_words: Vec<Filter>,
     _editor_events: Subscription,
+}
+
+/// Whether a toolbar `width` wide (0 until measured) leaves its chips' labels out: under
+/// `below`, where each host's toolbar with every label would not fit (the table's and a Cards
+/// tab's differ in what they hold). The sentence field gives way first; then the chips are their
+/// icons, what each is set to still showing, and their tooltips name them.
+pub(crate) fn compact_toolbar(width: f32, below: f32) -> bool {
+    width > 0. && width < below
+}
+
+/// A toolbar chip's tooltip: what the chip does, after its name while its label is left out.
+pub(crate) fn chip_tip(compact: bool, name: &str, about: &str) -> String {
+    if compact {
+        format!("{name} · {about}")
+    } else {
+        about.to_owned()
+    }
+}
+
+/// What a host's Sort chip says (spec 004, spec 048), beside the order it holds: its element
+/// ids' prefix, its menu's handle, whether its label is left out, why it is off when it is, what
+/// it does, and what its × says.
+pub(crate) struct SortChip {
+    pub(crate) prefix: &'static str,
+    pub(crate) handle: PopoverMenuHandle<ContextMenu>,
+    pub(crate) current: Option<gq_language::Sort>,
+    pub(crate) compact: bool,
+    pub(crate) off: Option<String>,
+    pub(crate) about: &'static str,
+    pub(crate) clear: &'static str,
+}
+
+/// A host's Sort chip: the properties its rows can be ordered by (`model::sort_choices`), then
+/// the direction, in `studio_ui::ds::sort_menu`; the chip says the order and its × takes it
+/// off. One chip for the table and a Cards tab, each passing its words and its setter.
+pub(crate) fn sort_chip<H: FilterHost>(
+    host: &H,
+    chip: SortChip,
+    set: fn(&mut H, Option<gq_language::Sort>, &mut Context<H>),
+    cx: &mut Context<H>,
+) -> impl IntoElement + use<H> {
+    let choices = crate::model::sort_choices(host.all_columns());
+    let SortChip {
+        prefix,
+        handle,
+        current,
+        compact,
+        off,
+        about,
+        clear,
+    } = chip;
+    let current_label = current
+        .as_ref()
+        .map(|sort| SharedString::from(crate::model::sort_label(&choices, sort)));
+    let sorted = current.is_some();
+    let entity = cx.entity().downgrade();
+    let open = handle.is_deployed();
+    let type_name = host.type_name().to_owned();
+    let menu = PopoverMenu::new(SharedString::from(format!("{prefix}sort-menu")))
+        .anchor(gpui::Anchor::TopRight)
+        .with_handle(handle)
+        .trigger(
+            studio_ui::ds::chip_button(
+                SharedString::from(format!("{prefix}sort")),
+                IconName::ChevronUpDown,
+                "Sort",
+                current_label,
+            )
+            .label_hidden(compact)
+            .disabled(choices.is_empty() || off.is_some())
+            .when(!open, |button| {
+                // Off, it says why rather than what it would do (constitution VI).
+                let about = match off {
+                    Some(off) => off,
+                    None if choices.is_empty() => {
+                        format!("{type_name} has no property its rows can be ordered by")
+                    }
+                    None => about.to_owned(),
+                };
+                button.tip(studio_ui::ds::tooltip(chip_tip(compact, "Sort", &about)))
+            }),
+        )
+        .menu(move |window, cx| {
+            let (entity, current, choices) = (entity.clone(), current.clone(), choices.clone());
+            let set: studio_ui::ds::SetSort = Rc::new(move |sort, cx| {
+                let sort = sort.map(|(property, descending)| gq_language::Sort {
+                    property,
+                    descending,
+                });
+                entity.update(cx, |host, cx| set(host, sort, cx)).ok();
+            });
+            let current = current
+                .as_ref()
+                .map(|sort| (sort.property.clone(), sort.descending));
+            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                studio_ui::ds::sort_menu(menu, &choices, current.clone(), set.clone())
+            }))
+        });
+    studio_ui::ds::control_chip(SharedString::from(format!("{prefix}sort-chip")), menu).when(
+        sorted,
+        |chip| {
+            chip.on_clear(
+                clear,
+                cx.listener(move |host, _, _, cx| set(host, None, cx)),
+            )
+        },
+    )
+}
+
+/// Keeps in `made` only the filters that still stand in `filters`, each as often as it stands
+/// there: what an answer made and the person since removed or changed is no answer's.
+pub(crate) fn keep_standing(made: &mut Vec<Filter>, filters: &[Filter]) {
+    let mut standing: Vec<&Filter> = filters.iter().collect();
+    made.retain(
+        |filter| match standing.iter().position(|left| *left == filter) {
+            Some(at) => {
+                standing.swap_remove(at);
+                true
+            }
+            None => false,
+        },
+    );
+}
+
+/// Takes one copy of each of `made` out of `filters`, the first that stands: an answer's
+/// filters go, and an equal one the person added after it stays.
+pub(crate) fn take_out_once(filters: &mut Vec<Filter>, made: &[Filter]) {
+    for filter in made {
+        if let Some(at) = filters.iter().position(|left| left == filter) {
+            filters.remove(at);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The time [`local_now`] gives in this test's thread, when a test sets one.
+    static CLOCK: std::cell::Cell<Option<chrono::DateTime<chrono::Local>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Now, in local time: what a date preset is resolved against. A test may set it
+/// ([`set_clock`]).
+pub(crate) fn local_now() -> chrono::DateTime<chrono::Local> {
+    #[cfg(test)]
+    if let Some(now) = CLOCK.with(std::cell::Cell::get) {
+        return now;
+    }
+    chrono::Local::now()
+}
+
+/// Sets the time [`local_now`] gives in this thread, or puts the clock back with `None`.
+#[cfg(test)]
+pub(crate) fn set_clock(now: Option<chrono::DateTime<chrono::Local>>) {
+    CLOCK.with(|clock| clock.set(now));
 }
 
 impl FilterBar {
@@ -89,6 +255,8 @@ impl FilterBar {
             node_labels: HashMap::new(),
             choices: Default::default(),
             menu: Default::default(),
+            presets_at: local_now(),
+            from_words: Vec::new(),
             _editor_events: editor_events,
         }
     }
@@ -393,6 +561,51 @@ pub(crate) fn filter_menu(
     entries
 }
 
+/// Whether the filter `f` of `type_name`'s rows stays under `schema`, whose columns for the type
+/// are named `names`: what it tests is still in the schema, be it its column, its relationship,
+/// or the neighbours' property it reaches through one. A condition stays whatever it names: the
+/// next read judges it against this schema, and says why it cannot run. A host drops the others
+/// when it takes a schema (the table's schema load, a Cards tab's read from the start).
+pub(crate) fn filter_stands(
+    schema: &SchemaModel,
+    type_name: &str,
+    names: &HashSet<&str>,
+    f: &Filter,
+) -> bool {
+    if f.op == FilterOp::Expr || f.property == builder::ID_FILTER {
+        return true;
+    }
+    // A group stays while it can still be built against this schema.
+    if f.op == FilterOp::Where {
+        return builder::node_page(
+            schema,
+            type_name,
+            std::slice::from_ref(f),
+            None,
+            &PageStart::First,
+            1,
+        )
+        .is_ok();
+    }
+    match builder::parse_group_key(&f.property) {
+        builder::GroupKey::Relationship(_, edge) => schema.edge(edge).is_some(),
+        builder::GroupKey::NeighbourProperty {
+            direction,
+            edge,
+            property,
+        } => schema.relationships_of(type_name).iter().any(|group| {
+            group.direction == direction
+                && group.edge == edge
+                && schema
+                    .node(&group.other_type)
+                    .is_some_and(|other| other.property(property).is_some())
+        }),
+        builder::GroupKey::Property(_) | builder::GroupKey::EndpointProperty { .. } => {
+            names.contains(f.property.as_str())
+        }
+    }
+}
+
 /// What the filter bar asks of the view that holds it. The view keeps its own filters and reads
 /// its rows again when they change ([`Self::filters_changed`]), and holds the bar's state
 /// ([`FilterBar`]); what the bar does is the provided methods, the same for every host.
@@ -423,8 +636,18 @@ pub(crate) trait FilterHost: Sized + 'static {
     /// Where the keyboard goes back to when the draft closes.
     fn host_focus(&self) -> FocusHandle;
 
-    /// The filters changed: the host reads its rows again.
+    /// The filters changed: the host reads its rows again. The bar calls it through
+    /// [`Self::filters_edited`].
     fn filters_changed(&mut self, cx: &mut Context<Self>);
+
+    /// The bar, or an answer in words, changed the filters: what an answer made that no longer
+    /// stands as it made it is no answer's from now on ([`FilterBar::from_words`]), and the host
+    /// reads again.
+    fn filters_edited(&mut self, cx: &mut Context<Self>) {
+        let filters = self.filters().to_vec();
+        keep_standing(&mut self.bar_mut().from_words, &filters);
+        self.filters_changed(cx);
+    }
 
     /// The property a new draft starts on, when the host has one in hand (a table's cursor
     /// is on its column); the first that can be filtered otherwise.
@@ -437,11 +660,26 @@ pub(crate) trait FilterHost: Sized + 'static {
         None
     }
 
+    /// What the host puts in the bar before the pills: what its rows are when they are not
+    /// the type's under filters (a Cards tab of rows selected in a table). The bar shows for it
+    /// alone.
+    fn bar_lead(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
     /// A draft was asked for and no column can be filtered: the host says so.
     fn nothing_to_filter(&self, _cx: &mut Context<Self>) {}
 
-    /// The filters with each date preset's days computed now, in local time: a preset holds no
-    /// value of its own, so a row is judged against these, as the engine is asked with them.
+    /// Takes now as the moment the date presets are resolved at ([`FilterBar::presets_at`]):
+    /// the host calls it as it starts reading its set from the first page, and not for a
+    /// later page or the count, which are of the same reading.
+    fn resolve_presets_now(&mut self) {
+        self.bar_mut().presets_at = local_now();
+    }
+
+    /// The filters with each date preset's days computed at the moment the reading of the set
+    /// began ([`FilterBar::presets_at`]), in local time: a preset holds no value of its own,
+    /// so a row is judged against these, as the engine is asked with them.
     fn resolved_filters(&self) -> Vec<Filter> {
         // Reading the local time zone is not free: only a preset needs it.
         if !self
@@ -451,7 +689,7 @@ pub(crate) trait FilterHost: Sized + 'static {
         {
             return self.filters().to_vec();
         }
-        let now = chrono::Local::now();
+        let now = self.bar().presets_at;
         self.filters()
             .iter()
             .map(|filter| {
@@ -724,6 +962,49 @@ pub(crate) trait FilterHost: Sized + 'static {
                 draft.op = op;
             }
         }
+        self.focus_filter_draft(window, cx);
+    }
+
+    /// Whether the draft takes the keyboard: its value field has it, or its test takes no
+    /// value ("is today", "is empty", "has any"), so it has no field, and the host has it. The
+    /// host's own keys wait meanwhile (it adds `editing` to its key context from this), ↵ adds
+    /// the draft ([`Self::confirm_filter_draft`]) and Esc closes it.
+    fn filter_draft_takes_keys(&self, window: &Window, cx: &App) -> bool {
+        let Some(draft) = &self.bar().draft else {
+            return false;
+        };
+        self.bar().editor.focus_handle(cx).is_focused(window)
+            || (!draft.op.takes_value() && self.host_focus().is_focused(window))
+    }
+
+    /// Puts the keyboard where the draft takes it: in its value field, or with the host while
+    /// its test takes no value and no field is drawn.
+    fn focus_filter_draft(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_field = self
+            .bar()
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.op.takes_value());
+        if has_field {
+            window.focus(&self.bar().editor.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.host_focus(), cx);
+        }
+    }
+
+    /// The value field was given the keyboard and is no longer drawn: its draft closed under
+    /// it (the filters cleared, or replaced by the host), or its test now takes no value. A
+    /// field that is not drawn passes no key on, so the host takes the keyboard back. Run as
+    /// the bar is drawn, so it holds whatever closed the draft.
+    fn keep_filter_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_field = self
+            .bar()
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.op.takes_value());
+        if !has_field && self.bar().editor.focus_handle(cx).is_focused(window) {
+            window.focus(&self.host_focus(), cx);
+        }
     }
 
     fn set_draft_property(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -746,7 +1027,7 @@ pub(crate) trait FilterHost: Sized + 'static {
             editor.set_text("", window, cx);
             editor.set_placeholder_text(filter_placeholder(op), window, cx);
         });
-        window.focus(&self.bar().editor.focus_handle(cx), cx);
+        self.focus_filter_draft(window, cx);
         self.refresh_suggestions(cx);
         cx.notify();
     }
@@ -917,6 +1198,7 @@ pub(crate) trait FilterHost: Sized + 'static {
                 s.select_ranges(vec![end..end])
             });
         });
+        self.focus_filter_draft(window, cx);
         self.refresh_suggestions(cx);
         cx.notify();
     }
@@ -937,9 +1219,7 @@ pub(crate) trait FilterHost: Sized + 'static {
         self.bar().editor.update(cx, |editor, cx| {
             editor.set_placeholder_text(filter_placeholder(op), window, cx)
         });
-        if op.takes_value() {
-            window.focus(&self.bar().editor.focus_handle(cx), cx);
-        }
+        self.focus_filter_draft(window, cx);
         self.refresh_suggestions(cx);
         cx.notify();
     }
@@ -1024,7 +1304,10 @@ pub(crate) trait FilterHost: Sized + 'static {
             }
             self.bar_mut().draft = None;
             window.focus(&self.host_focus(), cx);
-            self.filters_changed(cx);
+            self.filters_edited(cx);
+            // The draft is gone from the bar and from the host's keys, which a host that
+            // already had the keyboard (a draft with no value field) would not draw otherwise.
+            cx.notify();
             return;
         }
         let filter = if builder::is_deep_path(&key) {
@@ -1049,13 +1332,15 @@ pub(crate) trait FilterHost: Sized + 'static {
             None => self.filters_mut().push(filter),
         }
         window.focus(&self.host_focus(), cx);
-        self.filters_changed(cx);
+        self.filters_edited(cx);
+        cx.notify();
     }
 
-    /// ↵ for the draft, and whether the key was its: a draft is open and its value field has
-    /// the keyboard. The host's own ↵ calls this before it does anything else of its own.
+    /// ↵ for the draft, and whether the key was its: a draft is open and takes the keyboard
+    /// ([`Self::filter_draft_takes_keys`]), with a value field or without one. The host's own
+    /// ↵ calls this before it does anything else of its own.
     fn confirm_filter_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !(self.bar().draft.is_some() && self.bar().editor.focus_handle(cx).is_focused(window)) {
+        if !self.filter_draft_takes_keys(window, cx) {
             return false;
         }
         // ↵ picks the highlighted offer, unless it is just what is typed. While the nodes
@@ -1274,7 +1559,7 @@ pub(crate) trait FilterHost: Sized + 'static {
                                 .then(|| builder::group_filter(&key, &kept));
                             this.replace_filter(&filter, rest, cx);
                             this.filters_mut().push(own);
-                            this.filters_changed(cx);
+                            this.filters_edited(cx);
                         }))
                     };
                     let remove = edit(Rc::new(move |this, _, cx| {
@@ -1396,7 +1681,7 @@ pub(crate) trait FilterHost: Sized + 'static {
                 self.filters_mut().remove(index);
             }
         }
-        self.filters_changed(cx);
+        self.filters_edited(cx);
     }
 
     /// A draft whose key is a path from a group's relationship, applied into the group.
@@ -1447,7 +1732,7 @@ pub(crate) trait FilterHost: Sized + 'static {
     fn remove_filter(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.filters().len() {
             self.filters_mut().remove(index);
-            self.filters_changed(cx);
+            self.filters_edited(cx);
         }
     }
 
@@ -1455,14 +1740,20 @@ pub(crate) trait FilterHost: Sized + 'static {
         self.bar_mut().draft = None;
         if !self.filters().is_empty() {
             self.filters_mut().clear();
-            self.filters_changed(cx);
+            self.filters_edited(cx);
         }
         cx.notify();
     }
 
-    fn render_filter_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_filter_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.keep_filter_keys(window, cx);
         let note = self.bar_note();
-        if self.filters().is_empty() && self.bar().draft.is_none() && note.is_none() {
+        let lead = self.bar_lead(cx);
+        if self.filters().is_empty()
+            && self.bar().draft.is_none()
+            && note.is_none()
+            && lead.is_none()
+        {
             return None;
         }
         let mut bar = h_flex()
@@ -1473,7 +1764,8 @@ pub(crate) trait FilterHost: Sized + 'static {
             .gap(px(space::SM))
             .items_center()
             .border_b_1()
-            .border_color(studio_ui::ds::surface::rule(cx));
+            .border_color(studio_ui::ds::surface::rule(cx))
+            .children(lead);
         // The filter being edited shows as the draft, after the others.
         let editing = self
             .bar()
@@ -1794,7 +2086,7 @@ mod tests {
 
     use gpui::{Render, TestAppContext, VisualTestContext};
     use serde_json::json;
-    use studio_actions::table::{Cancel, ConfirmEdit};
+    use studio_actions::table::{Cancel, ConfirmEdit, MoveDown};
 
     use super::*;
     use crate::model::node_columns;
@@ -1817,6 +2109,9 @@ mod tests {
         focus: FocusHandle,
         /// How often the bar said the filters changed.
         changed: usize,
+        /// How often a key of the host's own acted (`MoveDown`, bound while it is not
+        /// `editing`).
+        own_keys: usize,
     }
 
     impl Probe {
@@ -1835,6 +2130,7 @@ mod tests {
                 pinned: None,
                 focus: cx.focus_handle(),
                 changed: 0,
+                own_keys: 0,
             };
             probe.rebuild_filter_choices();
             probe
@@ -1893,9 +2189,17 @@ mod tests {
 
     impl Render for Probe {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // As a host does: its own keys wait while the bar's draft takes the keyboard.
+            let mut context = gpui::KeyContext::default();
+            context.add("Probe");
+            if self.filter_draft_takes_keys(window, cx) {
+                context.add("editing");
+            }
             div()
+                .key_context(context)
                 .track_focus(&self.focus)
                 .size_full()
+                .on_action(cx.listener(|this, _: &MoveDown, _, _| this.own_keys += 1))
                 // ↵ and Esc are the host's keys: it asks the bar first.
                 .on_action(cx.listener(|this, _: &ConfirmEdit, window, cx| {
                     this.confirm_filter_draft(window, cx);
@@ -2226,5 +2530,160 @@ mod tests {
                 Some("ACME Corp")
             );
         });
+    }
+
+    /// The probe's keys bound as a host's are in the keymaps: ↵ applies while a filter is being
+    /// written, Esc is the host's in both, and J is a key of its own.
+    fn bind_probe_keys(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", ConfirmEdit, Some("Probe && editing")),
+                gpui::KeyBinding::new("escape", Cancel, Some("Probe")),
+                gpui::KeyBinding::new("j", MoveDown, Some("Probe && !editing")),
+            ]);
+        });
+    }
+
+    /// A draft on the probe's relationship, as its key menu leaves it: "has any", a test that
+    /// takes no value, so no value field is drawn and the host has the keyboard.
+    fn open_a_draft_with_no_value_field(probe: &Entity<Probe>, cx: &mut VisualTestContext) {
+        let key = probe.read_with(cx, |probe, _| {
+            builder::relationship_key(&probe.schema.relationships_of("Person")[0])
+        });
+        probe.update_in(cx, |probe, window, cx| {
+            window.focus(&probe.focus, cx);
+            probe.set_draft_property(key.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        probe.update_in(cx, |probe, window, cx| {
+            let draft = probe.bar().draft.as_ref().expect("a draft is open");
+            assert_eq!(draft.op, FilterOp::HasAny);
+            assert!(
+                !probe.bar().editor.focus_handle(cx).is_focused(window),
+                "a field that is not drawn has the keyboard"
+            );
+            assert!(probe.focus.is_focused(window), "the host has it");
+            assert!(probe.filter_draft_takes_keys(window, cx));
+        });
+    }
+
+    /// A draft whose test takes no value takes ↵ in a second host: the filter is added, the
+    /// host told once, and its own key, which waited, acts again.
+    #[gpui::test]
+    async fn a_second_hosts_draft_with_no_value_field_takes_enter(cx: &mut TestAppContext) {
+        let (probe, cx) = probe(cx);
+        bind_probe_keys(cx);
+        open_a_draft_with_no_value_field(&probe, cx);
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        probe.read_with(cx, |probe, _| {
+            assert_eq!(probe.own_keys, 0, "the host's key waits")
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        probe.update_in(cx, |probe, window, cx| {
+            assert_eq!(probe.filters.len(), 1, "↵ added it");
+            assert_eq!(probe.filters[0].op, FilterOp::HasAny);
+            assert_eq!(probe.changed, 1);
+            assert!(probe.bar().draft.is_none());
+            assert!(probe.focus.is_focused(window));
+            assert!(!probe.filter_draft_takes_keys(window, cx));
+        });
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        probe.read_with(cx, |probe, _| assert_eq!(probe.own_keys, 1));
+    }
+
+    /// The same draft takes Esc: it closes, nothing is filtered, and the host's key acts. A
+    /// test chosen from the menu over a draft with a field leaves the keyboard with the host
+    /// too: "is empty" after "is".
+    #[gpui::test]
+    async fn a_second_hosts_draft_with_no_value_field_takes_esc(cx: &mut TestAppContext) {
+        let (probe, cx) = probe(cx);
+        bind_probe_keys(cx);
+        open_a_draft_with_no_value_field(&probe, cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        probe.update_in(cx, |probe, window, _| {
+            assert!(probe.bar().draft.is_none(), "Esc closed it");
+            assert!(probe.filters.is_empty());
+            assert_eq!(probe.changed, 0);
+            assert!(probe.focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        probe.read_with(cx, |probe, _| assert_eq!(probe.own_keys, 1));
+
+        // A draft with a field, then a test without one, taken from the test menu.
+        probe.update_in(cx, |probe, window, cx| {
+            probe.set_draft_property("city".into(), window, cx);
+            assert!(probe.bar().editor.focus_handle(cx).is_focused(window));
+        });
+        cx.run_until_parked();
+        let at = probe.read_with(cx, |probe, _| {
+            let draft = probe.bar().draft.as_ref().unwrap();
+            let ops = probe.draft_ops(draft);
+            ops.iter()
+                .position(|op| *op == FilterOp::IsEmpty)
+                .expect("a nullable text can be empty")
+        });
+        pick_from_menu(&probe, 1, at + 1, cx);
+        probe.update_in(cx, |probe, window, cx| {
+            assert_eq!(probe.bar().draft.as_ref().unwrap().op, FilterOp::IsEmpty);
+            assert!(!probe.bar().editor.focus_handle(cx).is_focused(window));
+            assert!(probe.focus.is_focused(window), "the host has the keyboard");
+            assert!(probe.filter_draft_takes_keys(window, cx));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        probe.read_with(cx, |probe, _| {
+            assert_eq!(
+                probe.filters,
+                [Filter {
+                    property: "city".into(),
+                    op: FilterOp::IsEmpty,
+                    value: Value::Null,
+                }]
+            );
+        });
+    }
+
+    /// The filters cleared while one is being written close the draft under its value field:
+    /// the host takes the keyboard back, and its key acts.
+    #[gpui::test]
+    async fn clearing_a_second_hosts_filters_gives_it_the_keys_back(cx: &mut TestAppContext) {
+        let (probe, cx) = probe(cx);
+        bind_probe_keys(cx);
+        probe.update_in(cx, |probe, window, cx| {
+            probe.filters = vec![Filter {
+                property: "name".into(),
+                op: FilterOp::Eq,
+                value: json!("Ada"),
+            }];
+            probe.open_filter_draft(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("Gr");
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        probe.update_in(cx, |probe, window, cx| {
+            assert!(probe.bar().editor.focus_handle(cx).is_focused(window));
+            assert_eq!(probe.own_keys, 0, "J is typed, not the host's");
+            assert_eq!(probe.bar().editor.read(cx).text(cx), "Grj");
+        });
+        // As "Clear all" calls it.
+        probe.update(cx, |probe, cx| probe.clear_filters(cx));
+        cx.run_until_parked();
+        probe.update_in(cx, |probe, window, cx| {
+            assert!(probe.bar().draft.is_none() && probe.filters.is_empty());
+            assert!(
+                !probe.bar().editor.focus_handle(cx).is_focused(window),
+                "the field, no longer drawn, kept the keyboard"
+            );
+            assert!(probe.focus.is_focused(window), "the host has it");
+        });
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        probe.read_with(cx, |probe, _| assert_eq!(probe.own_keys, 1));
     }
 }

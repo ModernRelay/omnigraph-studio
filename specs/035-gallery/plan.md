@@ -1,9 +1,16 @@
 # 035: A gallery of a type's files
 
-Status: draft; step 1 (the gallery tab, which writes nothing itself) built as a prototype
+Status: superseded by [048](../048-cards/plan.md), which replaces Gallery with Cards (a file
+becomes a card's cover) · on main the gallery lived on until 2026-12-09, gaining #188's rows with
+a file (2026-12-02); 048's slices and its amendment of 2026-12-09 then landed together: Cards is
+the one view, and what this plan built is in it as parts of a card's format, by the owner's call:
+the masonry (a picture card's cover in its picture's shape, `masonry.rs` the one layout), the
+rows without a file hidden (W, the cap on a run of them, Read on), the measuring ahead, the bands
+and the reading rules below (`script/measure-gallery` became `script/measure-cards`). A saved
+`gallery` tab restores as Cards and the `studio_gallery::…` action names are aliases · was: draft; step 1 (the gallery tab, which writes nothing itself) built as a prototype
 2026-11-18 as a uniform grid, reworked 2026-11-19 as a masonry (`crates/type_table/src/gallery.rs`,
 `masonry.rs`, `tile.rs`) · drafted 2026-11-18, claims checked against Studio `50a495c` and
-Omnigraph `v0.15.0` the same day
+Omnigraph `v0.15.0` the same day. What follows describes the gallery as it was
 
 ## Problem
 

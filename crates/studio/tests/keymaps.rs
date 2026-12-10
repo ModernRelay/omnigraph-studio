@@ -39,7 +39,7 @@ const PALETTE_ONLY: [&str; 28] = [
     "studio_graph::OpenAsCanvas",
     "studio_graph::OpenAsMap",
     "studio_graph::OpenAsSource",
-    "studio_graph::OpenAsGallery",
+    "studio_graph::OpenAsCards",
     "studio::About",
     "studio::RevealLog",
     "studio::OpenDesignSystem",
@@ -111,6 +111,10 @@ fn main() {
     println!("test every_destination_has_a_key ... ok");
     no_view_takes_the_keys_of_back_and_forward();
     println!("test no_view_takes_the_keys_of_back_and_forward ... ok");
+    the_cards_letter_keys_are_text_in_a_field(&mut cx);
+    println!("test the_cards_letter_keys_are_text_in_a_field ... ok");
+    a_keymap_naming_the_gallery_still_loads(&mut cx);
+    println!("test a_keymap_naming_the_gallery_still_loads ... ok");
     the_persons_keymap_wins_and_is_read_again(&mut cx, &keymap);
     println!("test the_persons_keymap_wins_and_is_read_again ... ok");
     std::fs::remove_dir_all(&data).ok();
@@ -204,6 +208,233 @@ fn every_keymap_binding_names_a_studio_action(cx: &mut HeadlessAppContext) {
             }
         }
     }
+}
+
+/// A Cards tab's keys, while its cards have the keyboard and while one of its two fields does
+/// (`editing`): its filter's value field (spec 048's slice 5) and its sentence field, "Filter
+/// in words" (slice 7), which take the same keys. A key that types a character (G, X, F, = and −, and
+/// Space) is text in the field. So is every key that would act on the cards while a person
+/// writes: the arrows, Home and End move in the text, ⌘A selects it and ⌘C copies it, and ↵
+/// there applies the filter and opens no page. Esc, Refresh and the filter's two keys act in
+/// both.
+fn the_cards_letter_keys_are_text_in_a_field(cx: &mut HeadlessAppContext) {
+    let context = |text: &str| KeyContext::parse(text).unwrap();
+    let on_cards = [context("Workspace"), context("Cards")];
+    let in_field = [
+        context("Workspace"),
+        context("Cards editing"),
+        context("Editor mode=single_line"),
+    ];
+    // The sentence field, in the toolbar: its own context around its editor.
+    let in_words_field = [
+        context("Workspace"),
+        context("Cards editing"),
+        context("FilterWords"),
+        context("Editor mode=single_line"),
+    ];
+    // The same places in another tab: a binding that acts there is not the Cards tab's own.
+    let elsewhere = [context("Workspace"), context("Other")];
+    let elsewhere_in_field = [
+        context("Workspace"),
+        context("Other editing"),
+        context("Editor mode=single_line"),
+    ];
+    for (platform, content) in KEYMAPS {
+        let KeymapFileLoadResult::Success { key_bindings } =
+            cx.update(|cx| KeymapFile::load(content, cx))
+        else {
+            panic!("{platform}: the keymap did not load");
+        };
+        let mut letters = Vec::new();
+        // The keys that do not type, by where they act: on the cards alone, in both, and in
+        // the field alone. ⌘ and Ctrl read as `mod`.
+        let (mut on_the_cards, mut in_both, mut in_the_field) =
+            (Vec::new(), Vec::new(), Vec::new());
+        for binding in &key_bindings {
+            let [stroke] = binding.keystrokes() else {
+                continue;
+            };
+            let Some(predicate) = binding.predicate() else {
+                continue;
+            };
+            let on =
+                predicate.depth_of(&on_cards).is_some() && predicate.depth_of(&elsewhere).is_none();
+            let field = predicate.depth_of(&in_field).is_some()
+                && predicate.depth_of(&elsewhere_in_field).is_none();
+            if !on && !field {
+                continue;
+            }
+            assert_eq!(
+                predicate.depth_of(&in_words_field).is_some(),
+                predicate.depth_of(&in_field).is_some(),
+                "{platform}: `{}` acts in one of a Cards tab's fields and not the other",
+                stroke.key()
+            );
+            let held = stroke.modifiers();
+            let types = !held.control
+                && !held.alt
+                && !held.platform
+                && !held.function
+                && (stroke.key().chars().count() == 1 || stroke.key() == "space");
+            if types {
+                assert!(
+                    on && !field,
+                    "{platform}: `{}` runs {} in a Cards tab's field instead of typing",
+                    stroke.key(),
+                    binding.action().name()
+                );
+                letters.push(stroke.key().to_owned());
+                continue;
+            }
+            let mut key = String::new();
+            if held.platform || held.control {
+                key.push_str("mod-");
+            }
+            if held.alt {
+                key.push_str("alt-");
+            }
+            if held.shift {
+                key.push_str("shift-");
+            }
+            key.push_str(stroke.key());
+            let entry = (key, binding.action().name().to_owned());
+            match (on, field) {
+                (true, true) => in_both.push(entry),
+                (true, false) => on_the_cards.push(entry),
+                _ => in_the_field.push(entry),
+            }
+        }
+        letters.sort();
+        assert_eq!(
+            letters,
+            ["-", "=", "f", "g", "r", "s", "space", "w", "x"],
+            "{platform}: the Cards keys that type"
+        );
+        let named = |keys: &[(&str, &str)]| {
+            let mut keys: Vec<(String, String)> = keys
+                .iter()
+                .map(|(key, action)| ((*key).to_owned(), (*action).to_owned()))
+                .collect();
+            keys.sort();
+            keys
+        };
+        on_the_cards.sort();
+        assert_eq!(
+            on_the_cards,
+            named(&[
+                ("left", "studio_cards::MoveLeft"),
+                ("right", "studio_cards::MoveRight"),
+                ("up", "studio_cards::MoveUp"),
+                ("down", "studio_cards::MoveDown"),
+                ("home", "studio_cards::MoveToFirst"),
+                ("end", "studio_cards::MoveToLast"),
+                ("enter", "studio_cards::OpenPage"),
+                ("mod-enter", "studio_cards::OpenPage"),
+                ("alt-enter", "studio_cards::OpenCover"),
+                ("mod-a", "studio_cards::PickAll"),
+                ("mod-c", "studio_cards::CopyIds"),
+            ]),
+            "{platform}: the Cards keys a field keeps for its text"
+        );
+        in_both.sort();
+        assert_eq!(
+            in_both,
+            named(&[
+                ("escape", "studio_cards::Cancel"),
+                ("mod-r", "studio_cards::Refresh"),
+                ("mod-f", "studio_table::AddFilter"),
+                ("mod-shift-f", "studio_table::FilterInWords"),
+                ("mod-alt-backspace", "studio_table::ClearFilters"),
+            ]),
+            "{platform}: the Cards keys that act while a field has the keyboard too"
+        );
+        assert_eq!(
+            in_the_field,
+            named(&[("enter", "studio_table::ConfirmEdit")]),
+            "{platform}: the keys of a Cards tab's field"
+        );
+    }
+}
+
+/// A person's keymap written for the gallery Cards replaced (spec 048) still loads, each old
+/// name bound to the action that took its place: `studio_gallery::…` to `studio_cards::…`,
+/// and the two `studio_graph` actions that opened a gallery to those that open cards.
+fn a_keymap_naming_the_gallery_still_loads(cx: &mut HeadlessAppContext) {
+    let renamed = [
+        ("studio_gallery::MoveLeft", "studio_cards::MoveLeft"),
+        ("studio_gallery::MoveRight", "studio_cards::MoveRight"),
+        ("studio_gallery::MoveUp", "studio_cards::MoveUp"),
+        ("studio_gallery::MoveDown", "studio_cards::MoveDown"),
+        ("studio_gallery::MoveToFirst", "studio_cards::MoveToFirst"),
+        ("studio_gallery::MoveToLast", "studio_cards::MoveToLast"),
+        ("studio_gallery::OpenFile", "studio_cards::OpenCover"),
+        ("studio_gallery::OpenRowPage", "studio_cards::OpenPage"),
+        ("studio_gallery::TogglePick", "studio_cards::TogglePick"),
+        ("studio_gallery::PickAll", "studio_cards::PickAll"),
+        ("studio_gallery::ClearPicks", "studio_cards::Cancel"),
+        ("studio_gallery::CopyIds", "studio_cards::CopyIds"),
+        (
+            "studio_gallery::ShowNextFile",
+            "studio_cards::ShowNextCover",
+        ),
+        ("studio_gallery::LargerTiles", "studio_cards::LargerCards"),
+        ("studio_gallery::SmallerTiles", "studio_cards::SmallerCards"),
+        ("studio_gallery::Refresh", "studio_cards::Refresh"),
+        // Released in 0.4.16 with the gallery's rows with a file (#188).
+        (
+            "studio_gallery::ToggleRowsWithoutFile",
+            "studio_cards::ToggleCardsWithoutFile",
+        ),
+        ("studio_graph::OpenAsGallery", "studio_graph::OpenAsCards"),
+    ];
+    let bindings: Vec<String> = renamed
+        .iter()
+        .enumerate()
+        .map(|(index, (old, _))| format!(r#""ctrl-alt-shift-f{}": "{old}""#, index + 1))
+        .collect();
+    let keymap = format!(
+        r#"[
+  {{
+    "context": "Gallery",
+    "bindings": {{
+      {},
+      "ctrl-alt-shift-f19": [
+        "studio_graph::ShowSetInGallery",
+        {{ "title": "Note", "type_name": "Note", "property": "scan" }}
+      ]
+    }}
+  }}
+]"#,
+        bindings.join(",\n      ")
+    );
+    let key_bindings = match cx.update(|cx| KeymapFile::load(&keymap, cx)) {
+        KeymapFileLoadResult::Success { key_bindings } => key_bindings,
+        KeymapFileLoadResult::SomeFailedToLoad { error_message, .. } => {
+            panic!("a binding with an old name failed: {error_message:?}")
+        }
+        KeymapFileLoadResult::JsonParseFailure { error } => panic!("not valid JSON: {error}"),
+    };
+    assert_eq!(key_bindings.len(), renamed.len() + 1, "none dropped");
+    let mut names: Vec<&str> = key_bindings
+        .iter()
+        .map(|binding| binding.action().name())
+        .collect();
+    names.sort_unstable();
+    let mut expected: Vec<&str> = renamed.iter().map(|(_, new)| *new).collect();
+    expected.push("studio_graph::ShowSetInCards");
+    expected.sort_unstable();
+    assert_eq!(names, expected);
+    // The old `property` is the cover.
+    let opening = key_bindings
+        .iter()
+        .find_map(|binding| {
+            binding
+                .action()
+                .as_any()
+                .downcast_ref::<studio_actions::graph::ShowSetInCards>()
+        })
+        .expect("the action with arguments");
+    assert_eq!(opening.cover.as_deref(), Some("scan"));
 }
 
 /// An action Studio defines that takes no arguments is bound on every platform unless it is
