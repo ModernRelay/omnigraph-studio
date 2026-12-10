@@ -69,14 +69,6 @@ pub struct OverlaySlotElement {
     child: AnyElement,
 }
 
-impl IntoElement for OverlaySlotElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for OverlaySlotElement {
     type RequestLayoutState = ();
     /// The visible part of the place, when the child was laid out there.

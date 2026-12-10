@@ -4470,7 +4470,7 @@ async fn retry_reads_a_failed_first_page_at_the_pin_not_the_head(cx: &mut TestAp
             if request["name"] == "studio_page"
                 && filtered
                 && refuse
-                    .fetch_update(
+                    .try_update(
                         std::sync::atomic::Ordering::SeqCst,
                         std::sync::atomic::Ordering::SeqCst,
                         |left| left.checked_sub(1),

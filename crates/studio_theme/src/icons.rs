@@ -57,7 +57,6 @@ pub(crate) const NUCLEO: &[Icon] = nucleo![
     ("copy", "copy"),
     ("crosshair", "crosshairs"),
     ("dash", "minus"),
-    ("database_zap", "database"),
     ("ellipsis", "dots"),
     ("eye", "eye"),
     ("eye_off", "eye-slash"),

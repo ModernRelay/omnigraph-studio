@@ -14,8 +14,8 @@
 
 use gpui::{
     App, Bounds, DefiniteLength, Element, ElementId, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, Length, Pixels, ShapedLine, SharedString, Style,
-    TextAlign, TextStyle, TextStyleRefinement, TruncateFrom, Window, px,
+    InspectorElementId, LayoutId, Length, Pixels, ShapedLine, SharedString, Style, TextAlign,
+    TextStyle, TextStyleRefinement, TruncateFrom, Window, px,
 };
 
 /// See the module documentation.
@@ -92,14 +92,6 @@ impl CellText {
     /// As wide as its line, narrower (and cut) when its parent has less room, as a tag is.
     pub fn hug(mut self) -> Self {
         self.hug = true;
-        self
-    }
-}
-
-impl IntoElement for CellText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
         self
     }
 }
@@ -325,6 +317,7 @@ pub(crate) fn line_height(text_style: &TextStyle, font_size: Pixels, window: &Wi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::IntoElement;
 
     #[test]
     fn a_long_value_is_kept_to_what_a_line_shows() {
