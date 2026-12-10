@@ -91,6 +91,9 @@ python3 script/test_measure_cards.py   # script/measure-cards's parsers and the 
   `better-layout`, `better-typography`, `better-colors`, `better-accessibility`,
   `better-writing`, or `better-interface` for all of them. Their examples are CSS; apply them in
   GPUI and tokens, and Studio's own rules win (`.agents/skills/README.md`).
+- For GPUI tests and benchmarks, load `gpui-test` (`#[gpui::test]`, seeds, parking) or
+  `gpui-bench` (`#[gpui::bench]`), GPUI's own skills; the code at the Zed pin wins where they
+  differ (`.agents/skills/README.md`).
 - Copying from Zed is allowed (GPL). Keep the file's copyright notice and add a
   `// Forked from zed-industries/zed <path> @ <commit>` line. Keep forks small.
 - Write the product's name Omnigraph: one word, a lower-case g (`omnigraph` in identifiers and
