@@ -69,7 +69,7 @@ use gpui::{
 /// v1.27.0): a reallocation is a new allocation, and the counts are `const` thread-locals with
 /// no `Drop`, so counting never allocates and still works while a thread exits.
 // Forked from zed-industries/zed crates/bench_metrics/src/bench_metrics.rs @ c84af5b99cbc
-// (unchanged at 530491286565, v1.32.0)
+// (unchanged at 53049128656d, v1.32.0)
 struct CountingAllocator;
 
 thread_local! {

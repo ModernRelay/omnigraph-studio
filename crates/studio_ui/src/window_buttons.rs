@@ -15,7 +15,7 @@
 
 // Forked from zed-industries/zed crates/platform_title_bar/src/platforms/platform_windows.rs
 // and crates/platform_title_bar/src/platforms/platform_linux.rs @ c84af5b99cbc (compared at
-// 530491286565, v1.32.0: the drawings are unchanged)
+// 53049128656d, v1.32.0: the drawings are unchanged)
 
 use std::rc::Rc;
 
