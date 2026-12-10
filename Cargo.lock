@@ -4267,7 +4267,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.56.0",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -6489,8 +6489,8 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-compiler"
-version = "0.18.0"
-source = "git+https://github.com/ModernRelay/omnigraph?tag=v0.18.0#e888cf7024ae97d9ae9d429ee10569954f1886bf"
+version = "0.18.1"
+source = "git+https://github.com/ModernRelay/omnigraph?tag=v0.18.1#d0d3d7ea56faafbd8ec3edf9993180b1239fc961"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -6509,7 +6509,7 @@ dependencies = [
 [[package]]
 name = "omnigraph-config"
 version = "0.18.1"
-source = "git+https://github.com/ModernRelay/omnigraph?rev=140d90bd8f44869ff1006fa266b66b22f55cdbac#140d90bd8f44869ff1006fa266b66b22f55cdbac"
+source = "git+https://github.com/ModernRelay/omnigraph?tag=v0.18.1#d0d3d7ea56faafbd8ec3edf9993180b1239fc961"
 dependencies = [
  "libyaml-rs",
  "serde",
