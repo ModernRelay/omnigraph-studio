@@ -3831,6 +3831,7 @@ name = "gq_language"
 version = "0.4.17"
 dependencies = [
  "chrono",
+ "getrandom 0.3.4",
  "omnigraph-compiler",
  "serde",
  "serde_json",

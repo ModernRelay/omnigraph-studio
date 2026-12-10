@@ -6,6 +6,11 @@ runner = "script/run-signed"
 [target.x86_64-apple-darwin]
 runner = "script/run-signed"
 
+# The crates that build for a browser (`script/check-layers.py --wasm-packages`) take random
+# bytes from its crypto API (getrandom's `wasm_js` backend; `gq_language/Cargo.toml`).
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
+
 # GPUI requires macOS 12 from Zed v1.27.0: its Metal shaders are built for 12.0 and its window code
 # calls 11.0-and-later AppKit. Studio links for the same minimum, as Zed does
 # (`script/bundle-mac` declares it as LSMinimumSystemVersion).
