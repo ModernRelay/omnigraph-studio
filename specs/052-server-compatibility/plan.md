@@ -44,7 +44,7 @@ release's `omnigraph` and `omnigraph-server`, downloaded and checked by
 The agent panel's gateway test (`a_live_cli_reaches_the_gateway_with_what_its_home_holds`) runs
 with each release's CLI.
 
-Rows: v0.14.0 (the floor), v0.15.0, v0.16.0, v0.17.0, v0.17.1, v0.18.0. The managed cluster pins
+Rows: v0.14.0 (the floor), v0.15.0, v0.16.0, v0.17.0, v0.17.1, v0.18.0, v0.18.1. The managed cluster pins
 0.17.1 (`conformance/upstream.yaml` of the control plane, a private repository): the
 `MANAGED_PIN` variable records it, and the `newest` job warns when it, or the newest published
 release, has no row.
@@ -85,3 +85,6 @@ The job reports. To gate:
   create-branch dialog says the same for both. `not_retained` and its `type_name` stay declared
   for the servers that send them, and the contract test now admits a field or value the floor's
   document names as well as the pinned one's.
+- 2026-12-10: v0.18.1 row added (storage format 20). Its OpenAPI document differs from 0.18.0's
+  only in `info.version`, so nothing Studio reads changed; `omnigraph-compiler` and `omnigraph-config`
+  are linked at the tag.
