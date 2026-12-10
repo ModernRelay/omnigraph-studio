@@ -35,7 +35,9 @@ pub const FLOOR: &str = "0.14.0";
 /// `tests/live_compat.rs`): the floor, every release since, and the version the managed cluster
 /// pins. What Studio claims to support is this set; a release outside it, newer or between, is
 /// taken on the strength of the contract and the table, and reported as untested.
-pub const TESTED: &[&str] = &["0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1", "0.18.0"];
+pub const TESTED: &[&str] = &[
+    "0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1", "0.18.0", "0.18.1",
+];
 
 /// A server feature Studio uses where the server serves it, and does without otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -638,22 +640,22 @@ mod tests {
         for tested in TESTED {
             assert_eq!(features(tested).standing(), Standing::Tested, "{tested}");
         }
-        assert_eq!(features("0.18.1").standing(), Standing::NewerThanTested);
+        assert_eq!(features("0.18.2").standing(), Standing::NewerThanTested);
         assert_eq!(features("1.2.3").standing(), Standing::NewerThanTested);
         assert_eq!(features("0.16.1").standing(), Standing::Untested);
         assert_eq!(features("0.17.0-edge+abc").standing(), Standing::Untested);
         assert_eq!(features("0.17.2-edge+abc").standing(), Standing::Untested);
         assert_eq!(
-            features("0.18.1-edge+abc").standing(),
+            features("0.18.2-edge+abc").standing(),
             Standing::NewerThanTested
         );
         assert_eq!(features("unknown").standing(), Standing::Unreadable);
         assert_eq!(
-            features("0.18.0").standing_text(),
-            "Omnigraph 0.18.0 · tested"
+            features("0.18.1").standing_text(),
+            "Omnigraph 0.18.1 · tested"
         );
         assert!(
-            features("0.18.1")
+            features("0.18.2")
                 .standing_text()
                 .contains("newer than this Studio")
         );

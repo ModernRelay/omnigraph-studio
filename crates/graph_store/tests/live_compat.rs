@@ -60,6 +60,10 @@ const ROWS: &[Row] = &[
         version: "0.18.0",
         storage: 20,
     },
+    Row {
+        version: "0.18.1",
+        storage: 20,
+    },
 ];
 
 const TOKEN: &str = "dev-token";
