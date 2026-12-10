@@ -38,6 +38,23 @@ def manifests():
     return found
 
 
+def repository(url):
+    """A git URL as one repository, whatever its spelling: no `.git`, no trailing slash. A prefix
+    match would also take Zed's other repositories (`zed-industries/zed-font-kit` and the like)
+    for Zed."""
+    return url.removesuffix("/").removesuffix(".git").removesuffix("/")
+
+
+def lock_source(source):
+    """(repository, query, commit) of a Cargo.lock git source such as
+    `git+https://github.com/zed-industries/zed?tag=v1.27.0#c84a…`, or None for any other."""
+    if not source.startswith("git+"):
+        return None
+    url, _, commit = source.removeprefix("git+").partition("#")
+    url, _, query = url.partition("?")
+    return repository(url), query, commit
+
+
 def git_dependencies(table, where):
     """(where, name, spec) for every dependency in a manifest's tables that names a git source."""
     for key, value in table.items():
@@ -56,7 +73,7 @@ def main() -> int:
         relative = manifest.relative_to(ROOT)
         data = tomllib.loads(manifest.read_text())
         for where, name, spec in git_dependencies(data, str(relative)):
-            if spec["git"].removesuffix(".git").rstrip("/") != ZED:
+            if repository(spec["git"]) != ZED:
                 continue
             if "tag" not in spec or "rev" in spec or "branch" in spec:
                 problems.append(f"{where}: {name} names Zed without a release tag: {spec}")
@@ -83,18 +100,18 @@ def main() -> int:
     commit = None
     if len(tags) == 1:
         (tag,) = tags
-        pinned = f"git+{ZED}?tag={tag}#"
         commits = set()
         for package in packages:
-            source = package.get("source", "")
-            if not source.startswith(f"git+{ZED}"):
+            source = lock_source(package.get("source", ""))
+            if source is None or source[0] != ZED:
                 continue
-            if not source.startswith(pinned):
+            _, query, resolved = source
+            if query != f"tag={tag}":
                 problems.append(
-                    f"Cargo.lock: {package['name']} comes from {source}, not tag {tag}"
+                    f"Cargo.lock: {package['name']} comes from {package['source']}, not tag {tag}"
                 )
             else:
-                commits.add(source.removeprefix(pinned))
+                commits.add(resolved)
         if len(commits) == 1:
             (commit,) = commits
         elif commits:
