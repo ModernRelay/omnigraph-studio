@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Draw a fixed set of Studio's views offscreen against the development graphs, one PNG each, so two
+# builds can be compared view by view: before and after a Zed pin bump (docs/zed-pin.md, step 6),
+# or any change to drawing. Each view is a named sequence of snapshot steps
+# (crates/studio/examples/snapshot.rs); the set is below.
+#
+#   script/snapshot-set before/              # on main
+#   script/snapshot-set after/               # on the branch
+#   script/snapshot-set --compare before/ after/
+#
+# The first form writes `<name>.png` for each view into the directory, and `measure.txt` with each
+# view's frame times and allocations (`measure:30` after its last step; compare them only between
+# runs on the same machine). A view whose steps fail (an action renamed, a click that missed) is
+# reported and the rest still run; the script then ends with status 1. `--compare` says which
+# views' pictures are the same, which differ and which one side lacks; open the ones that differ.
+# Two runs of one build draw the same pictures, except `query-editor`, which shows how long the
+# query took. Pictures compare equal only when drawn by the same renderer: lavapipe, Metal and
+# DirectX differ.
+#
+# Uses the server at STUDIO_DEV_BIND (default 127.0.0.1:8787) when one answers there, and
+# otherwise starts script/dev-server and stops it at the end; OMNIGRAPH_BIN, OMNIGRAPH_SERVER_BIN
+# and STUDIO_DEV_DATA reach it. Builds the snapshot tool first (debug profile;
+# STUDIO_SNAPSHOT_PROFILE=release-fast for another). Runs with an empty operator home, so the
+# views show the development graph alone.
+set -euo pipefail
+
+if [[ "${1:-}" == "--compare" ]]; then
+  before=${2:?usage: snapshot-set --compare <before-dir> <after-dir>}
+  after=${3:?usage: snapshot-set --compare <before-dir> <after-dir>}
+  differ=0
+  for path in $( (ls "$before"/*.png "$after"/*.png 2> /dev/null || true) | xargs -n1 basename | sort -u); do
+    if [[ ! -f "$before/$path" ]]; then
+      echo "only after:  $path"; differ=1
+    elif [[ ! -f "$after/$path" ]]; then
+      echo "only before: $path"; differ=1
+    elif cmp -s "$before/$path" "$after/$path"; then
+      echo "same:        $path"
+    else
+      echo "differs:     $path"; differ=1
+    fi
+  done
+  exit "$differ"
+fi
+
+out=${1:?usage: snapshot-set <out-dir> | snapshot-set --compare <before-dir> <after-dir>}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BIND=${STUDIO_DEV_BIND:-127.0.0.1:8787}
+PROFILE=${STUDIO_SNAPSHOT_PROFILE:-dev}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+
+work=$(mktemp -d)
+server=""
+cleanup() {
+  if [[ -n "$server" ]]; then
+    kill "$server" 2> /dev/null || true
+    wait "$server" 2> /dev/null || true
+  fi
+  rm -rf "$work"
+}
+# Only EXIT: bash runs it when a signal ends the script too.
+trap cleanup EXIT
+
+cargo build --quiet --profile "$PROFILE" -p studio --example snapshot --manifest-path "$ROOT/Cargo.toml"
+dir=$PROFILE; [[ $dir == dev ]] && dir=debug
+SNAPSHOT="${CARGO_TARGET_DIR:-$ROOT/target}/$dir/examples/snapshot"
+
+if curl -s -o /dev/null --max-time 2 "http://$BIND/healthz"; then
+  echo "Using the server already at http://$BIND"
+else
+  STUDIO_DEV_BIND=$BIND "$ROOT/script/dev-server" > "$work/server.log" 2>&1 &
+  server=$!
+  # dev-server says "Serving" once both graphs are seeded, and exits on any error before it.
+  until grep -q '^Serving ' "$work/server.log"; do
+    if ! kill -0 "$server" 2> /dev/null; then
+      cat "$work/server.log" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+  grep '^Serving ' "$work/server.log"
+fi
+
+export OMNIGRAPH_HOME="$work/omnigraph-home"
+mkdir -p "$OMNIGRAPH_HOME"
+export OMNIGRAPH_STUDIO_SERVER="http://$BIND"
+export OMNIGRAPH_STUDIO_TOKEN=dev-token
+export OMNIGRAPH_STUDIO_GRAPH=knowledge
+export SNAPSHOT_WAIT_MS=${SNAPSHOT_WAIT_MS:-2000}
+
+PERSON='studio_graph::OpenType={"type_name":"Person"}'
+PAGE='studio_graph::OpenNodePage={"type_name":"Person","id":"person-000001"}'
+QUERY='query people() {\n  match { $p: Person }\n  return { $p.slug, $p.name, $p.title, $p.email }\n  order { $p.name asc }\n}'
+NEW_QUERY="studio_graph::NewQueryWithText={\"text\":\"$QUERY\"}"
+
+# A new filter's property picker; its row "worksAt Company" and that submenu's "owns Project",
+# reached through a point inside the submenu so the pointer never crosses another row.
+FILTER='studio_table::AddFilter|click:317,129'
+SUBMENU='hover:360,371'
+NESTED='hover:500,376|hover:537,607'
+
+# name, then the snapshot steps. Points are window pixels in the default 1440x900 window.
+views=(
+  "person-table|$PERSON"
+  "filter-picker|$PERSON|$FILTER"
+  "filter-submenu|$PERSON|$FILTER|$SUBMENU"
+  "filter-nested-submenu|$PERSON|$FILTER|$SUBMENU|$NESTED"
+  "node-page|$PAGE"
+  "tree|$PAGE|studio_graph::OpenAsTree"
+  "canvas|$PAGE|studio_graph::OpenAsCanvas"
+  "map|studio_graph::OpenMap"
+  "query-editor|$NEW_QUERY|studio_query::Run"
+  "open-graph|studio::OpenGraph"
+)
+
+failed=0
+: > "$out/measure.txt"
+for view in "${views[@]}"; do
+  IFS='|' read -r -a parts <<< "$view"
+  name=${parts[0]}
+  # Each view starts from settings of its own that leave out the status bar's memory and CPU,
+  # which change from run to run, and the update check.
+  data="$work/data/$name"
+  mkdir -p "$data"
+  printf '{ "studio": { "show_performance": false, "auto_update": false } }\n' > "$data/settings.json"
+  if output=$(OMNIGRAPH_STUDIO_DATA=$data "$SNAPSHOT" "$out/$name.png" "${parts[@]:1}" measure:30 2>&1); then
+    echo "$name: $(grep '^measure: 30 frames' <<< "$output" | sed 's/^measure: //')" | tee -a "$out/measure.txt"
+  else
+    failed=1
+    echo "$name: failed: $(grep -v '^snapshot data\|^note: ' <<< "$output" | grep . | tail -1)" >&2
+  fi
+done
+echo "$out"
+exit "$failed"

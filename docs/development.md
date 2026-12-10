@@ -106,6 +106,13 @@ OMNIGRAPH_STUDIO_SERVER=http://127.0.0.1:8787 OMNIGRAPH_STUDIO_TOKEN=dev-token \
   'studio_graph::OpenType={"type_name":"Person"}'
 ```
 
+`script/snapshot-set` draws a fixed set of views that way, one PNG each (the Person table, its
+filter picker, a node page, the tree, the canvas, the map, the query editor with a query run, and
+the Open dialog), starting `script/dev-server` when nothing answers. Run it on two builds and
+compare: `script/snapshot-set before/`, then `script/snapshot-set after/`, then
+`script/snapshot-set --compare before/ after/`. The compatibility workflow runs it against the
+pinned release and keeps the PNGs as the run's artifacts.
+
 The same tool records the README's demo: `script/dev-server`, then `script/demo-video`, which
 records the story in `demo/story.steps` and frames it with Remotion. See
 [demo-video.md](demo-video.md) for what to install, how to change the story, and how to put a
