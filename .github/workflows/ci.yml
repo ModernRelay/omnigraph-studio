@@ -100,6 +100,7 @@ jobs:
       - run: python3 script/check-design-tokens.py
       - run: python3 script/check-brand.py
       - run: python3 script/check-pins.py
+      - run: python3 script/check-zed-pin.py
       - run: python3 script/check-compat-docs.py
       - run: python3 script/test_release_files.py
       - run: python3 script/test_measure_expand_all.py
