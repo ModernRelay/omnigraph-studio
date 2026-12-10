@@ -868,21 +868,23 @@ fn is_build_output(exe: &std::path::Path) -> bool {
         })
 }
 
-/// A test binary Cargo built: in a `deps` directory, named for its crate and the hexadecimal
-/// hash Cargo appends to every file there (`studio_settings-f7f2cad5771331a9`). The name is
-/// enough on its own, so a test whose build directory is not recognised still keeps out of the
-/// person's data.
+/// A test binary Cargo built: named for its crate and the hexadecimal hash Cargo appends
+/// (`studio_settings-f7f2cad5771331a9`), in a `deps` directory, or, as Cargo lays out its build
+/// directory from Rust 1.100, in `build/<crate>/<hash>/out/`. The name is enough on its own, so
+/// a test whose build directory is not recognised still keeps out of the person's data.
 fn is_test_binary(exe: &std::path::Path) -> bool {
-    let in_deps = exe
-        .parent()
-        .and_then(|dir| dir.file_name())
-        .is_some_and(|name| name == "deps");
+    let named = |dir: Option<&std::path::Path>, name: &str| {
+        dir.and_then(|dir| dir.file_name())
+            .is_some_and(|n| n == name)
+    };
+    let in_deps = named(exe.parent(), "deps");
+    let in_build_out = named(exe.parent(), "out") && named(exe.ancestors().nth(4), "build");
     let hashed = exe
         .file_stem()
         .and_then(|stem| stem.to_str())
         .and_then(|stem| stem.rsplit_once('-'))
         .is_some_and(|(_, hash)| !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit()));
-    in_deps && (hashed || is_build_output(exe))
+    (in_deps && (hashed || is_build_output(exe))) || (in_build_out && hashed)
 }
 
 /// Where a graph's saved queries live (spec 007): one folder per graph key ([`overrides_key`])
@@ -1849,6 +1851,19 @@ mod tests {
             "C:/w/elsewhere/debug/deps/studio_settings-f7f2cad5771331a9.exe"
         ));
         assert!(!test("/opt/deps/omnigraph-studio"));
+        // Rust 1.100's build directory: `build/<crate>/<hash>/out/<crate>-<hash>`.
+        assert!(test(
+            "/w/omnigraph-studio/target/debug/build/studio_settings/f2e0a62da67ff2dd/out/studio_settings-f2e0a62da67ff2dd"
+        ));
+        assert!(test(
+            "C:/w/elsewhere/debug/build/studio_settings/f2e0a62da67ff2dd/out/studio_settings-f2e0a62da67ff2dd.exe"
+        ));
+        assert!(!test(
+            "/w/omnigraph-studio/target/debug/build/studio/f2e0a62da67ff2dd/out/omnigraph-studio"
+        ));
+        assert!(!test("/opt/out/studio_settings-f2e0a62da67ff2dd"));
+        let here = std::env::current_exe().unwrap();
+        assert!(is_test_binary(&here), "this test binary: {here:?}");
         let build = std::env::temp_dir().join(format!("studio-build-dir-{}", std::process::id()));
         let run = build.join("debug").join("omnigraph-studio");
         let example = build.join("debug").join("examples").join("snapshot");
