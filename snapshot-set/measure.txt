@@ -1,0 +1,10 @@
+person-table: 30 frames, median 5.49ms, p90 5.97ms, p95 5.99ms, p99 6.22ms, max 8.18ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 5.33ms | allocs median 4050, p95 4050, max 4053, bytes median 1610526
+filter-picker: 30 frames, median 8.91ms, p90 9.48ms, p95 9.54ms, p99 9.68ms, max 12.11ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 9.00ms | allocs median 6302, p95 6302, max 6305, bytes median 2657772
+filter-submenu: 30 frames, median 8.88ms, p90 10.01ms, p95 10.10ms, p99 10.48ms, max 12.87ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 9.33ms | allocs median 7698, p95 7698, max 7701, bytes median 3440776
+filter-nested-submenu: 30 frames, median 10.44ms, p90 11.90ms, p95 11.94ms, p99 12.75ms, max 13.88ms | cpu median 10.00ms, p95 10.00ms, p99 20.00ms, mean 10.67ms | allocs median 8635, p95 8635, max 8642, bytes median 3942394
+node-page: 30 frames, median 2.54ms, p90 3.22ms, p95 3.25ms, p99 3.51ms, max 4.46ms | cpu median 0.00ns, p95 0.00ns, p99 10.00ms, mean 666.67µs | allocs median 2264, p95 2264, max 2269, bytes median 937779
+tree: 30 frames, median 2.48ms, p90 3.52ms, p95 3.95ms, p99 5.08ms, max 10.14ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 1.00ms | allocs median 2445, p95 2445, max 2448, bytes median 1039434
+canvas: 30 frames, median 2.89ms, p90 3.08ms, p95 3.15ms, p99 4.35ms, max 8.16ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 3.33ms | allocs median 2435, p95 2435, max 2438, bytes median 1279098
+map: 30 frames, median 2.57ms, p90 2.68ms, p95 2.79ms, p99 2.84ms, max 4.02ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 2.67ms | allocs median 2245, p95 2245, max 2251, bytes median 1155617
+query-editor: 30 frames, median 8.35ms, p90 10.08ms, p95 10.49ms, p99 10.86ms, max 11.04ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 8.67ms | allocs median 3663, p95 3663, max 3666, bytes median 1617202
+open-graph: 30 frames, median 5.78ms, p90 6.29ms, p95 6.30ms, p99 6.59ms, max 8.33ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 5.67ms | allocs median 4642, p95 4642, max 4645, bytes median 1986855
