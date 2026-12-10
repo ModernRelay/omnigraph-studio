@@ -1,7 +1,7 @@
 //! One type's table (spec 004): keyset pages pinned to one commit, engine-side filters and
 //! counts, a cell cursor, value-bound cell edits with their three outcomes, and a peek.
 //!
-//! The grid is Zed's `ui::Table` (`crates/ui/src/components/data_table.rs` at v1.27.0) in the
+//! The grid is Zed's `ui::Table` (`crates/ui/src/components/data_table.rs` at v1.32.0, as at v1.27.0) in the
 //! configuration Zed's `tabular_data_preview` uses: resizable columns, the first column pinned,
 //! rows virtualized by `uniform_list`.
 

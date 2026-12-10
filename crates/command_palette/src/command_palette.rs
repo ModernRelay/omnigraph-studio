@@ -9,7 +9,8 @@
 //!
 //! Layer 5 (`docs/architecture.md`). Plan: `specs/002-app-shell/plan.md`.
 //!
-// Written after zed-industries/zed crates/command_palette/src/command_palette.rs @ v1.27.0: the
+// Written after zed-industries/zed crates/command_palette/src/command_palette.rs @ v1.27.0
+// (compared at v1.32.0, 53049128: only Zed's fuzzy matcher's options changed): the
 // palette lists `window.available_actions` captured from the previously focused element,
 // restores that focus, then dispatches. Studio does not depend on Zed's `picker`, which needs
 // `project` and `workspace`; the list, matching and persistence are Studio's own.

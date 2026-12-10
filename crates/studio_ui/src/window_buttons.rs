@@ -14,7 +14,8 @@
 //! font on Windows: the buttons can then be drawn, and looked at, where no Windows is at hand.
 
 // Forked from zed-industries/zed crates/platform_title_bar/src/platforms/platform_windows.rs
-// and crates/platform_title_bar/src/platforms/platform_linux.rs @ c84af5b99cbc
+// and crates/platform_title_bar/src/platforms/platform_linux.rs @ c84af5b99cbc (compared at
+// 530491286565, v1.32.0: the drawings are unchanged)
 
 use std::rc::Rc;
 

@@ -3,7 +3,9 @@
 //! c4273271, which adds only a `spacing` option for Zed's `ListItem` rows, drawn here as
 //! `MenuRow`; carried to v1.27.0, c84af5b9: a submenu is drawn from its own trigger row, beside
 //! it on whichever side has room, nested submenus stack by depth, and the pointer may cross to
-//! a submenu anywhere within its padded bounds). Copyright Zed Industries, licensed
+//! a submenu anywhere within its padded bounds; it stays at v1.27.0: Zed's changes to
+//! v1.32.0 add submenus that hold a view, custom triggers and refreshing persistent submenus, and
+//! fix a bug those brought, none of which Studio's menus have). Copyright Zed Industries, licensed
 //! GPL-3.0-or-later as Studio is, and restyled after Tower's menus: a floating card with the
 //! modal's fill, hairline and shadow, rows 26 px high inset within its corner, the hovered or
 //! keyboard-highlighted row on a faint ink fill, quiet group headers and hairline separators. Its

@@ -4,9 +4,9 @@ Studio depends on Zed's crates from git, all at one release tag (constitution XI
 are not published to crates.io, and Zed's main branch changes daily, so the pin moves only on
 purpose.
 
-**Current pin:** `v1.27.0` (commit `c84af5b99cbc366d675064e52b23664a015b6e35`, released
-2026-11-04). Rust `1.98.1`, Zed's toolchain at that tag. From this tag GPUI requires macOS 12
-or later, which `script/bundle-mac` declares and `.cargo/config.toml` links for.
+**Current pin:** `v1.32.0` (commit `53049128656d3c46bf910399794d78b2ae83c10e`, released
+2026-12-09). Rust `1.100.0`, Zed's toolchain at that tag. GPUI requires macOS 12 or later (from
+Zed v1.27.0), which `script/bundle-mac` declares and `.cargo/config.toml` links for.
 
 ## What Studio takes from Zed
 
