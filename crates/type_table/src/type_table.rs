@@ -50,7 +50,8 @@ use blob_view::BlobView;
 use cards::TypeCards;
 use node_page::NodePage;
 use peek::{NodePeek, PeekSubject};
-use table::{Opening, TypeTable};
+use table::Opening;
+pub use table::TypeTable;
 use text_editor::TextEditor;
 use types_list::TypesList;
 

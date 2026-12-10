@@ -24,6 +24,7 @@ members = [
     "crates/oauth_client",
     "crates/address",
     "crates/model",
+    "crates/studio_bench",
     "grammars/tree-sitter-gq",
     "grammars/tree-sitter-pg",
 ]
@@ -101,6 +102,8 @@ omnigraph-config = { git = "https://github.com/ModernRelay/omnigraph", tag = "v0
 
 # Third party
 anyhow = "1"
+# The benchmark harness `#[gpui::bench]` drives, the version gpui's `bench-support` links (0.8).
+criterion = { version = "0.8", default-features = false }
 futures = "0.3"
 libc = "0.2"
 log = "0.4"

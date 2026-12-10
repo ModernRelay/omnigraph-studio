@@ -27,6 +27,7 @@ other: what two features share moves down a layer.
 | 4 | `change_cards` | One way to show a change (spec 033), wherever Studio shows one: an entity's row and card, its relationship lines, a run's row, the kind's mark, the summary line by type, a listed commit's counts, the states of a change being read, empty or across a schema change, the button that opens a change's node | `gpui`, `ui`, `studio_ui`, `studio_actions`, `graph_store`, `gq_language` |
 | 5 | `command_palette`, `type_table`, `relationship_tree`, `graph_canvas`, `query_editor`, `review`, `history` | One surface each | layers 0–4 |
 | 6 | `studio` | The binary: initialises every crate in order, menus, windows, single instance, URL scheme | everything |
+| 6 | `studio_bench` | Studio's benchmarks (`cargo bench -p studio_bench`): a recorded server behind a session and the bootstrap a view needs; built without any crate's `test-support` (`script/check-bench-features`) | `gpui` and `gpui_platform` with `bench-support`, the crates it measures |
 
 `studio_workspace` is forked and trimmed from Zed's `workspace`, without projects,
 collaboration or Zed's database (spec 002). `command_palette` is forked from Zed's `picker` and
@@ -142,6 +143,9 @@ write that matched nothing, or a 412, reopens the draft.
   schemas, and `every_route_the_client_calls_is_in_the_contract` makes
   each of the client's calls once and checks that its method and path are one of the
   document's routes.
+- Benchmarks in `studio_bench` (`#[gpui::bench]`, Criterion), never timed tests: a test runs on
+  the deterministic test scheduler with test doubles for text and drawing, which a measurement must
+  not have (`docs/drawing.md`, "Benchmarks").
 - macOS screenshot tests for the main views, once the views exist.
 
 ## Connecting to graphs

@@ -42,5 +42,9 @@ studio_theme = { workspace = true, features = ["test-support"] }
 studio_workspace = { workspace = true, features = ["test-support"] }
 studio_settings = { workspace = true, features = ["test-support"] }
 
+[features]
+# `Analysis`, for `studio_bench`'s `query_analysis`.
+bench-support = []
+
 [lints]
 workspace = true

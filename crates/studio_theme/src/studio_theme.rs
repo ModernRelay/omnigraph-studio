@@ -69,14 +69,21 @@ impl AssetSource for Assets {
 
 impl Assets {
     /// Loads Zed's bundled fonts and Studio's Inter into the text system.
+    ///
+    /// Zed's fonts are read from these assets, not from the app's asset source as Zed's
+    /// `Assets::load_fonts` reads them: the same bytes where the app's source is these assets
+    /// (`studio::main`), and an app without one, a benchmark's (`studio_bench`), still gets them.
     pub fn load_fonts(&self, cx: &App) -> gpui::Result<()> {
-        assets::Assets.load_fonts(cx)?;
-        cx.text_system().add_fonts(
-            STUDIO_FONTS
-                .iter()
-                .map(|font| Cow::Borrowed(*font))
-                .collect(),
-        )
+        let mut fonts = Vec::new();
+        for path in self.list("fonts")? {
+            if path.ends_with(".ttf")
+                && let Some(font) = self.load(&path)?
+            {
+                fonts.push(font);
+            }
+        }
+        fonts.extend(STUDIO_FONTS.iter().map(|font| Cow::Borrowed(*font)));
+        cx.text_system().add_fonts(fonts)
     }
 }
 

@@ -31,6 +31,7 @@ LAYERS = {
     "review": 5,
     "history": 5,
     "studio": 6,
+    "studio_bench": 6,
 }
 NO_GPUI = {
     "address",

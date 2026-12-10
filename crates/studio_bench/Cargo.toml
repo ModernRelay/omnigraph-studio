@@ -1,0 +1,55 @@
+[package]
+name = "studio_bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Studio's benchmarks, in a package of their own: Cargo unifies features across every target of a
+# package, and the crates benchmarked here turn on `test-support` for their own tests, which a
+# benchmark must not have (`script/check-bench-features`).
+
+[lib]
+path = "src/studio_bench.rs"
+bench = false
+
+[dependencies]
+anyhow = { workspace = true }
+editor = { workspace = true }
+futures = { workspace = true }
+gq_language = { workspace = true }
+gpui = { workspace = true, features = ["bench-support"] }
+gpui_platform = { workspace = true, features = ["bench-support"] }
+graph_canvas = { workspace = true, features = ["bench-support"] }
+graph_client = { workspace = true }
+graph_store = { workspace = true }
+http_client = { workspace = true }
+query_editor = { workspace = true, features = ["bench-support"] }
+serde_json = { workspace = true }
+studio_theme = { workspace = true }
+type_table = { workspace = true, features = ["bench-support"] }
+url = { workspace = true }
+
+[dev-dependencies]
+# `#[gpui::bench]` and `gpui::bench_group!` name `criterion` from the benchmark's own crate at
+# Zed v1.27.0; the version is the one gpui's `bench-support` links.
+criterion = { workspace = true }
+
+[[bench]]
+name = "type_table_frame"
+harness = false
+
+[[bench]]
+name = "review_fold"
+harness = false
+
+[[bench]]
+name = "canvas_layout"
+harness = false
+
+[[bench]]
+name = "query_analysis"
+harness = false
+
+[lints]
+workspace = true
