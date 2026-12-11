@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use deep_link::DeepLink;
 use gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, Global, Window, WindowBounds,
-    WindowHandle, WindowOptions, px, size,
+    App, AppContext as _, Context, Entity, Focusable as _, Global, TaskExt as _, Window,
+    WindowBounds, WindowHandle, WindowOptions, px, size,
 };
 use graph_store::graph_list::{At, Entry, Origin};
 use graph_store::{ConnectionRegistry, open_session, open_session_behind};
@@ -115,7 +115,7 @@ pub fn init(cx: &mut App) {
             ask_for_graph(&workspace, window, cx);
             workspace
         })
-        .ok();
+        .detach_and_log_err(cx);
     });
     cx.on_action(|_: &About, cx| about::open_about(cx));
     // App-wide, so the app menu reaches them with no Studio window in front, and each offered
@@ -425,27 +425,25 @@ fn remove_telemetry_files(data_dir: &std::path::Path) {
 /// window asking for a graph. A managed graph's window waits, briefly, for its control plane's
 /// kept sign-in, and no window shows until it can show its graphs: an empty one would flash
 /// "No graph open" first. Links that come meanwhile, by argument or by the platform's open-URL
-/// event, wait for the windows and open after them ([`Restoring`]), so a reopened window never
-/// takes or closes a link's.
+/// event, wait for the windows and open after them ([`WindowsOpening`]), so a reopened window
+/// never takes or closes a link's.
 pub fn open_windows(cx: &mut App) {
-    if cx.default_global::<Restoring>().running {
+    if cx.default_global::<WindowsOpening>().running {
         return;
     }
     if environment_graph(cx).is_some() {
         // A run for the environment's graph opens that alone, and keeps the windows the last
         // ordinary run saved for the next one.
         studio_workspace::keep_saved_windows(cx);
-        cx.open_window(window_options(None, cx), build_workspace)
-            .ok();
-        return;
+        let opening = cx.open_window(window_options(None, cx), build_workspace);
+        return after_opening(vec![(opening, ())], |_, _| {}, cx);
     }
     let saved = studio_workspace::load_windows();
     if saved.is_empty() {
-        cx.open_window(window_options(None, cx), build_workspace)
-            .ok();
-        return;
+        let opening = cx.open_window(window_options(None, cx), build_workspace);
+        return after_opening(vec![(opening, ())], |_, _| {}, cx);
     }
-    cx.default_global::<Restoring>().running = true;
+    cx.default_global::<WindowsOpening>().running = true;
     let reading = planes_reading(&saved, cx);
     if reading.is_empty() {
         reopen_saved(saved, cx);
@@ -468,39 +466,102 @@ pub fn open_windows(cx: &mut App) {
 
 /// Opens the saved windows and gives each its graphs, then the links that waited.
 fn reopen_saved(saved: Vec<SavedWindow>, cx: &mut App) {
-    let opened: Vec<_> = saved
+    let opening = saved
         .into_iter()
-        .filter_map(|saved| {
+        .map(|saved| {
             let bounds = saved.bounds(cx);
-            let handle = cx
-                .open_window(window_options(bounds, cx), new_workspace)
-                .ok()?;
-            Some((handle, saved))
+            (
+                cx.open_window(window_options(bounds, cx), new_workspace),
+                saved,
+            )
         })
         .collect();
-    fill_reopened(opened, cx);
-    restored(cx);
+    after_opening(opening, fill_reopened, cx);
 }
 
-/// The windows the last run left open are being reopened: the links that come meanwhile wait,
-/// and open once they are ([`restored`]).
+/// A window being opened: GPUI opens it on a later turn of the main thread.
+type Opening<V> = gpui::Task<gpui::Result<WindowHandle<V>>>;
+
+/// Windows Studio is opening where it would otherwise find one: for its start
+/// ([`open_windows`]), for a link or a message with no window to go to ([`open_link_window`]),
+/// and About. A window being opened is not yet among the app's windows, so what would choose a
+/// window meanwhile waits ([`when_windows_open`]) and chooses once they are open
+/// ([`windows_opened`]): a link would otherwise open a second window beside the one opening for
+/// it, or one that a reopened window then takes, and About a second About.
 #[derive(Default)]
-struct Restoring {
+struct WindowsOpening {
     running: bool,
-    links: Vec<String>,
+    waiting: std::collections::VecDeque<Waiting>,
 }
 
-impl Global for Restoring {}
+/// What waits for the windows being opened: it chooses a window once they are open.
+type Waiting = Box<dyn FnOnce(&mut App)>;
 
-/// The saved windows are open: each link that waited for them opens now, in the window that has
-/// its graph or a new one ([`open_link_graph`]).
-fn restored(cx: &mut App) {
-    let restoring = cx.default_global::<Restoring>();
-    restoring.running = false;
-    for link in std::mem::take(&mut restoring.links) {
-        open_link(&link, cx);
-        link_opened(cx);
+impl Global for WindowsOpening {}
+
+/// Runs `then` now, or once the windows being opened are open.
+pub(crate) fn when_windows_open(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    let opening = cx.default_global::<WindowsOpening>();
+    if opening.running {
+        opening.waiting.push_back(Box::new(then));
+    } else {
+        then(cx);
     }
+}
+
+/// Waits for the windows `opening`, gives those that opened to `fill`, then runs what waited for
+/// them ([`windows_opened`]). A window that does not open is logged and left out.
+pub(crate) fn after_opening<V: 'static, T: 'static>(
+    opening: Vec<(Opening<V>, T)>,
+    fill: impl FnOnce(Vec<(WindowHandle<V>, T)>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    cx.default_global::<WindowsOpening>().running = true;
+    cx.spawn(async move |cx| {
+        let mut opened = Vec::new();
+        for (window, value) in opening {
+            match window.await {
+                Ok(handle) => opened.push((handle, value)),
+                Err(error) => log::error!("A window did not open: {error:#}"),
+            }
+        }
+        cx.update(|cx| {
+            fill(opened, cx);
+            windows_opened(cx);
+        });
+    })
+    .detach();
+}
+
+/// The windows being opened are open: what waited for them runs now, in order, each choosing
+/// among them (a link opens in the window that has its graph, or a new one:
+/// [`open_link_graph`]). One that opens a window again leaves the rest waiting for that one.
+fn windows_opened(cx: &mut App) {
+    cx.default_global::<WindowsOpening>().running = false;
+    loop {
+        let opening = cx.default_global::<WindowsOpening>();
+        if opening.running {
+            return;
+        }
+        let Some(then) = opening.waiting.pop_front() else {
+            return;
+        };
+        then(cx);
+    }
+}
+
+/// Opens a window for a link, or for a message with no window to show it in, and does `work` in
+/// it as it opens. What would choose a window meanwhile waits for it ([`WindowsOpening`]).
+fn open_link_window(
+    work: impl FnOnce(&Entity<Workspace>, &mut Window, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let opening = cx.open_window(window_options(None, cx), move |window, cx| {
+        let workspace = new_workspace(window, cx);
+        work(&workspace, window, cx);
+        workspace
+    });
+    after_opening(vec![(opening, ())], |_, _| {}, cx);
 }
 
 /// What a start waits for before it reopens windows on managed clusters: each control plane
@@ -766,11 +827,13 @@ fn open_initial_graph(workspace: &Entity<Workspace>, window: &mut Window, cx: &m
 /// it is. A window that waited for it to ask for a graph asks then, if the link left it with
 /// none ([`link_opened`]).
 pub fn open_link(link: &str, cx: &mut App) {
-    let restoring = cx.default_global::<Restoring>();
-    if restoring.running {
-        restoring.links.push(link.to_owned());
+    if cx.default_global::<WindowsOpening>().running {
         cx.default_global::<LinksWaiting>().count += 1;
-        return;
+        let link = link.to_owned();
+        return when_windows_open(cx, move |cx| {
+            open_link(&link, cx);
+            link_opened(cx);
+        });
     }
     let registry = ConnectionRegistry::global(cx);
     if !registry.read(cx).sources_read() {
@@ -937,21 +1000,16 @@ fn ask_to_add(
         );
         window.activate_window();
     };
-    match link_window(cx) {
-        Some(handle) => {
-            cx.update_window(handle, |_, window, cx| ask(window, cx))
-                .ok();
+    when_windows_open(cx, move |cx| {
+        match link_window(cx) {
+            Some(handle) => {
+                cx.update_window(handle, |_, window, cx| ask(window, cx))
+                    .ok();
+            }
+            None => open_link_window(move |_, window, cx| ask(window, cx), cx),
         }
-        None => {
-            cx.open_window(window_options(None, cx), move |window, cx| {
-                let workspace = new_workspace(window, cx);
-                ask(window, cx);
-                workspace
-            })
-            .ok();
-        }
-    }
-    cx.activate(true);
+        cx.activate(true);
+    });
 }
 
 /// How long a link waits for the person to sign in to the control plane it names.
@@ -1040,25 +1098,20 @@ fn ask_for_sign_in(plane: &Entity<graph_store::ControlPlane>, cx: &mut App) {
         });
         window.activate_window();
     };
-    match link_window(cx) {
-        Some(handle) => {
-            cx.update_window(handle, |root, window, cx| {
-                if let Ok(workspace) = root.downcast::<Workspace>() {
-                    show(&workspace, window, cx);
-                }
-            })
-            .ok();
+    when_windows_open(cx, move |cx| {
+        match link_window(cx) {
+            Some(handle) => {
+                cx.update_window(handle, |root, window, cx| {
+                    if let Ok(workspace) = root.downcast::<Workspace>() {
+                        show(&workspace, window, cx);
+                    }
+                })
+                .ok();
+            }
+            None => open_link_window(show, cx),
         }
-        None => {
-            cx.open_window(window_options(None, cx), move |window, cx| {
-                let workspace = new_workspace(window, cx);
-                show(&workspace, window, cx);
-                workspace
-            })
-            .ok();
-        }
-    }
-    cx.activate(true);
+        cx.activate(true);
+    });
 }
 
 /// The question a cluster link asks, and the entry it adds, from what the control plane
@@ -1137,76 +1190,73 @@ fn open_link_graph(
     action: Option<Box<dyn gpui::Action>>,
     cx: &mut App,
 ) {
-    let window = match window_holding(&connection, &graph, cx) {
-        Some((handle, session)) => {
-            if let Err(message) = check_graph_connection(&connection, &session, cx) {
-                return tell(cx, ToastKind::Error, message);
-            }
-            Some(handle)
-        }
-        None => graphless_window(cx),
-    };
-    let open_in = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
-        // The link is what the person asked for now: a dialog in the window ("Open a graph",
-        // shown at a start with no graph) gives way to it. One that cannot close yet (a write
-        // running) keeps the focus, with the link opened under it.
-        let dialog_stays = !workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
-        // The branch the graph is open on, when the link names another: every tab of it reads,
-        // and writes to, the link's from now on, which the window says.
-        let moved_from = named_branch.as_ref().and_then(|named| {
-            let url = connection.read(cx).server.url.clone();
-            let session = workspace.read(cx).open_session_for(&url, &graph, cx)?;
-            let now = session.read(cx).branch.clone();
-            (now != *named).then_some(now)
-        });
-        // The graph, if the window has it open, moved to the branch the link names; else opened
-        // here.
-        show_graph_in(
-            workspace,
-            connection.clone(),
-            graph.clone(),
-            named_branch.clone(),
-            window,
-            cx,
-        );
-        if !dialog_stays {
-            let focus = workspace.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
-        }
-        if let (Some(from), Some(to)) = (moved_from, &named_branch) {
-            let message = format!(
-                "{} moved from {from} to {to}, the branch the link names",
-                graph
-            );
-            workspace.update(cx, |workspace, cx| {
-                workspace.show_toast(ToastKind::Info, message, cx)
-            });
-        }
-        if let Some(action) = action {
-            window.dispatch_action(action, cx);
-        }
-        window.activate_window();
-    };
-    match window {
-        // Through the untyped handle, so the workspace is not held while it is opened into.
-        Some(handle) => {
-            cx.update_window(handle, |root, window, cx| {
-                if let Ok(workspace) = root.downcast::<Workspace>() {
-                    open_in(&workspace, window, cx);
+    // The windows it chooses among include one being opened, perhaps for this graph.
+    when_windows_open(cx, move |cx| {
+        let window = match window_holding(&connection, &graph, cx) {
+            Some((handle, session)) => {
+                if let Err(message) = check_graph_connection(&connection, &session, cx) {
+                    return tell(cx, ToastKind::Error, message);
                 }
-            })
-            .ok();
+                Some(handle)
+            }
+            None => graphless_window(cx),
+        };
+        let open_in = move |workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App| {
+            // The link is what the person asked for now: a dialog in the window ("Open a graph",
+            // shown at a start with no graph) gives way to it. One that cannot close yet (a write
+            // running) keeps the focus, with the link opened under it.
+            let dialog_stays =
+                !workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
+            // The branch the graph is open on, when the link names another: every tab of it reads,
+            // and writes to, the link's from now on, which the window says.
+            let moved_from = named_branch.as_ref().and_then(|named| {
+                let url = connection.read(cx).server.url.clone();
+                let session = workspace.read(cx).open_session_for(&url, &graph, cx)?;
+                let now = session.read(cx).branch.clone();
+                (now != *named).then_some(now)
+            });
+            // The graph, if the window has it open, moved to the branch the link names; else opened
+            // here.
+            show_graph_in(
+                workspace,
+                connection.clone(),
+                graph.clone(),
+                named_branch.clone(),
+                window,
+                cx,
+            );
+            if !dialog_stays {
+                let focus = workspace.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            if let (Some(from), Some(to)) = (moved_from, &named_branch) {
+                let message = format!(
+                    "{} moved from {from} to {to}, the branch the link names",
+                    graph
+                );
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(ToastKind::Info, message, cx)
+                });
+            }
+            if let Some(action) = action {
+                window.dispatch_action(action, cx);
+            }
+            window.activate_window();
+        };
+        match window {
+            // Through the untyped handle, so the workspace is not held while it is opened into.
+            Some(handle) => {
+                cx.update_window(handle, |root, window, cx| {
+                    if let Ok(workspace) = root.downcast::<Workspace>() {
+                        open_in(&workspace, window, cx);
+                    }
+                })
+                .ok();
+            }
+            None => open_link_window(open_in, cx),
         }
-        None => {
-            cx.open_window(window_options(None, cx), move |window, cx| {
-                let workspace = new_workspace(window, cx);
-                open_in(&workspace, window, cx);
-                workspace
-            })
-            .ok();
-        }
-    }
-    cx.activate(true);
+        cx.activate(true);
+    });
 }
 
 /// A session at the same endpoint may be on another connection (the environment's development
@@ -1324,7 +1374,7 @@ fn log_to_reveal(file: &std::path::Path) -> Result<LogPlace, String> {
 /// Says what did not happen (a link that did not open, a file not written), in a window if
 /// there is one. Deferred by a caller in a window's dispatch, which holds that window.
 pub(crate) fn tell(cx: &mut App, kind: ToastKind, message: String) {
-    match link_window(cx) {
+    when_windows_open(cx, move |cx| match link_window(cx) {
         Some(handle) => {
             cx.update_window(handle, |root, _, cx| {
                 if let Ok(workspace) = root.downcast::<Workspace>() {
@@ -1335,16 +1385,14 @@ pub(crate) fn tell(cx: &mut App, kind: ToastKind, message: String) {
         }
         // A window opened to say it asks for a graph, as an empty one does: the message may
         // point at "Open a graph".
-        None => {
-            cx.open_window(window_options(None, cx), move |window, cx| {
-                let workspace = new_workspace(window, cx);
+        None => open_link_window(
+            move |workspace, window, cx| {
                 workspace.update(cx, |workspace, cx| workspace.show_toast(kind, message, cx));
-                ask_for_graph(&workspace, window, cx);
-                workspace
-            })
-            .ok();
-        }
-    }
+                ask_for_graph(workspace, window, cx);
+            },
+            cx,
+        ),
+    });
 }
 
 #[cfg(test)]
@@ -1698,7 +1746,7 @@ mod start_tests {
     #[gpui::test]
     fn a_link_that_starts_studio_survives_the_reopened_windows(cx: &mut TestAppContext) {
         let (_registry, saved) = two_graphs(cx);
-        cx.update(|cx| cx.default_global::<Restoring>().running = true);
+        cx.update(|cx| cx.default_global::<WindowsOpening>().running = true);
         cx.update(|cx| open_link(KNOWLEDGE_LINK, cx));
         cx.run_until_parked();
         assert!(
@@ -1711,7 +1759,29 @@ mod start_tests {
             windows_graphs(cx),
             [vec!["strategy".to_owned()], vec!["knowledge".to_owned()]]
         );
-        assert!(!cx.read(|cx| cx.global::<Restoring>().running));
+        assert!(!cx.read(|cx| cx.global::<WindowsOpening>().running));
+    }
+
+    /// Links that come together with no window open (the platform hands over several at once)
+    /// choose their windows one after another: GPUI opens a window on a later turn, and a link
+    /// that did not wait for the one opening would open another beside it. Two links to one
+    /// graph show it in one window; a link to another graph still takes a window of its own.
+    #[gpui::test]
+    fn links_that_come_together_wait_for_the_window_the_first_opens(cx: &mut TestAppContext) {
+        let (_registry, _) = two_graphs(cx);
+        let strategy = "omnigraph-studio://graph?server=http://127.0.0.1:8787&graph=strategy";
+        cx.update(|cx| {
+            open_link(KNOWLEDGE_LINK, cx);
+            open_link(KNOWLEDGE_LINK, cx);
+            open_link(strategy, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            windows_graphs(cx),
+            [vec!["knowledge".to_owned()], vec!["strategy".to_owned()]]
+        );
+        assert_eq!(cx.read(|cx| cx.windows().len()), 2, "no window left empty");
+        assert!(!cx.read(|cx| cx.global::<WindowsOpening>().running));
     }
 
     /// A link to a graph no window has opens it in a new window: the window the person works in

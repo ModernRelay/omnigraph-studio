@@ -20,8 +20,13 @@ pub(crate) fn version_line() -> String {
     format!("Version {}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Opens the About window, or brings the open one forward.
+/// Opens the About window, or brings the open one forward: once the windows being opened are
+/// open, as one of them may be About ([`crate::when_windows_open`]).
 pub(crate) fn open_about(cx: &mut App) {
+    crate::when_windows_open(cx, open_or_raise);
+}
+
+fn open_or_raise(cx: &mut App) {
     if let Some(open) = cx
         .windows()
         .into_iter()
@@ -51,13 +56,13 @@ pub(crate) fn open_about(cx: &mut App) {
         app_id: Some("com.modernrelay.omnigraph-studio".into()),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    let opening = cx.open_window(options, |window, cx| {
         let about = cx.new(|cx| AboutWindow::new(window, cx));
         let focus = about.read(cx).focus_handle.clone();
         window.focus(&focus, cx);
         about
-    })
-    .ok();
+    });
+    crate::after_opening(vec![(opening, ())], |_, _| {}, cx);
 }
 
 pub(crate) struct AboutWindow {

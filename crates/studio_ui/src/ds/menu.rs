@@ -5,7 +5,8 @@
 //! it on whichever side has room, nested submenus stack by depth, and the pointer may cross to
 //! a submenu anywhere within its padded bounds; it stays at v1.27.0: Zed's changes to
 //! v1.32.0 add submenus that hold a view, custom triggers and refreshing persistent submenus, and
-//! fix a bug those brought, none of which Studio's menus have). Copyright Zed Industries, licensed
+//! fix a bug those brought, and to v1.33.0-pre a parent key context for a menu's bindings, none
+//! of which Studio's menus have). Copyright Zed Industries, licensed
 //! GPL-3.0-or-later as Studio is, and restyled after Tower's menus: a floating card with the
 //! modal's fill, hairline and shadow, rows 26 px high inset within its corner, the hovered or
 //! keyboard-highlighted row on a faint ink fill, quiet group headers and hairline separators. Its
@@ -1942,17 +1943,17 @@ mod tests {
     #[gpui::test]
     fn a_long_menu_scrolls_to_the_highlighted_entry(cx: &mut TestAppContext) {
         cx.update(studio_theme::init_test);
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    ContextMenu::build(window, cx, |menu, _, _| {
-                        (0..200).fold(menu, |menu, i| {
-                            menu.entry(format!("Font {i}"), None, |_, _| {})
-                        })
+        let opening = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                ContextMenu::build(window, cx, |menu, _, _| {
+                    (0..200).fold(menu, |menu, i| {
+                        menu.entry(format!("Font {i}"), None, |_, _| {})
                     })
                 })
             })
-            .expect("open menu window");
+        });
+        cx.run_until_parked();
+        let window = gpui::block_on(opening).expect("open menu window");
         let menu = window.root(cx).expect("menu root");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, _| window.activate_window());
@@ -1971,27 +1972,27 @@ mod tests {
             studio_theme::init_test(cx);
         });
 
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    let build_menu =
-                        |menu: ContextMenu, _: &mut Window, _: &mut Context<ContextMenu>| {
-                            menu.header("Options")
-                                .entry("First", None, |_, _| {})
-                                .separator()
-                                .item(
-                                    ContextMenuEntry::new("Checked")
-                                        .toggleable(IconPosition::Start, true),
-                                )
-                        };
-                    if persistent {
-                        ContextMenu::build_persistent(window, cx, build_menu)
-                    } else {
-                        ContextMenu::build(window, cx, build_menu)
-                    }
-                })
+        let opening = cx.update(|cx| {
+            cx.open_window(Default::default(), move |window, cx| {
+                let build_menu = |menu: ContextMenu,
+                                  _: &mut Window,
+                                  _: &mut Context<ContextMenu>| {
+                    menu.header("Options")
+                        .entry("First", None, |_, _| {})
+                        .separator()
+                        .item(
+                            ContextMenuEntry::new("Checked").toggleable(IconPosition::Start, true),
+                        )
+                };
+                if persistent {
+                    ContextMenu::build_persistent(window, cx, build_menu)
+                } else {
+                    ContextMenu::build(window, cx, build_menu)
+                }
             })
-            .expect("open menu window");
+        });
+        cx.run_until_parked();
+        let window = gpui::block_on(opening).expect("open menu window");
         let menu = window.root(cx).expect("menu root");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let focus_events = Rc::new(Cell::new(0));
