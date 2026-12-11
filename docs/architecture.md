@@ -137,15 +137,15 @@ write that matched nothing, or a 412, reopens the draft.
 
 - `#[gpui::test]` for views and entities, against `graph_client` driven by Zed's
   `FakeHttpClient` with recorded responses.
+- Benchmarks in `studio_bench` (`#[gpui::bench]`, Criterion), never timed tests: a test runs on
+  the deterministic test scheduler with test doubles for text and drawing, which a measurement must
+  not have (`docs/drawing.md`, "Benchmarks").
 - `graph_client` and `gq_language` have plain unit tests; they do not depend on GPUI.
 - `crates/graph_client/openapi/omnigraph-0.18.1.json` (Omnigraph `v0.18.1`, contract 0.14) is the contract:
   `graph_client`'s contract tests check every DTO's fields and every enum's variants against its
   schemas, and `every_route_the_client_calls_is_in_the_contract` makes
   each of the client's calls once and checks that its method and path are one of the
   document's routes.
-- Benchmarks in `studio_bench` (`#[gpui::bench]`, Criterion), never timed tests: a test runs on
-  the deterministic test scheduler with test doubles for text and drawing, which a measurement must
-  not have (`docs/drawing.md`, "Benchmarks").
 - macOS screenshot tests for the main views, once the views exist.
 
 ## Connecting to graphs
