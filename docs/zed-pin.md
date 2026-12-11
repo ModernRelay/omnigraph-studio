@@ -4,14 +4,6 @@ Studio depends on Zed's crates from git, all at one release tag (constitution XI
 are not published to crates.io, and Zed's main branch changes daily, so the pin moves only on
 purpose.
 
-GPUI is published to crates.io (`gpui` 0.3.0 and later, from its own repository,
-[zed-industries/gpui](https://github.com/zed-industries/gpui), since 2026-12-09), but Studio
-does not take it from there. Zed's `ui`, `editor`, `theme` and the rest are built on the `gpui`
-Zed's own workspace names, so Studio takes GPUI from the same Zed tag: a crates.io `gpui` beside
-them would be a second GPUI in the build, with its own `App` and `Window` types. Up to Zed
-v1.32.0 that `gpui` is `crates/gpui` in Zed's repository. From v1.33.0 (a pre-release on 2026-12-09), Zed takes it from
-zed-industries/gpui at a git revision, which is then the revision Studio's pin uses too.
-
 **Current pin:** `v1.27.0` (commit `c84af5b99cbc366d675064e52b23664a015b6e35`, released
 2026-11-04). Rust `1.98.1`, Zed's toolchain at that tag. From this tag GPUI requires macOS 12
 or later, which `script/bundle-mac` declares and `.cargo/config.toml` links for.
@@ -31,6 +23,15 @@ or later, which `script/bundle-mac` declares and `.cargo/config.toml` links for.
 database or language crates, which is why they are forked rather than depended on. Delta, Zed's
 own second app, makes the same cut: it links `gpui`, `ui`, `theme` and `component` and ships
 its own editor, picker, panes and settings.
+
+GPUI alone is published to crates.io: `gpui` 0.2 from Zed's repository since 2025-10, and from
+0.3.0 (2026-12-09) from its own, [zed-industries/gpui](https://github.com/zed-industries/gpui).
+Studio does not take it from there. Zed's `ui`, `editor`, `theme` and the rest are built on the
+`gpui` Zed's own workspace names, so Studio takes GPUI from the same Zed tag: a crates.io `gpui`
+beside them would be a second GPUI in the build, with its own `App` and `Window` types. Up to Zed
+v1.32.0 that `gpui` is `crates/gpui` in Zed's repository. From v1.33.0 (a pre-release on
+2026-12-09), Zed takes it from zed-industries/gpui at a git revision, which is then the revision
+Studio's pin uses too.
 
 ## Starting Zed's settings and theme
 
