@@ -686,6 +686,16 @@ main, Andrew Altshuler's authorship kept, then the fixes and the amendment. A Li
 
 ## Corrections
 
+- 2026-12-11 · **Gallery's names no longer load.** Studio is not yet stable, and it keeps no
+  shims, so the compatibility kept for Gallery's tabs, keymaps and links was removed:
+  - the `studio_gallery::…`, `OpenAsGallery` and `ShowSetInGallery` aliases;
+  - the `Gallery` key context;
+  - the `gallery` tab kind and link slug;
+  - `ShowSetInCards::cover` with its `property` alias, and the reading of a tab saved before
+    formats.
+
+  A keymap entry with an old name is reported as unknown. A saved Gallery tab is dropped at
+  restart. A Cards tab without a `format` opens with its type's format.
 - 2026-11-23 · **The card widths are 180, 240 and 340**, not 200, 260 and 340. Columns grow to
   fill the tab, so a size is seen only as a column count: in a 1440 px window with the sidebar
   and the inspector open the tab is 836 px, where 200 and 260 both give three columns of 260

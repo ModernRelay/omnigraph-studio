@@ -445,7 +445,6 @@ impl Item for RelationshipTree {
                     filters: set.filters.clone().filter(|_| ids.is_none()),
                     sort: None,
                     ids,
-                    cover: None,
                     snapshot: self
                         .exploration
                         .read(cx)
@@ -2239,7 +2238,6 @@ mod tests {
                 filters: person_set(None).filters,
                 sort: None,
                 ids: None,
-                cover: None,
                 at_commit: None,
                 snapshot: tree.exploration.read(cx).pin().map(str::to_owned),
                 select: Some("p2".into()),

@@ -7929,7 +7929,6 @@ impl TypeTable {
                 serde_json::json!({"property": sort.property, "descending": sort.descending})
             }),
             ids,
-            cover: None,
             at_commit: self.at_commit.clone(),
             snapshot: self.paging.pinned.clone().filter(|_| self.at_commit.is_none()),
             select: self.cursor_row().map(|row| row.id.clone()),
@@ -11458,7 +11457,6 @@ mod tests {
                 filters: None,
                 sort: None,
                 ids: None,
-                cover: None,
                 at_commit: None,
                 snapshot: table.paging.pinned.clone(),
                 select: None,
@@ -11512,7 +11510,6 @@ mod tests {
             assert_eq!(cards.title, "Person, 1 selected row");
             assert_eq!(cards.ids, Some(vec!["p1".to_owned()]));
             assert_eq!(cards.select.as_deref(), Some("p2"));
-            assert_eq!(cards.cover, None, "the format says what a card shows");
             let walk = Item::view_action(table, ViewKind::Canvas, cx).expect("a walk");
             assert!(walk.partial_eq(&studio_actions::graph::ShowNodeOnCanvas {
                 type_name: "Person".into(),

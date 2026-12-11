@@ -71,7 +71,6 @@ impl Thing {
                 filters: None,
                 sort: None,
                 ids: None,
-                cover: None,
                 at_commit,
                 snapshot: None,
                 select: None,
@@ -189,12 +188,8 @@ impl ViewKind {
         ViewKind::Cards,
     ];
 
-    /// The view a link names. `gallery`, the name Cards had before spec 048, still names Cards,
-    /// so a link copied from a Gallery tab opens.
+    /// The view a link names.
     pub fn from_slug(slug: &str) -> Option<Self> {
-        if slug == "gallery" {
-            return Some(Self::Cards);
-        }
         Self::ALL.into_iter().find(|kind| kind.slug() == slug)
     }
 
@@ -552,7 +547,7 @@ pub mod graph {
 
     /// Show what the active tab shows as cards.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_graph, deprecated_aliases = ["studio_graph::OpenAsGallery"])]
+    #[action(namespace = studio_graph)]
     pub struct OpenAsCards;
 
     /// Open a node or edge type's table.
@@ -645,7 +640,7 @@ pub mod graph {
     /// Show a set of a node type's rows as cards (spec 048): the type's rows under filters and
     /// an order, or the rows listed, as the tab opens.
     #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, Action)]
-    #[action(namespace = studio_graph, deprecated_aliases = ["studio_graph::ShowSetInGallery"])]
+    #[action(namespace = studio_graph)]
     pub struct ShowSetInCards {
         /// The set in words, as its tab names it: "Note, design".
         pub title: String,
@@ -659,12 +654,6 @@ pub mod graph {
         /// The rows it holds, by id, when they are listed rather than read.
         #[serde(default)]
         pub ids: Option<Vec<String>>,
-        /// The Blob property its cards show as their cover. Kept so tabs saved before a card
-        /// had a format, and actions written for them or for the gallery (which named it
-        /// `property`), still load: Studio leaves it `None`, and the cover is the format's
-        /// (spec 048).
-        #[serde(default, alias = "property")]
-        pub cover: Option<String>,
         /// Read held at this commit, read-only; `None` follows the branch head.
         #[serde(default)]
         pub at_commit: Option<String>,
@@ -1053,50 +1042,48 @@ pub mod table {
 }
 
 pub mod cards {
-    //! A Cards tab's keys (spec 048). Each keeps the name it had in the gallery Cards replaced
-    //! (`studio_gallery::…`, spec 035) as an alias, so a person's keymap that names one still
-    //! loads.
+    //! A Cards tab's keys (spec 048).
 
     use gpui::Action;
 
     /// Move the cursor to the card before, in row order.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::MoveLeft"])]
+    #[action(namespace = studio_cards)]
     pub struct MoveLeft;
 
     /// Move the cursor to the card after, in row order.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::MoveRight"])]
+    #[action(namespace = studio_cards)]
     pub struct MoveRight;
 
     /// Move the cursor to the card a line up.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::MoveUp"])]
+    #[action(namespace = studio_cards)]
     pub struct MoveUp;
 
     /// Move the cursor to the card a line down.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::MoveDown"])]
+    #[action(namespace = studio_cards)]
     pub struct MoveDown;
 
     /// Move the cursor to the first card.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::MoveToFirst"])]
+    #[action(namespace = studio_cards)]
     pub struct MoveToFirst;
 
     /// Move the cursor to the last card read.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::MoveToLast"])]
+    #[action(namespace = studio_cards)]
     pub struct MoveToLast;
 
     /// Open the node of the card under the cursor as a page.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::OpenRowPage"])]
+    #[action(namespace = studio_cards)]
     pub struct OpenPage;
 
     /// Open the cover's file of the card under the cursor in a tab of its own.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::OpenFile"])]
+    #[action(namespace = studio_cards)]
     pub struct OpenCover;
 
     /// Walk from the node of the card under the cursor, on a canvas of its own.
@@ -1106,27 +1093,27 @@ pub mod cards {
 
     /// Pick the card under the cursor, or take it out of the picks.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::TogglePick"])]
+    #[action(namespace = studio_cards)]
     pub struct TogglePick;
 
     /// Pick every card read.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::PickAll"])]
+    #[action(namespace = studio_cards)]
     pub struct PickAll;
 
     /// Take every card out of the picks.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::ClearPicks"])]
+    #[action(namespace = studio_cards)]
     pub struct Cancel;
 
     /// Copy the picked nodes' ids, a line each, or the id of the node under the cursor.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::CopyIds"])]
+    #[action(namespace = studio_cards)]
     pub struct CopyIds;
 
     /// Show the type's next file property as the cards' cover.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::ShowNextFile"])]
+    #[action(namespace = studio_cards)]
     pub struct ShowNextCover;
 
     /// Show each cover in its picture's shape, or every cover in a box of one shape.
@@ -1136,25 +1123,22 @@ pub mod cards {
 
     /// Show or hide the cards of rows that have no file.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(
-        namespace = studio_cards,
-        deprecated_aliases = ["studio_gallery::ToggleRowsWithoutFile"]
-    )]
+    #[action(namespace = studio_cards)]
     pub struct ToggleCardsWithoutFile;
 
     /// Make the cards larger.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::LargerTiles"])]
+    #[action(namespace = studio_cards)]
     pub struct LargerCards;
 
     /// Make the cards smaller.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::SmallerTiles"])]
+    #[action(namespace = studio_cards)]
     pub struct SmallerCards;
 
     /// Read the cards again: from the branch head, or at the commit they are held at.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_cards, deprecated_aliases = ["studio_gallery::Refresh"])]
+    #[action(namespace = studio_cards)]
     pub struct Refresh;
 
     /// Read again what could not be read, the first page or the next, at the commit the cards
@@ -1741,7 +1725,5 @@ mod tests {
             assert_eq!(ViewKind::ALL[position], view);
             assert_eq!(ViewKind::from_slug(&view.slug()), Some(view));
         }
-        // A link copied from a Gallery tab, before spec 048, opens Cards.
-        assert_eq!(ViewKind::from_slug("gallery"), Some(ViewKind::Cards));
     }
 }

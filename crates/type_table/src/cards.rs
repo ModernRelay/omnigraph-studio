@@ -507,15 +507,9 @@ impl TypeCards {
         let branch = session.read(cx).branch.clone();
         let format = format.unwrap_or_else(|| {
             let graph = session.read(cx).overrides_key();
-            let mut format = cx
-                .try_global::<StudioSettings>()
+            cx.try_global::<StudioSettings>()
                 .and_then(|settings| settings.card_format(&graph, &opening.type_name))
-                .unwrap_or_default();
-            // An action written for the gallery names the file to show (spec 035).
-            if let Some(cover) = &opening.cover {
-                format.cover = studio_settings::CardCover::Property(cover.clone());
-            }
-            format
+                .unwrap_or_default()
         });
         let filters: Vec<Filter> = opening
             .filters
@@ -647,7 +641,6 @@ impl TypeCards {
                 serde_json::json!({"property": sort.property, "descending": sort.descending})
             }),
             ids: self.ids.clone(),
-            cover: None,
             at_commit: self.at_commit.clone(),
             snapshot: None,
             select: None,
@@ -4188,14 +4181,10 @@ impl Item for TypeCards {
     }
 
     /// Saved as kind `cards`: the set, and the tab's format as `format`, which the tab keeps
-    /// when it comes back whatever the type's is by then. A tab saved before formats (its
-    /// cover and size beside the set) and one the gallery saved (kind `gallery`, its cover as
-    /// `property`) are read by [`crate::saved_cards`] too.
+    /// when it comes back whatever the type's is by then ([`crate::saved_cards`]).
     fn serialize(&self, _cx: &App) -> Option<SavedItem> {
         let mut data = serde_json::to_value(self.opening()).ok()?;
         if let Some(map) = data.as_object_mut() {
-            // The format names the cover now.
-            map.remove("cover");
             map.insert(
                 "format".into(),
                 serde_json::to_value(&self.format).unwrap_or(Value::Null),
@@ -4308,11 +4297,6 @@ impl Render for TypeCards {
         // (`FilterHost::filter_draft_takes_keys`), as for the table.
         if self.filter_draft_takes_keys(window, cx) || self.words_field_focused(window, cx) {
             context.add("editing");
-        } else {
-            // The gallery's context too (spec 035), so the bindings a person wrote for it still
-            // act on the cards. Only on them: the gallery had no field, so a binding written
-            // for it (`x` in `Gallery`) never meant a letter typed in one.
-            context.add("Gallery");
         }
         let filter_bar = self.render_filter_bar(window, cx);
         let grid = self.grid.clone();

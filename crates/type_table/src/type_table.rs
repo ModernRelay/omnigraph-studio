@@ -42,7 +42,7 @@ use studio_actions::graph::{
     OpenBlob, OpenNode, OpenNodePage, OpenSavedView, OpenTextEditor, OpenType, RestoreSavedView,
     ShowSetInCards, UndoDelete,
 };
-use studio_settings::{CardCover, CardFormat};
+use studio_settings::CardFormat;
 use studio_workspace::{PanelPosition, ToastKind, Workspace};
 use ui::IconName;
 
@@ -95,11 +95,7 @@ pub fn init(cx: &mut App) {
         }
     });
     // A Cards tab comes back holding its set, at the commit it held or at the head (spec 048).
-    // A tab the gallery saved (spec 035) comes back as one: a kind nothing registers is dropped,
-    // and kinds have no aliases, so the old kind stays registered to the same opener.
-    for kind in [CARDS_KIND, GALLERY_KIND] {
-        studio_workspace::register_item_kind(cx, kind, restore_cards);
-    }
+    studio_workspace::register_item_kind(cx, CARDS_KIND, restore_cards);
     studio_workspace::register_item_kind(cx, "type_table", |data, workspace, window, cx| {
         if let Some((type_name, at_commit, opening)) = saved_table(data) {
             open_type(workspace, &type_name, at_commit, opening, false, window, cx);
@@ -246,36 +242,17 @@ fn open_type(
     })
 }
 
-/// The kind a Cards tab is saved as, and the kind the gallery it replaced saved its tabs as
-/// (spec 035), which restores as Cards.
+/// The kind a Cards tab is saved as.
 pub(crate) const CARDS_KIND: &str = "cards";
-pub(crate) const GALLERY_KIND: &str = "gallery";
 
 /// A Cards tab as it was saved: the set it holds, and its format (spec 048), which the tab
-/// keeps whatever the type's is by now. A tab saved before formats kept its cover and its size
-/// beside the set, the gallery its cover as `property`
-/// (`ShowSetInCards::cover` reads both): they come back with that cover and that size, and the
-/// default fields. `None` for the format when the tab kept none that reads: it then opens as a
-/// new tab does.
+/// keeps whatever the type's is by now. `None` for the format when the tab kept none that
+/// reads: it then opens as a new tab does.
 pub(crate) fn saved_cards(data: &Value) -> Option<(ShowSetInCards, Option<CardFormat>)> {
-    let mut opening = serde_json::from_value::<ShowSetInCards>(data.clone()).ok()?;
-    let format = match data.get("format") {
-        Some(format) => serde_json::from_value(format.clone()).ok(),
-        None => Some(CardFormat {
-            fields: None,
-            cover: match opening.cover.take() {
-                Some(property) => CardCover::Property(property),
-                None => CardCover::First,
-            },
-            shape: None,
-            without_file: None,
-            size: data
-                .get("size")
-                .cloned()
-                .and_then(|size| serde_json::from_value(size).ok())
-                .unwrap_or_default(),
-        }),
-    };
+    let opening = serde_json::from_value::<ShowSetInCards>(data.clone()).ok()?;
+    let format = data
+        .get("format")
+        .and_then(|format| serde_json::from_value(format.clone()).ok());
     Some((opening, format))
 }
 
