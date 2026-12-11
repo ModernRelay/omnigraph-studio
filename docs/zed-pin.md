@@ -24,6 +24,15 @@ database or language crates, which is why they are forked rather than depended o
 own second app, makes the same cut: it links `gpui`, `ui`, `theme` and `component` and ships
 its own editor, picker, panes and settings.
 
+GPUI alone is published to crates.io: `gpui` 0.2 from Zed's repository since 2025-10, and from
+0.3.0 (2026-12-09) from its own, [zed-industries/gpui](https://github.com/zed-industries/gpui).
+Studio does not take it from there. Zed's `ui`, `editor`, `theme` and the rest are built on the
+`gpui` Zed's own workspace names, so Studio takes GPUI from the same Zed tag: a crates.io `gpui`
+beside them would be a second GPUI in the build, with its own `App` and `Window` types. Up to Zed
+v1.32.0 that `gpui` is `crates/gpui` in Zed's repository. From v1.33.0 (a pre-release on
+2026-12-09), Zed takes it from zed-industries/gpui at a git revision, which is then the revision
+Studio's pin uses too.
+
 ## Starting Zed's settings and theme
 
 Zed's `editor` reads Zed's settings store and `theme_settings`, so Studio runs Zed's own
