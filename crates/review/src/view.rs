@@ -4394,8 +4394,7 @@ impl Render for ReviewView {
             }))
             .child(header)
             .child(body)
-            .children(self.render_finishing(cx))
-            .children(self.render_footer(cx))
+            .children(self.render_finish_bar(cx))
     }
 }
 
@@ -5403,6 +5402,97 @@ pub(crate) mod tests {
             !asked.lock().unwrap().iter().any(|r| r.contains("/mutate")
                 || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))),
             "looking and deciding write nothing"
+        );
+    }
+
+    /// The review offers one merge at a time (spec 054, Footer and Summary): at rest the
+    /// footer's action; with the summary open, the summary's confirm in the footer's place and
+    /// no footer under it. The keys go on working: ⌘↵ opens, Esc closes, ↵ confirms. The confirm
+    /// lies under the action, so the second click of a double click on the action lands on it,
+    /// and does not confirm what the person has not read.
+    #[gpui::test]
+    async fn the_review_offers_one_merge_at_a_time(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("cmd-enter", Finish, Some("Review")),
+                gpui::KeyBinding::new("enter", ConfirmFinish, Some("Review && finishing")),
+                gpui::KeyBinding::new("escape", CancelFinish, Some("Review && finishing")),
+            ]);
+        });
+        let (session, asked) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        asked.lock().unwrap().clear();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            (
+                cx.debug_bounds("finish-action").is_some(),
+                cx.debug_bounds("finish-confirm").is_some(),
+            )
+        };
+        let sent = |asked: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+            asked.lock().unwrap().iter().any(|r| {
+                r.contains("/mutate")
+                    || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))
+            })
+        };
+        assert_eq!(shown(cx), (true, false), "at rest, the footer's action");
+        cx.simulate_keystrokes("cmd-enter");
+        assert!(view.read_with(cx, |view, _| view.finishing.is_some()));
+        assert_eq!(
+            shown(cx),
+            (false, true),
+            "open, the summary's confirm alone"
+        );
+        cx.simulate_keystrokes("escape");
+        assert!(view.read_with(cx, |view, _| view.finishing.is_none()));
+        assert_eq!(shown(cx), (true, false), "closed, the footer again");
+
+        // A double click on the action opens the summary and confirms nothing.
+        let action = cx.debug_bounds("finish-action").unwrap();
+        let at = gpui::point(action.right() - px(4.), action.center().y);
+        let click = |cx: &mut gpui::VisualTestContext, count: usize| {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                button: gpui::MouseButton::Left,
+                click_count: count,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                button: gpui::MouseButton::Left,
+                click_count: count,
+            });
+        };
+        click(cx, 1);
+        assert_eq!(shown(cx), (false, true));
+        let confirm = cx.debug_bounds("finish-confirm").unwrap();
+        assert!(
+            confirm.contains(&at),
+            "the confirm is where the action was: {confirm:?} at {at:?}"
+        );
+        click(cx, 2);
+        view.read_with(cx, |view, _| {
+            let finishing = view.finishing.as_ref().expect("the summary is open");
+            assert!(!finishing.started, "a double click confirms nothing");
+        });
+        assert!(!sent(&asked), "nothing written");
+
+        // ↵ confirms; running and done, the summary stays the one bar.
+        cx.simulate_keystrokes("enter");
+        assert!(view.read_with(cx, |view, _| view.finishing.as_ref().unwrap().started));
+        assert!(sent(&asked), "confirmed, the merge is sent");
+        assert_eq!(
+            shown(cx).0,
+            false,
+            "no second action while it runs or after"
         );
     }
 
