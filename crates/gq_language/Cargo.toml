@@ -14,5 +14,11 @@ omnigraph-compiler = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# In a browser, `omnigraph-compiler`'s random IDs (ulid, through rand) come from the browser's
+# crypto API: getrandom 0.3 needs its `wasm_js` feature and the `getrandom_backend` cfg that
+# .cargo/config.toml sets for wasm32-unknown-unknown. Native builds are unchanged.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
 [lints]
 workspace = true

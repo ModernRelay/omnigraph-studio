@@ -73,7 +73,7 @@ allow-git = [
     "https://github.com/ModernRelay/omnigraph",
     # Zed's own git dependencies and patches at the pinned tag.
     "https://github.com/zed-industries/async-process.git",
-    "https://github.com/zed-industries/async-task.git",
+    "https://github.com/smol-rs/async-task",
     "https://github.com/zed-industries/khronos-egl",
     "https://github.com/zed-industries/oo7",
     "https://github.com/gfx-rs/wgpu",
@@ -85,7 +85,6 @@ allow-git = [
     "https://github.com/zed-industries/xim-rs.git",
     "https://github.com/zed-industries/alacritty",
     "https://github.com/zed-industries/dap-types",
-    "https://github.com/zed-industries/async-tar",
     "https://github.com/zed-industries/trash-rs",
     "https://github.com/zed-industries/wasm_thread",
     "https://github.com/zed-industries/lsp-types",

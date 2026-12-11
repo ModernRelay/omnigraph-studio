@@ -74,26 +74,26 @@ review = { path = "crates/review" }
 history = { path = "crates/history" }
 
 # Zed, one release tag for every crate (docs/zed-pin.md). GPL-3.0-or-later and Apache-2.0.
-gpui = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-ui = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-theme = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-menu = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-collections = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-util = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-http_client = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-reqwest_client = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
+gpui = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+ui = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+theme = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+menu = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+collections = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+util = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+http_client = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+reqwest_client = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
 # The reqwest fork Zed v1.23.2 pins, with its features, for a CLI target that trusts its own
 # certificate authority (spec 003): `reqwest_client` takes a `reqwest::Client` built with roots.
 reqwest = { package = "zed-reqwest", git = "https://github.com/zed-industries/reqwest.git", rev = "33bc764aa15ff7b200bf7c93bd96e24878d53e14", default-features = false, features = ["charset", "http2", "macos-system-configuration", "multipart", "rustls-tls-native-roots", "socks", "stream"] }
-editor = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-markdown = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-language = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-settings = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-release_channel = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-zlog = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-theme_settings = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
-assets = { git = "https://github.com/zed-industries/zed", tag = "v1.27.0" }
+editor = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+markdown = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+language = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+settings = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+release_channel = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+zlog = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+theme_settings = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
+assets = { git = "https://github.com/zed-industries/zed", tag = "v1.32.0" }
 
 # Omnigraph's parser and type checker. MIT; no Lance dependency.
 omnigraph-compiler = { git = "https://github.com/ModernRelay/omnigraph", tag = "v0.18.1" }
@@ -143,14 +143,14 @@ windows-sys = "0.61"
 
 # Zed patches crates.io crates in its own workspace. Patches do not carry over to a crate that
 # depends on Zed, so Studio repeats the ones its graph reaches. Copied from Zed v1.23.2
-# Cargo.toml and rechecked at v1.27.0 (tree-sitter-language at Zed's new tree-sitter revision);
-# recheck on every bump (docs/zed-pin.md).
+# Cargo.toml and rechecked at v1.32.0 (tree-sitter-language at Zed's tree-sitter revision
+# cf5d3a63, async-task from smol-rs at Zed's revision); recheck on every bump (docs/zed-pin.md).
 [patch.crates-io]
-tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "803c6ebaac27d69e1808b45058482e868d073ceb" }
+tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
 notify = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
 notify-types = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
-async-task = { git = "https://github.com/zed-industries/async-task.git", rev = "015845a19fc31752c02367567d3b8900a406f9da" }
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
 calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 # Avoid panicking when a failed EGL call reports EGL_SUCCESS (Zed's patch at the pin).
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }

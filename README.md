@@ -68,7 +68,7 @@ where Studio asks. A token never goes in a link or an argument.
 
 ## How it's built
 
-Studio is a Rust app built on [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui),
+Studio is a Rust app built on [GPUI](https://github.com/zed-industries/gpui),
 the framework the Zed editor is made with, and it reuses Zed's editor, UI and theme crates.
 Every frame is drawn on the GPU (Metal on macOS, Vulkan on Linux, DirectX on Windows), with no
 web view in between. On an M5 Pro a table frame takes about 4.4 ms

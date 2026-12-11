@@ -141,12 +141,19 @@ write that matched nothing, or a 412, reopens the draft.
   the deterministic test scheduler with test doubles for text and drawing, which a measurement must
   not have (`docs/drawing.md`, "Benchmarks").
 - `graph_client` and `gq_language` have plain unit tests; they do not depend on GPUI.
+- `address`, `control_client` and `gq_language` also build for a browser
+  (`wasm32-unknown-unknown`), which CI's `wasm` job checks, so the layer below the views stays
+  ready for GPUI's web platform. The list is `script/check-layers.py`'s `WASM` set. `graph_client`,
+  `oauth_client` and `model` are not on it yet: they reach `async-io`, which has no browser
+  backend, through `smol`.
 - `crates/graph_client/openapi/omnigraph-0.18.1.json` (Omnigraph `v0.18.1`, contract 0.14) is the contract:
   `graph_client`'s contract tests check every DTO's fields and every enum's variants against its
   schemas, and `every_route_the_client_calls_is_in_the_contract` makes
   each of the client's calls once and checks that its method and path are one of the
   document's routes.
-- macOS screenshot tests for the main views, once the views exist.
+- `script/snapshot-set` draws the main views offscreen (`crates/studio/examples/snapshot.rs`) for a
+  comparison by eye between two builds; the compatibility workflow uploads them from Linux
+  (lavapipe). Nothing compares pixels automatically yet, and nothing runs it on macOS.
 
 ## Connecting to graphs
 

@@ -915,7 +915,8 @@ pub(crate) fn browser(
         let code = smol::future::or(
             async { Some(callback.code(&state, &issuer, &host).await) },
             async {
-                smol::Timer::after(oauth_client::SIGN_IN_WAIT).await;
+                // GPUI's timer, which a test's clock moves, on the executor the task runs on.
+                spawner.timer(oauth_client::SIGN_IN_WAIT).await;
                 None
             },
         )
@@ -1282,6 +1283,8 @@ impl Inner {
                 Err(TokenError::Failed(_)) if !failed_once => {
                     drop(writing);
                     failed_once = true;
+                    // smol's timer, as the refresh runs on smol's executor (`Inner::token`),
+                    // which GPUI's test clock does not drive: hence the short wait in tests.
                     smol::Timer::after(REFRESH_RETRY).await;
                 }
                 Err(TokenError::Failed(why)) => {

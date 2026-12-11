@@ -461,7 +461,7 @@ pub(crate) fn paint(
         }
         drawn.push((index, points, tone));
     }
-    window.paint_layer(bounds, |window| {
+    window.paint_layer(|window| {
         paint_runs(&drawn, bounds, lines.origin, palette.text, window);
         // Each line end's ring, once where ends meet, in its strongest tone; none at a mark.
         let mut rings: BTreeMap<(i64, i64), (Point<Pixels>, u16)> = BTreeMap::new();

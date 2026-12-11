@@ -96,6 +96,29 @@ jobs:
         shell: bash
         run: script/bundle-${{ runner.os == 'macOS' && 'mac' || runner.os == 'Windows' && 'windows' || 'linux' }} --debug
 
+  # The crates without GPUI that build for a browser (wasm32-unknown-unknown) keep building, so
+  # the layer below the views stays ready for GPUI's web platform. The list is
+  # script/check-layers.py's WASM set.
+  wasm:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain from rust-toolchain.toml, with the wasm32 target
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: wasm-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: wasm-cargo-
+      - run: cargo check --target wasm32-unknown-unknown $(python3 script/check-layers.py --wasm-packages)
+
   structure:
     runs-on: ubuntu-24.04
     steps:
@@ -104,6 +127,7 @@ jobs:
       - run: python3 script/check-design-tokens.py
       - run: python3 script/check-brand.py
       - run: python3 script/check-pins.py
+      - run: python3 script/check-zed-pin.py
       - run: python3 script/check-compat-docs.py
       - run: python3 script/test_release_files.py
       - run: python3 script/test_measure_expand_all.py

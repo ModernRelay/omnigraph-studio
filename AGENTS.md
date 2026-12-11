@@ -26,8 +26,8 @@ intelligence. See `README.md`.
 
 | What | Pin | Where |
 |---|---|---|
-| Zed crates | tag `v1.27.0` (`c84af5b99cbc`) | `Cargo.toml` `[workspace.dependencies]` |
-| Rust | `1.98.1`, Zed's toolchain at that tag | `rust-toolchain.toml` |
+| Zed crates | tag `v1.32.0` (`53049128656d`) | `Cargo.toml` `[workspace.dependencies]` |
+| Rust | `1.100.0`, Zed's toolchain at that tag | `rust-toolchain.toml` |
 | Omnigraph HTTP contract | `0.14`, as the `v0.18.1` release documents it (`v0.14.0` is the oldest server, `graph_store::compat::FLOOR`) | `crates/graph_client/openapi/omnigraph-0.18.1.json` |
 | `omnigraph-compiler` | tag `v0.18.1`, the one source of the release Studio reads (`script/check-pins.py`) | `Cargo.toml` |
 | `omnigraph-config` | the same tag, `v0.18.1`, the first release that carries it (spec 053) | `Cargo.toml` |
@@ -44,9 +44,11 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
 python3 script/check-layers.py   # crate layer rule; keep its table in step with docs/architecture.md
+cargo check --target wasm32-unknown-unknown $(python3 script/check-layers.py --wasm-packages)   # the crates that build for a browser
 python3 script/check-design-tokens.py   # colours and sizes as tokens only
 python3 script/check-brand.py    # the name is written Omnigraph
 python3 script/check-pins.py     # the pinned Omnigraph release is stated alike everywhere
+python3 script/check-zed-pin.py  # Zed's crates at one tag, stated alike everywhere, and one gpui
 python3 script/check-compat-docs.py   # the supported range, as compat.rs holds it, is stated alike everywhere
 python3 script/test_release_files.py   # a release's version-free copies and latest.json
 python3 script/test_measure_expand_all.py   # script/measure-expand-all runs with BSD tools, as on macOS
@@ -92,6 +94,9 @@ script/check-bench-features      # studio_bench builds without any crate's test-
   `better-layout`, `better-typography`, `better-colors`, `better-accessibility`,
   `better-writing`, or `better-interface` for all of them. Their examples are CSS; apply them in
   GPUI and tokens, and Studio's own rules win (`.agents/skills/README.md`).
+- For GPUI tests and benchmarks, load `gpui-test` (`#[gpui::test]`, seeds, parking) or
+  `gpui-bench` (`#[gpui::bench]`), GPUI's own skills; the code at the Zed pin wins where they
+  differ (`.agents/skills/README.md`).
 - Copying from Zed is allowed (GPL). Keep the file's copyright notice and add a
   `// Forked from zed-industries/zed <path> @ <commit>` line. Keep forks small.
 - Write the product's name Omnigraph: one word, a lower-case g (`omnigraph` in identifiers and
