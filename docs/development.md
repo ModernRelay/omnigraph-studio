@@ -110,8 +110,10 @@ OMNIGRAPH_STUDIO_SERVER=http://127.0.0.1:8787 OMNIGRAPH_STUDIO_TOKEN=dev-token \
 filter picker, a node page, the tree, the canvas, the map, the query editor with a query run, and
 the Open dialog), starting `script/dev-server` when nothing answers. Run it on two builds and
 compare: `script/snapshot-set before/`, then `script/snapshot-set after/`, then
-`script/snapshot-set --compare before/ after/`. The compatibility workflow runs it against the
-pinned release and keeps the PNGs as the run's artifacts.
+`script/snapshot-set --compare before/ after/`. Run both from one checkout, or give both one
+`STUDIO_DEV_DATA`: a fresh seeding gives nodes new IDs, which the canvas and the tree show. The
+compatibility workflow runs it against the pinned release and keeps the PNGs as the run's
+artifacts; two runs' artifacts differ in those IDs.
 
 The same tool records the README's demo: `script/dev-server`, then `script/demo-video`, which
 records the story in `demo/story.steps` and frames it with Remotion. See
