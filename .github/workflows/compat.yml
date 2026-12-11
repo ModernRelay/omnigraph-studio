@@ -4,7 +4,12 @@ name: Compatibility
 # started with each release's `omnigraph` and `omnigraph-server`, then `graph_client` and
 # `graph_store::ServerFeatures` driven over HTTP (`crates/graph_store/tests/live_compat.rs`).
 #
-# REPORTING, NOT GATING. Every row runs with `continue-on-error`, so a red row never blocks a
+# One job, `releases`, builds the test once and runs it against every published Omnigraph
+# release from the floor to the newest, one after another. The releases are read from GitHub on
+# each run, so a new release is tested the night it ships; until `live_compat.rs` has its row,
+# its run fails and says to add one.
+#
+# REPORTING, NOT GATING. The job runs with `continue-on-error`, so a red release never blocks a
 # pull request; the job's summary and the nightly run say which releases fail. The plan to gate
 # is in specs/052-server-compatibility/plan.md ("Gating").
 #
@@ -32,15 +37,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # The oldest release Studio supports, where the range starts: `graph_store::compat::FLOOR`,
+  # checked by script/check-compat-docs.py.
+  MIN_OMNIGRAPH_VERSION: v0.14.0
   # The managed cluster's server release. The control plane pins it in
   # `conformance/upstream.yaml`; that repository is private, so this is the last value read from
-  # it, checked by the `managed-pin` job when the token below is set.
+  # it. script/check-compat-docs.py checks that it is in `TESTED`, and the `releases` job that it
+  # is in the range it runs.
   MANAGED_PIN: v0.17.1
 
 jobs:
-  # Compiles the test binaries once and saves the build, so the rows start from it.
-  build:
+  releases:
     runs-on: ubuntu-24.04
+    # Reporting: see the header.
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
       - name: Linux packages
@@ -49,7 +61,8 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev libssl-dev pkg-config cmake
       - run: rustup show
-      - uses: actions/cache@v6
+      - id: cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry
@@ -58,70 +71,82 @@ jobs:
           key: compat-${{ hashFiles('Cargo.lock') }}
           restore-keys: compat-
       - run: cargo test -p graph_store --test live_compat --no-run
-
-  release:
-    name: ${{ matrix.tag }}
-    needs: build
-    runs-on: ubuntu-24.04
-    # Reporting: see the header.
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The floor, every release since, and the managed pin (v0.17.1 also).
-          - { tag: v0.14.0 }
-          - { tag: v0.15.0 }
-          - { tag: v0.16.0 }
-          - { tag: v0.17.0 }
-          - { tag: v0.17.1 }
-          - { tag: v0.18.0 }
-          - { tag: v0.18.1 }
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Linux packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev libssl-dev pkg-config cmake
-      - run: rustup show
-      - uses: actions/cache/restore@v6
+      # Saved here, not at the job's end, so a red release does not lose the build.
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
           key: compat-${{ hashFiles('Cargo.lock') }}
-          restore-keys: compat-
-      - name: Omnigraph ${{ matrix.tag }}
-        run: script/fetch-omnigraph ${{ matrix.tag }} "$RUNNER_TEMP/omnigraph"
-      - name: Studio against the server (reads, writes, dev-server's CLI use)
-        env:
-          OMNIGRAPH_BIN: ${{ runner.temp }}/omnigraph/omnigraph
-          OMNIGRAPH_SERVER_BIN: ${{ runner.temp }}/omnigraph/omnigraph-server
+      # Published releases only (no drafts, no prereleases such as edge), from the floor up, in
+      # version order.
+      - name: Releases
+        id: releases
         run: |
-          STUDIO_COMPAT_EXPECT=${{ matrix.tag }}
-          STUDIO_COMPAT_EXPECT=${STUDIO_COMPAT_EXPECT#v} \
-            cargo test -p graph_store --test live_compat -- --ignored --nocapture
-
-  # A release the rows do not list yet is a finding, and so is a managed pin that has no row.
-  newest:
-    runs-on: ubuntu-24.04
-    continue-on-error: true
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v7
-      - run: |
-          latest=$(gh release view -R ModernRelay/omnigraph --json tagName -q .tagName)
-          echo "newest Omnigraph release: $latest; managed pin (recorded): $MANAGED_PIN"
-          for tag in "$latest" "$MANAGED_PIN"; do
-            grep -q "tag: $tag }" .github/workflows/compat.yml \
-              || { echo "::warning::Omnigraph $tag is not a compatibility row"; missing=1; }
+          tags=$(gh release list -R ModernRelay/omnigraph --exclude-drafts --exclude-pre-releases \
+              --limit 1000 --json tagName -q '.[].tagName' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V \
+            | awk -v floor="$MIN_OMNIGRAPH_VERSION" 'found || $0 == floor { found = 1; print }')
+          if [[ -z "$tags" ]]; then
+            echo "::error::No published Omnigraph release from $MIN_OMNIGRAPH_VERSION up"
+            exit 1
+          fi
+          if ! grep -qxF "$MANAGED_PIN" <<< "$tags"; then
+            echo "::error::The managed pin $MANAGED_PIN is not a published release from $MIN_OMNIGRAPH_VERSION up"
+            exit 1
+          fi
+          # A release `TESTED` names but GitHub no longer lists as published would drop out of
+          # the range unseen.
+          tested=$(sed -n '/^pub const TESTED/,/^];/p' crates/graph_store/src/compat.rs \
+            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sed 's/^/v/')
+          for tag in $tested; do
+            grep -qxF "$tag" <<< "$tags" \
+              || echo "::warning::TESTED names $tag, which is not a published release"
           done
-          exit "${missing:-0}"
+          tags=$(tr '\n' ' ' <<< "$tags")
+          echo "Omnigraph releases: $tags"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - name: Studio against each release (reads, writes, dev-server's CLI use)
+        env:
+          TAGS: ${{ steps.releases.outputs.tags }}
+        run: |
+          failed=()
+          {
+            echo "### Omnigraph releases"
+            echo
+            echo "| Release | Result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for tag in $TAGS; do
+            echo "::group::Omnigraph $tag"
+            dir="$RUNNER_TEMP/omnigraph/$tag"
+            rm -rf "$dir"
+            if script/fetch-omnigraph "$tag" "$dir" \
+              && OMNIGRAPH_BIN="$dir/omnigraph" OMNIGRAPH_SERVER_BIN="$dir/omnigraph-server" \
+                STUDIO_COMPAT_EXPECT=${tag#v} \
+                cargo test -p graph_store --test live_compat -- --ignored --nocapture; then
+              result=pass
+            else
+              result=fail
+              failed+=("$tag")
+            fi
+            echo "::endgroup::"
+            if [[ $result == fail ]]; then
+              echo "::error::Studio against Omnigraph $tag failed"
+            fi
+            case $tag in
+              "$MIN_OMNIGRAPH_VERSION") note=" (floor)" ;;
+              "$MANAGED_PIN") note=" (managed pin)" ;;
+              *) note="" ;;
+            esac
+            echo "| \`$tag\`$note | $result |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if (( ${#failed[@]} )); then
+            echo "Failed: ${failed[*]}"
+            exit 1
+          fi
 
   # Studio's views drawn offscreen against the release Studio pins, as PNGs in the run's artifacts.
   snapshots:
