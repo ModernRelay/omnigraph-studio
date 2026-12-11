@@ -225,6 +225,13 @@ impl Render for DesignGallery {
                             .end(ds::sidebar_count("412"))
                             .muted(true),
                     )
+                    // A row's button shows in its trailing value's place under the pointer.
+                    .child(
+                        SidebarRow::new("g-branch", "feature/rows")
+                            .icon(IconName::GitBranch)
+                            .end(ds::sidebar_count("1 h ago"))
+                            .actions(ds::row_action_button("g-switch", "Switch")),
+                    )
                     .child(ds::sidebar_placeholder(
                         "g-explore",
                         IconName::ListTree,

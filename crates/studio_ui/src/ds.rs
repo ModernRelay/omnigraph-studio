@@ -56,9 +56,14 @@ pub mod space {
     pub const CONTROLS: f32 = LG;
     /// Inside a group of rows.
     pub const WITHIN: f32 = XXS;
-    /// Clear between two rows' fills in a list ([`super::list_row`]), as Zed's list rows keep
-    /// a little room between their highlights, so a selected and a hovered row never meet.
+    /// Clear between two rows' fills in a list ([`super::list_row`], [`super::SidebarRow`]),
+    /// as Zed's list rows keep a little room between their highlights, so a selected and a
+    /// hovered row never meet.
     pub const ROW_GAP: f32 = WITHIN;
+    /// A sidebar row's actions from its fill's edge ([`super::SidebarRow::actions`]): a
+    /// [`super::size::ROW_BUTTON`] centred in the fill, as far from its end as from its top, so
+    /// a button set there is concentric with the fill ([`super::Radii::row_action`]).
+    pub const ROW_ACTION: f32 = (super::size::SIDEBAR_ROW - ROW_GAP - super::size::ROW_BUTTON) / 2.;
     /// Between groups: at least twice the space within them.
     pub const BETWEEN: f32 = XXL;
     /// Horizontal inset of rows, toolbars and strips from their column's edge.
@@ -172,6 +177,12 @@ impl Radii {
     /// A [`row_list`]: concentric around its `xs` rows, inside its hairline and padding.
     pub fn row_list(&self) -> f32 {
         radius::around(self.xs, space::XS + size::HAIRLINE)
+    }
+
+    /// A button set into a sidebar row's fill ([`super::row_action_button`]): concentric
+    /// inside the row's `sm` corner, [`space::ROW_ACTION`] in from its top and its end.
+    pub fn row_action(&self) -> f32 {
+        radius::within(self.sm, space::ROW_ACTION)
     }
 }
 
@@ -1005,9 +1016,11 @@ pub mod elevation {
 
     // Tower's values, light and dark (`styles/glass.css`, `styles/theme.css`, `button.tsx`).
 
-    /// [`custom`]'s drops alone, for an element that draws its own hairline as its border (a
-    /// document page with its rule, a selected sidebar row on glass): the box includes that
-    /// line, so each drop's spread is one less than CSS's.
+    /// [`custom`]'s drops alone, for an opaque element that draws its own hairline as its
+    /// border (a document page with its rule, an invalid field): the box includes that line,
+    /// so each drop's spread is one less than CSS's. Never under a translucent fill: GPUI draws
+    /// a shadow under the whole box, not only outside it, so it shows through and darkens the
+    /// fill (a selected sidebar row's did until 2026-12-11).
     pub fn raised(cx: &App) -> Vec<BoxShadow> {
         layers(Lift::Rest, cx)
             .into_iter()
@@ -1345,8 +1358,11 @@ type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 /// What a setting row's reset button does.
 pub type SettingReset = ClickHandler;
 
-/// A sidebar row: an icon or dot, a label, a trailing count; inset with rounded corners, and
-/// a pill when selected (grey when flat, raised white on glass).
+/// A sidebar row: an icon or dot, a label, a trailing count; inset with rounded corners. Its
+/// fill is the state and nothing else (spec 002, "Hover and selection by kind"): selected on
+/// [`surface::selected_chrome`], hovered on [`surface::hover`], never lifted by a shadow, and
+/// [`space::ROW_GAP`] clear of its neighbours' fills inside the row's height, so a hovered row
+/// beside the selected one reads as two states and the list keeps its pitch.
 #[derive(IntoElement)]
 pub struct SidebarRow {
     id: ElementId,
@@ -1365,7 +1381,7 @@ pub struct SidebarRow {
     on_click: Option<ClickHandler>,
 }
 
-/// The hover group of a sidebar row, for its actions.
+/// The hover group of a sidebar row: its fill's hover and its actions.
 const SIDEBAR_ROW_GROUP: &str = "sidebar-row";
 
 impl SidebarRow {
@@ -1462,36 +1478,24 @@ impl Tipped for SidebarRow {
 
 impl RenderOnce for SidebarRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (selected_bg, hover_bg, glass) = (
-            surface::selected_chrome(cx),
-            surface::hover(cx),
-            is_glass(cx),
-        );
-        h_flex()
-            .id(self.id)
+        let (selected_fill, hover_fill) = (surface::selected_chrome(cx), surface::hover(cx));
+        let id = self.id.clone();
+        // The fill, inside the row: the row is the pitch and the target, so the gap between
+        // two fills still answers the pointer.
+        let fill = h_flex()
+            .debug_selector(|| format!("{id}-fill"))
             .relative()
-            .h(px(size::SIDEBAR_ROW))
-            .map(|row| {
-                if self.flush {
-                    row.px(px(space::XS))
-                } else {
-                    row.mx(px(space::SM)).px(px(space::SM))
-                }
-            })
+            .size_full()
+            .px(px(if self.flush { space::XS } else { space::SM }))
             .gap(px(space::MD))
             .items_center()
             .rounded(px(radii(cx).sm))
-            .cursor_pointer()
-            .when(self.selected, |row| {
-                row.bg(selected_bg)
-                    .when(glass, |row| row.shadow(elevation::raised(cx)))
-            })
-            .when(!self.selected, |row| {
-                row.hover(move |style| style.bg(hover_bg))
-            })
-            .when_some(self.tooltip, |row, tooltip| match tooltip {
-                RowTip::Content(content) => row.tip(content),
-                RowTip::Builder(build) => row.tip_fn(build),
+            .map(|fill| {
+                if self.selected {
+                    fill.bg(selected_fill)
+                } else {
+                    fill.group_hover(SIDEBAR_ROW_GROUP, move |style| style.bg(hover_fill))
+                }
             })
             .children(self.start.map(icon_slot))
             .map(|row| {
@@ -1511,7 +1515,6 @@ impl RenderOnce for SidebarRow {
             })
             .map(|row| match self.actions {
                 Some(actions) => row
-                    .group(SIDEBAR_ROW_GROUP)
                     .children(self.end.map(|end| {
                         div()
                             .flex_none()
@@ -1521,7 +1524,7 @@ impl RenderOnce for SidebarRow {
                     .child(
                         h_flex()
                             .absolute()
-                            .right(px(space::XS))
+                            .right(px(space::ROW_ACTION))
                             .top_0()
                             .bottom_0()
                             .items_center()
@@ -1529,7 +1532,19 @@ impl RenderOnce for SidebarRow {
                             .child(actions),
                     ),
                 None => row.children(self.end),
+            });
+        div()
+            .id(self.id)
+            .group(SIDEBAR_ROW_GROUP)
+            .h(px(size::SIDEBAR_ROW))
+            .py(px(space::ROW_GAP / 2.))
+            .when(!self.flush, |row| row.mx(px(space::SM)))
+            .cursor_pointer()
+            .when_some(self.tooltip, |row, tooltip| match tooltip {
+                RowTip::Content(content) => row.tip(content),
+                RowTip::Builder(build) => row.tip_fn(build),
             })
+            .child(fill)
             .when_some(self.on_click, |row, handler| row.on_click(handler))
     }
 }
@@ -1818,6 +1833,16 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName) -> IconButton {
 /// `size::ROW_BUTTON` tall, so it sits in the row as a tag does.
 pub fn row_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     button(id, label).size(ButtonSize::Compact)
+}
+
+/// A labelled action set into a sidebar row's fill, shown while the row is hovered
+/// ([`SidebarRow::actions`]): a [`row_button`] on a faint fill (`Variant::Secondary`), so it
+/// reads as a button on a hovered or a selected row's fill where a ghost one reads as text,
+/// its corner concentric with the row's (`Shape::InRow`).
+pub fn row_action_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    row_button(id, label)
+        .variant(Variant::Secondary)
+        .shape(Shape::InRow)
 }
 
 /// An icon action inside a row, a card's line or beside a value (pin, copy, reset, refresh,
@@ -4169,6 +4194,7 @@ mod tests {
         assert_eq!(default.menu_item(), 5.);
         assert_eq!((default.inset_panel(), default.inset_row()), (11., 6.));
         assert_eq!(default.row_list(), 9.);
+        assert_eq!((space::ROW_ACTION, default.row_action()), (3., 3.));
         for base in 1..=20 {
             let r = Radii::new(base as f32);
             // A card `space::XS` inside a glass sheet; a chip `space::SM` inside a card; a
@@ -4183,6 +4209,8 @@ mod tests {
             assert_eq!(r.inset_panel(), radius::within(r.modal, inset));
             assert_eq!(r.inset_row(), radius::within(r.inset_panel(), inset));
             assert_eq!(r.row_list(), radius::around(r.xs, inset));
+            // A button set into a sidebar row's fill, as far in from its end as its top.
+            assert_eq!(r.row_action(), radius::within(r.sm, space::ROW_ACTION));
         }
         // 0 squares everything.
         let square = Radii::new(0.);

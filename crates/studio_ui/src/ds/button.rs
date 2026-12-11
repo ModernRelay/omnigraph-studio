@@ -161,11 +161,14 @@ fn paint(variant: Variant, selected: bool, cx: &App) -> Paint {
 }
 
 /// A button's outline. A button with a label is a pill; an icon button, and a button set into
-/// a bar, takes the radius scale's `sm` corner (spec 002, "Corners").
+/// a bar, takes the radius scale's `sm` corner; a button set into a sidebar row's fill is
+/// concentric with it (spec 002, "Corners").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     Pill,
     Rounded,
+    /// In a sidebar row's actions: `Radii::row_action`.
+    InRow,
 }
 
 /// A labelled button's text: the body size (`ds::text::body`), as the words beside it, at every
@@ -272,6 +275,7 @@ impl Base {
             .map(|this| match self.shape {
                 Shape::Pill => this.rounded_full(),
                 Shape::Rounded => this.rounded(px(ds::radii(cx).sm)),
+                Shape::InRow => this.rounded(px(ds::radii(cx).row_action())),
             })
             .border_1()
             .border_color(paint.border)
@@ -1321,6 +1325,25 @@ mod tests {
                         )),
                 )
                 .child(
+                    v_flex()
+                        .child(
+                            div()
+                                .debug_selector(|| "sidebar-lit".into())
+                                .child(ds::SidebarRow::new("lit", "agent/feed").selected(true)),
+                        )
+                        .child(
+                            div().debug_selector(|| "sidebar-next".into()).child(
+                                ds::SidebarRow::new("next", "design/rows")
+                                    .end(ds::sidebar_count("1 h ago"))
+                                    .actions(
+                                        div()
+                                            .debug_selector(|| "sidebar-action".into())
+                                            .child(ds::row_action_button("switch", "Switch")),
+                                    ),
+                            ),
+                        ),
+                )
+                .child(
                     crate::property_row_led(
                         &row,
                         crate::ChangeKind::Changed,
@@ -1363,6 +1386,53 @@ mod tests {
                 hover.a
             );
         });
+    }
+
+    /// A sidebar row keeps its pitch and draws its fill `space::ROW_GAP` clear of the next
+    /// row's, as a list row does, so the selected row and a hovered one beside it never meet;
+    /// a button in its actions sits as far in from the fill's end as from its top, concentric
+    /// with the fill's corner (the Branches panel's lit row ran into a hovered one, under a
+    /// shadow that blurred its edge).
+    #[gpui::test]
+    fn sidebar_rows_keep_apart_and_set_their_actions_concentric(cx: &mut TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| RowsProbe);
+        cx.run_until_parked();
+        let mut bounds = |name: &'static str| cx.debug_bounds(name).expect(name);
+        let (lit, next) = (bounds("sidebar-lit"), bounds("sidebar-next"));
+        assert_eq!(
+            f32::from(lit.size.height),
+            ds::size::SIDEBAR_ROW,
+            "the pitch"
+        );
+        assert_eq!(
+            f32::from(next.size.height),
+            ds::size::SIDEBAR_ROW,
+            "the pitch"
+        );
+        let (lit_fill, next_fill) = (bounds("lit-fill"), bounds("next-fill"));
+        assert_eq!(
+            f32::from(next_fill.top() - lit_fill.bottom()),
+            ds::space::ROW_GAP,
+            "the fills keep apart"
+        );
+        // The actions show under the pointer.
+        cx.simulate_mouse_move(next_fill.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let action = cx
+            .debug_bounds("sidebar-action")
+            .expect("shown under the pointer");
+        assert_eq!(f32::from(action.size.height), ds::size::ROW_BUTTON);
+        assert_eq!(
+            f32::from(action.top() - next_fill.top()),
+            ds::space::ROW_ACTION,
+            "from the fill's top"
+        );
+        assert_eq!(
+            f32::from(next_fill.right() - action.right()),
+            ds::space::ROW_ACTION,
+            "and as far from its end"
+        );
     }
 
     /// A property row's lead (a changed property's dot) is centred on its name's line, at any

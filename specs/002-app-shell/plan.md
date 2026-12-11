@@ -697,8 +697,10 @@ than styling one-off elements.
   selected and hovered rows, an inactive tab) is black in a light theme and white in a dark
   one, at the same strengths (`surface::ink`): a dark theme's sheet is its own dark surface
   (`surface::glass`), where black ink moved the sheet by less than a level, so selection,
-  hover and rules did not show. A selected sidebar row's drops (`elevation::raised`) stay
-  none in a dark theme, as interfaces.dev's dark `--shadow-custom` is its ring alone.
+  hover and rules did not show. A row is never lifted: its fill is its state (since
+  2026-12-11, when a selected sidebar row on glass still carried `elevation::raised`'s drops
+  from the white pill it had been; GPUI draws a shadow under the whole box, so they showed
+  through the 5 % ink, darkened it to about 15 % and blurred its edge).
 - **One document fill** (since 2026-10-18). Every tab sits on `surface::document`, which the
   pane paints, not the view: before, the table, schema, agent and canvas were white while a
   query, History, Storage and Settings showed the glass sheet through.
@@ -729,7 +731,8 @@ than styling one-off elements.
   selection grey, about twice the hover fill (since 2026-12-08: it had been 80 % of the hover
   grey, and a review's selected and hovered rows looked alike). A list's rows keep
   `space::ROW_GAP` between their fills (`ds::list_row`, as Zed's list rows keep a little room),
-  so two highlighted rows never merge. A button draws its keys at `text::KEY_HINT`, muted,
+  so two highlighted rows never merge; a sidebar row keeps it inside its 26 px pitch, its fill
+  1 px in from the top and the bottom (`ds::SidebarRow`, since 2026-12-11). A button draws its keys at `text::KEY_HINT`, muted,
   whatever binding its caller passes: Zed's default is its 14 px size, which stood larger than a
   button's 12 px label. Work under way turns `ds::spinner()` (muted) wherever it shows, a running session
   or proposal included.
@@ -773,7 +776,9 @@ than styling one-off elements.
   (`Radii::inset_panel`, concentric in their tray) and their rows (`Radii::inset_row`), cards
   and grid cards (`md`), drag previews. Dots and count badges stay round. A pill among controls
   that line up at a control's height, as a setting's do, stays a pill at that height
-  (`ds::control_pill`, `ds::control_select`).
+  (`ds::control_pill`, `ds::control_select`). A labelled button set into a sidebar row's fill
+  (`ds::row_action_button`, `Shape::InRow`: a row's Switch) is concentric with it,
+  `space::ROW_ACTION` in from its top and its end (`Radii::row_action`).
 - **Trays, inset panels, tiles and key caps** (since 2026-10-21, after the reference command
   palette). A tray (`surface::tray`: white less 4 % in a light theme, the elevated surface in a
   dark one) holds white inset panels (`ds::inset_panel`: the document's fill inside the ring's
@@ -1000,13 +1005,18 @@ than styling one-off elements.
   (`ds::lifted`). GPUI keeps the element's corner for every layer where CSS grows it with the
   spread, so a ring is a little heavier at a corner; the canvas, which paints its own chips,
   gives each layer CSS's corner (`elevation::paint_layers`). `raised` is the drops alone, for
-  an element that draws its own hairline (a document page, a selected sidebar row on glass).
+  an opaque element that draws its own hairline (a document page, an invalid field), never
+  under a translucent fill, which it would show through.
   `surface::outline` is the ring's colour, the one hairline of a floating surface
   (`floating_border`, `card_border`). Menus, popovers, modals and glass sheets keep Tower's
   `sheet` (`floating`) and `float` shadows (an inner white rim at 70 %, 6 % dark; 4 % at
   1/2 px and 11 % at 12/28 px, spread −9; 30 % and 60 % dark), now drawn at CSS's blur.
 - **Sidebar rows.** `ds::SidebarRow`: section labels muted, not bold; the selected row a grey
-  pill; counts muted and right-aligned. Footnotes become tooltips. What leads a label (an icon
+  pill, flat, with no shadow; counts muted and right-aligned. Footnotes become tooltips. A row's
+  buttons take its trailing value's place while it is hovered (`SidebarRow::actions`), a
+  labelled one a `ds::row_action_button`: a row button on a faint fill (`Variant::Secondary`),
+  which reads as a button on the row's hover or selected fill where a ghost one reads as text
+  (the Branches panel's Switch, since 2026-12-11; before, a ghost Switch stood on every row). What leads a label (an icon
   through `SidebarRow::icon`, at 14 px, or a type mark) sits in one 16 px slot
   (`size::ROW_ICON`), so every list's labels start on one edge, 36 px in.
 - **Context once.** The branch appears once, in the document footer's branch menu.
@@ -1117,6 +1127,7 @@ link carries and no more, so it opens in a Studio that knows the server (since 2
 ## Validation log
 
 | Date | Claim | Check | Result |
+| 2026-12-11 | A sidebar row is flat: one hover fill, one selected fill, crisp, apart from its neighbours', and its Switch reads as a button | `studio_ui` `ds::button::tests::sidebar_rows_keep_apart_and_set_their_actions_concentric` (a selected row over a hovered one with an action: each 26 px, fills `space::ROW_GAP` apart, the action 18 px and `space::ROW_ACTION` in from the fill's top and end; fails with the fill at the row's full height, 0 against 2) and `ds::tests::nested_radii_are_concentric` (`Radii::row_action`, 3 px at the default base); GPUI's `shadow_fragment` at the Zed pin (`crates/gpui_apple/src/shaders.metal`) cuts no hole for an outer shadow; offscreen snapshots (`crates/studio/examples/snapshot.rs`, 1100×640) against `script/dev-server` (Omnigraph `0.18.1`) with three branches besides main, the window on main and agent/feed-prompt-context's review in front, glass and flat, light and dark, before (21ffa20) and after, with the pointer on main, on another branch and on the lit row; and the Data panel with Person's table in front | Before, on glass in a light theme: the sheet 245–247, the hovered row 238, the lit row 210–212 with a 6 px blurred ramp at its edge, its fill touching the hovered row's; the selected Person in the Data panel the same. The drops of `elevation::raised`, kept from the raised white pill of before "Ink on glass", were drawn under the translucent 5 % ink. A ghost Switch stood on every other branch's row at the label's ink. After: hovered 238, lit 232 (5 % ink), crisp, 2 px apart; flat and dark unchanged but for the gap; Switch shows on the row under the pointer, filled and concentric with its corner |
 | 2026-12-07 | A panel button's reason reaches a screen reader, and an open tooltip follows it (review of #202) | `studio_workspace` `a_panel_asks_for_attention_from_its_source`, extended: the tooltip opened over the dot, then the count set to 0 while it shows; fails with the tooltip built once, as before (the reason stayed); `studio_ui` `a_following_tooltip_says_what_its_source_holds_now` (2, 1, then none waiting, while shown). The accessible name and description are set with GPUI's `aria_label` and `aria_description` at the Zed pin; no test reads them: the test platform's `a11y_init` is the default no-op, so a test window's tree is never active (`Window::debug_a11y_tree_json` answers `None`) | Before, the panel buttons had no accessible name, and the dot no accessible meaning |
 | 2026-12-08 | An icon button's indicator is a 6 px dot in a 1 px ring on the icon's corner | `studio_ui` `ds::button::tests::an_indicator_is_a_dot_in_a_hairline_ring_on_the_icons_corner` (the badge `size::DOT` + 2 hairlines square, its edge one hairline past the icon's right and bottom); offscreen snapshots of the status bar's Branches button with a branch besides main, in light, dark and glass, before and after | Before: a 7 px dot in a 2 px ring, 11 px across and 2 px past the corner, the ring a pale cut through the icon's strokes. After: 6 px in 1 px, 8 px across and 1 px past. Zed's `IconWithIndicator` draws a 2 px ring (`size_2p5().border_2()`); Studio keeps its dot and placement and takes `Indicator`'s 1 px border. Every `ds::dot` is 6 px with it (tabs, the drafts bar, types, status, the review's changed property) |
 | 2026-12-04 | Any panel may ask for attention, and its button shows it | `studio_workspace` `a_panel_asks_for_attention_from_its_source` (a panel whose source counts things waiting: no dot at 0; at 2 a dot on its button and on no other, lit or not and moved between docks, the reason held; none again at 0); `review` `the_branches_button_marks_a_branch_besides_main`; offscreen snapshots of the status bar before and after | Zed's 6 px `Indicator` is not used: Studio's buttons are `ds::IconButton`, which takes the indicator with the 7 px `ds::dot` in Zed's place and ring (`ui` `IconWithIndicator` at the Zed pin); 6 px in a 1 px ring since 2026-12-08 (above) |

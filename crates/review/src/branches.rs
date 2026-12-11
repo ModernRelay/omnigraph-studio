@@ -326,7 +326,8 @@ impl BranchList {
                 move |_, _, _| {
                     let (when, tooltip) = detail.clone().unzip();
                     // Opening a branch leaves the window on the one it reads; moving the window
-                    // is this button, the top bar's popover or the row's menu (spec 020).
+                    // is Switch, shown in the row's place for actions while it is hovered, the
+                    // top bar's popover or the row's menu (spec 020).
                     let end = h_flex()
                         .gap(px(studio_ui::ds::space::XS))
                         .children(when.map(studio_ui::ds::sidebar_count))
@@ -338,26 +339,28 @@ impl BranchList {
                             } else if current {
                                 end.child(studio_ui::ds::text::meta("current"))
                             } else {
-                                let session = session.clone();
-                                let name = name.clone();
-                                end.child(
-                                    studio_ui::ds::row_button(("switch", index), "Switch")
-                                        .tip(studio_ui::ds::tooltip("Read and edit this branch"))
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(session) = &session {
-                                                session.update(cx, |s, cx| {
-                                                    s.set_branch(name.clone(), cx)
-                                                });
-                                            }
-                                        }),
-                                )
+                                end
                             }
                         });
                     let row = studio_ui::ds::SidebarRow::new(("branch", index), name.clone())
                         .icon(IconName::GitBranch)
                         .selected(lit)
-                        .end(end);
+                        .end(end)
+                        .when(!current && !merging, |row| {
+                            let session = session.clone();
+                            let name = name.clone();
+                            row.actions(
+                                studio_ui::ds::row_action_button(("switch", index), "Switch")
+                                    .tip(studio_ui::ds::tooltip("Read and edit this branch"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(session) = &session {
+                                            session
+                                                .update(cx, |s, cx| s.set_branch(name.clone(), cx));
+                                        }
+                                    }),
+                            )
+                        });
                     let row = match tooltip {
                         Some(tooltip) => row.tip(studio_ui::ds::tooltip(tooltip)),
                         None => row,
