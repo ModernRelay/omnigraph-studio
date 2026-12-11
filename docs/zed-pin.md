@@ -56,7 +56,11 @@ flushed updates (input handlers, `AsyncApp::update`) and reach the observer.
 ## Bumping the pin
 
 1. Pick the newest stable tag (`gh api repos/zed-industries/zed/releases`, not a `-pre`).
-2. Update every Zed entry in `[workspace.dependencies]` to the new tag.
+2. Update every Zed entry to the new tag (`[workspace.dependencies]`, and the crates that name
+   Zed themselves, such as `query_editor`), and the statements of the pin: AGENTS.md's table,
+   "Current pin" above with the commit, and `rust-toolchain.toml`'s comment.
+   `script/check-zed-pin.py` (CI's `structure` job) lists any left behind, and fails when
+   `Cargo.lock` holds more than one `gpui`.
 3. Copy Zed's `[patch.crates-io]` entries that Studio's graph reaches into Studio's
    `Cargo.toml`, and Zed's `rust-toolchain.toml` channel into Studio's. Patches do not carry
    over from a dependency's workspace.
