@@ -6911,6 +6911,52 @@ mod tests {
 
     impl ModalView for Other {}
 
+    /// An action run by name in a window that is not in front waits until the app's effects
+    /// flush, then lands in that window and in no other (spec 055, Validation log). GPUI's
+    /// dispatch is deferred and reaches the window's own focused element.
+    #[gpui::test]
+    fn an_action_run_by_name_lands_in_its_window_when_effects_flush(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+        });
+        let behind = cx.add_window(Workspace::new);
+        let front = cx.add_window(Workspace::new);
+        for handle in [behind, front] {
+            handle
+                .update(cx, |workspace, window, cx| {
+                    window.focus(&workspace.focus_handle(cx), cx)
+                })
+                .unwrap();
+        }
+        front
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        let open = |handle: WindowHandle<Workspace>, cx: &mut gpui::TestAppContext| {
+            handle
+                .read_with(cx, |workspace, _| workspace.left.open)
+                .unwrap()
+        };
+        let (was_behind, was_front) = (open(behind, cx), open(front, cx));
+        assert!(
+            !behind
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap(),
+            "the window is not in front"
+        );
+        behind
+            .update(cx, |workspace, window, cx| {
+                studio_actions::registry::dispatch("studio::ToggleSidebar", None, window, cx)
+                    .unwrap();
+                assert_eq!(workspace.left.open, was_behind, "not before effects flush");
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(open(behind, cx), !was_behind, "it lands in its window");
+        assert_eq!(open(front, cx), was_front, "and in no other");
+    }
+
     /// A question runs its action only once the person agrees, with ↵ or its button; Esc
     /// closes it and runs nothing (spec 006, "Expand all").
     #[gpui::test]
