@@ -7,6 +7,10 @@ name: Compatibility
 # REPORTING, NOT GATING. Every row runs with `continue-on-error`, so a red row never blocks a
 # pull request; the job's summary and the nightly run say which releases fail. The plan to gate
 # is in specs/052-server-compatibility/plan.md ("Gating").
+#
+# The `snapshots` job draws a fixed set of Studio's views offscreen against the pinned release
+# (`script/snapshot-set`, through lavapipe) and uploads the PNGs, to compare before and after a Zed
+# pin bump (docs/zed-pin.md). It reports too: it never blocks, and nothing compares pixels.
 on:
   pull_request:
     paths:
@@ -15,6 +19,8 @@ on:
       - crates/gq_language/**
       - script/dev-server
       - script/fetch-omnigraph
+      - script/snapshot-set
+      - crates/studio/examples/snapshot.rs
       - Cargo.lock
       - .github/workflows/compat.yml
   schedule:
@@ -116,3 +122,45 @@ jobs:
               || { echo "::warning::Omnigraph $tag is not a compatibility row"; missing=1; }
           done
           exit "${missing:-0}"
+
+  # Studio's views drawn offscreen against the release Studio pins, as PNGs in the run's artifacts.
+  snapshots:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      # GPUI draws headless through Vulkan; lavapipe (mesa-vulkan-drivers) is the CPU driver.
+      - name: Linux packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig1-dev libvulkan-dev libssl-dev pkg-config cmake \
+            mesa-vulkan-drivers
+      - run: rustup show
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: snapshots-${{ hashFiles('Cargo.lock') }}
+          restore-keys: snapshots-
+      # The release `omnigraph-compiler` is pinned to (script/check-pins.py), so the set is drawn
+      # against the server Studio is built for.
+      - name: Omnigraph
+        run: |
+          tag=$(sed -n 's/^omnigraph-compiler *=.*tag = "\(v[^"]*\)".*/\1/p' Cargo.toml)
+          script/fetch-omnigraph "$tag" "$RUNNER_TEMP/omnigraph"
+      - name: Snapshot set
+        env:
+          OMNIGRAPH_BIN: ${{ runner.temp }}/omnigraph/omnigraph
+          OMNIGRAPH_SERVER_BIN: ${{ runner.temp }}/omnigraph/omnigraph-server
+        run: script/snapshot-set "$RUNNER_TEMP/snapshots"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: snapshots-${{ github.sha }}
+          path: ${{ runner.temp }}/snapshots
+          if-no-files-found: warn

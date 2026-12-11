@@ -142,7 +142,9 @@ write that matched nothing, or a 412, reopens the draft.
   schemas, and `every_route_the_client_calls_is_in_the_contract` makes
   each of the client's calls once and checks that its method and path are one of the
   document's routes.
-- macOS screenshot tests for the main views, once the views exist.
+- `script/snapshot-set` draws the main views offscreen (`crates/studio/examples/snapshot.rs`) for a
+  comparison by eye between two builds; the compatibility workflow uploads them from Linux
+  (lavapipe). Nothing compares pixels automatically yet, and nothing runs it on macOS.
 
 ## Connecting to graphs
 

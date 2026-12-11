@@ -63,7 +63,8 @@ flushed updates (input handlers, `AsyncApp::update`) and reach the observer.
 4. Check `deny.toml`'s `allow-git` list against Zed's git dependencies at the new tag.
 5. For every forked file, compare it with its source at the new tag and record the new commit
    in its header, or note why it stays behind.
-6. Build, test and run the screenshot tests on macOS and Linux. Record the number of breaks and
-   the hours spent in `specs/001-foundation/plan.md` under "Upgrade drills".
+6. Build and test on macOS and Linux. Draw `script/snapshot-set` on the old pin and on the new
+   one and compare them (`script/snapshot-set --compare`, docs/development.md). Record the
+   number of breaks and the hours spent in `specs/001-foundation/plan.md` under "Upgrade drills".
 
 Bump about once a month, or sooner for a fix Studio needs.
