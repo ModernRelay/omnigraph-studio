@@ -1,0 +1,10 @@
+person-table: 30 frames, median 3.55ms, p90 3.80ms, p95 3.80ms, p99 4.74ms, max 6.96ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 4.00ms | allocs median 2582, p95 2582, max 2585, bytes median 378946
+filter-picker: 30 frames, median 5.64ms, p90 6.34ms, p95 6.55ms, p99 7.17ms, max 9.61ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 6.00ms | allocs median 3573, p95 3573, max 3576, bytes median 574860
+filter-submenu: 30 frames, median 6.09ms, p90 6.37ms, p95 6.45ms, p99 6.74ms, max 9.32ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 6.00ms | allocs median 3998, p95 3998, max 4001, bytes median 666020
+filter-nested-submenu: 30 frames, median 6.83ms, p90 7.98ms, p95 9.38ms, p99 10.09ms, max 12.04ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 7.00ms | allocs median 4297, p95 4297, max 4306, bytes median 730782
+node-page: 30 frames, median 1.37ms, p90 1.41ms, p95 1.47ms, p99 1.76ms, max 2.97ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 1.67ms | allocs median 1280, p95 1280, max 1285, bytes median 198015
+tree: 30 frames, median 1.56ms, p90 1.61ms, p95 1.61ms, p99 1.94ms, max 3.09ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 1.67ms | allocs median 1387, p95 1387, max 1390, bytes median 218293
+canvas: 30 frames, median 1.75ms, p90 1.81ms, p95 1.89ms, p99 2.35ms, max 3.75ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 1.67ms | allocs median 1376, p95 1376, max 1379, bytes median 231510
+map: 30 frames, median 1.50ms, p90 1.52ms, p95 1.56ms, p99 1.77ms, max 2.78ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 1.33ms | allocs median 1254, p95 1254, max 1262, bytes median 212253
+query-editor: 30 frames, median 5.64ms, p90 5.89ms, p95 5.92ms, p99 6.17ms, max 7.81ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 5.67ms | allocs median 2106, p95 2106, max 2109, bytes median 418162
+open-graph: 30 frames, median 3.68ms, p90 3.73ms, p95 3.83ms, p99 4.24ms, max 6.25ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 3.67ms | allocs median 2321, p95 2321, max 2324, bytes median 395839
