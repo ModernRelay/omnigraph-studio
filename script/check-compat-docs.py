@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Every statement of what Studio supports of an Omnigraph server or CLI is checked against the
-one owner, crates/graph_store/src/compat.rs (spec 052): FLOOR and TESTED. Also checks that CI's
-rows (.github/workflows/compat.yml) and the live
-test's (crates/graph_store/tests/live_compat.rs) are the TESTED set (both files must exist), that
+one owner, crates/graph_store/src/compat.rs (spec 052): FLOOR and TESTED. Also checks that the
+live test's rows (crates/graph_store/tests/live_compat.rs) are the TESTED set, that CI's range
+(.github/workflows/compat.yml) starts at FLOOR and its managed pin is one of TESTED (both files
+must exist), that
 the floor's OpenAPI document is the floor release's, and that each statement of the range is present in
 full (a half-edited sentence fails, whichever clause of it still reads right).
 
@@ -80,19 +81,33 @@ for path, sentence in STATEMENTS:
     if want not in text:
         problems.append("%s does not state, in full: %s" % (path, want))
 
-# CI's rows and the live test's are TESTED. Both files must exist: a deleted workflow or test
-# would otherwise switch the check off.
-for path, pattern, what in [
-    (".github/workflows/compat.yml", r"- \{ tag: v([0-9.]+) \}", "matrix rows"),
-    ("crates/graph_store/tests/live_compat.rs", r'version: "([0-9.]+)",', "rows"),
-]:
-    file = ROOT / path
-    if not file.exists():
-        problems.append("%s is missing: it holds the %s TESTED names" % (path, what))
-        continue
-    rows = re.findall(pattern, file.read_text())
+# The live test's rows are TESTED. CI's range starts at the floor, and the managed pin it records
+# is one of TESTED. Both files must exist: a deleted workflow or test would otherwise switch the
+# check off.
+live = ROOT / "crates/graph_store/tests/live_compat.rs"
+if live.exists():
+    rows = re.findall(r'version: "([0-9.]+)",', live.read_text())
     if rows != tested:
-        problems.append("%s's %s %s are not TESTED %s" % (path, what, rows, tested))
+        problems.append("%s's rows %s are not TESTED %s" % (live.relative_to(ROOT), rows, tested))
+else:
+    problems.append("%s is missing: its rows are the TESTED names" % live.relative_to(ROOT))
+
+workflow = ROOT / ".github/workflows/compat.yml"
+if workflow.exists():
+    text = workflow.read_text()
+    for name, check, want in [
+        ("MIN_OMNIGRAPH_VERSION", lambda v: v == floor, "FLOOR %s" % floor),
+        ("MANAGED_PIN", lambda v: v in tested, "one of TESTED %s" % tested),
+    ]:
+        found = re.search(r"^  %s: v([0-9.]+)$" % name, text, re.M)
+        if not found:
+            problems.append("%s sets no %s" % (workflow.relative_to(ROOT), name))
+        elif not check(found.group(1)):
+            problems.append(
+                "%s's %s v%s is not %s" % (workflow.relative_to(ROOT), name, found.group(1), want)
+            )
+else:
+    problems.append("%s is missing: it runs the range from FLOOR" % workflow.relative_to(ROOT))
 
 # The floor's document is the floor release's.
 floor_doc = ROOT / ("crates/graph_client/openapi/floor/omnigraph-%s.json" % floor)

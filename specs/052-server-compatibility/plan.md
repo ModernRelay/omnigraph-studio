@@ -29,13 +29,17 @@ One source of truth per fact; cheap derived views.
 
 ## Live CI
 
-`.github/workflows/compat.yml` runs `crates/graph_store/tests/live_compat.rs` once per release
-row. The test starts `script/dev-server` (so the dev loop's CLI use is covered) with that
-release's `omnigraph` and `omnigraph-server`, downloaded and checked by
-`script/fetch-omnigraph`, and drives:
+`.github/workflows/compat.yml` runs `crates/graph_store/tests/live_compat.rs` once per release,
+in one job (`releases`) that installs the Linux packages, restores the cache and builds the test
+once, then runs each release in turn and writes a table of the results to the job's summary. The
+range is read from GitHub on each run: every published release of `ModernRelay/omnigraph` (no
+drafts, no prereleases) from `MIN_OMNIGRAPH_VERSION`, the floor, up, in version order. A red
+release does not stop the ones after it. The test starts `script/dev-server` (so the dev loop's
+CLI use is covered) with that release's `omnigraph` and `omnigraph-server`, downloaded and
+checked by `script/fetch-omnigraph` into a directory of its own, and drives:
 
-- **Profile.** `/healthz` and the contract header equal the row's; `ServerFeatures::of` gives the
-  row's features.
+- **Profile.** `/healthz` and the contract header equal the release's row in `ROWS`;
+  `ServerFeatures::of` gives the row's features. A release with no row fails and says to add one.
 - **Reads.** graphs, discovery (decodes when answered), schema, snapshot, a query, access,
   branches (detailed where served), stored queries, history, decoded by the real `graph_client`
   types.
@@ -44,10 +48,13 @@ release's `omnigraph` and `omnigraph-server`, downloaded and checked by
 The agent panel's gateway test (`a_live_cli_reaches_the_gateway_with_what_its_home_holds`) runs
 with each release's CLI.
 
-Rows: v0.14.0 (the floor), v0.15.0, v0.16.0, v0.17.0, v0.17.1, v0.18.0, v0.18.1. The managed cluster pins
-0.17.1 (`conformance/upstream.yaml` of the control plane, a private repository): the
-`MANAGED_PIN` variable records it, and the `newest` job warns when it, or the newest published
-release, has no row.
+Rows (`ROWS`, which are `graph_store::TESTED`): v0.14.0 (the floor), v0.15.0, v0.16.0, v0.17.0,
+v0.17.1, v0.18.0, v0.18.1. A release published after the newest row runs the night it ships and
+fails until its row lands, which is how a new release is found. The managed cluster pins 0.17.1
+(`conformance/upstream.yaml` of the control plane, a private repository): the `MANAGED_PIN`
+variable records it. The job fails when the pin is not in the range it read, and warns when
+`TESTED` names a release GitHub no longer lists as published. `script/check-compat-docs.py` checks
+that `MIN_OMNIGRAPH_VERSION` is `FLOOR` and that `MANAGED_PIN` is one of `TESTED`.
 
 Triggers: pull requests touching the server-facing crates and the scripts, a nightly run, and
 manual dispatch.
@@ -57,8 +64,9 @@ manual dispatch.
 The job reports. To gate:
 
 1. Two weeks of nightly runs where every row is green or red only for a reason recorded here.
-2. Then drop `continue-on-error` from the `release` job and make `release (v0.14.0)` …
-   `release (v0.18.0)` required checks. Keep `newest` reporting.
+2. Then drop `continue-on-error` from the `releases` job and make it a required check. A newly
+   published release then turns it red until its row lands; to keep that from blocking, stop the
+   range at the newest of `TESTED` and report the releases after it as a warning.
 3. An edge row (`omnigraph` edge channel), non-blocking with an issue on first red, is stage 2.
 
 ### Not covered
@@ -88,3 +96,8 @@ The job reports. To gate:
 - 2026-12-10: v0.18.1 row added (storage format 20). Its OpenAPI document differs from 0.18.0's
   only in `info.version`, so nothing Studio reads changed; `omnigraph-compiler` and `omnigraph-config`
   are linked at the tag.
+- 2026-12-11: The `build` job, the seven `release` matrix rows and the `newest` job became one
+  `releases` job, which reads its range from GitHub (floor to newest published release) and
+  runs the releases one after another. The packages and the cache are set up once, not on eight
+  runners, and the test is built once. The resolution was run against `ModernRelay/omnigraph`:
+  it gave v0.14.0 to v0.18.1, the seven rows, and failed with a managed pin below the floor.

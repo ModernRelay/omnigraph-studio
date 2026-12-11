@@ -4,8 +4,8 @@
 //! This module is the one owner of the supported range: the floor, the releases CI proves
 //! ([`TESTED`]), the agent's CLI's first release, and the table of features ([`FEATURES`]). Prose that
 //! states any of it (`AGENTS.md`, the docs, the release notes, the constitution) is checked
-//! against it by `script/check-compat-docs.py`, and CI's rows and the live test's by tests
-//! below and in `tests/live_compat.rs`. Nothing else types a release number as a claim.
+//! against it by `script/check-compat-docs.py`, as are CI's range and the live test's rows, and
+//! by tests below and in `tests/live_compat.rs`. Nothing else types a release number as a claim.
 //!
 //! Every server Studio connects to speaks HTTP contract 0.14 (`graph_client::CONTRACT`), and a
 //! later release adds to it without changing the header: a field an answer may carry, a
@@ -31,10 +31,11 @@ use semver::Version;
 /// whose version cannot be read is taken to be this. It fixed HTTP contract 0.14.
 pub const FLOOR: &str = "0.14.0";
 
-/// The releases CI runs Studio against (`.github/workflows/compat.yml`, and the rows of
-/// `tests/live_compat.rs`): the floor, every release since, and the version the managed cluster
-/// pins. What Studio claims to support is this set; a release outside it, newer or between, is
-/// taken on the strength of the contract and the table, and reported as untested.
+/// The releases CI proves Studio against, the rows of `tests/live_compat.rs`: the floor, every
+/// release since, and the version the managed cluster pins. CI runs every published release from
+/// the floor up (`.github/workflows/compat.yml`), so a release with no row fails there until it
+/// is added. What Studio claims to support is this set; a release outside it, newer or between,
+/// is taken on the strength of the contract and the table, and reported as untested.
 pub const TESTED: &[&str] = &[
     "0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1", "0.18.0", "0.18.1",
 ];
@@ -604,7 +605,7 @@ mod tests {
     }
 
     /// The tested set begins at the floor and is ascending. `script/check-compat-docs.py`
-    /// checks that CI's rows and the live test's are these.
+    /// checks that the live test's rows are these and that CI's range starts at the floor.
     #[test]
     fn the_tested_set_begins_at_the_floor() {
         assert_eq!(TESTED[0], FLOOR);
