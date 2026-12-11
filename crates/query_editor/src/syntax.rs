@@ -12,6 +12,7 @@ use std::sync::Arc;
 use gpui::{App, Global, SharedString};
 use language::{
     BlockCommentConfig, BracketPair, BracketPairConfig, Language, LanguageConfig, LanguageMatcher,
+    LanguageQueries,
 };
 use ui::ActiveTheme as _;
 
@@ -107,11 +108,14 @@ fn build(syntax: Syntax) -> anyhow::Result<Language> {
         },
         ..Default::default()
     };
-    Language::new(config, Some(grammar.language))
-        .with_highlights_query(grammar.highlights)?
-        .with_brackets_query(grammar.brackets)?
-        .with_indents_query(grammar.indents)?
-        .with_outline_query(grammar.outline)
+    // One call for every query: Zed v1.33 keeps the per-query builders for its own tests.
+    Language::new(config, Some(grammar.language)).with_queries(LanguageQueries {
+        highlights: Some(grammar.highlights.into()),
+        brackets: Some(grammar.brackets.into()),
+        indents: Some(grammar.indents.into()),
+        outline: Some(grammar.outline.into()),
+        ..Default::default()
+    })
 }
 
 /// A language, with colours from the active theme. Built once; a theme change recolours it the
