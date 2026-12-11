@@ -11,7 +11,7 @@ other: what two features share moves down a layer.
 
 | Layer | Crates | Role | Allowed dependencies |
 |---|---|---|---|
-| 0 | `studio_actions` | Every action type, with doc comments that become palette descriptions | `gpui` |
+| 0 | `studio_actions` | Every action type, with doc comments that become palette descriptions, and the action registry (spec 055): each action's entry, declared beside it (what it changes, who may run it, whether the palette lists it, whether it has a key, when it is available), the rows for Zed's actions by owner, and the one way to run an action by name | `gpui`, `inventory`, serde, `schemars` |
 | 1 | `studio_settings`, `studio_theme` | Typed layered settings; graph tokens over Zed's themes, set up through Zed's `theme_settings`, the themes Studio bundles, and Studio's icons in place of Zed's | `gpui`, `settings`, `theme`, `theme_settings`, `assets`, serde |
 | 1 | `address` | Where an address sends a request: the one rule for "this machine" (`localhost`, `127.0.0.0/8`, `[::1]`, `0.0.0.0`, `[::]`), and the addresses Studio sends anything to (HTTPS, or HTTP to this machine, with no credential or fragment). **No `gpui`** | `url` |
 | 2 | `graph_client` | Every request to an Omnigraph server: contract header, DTOs for contract 0.14 (Omnigraph `v0.18.1`'s document), write outcomes, change-feed paging. **No `gpui`** | Zed `http_client` (Apache-2.0), serde |
@@ -120,6 +120,9 @@ write that matched nothing, or a 412, reopens the draft.
 
 - Actions are declared in `studio_actions` and bound in `assets/keymaps/default-{macos,linux,
   windows}.json` with key contexts (`TypeTable`, `Canvas`, `QueryEditor`, `Review`, `Tree`).
+  Each declaration carries its registry entry (spec 055). The palette, the keymap test and the
+  snapshot tool read the registry (`studio_actions::registry`), and none keeps a list of
+  actions of its own. An action that writes a graph cannot be declared for agents.
   The person's `keymap.json` loads over them and is read again when it changes; no crate binds
   keys in code, since a reload rebinds from the files alone.
 - Settings are one typed document: built-in defaults, then the user file, then per-graph

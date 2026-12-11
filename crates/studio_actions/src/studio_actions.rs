@@ -1,11 +1,34 @@
-//! Every action Studio defines, and when an app-wide one is offered ([`offered`]). Doc
-//! comments on actions become palette descriptions.
+//! Every action Studio defines, each with its registry entry beside it ([`registry`], spec
+//! 055). Doc comments on actions become palette descriptions.
 //!
-//! Layer 0 (`docs/architecture.md`). Plan: `specs/002-app-shell/plan.md`.
+//! Layer 0 (`docs/architecture.md`). Plans: `specs/002-app-shell/plan.md`,
+//! `specs/055-action-registry/plan.md`.
 //!
-//! Each action appears in the command palette wherever it is available, and each one without
-//! arguments has a default binding in `assets/keymaps/`, except the few that are rare or
-//! destructive, as in Zed. The keymap test (`crates/studio/tests/keymaps.rs`) lists those.
+//! Each action appears in the command palette wherever it is available, unless its entry is
+//! `internal`, and each one has a default binding in `assets/keymaps/` on every platform, unless
+//! its entry is `unbound`: rare or destructive, as in Zed, or reached with arguments from a
+//! view, a link or a menu. The keymap test (`crates/studio/tests/keymaps.rs`) reads the entries.
+
+pub mod registry;
+
+/// Declares actions without arguments, as GPUI's `actions!` does, each with its registry entry
+/// after a colon: `/// Doc comment.` then `Name: person(Window).unbound(),`.
+macro_rules! actions {
+    ($namespace:ident, [ $( $(#[$attr:meta])* $name:ident: $entry:expr ),* $(,)? ]) => {
+        gpui::actions!($namespace, [ $( $(#[$attr])* $name ),* ]);
+        $( entry!($name: $entry); )*
+    };
+}
+
+/// Gives an action its registry entry, beside its declaration: `entry!(Name: person(Window));`
+/// after the struct.
+macro_rules! entry {
+    ($action:ident: $entry:expr) => {
+        inventory::submit! {
+            $crate::registry::Declared::new(<$action as gpui::Action>::name_for_type, $entry)
+        }
+    };
+}
 
 /// What a tab shows, in any of its views (spec 020): the answer to "what?", which the sidebar's
 /// rows are made of.
@@ -293,7 +316,8 @@ fn one() -> u8 {
 }
 
 pub mod workspace {
-    use gpui::{Action, actions};
+    use crate::registry::prelude::*;
+    use gpui::Action;
     use schemars::JsonSchema;
     use serde::Deserialize;
 
@@ -309,6 +333,7 @@ pub mod workspace {
         ]
     )]
     pub struct ToggleInspector;
+    entry!(ToggleInspector: person(Window));
 
     /// Open the active tab's view at this place in its view strip.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -319,66 +344,67 @@ pub mod workspace {
         #[serde(default)]
         pub beside: bool,
     }
+    entry!(OpenViewAt: agents(AgentEffect::Window));
 
     actions!(
         studio,
         [
             /// Open the command palette.
-            ToggleCommandPalette,
+            ToggleCommandPalette: person(Window).internal(),
             /// Find a node by its id or name.
-            GoTo,
+            GoTo: person(Window),
             /// Show Omnigraph Studio's version.
-            About,
+            About: person(Window).unbound(),
             /// Open Studio's settings.
-            OpenSettings,
+            OpenSettings: person(Window),
             /// Switch the window's graph to another branch.
-            SwitchBranch,
+            SwitchBranch: person(Window),
             /// Open a new window.
-            NewWindow,
+            NewWindow: person(Window),
             /// Show the keyboard shortcuts.
-            ShowKeyBindings,
+            ShowKeyBindings: person(Window),
             /// Show Studio's log file in the file manager.
-            RevealLog,
+            RevealLog: person(Outside).unbound(),
             /// Step GPUI's frame-time overlay through its views and off again, in a build
             /// with the `perf` feature.
-            ToggleFrameOverlay,
+            ToggleFrameOverlay: person(Window),
             /// Go back to the previous location.
-            GoBack,
+            GoBack: agents(AgentEffect::Window),
             /// Go forward to the next location.
-            GoForward,
+            GoForward: agents(AgentEffect::Window),
             /// Quit Studio.
-            Quit,
+            Quit: person(Outside),
             /// Close the active tab.
-            CloseActiveItem,
+            CloseActiveItem: person(Window),
             /// Activate the next tab.
-            ActivateNextItem,
+            ActivateNextItem: person(Window),
             /// Activate the previous tab.
-            ActivatePreviousItem,
+            ActivatePreviousItem: person(Window),
             /// Show or hide the sidebar, the left dock.
-            ToggleSidebar,
+            ToggleSidebar: person(Window),
             /// Show or hide the bottom panel: nodes, history and the activity log.
-            ToggleActivity,
+            ToggleActivity: person(Window),
             /// Zoom the active pane over the document area, or end a zoom.
-            ToggleZoom,
+            ToggleZoom: person(Window),
             /// Show the active tab alone, full screen, to write without distractions; again
             /// (or Escape) to bring the window back.
-            ToggleFocusMode,
+            ToggleFocusMode: person(Window),
             /// Connect to a server or open a graph.
-            OpenGraph,
+            OpenGraph: person(Window),
             /// Read the open graph's schema, branches and counts again, and the view in
             /// focus; connect again to a server that did not answer.
-            Refresh,
+            Refresh: person(Window),
             /// Copy a link to the node the tab shows, or else to its graph and branch: it opens
             /// the same place in a Studio that knows the server, and carries no token.
-            CopyLink,
+            CopyLink: person(Outside),
             /// Make text one size larger, in the interface and the query editor, and keep it:
             /// zoom in. Rows, columns and panels keep their size.
-            IncreaseFontSize,
+            IncreaseFontSize: person(Outside),
             /// Make text one size smaller, in the interface and the query editor, and keep
             /// it: zoom out. Rows, columns and panels keep their size.
-            DecreaseFontSize,
+            DecreaseFontSize: person(Outside),
             /// Put the interface's and the query editor's text back at their default sizes.
-            ResetFontSize,
+            ResetFontSize: person(Outside),
         ]
     );
 
@@ -393,6 +419,7 @@ pub mod workspace {
         /// (the menu, the palette and the key) when empty, or `copy-link`.
         pub from: Option<String>,
     }
+    entry!(JoinCloudWaitlist: person(Outside));
 
     /// Open an `omnigraph-studio://` link: a graph, a node, or a query to read. A link never
     /// runs a query or writes, and adds a graph to your list only after asking.
@@ -401,6 +428,7 @@ pub mod workspace {
     pub struct OpenLink {
         pub url: String,
     }
+    entry!(OpenLink: agents(AgentEffect::Window).unbound());
 
     /// Open a graph of your list, by its address's key (spec 053): in this window, or in a
     /// window of its own with `new_window`. A graph a window has open already is shown there.
@@ -411,6 +439,7 @@ pub mod workspace {
         #[serde(default)]
         pub new_window: bool,
     }
+    entry!(OpenListedGraph: agents(AgentEffect::Window).unbound());
 
     /// Take a graph out of your list, by its address's key, and delete what Studio keeps of it
     /// on this computer: its tabs, drafts and saved queries. The graph itself is not touched.
@@ -420,6 +449,7 @@ pub mod workspace {
     pub struct RemoveListedGraph {
         pub key: String,
     }
+    entry!(RemoveListedGraph: person(Outside).unbound());
 
     /// Give a graph of your list the address its source names now (spec 053, a changed
     /// source), by its address's key; what Studio keeps of it moves with it.
@@ -428,6 +458,7 @@ pub mod workspace {
     pub struct UpdateListedGraph {
         pub key: String,
     }
+    entry!(UpdateListedGraph: person(Outside).unbound());
 
     /// Show a panel in its dock and give it the keyboard: `types`, `queries`, `branches`,
     /// `commits`, `inspector`, `activity`.
@@ -436,6 +467,7 @@ pub mod workspace {
     pub struct ActivatePanel {
         pub id: String,
     }
+    entry!(ActivatePanel: person(Window));
 
     /// Activate the tab at a position, counted from zero.
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
@@ -443,49 +475,51 @@ pub mod workspace {
     pub struct ActivateItem {
         pub index: usize,
     }
+    entry!(ActivateItem: person(Window));
 
-    gpui::actions!(
+    actions!(
         studio,
         [
             /// Activate the last tab.
-            ActivateLastItem,
+            ActivateLastItem: person(Window),
             /// Split the active pane, with a copy of the active tab on the right.
-            SplitRight,
+            SplitRight: person(Window),
             /// Split the active pane, with a copy of the active tab below.
-            SplitDown,
+            SplitDown: person(Window),
             /// Split the active pane, with a copy of the active tab on the left.
-            SplitLeft,
+            SplitLeft: person(Window).unbound(),
             /// Split the active pane, with a copy of the active tab above.
-            SplitUp,
+            SplitUp: person(Window).unbound(),
             /// Move to the next pane of a split.
-            ActivateNextPane,
+            ActivateNextPane: person(Window),
             /// Move to the previous pane of a split.
-            ActivatePreviousPane,
+            ActivatePreviousPane: person(Window),
             /// Pin or unpin the active tab; pinned tabs come first and stay on "Close others".
-            TogglePinTab,
+            TogglePinTab: person(Window).unbound(),
             /// Keep the active preview tab, so the next preview opens beside it.
-            KeepPreviewTab,
+            KeepPreviewTab: person(Window).unbound(),
             /// Close every unpinned tab of the pane except the active one, keeping tabs with
             /// unsaved work.
-            CloseOtherItems,
+            CloseOtherItems: person(Window),
             /// Close every unpinned tab of the pane, keeping tabs with unsaved work.
-            CloseAllItems,
+            CloseAllItems: person(Window),
             /// Show the next graph open in this window.
-            ActivateNextGraph,
+            ActivateNextGraph: person(Window),
             /// Show the previous graph open in this window.
-            ActivatePreviousGraph,
+            ActivatePreviousGraph: person(Window),
             /// Close the shown graph's tabs in this window; they come back when it is opened
             /// again.
-            CloseGraph,
+            CloseGraph: person(Window).unbound(),
             /// Open the design system gallery: every token and component in the current window
             /// style. Debug builds only.
-            OpenDesignSystem,
+            OpenDesignSystem: person(Window).unbound(),
         ]
     );
 }
 
 pub mod palette {
-    use gpui::{Action, actions};
+    use crate::registry::prelude::*;
+    use gpui::Action;
     use schemars::JsonSchema;
     use serde::Deserialize;
 
@@ -493,9 +527,9 @@ pub mod palette {
         studio_palette,
         [
             /// Show the palette's next scope.
-            NextScope,
+            NextScope: person(Window),
             /// Show the palette's previous scope.
-            PreviousScope,
+            PreviousScope: person(Window),
         ]
     );
 
@@ -506,10 +540,12 @@ pub mod palette {
     pub struct ShowScope {
         pub index: usize,
     }
+    entry!(ShowScope: person(Window));
 }
 
 pub mod graph {
-    use gpui::{Action, actions};
+    use crate::registry::prelude::*;
+    use gpui::Action;
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
@@ -517,31 +553,31 @@ pub mod graph {
         studio_graph,
         [
             /// Open a new query tab.
-            NewQuery,
+            NewQuery: person(Window),
             /// Open the review of the current branch against main, where it is merged.
-            ReviewBranch,
+            ReviewBranch: person(Window),
             /// Open the commit history.
-            OpenHistory,
+            OpenHistory: person(Window).unbound(),
             /// Show what the active tab shows as a table.
-            OpenAsTable,
+            OpenAsTable: agents(AgentEffect::Window).unbound(),
             /// Show what the active tab shows as a page.
-            OpenAsPage,
+            OpenAsPage: agents(AgentEffect::Window).unbound(),
             /// Show what the active tab shows as a tree of its relationships.
-            OpenAsTree,
+            OpenAsTree: agents(AgentEffect::Window).unbound(),
             /// Show what the active tab shows on a canvas.
-            OpenAsCanvas,
+            OpenAsCanvas: agents(AgentEffect::Window).unbound(),
             /// Show the schema as a map.
-            OpenAsMap,
+            OpenAsMap: agents(AgentEffect::Window).unbound(),
             /// Show the schema's source.
-            OpenAsSource,
+            OpenAsSource: agents(AgentEffect::Window).unbound(),
             /// Show this branch's review against main.
-            OpenAsReview,
+            OpenAsReview: agents(AgentEffect::Window).unbound(),
             /// Show this branch's commits.
-            OpenAsHistory,
+            OpenAsHistory: agents(AgentEffect::Window).unbound(),
             /// Create a branch from the current branch.
-            CreateBranch,
+            CreateBranch: person(Graph).unbound(),
             /// Delete the current branch.
-            DeleteBranch,
+            DeleteBranch: person(Graph).unbound(),
         ]
     );
 
@@ -549,6 +585,7 @@ pub mod graph {
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_graph)]
     pub struct OpenAsCards;
+    entry!(OpenAsCards: agents(AgentEffect::Window).unbound());
 
     /// Open a node or edge type's table.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -576,6 +613,7 @@ pub mod graph {
         #[serde(default)]
         pub separate: bool,
     }
+    entry!(OpenType: person(Window).unbound());
 
     /// Open the schema's map: the graph's types and how they relate, one type at a time.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -585,6 +623,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(OpenMap: person(Window));
 
     /// Open the schema's source, read-only; with a type, at its declaration.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -596,6 +635,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(OpenSource: person(Window).unbound());
 
     /// One node of a query result or a table's selection.
     #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -636,6 +676,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(ShowSetInTree: person(Window).unbound());
 
     /// Show a set of a node type's rows as cards (spec 048): the type's rows under filters and
     /// an order, or the rows listed, as the tab opens.
@@ -668,6 +709,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(ShowSetInCards: person(Window).unbound());
 
     /// Draw a query result's nodes on a canvas of their own, linking the nodes of each row
     ///.
@@ -684,6 +726,7 @@ pub mod graph {
         #[serde(default)]
         pub at_commit: Option<String>,
     }
+    entry!(ShowResultsOnCanvas: person(Window).unbound());
 
     /// Open a Blob value in a tab of its own, read at a commit or the branch head.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -702,6 +745,7 @@ pub mod graph {
         #[serde(default)]
         pub held: bool,
     }
+    entry!(OpenBlob: person(Window).unbound());
 
     /// Open one node as a page in its own tab, read at the branch head.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -710,6 +754,7 @@ pub mod graph {
         pub type_name: String,
         pub id: String,
     }
+    entry!(OpenNode: person(Window).unbound());
 
     /// Open a node's text property in an editor of its own with its preview, read at a commit
     /// (the one a field was being edited at) or the branch head, showing text already typed.
@@ -724,6 +769,7 @@ pub mod graph {
         #[serde(default)]
         pub text: Option<String>,
     }
+    entry!(OpenTextEditor: person(Window).unbound());
 
     /// Put back what a delete removed, its nodes and their relationships, in one commit, while
     /// the branch is still at the delete's commit (spec 004). Offered by the toast a delete
@@ -735,6 +781,7 @@ pub mod graph {
         pub branch: String,
         pub what: String,
     }
+    entry!(UndoDelete: person(Graph).unbound());
 
     /// Open a saved view (spec 024) in its own tab, by its id, in the shape it was last shown.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -745,6 +792,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(OpenSavedView: agents(AgentEffect::Window).unbound());
 
     /// Put back a view that was deleted, where it was in its graph's list (spec 024). Offered
     /// by the toast a delete leaves.
@@ -757,6 +805,7 @@ pub mod graph {
         /// The view as settings keep it.
         pub view: serde_json::Value,
     }
+    entry!(RestoreSavedView: person(Views).unbound());
 
     /// Open one node as a page in its own tab, read at the branch head or at a commit.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -776,6 +825,7 @@ pub mod graph {
         #[schemars(skip)]
         pub list: Option<PageList>,
     }
+    entry!(OpenNodePage: person(Window).unbound());
 
     impl OpenNodePage {
         /// A page of one node, from no list, keeping the tab it is opened from.
@@ -850,6 +900,7 @@ pub mod graph {
     pub struct NewQueryWithText {
         pub text: String,
     }
+    entry!(NewQueryWithText: person(Window).unbound());
 
     /// Open a `.gq` file in a query tab; without a path, choose one.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -864,6 +915,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(OpenQueryFile: person(Window));
 
     /// Open a query editor that reads one commit, read-only.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -871,6 +923,7 @@ pub mod graph {
     pub struct OpenQueryAt {
         pub commit_id: String,
     }
+    entry!(OpenQueryAt: person(Window).unbound());
 
     /// Open a stored query, one the server serves by name, in a tab with its parameters (spec
     /// 007).
@@ -885,6 +938,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(OpenStoredQuery: person(Window).unbound());
 
     /// Show a node's history: who changed it, when and how, newest first (spec 046).
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -896,6 +950,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(ShowNodeHistory: person(Window).unbound());
 
     /// Walk a node's relationships on a canvas of its own.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -910,6 +965,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(ShowNodeOnCanvas: person(Window).unbound());
 
     /// Walk a node's relationships in a tree of its own.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -924,6 +980,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(ShowNodeInTree: person(Window).unbound());
 
     /// Open a branch: its review against main, or for main, which merges into nothing, its
     /// history. The window stays on the branch it reads.
@@ -935,6 +992,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(OpenBranch: person(Window).unbound());
 
     /// Open one branch's commits.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -945,6 +1003,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(OpenBranchHistory: person(Window).unbound());
 
     /// Open one commit's changes.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -955,6 +1014,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
+    entry!(OpenCommit: person(Window).unbound());
 
     /// Create a branch that starts at a published commit, with that commit's data and history
     ///.
@@ -963,80 +1023,83 @@ pub mod graph {
     pub struct CreateBranchAt {
         pub commit_id: String,
     }
+    entry!(CreateBranchAt: person(Graph).unbound());
 }
 
 pub mod table {
-    use gpui::{Action, actions};
+    use crate::registry::prelude::*;
+    use gpui::Action;
 
     /// Walk from the row under the cursor, on a canvas of its own.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_table, deprecated_aliases = ["studio_table::ExploreRow"])]
     pub struct ShowRowOnCanvas;
+    entry!(ShowRowOnCanvas: person(Window));
 
     actions!(
         studio_table,
         [
             /// Move the cell cursor up.
-            MoveUp,
+            MoveUp: person(Window),
             /// Move the cell cursor down.
-            MoveDown,
+            MoveDown: person(Window),
             /// Move the cell cursor left.
-            MoveLeft,
+            MoveLeft: person(Window),
             /// Move the cell cursor right.
-            MoveRight,
+            MoveRight: person(Window),
             /// Edit the selected cell.
-            EditCell,
+            EditCell: person(Window),
             /// Open the selected text cell in an editor of its own beside its markdown
             /// preview, with what was typed in the cell.
-            ExpandCell,
+            ExpandCell: person(Window),
             /// Save the cell being edited, or apply the filter being typed.
-            ConfirmEdit,
+            ConfirmEdit: person(Graph),
             /// Keep the cell being edited as a draft, to save with the others in one commit.
-            StageEdit,
+            StageEdit: person(Window),
             /// Save every draft in the table as one commit.
-            SaveDrafts,
+            SaveDrafts: person(Graph),
             /// Highlight the next value the field being typed in offers.
-            SelectNextSuggestion,
+            SelectNextSuggestion: person(Window),
             /// Highlight the previous value the field being typed in offers.
-            SelectPreviousSuggestion,
+            SelectPreviousSuggestion: person(Window),
             /// Cancel the edit, or step back one level.
-            Cancel,
+            Cancel: person(Window),
             /// Open the selected row's node as a page.
-            OpenRowPage,
+            OpenRowPage: person(Window),
             /// Pick the row under the cursor for a bulk change, or take it out of the picks.
-            PickRow,
+            PickRow: person(Window),
             /// Pick every row from the last one picked to the row under the cursor.
-            PickRowsToHere,
+            PickRowsToHere: person(Window),
             /// Pick every row read.
-            PickAllRows,
+            PickAllRows: person(Window),
             /// Read the table again: from the branch head, or at the commit it is held at.
-            RefreshTable,
+            RefreshTable: person(Window),
             /// Add a row.
-            InsertRow,
+            InsertRow: person(Graph),
             /// Delete the marked rows, or the row under the cursor, after asking.
-            DeleteRow,
+            DeleteRow: person(Graph),
             /// Copy the selected cell's value.
-            CopyCell,
+            CopyCell: person(Outside),
             /// Add a filter on the selected column.
-            AddFilter,
+            AddFilter: person(Window),
             /// Add a filter for the selected cell's value.
-            FilterBySelection,
+            FilterBySelection: person(Window),
             /// Remove every filter from the table.
-            ClearFilters,
+            ClearFilters: person(Window),
             /// Filter the table from a sentence, which a model turns into filters.
-            FilterInWords,
+            FilterInWords: person(Outside),
             /// Fill the selected column's cells from other columns, with a model's suggestions
             /// to apply.
-            FillColumn,
+            FillColumn: person(Graph),
             /// Save what a view's tab shows now into the view.
-            SaveView,
+            SaveView: person(Views),
             /// Save what the table shows as a new view, under a name.
-            SaveViewAsNew,
+            SaveViewAsNew: person(Views),
             /// Copy what a node type's table shows as a stored query, for a cluster's queries
             /// folder (spec 024).
-            CopyAsStoredQuery,
+            CopyAsStoredQuery: person(Outside).unbound(),
             /// Show the view as it was saved, leaving what was changed in its tab.
-            RevertView,
+            RevertView: person(Window),
         ]
     );
 }
@@ -1044,183 +1107,204 @@ pub mod table {
 pub mod cards {
     //! A Cards tab's keys (spec 048).
 
+    use crate::registry::prelude::*;
     use gpui::Action;
 
     /// Move the cursor to the card before, in row order.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct MoveLeft;
+    entry!(MoveLeft: person(Window));
 
     /// Move the cursor to the card after, in row order.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct MoveRight;
+    entry!(MoveRight: person(Window));
 
     /// Move the cursor to the card a line up.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct MoveUp;
+    entry!(MoveUp: person(Window));
 
     /// Move the cursor to the card a line down.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct MoveDown;
+    entry!(MoveDown: person(Window));
 
     /// Move the cursor to the first card.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct MoveToFirst;
+    entry!(MoveToFirst: person(Window));
 
     /// Move the cursor to the last card read.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct MoveToLast;
+    entry!(MoveToLast: person(Window));
 
     /// Open the node of the card under the cursor as a page.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct OpenPage;
+    entry!(OpenPage: person(Window));
 
     /// Open the cover's file of the card under the cursor in a tab of its own.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct OpenCover;
+    entry!(OpenCover: person(Window));
 
     /// Walk from the node of the card under the cursor, on a canvas of its own.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct ShowOnCanvas;
+    entry!(ShowOnCanvas: person(Window));
 
     /// Pick the card under the cursor, or take it out of the picks.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct TogglePick;
+    entry!(TogglePick: person(Window));
 
     /// Pick every card read.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct PickAll;
+    entry!(PickAll: person(Window));
 
     /// Take every card out of the picks.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct Cancel;
+    entry!(Cancel: person(Window));
 
     /// Copy the picked nodes' ids, a line each, or the id of the node under the cursor.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct CopyIds;
+    entry!(CopyIds: person(Outside));
 
     /// Show the type's next file property as the cards' cover.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct ShowNextCover;
+    entry!(ShowNextCover: person(Window));
 
     /// Show each cover in its picture's shape, or every cover in a box of one shape.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct ToggleCoverShape;
+    entry!(ToggleCoverShape: person(Window));
 
     /// Show or hide the cards of rows that have no file.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct ToggleCardsWithoutFile;
+    entry!(ToggleCardsWithoutFile: person(Window));
 
     /// Make the cards larger.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct LargerCards;
+    entry!(LargerCards: person(Window));
 
     /// Make the cards smaller.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct SmallerCards;
+    entry!(SmallerCards: person(Window));
 
     /// Read the cards again: from the branch head, or at the commit they are held at.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct Refresh;
+    entry!(Refresh: person(Window));
 
     /// Read again what could not be read, the first page or the next, at the commit the cards
     /// show; Refresh is what moves them to the branch head.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_cards)]
     pub struct Retry;
+    entry!(Retry: person(Window));
 }
 
 pub mod blob {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_blob,
         [
             /// Choose a file to store in the Blob value: the tab's, or the table cell's under the
             /// cursor.
-            ChooseFile,
+            ChooseFile: person(Graph),
             /// Clear the Blob value, so it holds none.
-            ClearValue,
+            ClearValue: person(Graph),
         ]
     );
 }
 
 pub mod node {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_node,
         [
             /// Save the node field being edited.
-            SaveField,
+            SaveField: person(Graph),
             /// Put the node field being edited back as it was.
-            CancelField,
+            CancelField: person(Window),
             /// Open the text field being edited in an editor of its own, with its preview.
-            ExpandField,
+            ExpandField: person(Window),
             /// Save the text in the editor.
-            SaveText,
+            SaveText: person(Graph),
             /// Save every unsaved change of the node shown as one commit.
-            SaveNodeDrafts,
+            SaveNodeDrafts: person(Graph),
             /// Edit the name of the node whose page is shown, which its title shows.
-            EditNodeName,
+            EditNodeName: person(Window),
             /// Open the page of the node before this one in the list it was opened from.
-            PreviousInList,
+            PreviousInList: person(Window),
             /// Open the page of the node after this one in the list it was opened from.
-            NextInList,
+            NextInList: person(Window),
         ]
     );
 }
 
 pub mod tree {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_tree,
         [
             /// Select the next row.
-            SelectNext,
+            SelectNext: person(Window),
             /// Select the previous row.
-            SelectPrevious,
+            SelectPrevious: person(Window),
             /// Expand the selected row, or step into its first child.
-            Expand,
+            Expand: person(Window),
             /// Collapse the selected row, or go to its parent.
-            Collapse,
+            Collapse: person(Window),
             /// Expand every relationship of the selected node.
-            ExpandAll,
+            ExpandAll: person(Window),
             /// Collapse the selected row's subtree.
-            CollapseAll,
+            CollapseAll: person(Window),
             /// Open the selected node's page, or open or close the selected group.
-            OpenSelected,
+            OpenSelected: person(Window),
             /// Make the selected node the tree's root.
-            RerootHere,
+            RerootHere: person(Window),
             /// Show the selected node on the canvas.
-            ShowOnCanvas,
+            ShowOnCanvas: person(Window),
             /// Clear the text typed to filter the tree.
-            ClearFilter,
+            ClearFilter: person(Window),
             /// Open a table filtered to the selected node, or to its neighbours in a group.
-            OpenTable,
+            OpenTable: person(Window),
             /// Open the selected node's page, or a relationship group's table.
-            OpenPage,
+            OpenPage: person(Window),
             /// Show or hide relationship groups with no relationships.
-            ToggleEmptyGroups,
+            ToggleEmptyGroups: person(Window),
         ]
     );
 
@@ -1235,6 +1319,7 @@ pub mod tree {
         pub type_name: String,
         pub id: String,
     }
+    entry!(SelectNode: person(Window).unbound());
 
     /// Expand nodes' neighbourhoods in the tree: the selected node, every relationship, one
     /// level deep; asked first when it opens many rows.
@@ -1246,6 +1331,7 @@ pub mod tree {
         #[serde(flatten)]
         pub expansion: crate::Expansion,
     }
+    entry!(ExpandNeighbourhood: person(Window).unbound());
 
     /// Collapse nodes' rows in the tree: the selected node, or those named.
     #[derive(
@@ -1256,192 +1342,193 @@ pub mod tree {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
+    entry!(CollapseNodes: person(Window).unbound());
 }
 
 pub mod query {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_query,
         [
             /// Run the query under the cursor.
-            Run,
+            Run: person(Graph),
             /// Show the plan of the query under the cursor.
-            Explain,
+            Explain: person(Window),
             /// Copy the selected result cell's value.
-            CopyCell,
+            CopyCell: person(Outside),
             /// Copy the selected result row as JSON.
-            CopyRow,
+            CopyRow: person(Outside),
             /// Save the query to its file, or to this graph's saved queries.
-            Save,
+            Save: person(Outside),
             /// Save the query to a file you choose.
-            SaveAs,
+            SaveAs: person(Outside),
             /// Read the next page of a paged result, such as a branch diff's.
-            NextPage,
+            NextPage: person(Window),
             /// Move the keyboard between the query and its results.
-            ToggleResultsFocus,
+            ToggleResultsFocus: person(Window),
             /// Select the result cell to the left.
-            SelectPreviousColumn,
+            SelectPreviousColumn: person(Window),
             /// Select the result cell to the right.
-            SelectNextColumn,
+            SelectNextColumn: person(Window),
             /// Go to the next problem in the query.
-            NextProblem,
+            NextProblem: person(Window),
             /// Go to the previous problem in the query.
-            PreviousProblem,
+            PreviousProblem: person(Window),
             /// Apply the compiler's suggested fix for the problem gone to or under the cursor.
-            ApplyFix,
+            ApplyFix: person(Window),
         ]
     );
 }
 
 pub mod queries {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_queries,
         [
             /// Select the next query in the Queries panel.
-            SelectNext,
+            SelectNext: person(Window),
             /// Select the previous query in the Queries panel.
-            SelectPrevious,
+            SelectPrevious: person(Window),
             /// Open the query selected in the Queries panel.
-            OpenSelected,
+            OpenSelected: person(Window),
         ]
     );
 }
 
 pub mod history {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_history,
         [
             /// Go to the next commit matching the search.
-            NextMatch,
+            NextMatch: person(Window),
             /// Go to the previous commit matching the search.
-            PreviousMatch,
+            PreviousMatch: person(Window),
             /// Start a new branch at the selected commit.
-            NewBranchHere,
+            NewBranchHere: person(Graph),
             /// Read the commit's next changes, or try again a read of them that failed.
-            LoadMoreChanges,
+            LoadMoreChanges: person(Window),
             /// Read a node's history further back: the 200 commits before those read, or try
             /// again a read of them that failed (spec 046).
-            ReadOlderCommits,
+            ReadOlderCommits: person(Window),
             /// Search the commits before a node's history read for the one that created the
             /// node (spec 046).
-            FindWhenCreated,
+            FindWhenCreated: person(Window),
         ]
     );
 }
 
 pub mod changes {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_changes,
         [
             /// Open the page of the selected change's node or relationship, as the change left
             /// it, or as it was before a removal.
-            OpenChanged,
+            OpenChanged: person(Window),
             /// Unfold the selected change to what it holds, or fold it back to its line.
-            ToggleChange,
+            ToggleChange: person(Window),
         ]
     );
 }
 
 pub mod review {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_review,
         [
             /// Go to the next entity the branch changed.
-            NextChange,
+            NextChange: person(Window),
             /// Go to the previous entity.
-            PreviousChange,
+            PreviousChange: person(Window),
             /// Go to the next conflict, else the next change nobody looked at.
-            NextOpen,
+            NextOpen: person(Window),
             /// Select the record's next change, a property or a relationship, for the keys to
             /// decide on alone.
-            NextLeaf,
+            NextLeaf: person(Window),
             /// Select the record's previous change.
-            PreviousLeaf,
+            PreviousLeaf: person(Window),
             /// Reject the selected change, or the entity's changes: they are undone on the
             /// branch before the merge. Again, it takes the rejection back.
-            Reject,
+            Reject: person(Window),
             /// Mark the selected change, or the entity's changes, as not looked at, as before it
             /// was opened.
-            MarkNotLookedAt,
+            MarkNotLookedAt: person(Window),
             /// Reject every change of the selected entity's type; again, take it back.
-            RejectType,
+            RejectType: person(Window),
             /// Mark every change of the selected entity's type looked at.
-            MarkTypeLookedAt,
+            MarkTypeLookedAt: person(Window),
             /// Reject every change on the branch; again, take every rejection back.
-            RejectBranch,
+            RejectBranch: person(Window),
             /// Mark every change on the branch looked at.
-            MarkBranchLookedAt,
+            MarkBranchLookedAt: person(Window),
             /// See what merging comes to, the undo of what was rejected, the merge or the
             /// deletion, before it runs.
-            Finish,
+            Finish: person(Window),
             /// Run what the summary says.
-            ConfirmFinish,
+            ConfirmFinish: person(Graph),
             /// Close the summary without running it.
-            CancelFinish,
+            CancelFinish: person(Window),
             /// Edit the current change's node on the reviewed branch.
-            EditChange,
+            EditChange: person(Window),
             /// Summarize the branch's changes with a model, for the reviewer.
-            Summarize,
+            Summarize: person(Outside),
         ]
     );
 }
 
 pub mod canvas {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_canvas,
         [
             /// Fit the graph, or an image, to its view.
-            FitToWindow,
+            FitToWindow: person(Window),
             /// Zoom in.
-            ZoomIn,
+            ZoomIn: person(Window),
             /// Zoom out.
-            ZoomOut,
+            ZoomOut: person(Window),
             /// Show an image at its own size, one image pixel to one screen point.
-            ActualSize,
+            ActualSize: person(Window),
             /// Expand the selected node.
-            ExpandNode,
+            ExpandNode: person(Window),
             /// Collapse the selected node.
-            CollapseNode,
+            CollapseNode: person(Window),
             /// Select the nearest node to the left.
-            MoveLeft,
+            MoveLeft: person(Window),
             /// Select the nearest node to the right.
-            MoveRight,
+            MoveRight: person(Window),
             /// Select the nearest node above.
-            MoveUp,
+            MoveUp: person(Window),
             /// Select the nearest node below.
-            MoveDown,
+            MoveDown: person(Window),
             /// Open the selected node's page.
-            OpenSelectedPage,
+            OpenSelectedPage: person(Window),
             /// Center and zoom on the selected node.
-            FocusSelected,
+            FocusSelected: person(Window),
             /// Follow the selected single-target relationship (a manager, a parent folder) hop
             /// after hop, to the end of its chain.
-            FollowRelationship,
+            FollowRelationship: person(Window),
             /// Select the node the selected one was reached from.
-            WalkBack,
+            WalkBack: person(Window),
             /// Go back down the path walked with WalkBack.
-            WalkForward,
+            WalkForward: person(Window),
             /// Mark every chip on the canvas.
-            SelectAll,
+            SelectAll: person(Window),
             /// Unmark the marked chips.
-            ClearSelection,
+            ClearSelection: person(Window),
             /// Let the layout place every node again, forgetting where nodes were dragged.
-            ResetLayout,
+            ResetLayout: person(Window),
             /// Start a new canvas walk from the selected node, in a tab of its own.
-            RerootHere,
+            RerootHere: person(Window).unbound(),
             /// Draw again the nodes hidden from the canvas.
-            ShowHidden,
+            ShowHidden: person(Window).unbound(),
         ]
     );
 
@@ -1456,6 +1543,7 @@ pub mod canvas {
         pub type_name: String,
         pub id: String,
     }
+    entry!(SelectNode: person(Window).unbound());
 
     /// Expand nodes' neighbourhoods: the marked nodes, or the selected one, every relationship,
     /// one level deep; asked first when it opens more than a canvas can show well.
@@ -1467,6 +1555,7 @@ pub mod canvas {
         #[serde(flatten)]
         pub expansion: crate::Expansion,
     }
+    entry!(ExpandNeighbourhood: person(Window).unbound());
 
     /// Collapse nodes: the marked nodes, or the selected one.
     #[derive(
@@ -1477,6 +1566,7 @@ pub mod canvas {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
+    entry!(CollapseNodes: person(Window).unbound());
 
     /// Show more of a relationship's neighbours: the selected relationship or "+K more", or the
     /// one named, of the node named.
@@ -1491,6 +1581,7 @@ pub mod canvas {
         #[serde(default)]
         pub relationship: Option<String>,
     }
+    entry!(ShowMore: person(Window).unbound());
 
     /// Hide nodes from the canvas, with what hangs off them: the marked nodes, or the selected
     /// one. Show hidden draws them again.
@@ -1502,6 +1593,7 @@ pub mod canvas {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
+    entry!(HideNodes: person(Window).unbound());
 
     /// Keep nodes where they are drawn: the marked nodes, or the selected one.
     #[derive(
@@ -1512,6 +1604,7 @@ pub mod canvas {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
+    entry!(PinNodes: person(Window).unbound());
 
     /// Let the layout place nodes again: the marked nodes, or the selected one.
     #[derive(
@@ -1522,80 +1615,56 @@ pub mod canvas {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
+    entry!(UnpinNodes: person(Window).unbound());
 }
 
 pub mod ontology {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_ontology,
         [
             /// Go back to the type in focus before, or to the domains.
-            Back,
+            Back: person(Window),
             /// Show the domains.
-            ShowDomains,
+            ShowDomains: person(Window).unbound(),
             /// Point at the next type, or the next relationship of the type in focus.
-            SelectNext,
+            SelectNext: person(Window),
             /// Point at the previous type, or the previous relationship of the type in focus.
-            SelectPrevious,
+            SelectPrevious: person(Window),
             /// Bring the type pointed at into focus.
-            Open,
+            Open: person(Window),
         ]
     );
 }
 
 pub mod update {
-    use gpui::actions;
+    use crate::registry::prelude::*;
 
     actions!(
         studio_update,
         [
             /// Check for a newer version of Omnigraph Studio.
-            CheckForUpdates,
+            CheckForUpdates: person(Outside)
+                .unbound()
+                .when("Studio is checking for an update already, or has found one."),
             /// Restart to finish installing the update that is ready.
-            RestartToUpdate,
+            RestartToUpdate: person(Outside)
+                .unbound()
+                .when("No update is ready to install."),
             /// Open the newer version's download in the browser.
-            DownloadUpdate,
+            DownloadUpdate: person(Outside)
+                .unbound()
+                .when("No newer version is ready to download."),
             /// Open the release notes of the update, or of this version.
-            ViewReleaseNotes,
+            ViewReleaseNotes: person(Outside).unbound(),
         ]
     );
-}
-/// When an app-wide action is offered (constitution VIII). An action registered with
-/// `App::on_action` is available in every window and from the app menu with none in front,
-/// which GPUI cannot make conditional; one that runs only in some states says so here, and the
-/// command palette lists it only while [`is_offered`] holds.
-pub mod offered {
-    use std::any::TypeId;
-    use std::collections::HashMap;
-
-    use gpui::{Action, App, Global};
-
-    #[derive(Default)]
-    struct Offered(HashMap<TypeId, fn(&App) -> bool>);
-
-    impl Global for Offered {}
-
-    /// Offers `A` only while `when` holds.
-    pub fn when<A: Action>(when: fn(&App) -> bool, cx: &mut App) {
-        cx.default_global::<Offered>()
-            .0
-            .insert(TypeId::of::<A>(), when);
-    }
-
-    /// Whether `action` is offered now: always, unless [`when`] made it conditional.
-    pub fn is_offered(action: &dyn Action, cx: &App) -> bool {
-        cx.try_global::<Offered>()
-            .and_then(|offered| offered.0.get(&action.as_any().type_id()))
-            .is_none_or(|when| when(cx))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::graph::{PageList, ResultNode};
-    use super::offered;
-    use super::update::{CheckForUpdates, RestartToUpdate};
 
     /// A page list names a node once, at its first place, whatever the source held, so a node's
     /// place in it is one place.
@@ -1632,19 +1701,6 @@ mod tests {
         );
         assert_eq!(list.position("Person", "p3"), Some(3));
         assert!(list.more());
-    }
-
-    #[gpui::test]
-    fn an_action_is_offered_unless_it_says_when(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            assert!(offered::is_offered(&RestartToUpdate, cx));
-            offered::when::<RestartToUpdate>(|_| false, cx);
-            assert!(!offered::is_offered(&RestartToUpdate, cx));
-            assert!(
-                offered::is_offered(&CheckForUpdates, cx),
-                "another action is untouched"
-            );
-        });
     }
 
     /// Going to a thing is one verb: a plain pick previews, a kept pick does not, and the view

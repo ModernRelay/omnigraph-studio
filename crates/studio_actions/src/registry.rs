@@ -1,0 +1,557 @@
+//! Studio's action registry (spec 055): one entry per GPUI action, under its GPUI name, holding
+//! what GPUI does not know of it. GPUI holds the rest, the description (the doc comment) and the
+//! argument schema, and the registry reads them from GPUI rather than keeping copies.
+//!
+//! A Studio action declares its entry where the action is declared: after a colon in Studio's
+//! `actions!`, or with `entry!` after its struct (`studio_actions.rs`). An action
+//! Studio links from Zed is its owner's row in [`ZED_OWNERS`], and only the person runs it.
+//!
+//! The palette lists by [`palette`] and [`is_available`], the keymap test reads
+//! [`Entry::key`], and [`dispatch`] runs an action by name. None keeps a list of its own.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use gpui::{Action, App, Global, Window};
+
+/// The most an action changes when it runs. An action made for a write has that write's
+/// effect even when it asks first, or stops at a draft that the person saves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Effect {
+    /// Only what a window shows: its tabs, panes and docks, focus, selection, what it reads,
+    /// and drafts that are not saved.
+    Window,
+    /// Studio's saved views (spec 024).
+    Views,
+    /// Something else that is not a graph: Studio's settings, files and graph list, the
+    /// clipboard, another app or service (the browser, the file manager, a model), or Studio
+    /// itself (quit, update).
+    Outside,
+    /// A graph: a commit, a branch made or deleted, a merge.
+    Graph,
+}
+
+/// The effects that an action offered to agents can have. None writes a graph, and none reaches
+/// outside the window except to saved views. An action that agents reach is written
+///
+/// ```
+/// use studio_actions::registry::{AgentEffect, Reach};
+/// let _ = Reach::Agents(AgentEffect::Window);
+/// ```
+///
+/// and there is no way to write one that writes a graph:
+///
+/// ```compile_fail
+/// use studio_actions::registry::{Effect, Reach};
+/// let _ = Reach::Agents(Effect::Graph);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AgentEffect {
+    /// Only what a window shows.
+    Window,
+    /// Studio's saved views.
+    Views,
+}
+
+impl From<AgentEffect> for Effect {
+    fn from(effect: AgentEffect) -> Self {
+        match effect {
+            AgentEffect::Window => Effect::Window,
+            AgentEffect::Views => Effect::Views,
+        }
+    }
+}
+
+/// Who may run an action, with what it changes. The two are declared together, and `Agents`
+/// takes only an [`AgentEffect`], so an action that writes a graph cannot reach agents however
+/// it is declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reach {
+    /// The person alone: keys, menus, the palette and the views.
+    Person(Effect),
+    /// Agents too, through the door (spec 055, step 3), as well as the person.
+    Agents(AgentEffect),
+}
+
+impl Reach {
+    /// What the action changes, whoever runs it.
+    pub fn effect(self) -> Effect {
+        match self {
+            Reach::Person(effect) => effect,
+            Reach::Agents(effect) => effect.into(),
+        }
+    }
+}
+
+/// Whether the command palette lists an action where it is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Palette {
+    /// Listed where it is available.
+    Listed,
+    /// Never listed: the palette's own toggle, a menu's own keys, and Zed's actions that
+    /// belong to Zed's own workspace.
+    Internal,
+}
+
+/// Whether an action has a default key in `assets/keymaps/`, on every platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// A binding on every platform.
+    Default,
+    /// No binding on any platform, as in Zed: rare, destructive enough that a key would be
+    /// pressed by accident, or reached with arguments from a view, a link or a menu. One the
+    /// palette can build without arguments is listed there.
+    Unbound,
+}
+
+/// When an action can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Available {
+    /// Wherever GPUI's dispatch reaches one of its handlers: the focused element's, its
+    /// window's, or the app's (`Window::is_action_available`).
+    Focus,
+    /// As `Focus`, and only while a condition holds. The crate that handles the action gives
+    /// the condition at start ([`when`]). The text says why it is unavailable when the
+    /// condition does not hold.
+    When(&'static str),
+}
+
+/// One action's entry: what GPUI does not know of it. Build one with [`person`] or [`agents`],
+/// then [`internal`](Entry::internal), [`unbound`](Entry::unbound) and
+/// [`when`](Entry::when) where it differs from the usual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Entry {
+    reach: Reach,
+    palette: Palette,
+    key: Key,
+    available: Available,
+}
+
+/// An entry the person alone may run. It is listed in the palette, has a default key, and is
+/// available wherever GPUI's dispatch reaches it.
+pub const fn person(effect: Effect) -> Entry {
+    Entry::new(Reach::Person(effect))
+}
+
+/// An entry that agents may run as well as the person.
+pub const fn agents(effect: AgentEffect) -> Entry {
+    Entry::new(Reach::Agents(effect))
+}
+
+impl Entry {
+    const fn new(reach: Reach) -> Self {
+        Self {
+            reach,
+            palette: Palette::Listed,
+            key: Key::Default,
+            available: Available::Focus,
+        }
+    }
+
+    /// Never listed in the palette.
+    pub const fn internal(mut self) -> Self {
+        self.palette = Palette::Internal;
+        self
+    }
+
+    /// Without a default key.
+    pub const fn unbound(mut self) -> Self {
+        self.key = Key::Unbound;
+        self
+    }
+
+    /// Available only while a condition holds, which [`when`] gives at start; `reason` says why
+    /// it is not.
+    pub const fn when(mut self, reason: &'static str) -> Self {
+        self.available = Available::When(reason);
+        self
+    }
+
+    pub fn reach(&self) -> Reach {
+        self.reach
+    }
+
+    pub fn effect(&self) -> Effect {
+        self.reach.effect()
+    }
+
+    pub fn palette(&self) -> Palette {
+        self.palette
+    }
+
+    pub fn key(&self) -> Key {
+        self.key
+    }
+
+    pub fn available(&self) -> Available {
+        self.available
+    }
+}
+
+/// The owners of the Zed actions that Studio links (the part of an action's name before `::`),
+/// each with the palette's rule for its actions. Only the person runs them. A Zed pin that
+/// brings a new owner fails the registry test (`crates/studio/tests/registry.rs`) until the
+/// owner has a row here. An owner that has only old names, kept for keymaps, has no row.
+pub const ZED_OWNERS: &[(&str, Palette)] = &[
+    ("action", Palette::Listed),
+    ("agent", Palette::Listed),
+    ("agents_sidebar", Palette::Listed),
+    ("assistant", Palette::Listed),
+    ("auto_update", Palette::Listed),
+    ("buffer_search", Palette::Listed),
+    ("call_hierarchy", Palette::Listed),
+    ("client", Palette::Listed),
+    ("collab", Palette::Listed),
+    ("command_palette", Palette::Listed),
+    ("context_server", Palette::Listed),
+    ("debug_panel", Palette::Listed),
+    ("debugger", Palette::Listed),
+    ("dev", Palette::Listed),
+    ("editor", Palette::Listed),
+    ("feedback", Palette::Listed),
+    ("file_finder", Palette::Listed),
+    ("git", Palette::Listed),
+    ("git_panel", Palette::Listed),
+    ("go_to_line", Palette::Listed),
+    ("icon_theme_selector", Palette::Listed),
+    ("markdown", Palette::Listed),
+    // A menu's own keys: ↑, ↓, ↵ and Esc in a list.
+    ("menu", Palette::Internal),
+    ("multi_workspace", Palette::Listed),
+    ("notebook", Palette::Listed),
+    ("outline", Palette::Listed),
+    ("pane", Palette::Listed),
+    ("project_panel", Palette::Listed),
+    ("project_symbols", Palette::Listed),
+    ("projects", Palette::Listed),
+    ("remote_debug", Palette::Listed),
+    ("search", Palette::Listed),
+    ("settings_profile_selector", Palette::Listed),
+    ("svg", Palette::Listed),
+    ("task", Palette::Listed),
+    ("terminal", Palette::Listed),
+    ("text_finder", Palette::Listed),
+    ("theme", Palette::Listed),
+    ("theme_selector", Palette::Listed),
+    ("toast", Palette::Listed),
+    ("vim", Palette::Listed),
+    ("welcome", Palette::Listed),
+    // The global handlers that Zed's `editor::init` installs for Zed's own workspace:
+    // `workspace::NewFile` and `workspace::NewWindow` read Zed's `AppState`, which Studio does
+    // not have.
+    ("workspace", Palette::Internal),
+    ("zed", Palette::Internal),
+    ("zed_predict_onboarding", Palette::Listed),
+];
+
+/// What a declaration beside an action names: `use crate::registry::prelude::*`.
+pub(crate) mod prelude {
+    pub(crate) use super::Effect::{Graph, Outside, Views, Window};
+    pub(crate) use super::{AgentEffect, agents, person};
+}
+
+/// One Studio action's entry as declared beside it, which `inventory` collects.
+#[doc(hidden)]
+pub struct Declared {
+    name: fn() -> &'static str,
+    entry: Entry,
+}
+
+impl Declared {
+    pub const fn new(name: fn() -> &'static str, entry: Entry) -> Self {
+        Self { name, entry }
+    }
+}
+
+inventory::collect!(Declared);
+
+/// Every Studio action's entry, by its GPUI name.
+fn declared() -> &'static HashMap<&'static str, Entry> {
+    static DECLARED: OnceLock<HashMap<&'static str, Entry>> = OnceLock::new();
+    DECLARED.get_or_init(|| {
+        let mut declared = HashMap::new();
+        for item in inventory::iter::<Declared> {
+            let name = (item.name)();
+            let first = declared.insert(name, item.entry);
+            assert!(first.is_none(), "{name} has two entries");
+        }
+        declared
+    })
+}
+
+/// The entry of the Studio action `name`, by its GPUI name.
+pub fn entry(name: &str) -> Option<&'static Entry> {
+    declared().get(name)
+}
+
+/// Every Studio action's name and entry, in no order.
+pub fn entries() -> impl Iterator<Item = (&'static str, &'static Entry)> {
+    declared().iter().map(|(name, entry)| (*name, entry))
+}
+
+/// The row in [`ZED_OWNERS`] of an action that Zed owns.
+pub fn zed_owner(name: &str) -> Option<Palette> {
+    let (owner, _) = name.split_once("::")?;
+    ZED_OWNERS
+        .iter()
+        .find(|(zed, _)| *zed == owner)
+        .map(|(_, palette)| *palette)
+}
+
+/// Whether the palette lists the action `name` where it is available: its entry's rule, else
+/// its owner's. An action with neither is not listed, since nothing decided that it is.
+pub fn palette(name: &str) -> Palette {
+    entry(name)
+        .map(Entry::palette)
+        .or_else(|| zed_owner(name))
+        .unwrap_or(Palette::Internal)
+}
+
+/// The arguments of the action `name` as a JSON Schema that holds its own definitions, or none
+/// when no action has the name. It is GPUI's schema for the action with every object closed
+/// (`additionalProperties: false`), and `{}` for an action without arguments.
+///
+/// The registry closes the objects, not serde. An action's fields decode tolerantly, because
+/// saved tabs decode through action types and keep keys of their own beside the action's (a
+/// Cards tab's `format`). So GPUI's schema leaves its objects open. A caller that checks
+/// arguments against this schema refuses a field the action would ignore.
+pub fn args(name: &str, cx: &App) -> Option<serde_json::Value> {
+    let mut generator = schemars::SchemaGenerator::default();
+    let Some(schema) = cx.action_schema_by_name(name, &mut generator)? else {
+        return Some(serde_json::json!({}));
+    };
+    let mut schema = schema.to_value();
+    let definitions = generator.take_definitions(true);
+    if !definitions.is_empty()
+        && let Some(object) = schema.as_object_mut()
+    {
+        object.insert("$defs".into(), definitions.into());
+    }
+    close(&mut schema);
+    Some(schema)
+}
+
+/// Closes every object schema in `schema`: a property it does not name is refused.
+fn close(schema: &mut serde_json::Value) {
+    match schema {
+        serde_json::Value::Object(map) => {
+            let object = match map.get("type") {
+                Some(serde_json::Value::String(kind)) => kind == "object",
+                Some(serde_json::Value::Array(kinds)) => kinds.iter().any(|kind| kind == "object"),
+                _ => false,
+            };
+            if object && map.contains_key("properties") {
+                map.entry("additionalProperties").or_insert(false.into());
+            }
+            map.values_mut().for_each(close);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(close),
+        _ => {}
+    }
+}
+
+/// The conditions that the crates handling actions gave at start, by the action's name.
+#[derive(Default)]
+struct Conditions(HashMap<&'static str, fn(&App) -> bool>);
+
+impl Global for Conditions {}
+
+/// Gives the condition of `A`, which its entry declares with [`Entry::when`]. An action whose
+/// entry declares none takes none.
+pub fn when<A: Action>(holds: fn(&App) -> bool, cx: &mut App) {
+    let name = A::name_for_type();
+    assert!(
+        entry(name).is_some_and(|entry| matches!(entry.available(), Available::When(_))),
+        "{name}'s entry declares no condition"
+    );
+    cx.default_global::<Conditions>().0.insert(name, holds);
+}
+
+/// Whether the condition of the action `name` was given ([`when`]).
+pub fn has_condition(name: &str, cx: &App) -> bool {
+    cx.try_global::<Conditions>()
+        .is_some_and(|conditions| conditions.0.contains_key(name))
+}
+
+/// Whether `action` is available now, as its entry says: always, or while its condition holds.
+/// An action whose condition was not given is not available. Whether GPUI's dispatch reaches
+/// it where the person is, GPUI says (`Window::available_actions`).
+pub fn is_available(action: &dyn Action, cx: &App) -> bool {
+    unavailable(action, cx).is_none()
+}
+
+/// Why `action` is not available now, or none when it is.
+fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
+    let name = action.name();
+    let Available::When(reason) = entry(name)?.available() else {
+        return None;
+    };
+    let holds = cx
+        .try_global::<Conditions>()
+        .and_then(|conditions| conditions.0.get(name))
+        .is_some_and(|holds| holds(cx));
+    (!holds).then_some(reason)
+}
+
+/// Why [`dispatch`] ran nothing.
+#[derive(Debug)]
+pub enum Refused {
+    /// No action has this name.
+    Unknown(String),
+    /// The arguments do not build the action.
+    Arguments(String),
+    /// The action is not available now; the entry's reason.
+    Unavailable(&'static str),
+}
+
+/// Runs the action `name` with `args` in `window`, as the palette runs one: built by GPUI from
+/// its name and JSON arguments, and only while it is available. GPUI's dispatch is deferred and
+/// reaches the window's focused element, so its effects land when the app's effects flush.
+pub fn dispatch(
+    name: &str,
+    args: Option<serde_json::Value>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), Refused> {
+    let action = cx.build_action(name, args).map_err(|error| match error {
+        gpui::ActionBuildError::NotFound { name } => Refused::Unknown(name.into()),
+        error => Refused::Arguments(error.to_string()),
+    })?;
+    if let Some(reason) = unavailable(action.as_ref(), cx) {
+        return Err(Refused::Unavailable(reason));
+    }
+    window.dispatch_action(action, cx);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{OpenAsCards, OpenSavedView};
+    use crate::update::{CheckForUpdates, RestartToUpdate, ViewReleaseNotes};
+    use crate::workspace::ToggleCommandPalette;
+
+    /// An entry says who may run its action and what it changes, and the palette's, the key's
+    /// and availability's usual values unless it says otherwise.
+    #[test]
+    fn an_entry_is_read_by_its_gpui_name() {
+        use gpui::Action as _;
+        let open = entry(OpenSavedView::name_for_type()).unwrap();
+        assert_eq!(open.reach(), Reach::Agents(AgentEffect::Window));
+        assert_eq!(open.effect(), Effect::Window);
+        assert_eq!(open.key(), Key::Unbound);
+        assert_eq!(open.palette(), Palette::Listed);
+        assert_eq!(open.available(), Available::Focus);
+        assert_eq!(
+            entry("studio::ToggleCommandPalette").map(Entry::palette),
+            Some(Palette::Internal)
+        );
+        assert_eq!(
+            entry(OpenAsCards::name_for_type()).map(Entry::reach),
+            Some(Reach::Agents(AgentEffect::Window))
+        );
+        assert!(entry("studio::NoSuchAction").is_none());
+    }
+
+    /// No entry that agents reach writes a graph, or reaches outside the window but to saved
+    /// views. The types already rule it out; this reads it back from every entry.
+    #[test]
+    fn no_entry_that_agents_reach_writes_a_graph() {
+        let mut agents = 0;
+        for (name, entry) in entries() {
+            if let Reach::Agents(_) = entry.reach() {
+                agents += 1;
+                assert!(
+                    matches!(entry.effect(), Effect::Window | Effect::Views),
+                    "{name}"
+                );
+            }
+        }
+        assert!(agents > 0);
+    }
+
+    /// The palette lists an action by its entry, else its Zed owner's row, and leaves out one
+    /// with neither.
+    #[test]
+    fn the_palette_reads_the_entry_then_the_owner() {
+        use gpui::Action as _;
+        assert_eq!(
+            palette(ToggleCommandPalette::name_for_type()),
+            Palette::Internal
+        );
+        assert_eq!(palette(OpenSavedView::name_for_type()), Palette::Listed);
+        assert_eq!(palette("editor::Copy"), Palette::Listed);
+        assert_eq!(palette("menu::Confirm"), Palette::Internal);
+        assert_eq!(palette("workspace::NewFile"), Palette::Internal);
+        assert_eq!(palette("zed::Quit"), Palette::Internal);
+        assert_eq!(palette("nobody::Something"), Palette::Internal);
+    }
+
+    /// An action that declares a condition is available only while it holds, and not before
+    /// it is given; one that declares none is always available.
+    #[gpui::test]
+    fn an_action_with_a_condition_is_available_while_it_holds(cx: &mut gpui::TestAppContext) {
+        #[derive(Default)]
+        struct Ready(bool);
+        impl Global for Ready {}
+        cx.update(|cx| {
+            assert!(!is_available(&RestartToUpdate, cx), "no condition given");
+            assert!(!has_condition("studio_update::RestartToUpdate", cx));
+            when::<RestartToUpdate>(|cx| cx.try_global::<Ready>().is_some_and(|r| r.0), cx);
+            assert!(has_condition("studio_update::RestartToUpdate", cx));
+            assert!(!is_available(&RestartToUpdate, cx));
+            cx.set_global(Ready(true));
+            assert!(is_available(&RestartToUpdate, cx));
+            assert!(
+                !is_available(&CheckForUpdates, cx),
+                "another action's condition is its own"
+            );
+            assert!(is_available(&ViewReleaseNotes, cx), "it declares none");
+        });
+    }
+
+    /// Only an entry that declares a condition takes one.
+    #[gpui::test]
+    #[should_panic(expected = "declares no condition")]
+    fn a_condition_needs_its_entry_to_declare_one(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| when::<ViewReleaseNotes>(|_| true, cx));
+    }
+
+    /// The arguments' schema closes every object, its definitions' too, and is `{}` for an
+    /// action without arguments.
+    #[gpui::test]
+    fn the_arguments_schema_is_closed(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let open = args("studio_graph::OpenSavedView", cx).unwrap();
+            assert_eq!(open["additionalProperties"], false);
+            assert_eq!(open["required"], serde_json::json!(["id"]));
+            let hide = args("studio_canvas::HideNodes", cx).unwrap();
+            assert_eq!(hide["additionalProperties"], false);
+            assert_eq!(hide["$defs"]["NodeId"]["additionalProperties"], false);
+            assert_eq!(args("studio::GoBack", cx).unwrap(), serde_json::json!({}));
+            assert!(args("studio::NoSuchAction", cx).is_none());
+        });
+    }
+
+    /// The one way to run an action by name builds it from JSON and runs it only while it is
+    /// available.
+    #[gpui::test]
+    fn dispatch_builds_by_name_and_refuses_what_is_unavailable(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            assert!(matches!(
+                dispatch("studio::NoSuchAction", None, window, cx),
+                Err(Refused::Unknown(_))
+            ));
+            assert!(matches!(
+                dispatch("studio_graph::OpenSavedView", None, window, cx),
+                Err(Refused::Arguments(_))
+            ));
+            assert!(matches!(
+                dispatch("studio_update::RestartToUpdate", None, window, cx),
+                Err(Refused::Unavailable("No update is ready to install."))
+            ));
+            assert!(dispatch("studio::GoBack", None, window, cx).is_ok());
+        });
+    }
+}

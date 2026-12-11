@@ -1,6 +1,6 @@
 # 055: One action registry, and a door to it for agents
 
-Status: draft · 2026-12-11
+Status: step 1 built 2026-12-11
 
 ## Problem
 
@@ -106,28 +106,38 @@ An entry is:
 | `name` | GPUI's action name, such as `studio::OpenSavedView`. The part before `::` is its owner. Studio gives an action no second name |
 | `description` | Its doc comment |
 | `args` | Its JSON Schema, complete: every required field is `required`, and `additionalProperties` is `false`. An action without arguments has `{}` |
-| `available` | Where it can run: in any window, in a window with a graph, or on the focused tab of a given `ViewKind`, plus the `offered` predicate where it has one. When it is unavailable, it gives a reason in words |
-| `effect` | `Window` (changes only what the window shows), `Views` (writes saved views) or `Graph` (writes a graph) |
+| `available` | `Focus`: wherever GPUI's dispatch reaches one of its handlers, which GPUI decides from where each handler is registered. Or `When(reason)`: as `Focus`, and only while a condition holds, which the crate that handles the action gives at start. `reason` says in words why it is unavailable |
+| `effect` | `Window` (changes only what the window shows), `Views` (writes saved views), `Outside` (changes something else that is not a graph: Studio's settings, files and graph list, the clipboard, another app or service, or Studio itself) or `Graph` (writes a graph). An action made for a write has that write's effect even when it asks first or stops at a draft |
 | `reach` | `Person` (keys and the palette only) or `Agents` (also the door) |
 
-The effect and the reach are declared together. `Reach::Agents` can be built only with
-`Effect::Window` or `Effect::Views`, so an action that writes a graph cannot be offered to agents,
+The effect and the reach are declared together. `Reach::Agents` takes an `AgentEffect`, which
+has only `Window` and `Views`, so an action that writes a graph cannot be offered to agents,
 however it is declared. An action is `Person` unless it says otherwise, so a new action is never
 exposed by accident. The registry test fails when a GPUI action has no entry, or an entry names
 no GPUI action.
+
+A Studio action declares its entry beside its declaration: after a colon in Studio's
+`actions!`, or with `entry!` after its struct, as in `OpenLink: agents(AgentEffect::Window).unbound()`.
+An entry takes its name from the action's type, so it cannot name an action that does not exist.
+Zed's actions that Studio links have one row per owner (`registry::ZED_OWNERS`): only the
+person runs them, and the row says whether the palette lists them.
 
 Two more fields replace lists kept by hand today:
 
 | Field | Meaning | Replaces |
 |---|---|---|
 | `palette` | `Listed` or `Internal` (a menu's own keys, the palette's own toggle, Zed's `workspace::` and `zed::` actions) | The palette's name matching in `hidden` (`crates/command_palette/src/command_palette.rs:1686-1691`) |
-| `key` | `Default` (a binding in `assets/keymaps/`) or `PaletteOnly` (rare or destructive) | `PALETTE_ONLY`, 28 names typed in `crates/studio/tests/keymaps.rs:31` |
+| `key` | `Default` (a binding in `assets/keymaps/` on every platform) or `Unbound` (none on any: rare or destructive, or taking arguments that a view, a link or a menu gives) | `PALETTE_ONLY`, 28 names typed in `crates/studio/tests/keymaps.rs:31` |
 
 `available` replaces `studio_actions::offered`, a map from an action's `TypeId` to a predicate,
-set for four app-wide actions in `crates/studio/src/lib.rs` and read by the palette
+set for three app-wide actions in `crates/studio/src/lib.rs` and read by the palette
 (`command_palette.rs:1708`). The palette, the keymap test and the door all read the registry, and
 none keeps a list of its own. The offscreen snapshot tool runs its actions through the registry's
 dispatch (`crates/studio/examples/snapshot.rs:520-537`), so actions are run by name in one way.
+
+`args` is GPUI's schema with every object closed by the registry (`registry::args`), not by
+serde. Action fields decode tolerantly, because saved tabs decode through action types and keep
+keys of their own beside the action's fields (Validation log).
 
 The registry describes itself. `actions --json` and `describe <name> --json` print each offered
 entry's name, description, argument schema, effect, availability rule and an example call. The
@@ -269,6 +279,10 @@ installed Studio. Its list of actions comes from the registry. Its rules:
 | Agents edit drafts, never save | Offer `SaveText` | A save is a graph write (III, IV). The person keeps the decision, and the draft is the model that typing already uses |
 | One gate, off by default, with the person's switch | No gate, because the socket is owner-only; a gate per action | Prior art and spec 032 agree that the person opts in. Per-action reach is already the finer control |
 | Identifiers only in the snapshot | Row values in the snapshot | The CLI already serves graph data under the server's policy. A second path for data would bypass it |
+| An entry is declared beside its action (a colon in Studio's `actions!`, `entry!` after a struct) and collected with `inventory`, as GPUI collects its actions (step 1) | The specific form: one table of names in `registry.rs`; a trait implementation per action; entries only for actions that differ from a default | The table is the simpler mechanism, but it is a second list beside the declarations, kept in step only by a test, and each new action needs two edits in two places. Beside the action, the entry is read with its doc comment, and its name comes from the type (`name_for_type`), so an entry for a removed action does not compile. The cost is two small macros and a dependency GPUI already uses. Every entry states its effect: an effect taken from a default would be wrong for a write. Palette, key and availability have defaults (`Listed`, `Default`, `Focus`), which 177 of the 242 entries use alike |
+| Zed's actions have one row per owner (`ZED_OWNERS`, 45 rows) | An entry for each of Zed's 687 actions; the palette's prefix match kept | Studio decides per owner what the palette does with Zed's actions, and no Zed action reaches agents. A row per owner holds that decision as data. A Zed pin that brings a new owner fails the registry test until someone decides |
+| `Agents` in step 1: `OpenLink`, `OpenListedGraph`, `OpenSavedView`, `OpenViewAt`, the nine `OpenAs…` actions of the view strip, `GoBack` and `GoForward` (15) | Every `Window` action; adding tab and pane switching (`ActivateItem`, `ActivateNextPane` …) or `ShowSetInCards` and `OpenType` | Each opens or shows something and writes nothing. `OpenSavedView` runs a saved query view, and a query that writes waits for the person's confirmation (`query_editor/src/view.rs`, `run`). Tab and pane switching moves focus under the person without opening anything new, so it waits for a live agent to need it (step 3). `ShowSetInCards` with filters is what "open … as cards" needs. It stays `Person` until step 2 adds `CreateView`, because the spec's first list does not name it |
+| Argument schemas are closed by the registry (`registry::args`), not by `#[serde(deny_unknown_fields)]` | Deny unknown fields on every action | Saved Cards tabs decode `ShowSetInCards` from an object that also holds `format` (`type_table/src/type_table.rs`, `saved_cards`), and older saved tabs can hold fields that have since been removed. Strict decoding would lose those tabs. The door, which reads the closed schema, refuses a field that the action would ignore |
 
 ## Deferred
 
@@ -298,7 +312,12 @@ installed Studio. Its list of actions comes from the registry. Its rules:
 | 2026-12-11 | No socket in Studio today | `grep -rn -E 'UnixListener\|UnixStream' crates` | No match |
 | 2026-12-11 | Zed's extensions cannot add panels or actions, and Zed has no external action call | Extension WIT `since_v0.8.0`, `extension_host_proxy.rs`, `cli.rs`, `open_listener.rs` at `v1.27.0` | Confirmed. Not re-read at `v1.32.0` except the CLI requests |
 | 2026-12-11 | The prior-art app's registry, self-description, gate and doc drift | Its CLI 1.0.1: `api list --json`, `api describe`, `actions --json`, `skill show`; its docs | Confirmed |
-| open | An action dispatched from the door takes effect when its effects flush, in a window that is not focused | A `#[gpui::test]` in step 1 | Spec 032 confirmed this for the focused window (2026-11-16) |
+| 2026-12-11 | An action dispatched by name takes effect when its effects flush, in a window that is not focused, and in no other window | `studio_workspace` test `an_action_run_by_name_lands_in_its_window_when_effects_flush`: `registry::dispatch("studio::ToggleSidebar")` in the window behind | Confirmed. Nothing changes before the flush |
+| 2026-12-11 | Every GPUI action in Studio has an entry or its owner's row | `crates/studio/tests/registry.rs`, `every_action_has_an_entry_or_its_owners_row`. 965 names: 242 Studio actions, 687 Zed actions under 45 owners, 36 old names | Confirmed. Four Zed owners (`assistant2`, `branches`, `outline_panel`, `zed_actions`) have only old names and need no row |
+| 2026-12-11 | The palette lists what it listed before | `the_palette_leaves_out_what_it_left_out_before` compares each name's `palette` with the removed `hidden` rule. `every_declared_condition_is_given` checks that `When` is exactly the three update actions that had `offered` predicates, and that each predicate is given at start. The predicates are the same functions as before, moved from `offered::when` to `registry::when` | Confirmed for all 965 names |
+| 2026-12-11 | Every Studio action's key is as its entry says | `crates/studio/tests/keymaps.rs`, `every_action_has_the_key_its_entry_says`, on all three keymaps. 64 entries are `Unbound`: the 28 names of the old `PALETTE_ONLY`, and 36 that take arguments | Confirmed. The test now covers all 242 actions. The old one covered the 199 without arguments |
+| 2026-12-11 | GPUI's schemas are complete: `required` and `additionalProperties: false` | The 43 schemas from `App::action_schemas` | `required` holds. For each schema, an object with just its required fields builds, and one without any of them does not (`every_arguments_schema_is_complete`). No schema has `additionalProperties: false`: serde ignores unknown fields, and saved Cards tabs rely on that. `registry::args` closes every object, `$defs` too, and the test checks it |
+| 2026-12-11 | `Reach::Agents(Effect::Graph)` cannot be written | A `compile_fail` doctest on `AgentEffect`, beside one that compiles with `AgentEffect::Window` | Confirmed |
 | open | Claude Code and Codex call `omnigraph-studio do` and read `view` from the skill alone | A live run in step 3 | — |
 
 ## Steps
@@ -313,4 +332,28 @@ installed Studio. Its list of actions comes from the registry. Its rules:
 
 ## Corrections
 
-None yet.
+Found while building step 1 (2026-12-11):
+
+- **Effect has a fourth value, `Outside`.** `Window`, `Views` and `Graph` could not hold 22
+  actions truthfully. Some write settings or the graph list (the font size, `RemoveListedGraph`).
+  Some use the clipboard (`CopyLink`, `CopyCell`), another app (`RevealLog`, `ViewReleaseNotes`)
+  or a model (`FilterInWords`, `Summarize`). `Quit` and the updates act on Studio itself.
+  `AgentEffect` is unchanged, so none of these can reach agents.
+- **`key` is `Default` or `Unbound`, not `PaletteOnly`.** 36 actions with arguments have no key,
+  and 25 of them are not in the palette either, because the palette builds a row without
+  arguments. The entry states whether the action has a binding on every platform or on none.
+  Whether an unbound action is in the palette follows from its schema.
+- **`available` is `Focus` or `When(reason)`.** The draft's scopes (any window, a window with a
+  graph, a focused tab of a `ViewKind`) are what GPUI's dispatch already decides from where
+  each handler is registered. They also miss the query editor, the panels, the palette and the
+  dialogs. Declaring the scopes again would make a second copy. The door's reason for an action
+  that GPUI's dispatch does not reach is for step 3 to settle.
+- **Three `offered` predicates, not four**: `CheckForUpdates`, `RestartToUpdate` and
+  `DownloadUpdate`. `JoinCloudWaitlist` is offered by a conditional handler
+  (`register_action_when`), which is GPUI's `Focus`.
+- **Studio has 43 actions with arguments**, not 49. GPUI gives a schema for 43 of the 242.
+- **The node actions' GPUI namespace is `studio_node`** (`studio_node::SaveText`). Because the
+  GPUI name is the registry name, step 2's `OpenText` and `EditText` are
+  `studio_node::OpenText` and `studio_node::EditText`.
+- **`registry::dispatch` checks the entry's condition** before it dispatches. The snapshot tool
+  now refuses an update action whose condition does not hold. No scripted view uses one.
