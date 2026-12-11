@@ -163,9 +163,10 @@ BENCH_MEASUREMENT=foreground-allocations cargo bench -p studio_bench --profile r
 A benchmark builds without any crate's `test-support` (`script/check-bench-features`, in CI):
 the server is the one seam, recorded answers in memory (`studio_bench::session`), and everything
 after it is Studio's production path. Timing a loop inside a `#[gpui::test]` measures the test
-scheduler and its test doubles instead, so an instrument goes here, not in a test. At Zed v1.27.0
-a benchmark's app has no asset source, so icons are not drawn; GPUI's own repository has since
-added `BenchAppContext::set_asset_source`. Results of a run are in `docs/perf/`.
+scheduler and its test doubles instead, so an instrument goes here, not in a test. Up to Zed
+v1.32.0 a benchmark's app has no asset source, so icons are not drawn; GPUI's own repository has
+since added `BenchAppContext::set_asset_source`, which the `gpui` revision Zed v1.33.0-pre names
+(`72729192`) has. Results of a run are in `docs/perf/`.
 
 To see where a frame goes, run a long measure and sample the process: on macOS,
 `/usr/bin/sample <pid> 8 -file out.txt`, then read the main thread's heaviest frames.
