@@ -2,6 +2,9 @@
 """Fail if a crate depends on a Studio crate in the same or a higher layer.
 
 Layers are defined in docs/architecture.md; keep this table in step with it.
+
+`--wasm-packages` prints the `-p` arguments for the crates that build for a browser
+(wasm32-unknown-unknown), which CI's `wasm` job checks, and does nothing else.
 """
 import glob
 import sys
@@ -41,6 +44,18 @@ NO_GPUI = {
     "model",
     "filter_words",
 }
+# The crates without GPUI that build for a browser today (wasm32-unknown-unknown), checked by CI
+# so they keep building. The rest of NO_GPUI need work first: `graph_client`, `oauth_client` and
+# `model` reach `async-io` through `smol`, and `filter_words` through `model`.
+WASM = {
+    "address",
+    "control_client",
+    "gq_language",
+}
+
+if sys.argv[1:] == ["--wasm-packages"]:
+    print(" ".join(f"-p {name}" for name in sorted(WASM)))
+    sys.exit(0)
 
 errors = []
 for manifest in sorted(glob.glob("crates/*/Cargo.toml")):
@@ -57,6 +72,8 @@ for manifest in sorted(glob.glob("crates/*/Cargo.toml")):
             errors.append(f"{name} (layer {LAYERS[name]}) depends on {dep} (layer {LAYERS[dep]})")
     if name in NO_GPUI and deps & {"gpui", "ui", "theme", "gpui_tokio"}:
         errors.append(f"{name} must not depend on GPUI")
+for name in sorted(WASM - NO_GPUI):
+    errors.append(f"{name} builds for a browser (WASM) but is not in NO_GPUI")
 
 if errors:
     print("\n".join(errors))

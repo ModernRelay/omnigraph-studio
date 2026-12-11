@@ -44,6 +44,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
 python3 script/check-layers.py   # crate layer rule; keep its table in step with docs/architecture.md
+cargo check --target wasm32-unknown-unknown $(python3 script/check-layers.py --wasm-packages)   # the crates that build for a browser
 python3 script/check-design-tokens.py   # colours and sizes as tokens only
 python3 script/check-brand.py    # the name is written Omnigraph
 python3 script/check-pins.py     # the pinned Omnigraph release is stated alike everywhere
