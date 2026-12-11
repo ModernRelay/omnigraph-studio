@@ -3548,6 +3548,7 @@ dependencies = [
  "bench_metrics",
  "bitflags 2.13.1",
  "chrono",
+ "criterion",
  "derive_more",
  "embed-resource",
  "etagere",
@@ -9476,6 +9477,28 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "studio_bench"
+version = "0.4.17"
+dependencies = [
+ "anyhow",
+ "criterion",
+ "editor",
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "gq_language",
+ "graph_canvas",
+ "graph_client",
+ "graph_store",
+ "http_client",
+ "query_editor",
+ "serde_json",
+ "studio_theme",
+ "type_table",
+ "url",
 ]
 
 [[package]]

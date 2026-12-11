@@ -141,5 +141,32 @@ OMNIGRAPH_STUDIO_SERVER=http://127.0.0.1:8787 OMNIGRAPH_STUDIO_TOKEN=dev-token \
   'studio_graph::OpenType={"type_name":"Person"}' 'studio_table::AddFilter' 'measure:200,type'
 ```
 
+### Benchmarks
+
+`studio_bench` holds Studio's benchmarks, on GPUI's `#[gpui::bench]` and Criterion: the same
+loop every run, measured with `gpui::BenchMeasurement` (wall time, with instructions, context
+switches, page faults and allocations where the machine gives them) and a GPUI frame report.
+
+- `type_table_frame`: a frame of a 200-row type table while its grid replays from its cache, at 5,
+  20 and 60 columns. Text is shaped by the platform and each frame drawn by the headless renderer
+  (Metal on macOS, wgpu on Linux).
+- `review_fold`: folding a capped review's 50,000 changes (spec 008's budget).
+- `canvas_layout`: a query result's layout on the canvas at 500 to 10,000 nodes (spec 006).
+- `query_analysis`: the query editor's analysis of a 500-line source, and a completion in it
+  (spike S4's budget).
+
+```bash
+cargo bench -p studio_bench --profile release-fast --bench type_table_frame
+BENCH_MEASUREMENT=foreground-allocations cargo bench -p studio_bench --profile release-fast
+```
+
+A benchmark builds without any crate's `test-support` (`script/check-bench-features`, in CI):
+the server is the one seam, recorded answers in memory (`studio_bench::session`), and everything
+after it is Studio's production path. Timing a loop inside a `#[gpui::test]` measures the test
+scheduler and its test doubles instead, so an instrument goes here, not in a test. Up to Zed
+v1.32.0 a benchmark's app has no asset source, so icons are not drawn; GPUI's own repository has
+since added `BenchAppContext::set_asset_source`, which the `gpui` revision Zed v1.33.0-pre names
+(`72729192`) has. Results of a run are in `docs/perf/`.
+
 To see where a frame goes, run a long measure and sample the process: on macOS,
 `/usr/bin/sample <pid> 8 -file out.txt`, then read the main thread's heaviest frames.

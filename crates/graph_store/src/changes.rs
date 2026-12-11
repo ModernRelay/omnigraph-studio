@@ -971,46 +971,6 @@ mod tests {
         assert_eq!(fold.finish().changes.len(), 3);
     }
 
-    /// Spec 008's budget: folding a capped review stays under a second off the main thread.
-    /// Run with `cargo test -p graph_store fold_instrument -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "instrument: prints the time to fold REVIEW_CHANGE_CAP changes"]
-    fn fold_instrument() {
-        let blocks: Vec<ChangeBlockOutput> = (0..20)
-            .map(|commit| ChangeBlockOutput {
-                cause: cause(&format!("c{commit}"), "act-dev"),
-                changes: (0..REVIEW_CHANGE_CAP / 20)
-                    .map(|i| {
-                        // Half the entities change twice, so the fold merges as well as inserts.
-                        let id = format!("p{}", (commit * 1_000 + i) % 15_000);
-                        node(
-                            "Person",
-                            &id,
-                            ChangeOp::Update,
-                            image(json!({"slug": id, "title": "A", "name": "N", "tags": ["x"]})),
-                            image(json!({"slug": id, "title": format!("T{commit}"), "name": "N", "tags": ["y"]})),
-                        )
-                    })
-                    .collect(),
-            })
-            .collect();
-        let start = std::time::Instant::now();
-        let mut fold = ChangeFold::new();
-        for block in blocks {
-            fold.add_block_capped(block, REVIEW_CHANGE_CAP);
-        }
-        let folded = fold.finish();
-        let counts = folded.counts();
-        let elapsed = start.elapsed();
-        println!(
-            "folded {} changes into {} entities ({} types) in {elapsed:?}",
-            folded.raw_changes,
-            folded.changes.len(),
-            counts.len()
-        );
-        assert_eq!(folded.raw_changes, REVIEW_CHANGE_CAP);
-    }
-
     #[test]
     fn the_summary_reads_as_a_sentence() {
         let dev = vec!["act-dev".to_owned()];

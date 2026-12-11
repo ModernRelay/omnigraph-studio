@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Fail if Studio's benchmarks build with any crate's `test-support` feature (docs/drawing.md,
+# "Benchmarks"). A benchmark measures the production path: `test-support` brings test doubles and
+# hooks into the build, and Cargo turns a feature on for every target of a package once any of its
+# dependencies asks for it, so the check reads the whole graph of `studio_bench`, its benches
+# included.
+#
+#   script/check-bench-features
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+tree=$(cargo tree -p studio_bench -e normal,build,dev,features)
+if leaks=$(grep -F 'feature "test-support"' <<< "$tree"); then
+  echo "studio_bench builds with test-support; find who asks with:"
+  echo "  cargo tree -p studio_bench -e features -i <crate>"
+  sort -u <<< "$leaks"
+  exit 1
+fi
+echo "bench features ok: no test-support in studio_bench's graph"

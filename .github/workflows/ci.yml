@@ -88,6 +88,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       # `--no-fail-fast` runs every test binary, so one run reports every failure.
       - run: cargo test --workspace --no-fail-fast
+      # Benchmarks measure the production path: no crate's `test-support` in their graph.
+      - name: Benchmark features
+        if: runner.os == 'Linux'
+        run: script/check-bench-features
       - name: Bundle (debug build; ad hoc signature on macOS)
         shell: bash
         run: script/bundle-${{ runner.os == 'macOS' && 'mac' || runner.os == 'Windows' && 'windows' || 'linux' }} --debug

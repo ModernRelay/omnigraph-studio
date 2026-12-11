@@ -25,5 +25,10 @@ gpui = { workspace = true, features = ["test-support"] }
 graph_store = { workspace = true, features = ["test-support"] }
 studio_theme = { workspace = true, features = ["test-support"] }
 
+[features]
+# `explore_positions` and a result's layout input (`result_like`), for `studio_bench`'s
+# `canvas_layout`.
+bench-support = []
+
 [lints]
 workspace = true

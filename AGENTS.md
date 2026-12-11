@@ -53,6 +53,7 @@ python3 script/check-compat-docs.py   # the supported range, as compat.rs holds 
 python3 script/test_release_files.py   # a release's version-free copies and latest.json
 python3 script/test_measure_expand_all.py   # script/measure-expand-all runs with BSD tools, as on macOS
 python3 script/test_measure_cards.py   # script/measure-cards's parsers and the stress graph's load files
+script/check-bench-features      # studio_bench builds without any crate's test-support
 ```
 
 - macOS needs the Command Line Tools: the default `runtime-shaders` feature compiles GPUI's Metal

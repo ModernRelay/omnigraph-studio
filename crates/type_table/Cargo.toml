@@ -43,5 +43,9 @@ studio_theme = { workspace = true, features = ["test-support"] }
 # `Workspace::toast_messages`, for the toast a deleted view offers Undo on.
 studio_workspace = { workspace = true, features = ["test-support"] }
 
+[features]
+# `TypeTable::new` and `TypeTable::rows_loaded`, for `studio_bench`'s frame benchmark.
+bench-support = []
+
 [lints]
 workspace = true

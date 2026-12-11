@@ -677,46 +677,48 @@ pub fn nearest_in_direction(positions: &[Vec2], from: usize, direction: Vec2) ->
         .map(|(index, _)| index)
 }
 
+/// A query result drawn as the canvas draws one (`rebuild_results`): `count` nodes, each
+/// linked to about two others picked by a fixed sequence, roots on a ring.
+/// Shared by this module's tests and `studio_bench`'s `canvas_layout`.
+#[cfg(any(test, feature = "bench-support"))]
+pub fn result_like(count: usize) -> Vec<LayoutNode> {
+    let mut next = 7_u64;
+    let mut pick = |below: usize| {
+        next = next
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (next >> 33) as usize % below
+    };
+    let mut parent = vec![None; count];
+    for from in 0..count {
+        for _ in 0..2 {
+            let to = pick(count);
+            if from < to && parent[to].is_none() {
+                parent[to] = Some(from);
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..count).filter(|i| parent[*i].is_none()).collect();
+    let mut fixed = vec![None; count];
+    for (root, position) in roots.iter().zip(result_root_positions(roots.len())) {
+        fixed[*root] = Some(position);
+    }
+    (0..count)
+        .map(|i| LayoutNode {
+            parent: parent[i],
+            kind: LayoutKind::Node,
+            space: 40.,
+            previous: fixed[i],
+            half_height: CHIP_HALF_HEIGHT,
+            pinned: None,
+            side: None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A query result drawn as the canvas draws one (`rebuild_results`): `count` nodes, each
-    /// linked to about two others picked by a fixed sequence, roots on a ring.
-    fn result_like(count: usize) -> Vec<LayoutNode> {
-        let mut next = 7_u64;
-        let mut pick = |below: usize| {
-            next = next
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (next >> 33) as usize % below
-        };
-        let mut parent = vec![None; count];
-        for from in 0..count {
-            for _ in 0..2 {
-                let to = pick(count);
-                if from < to && parent[to].is_none() {
-                    parent[to] = Some(from);
-                }
-            }
-        }
-        let roots: Vec<usize> = (0..count).filter(|i| parent[*i].is_none()).collect();
-        let mut fixed = vec![None; count];
-        for (root, position) in roots.iter().zip(result_root_positions(roots.len())) {
-            fixed[*root] = Some(position);
-        }
-        (0..count)
-            .map(|i| LayoutNode {
-                parent: parent[i],
-                kind: LayoutKind::Node,
-                space: 40.,
-                previous: fixed[i],
-                half_height: CHIP_HALF_HEIGHT,
-                pinned: None,
-                side: None,
-            })
-            .collect()
-    }
 
     /// `free_top` as it was first written, testing every block for every candidate: the
     /// oracle for the merged-gap search.
@@ -812,21 +814,6 @@ mod tests {
         let taken = [[0., 100., 0., low], [0., 100., high, 1_000.]];
         let start = free_top(300., total, (0., 100.), &taken, false);
         assert_eq!(start, 1_000., "below every chip");
-    }
-
-    /// Instrument for spec 006's scale check: how long a result's layout takes as it grows.
-    /// Run with `cargo test -p graph_canvas --release explore_layout_time -- --ignored
-    /// --nocapture`.
-    #[test]
-    #[ignore = "instrument: layout time by node count"]
-    fn explore_layout_time() {
-        for count in [500, 1_000, 2_000, 4_000, 10_000] {
-            let nodes = result_like(count);
-            let start = std::time::Instant::now();
-            let positions = explore_positions(&nodes);
-            eprintln!("{count} nodes: {:.2?}", start.elapsed());
-            assert_eq!(positions.len(), count);
-        }
     }
 
     fn star(hubs: usize, per_hub: usize) -> Vec<LayoutNode> {

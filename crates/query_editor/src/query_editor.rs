@@ -4,6 +4,8 @@
 //! Layer 5 (`docs/architecture.md`). Plan: `specs/007-query-editor/plan.md`.
 
 mod analysis;
+#[cfg(feature = "bench-support")]
+pub use analysis::Analysis;
 mod completion;
 mod hover;
 mod name_view;

@@ -13,6 +13,8 @@
 mod by_id;
 mod domains;
 mod layout;
+#[cfg(feature = "bench-support")]
+pub use layout::{explore_positions, result_like};
 mod model;
 #[cfg(test)]
 mod motion_tests;
