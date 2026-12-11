@@ -513,7 +513,8 @@ fn rest(
 /// How long a recorded `type:` takes over each character.
 const TYPING: Duration = Duration::from_millis(70);
 
-/// Dispatches the action `name` with `data` in the window.
+/// Dispatches the action `name` with `data` in the window, through the registry's one way to
+/// run an action by name (spec 055).
 fn dispatch(
     cx: &mut HeadlessAppContext,
     handle: AnyWindowHandle,
@@ -529,10 +530,8 @@ fn dispatch(
             let focus = workspace.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
-        let action = cx
-            .build_action(name, data)
-            .unwrap_or_else(|error| panic!("unknown action {name}: {error:?}"));
-        window.dispatch_action(action, cx);
+        studio_actions::registry::dispatch(name, data, window, cx)
+            .unwrap_or_else(|refused| panic!("action {name} not run: {refused:?}"));
     })
     .expect("dispatch an action");
 }
