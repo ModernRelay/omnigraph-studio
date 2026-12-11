@@ -1,11 +1,12 @@
 //! The footer's one action and its summary (spec 054): what the draft comes to, in a label;
-//! then, confirmed, the undo of what does not land on the branch, the merge of the rest, or the
+//! then the summary in the footer's place, and, confirmed, the undo of what does not land on the branch, the merge of the rest, or the
 //! branch's deletion, each step's outcome in order, never sent again by itself.
 //!
 //! A summary is a plan of one review: it holds the fold it was made from and the head it binds
 //! to, so it cannot run against a head it was not made from. A review read again closes a
 //! summary not yet confirmed; one running moves its head only by its own writes' receipts.
 
+use gpui::ClickEvent;
 use graph_store::{UndoPart, UndoWrite, undo_queries};
 
 use super::*;
@@ -204,8 +205,12 @@ impl ReviewView {
             Plan::Merge(counts) => {
                 unseen = counts.unseen;
                 parts = Draft::undo_parts(&data.leaves, &self.digest.fates);
+                // The footer's choice, said in words: the footer and its checkbox are not
+                // shown while the summary is.
                 let then = if self.delete_after_merge(cx) {
                     format!(", then delete {branch}")
+                } else if branch != "main" {
+                    format!(", and keep {branch}")
                 } else {
                     String::new()
                 };
@@ -679,8 +684,20 @@ impl ReviewView {
         }
     }
 
-    /// The summary, above the footer: what each step does, in order, and how it went.
-    pub(super) fn render_finishing(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The bar under the changes, which holds the review's one action: the summary while one
+    /// is open, in the footer's place, else the footer. Never both, so the page offers one
+    /// merge (or delete) at a time, and the bar says which step the person is in: deciding, or
+    /// confirming, running and done (spec 054, Footer and Summary).
+    pub(super) fn render_finish_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.finishing.is_some() {
+            self.render_finishing(cx)
+        } else {
+            self.render_footer(cx)
+        }
+    }
+
+    /// The summary, in the footer's place: what each step does, in order, and how it went.
+    fn render_finishing(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.sync_merge_step();
         let finishing = self.finishing.as_ref()?;
         let focus = self.focus_handle.clone();
@@ -769,13 +786,21 @@ impl ReviewView {
             .style(ButtonStyle::Filled)
             .disabled(finishing.blocked.is_some() || finishing.building)
             .key_binding(KeyBinding::for_action_in(&ConfirmFinish, &focus, cx))
-            .on_click(cx.listener(|this, _, _, cx| this.confirm_finish(cx)))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if !second_click(event) {
+                    this.confirm_finish(cx);
+                }
+            }))
         });
         let close = (!running).then(|| {
             studio_ui::ds::button("finish-cancel", if over { "Close" } else { "Cancel" })
                 .style(ButtonStyle::Outlined)
                 .key_binding(KeyBinding::for_action_in(&CancelFinish, &focus, cx))
-                .on_click(cx.listener(|this, _, _, cx| this.cancel_finish(cx)))
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    if !second_click(event) {
+                        this.cancel_finish(cx);
+                    }
+                }))
         });
         Some(
             v_flex()
@@ -798,7 +823,11 @@ impl ReviewView {
                         .justify_end()
                         .gap(px(space::CONTROLS))
                         .children(close)
-                        .children(primary),
+                        .children(primary.map(|primary| {
+                            div()
+                                .debug_selector(|| "finish-confirm".into())
+                                .child(primary)
+                        })),
                 )
                 .into_any_element(),
         )
@@ -936,7 +965,7 @@ impl ReviewView {
                 .children(checking)
                 .child(div().flex_1())
                 .when(merges && self.branch != "main", |row| {
-                    let deletable = delete_refused.is_none() && self.finishing.is_none();
+                    let deletable = delete_refused.is_none();
                     row.child(
                         studio_ui::ds::checkbox(
                             "delete-after-merge",
@@ -956,10 +985,21 @@ impl ReviewView {
                         }),
                     )
                 })
-                .child(action)
+                .child(
+                    div()
+                        .debug_selector(|| "finish-action".into())
+                        .child(action),
+                )
                 .into_any_element(),
         )
     }
+}
+
+/// Whether a click is the second (or later) of a multiple click. The summary opens in the
+/// footer's place, its confirm where the footer's action was: the second click of a double
+/// click on the action lands on it, and must not confirm what the person has not yet read.
+fn second_click(event: &ClickEvent) -> bool {
+    !event.is_keyboard() && event.click_count() > 1
 }
 
 /// The undo of `parts` of `folded`, made off the main thread: a review holds up to 50,000
