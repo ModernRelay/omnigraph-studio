@@ -2,7 +2,7 @@
 //! address its source names now. The palette's Graphs scope offers them by an address's key;
 //! Studio runs them here, where its windows and what it saves of a graph are known.
 
-use gpui::{App, Entity, Window};
+use gpui::{App, Entity, TaskExt as _, Window};
 use graph_store::ConnectionRegistry;
 use graph_store::graph_list::Address;
 use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
@@ -102,7 +102,7 @@ fn open_listed(
                 crate::show_graph_in(&workspace, connection, graph, None, window, cx);
                 workspace
             })
-            .ok();
+            .detach_and_log_err(cx);
         }
         _ => crate::show_graph_in(workspace, connection, graph, None, window, cx),
     }

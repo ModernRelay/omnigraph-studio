@@ -58,7 +58,8 @@
         # Crane vendors each crate of a git dependency as its own directory. Zed's crates read
         # files from the repository around them (`../../assets` for rust-embed and fonts,
         # `../../zed/RELEASE_CHANNEL`), which that layout drops: the `assets` crate then fails
-        # with "no function `iter` found for `Assets`". So for Zed's checkout, put each vendored
+        # with "no function `iter` found for `Assets`". GPUI's repository does the same: on macOS
+        # `gpui_apple`'s build script reads `../gpui`. So for those checkouts, put each vendored
         # crate back at its path in the repository, link the vendored name to it, and copy the
         # rest of the repository (without .git) around it, so those relative paths resolve.
         restoreGitLayout = ''
@@ -77,11 +78,17 @@
             $(find "$repo" -mindepth 1 -maxdepth 1 ! -name .git) "$out/"
         '';
 
+        # The git repositories whose crates read files around them in the repository.
+        wholeCheckouts = [
+          "https://github.com/zed-industries/zed"
+          "https://github.com/zed-industries/gpui"
+        ];
+
         cargoVendorDir = craneLib.vendorCargoDeps {
           inherit src;
           overrideVendorGitCheckout =
             ps: drv:
-            if lib.any (p: lib.hasPrefix "git+https://github.com/zed-industries/zed?" p.source) ps then
+            if lib.any (p: lib.any (repo: lib.hasPrefix "git+${repo}?" p.source) wholeCheckouts) ps then
               drv.overrideAttrs (old: {
                 postInstall = (old.postInstall or "") + restoreGitLayout;
               })

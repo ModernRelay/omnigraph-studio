@@ -1,6 +1,6 @@
 //! Panes and the split tree of the document area (spec 002, "Frame"), after Zed's `Pane` and
-//! `PaneGroup` at `v1.27.0` (compared at `v1.32.0`, whose changes are to project files and
-//! multibuffers, which Studio's panes do not hold): a pane is a row of tabs with one active; pinned tabs come first and
+//! `PaneGroup` at `v1.27.0` (compared at `v1.32.0` and `v1.33.0-pre`, whose changes are to
+//! project files and multibuffers, which Studio's panes do not hold): a pane is a row of tabs with one active; pinned tabs come first and
 //! are kept by "close others"; one tab may be a preview, which the next preview replaces in
 //! place until it is kept. Each pane keeps its own back and forward trail, as Zed's
 //! `NavHistory` does. Panes sit in a tree of horizontal and vertical splits.
