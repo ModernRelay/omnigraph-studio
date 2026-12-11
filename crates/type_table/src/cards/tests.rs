@@ -4666,8 +4666,9 @@ async fn a_late_answer_leaves_a_draft_the_person_is_writing(cx: &mut TestAppCont
 
 /// Codex review of #168: the branch's marks describe the commit the cards show. The branch's
 /// head moves to `c2` after the cards' first page was read at `c1`: the diff is read to `c1`,
-/// its marks are `c1`'s, and nothing is placed meanwhile. A diff that cannot be read leaves
-/// the cards unmarked, and the toolbar says so.
+/// its marks are `c1`'s, and nothing is placed meanwhile. A Refresh at the same two commits
+/// keeps the marks without asking again: a diff between two commits never changes. A diff
+/// that cannot be read leaves the cards unmarked, and the toolbar says so.
 #[gpui::test]
 async fn branch_marks_are_read_at_the_commit_the_cards_show(cx: &mut TestAppContext) {
     init(cx);
@@ -4709,9 +4710,32 @@ async fn branch_marks_are_read_at_the_commit_the_cards_show(cx: &mut TestAppCont
         "{asked:?}"
     );
 
-    // A diff that fails: no mark, and the toolbar says so.
+    // A Refresh at the same commits: the session's diff answers it, the server is not asked.
     diff.fails.store(true, std::sync::atomic::Ordering::SeqCst);
     cx.simulate_keystrokes("cmd-r");
+    settle(cx);
+    cards.read_with(cx, |cards, _| {
+        assert_eq!(cards.diff_at.as_deref(), Some("c1"));
+        assert_eq!(
+            cards.change_of("n001"),
+            Some(NetChange::Added),
+            "still c1's mark"
+        );
+    });
+    assert_eq!(diff.diff_queries.lock().unwrap().len(), asked.len());
+
+    // A diff that fails: no mark, and the toolbar says so.
+    let (session, _, diff) = crate::test_support::session_with_files_and_diff(
+        NOTES,
+        notes_under(12),
+        Some(inserted("n001")),
+        cx,
+    );
+    let diff = diff.expect("the diff's route");
+    diff.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    cx.run_until_parked();
+    session.update(cx, |session, cx| session.set_branch("fix".into(), cx));
+    let (cards, cx) = open(session, opening("Note"), cx);
     settle(cx);
     cards.read_with(cx, |cards, _| {
         assert!(!cards.diff_pending, "the cards are placed");
