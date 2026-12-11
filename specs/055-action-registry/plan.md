@@ -116,6 +116,19 @@ however it is declared. An action is `Person` unless it says otherwise, so a new
 exposed by accident. The registry test fails when a GPUI action has no entry, or an entry names
 no GPUI action.
 
+Two more fields replace lists kept by hand today:
+
+| Field | Meaning | Replaces |
+|---|---|---|
+| `palette` | `Listed` or `Internal` (a menu's own keys, the palette's own toggle, Zed's `workspace::` and `zed::` actions) | The palette's name matching in `hidden` (`crates/command_palette/src/command_palette.rs:1686-1691`) |
+| `key` | `Default` (a binding in `assets/keymaps/`) or `PaletteOnly` (rare or destructive) | `PALETTE_ONLY`, 28 names typed in `crates/studio/tests/keymaps.rs:31` |
+
+`available` replaces `studio_actions::offered`, a map from an action's `TypeId` to a predicate,
+set for four app-wide actions in `crates/studio/src/lib.rs` and read by the palette
+(`command_palette.rs:1708`). The palette, the keymap test and the door all read the registry, and
+none keeps a list of its own. The offscreen snapshot tool runs its actions through the registry's
+dispatch (`crates/studio/examples/snapshot.rs:520-537`), so actions are run by name in one way.
+
 The registry describes itself. `actions --json` and `describe <name> --json` print each offered
 entry's name, description, argument schema, effect, availability rule and an example call. The
 skill's list of actions and the CLI's argument parsing are generated from this description, so
@@ -291,7 +304,9 @@ installed Studio. Its list of actions comes from the registry. Its rules:
 ## Steps
 
 1. The registry and its test: every GPUI action has an entry, the effect and reach types, and the
-   reviewed `Agents` list.
+   reviewed `Agents` list. `offered`, the palette's `hidden` and the keymap test's
+   `PALETTE_ONLY` are removed in the same change, and the snapshot tool dispatches through the
+   registry.
 2. The snapshot, `revision` and `events`, and `CreateView`, `UpdateView`, `OpenText` and
    `EditText`, each usable from the palette.
 3. The door, the gate, the client subcommands and the skill, with a live check with two agents.
