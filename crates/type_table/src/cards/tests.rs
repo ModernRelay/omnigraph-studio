@@ -109,8 +109,6 @@ fn init(cx: &mut TestAppContext) {
             KeyBinding::new("cmd-a", editor::actions::SelectAll, Some("Editor")),
             KeyBinding::new("cmd-c", editor::actions::Copy, Some("Editor")),
             KeyBinding::new("escape", editor::actions::Cancel, Some("Editor")),
-            // As a person's keymap written for the gallery has it.
-            KeyBinding::new("ctrl-shift-e", MoveToLast, Some("Gallery")),
         ]);
     });
 }
@@ -122,7 +120,6 @@ fn opening(type_name: &str) -> ShowSetInCards {
         filters: None,
         sort: None,
         ids: None,
-        cover: None,
         at_commit: None,
         snapshot: None,
         select: None,
@@ -396,8 +393,6 @@ async fn the_arrows_move_in_row_order_and_by_lines(cx: &mut TestAppContext) {
     assert_eq!(cursor(cx), 0);
     cx.simulate_keystrokes("end");
     assert_eq!(cursor(cx), 40);
-    cx.simulate_keystrokes("home ctrl-shift-e");
-    assert_eq!(cursor(cx), 40, "a key bound in the gallery's context acts");
     cx.simulate_keystrokes("home");
 
     cx.simulate_keystrokes("x down x");
@@ -1002,217 +997,6 @@ async fn a_click_selects_and_a_second_opens_the_page(cx: &mut TestAppContext) {
         assert_eq!(cards.cursor, Some(1));
     });
     assert_eq!(opened.borrow().len(), 1, "a pick opens nothing");
-}
-
-/// A tab the gallery saved comes back as Cards (spec 048): its kind `gallery` is still
-/// registered, to the opener Cards has, and its data is read as it was written, so the tab
-/// holds the same set, shows that file as its cover and has that size. Saved again, it is a
-/// `cards` tab. A kind nothing registers is dropped, which is why the old one is kept. A tab
-/// saved by Cards before a card had a format (its cover and size beside the set) comes back
-/// with that cover and size too.
-#[gpui::test]
-async fn a_saved_gallery_tab_comes_back_as_cards(cx: &mut TestAppContext) {
-    init(cx);
-    cx.update(crate::init);
-    let (session, _) = session_with_files(NOTES, notes_answering(5), None, cx);
-    cx.run_until_parked();
-    let (workspace, cx) = cx.add_window_view(Workspace::new);
-    workspace.update_in(cx, |workspace, window, cx| {
-        // The tabs another test of this binary left open for the graph are not this one's.
-        workspace.start_with_no_saved_tabs();
-        workspace.set_session(session.clone(), window, cx)
-    });
-    cx.run_until_parked();
-    // As `TypeGallery::serialize` wrote them (spec 035, Studio 0.4.12): the action that opened
-    // the gallery, its file as `property`, and the tile size.
-    let filtered = SavedItem {
-        kind: "gallery".into(),
-        data: json!({
-            "title": "Note, design",
-            "type_name": "Note",
-            "filters": [{ "property": "title", "op": "Contains", "value": "design" }],
-            "sort": { "property": "title", "descending": true },
-            "ids": null,
-            "property": "scan",
-            "at_commit": null,
-            "snapshot": null,
-            "select": null,
-            "preview": false,
-            "size": "large",
-        }),
-    };
-    let listed = SavedItem {
-        kind: "gallery".into(),
-        data: json!({
-            "title": "Note, 2 selected rows",
-            "type_name": "Note",
-            "filters": null,
-            "sort": null,
-            "ids": ["n003", "n001"],
-            "property": "attachment",
-            "at_commit": "c0",
-            "snapshot": null,
-            "select": null,
-            "preview": false,
-            "size": "small",
-        }),
-    };
-    let reopen = |item: &SavedItem, cx: &mut VisualTestContext| {
-        let opened = workspace.update_in(cx, |workspace, window, cx| {
-            workspace.reopen_saved(item, window, cx)
-        });
-        settle(cx);
-        let cards = workspace.read_with(cx, |workspace, _| {
-            workspace
-                .active_item()
-                .and_then(|item| item.to_any().downcast::<TypeCards>().ok())
-        });
-        (opened, cards)
-    };
-    let (opened, cards) = reopen(&filtered, cx);
-    assert!(opened, "the kind `gallery` is registered");
-    let cards = cards.expect("a Cards tab is open and active");
-    let saved = cards.read_with(cx, |cards, cx| {
-        assert_eq!(Item::tab_title(cards, cx), "Cards: Note, design");
-        assert_eq!(Item::view_kind(cards, cx), Some(ViewKind::Cards));
-        assert_eq!(
-            cards.cover.as_deref(),
-            Some("scan"),
-            "that file is the cover"
-        );
-        assert_eq!(cards.format.size, CardSize::Large, "that size");
-        assert_eq!(
-            cards.format,
-            CardFormat {
-                fields: None,
-                cover: CardCover::Property("scan".into()),
-                shape: None,
-                without_file: None,
-                size: CardSize::Large,
-            },
-            "and the default fields"
-        );
-        assert_eq!(
-            cards.filters,
-            [Filter {
-                property: "title".into(),
-                op: gq_language::FilterOp::Contains,
-                value: json!("design"),
-            }]
-        );
-        assert_eq!(
-            cards.sort,
-            Some(Sort {
-                property: "title".into(),
-                descending: true,
-            })
-        );
-        assert_eq!((cards.ids.as_ref(), cards.at_commit.as_ref()), (None, None));
-        assert_eq!(cards.rows.len(), 5, "and it read its set");
-        Item::serialize(cards, cx).expect("it is saved")
-    });
-    assert_eq!(saved.kind, "cards", "saved as Cards from now on");
-    assert_eq!(
-        saved.data["format"],
-        json!({ "cover": { "property": "scan" }, "size": "large" }),
-        "with its format"
-    );
-    for old in ["property", "cover", "size"] {
-        assert_eq!(saved.data.get(old), None, "`{old}` is the format's now");
-    }
-    assert_eq!(saved.data["filters"], filtered.data["filters"]);
-    assert_eq!(saved.data["sort"], filtered.data["sort"]);
-    // What it saves opens the tab it is, not another.
-    let (opened, again) = reopen(&saved, cx);
-    assert!(opened, "the kind `cards` is registered");
-    assert_eq!(
-        again.map(|cards| cards.entity_id()),
-        Some(cards.entity_id())
-    );
-    workspace.read_with(cx, |workspace, _| assert_eq!(workspace.items().len(), 1));
-
-    let (opened, cards) = reopen(&listed, cx);
-    assert!(opened);
-    let cards = cards.expect("a second Cards tab");
-    workspace.read_with(cx, |workspace, _| assert_eq!(workspace.items().len(), 2));
-    cards.read_with(cx, |cards, cx| {
-        assert_eq!(
-            Item::tab_title(cards, cx),
-            "Cards: Note, 2 selected rows @ c0"
-        );
-        assert_eq!(cards.cover.as_deref(), Some("attachment"));
-        assert_eq!(cards.format.size, CardSize::Small);
-        assert_eq!(
-            cards.ids,
-            Some(vec!["n003".to_owned(), "n001".to_owned()]),
-            "the same rows, in their order"
-        );
-        assert_eq!(cards.at_commit.as_deref(), Some("c0"), "held where it was");
-        let ids: Vec<&str> = cards.rows.iter().map(|row| row.id.as_str()).collect();
-        assert_eq!(ids, ["n003", "n001"]);
-    });
-
-    // A kind nothing registers opens nothing: a restart drops the tab without a word.
-    let unknown = SavedItem {
-        kind: "gallery-of-another-app".into(),
-        data: filtered.data.clone(),
-    };
-    let (opened, _) = reopen(&unknown, cx);
-    assert!(!opened);
-    workspace.read_with(cx, |workspace, _| assert_eq!(workspace.items().len(), 2));
-    // A tab Cards saved before a card had a format (spec 048's slice 1, in no release): its
-    // cover and its size beside the set. That cover, that size.
-    let slice_one = SavedItem {
-        kind: "cards".into(),
-        data: json!({
-            "title": "Note, one row",
-            "type_name": "Note",
-            "filters": null,
-            "sort": null,
-            "ids": ["n002"],
-            "cover": "scan",
-            "at_commit": null,
-            "snapshot": null,
-            "select": null,
-            "preview": false,
-            "size": "small",
-        }),
-    };
-    let (opened, cards) = reopen(&slice_one, cx);
-    assert!(opened);
-    let cards = cards.expect("a third Cards tab");
-    workspace.read_with(cx, |workspace, _| assert_eq!(workspace.items().len(), 3));
-    cards.read_with(cx, |cards, _| {
-        assert_eq!(cards.cover.as_deref(), Some("scan"));
-        assert_eq!(
-            cards.format,
-            CardFormat {
-                fields: None,
-                cover: CardCover::Property("scan".into()),
-                shape: None,
-                without_file: None,
-                size: CardSize::Small,
-            }
-        );
-        assert_eq!(cards.rows.len(), 1);
-    });
-    // The data alone, as the opener reads it: an old tab's cover and size are its format.
-    let (opening, format) = crate::saved_cards(&filtered.data).expect("read");
-    assert_eq!(opening.cover, None, "the format's, not the set's");
-    assert_eq!(
-        format,
-        Some(CardFormat {
-            fields: None,
-            cover: CardCover::Property("scan".into()),
-            shape: None,
-            without_file: None,
-            size: CardSize::Large,
-        })
-    );
-    let (_, bare) = crate::saved_cards(&json!({ "title": "Note", "type_name": "Note" })).unwrap();
-    assert_eq!(bare, Some(CardFormat::default()), "an old tab with neither");
-    assert_eq!(crate::CARDS_KIND, "cards");
-    assert_eq!(crate::GALLERY_KIND, "gallery");
 }
 
 /// A set whose rows all lack the sort's value: the first page, of rows with one, is empty, and
@@ -2030,22 +1814,6 @@ async fn a_new_tab_takes_the_types_format_and_a_restored_tab_keeps_its_own(
     visual.update(|_, cx| {
         assert!(!StudioSettings::get(cx).graphs.contains_key(&graph));
     });
-
-    // An action written for the gallery names the file to show: that one, for that tab,
-    // over the type's; nothing is written for it.
-    let (old, visual) = open(
-        session.clone(),
-        ShowSetInCards {
-            cover: Some("shot".into()),
-            ..opening("Task")
-        },
-        cx,
-    );
-    old.read_with(visual, |cards, _| {
-        assert_eq!(cards.format.cover, CardCover::Property("shot".into()));
-        assert_eq!(cards.cover.as_deref(), Some("shot"));
-    });
-    assert_eq!(kept_format(&session, "Task", visual), None);
 }
 
 /// A type with no file has cards too: its title and its fields, no cover's box, no file read,
@@ -5283,40 +5051,6 @@ async fn a_format_change_keeps_the_card_in_view_and_not_the_cursor(cx: &mut Test
             (place.top - (now - space::EDGE) - below).abs() < 1.,
             "card {row} where it was in the view: {} {now} {below}",
             place.top
-        );
-    });
-}
-
-/// Codex review of #168: a binding a person wrote for the gallery (in the `Gallery` context)
-/// acts on the cards, and not while they write in a field, where its letter is text.
-#[gpui::test]
-async fn a_keymap_written_for_the_gallery_acts_on_the_cards_and_not_in_a_field(
-    cx: &mut TestAppContext,
-) {
-    init(cx);
-    cx.update(|cx| cx.bind_keys([KeyBinding::new("q", TogglePick, Some("Gallery"))]));
-    let (session, _, _) = session_served(NOTES, notes_under(12), cx);
-    let (cards, cx) = open_fixed(session, opening("Note"), cx);
-    cx.simulate_keystrokes("q");
-    cards.read_with(cx, |cards, _| {
-        assert_eq!(cards.picks.len(), 1, "the person's binding picks a card");
-    });
-    cx.simulate_keystrokes("cmd-f");
-    cx.run_until_parked();
-    cards.update_in(cx, |cards, window, cx| {
-        cards.set_draft_property("title".into(), window, cx);
-        cards.set_draft_op(FilterOp::Contains, window, cx);
-    });
-    cx.run_until_parked();
-    cx.simulate_input("q");
-    cx.simulate_keystrokes("q");
-    cx.run_until_parked();
-    cards.read_with(cx, |cards, cx| {
-        assert_eq!(cards.picks.len(), 1, "nothing picked from the field");
-        assert_eq!(
-            cards.bar().editor.read(cx).text(cx),
-            "qq",
-            "the letters are text"
         );
     });
 }

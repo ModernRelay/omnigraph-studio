@@ -31,9 +31,6 @@ const MOST_PROBLEMS: usize = 100;
 /// A person's file may still name them, and nothing they could do there is worth an error at
 /// every start, so they are not reported. Their text stays, as any other key's.
 const RETIRED: &[&[&str]] = &[
-    &["agent"],
-    // The Omnigraph CLI Studio once ran (spec 053: no Studio code runs it now).
-    &["omnigraph_cli"],
     &["models"],
     &["panels"],
     &["studio", "window_style"],
@@ -744,18 +741,17 @@ mod tests {
     #[test]
     fn a_retired_setting_is_not_a_problem_and_its_text_stays() {
         let text = "{\n  \"models\": {\"gone\": 1},\n  \"panels\": {\"nodes\": {\"gone\": 1}},\n  \
-                    \"agent\": {\"gone\": 1},\n  \"studio\": {\"gone\": 1}\n}";
+                    \"studio\": {\"gone\": 1}\n}";
         let reading = read(text).unwrap();
         assert_eq!(
             reading.problems,
-            ["`studio.gone` (line 5) is not a setting, so it does nothing."]
+            ["`studio.gone` (line 4) is not a setting, so it does nothing."]
         );
         let written = edited(text, |settings| settings.ui_font_size = 17.);
         assert!(written.contains("\"ui_font_size\": 17"), "{written}");
         for kept in [
             "\"models\": {\"gone\": 1}",
             "\"panels\": {\"nodes\": {\"gone\": 1}}",
-            "\"agent\": {\"gone\": 1}",
         ] {
             assert!(written.contains(kept), "{written}");
         }
@@ -784,15 +780,10 @@ mod tests {
         };
         assert!(is_retired(&keys(&["studio", "window_style"])));
         assert!(is_retired(&keys(&["models", "fast"])));
-        assert!(is_retired(&keys(&["agent", "env", "PATH"])));
         assert!(is_retired(&keys(&["studio", "telemetry"])));
         assert!(is_retired(&keys(&["studio", "telemetry", "usage"])));
         assert!(!is_retired(&keys(&["studio"])));
         assert!(!is_retired(&keys(&["studio", "window_styles"])));
-        assert!(is_retired(&keys(&["agent"])));
-        assert!(is_retired(&keys(&["agent", "omnigraph_cli"])));
-        assert!(is_retired(&keys(&["omnigraph_cli"])));
-        assert!(!is_retired(&keys(&["agents"])));
         assert!(!is_retired(&keys(&["graphs", "models"])));
     }
 

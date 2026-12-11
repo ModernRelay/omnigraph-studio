@@ -1898,35 +1898,6 @@ mod tests {
         assert_eq!(documented, actual, "default.json names every setting");
     }
 
-    /// A file that holds a retired `agent` section, in any shape, loads as if it were not
-    /// there and reports nothing.
-    #[test]
-    fn a_file_with_the_retired_agent_section_still_loads() {
-        let reading = StudioSettings::read(
-            r#"{
-  "ui_font_size": 13,
-  "agent": {
-    "command": ["claude", "--acp"],
-    "env": {"PATH": "/usr/bin"},
-    "ask_before_writes": true,
-    "outside_agents": false,
-    "keep_address": false,
-    "ui_tools_port": 24190,
-    "panel_ui_tools": false,
-    "raise_window": true,
-    "omnigraph_cli": "/opt/og"
-  }
-}"#,
-        )
-        .unwrap();
-        assert!(reading.problems.is_empty(), "{:?}", reading.problems);
-        let expected = StudioSettings {
-            ui_font_size: 13.,
-            ..StudioSettings::default()
-        };
-        assert_eq!(reading.settings, expected);
-    }
-
     #[test]
     fn fonts_and_density_reach_zed() {
         let mut settings = StudioSettings::default();
