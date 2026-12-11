@@ -5489,11 +5489,7 @@ pub(crate) mod tests {
         cx.simulate_keystrokes("enter");
         assert!(view.read_with(cx, |view, _| view.finishing.as_ref().unwrap().started));
         assert!(sent(&asked), "confirmed, the merge is sent");
-        assert_eq!(
-            shown(cx).0,
-            false,
-            "no second action while it runs or after"
-        );
+        assert!(!shown(cx).0, "no second action while it runs or after");
     }
 
     /// The inspector shows the node whose card holds the selected change (spec 020), read where
