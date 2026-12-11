@@ -9,8 +9,8 @@
 
 use gpui::{
     AnyView, App, Bounds, DefiniteLength, Div, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, LayoutId, Length, ParentElement, Pixels,
-    Point, ShapedLine, SharedString, Size, Stateful, Style, Styled, TextAlign, TextStyleRefinement,
+    InspectorElementId, InteractiveElement, LayoutId, Length, ParentElement, Pixels, Point,
+    ShapedLine, SharedString, Size, Stateful, Style, Styled, TextAlign, TextStyleRefinement,
     Window, div, px,
 };
 use smallvec::SmallVec;
@@ -69,14 +69,6 @@ impl Tags {
         anchor
             .tip_fn(div().id(id).size_full().min_w_0(), build)
             .child(self)
-    }
-}
-
-impl IntoElement for Tags {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -463,7 +455,7 @@ fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{IntoElement, TestAppContext, VisualTestContext};
     use std::cell::RefCell;
 
     /// A drawn element's clip, tags, count and, when it carries a tooltip, the row the tooltip

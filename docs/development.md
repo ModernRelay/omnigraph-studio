@@ -6,7 +6,7 @@ Studio is and how to install it: the [README](../README.md). Rules every change 
 
 ## Requirements
 
-- Rust 1.98.1, installed by `rust-toolchain.toml`. With Homebrew's `rustup`, put
+- Rust 1.100.0, installed by `rust-toolchain.toml`. With Homebrew's `rustup`, put
   `$(brew --prefix rustup)/bin` first on `PATH`: its `cargo` otherwise runs the first `rustc` on
   `PATH`, such as Homebrew's `rust`, whatever its version.
 - CMake, which builds wasmtime's C API for Zed's tree-sitter (`brew install cmake` on macOS).
