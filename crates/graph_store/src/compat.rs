@@ -2,10 +2,10 @@
 //! use on a connection (specs 003 and 052).
 //!
 //! This module is the one owner of the supported range: the floor, the releases CI proves
-//! ([`TESTED`]), the agent's CLI's first release, and the table of features ([`FEATURES`]). Prose that
-//! states any of it (`AGENTS.md`, the docs, the release notes, the constitution) is checked
-//! against it by `script/check-compat-docs.py`, as are CI's range and the live test's rows, and
-//! by tests below and in `tests/live_compat.rs`. Nothing else types a release number as a claim.
+//! ([`TESTED`]) and the table of features ([`FEATURES`]). Prose that states any of it
+//! (`AGENTS.md`, the docs, the release notes, the constitution) is checked against it by
+//! `script/check-compat-docs.py`, as are CI's range and the live test's rows, and by tests below
+//! and in `tests/live_compat.rs`. Nothing else types a release number as a claim.
 //!
 //! Every server Studio connects to speaks HTTP contract 0.14 (`graph_client::CONTRACT`), and a
 //! later release adds to it without changing the header: a field an answer may carry, a
