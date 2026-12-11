@@ -523,13 +523,15 @@ pub(crate) async fn read_branch_diff_at(
             })
             .await
             .map_err(|error| error.to_string())?;
-        let block = graph_client::api::ChangeBlockOutput {
-            cause: cause.clone(),
-            changes: page.changes,
-        };
+        let (cause, changes) = (cause.clone(), page.changes);
         let (folded, complete) = cx
             .background_executor()
             .spawn(async move {
+                // The page is the session's, shared with every tab on the branch: fold a copy.
+                let block = graph_client::api::ChangeBlockOutput {
+                    cause,
+                    changes: Arc::unwrap_or_clone(changes),
+                };
                 let complete = fold.add_block_capped(block, DIFF_CHANGE_CAP);
                 (fold, complete)
             })
