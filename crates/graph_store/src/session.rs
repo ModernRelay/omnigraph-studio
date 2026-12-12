@@ -333,6 +333,13 @@ const HEAD_COMMITS: usize = 64;
 /// Pages of commits' changes kept, and what they may weigh together.
 const COMMIT_CHANGE_PAGES: usize = 256;
 const COMMIT_CHANGE_BYTES: usize = 32 * 1024 * 1024;
+/// Pages of diffs between two commits kept, and what they may weigh together: a branch's diff
+/// against its merge base, read by every type and Cards tab on the branch and by a review,
+/// runs to the review's cap of 50,000 changes, about seven pages. Decoded, a change of a few
+/// properties on each side weighs 1 to 1.5 KB, so the weight holds one whole capped diff; a
+/// larger one is read again for each tab, as every diff was before it was kept.
+const DIFF_PAGES: usize = 64;
+const DIFF_PAGE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Ids per read of [`GraphSession::node_names`], and the most nodes one call names: a review
 /// of 20,000 changes asks a bounded number of small reads, and an end past the limit keeps its
@@ -627,14 +634,23 @@ fn read_bytes(output: &ReadOutput) -> usize {
 
 /// About what a page of a commit's changes takes: each change's id and its images' values.
 fn commit_changes_bytes(page: &CommitChanges) -> usize {
+    changes_bytes(&page.changes)
+}
+
+/// What a page of a diff between two commits weighs in the session's memo.
+fn diff_bytes(page: &DiffOutput) -> usize {
+    page.from_commit_id.capacity() + page.to_commit_id.capacity() + changes_bytes(&page.changes)
+}
+
+/// What one page's changes weigh: the changes and the values their images hold.
+fn changes_bytes(changes: &Vec<graph_client::api::EntityChangeOutput>) -> usize {
     let image = |image: &Option<graph_client::api::ChangeImageOutput>| {
         image.as_ref().map_or(0, |image| {
             object_heap(&image.properties) + image.endpoints.as_ref().map_or(0, value_bytes)
         })
     };
-    256 + page.changes.capacity() * std::mem::size_of::<graph_client::api::EntityChangeOutput>()
-        + page
-            .changes
+    256 + changes.capacity() * std::mem::size_of::<graph_client::api::EntityChangeOutput>()
+        + changes
             .iter()
             .map(|change| {
                 change.id.capacity()
@@ -872,6 +888,10 @@ pub struct GraphSession {
     /// Pages of commits' changes, by commit, page token and size: a commit never changes, so
     /// the views that show one (History's panel and tab, its detail) read each page once.
     commit_change_pages: ReadMemo<(String, Option<String>, u32), CommitChanges>,
+    /// Pages of diffs between two commits, by the commits, page token and size: neither
+    /// commit changes, so every type and Cards tab on a branch, and its review, read the
+    /// branch's diff against its merge base once.
+    diff_pages: ReadMemo<(String, String, Option<String>, u32), DiffOutput>,
     /// For a commit's page (by its token) that came back whole, the limit it was asked with:
     /// a page holding all the changes answers a larger ask as well, so a History row's count
     /// answers the commit view beside it, and a one-commit review. Kept to the pages held.
@@ -1078,6 +1098,7 @@ impl GraphSession {
                 COMMIT_CHANGE_BYTES,
                 commit_changes_bytes,
             ),
+            diff_pages: Memo::weighed(DIFF_PAGES, DIFF_PAGE_BYTES, diff_bytes),
             whole_commit_pages: HashMap::new(),
             branches_read: false,
             branch_moves: 0,
@@ -1297,6 +1318,7 @@ impl GraphSession {
         self.head_commits.clear();
         self.commit_change_pages.clear();
         self.whole_commit_pages.clear();
+        self.diff_pages.clear();
     }
 
     /// Reads again, under a new token (or the token held, once the connection is ready again
@@ -1791,6 +1813,7 @@ impl GraphSession {
         // A change names its type as the schema does now.
         self.commit_change_pages.clear();
         self.whole_commit_pages.clear();
+        self.diff_pages.clear();
         self.degree_counts.clear();
         self.pinned_commits.clear();
         self.seeded_commits.clear();
@@ -4286,7 +4309,10 @@ impl GraphSession {
         )
     }
 
-    /// One page of the net changes from commit `from` to commit `to`.
+    /// One page of the net changes from commit `from` to commit `to`. Neither commit changes,
+    /// so a page is read once for every view that asks for it: each type and Cards tab on a
+    /// branch reads the same diff from the branch's merge base, and a later page's token is
+    /// the one the shared page before it answered.
     pub fn diff(
         &mut self,
         from: &str,
@@ -4295,15 +4321,24 @@ impl GraphSession {
         limit: u32,
         cx: &mut Context<Self>,
     ) -> Task<Result<DiffOutput, ReadError>> {
-        let (client, graph) = (self.client(cx), self.graph_id.clone());
-        let (from, to) = (from.to_owned(), to.to_owned());
-        self.counted_read(
-            "diff",
-            async move {
-                client
-                    .diff(&graph, &from, &to, page_token.as_deref(), limit)
-                    .await
+        let key = (from.to_owned(), to.to_owned(), page_token.clone(), limit);
+        let (from, to, token) = (from.to_owned(), to.to_owned(), page_token);
+        self.share(
+            |session| &mut session.diff_pages,
+            key,
+            move |session, _, cx| {
+                let (client, graph) = (session.client(cx), session.graph_id.clone());
+                session.counted_read(
+                    "diff",
+                    async move {
+                        client
+                            .diff(&graph, &from, &to, token.as_deref(), limit)
+                            .await
+                    },
+                    cx,
+                )
             },
+            |_, _| {},
             cx,
         )
     }
@@ -8624,6 +8659,89 @@ mod tests {
                 "{asked} holds a copy"
             );
         }
+    }
+
+    /// A page of the diff between two commits is read once, for every view that asks: the
+    /// type and Cards tabs on a branch, and its review, all read the branch's diff from its
+    /// merge base. Each is handed the one page read, not a copy of its changes; another
+    /// commit, page or size is another read.
+    #[gpui::test]
+    async fn a_diff_between_two_commits_is_read_once_and_shared(cx: &mut TestAppContext) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let logged = asked.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let logged = logged.clone();
+            async move {
+                let body = if request.uri().path().ends_with("/diff") {
+                    logged
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().query().unwrap_or_default().to_owned());
+                    r#"{"from_commit_id":"c0","to_commit_id":"c1","changes":[{"kind":"node","type":{"id":"t1","name":"Person"},"id":"p1","op":"update","before":{"properties":{"name":"Ada"}},"after":{"properties":{"name":"Grace"}}}],"next_page_token":"t2"}"#
+                } else {
+                    r#"{"branches":["main"]}"#
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        let server = ServerEntry {
+            name: "dev".into(),
+            url: "http://127.0.0.1:8787".into(),
+            source: ServerSource::Environment,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
+        let session =
+            cx.new(|cx| GraphSession::new(connection, "knowledge".into(), "main".into(), cx));
+        cx.run_until_parked();
+        // Two tabs opened together, and a third later.
+        let (person, cards) = session.update(cx, |session, cx| {
+            (
+                session.diff("c0", "c1", None, 8_192, cx),
+                session.diff("c0", "c1", None, 8_192, cx),
+            )
+        });
+        let (person, cards) = (person.await.unwrap(), cards.await.unwrap());
+        let later = session.update(cx, |session, cx| session.diff("c0", "c1", None, 8_192, cx));
+        let later = later.await.unwrap();
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            1,
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        assert_eq!(person.changes.len(), 1);
+        assert_eq!(person.next_page_token.as_deref(), Some("t2"));
+        for (tab, page) in [("cards", &cards), ("later", &later)] {
+            assert!(
+                Arc::ptr_eq(&person.changes, &page.changes),
+                "{tab} holds a copy"
+            );
+        }
+        // The next page, another head and another size are reads of their own, each once.
+        for _ in 0..2 {
+            let reads = session.update(cx, |session, cx| {
+                [
+                    session.diff("c0", "c1", Some("t2".into()), 8_192, cx),
+                    session.diff("c0", "c2", None, 8_192, cx),
+                    session.diff("c0", "c1", None, 100, cx),
+                ]
+            });
+            for read in reads {
+                read.await.unwrap();
+            }
+        }
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            4,
+            "{:?}",
+            asked.lock().unwrap()
+        );
     }
 
     /// A branch Studio deleted takes its unsaved values with it, and so does one deleted

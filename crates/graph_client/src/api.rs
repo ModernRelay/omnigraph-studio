@@ -665,7 +665,11 @@ pub struct ChangeFeedOutput {
 pub struct DiffOutput {
     pub from_commit_id: String,
     pub to_commit_id: String,
-    pub changes: Vec<EntityChangeOutput>,
+    /// Shared, as [`CommitChanges::changes`] is: a page kept for its two commits is handed to
+    /// every reader that asks again, and a copy is made only by one that takes the changes
+    /// for its own (`Arc::unwrap_or_clone`).
+    #[serde(deserialize_with = "shared_changes")]
+    pub changes: Arc<Vec<EntityChangeOutput>>,
     #[serde(default)]
     pub next_page_token: Option<String>,
 }

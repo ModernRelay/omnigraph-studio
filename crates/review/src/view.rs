@@ -4066,9 +4066,16 @@ async fn read_review_since_merge(
                     })
                     .await
                     .map_err(|e| change_read_failure(&e))?;
+                // The page is the session's, shared with the branch's tables: copy it off the
+                // main thread.
+                let shared = page.changes;
+                let changes = cx
+                    .background_executor()
+                    .spawn(async move { Arc::unwrap_or_clone(shared) })
+                    .await;
                 let block = ChangeBlockOutput {
                     cause: cause.clone(),
-                    changes: page.changes,
+                    changes,
                 };
                 Ok((block, page.next_page_token))
             },
