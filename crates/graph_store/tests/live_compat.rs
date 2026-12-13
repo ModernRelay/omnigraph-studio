@@ -32,9 +32,9 @@ struct Row {
 
 use ServerFeature::*;
 
-/// The releases Studio is tested against: the floor, every release since, and the version the
-/// managed cluster pins (`conformance/upstream.yaml` of the control plane: 0.17.1). They are
-/// `graph_store::TESTED`; `script/check-compat-docs.py` checks it.
+/// Every published release from the floor, including the managed conformance
+/// release named by `MANAGED_PIN` in the compatibility workflow.
+/// `script/check-compat-docs.py` checks these rows against `graph_store::TESTED`.
 const ROWS: &[Row] = &[
     Row {
         version: "0.14.0",

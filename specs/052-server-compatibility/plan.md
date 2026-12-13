@@ -50,9 +50,10 @@ with each release's CLI.
 
 Rows (`ROWS`, which are `graph_store::TESTED`): v0.14.0 (the floor), v0.15.0, v0.16.0, v0.17.0,
 v0.17.1, v0.18.0, v0.18.1. A release published after the newest row runs the night it ships and
-fails until its row lands, which is how a new release is found. The managed cluster pins 0.17.1
-(`conformance/upstream.yaml` of the control plane, a private repository): the `MANAGED_PIN`
-variable records it. The job fails when the pin is not in the range it read, and warns when
+fails until its row lands, which is how a new release is found. The workflow's `MANAGED_PIN` records
+the `release` in the private control plane's `conformance/upstream.yaml`. It identifies the
+conformance target. Individual deployed clusters may run another release.
+The job fails when the pin is not in the range it read, and warns when
 `TESTED` names a release GitHub no longer lists as published. `script/check-compat-docs.py` checks
 that `MIN_OMNIGRAPH_VERSION` is `FLOOR` and that `MANAGED_PIN` is one of `TESTED`.
 

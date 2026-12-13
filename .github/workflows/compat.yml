@@ -40,11 +40,11 @@ env:
   # The oldest release Studio supports, where the range starts: `graph_store::compat::FLOOR`,
   # checked by script/check-compat-docs.py.
   MIN_OMNIGRAPH_VERSION: v0.14.0
-  # The managed cluster's server release. The control plane pins it in
+  # The release used for managed conformance. The control plane pins it in
   # `conformance/upstream.yaml`; that repository is private, so this is the last value read from
   # it. script/check-compat-docs.py checks that it is in `TESTED`, and the `releases` job that it
   # is in the range it runs.
-  MANAGED_PIN: v0.17.1
+  MANAGED_PIN: v0.18.0
 
 jobs:
   releases:
