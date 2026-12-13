@@ -288,25 +288,55 @@ draws what differs).
 
 ### 4. Relationships from the node
 
-- **A group is read when its row is drawn.** The page and the peek draw as one list, which lays
-  out only the rows in view and a few past them. A group is read (its first neighbours and one
-  more, its count past that) when its row is first laid out, so a type with dozens of
-  relationships reads only those in view, and scrolling reads the rest, each once. The peek that
+- **A page's group is read when its row is drawn.** The page and the peek draw as one list,
+  which lays out only the rows in view and a few past them. On a page a group is read (its
+  first neighbours and one more, its count past that) when its row is first laid out, so a
+  type with dozens of relationships reads only those in view, and scrolling reads the rest,
+  each once. The peek that
   follows a table's cursor waits a moment before reading, and a hidden inspector reads nothing.
   Nor does a page, or a property's text editor, that is not drawn: one restored with the
   workspace behind another tab reads its node when it is first shown, and one behind another
   tab when the branch moves reads it again then; the tab is named by the node's label it was
   saved with until the page reads it (since 2026-10-29; before, each read at start and at
   every move). What the table counted for the row is shown without a read.
-- **The relationships a node is known to have are listed first**: a group with neighbours, one
-  whose count failed (its reason in the tooltip), and one with a write or its outcome out. The
-  groups not counted yet follow in schema order, each with "…" until it is read; once read, a
-  group keeps its row whatever it holds, so a count arriving never moves the rows in view.
-  Nor does a small group opening: one counted while the list moves, or within half a second of
-  it, shows its count and stays closed for a click, and the rows under it stay where they are
-  (since 2026-11-11; before, each small group counted mid-scroll opened and pushed them down).
-  Folding a group found empty would pull the next ones into view and read them all. The groups
-  known to have none before they were laid out (the table counted them) fold into one "Empty"
+- **The inspector counts a node's groups before it lists them** (since 2026-12-13; before, it
+  laid every group out before its count, as a page does, and the ones with none were rows
+  ending in "0"). When its list first lays the relationships out, so a hidden inspector still
+  reads nothing, and after the moment a peek that follows the table's cursor waits, it reads
+  every group the table did not count, in the groups' order, each with the read a page's drawn
+  row makes, no more of its group reads out at once than the connection sends (8,
+  `READ_CONCURRENCY`): each one that lands starts the next. A group takes its place only once
+  it and every group before it are counted: listed when it has neighbours, when its count
+  failed (its reason in the tooltip) or while a write or its outcome is out on it, and under
+  the "Empty" row when it has none. The groups the table counted take part in the same order,
+  counted already, so every node's rows are in one order, the groups' own. A small group the
+  table counted without listing its neighbours has them read in the same queue, and takes its
+  place once they are in, so it too shows already open. Rows therefore show from the top, a
+  small group open since nothing is under it yet, and a read that lands moves no row shown.
+  While a group is not placed, one muted line, "Counting relationships…", a row high, stands
+  where the next row will show; once the last is placed the "Empty" row takes its place, with
+  how many have none.
+  - *A read's deadline.* A group whose read is still out 3 s after it was sent
+    (`AHEAD_DEADLINE`) takes its row without it, ending in "…" (or in the table's count, when
+    it is the neighbours that are out), and keeps that row whatever it holds; the groups after
+    it wait no longer. The 3 s are each read's own, so a server that takes a second for every
+    read passes them for none, however many groups a type has. When the read lands the row
+    shows its count and stays closed, however small the group: rows are shown under it by then.
+  - *What bounds the reads.* The type's own number of groups, and how long the person stays on
+    the node: when the inspector moves to another node the reads out are dropped and the rest
+    are not sent.
+- **A group laid out before its count keeps its row**: every group of a page, and in the
+  inspector a group whose read was still out at its deadline. It shows "…"
+  until it is read; once read, it keeps its row whatever it holds, so a count arriving never
+  moves the rows in view.
+  Nor does a small group opening: on a page, one counted while the list moves, or within half
+  a second of it, shows its count and stays closed for a click, and the rows under it stay
+  where they are (since 2026-11-11; before, each small group counted mid-scroll opened and
+  pushed them down); in the inspector, where only a group past its deadline is counted with
+  its row shown, that group stays closed.
+  Folding a group found empty would pull the next ones into view and read them all. In the
+  inspector the groups known to have none before they were given a row (the table counted them,
+  or the inspector did before listing them) fold into one "Empty"
   row after the rest, with their number; opening it lists them beneath it, each with its "+",
   so the rows above do not move. A listed group whose last neighbour is removed moves under the
   empty row; one added to from there moves up once it has a neighbour.
@@ -360,6 +390,7 @@ draws what differs).
 | The page reads as a document: plain values, one title, both directions of a type together, centred (2026-11-20) | The peek's rows and pills at a page's width; a left-aligned column with a gutter | Pills made plain text read as tags or buttons; the name and key showed twice; a centred column keeps the same margin either side, so no control ends mid-screen, where a left-aligned one left a wide empty band to its right |
 | One graph's node types take different tints, assigned in name order | Hash alone (today's); a palette per schema order | Hash alone let Company and Person share brick; name order depends on the set of types, not on how the schema lists them |
 | The tints are kept with each graph's schema, in its session | One process-wide map by type name (this spec's first fix) | The map let a second graph with Person but no Company draw the first graph's people as companies again, in every window; a fact about one graph lives with that graph (review of #161) |
+| The inspector counts every group the table did not count before it lists it, 8 reads at a time, and gives each its place from the top as it is counted, folding the ones with none (2026-12-13) | Every group laid out before its count, keeping its row (the rule until then); a row leaving once it is counted empty, as on a page; counting only the first 24 groups, the rest read as drawn, with one deadline of 1.5 s for the whole run (this change's first build) | Laid out first, each group with none was a row ending in "0" and the few a node has were scattered among them, which Andrew reported twice. A row that leaves when counted pulls the rows under it up while the person reads them (V), and reads on until the dock is full. The cap of 24 left the groups past it as rows ending in "0" (a Person of the personal graph has 92), and a run's deadline is passed by the third round of eight where a request takes 0.7 s, as that graph's does: so the type's own groups bound the reads (IX), and the deadline is each read's. Placing from the top keeps what the old rule kept: no row shown moves when a count lands. It costs a read for every group the table did not count when the cursor rests on a node, where before only the groups in view were read (Corrections) |
 
 ## Follow-ups
 
@@ -388,6 +419,10 @@ draws what differs).
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
+| 2026-12-13 | The inspector lists the relationships a node has and folds the ones with none, and a read that lands moves no row shown | `type_table` `peek::tests`: `the_inspector_lists_what_a_node_has_and_folds_the_rest` (fifteen groups, three with neighbours: those three in order, each open, then "Empty 12", no row ending in 0; opened, the twelve list under it and the rows above stay), `counts_landing_out_of_order_show_no_row_early_and_move_none` (the first group's count held: nothing shows though five others are counted; each row's top compared across four frames), `a_slow_server_shows_rows_top_down_and_none_uncounted` (thirty groups, every read taking 700 ms, then 1,100 ms: at frames 50 ms apart no group's row ends in "…" or in 0, rows only show under the ones shown, in four steps, and none moves), `a_read_out_at_its_deadline_takes_a_closed_row_and_the_rest_go_on` (at 2,999 ms nothing changes; at 3 s it alone takes a row ending in "…"; counted 2 later, the row stays where it is, closed), `a_group_the_table_counted_shows_open_once_its_neighbours_are_in` (nothing shows while its neighbours are out; then it shows open with them; out past its deadline, it shows closed with the table's count and stays closed), `a_group_counted_ahead_opens_though_the_list_moves`. Each fails with its rule taken out: the groups laid out before their counts, no top-down rule, no deadline, a deadline of 1.5 s, a deadline for the run in place of each read's, a row taken at its deadline opening when counted, a group the table counted not waiting for its neighbours, the scroll rule applied to a group with no row yet | Pass |
+| 2026-12-13 | The inspector's reads and draws stay bounded | `type_table` `peek::tests`: `every_group_is_counted_ahead_eight_at_a_time` (sixty groups in a 480 × 360 window: sixty reads with no scroll, 8 out and the session's `reads_in_flight` 8, each one that lands starting the next, each once, no row ending in 0 at any step, "Empty 54" last), `leaving_a_node_sends_no_more_of_its_reads` (thirty groups held at the server: 8 sent; the view replaced by another node's: no further request for the node left, its 8 recorded `Dropped`, the next node's 30 read), `a_hidden_inspector_counts_no_group`, `a_row_the_cursor_passes_has_no_group_counted` (a view replaced 60 ms into its 120 ms wait reads nothing; the next one reads its 15 groups), `what_the_table_counted_is_placed_and_not_read_again` (the table counted 4 of 15: 11 reads, none of those four, one of them listed before any read), `counts_landing_draw_the_inspector_only_as_the_list_changes` (`docs/drawing.md`). Each fails with its rule taken out: only the first 24 read, no limit, reads started when the groups are laid out, no wait, the table's counts read again, a draw for every count. Each of these and the six above ran over 25 scheduler seeds | Pass. `type_table` 413 tests (401 before); the workspace 1,681, none failing |
+| 2026-12-13 | A page is as it was | `peek::page::tests`, `node_page::tests` and the page's tests in `peek::tests` (`only_the_groups_drawn_are_read_and_scrolling_reads_the_rest_once`, `a_group_that_fits_its_page_is_read_once`, `relationships_with_none_fold_away_until_asked_for`) pass with no assertion changed. Two peek tests changed: `a_group_counted_while_scrolling_stays_closed` runs on a page, the one view that still counts a group as its row is drawn, and tells the groups counted mid-scroll by which they are, since a page pairs directions; `a_peek_of_a_tables_row_at_the_head_reads_the_edges_it_writes` lays the relationships out where it drew the group's row, since the neighbours of a group the table counted are read before it is listed. The comments of `relationships_with_none_fold_away_until_asked_for` and `a_peek_reads_only_what_the_table_did_not` name the groups that still keep a row uncounted | Pass |
+| 2026-12-13 | The inspector before and after, against a server | Offscreen snapshots (`snapshot`, 1440 × 900) against Omnigraph 0.18.1 serving two scratch graphs: a Person with 18 relationship groups, one person with neighbours in 3, the table having counted 5; types with 15 and 60 groups; the same through `script/latency-proxy.py` holding each request 600 ms, 700 ms and 1,100 ms; the session's ledger (`reads:`) for the nodes with 15 and 60 groups | Before: `contributes 2`, three rows ending in 0, `knows 3`, five more ending in 0, `worksAt 1`, three more, "Empty 4"; on the 60-group node a column of rows ending in 0 to the dock's end. After: `contributes 2`, `knows 3`, `worksAt 1`, "Empty 15"; opened, the fifteen under it, the three above where they were; the 60-group node shows its four groups and "Empty 56". At 600 ms and at 1,100 ms a request: "Counting relationships…" alone, then `contributes` and `knows` both open with the line under them, then `worksAt` and "Empty 15", with no row ending in "…" or 0 in any frame. The 60-group node at 700 ms: two groups and the line, then three, then four, then "Empty 56". Reads as in Corrections: 10 and 10 for 15 groups, 28 and 55 for 60. Not checked: the personal graph, and the installed app |
 | 2026-11-20 | Review of #161: an enum name, copying, and tints across graphs | `type_table` `an_enum_name_keeps_its_row_and_the_title_copies_it`, `an_unnamed_nodes_key_stays_copyable`; `studio_theme` `a_second_graph_keeps_the_first_graphs_types_apart`, `a_second_graphs_schema_leaves_the_first_graphs_tints`; each fails with its fix taken out | Pass. An enum name's row and menu stay and the title copies it; an unnamed node's key is in the meta line and copies; a second graph without Company leaves Person teal |
 | 2026-11-21 | Bugbot on #161: a cleared name left the old name in the tab | `type_table` `node_page::tests::a_cleared_name_leaves_no_stale_tab_title`, which fails with the fix taken out | Pass. Once the node is read, a node with no name names its tab by its id |
 | 2026-11-21 | Maintainer review of #161: one owner for the title's rule, tints per graph, an empty name | `type_table` `peek::page::tests`: `a_graphs_schema_draws_its_types_apart` (fails with the session's `TypeTints::of` taken out), `two_graphs_sharing_a_type_keep_their_own_tints`, `the_title_and_the_list_agree_on_the_name`, `an_empty_name_titles_the_page_by_its_id` (fails with the empty-name filter taken out), and the enum test, which fails if `title_role` stops refusing a picker; `studio_theme` `two_graphs_sharing_a_type_keep_their_own_tints` | Pass |
@@ -425,3 +460,38 @@ draws what differs).
   empty in its row, since hiding it pulls the next groups into view and reads them. A page now
   hides them as a tree does, so a node whose groups are mostly empty reads every count, one per
   group, until the page is full or none is left. The peek keeps the rows in place.
+- **The inspector counts ahead and folds the relationships with none** (Andrew, 2026-12-13).
+  The peek kept every group in the row it was laid out in before its count, so on a type with
+  fifteen groups of which three have neighbours it showed twelve rows ending in "0" with the
+  three among them; only what the table had counted folded into "Empty". It now counts every
+  group the table did not count before it lists it (§4), and such a node shows its three
+  groups and "Empty 12". Why this and not a page's rule: a count that lands still moves no row
+  shown. A first build the same day counted only the first 24 uncounted groups, with one
+  deadline of 1.5 s for the run. On the owner's graph (a remote server at about 0.7 s a
+  request, a type with 92 groups) that left the groups past the 24th as rows ending in "0" and
+  let the third round of eight pass the deadline, so the cap went and the deadline became each
+  read's own, 3 s.
+  - *What it costs in reads.* One group read for every group the table did not count, and one
+    for a small group it counted without listing its neighbours, when the cursor rests on a
+    node: each one request, a second for a group with more than eight edges, 8 at a time, in
+    the groups' order. Before, it read the groups whose rows were in view. The cost is bounded
+    by the type's own number of groups and by how long the person stays: moving to another
+    node drops the reads out and sends no more. The wait before a peek that follows the cursor
+    reads is unchanged, so the rows the cursor passes still read nothing, and a group the
+    session already holds a count of 0 for is answered with no request, as on a page (spec
+    030, a group counted empty).
+
+    Measured through the session's ledger (`snapshot` `reads:`) against Omnigraph 0.18.1 in a
+    1440 × 900 window, the table having counted the 6 groups of its first relationship
+    columns: the `studio_neighbours` the inspector sent when a row was selected.
+
+    | Node's type | Before | After |
+    |---|---|---|
+    | 15 groups, 3 with neighbours | 10: all 15 rows were in view, 9 of them not counted by the table, and the neighbours of 1 it counted | 10, the same reads |
+    | 60 groups, 4 with neighbours | 28 for the rows in view, 55 once scrolled to the end | 55 with no scroll: the 54 the table did not count, and the neighbours of 1 it counted |
+
+    At 8 at a time 55 reads are seven rounds, about 5 s where a request takes 0.7 s, the rows
+    showing from the top meanwhile.
+  - *What it does not fix.* A read that takes longer than 3 s: its group takes a row ending in
+    "…" and keeps it, with a "0" if it has none. And the wait: "Empty" and its number show only
+    once the last group is counted, seven rounds for the 60-group node above.

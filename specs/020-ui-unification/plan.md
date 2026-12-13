@@ -468,7 +468,7 @@ with a card of its own in a review, whose type the schema lacks, has no node to 
   `CommitNote`), from what the tab already holds: neither reads. A commit's view takes its counts
   when History reads them for the rows it draws.
 - Closing a tab drops its view, and a session change drops them all. A hidden inspector reads
-  nothing, since it reads only the groups in view.
+  nothing, since it reads a node's groups only once its list lays them out (spec 014).
 - When the canvas changes size under a view the person placed, as when the inspector opens beside
   it, the view moves just enough to keep the selected chip in sight.
 

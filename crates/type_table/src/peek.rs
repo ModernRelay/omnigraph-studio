@@ -93,6 +93,15 @@ const DRAW_AHEAD: f32 = 160.;
 /// it down while the list moves (constitution V).
 const SCROLL_SETTLE: Duration = Duration::from_millis(500);
 
+/// How long the inspector waits for a group's read, from when that read is sent. A group
+/// whose read is still out then takes its row uncounted and keeps it, so one slow relationship
+/// holds the ones after it back no longer than this. A read's own: a server that takes a
+/// second for every read passes it for none, however many groups a type has.
+const AHEAD_DEADLINE: Duration = Duration::from_secs(3);
+
+/// What the inspector shows where its next group will be listed, while its groups are counted.
+const COUNTING: &str = "Counting relationships…";
+
 /// One item of the view's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
@@ -101,6 +110,9 @@ enum Item {
     /// "This type takes part in no relationships".
     Note(&'static str),
     Group(usize),
+    /// The line that stands where the inspector's next group will be listed, while its groups
+    /// are counted ([`Ahead`]).
+    Counting,
     /// The row the groups with no neighbours fold into.
     Empty,
 }
@@ -108,14 +120,39 @@ enum Item {
 /// Where a relationship group's row sits in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
-    /// Among the groups listed first: known to have neighbours, its count failed, or the
-    /// person is working in it.
+    /// Among the groups listed: known to have neighbours, its count failed, or the person is
+    /// working in it.
     Listed,
-    /// Among the groups counted only once their rows are drawn, in schema order after the
-    /// listed ones. It stays there whatever it holds, so a count arriving moves no row in view.
+    /// Laid out without its count: every group of a page, which reads it once its row is
+    /// drawn, and in the inspector a group whose read was still out at its deadline. It stays
+    /// there whatever it holds, so a count arriving moves no row in view.
     AsDrawn,
-    /// Under the empty row: counted before the view laid it out, and known to have none.
+    /// Under the empty row: counted before the view gave it a row (by the table, or by the
+    /// inspector ahead of listing it), and known to have none.
     Folded,
+}
+
+/// The inspector's relationship groups, counted before they are listed (spec 014,
+/// 2026-12-13). Laid out before their counts, every group with none was a row ending in "0",
+/// and the few a node has sat scattered among them. So the inspector reads every group the
+/// table did not count once the list lays the section out, a few at a time, and a group takes
+/// its place only once it and every group before it are counted: listed with neighbours,
+/// folded under the empty row with none. Rows then appear from the top in schema order, and a
+/// count that lands moves no row already shown (constitution V). What it reads is bounded by
+/// the type's own groups and by how long the person stays on the node: the view going drops
+/// the reads out and sends no more. A page has none of this: it lays every group out, reads
+/// each as its row is drawn and hides the empty ones as they are counted.
+struct Ahead {
+    /// The groups given their place so far are `groups[..placed]`; one past them shows
+    /// nowhere yet. It only grows.
+    placed: usize,
+    /// The list laid the section out, which is what starts the reads: a hidden inspector reads
+    /// nothing.
+    laid_out: bool,
+    /// The groups are being read, the next as each read lands ([`NodePeek::read_ahead`]).
+    reading: bool,
+    /// The wait before the reads, for a view that follows a moving cursor ([`COUNT_DELAY`]).
+    _wait: Option<Task<()>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,10 +233,11 @@ pub(crate) struct TableWrote {
 struct Group {
     group: RelationshipGroup,
     count: Loadable<i64>,
-    /// The view laid the group out without its count: it is read once its row is drawn, and
-    /// keeps its place among such groups (`Place::AsDrawn`).
+    /// The view gave the group its row without its count, and it keeps that row whatever it
+    /// holds (`Place::AsDrawn`): on a page, where it is read once its row is drawn, and in the
+    /// inspector when its read was still out at its deadline.
     as_drawn: bool,
-    /// Its row was drawn: a group not counted yet is read then, and a small one opens.
+    /// Its row was drawn: on a page, a group not counted yet is read then.
     drawn: bool,
     expanded: bool,
     neighbours: Loadable<Vec<Neighbour>>,
@@ -209,6 +247,15 @@ struct Group {
     /// The next page of neighbours being read (a page's "Show more").
     more: Option<Task<()>>,
     _task: Option<Task<()>>,
+    /// The inspector's wait for the read it sent for this group ([`AHEAD_DEADLINE`]), let go
+    /// when the read lands.
+    _deadline: Option<Task<()>>,
+}
+
+/// Whether a read of the group's first edges is out: its count, or the neighbours of one whose
+/// count the table gave.
+fn read_out(group: &Group) -> bool {
+    matches!(group.count, Loadable::Loading) || matches!(group.neighbours, Loadable::Loading)
 }
 
 /// How a read of a group's first edges lands ([`NodePeek::read_group`]).
@@ -217,8 +264,8 @@ enum GroupRead {
     /// The group read whole: its count says nothing until the read lands, when it opens if it
     /// has any after the person's own write to it (`open`), or else if it is small.
     Whole { open: bool },
-    /// The neighbours of a group open with its count shown (a table's), which stays until the
-    /// read gives its own.
+    /// The neighbours of a group whose count is known (a table's), which stays until the read
+    /// gives its own: one open already, or one the inspector reads before it lists it, open.
     Neighbours,
 }
 
@@ -428,6 +475,9 @@ pub struct NodePeek {
     groups: Vec<Group>,
     /// The table's relationship reads for this row, by `builder::relationship_key`.
     known: HashMap<String, KnownRelation>,
+    /// The inspector's groups counted before they are listed; `None` on a page, and while no
+    /// groups are laid out.
+    ahead: Option<Ahead>,
     copied: Option<String>,
     /// The branch's head moved past the commit the peek read: what it shows may be older.
     newer: bool,
@@ -435,7 +485,7 @@ pub struct NodePeek {
     holds_commit: bool,
     /// Drawn as a node's page rather than the inspector's peek.
     page: bool,
-    /// The peek follows a moving cursor: a group drawn waits a moment before it is read, so
+    /// The peek follows a moving cursor: it waits a moment before it reads its groups, so
     /// rows the cursor passes read nothing.
     debounce: bool,
     /// Text values with markup, rendered as markdown: by property, the text and its view.
@@ -529,6 +579,9 @@ pub struct NodePeek {
     /// its focus here ([`crate::node_page::NodePage`]), so the keys reach the view with no field
     /// open.
     focus_handle: FocusHandle,
+    /// The times the view was drawn (`docs/drawing.md`).
+    #[cfg(test)]
+    renders: usize,
 }
 
 impl NodePeek {
@@ -769,6 +822,7 @@ impl NodePeek {
             values: Loadable::NotLoaded,
             groups: Vec::new(),
             known,
+            ahead: None,
             copied: None,
             newer: false,
             holds_commit: false,
@@ -812,6 +866,8 @@ impl NodePeek {
             next_renaming: 0,
             _copied: None,
             _subscription: subscription,
+            #[cfg(test)]
+            renders: 0,
         };
         match values {
             Some(values) => {
@@ -943,6 +999,19 @@ impl NodePeek {
             cx.background_executor().now().saturating_duration_since(at) < SCROLL_SETTLE
         });
         !scrolling && self.opens_by_itself(count)
+    }
+
+    /// Whether group `index`, counted now with `count`, opens by itself. One the inspector has
+    /// not listed yet ([`Ahead`]) takes its row at the end of those shown, already open: no row
+    /// is under it to push down, so it opens when small whether or not the list moves. One
+    /// that took its row at its deadline stays closed however small, since rows are shown
+    /// under it. A page's opens as [`Self::opens_now`] says.
+    fn opens_as_counted(&self, index: usize, count: i64, cx: &App) -> bool {
+        match &self.ahead {
+            Some(ahead) if index >= ahead.placed => self.opens_by_itself(count),
+            Some(_) => false,
+            None => self.opens_now(count, cx),
+        }
     }
 
     /// What names the node once its values are read: its label, or `Some(None)` when it has
@@ -1160,6 +1229,7 @@ impl NodePeek {
     fn forget_read(&mut self, cx: &mut Context<Self>) {
         self.known.clear();
         self.groups.clear();
+        self.ahead = None;
         self._renaming.clear();
         self.absent.clear();
         self.groups_absent.clear();
@@ -2323,9 +2393,10 @@ impl NodePeek {
             .into_any_element()
     }
 
-    /// Lays out the node's relationship groups. What the table read for them is shown as read;
-    /// the rest are read as their rows are drawn ([`Self::drawn`]), so a type with dozens of
-    /// relationships reads only those in view.
+    /// Lays out the node's relationship groups. What the table read for them is shown as read.
+    /// On a page the rest are read as their rows are drawn ([`Self::drawn`]), so a type with
+    /// dozens of relationships reads only those in view. The inspector counts them before it
+    /// lists them ([`Ahead`]).
     fn load_groups(&mut self, cx: &mut Context<Self>) {
         let PeekSubject::Node { type_name, .. } = self.subject.clone() else {
             return;
@@ -2346,6 +2417,7 @@ impl NodePeek {
                 read_at: self.snapshot.clone(),
                 more: None,
                 _task: None,
+                _deadline: None,
             })
             .collect();
         for index in 0..self.groups.len() {
@@ -2369,8 +2441,8 @@ impl NodePeek {
                 self.note_shown(depends, Some(listed), cx);
             }
             // A small group shows its neighbours without a click; those the table did not read
-            // are read once its row is drawn, with the edges that count them
-            // ([`Self::read_neighbours`]).
+            // are read before the group is listed, with the edges that count them
+            // ([`Self::awaits_neighbours`]).
             let opens = self.opens_by_itself(known.count);
             let group = &mut self.groups[index];
             group.count = Loadable::Loaded(known.count);
@@ -2380,17 +2452,187 @@ impl NodePeek {
                 group.expanded = opens;
             }
         }
+        self.ahead = None;
+        if !self.page {
+            // The inspector gives a group its row only once it is counted.
+            for group in &mut self.groups {
+                group.as_drawn = false;
+            }
+            self.ahead = Some(Ahead {
+                placed: 0,
+                laid_out: false,
+                reading: false,
+                _wait: None,
+            });
+            // The groups the table counted, down to the first it did not, are listed at once.
+            self.place_counted();
+        }
         cx.notify();
     }
 
-    /// A group's row is laid out, in view or just past it: a group not counted yet is read, and
-    /// a small one counted already opens. Once per group; the work waits until the frame is
-    /// drawn.
+    /// The list laid out the line where the inspector's next group will show
+    /// ([`Item::Counting`]): the groups are read. Once per layout of the groups; the work waits
+    /// until the frame is drawn.
+    fn count_ahead(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(ahead) = self.ahead.as_mut() else {
+            return;
+        };
+        if std::mem::replace(&mut ahead.laid_out, true) {
+            return;
+        }
+        cx.defer_in(window, |this, _, cx| {
+            // The groups were laid out again meanwhile: they are read when their line is drawn.
+            if !this.ahead.as_ref().is_some_and(|ahead| ahead.laid_out) {
+                return;
+            }
+            // A view that follows a moving cursor waits first: the rows the cursor passes read
+            // nothing.
+            if !this.debounce {
+                this.start_ahead(cx);
+                return;
+            }
+            let wait = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COUNT_DELAY).await;
+                this.update(cx, |this, cx| this.start_ahead(cx)).ok();
+            });
+            if let Some(ahead) = this.ahead.as_mut() {
+                ahead._wait = Some(wait);
+            }
+        });
+    }
+
+    /// The reads of the inspector's groups start.
+    fn start_ahead(&mut self, cx: &mut Context<Self>) {
+        if let Some(ahead) = self.ahead.as_mut() {
+            ahead.reading = true;
+        }
+        self.ahead_goes_on(cx);
+        if self.list_changed() {
+            cx.notify();
+        }
+    }
+
+    /// Whether group `index` waits for its neighbours before the inspector lists it: one the
+    /// table counted, small enough to open by itself, whose neighbours the table did not list.
+    /// They are read ahead with the counts, so the group takes its row already open: opened
+    /// once it is listed, its rows landing would push the ones under it down.
+    fn awaits_neighbours(&self, index: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        !group.as_drawn
+            && !group.expanded
+            && matches!(group.count, Loadable::Loaded(n) if self.opens_by_itself(n))
+            && matches!(group.neighbours, Loadable::NotLoaded | Loadable::Loading)
+    }
+
+    /// Starts the reads of the groups the inspector has not listed yet, in schema order: the
+    /// group whole for one not counted, as a page's drawn row reads it ([`Self::load_group`]),
+    /// and the neighbours of one that waits for them ([`Self::awaits_neighbours`]). No more of
+    /// the view's group reads are out at once than the connection sends
+    /// (`graph_client::READ_CONCURRENCY`): past that they would only queue there, ahead of what
+    /// another view asks for meanwhile. Each read that lands starts the next
+    /// ([`Self::ahead_goes_on`]), and each has [`AHEAD_DEADLINE`] from here.
+    fn read_ahead(&mut self, cx: &mut Context<Self>) {
+        let Some(placed) = self
+            .ahead
+            .as_ref()
+            .filter(|ahead| ahead.reading)
+            .map(|ahead| ahead.placed)
+        else {
+            return;
+        };
+        let mut out = self.groups.iter().filter(|group| read_out(group)).count();
+        for index in placed..self.groups.len() {
+            if out >= graph_client::READ_CONCURRENCY {
+                break;
+            }
+            let group = &self.groups[index];
+            if matches!(group.count, Loadable::NotLoaded) {
+                self.load_group(index, cx);
+            } else if matches!(group.neighbours, Loadable::NotLoaded)
+                && self.awaits_neighbours(index)
+            {
+                self.read_neighbours(index, cx);
+            } else {
+                continue;
+            }
+            if read_out(&self.groups[index]) {
+                out += 1;
+                self.groups[index]._deadline = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(AHEAD_DEADLINE).await;
+                    this.update(cx, |this, cx| this.read_overdue(index, cx))
+                        .ok();
+                }));
+            }
+        }
+    }
+
+    /// Whether group `index` can take its place: counted, with the neighbours it shows open
+    /// read too, or given a row uncounted at its deadline.
+    fn settled(&self, index: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        let counted = matches!(group.count, Loadable::Loaded(_) | Loadable::Failed(_));
+        group.as_drawn || (counted && !self.awaits_neighbours(index))
+    }
+
+    /// Gives the inspector's groups their place, from the top: each once it and every group
+    /// before it are settled ([`Self::settled`]).
+    fn place_counted(&mut self) {
+        let Some(mut placed) = self.ahead.as_ref().map(|ahead| ahead.placed) else {
+            return;
+        };
+        while placed < self.groups.len() && self.settled(placed) {
+            placed += 1;
+        }
+        if let Some(ahead) = self.ahead.as_mut() {
+            ahead.placed = placed;
+        }
+    }
+
+    /// A read landed, or the reads start: the next groups are read ([`Self::read_ahead`]) and
+    /// the ones counted take their places ([`Self::place_counted`]).
+    fn ahead_goes_on(&mut self, cx: &mut Context<Self>) {
+        self.read_ahead(cx);
+        self.place_counted();
+    }
+
+    /// Whether the list holds other items than the frame last drawn laid out. A count that
+    /// lands for a group with no row yet, and gives none its row, draws nothing
+    /// (`docs/drawing.md`).
+    fn list_changed(&self) -> bool {
+        self.list_items() != self.list_items
+    }
+
+    /// The read the inspector sent for group `index` has been out for [`AHEAD_DEADLINE`]: the
+    /// group takes its row without it, with "…" for a count not read (the table's count, for
+    /// one whose neighbours are out), and keeps it whatever it holds. The groups after it are
+    /// held back no longer. When the read lands the row shows its count and stays closed.
+    fn read_overdue(&mut self, index: usize, cx: &mut Context<Self>) {
+        let placed = self.placed();
+        let Some(group) = self.groups.get_mut(index) else {
+            return;
+        };
+        if index < placed || !read_out(group) {
+            return;
+        }
+        group.as_drawn = true;
+        self.place_counted();
+        if self.list_changed() {
+            cx.notify();
+        }
+    }
+
+    /// A group's row is laid out, in view or just past it: on a page, a group not counted yet
+    /// is read. The inspector counted it before it gave it a row ([`Ahead`]). Once per group;
+    /// the work waits until the frame is drawn.
     fn drawn(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
         let Some(group) = self.groups.get_mut(index) else {
             return;
         };
-        if std::mem::replace(&mut group.drawn, true) {
+        if std::mem::replace(&mut group.drawn, true) || !self.page {
             return;
         }
         cx.defer_in(window, move |this, _, cx| {
@@ -2398,23 +2640,8 @@ impl NodePeek {
                 return;
             };
             // The groups were laid out again meanwhile: this one is read when it is drawn.
-            if !group.drawn {
-                return;
-            }
-            match group.count {
-                Loadable::NotLoaded => this.load_group(index, this.debounce, cx),
-                Loadable::Loaded(n)
-                    if !group.expanded
-                        && matches!(group.neighbours, Loadable::NotLoaded)
-                        && this.opens_now(n, cx) =>
-                {
-                    if let Some(group) = this.groups.get_mut(index) {
-                        group.expanded = true;
-                    }
-                    this.read_neighbours(index, this.debounce, cx);
-                    cx.notify();
-                }
-                _ => {}
+            if group.drawn && matches!(group.count, Loadable::NotLoaded) {
+                this.load_group(index, cx);
             }
         });
     }
@@ -2423,18 +2650,12 @@ impl NodePeek {
     /// is also the group's exact count, so most groups cost one read rather than a count and
     /// then a page (spec 015). A group past the page shows its first neighbours and reads how
     /// many edges it has: the peek lists each edge, two to one neighbour (a person rehired by
-    /// one company) as two rows, so each can be removed. `debounce` delays the read, for a peek that
-    /// follows a moving cursor. Only a small group opens by itself; one the person wrote to is
-    /// read by [`Self::reload_group`], which opens it.
-    fn load_group(&mut self, index: usize, debounce: bool, cx: &mut Context<Self>) {
+    /// one company) as two rows, so each can be removed. Only a small group opens by itself;
+    /// one the person wrote to is read by [`Self::reload_group`], which opens it. A peek that
+    /// follows a moving cursor waits once before its groups' reads ([`Self::count_ahead`]).
+    fn load_group(&mut self, index: usize, cx: &mut Context<Self>) {
         let snapshot = self.snapshot.clone();
-        self.read_group(
-            index,
-            snapshot,
-            debounce,
-            GroupRead::Whole { open: false },
-            cx,
-        );
+        self.read_group(index, snapshot, GroupRead::Whole { open: false }, cx);
     }
 
     /// Reads group `index`'s first edges at `snapshot` ([`read_first_edges`]), landing them as
@@ -2445,7 +2666,6 @@ impl NodePeek {
         &mut self,
         index: usize,
         snapshot: Option<String>,
-        debounce: bool,
         read: GroupRead,
         cx: &mut Context<Self>,
     ) {
@@ -2488,14 +2708,14 @@ impl NodePeek {
             return;
         };
         group._task = Some(cx.spawn(async move |this, cx| {
-            if debounce {
-                cx.background_executor().timer(COUNT_DELAY).await;
-            }
             let first = read_first_edges(&session, scope.as_ref(), reads, snapshot.clone(), cx);
             let Some(first) = first.await else {
                 return;
             };
             this.update(cx, |this, cx| {
+                // A group the inspector has not given its place draws nothing: the view is
+                // drawn again only when this count changes the list ([`Self::list_changed`]).
+                let placed = index < this.placed();
                 match first {
                     Ok(FirstEdges { shown, count }) => {
                         // A group read whole opens once it has any after the person's write to
@@ -2503,10 +2723,13 @@ impl NodePeek {
                         let opens = match (read, &count) {
                             (GroupRead::Whole { open: true }, Loadable::Loaded(n)) => Some(*n > 0),
                             (GroupRead::Whole { .. }, Loadable::Loaded(n)) => {
-                                Some(this.opens_now(*n, cx))
+                                Some(this.opens_as_counted(index, *n, cx))
                             }
                             (GroupRead::Whole { .. }, _) => Some(false),
-                            (GroupRead::Neighbours, _) => None,
+                            // Read before the inspector listed the group, so that it takes
+                            // its row open ([`Self::awaits_neighbours`]); one with a row
+                            // stays as it is, open by a click or closed at its deadline.
+                            (GroupRead::Neighbours, _) => (!placed).then_some(true),
                         };
                         if let Some(group) = this.groups.get_mut(index) {
                             // The view lists each edge: its count is the edges this read
@@ -2519,17 +2742,37 @@ impl NodePeek {
                         }
                         this.rename_if_named_otherwise(index, read_under.as_deref(), cx);
                     }
-                    Err(error) => this.group_refused(
-                        index,
-                        &relationship,
-                        &read_without,
-                        error,
-                        snapshot,
-                        read,
-                        cx,
-                    ),
+                    Err(error) => {
+                        this.group_refused(
+                            index,
+                            &relationship,
+                            &read_without,
+                            error,
+                            snapshot,
+                            read,
+                            cx,
+                        );
+                        // Neighbours read before the group was listed: it takes its row open,
+                        // where why they could not be read shows.
+                        if let Some(group) = this.groups.get_mut(index)
+                            && !placed
+                            && read == GroupRead::Neighbours
+                            && matches!(group.neighbours, Loadable::Failed(_))
+                        {
+                            group.expanded = true;
+                        }
+                    }
                 }
-                cx.notify();
+                // The read is in: its deadline is let go.
+                if let Some(group) = this.groups.get_mut(index)
+                    && !read_out(group)
+                {
+                    group._deadline = None;
+                }
+                this.ahead_goes_on(cx);
+                if placed || this.list_changed() {
+                    cx.notify();
+                }
             })
             .ok();
         }));
@@ -2609,7 +2852,7 @@ impl NodePeek {
                 {
                     self.groups_absent.push((owner, property));
                 }
-                self.read_group(index, snapshot, false, read, cx);
+                self.read_group(index, snapshot, read, cx);
             }
             _ => {
                 if let Some(group) = self.groups.get_mut(index) {
@@ -2633,7 +2876,7 @@ impl NodePeek {
         };
         group.expanded = !group.expanded;
         if group.expanded && matches!(group.neighbours, Loadable::NotLoaded) {
-            self.read_neighbours(index, false, cx);
+            self.read_neighbours(index, cx);
         }
         cx.notify();
     }
@@ -2641,11 +2884,10 @@ impl NodePeek {
     /// Reads the first neighbours of a group whose count is known, at the view's commit, as
     /// [`Self::load_group`] reads them: the view lists each edge, so the group's count becomes
     /// the edges that read counts, where the one a table gave counts neighbours, each once
-    /// however many edges reach it. `debounce` waits first, for a peek that follows a moving
-    /// cursor: the rows it passes read nothing.
-    fn read_neighbours(&mut self, index: usize, debounce: bool, cx: &mut Context<Self>) {
+    /// however many edges reach it.
+    fn read_neighbours(&mut self, index: usize, cx: &mut Context<Self>) {
         let snapshot = self.snapshot.clone();
-        self.read_group(index, snapshot, debounce, GroupRead::Neighbours, cx);
+        self.read_group(index, snapshot, GroupRead::Neighbours, cx);
     }
 
     /// Reads a group's next page of neighbours, after the last one shown.
@@ -3937,7 +4179,7 @@ impl NodePeek {
     /// it when it has any.
     fn reload_group(&mut self, index: usize, at: Option<String>, cx: &mut Context<Self>) {
         let snapshot = at.or_else(|| self.snapshot.clone());
-        self.read_group(index, snapshot, false, GroupRead::Whole { open: true }, cx);
+        self.read_group(index, snapshot, GroupRead::Whole { open: true }, cx);
     }
 
     /// ⌘S: the node's drafts as one mutation, each bound to the value it was typed over, so one
@@ -4919,13 +5161,21 @@ impl NodePeek {
     /// Where a group's row sits. One the view laid out without its count keeps its place
     /// among those read as they are drawn. Of the others, one known to have none waits under
     /// the empty row, so opening that row moves nothing, unless a write or its outcome is out
-    /// on it; the rest are listed first.
+    /// on it; the rest are listed.
     fn place(&self, index: usize) -> Place {
         let Some(group) = self.groups.get(index) else {
             return Place::Folded;
         };
         let working = self.edge_writes.contains(&index) || self.group_notices.contains_key(&index);
         place_of(group, working)
+    }
+
+    /// How many of the groups, from the first, have their place in the list: on a page every
+    /// one, in the inspector those counted so far from the top ([`Ahead`]).
+    fn placed(&self) -> usize {
+        self.ahead
+            .as_ref()
+            .map_or(self.groups.len(), |ahead| ahead.placed)
     }
 
     /// Whether a group known to have none shows on a page: the groups with none are shown, or
@@ -4976,13 +5226,32 @@ impl NodePeek {
                 .is_some_and(|adding| adding.index == index)
     }
 
+    /// How many groups the empty row folds: those known to have none.
+    fn folded_count(&self) -> usize {
+        (0..self.groups.len())
+            .filter(|&index| self.place(index) == Place::Folded)
+            .count()
+    }
+
+    /// The line where the inspector's next group will be listed, while its groups are counted
+    /// ([`Ahead`]): a row's height, so the empty row that takes its place, or the next group's
+    /// row, sits where it stood.
+    fn render_counting_row(&self) -> AnyElement {
+        div()
+            .debug_selector(|| "peek-counting".into())
+            .h(px(studio_ui::ds::size::SIDEBAR_ROW))
+            .flex()
+            .items_center()
+            .child(studio_ui::ds::text::meta(COUNTING))
+            .into_any_element()
+    }
+
     /// The row the groups with no neighbours fold into, with how many; a click shows them.
     fn render_empty_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let folded = (0..self.groups.len())
-            .filter(|&index| self.place(index) == Place::Folded)
-            .count();
+        let folded = self.folded_count();
         let open = self.show_empty;
         studio_ui::ds::fold_row("peek-empty-groups", "Empty", open, cx)
+            .debug_selector(|| "peek-empty".into())
             .tip(studio_ui::ds::tooltip(if open {
                 "Hide the relationships with none"
             } else {
@@ -5010,12 +5279,7 @@ impl NodePeek {
             gq_language::traversal_name(&group.group.edge),
             group.group.other_type
         );
-        // Until its count is read a group says nothing about what it holds.
-        let count = match &group.count {
-            Loadable::Loaded(n) => studio_ui::group_count(*n),
-            Loadable::Failed(_) => "?".into(),
-            Loadable::NotLoaded | Loadable::Loading => "…".into(),
-        };
+        let count = count_text(&group.count);
         let failed = match &group.count {
             Loadable::Failed(error) => Some(error.clone()),
             _ => None,
@@ -5030,6 +5294,7 @@ impl NodePeek {
             studio_ui::ds::fold_row(("peek-group", index), title, group.expanded, cx)
         };
         let header = header
+            .debug_selector(move || format!("peek-group-{index}"))
             .group(header_group)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(index, cx)))
             .when_some(failed, |d, error| d.tip(studio_ui::ds::tooltip(error)))
@@ -5416,6 +5681,16 @@ fn open_node(type_name: &str, id: &str, at_commit: Option<String>) -> OpenNodePa
     OpenNodePage::new(type_name.to_owned(), id.to_owned(), at_commit, true)
 }
 
+/// What a group's row ends with: its count, "?" for one that failed, and "…" until it is read,
+/// since until then a group says nothing about what it holds.
+fn count_text(count: &Loadable<i64>) -> String {
+    match count {
+        Loadable::Loaded(n) => studio_ui::group_count(*n),
+        Loadable::Failed(_) => "?".into(),
+        Loadable::NotLoaded | Loadable::Loading => "…".into(),
+    }
+}
+
 /// Where a relationship group's row sits (`NodePeek::place`); `active` when the person is
 /// working in it. A group read again after a write is listed until its count says it has none,
 /// and one whose count failed is listed with why.
@@ -5636,6 +5911,10 @@ impl Focusable for NodePeek {
 
 impl Render for NodePeek {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         if std::mem::take(&mut self.node_owed) {
             if std::mem::take(&mut self.node_waits) {
                 self._node_wait = Some(cx.spawn(async move |this, cx| {
@@ -5658,9 +5937,11 @@ impl NodePeek {
         matches!(self.subject, PeekSubject::Node { .. }) && self.values.loaded().is_some()
     }
 
-    /// What the view's list holds now, in order: the head; the groups listed; those laid out
-    /// without their count, each in its place; then the empty row, with the groups under it
-    /// that show.
+    /// What the view's list holds now, in order. A page: the head; the groups listed; those
+    /// laid out without their count, each in its place; then the groups with none that show.
+    /// The inspector: the head; the groups given their place so far ([`Ahead`]) that have a
+    /// row, in schema order; then the line where the next will show, while its groups are
+    /// counted, or else the empty row, with the groups under it that show.
     fn list_items(&self) -> Vec<Item> {
         let mut items = vec![Item::Head];
         if !self.shows_relationships() {
@@ -5670,12 +5951,16 @@ impl NodePeek {
             items.push(Item::Note("This type takes part in no relationships."));
             return items;
         }
+        let placed = self.placed();
         let (mut listed, mut as_drawn, mut folded) = (Vec::new(), Vec::new(), Vec::new());
-        for index in 0..self.groups.len() {
+        for index in 0..placed {
             match self.place(index) {
+                // The inspector's rows are in one order, the schema's: one that took its row
+                // uncounted stays between the ones listed around it.
+                Place::Listed | Place::AsDrawn if !self.page => listed.push(Item::Group(index)),
                 Place::Listed => listed.push(Item::Group(index)),
                 // A page hides a group once it is counted empty, as a tree does.
-                Place::AsDrawn if self.page && !self.shows_empty_group(index) => {}
+                Place::AsDrawn if !self.shows_empty_group(index) => {}
                 Place::AsDrawn => as_drawn.push(Item::Group(index)),
                 Place::Folded => folded.push(index),
             }
@@ -5687,6 +5972,11 @@ impl NodePeek {
         }
         items.extend(listed);
         items.extend(as_drawn);
+        if placed < self.groups.len() {
+            // The next group counted is listed here; the empty row waits for the last.
+            items.push(Item::Counting);
+            return items;
+        }
         if !folded.is_empty() {
             // A page has no Empty row: its toolbar's eye shows or hides the groups.
             if !self.page {
@@ -5817,6 +6107,10 @@ impl NodePeek {
             Some(Item::Group(index)) if index < self.groups.len() => {
                 self.drawn(index, window, cx);
                 self.render_group(index, cx).into_any_element()
+            }
+            Some(Item::Counting) => {
+                self.count_ahead(window, cx);
+                self.render_counting_row()
             }
             Some(Item::Empty) => self.render_empty_row(cx),
             _ => div().into_any_element(),
@@ -6080,6 +6374,28 @@ impl NodePeek {
         self.blobs_at.commit(self.snapshot.as_deref())
     }
 
+    /// The relationship rows the frame last drawn laid out, top to bottom, as they read: each
+    /// group's key and what its row ends with, the line that stands for the groups being
+    /// counted, and the empty row with its number.
+    pub(crate) fn relationship_rows(&self) -> Vec<String> {
+        self.list_items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Group(index) => {
+                    let group = self.groups.get(*index)?;
+                    let key = builder::relationship_key(&group.group);
+                    Some(format!("{key} {}", count_text(&group.count)))
+                }
+                Item::Counting => Some(COUNTING.to_owned()),
+                Item::Empty => Some(format!(
+                    "Empty {}",
+                    studio_ui::group_count(self.folded_count() as i64)
+                )),
+                Item::Head | Item::Note(_) => None,
+            })
+            .collect()
+    }
+
     /// Each group the view shows ([`GroupShown`]).
     pub(crate) fn groups_shown(&self) -> Vec<GroupShown> {
         self.groups
@@ -6108,6 +6424,7 @@ mod tests {
 
     use crate::test_support::{
         PEOPLE, changed, session, session_answering, session_followed, session_routing,
+        session_served,
     };
 
     fn page(
@@ -6898,7 +7215,9 @@ mod tests {
 
     /// A small group counted while the person scrolls shows its count and stays closed, so
     /// the rows under it do not move while the list does; one counted before any scroll, or
-    /// once the list has been still for [`SCROLL_SETTLE`], opens by itself.
+    /// once the list has been still for [`SCROLL_SETTLE`], opens by itself. On a page, which
+    /// counts a group as its row is drawn: the inspector counts a group before it gives it a
+    /// row, so none of its groups is counted in view.
     #[gpui::test]
     async fn a_group_counted_while_scrolling_stays_closed(cx: &mut TestAppContext) {
         let mut schema = PEOPLE.to_owned();
@@ -6911,7 +7230,7 @@ mod tests {
                 Some("studio_node") => {
                     json!([{ "n": { "@id": "p1", "slug": "p1", "name": "Ada" } }])
                 }
-                // Every group has one neighbour: small enough to open by itself.
+                // Every group has one neighbour, and a page opens every group that has any.
                 Some("studio_neighbours") => json!([{ "id": "p2", "edge_id": "e1" }]),
                 _ => json!([]),
             },
@@ -6922,29 +7241,27 @@ mod tests {
             editor::init(cx);
         });
         let window = cx.open_window(gpui::size(px(480.), px(360.)), move |_, cx| {
-            let subject = PeekSubject::Node {
-                type_name: "Person".into(),
-                id: "p1".into(),
-            };
-            NodePeek::new(session, subject, None, None, HashMap::new(), false, cx)
+            NodePeek::page(session, "Person".into(), "p1".into(), None, cx)
         });
         let view = window.root(cx).unwrap();
         let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
         cx.run_until_parked();
 
+        // The groups counted, each with whether it is open, by its place among the groups.
         let states = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, _| {
                 view.groups
                     .iter()
-                    .filter(|group| matches!(group.count, Loadable::Loaded(1)))
-                    .map(|group| group.expanded)
-                    .collect::<Vec<bool>>()
+                    .enumerate()
+                    .filter(|(_, group)| matches!(group.count, Loadable::Loaded(1)))
+                    .map(|(index, group)| (index, group.expanded))
+                    .collect::<HashMap<usize, bool>>()
             })
         };
         let before = states(cx);
         assert!(!before.is_empty(), "the groups in view are counted");
         assert!(
-            before.iter().all(|&open| open),
+            before.values().all(|&open| open),
             "counted before any scroll, each opens"
         );
 
@@ -6962,7 +7279,9 @@ mod tests {
             "more groups counted: {during:?}"
         );
         assert!(
-            during[before.len()..].iter().all(|&open| !open),
+            during
+                .iter()
+                .all(|(index, &open)| open == before.contains_key(index)),
             "counted mid-scroll, each stays closed: {during:?}"
         );
 
@@ -6974,7 +7293,7 @@ mod tests {
                 .iter()
                 .position(|group| matches!(group.count, Loadable::NotLoaded))
                 .expect("a group left to count");
-            view.load_group(index, false, cx);
+            view.load_group(index, cx);
             index
         });
         cx.run_until_parked();
@@ -6984,9 +7303,843 @@ mod tests {
         });
     }
 
+    /// A Person with `groups` relationship groups, `Rel00` on in that order, each to a Topic.
+    fn related(groups: usize) -> String {
+        let mut schema = format!("{PEOPLE}node Topic {{\n  slug: String @key\n}}\n");
+        for n in 0..groups {
+            schema.push_str(&format!("edge Rel{n:02}: Person -> Topic\n"));
+        }
+        schema
+    }
+
+    /// Whether `request` reads a group's first neighbours, and of which `RelNN`.
+    fn rel_read(request: &Value) -> Option<usize> {
+        if request["name"] != "studio_neighbours" {
+            return None;
+        }
+        let query = request["query"].as_str()?;
+        let at = query.find("$e:rel")? + "$e:rel".len();
+        query.get(at..at + 2)?.parse().ok()
+    }
+
+    /// `n` neighbours, as a read of a group's first edges answers.
+    fn topics(n: usize) -> Value {
+        Value::from(
+            (0..n)
+                .map(|i| json!({ "id": format!("t{i}"), "edge_id": format!("e{i}") }))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The theme and the editor a view needs, and the session's schema read.
+    fn ready(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// The inspector's view of person `id` as a table makes it for a row: the row's values at
+    /// `c1`, and what the table counted of its relationships (`known`).
+    fn inspector_of(
+        id: &str,
+        session: &Entity<GraphSession>,
+        known: HashMap<String, KnownRelation>,
+        debounce: bool,
+        cx: &mut Context<NodePeek>,
+    ) -> NodePeek {
+        let values: Map<String, Value> =
+            serde_json::from_value(json!({ "@id": id, "slug": id, "name": "Ada" })).unwrap();
+        let subject = PeekSubject::Node {
+            type_name: "Person".into(),
+            id: id.into(),
+        };
+        let at = Some("c1".into());
+        NodePeek::new(
+            session.clone(),
+            subject,
+            Some(values),
+            at,
+            known,
+            debounce,
+            cx,
+        )
+    }
+
+    /// [`inspector_of`] `p1`, drawn in a window of its own, `height` tall. Call [`ready`] first.
+    fn inspector<'a>(
+        session: &Entity<GraphSession>,
+        known: HashMap<String, KnownRelation>,
+        debounce: bool,
+        height: f32,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<NodePeek>, &'a mut VisualTestContext) {
+        let session = session.clone();
+        let window = cx.open_window(gpui::size(px(480.), px(height)), move |_, cx| {
+            inspector_of("p1", &session, known, debounce, cx)
+        });
+        let view = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// Draws the inspector's view cached, as its dock's host does: a frame replays it unless
+    /// the view itself was notified, so its draws are the ones it asked for.
+    struct Host(Entity<NodePeek>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let fill = gpui::StyleRefinement::default().size_full();
+            div()
+                .size_full()
+                .child(gpui::AnyView::from(self.0.clone()).cached(fill))
+        }
+    }
+
+    /// [`inspector_of`] `p1`, drawn cached in a window ([`Host`]). Call [`ready`] first.
+    fn hosted_inspector<'a>(
+        session: &Entity<GraphSession>,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<NodePeek>, &'a mut VisualTestContext) {
+        let session = session.clone();
+        let window = cx.open_window(gpui::size(px(480.), px(720.)), move |_, cx| {
+            // Made with its host, not on its first draw (`docs/drawing.md`).
+            Host(cx.new(|cx| inspector_of("p1", &session, HashMap::new(), false, cx)))
+        });
+        let view = window
+            .root(cx)
+            .unwrap()
+            .read_with(cx, |host, _| host.0.clone());
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// The relationship rows the inspector drew, as they read.
+    fn rows(view: &Entity<NodePeek>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |view, _| view.relationship_rows())
+    }
+
+    /// Notes where the row of each of the first `groups` groups is drawn, by its top, and
+    /// fails when one drawn before is drawn somewhere else.
+    fn rows_stay(
+        seen: &mut HashMap<usize, gpui::Pixels>,
+        groups: usize,
+        cx: &mut VisualTestContext,
+    ) {
+        for index in 0..groups {
+            let selector: &'static str = Box::leak(format!("peek-group-{index}").into_boxed_str());
+            if let Some(bounds) = cx.debug_bounds(selector) {
+                let first = *seen.entry(index).or_insert(bounds.top());
+                assert_eq!(bounds.top(), first, "the row of group {index} moved");
+            }
+        }
+    }
+
+    /// The inspector lists the relationships a node has and folds the ones it has none of
+    /// (spec 014, 2026-12-13): of a type's fifteen groups, three with neighbours, it shows those
+    /// three in schema order, each open, then "Empty 12", and no row ends in 0. Before, each of
+    /// the fifteen had a row, twelve of them ending in "0". The empty row opens to list the
+    /// twelve under it, and the rows above stay where they are.
+    #[gpui::test]
+    async fn the_inspector_lists_what_a_node_has_and_folds_the_rest(cx: &mut TestAppContext) {
+        let (session, _) = session_routing(
+            &related(15),
+            |request| match rel_read(request) {
+                Some(3 | 7 | 11) => topics(2),
+                _ => json!([]),
+            },
+            cx,
+        );
+        ready(cx);
+        let (view, cx) = inspector(&session, HashMap::new(), false, 720., cx);
+        let shown = rows(&view, cx);
+        assert_eq!(
+            shown,
+            ["out:Rel03 2", "out:Rel07 2", "out:Rel11 2", "Empty 12"]
+        );
+        assert!(
+            !shown.iter().any(|row| row.ends_with(" 0")),
+            "no row ends in 0: {shown:?}"
+        );
+        view.read_with(cx, |view, _| {
+            for index in [3, 7, 11] {
+                assert!(view.groups[index].expanded, "a small group shows open");
+                assert_eq!(view.place(index), Place::Listed);
+            }
+            assert_eq!(view.place(0), Place::Folded, "one with none is folded");
+        });
+        let mut seen = HashMap::new();
+        rows_stay(&mut seen, 15, cx);
+        assert_eq!(seen.len(), 3, "the three listed are drawn: {seen:?}");
+
+        view.update(cx, |view, cx| view.toggle_empty(cx));
+        cx.run_until_parked();
+        let shown = rows(&view, cx);
+        assert_eq!(shown.len(), 16, "{shown:?}");
+        assert_eq!(shown[3], "Empty 12");
+        assert!(
+            shown[4..].iter().all(|row| row.ends_with(" 0")),
+            "the twelve with none, under the empty row: {shown:?}"
+        );
+        rows_stay(&mut seen, 15, cx);
+        assert!(seen.len() > 3, "some of the twelve are drawn: {seen:?}");
+    }
+
+    /// Counts land in any order, and a group takes its place only once it and every group
+    /// before it are counted. While the first group's count is out nothing after it shows,
+    /// though counted; as the others land, the groups counted down to the next one out take
+    /// their places, and every row keeps the position it first had (constitution V).
+    #[gpui::test]
+    async fn counts_landing_out_of_order_show_no_row_early_and_move_none(cx: &mut TestAppContext) {
+        let (session, _, served) = session_served(
+            &related(8),
+            |request| match rel_read(request) {
+                Some(0 | 5 | 6) => topics(1),
+                Some(2) => topics(2),
+                Some(7) => topics(3),
+                _ => json!([]),
+            },
+            cx,
+        );
+        let hold = |rel: usize| served.hold(move |read| rel_read(read) == Some(rel));
+        let (first, fifth, seventh) = (hold(0), hold(4), hold(6));
+        ready(cx);
+        let (view, cx) = inspector(&session, HashMap::new(), false, 720., cx);
+        let mut seen = HashMap::new();
+
+        // Five counts are in, the first group's is out: nothing shows.
+        assert_eq!(rows(&view, cx), [COUNTING]);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.groups[2].count, Loadable::Loaded(2), "counted");
+            assert!(view.groups[2].expanded, "and open for when it shows");
+        });
+        // A later group's count lands before the first's: still nothing.
+        seventh.send(()).ok();
+        cx.run_until_parked();
+        assert_eq!(rows(&view, cx), [COUNTING]);
+        rows_stay(&mut seen, 8, cx);
+        assert!(seen.is_empty(), "no group has a row: {seen:?}");
+
+        // The first lands: the groups down to the next one out take their places.
+        first.send(()).ok();
+        cx.run_until_parked();
+        assert_eq!(rows(&view, cx), ["out:Rel00 1", "out:Rel02 2", COUNTING]);
+        rows_stay(&mut seen, 8, cx);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+
+        // The last one out lands, with none: the rest follow, and the rows shown stay.
+        fifth.send(()).ok();
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&view, cx),
+            [
+                "out:Rel00 1",
+                "out:Rel02 2",
+                "out:Rel05 1",
+                "out:Rel06 1",
+                "out:Rel07 3",
+                "Empty 3"
+            ]
+        );
+        rows_stay(&mut seen, 8, cx);
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        let tops = [0, 2, 5, 6, 7].map(|index| seen[&index]);
+        assert!(tops.is_sorted(), "in schema order from the top: {tops:?}");
+    }
+
+    /// A small group counted ahead opens as it appears though the list is moving: it takes its
+    /// row under the ones shown, already open, so it pushes none down. A page's group, read
+    /// when its row is drawn, stays closed while the list moves
+    /// (`a_group_counted_while_scrolling_stays_closed`).
+    #[gpui::test]
+    async fn a_group_counted_ahead_opens_though_the_list_moves(cx: &mut TestAppContext) {
+        let (session, _, served) = session_served(
+            &related(4),
+            |request| match rel_read(request) {
+                Some(1) => topics(2),
+                _ => json!([]),
+            },
+            cx,
+        );
+        let holds: Vec<_> = (0..4)
+            .map(|rel| served.hold(move |read| rel_read(read) == Some(rel)))
+            .collect();
+        ready(cx);
+        // Shorter than the node's values, so the list scrolls.
+        let (view, cx) = inspector(&session, HashMap::new(), false, 120., cx);
+        assert_eq!(rows(&view, cx), [COUNTING]);
+        view.update(cx, |view, cx| {
+            view.list.scroll_by(px(24.));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.scrolled_at.is_some(), "the list moved");
+            assert!(!view.opens_now(2, cx), "a page's row would stay closed");
+        });
+        drop(holds);
+        cx.run_until_parked();
+        assert_eq!(rows(&view, cx), ["out:Rel01 2", "Empty 3"]);
+        view.read_with(cx, |view, _| {
+            assert!(view.groups[1].expanded, "open as it appears");
+        });
+    }
+
+    /// A read still out [`AHEAD_DEADLINE`] after it was sent holds the groups after it back no
+    /// longer: its group alone takes a row ending in "…", closed, and keeps it; the rest take
+    /// their places. When its count lands the row shows it and stays closed, however small the
+    /// group, so no row under it moves.
+    #[gpui::test]
+    async fn a_read_out_at_its_deadline_takes_a_closed_row_and_the_rest_go_on(
+        cx: &mut TestAppContext,
+    ) {
+        let (session, _, served) = session_served(
+            &related(5),
+            |request| match rel_read(request) {
+                Some(0) => topics(1),
+                Some(1 | 3) => topics(2),
+                _ => json!([]),
+            },
+            cx,
+        );
+        let slow = served.hold(|read| rel_read(read) == Some(1));
+        ready(cx);
+        let (view, cx) = inspector(&session, HashMap::new(), false, 720., cx);
+        let mut seen = HashMap::new();
+        assert_eq!(rows(&view, cx), ["out:Rel00 1", COUNTING]);
+        rows_stay(&mut seen, 5, cx);
+
+        // A millisecond short of three seconds the groups after it still wait.
+        cx.executor().advance_clock(Duration::from_millis(2_999));
+        cx.run_until_parked();
+        assert_eq!(rows(&view, cx), ["out:Rel00 1", COUNTING]);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&view, cx),
+            ["out:Rel00 1", "out:Rel01 …", "out:Rel03 2", "Empty 2"],
+            "it alone takes a row uncounted"
+        );
+        rows_stay(&mut seen, 5, cx);
+        assert_eq!(seen.len(), 3, "{seen:?}");
+
+        // Counted at last, with two: it keeps the row it took, and stays closed.
+        slow.send(()).ok();
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&view, cx),
+            ["out:Rel00 1", "out:Rel01 2", "out:Rel03 2", "Empty 2"]
+        );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.place(1), Place::AsDrawn, "it keeps its row");
+            assert!(!view.groups[1].expanded, "closed, though small");
+            assert_eq!(view.groups[1].neighbours.loaded().map(Vec::len), Some(2));
+            assert!(view.groups[3].expanded, "one counted in time shows open");
+        });
+        rows_stay(&mut seen, 5, cx);
+    }
+
+    /// A server that takes `wait` to answer every read: the inspector's rows show from the top
+    /// as each eight land, under the ones shown, and at no frame does a group's row end in "…"
+    /// or in 0, or move. Thirty groups are four rounds, longer in all than one read's deadline.
+    fn rows_show_top_down_from_a_server_taking(wait: Duration, cx: &mut TestAppContext) {
+        let (session, _, served) = session_served(
+            &related(30),
+            |request| match rel_read(request) {
+                Some(rel) if rel % 8 == 3 => topics(2),
+                _ => json!([]),
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        served.answer_after(cx.executor(), wait);
+        let (view, cx) = inspector(&session, HashMap::new(), false, 720., cx);
+        let (mut seen, mut shown, mut grew) = (HashMap::new(), Vec::<String>::new(), 0);
+        let mut frames = 0;
+        loop {
+            let now = rows(&view, cx);
+            let groups: Vec<String> = now
+                .iter()
+                .filter(|row| row.starts_with("out:"))
+                .cloned()
+                .collect();
+            assert!(
+                !groups
+                    .iter()
+                    .any(|row| row.ends_with(" …") || row.ends_with(" 0")),
+                "a row not counted, or with none: {now:?}"
+            );
+            assert!(
+                groups.starts_with(&shown),
+                "a row shows only under the ones shown: {shown:?} then {groups:?}"
+            );
+            grew += (groups.len() > shown.len()) as usize;
+            shown = groups;
+            rows_stay(&mut seen, 30, cx);
+            if now.last().is_some_and(|row| row.starts_with("Empty")) {
+                assert_eq!(now.last().map(String::as_str), Some("Empty 26"));
+                break;
+            }
+            assert_eq!(now.last().map(String::as_str), Some(COUNTING));
+            frames += 1;
+            assert!(frames < 400, "the counts land: {now:?}");
+            cx.executor().advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            shown,
+            ["out:Rel03 2", "out:Rel11 2", "out:Rel19 2", "out:Rel27 2"]
+        );
+        assert_eq!(grew, 4, "one with each eight that landed, top down");
+    }
+
+    /// Against a server that takes 700 ms, then one that takes 1,100 ms, for every request
+    /// ([`rows_show_top_down_from_a_server_taking`]).
+    #[gpui::test]
+    async fn a_slow_server_shows_rows_top_down_and_none_uncounted(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        rows_show_top_down_from_a_server_taking(Duration::from_millis(700), cx);
+        rows_show_top_down_from_a_server_taking(Duration::from_millis(1100), cx);
+    }
+
+    /// A small group the table counted without listing its neighbours has them read ahead
+    /// with the counts, and takes its row only once they are in, already open: its rows never
+    /// land over rows shown under it. When that read is out past its deadline the group takes
+    /// its row closed, with the table's count, and stays closed when they land.
+    #[gpui::test]
+    async fn a_group_the_table_counted_shows_open_once_its_neighbours_are_in(
+        cx: &mut TestAppContext,
+    ) {
+        let answer = |request: &Value| match rel_read(request) {
+            Some(0) => topics(2),
+            Some(2) => topics(1),
+            _ => json!([]),
+        };
+        let (session, _, served) = session_served(&related(4), answer, cx);
+        ready(cx);
+        let schema = session.read_with(cx, |session, _| session.schema_model().unwrap());
+        let key = builder::relationship_key(&schema.relationships_of("Person")[0]);
+        // As a table at its branch's head gives it: the count, and no neighbour.
+        let counted = || {
+            let relation = KnownRelation {
+                count: 2,
+                first: None,
+            };
+            HashMap::from([(key.clone(), relation)])
+        };
+        let slow = served.hold(|read| rel_read(read) == Some(0));
+        let (view, cx) = inspector(&session, counted(), false, 720., cx);
+        let mut seen = HashMap::new();
+        assert_eq!(
+            rows(&view, cx),
+            [COUNTING],
+            "counted by the table, it waits for its neighbours, and the rest for it"
+        );
+        slow.send(()).ok();
+        cx.run_until_parked();
+        assert_eq!(rows(&view, cx), ["out:Rel00 2", "out:Rel02 1", "Empty 2"]);
+        view.read_with(cx, |view, _| {
+            assert!(view.groups[0].expanded, "it shows open");
+            assert_eq!(view.groups[0].neighbours.loaded().map(Vec::len), Some(2));
+        });
+        rows_stay(&mut seen, 4, cx);
+        assert_eq!(
+            served.sent("studio_neighbours").len(),
+            4,
+            "one read a group"
+        );
+
+        // The same, its neighbours' read out past its deadline.
+        let (session, _, served) = session_served(&related(4), answer, cx);
+        cx.run_until_parked();
+        let slow = served.hold(|read| rel_read(read) == Some(0));
+        let (view, cx) = inspector(&session, counted(), false, 720., cx);
+        let mut seen = HashMap::new();
+        assert_eq!(rows(&view, cx), [COUNTING]);
+        cx.executor().advance_clock(AHEAD_DEADLINE);
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&view, cx),
+            ["out:Rel00 2", "out:Rel02 1", "Empty 2"],
+            "with the table's count"
+        );
+        view.read_with(cx, |view, _| {
+            assert!(!view.groups[0].expanded, "closed");
+        });
+        rows_stay(&mut seen, 4, cx);
+        slow.send(()).ok();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.groups[0].expanded, "and closed when they land");
+            assert_eq!(view.groups[0].neighbours.loaded().map(Vec::len), Some(2));
+        });
+        rows_stay(&mut seen, 4, cx);
+    }
+
+    /// Every group the table did not count is counted ahead, whatever their number, no more of
+    /// them out at once than the connection sends (`graph_client::READ_CONCURRENCY`): of
+    /// sixty, sixty reads with no scroll, in schema order, eight out at a time, each one that
+    /// lands starting the next, each once. No row ends in 0 at any step, and "Empty" is last.
+    /// Before the limit they would all be asked at once, and only queue in the client.
+    #[gpui::test]
+    async fn every_group_is_counted_ahead_eight_at_a_time(cx: &mut TestAppContext) {
+        let (session, _, served) = session_served(
+            &related(60),
+            |request| match rel_read(request) {
+                Some(rel) if rel % 10 == 4 => topics(1),
+                _ => json!([]),
+            },
+            cx,
+        );
+        let mut holds: Vec<_> = (0..60)
+            .map(|rel| served.hold(move |read| rel_read(read) == Some(rel)))
+            .collect();
+        ready(cx);
+        // Shorter than its relationships: nothing below is read by being drawn.
+        let (view, cx) = inspector(&session, HashMap::new(), false, 360., cx);
+        let limit = graph_client::READ_CONCURRENCY;
+        assert_eq!(limit, 8);
+        let out = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.groups.iter().filter(|group| read_out(group)).count()
+            })
+        };
+        let sent = || {
+            let sent = served.sent("studio_neighbours");
+            let mut sent: Vec<usize> = sent.iter().filter_map(rel_read).collect();
+            sent.sort();
+            sent
+        };
+        assert_eq!(out(cx), limit, "as many out as the connection sends");
+        assert_eq!(sent(), (0..limit).collect::<Vec<_>>(), "the first ones");
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.reads_in_flight, limit, "none queued behind them");
+        });
+
+        for (landed, hold) in holds.drain(..).enumerate() {
+            hold.send(()).ok();
+            cx.run_until_parked();
+            let left = 60 - landed - 1;
+            assert_eq!(out(cx), left.min(limit), "after {landed} landed");
+            let asked = (landed + 1 + limit).min(60);
+            assert_eq!(
+                sent(),
+                (0..asked).collect::<Vec<_>>(),
+                "each starts the next"
+            );
+            let shown = rows(&view, cx);
+            assert!(
+                !shown
+                    .iter()
+                    .any(|row| row.ends_with(" 0") || row.ends_with(" …")),
+                "no row with none, or uncounted: {shown:?}"
+            );
+        }
+        assert_eq!(
+            rows(&view, cx),
+            [
+                "out:Rel04 1",
+                "out:Rel14 1",
+                "out:Rel24 1",
+                "out:Rel34 1",
+                "out:Rel44 1",
+                "out:Rel54 1",
+                "Empty 54"
+            ]
+        );
+        assert_eq!(sent().len(), 60, "sixty reads, each group once");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.list.logical_scroll_top().item_ix, 0, "with no scroll");
+        });
+    }
+
+    /// The inspector moves to another node: of the node it leaves, the reads out are dropped
+    /// and the ones not sent yet are not sent. What it reads is bounded by how long the person
+    /// stays on a node.
+    #[gpui::test]
+    async fn leaving_a_node_sends_no_more_of_its_reads(cx: &mut TestAppContext) {
+        let (session, _, served) = session_served(&related(30), |_| json!([]), cx);
+        let of = |read: &Value, id: &str| rel_read(read).is_some() && read["params"]["id"] == id;
+        // Every read of the first node's groups waits at the server.
+        let holds: Vec<_> = (0..30)
+            .map(|_| served.hold(move |read| of(read, "p1")))
+            .collect();
+        ready(cx);
+        let first = session.clone();
+        let window = cx.open_window(gpui::size(px(480.), px(720.)), move |_, cx| {
+            inspector_of("p1", &first, HashMap::new(), false, cx)
+        });
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        let sent = |id: &str| {
+            let sent = served.sent("studio_neighbours");
+            sent.iter().filter(|read| of(read, id)).count()
+        };
+        assert_eq!(sent("p1"), 8, "the first eight are out");
+        session.read_with(cx, |session, _| assert_eq!(session.reads_in_flight, 8));
+
+        // The cursor moves on: the inspector shows the next row's view, and the first's goes.
+        let next = session.clone();
+        window
+            .update(cx, |_, window, cx| {
+                window.replace_root(cx, |_, cx| {
+                    inspector_of("p2", &next, HashMap::new(), false, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        drop(holds);
+        cx.run_until_parked();
+        cx.executor().advance_clock(AHEAD_DEADLINE * 2);
+        cx.run_until_parked();
+        assert_eq!(sent("p1"), 8, "no further request for the node left");
+        assert_eq!(sent("p2"), 30, "the node shown is counted");
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.reads_in_flight, 0);
+            let dropped = |answered| {
+                matches!(
+                    answered,
+                    Answered::Sent(_, graph_store::ledger::Status::Dropped)
+                )
+            };
+            let ledger = session.ledger();
+            assert_eq!(
+                ledger.count("studio_neighbours", dropped),
+                8,
+                "the eight that were out, dropped: {}",
+                ledger.table()
+            );
+        });
+    }
+
+    /// A hidden inspector reads nothing: the groups are counted once the list lays the section
+    /// out, not when the node is given or read. Shown, it counts them.
+    #[gpui::test]
+    async fn a_hidden_inspector_counts_no_group(cx: &mut TestAppContext) {
+        let (session, asked) = session_routing(&related(15), |_| json!([]), cx);
+        ready(cx);
+        let groups = |asked: &std::sync::Mutex<Vec<String>>| {
+            let asked = asked.lock().unwrap();
+            asked
+                .iter()
+                .filter(|name| *name == "studio_neighbours")
+                .count()
+        };
+        let hidden = cx.new(|cx| inspector_of("p1", &session, HashMap::new(), false, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(AHEAD_DEADLINE * 2);
+        cx.run_until_parked();
+        assert_eq!(groups(&asked), 0, "not drawn, it reads no group");
+        hidden.read_with(cx, |hidden, _| {
+            assert_eq!(hidden.groups.len(), 15, "laid out");
+            let counted = |group: &Group| !matches!(group.count, Loadable::NotLoaded);
+            assert!(!hidden.groups.iter().any(counted), "none counted");
+            assert_eq!(hidden.placed(), 0, "and none placed");
+        });
+
+        let (shown, cx) = inspector(&session, HashMap::new(), false, 720., cx);
+        assert_eq!(groups(&asked), 15, "drawn, it counts them");
+        assert_eq!(rows(&shown, cx), ["Empty 15"]);
+    }
+
+    /// The inspector follows the table's cursor, and waits a moment before it counts
+    /// ([`COUNT_DELAY`]): a row the cursor passes within it has none of its groups read, and
+    /// the row the cursor rests on has them read once the wait is over.
+    #[gpui::test]
+    async fn a_row_the_cursor_passes_has_no_group_counted(cx: &mut TestAppContext) {
+        let read = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = read.clone();
+        let (session, _) = session_routing(
+            &related(15),
+            move |request| {
+                if rel_read(request).is_some() {
+                    let of = request["params"]["id"].as_str().unwrap_or_default();
+                    seen.lock().unwrap().push(of.to_owned());
+                }
+                json!([])
+            },
+            cx,
+        );
+        ready(cx);
+        let first = session.clone();
+        let window = cx.open_window(gpui::size(px(480.), px(720.)), move |_, cx| {
+            inspector_of("p1", &first, HashMap::new(), true, cx)
+        });
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        cx.executor().advance_clock(COUNT_DELAY / 2);
+        cx.run_until_parked();
+
+        // The cursor moves on: the inspector shows the next row's view, and the first's goes.
+        window
+            .update(cx, |_, window, cx| {
+                window.replace_root(cx, |_, cx| {
+                    inspector_of("p2", &session, HashMap::new(), true, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(COUNT_DELAY / 2);
+        cx.run_until_parked();
+        assert_eq!(
+            *read.lock().unwrap(),
+            Vec::<String>::new(),
+            "the wait of the row passed is over, and none of its groups was read"
+        );
+
+        cx.executor().advance_clock(COUNT_DELAY);
+        cx.run_until_parked();
+        let read = read.lock().unwrap().clone();
+        assert_eq!(read.len(), 15, "the row the cursor rests on: {read:?}");
+        assert!(read.iter().all(|of| of == "p2"), "and only it: {read:?}");
+    }
+
+    /// What the table counted takes part in the same order, counted already: a group it
+    /// counted at the head of the order is listed before any read, one it counted empty is
+    /// folded, and none of them is read. Only the groups the table did not count are.
+    #[gpui::test]
+    async fn what_the_table_counted_is_placed_and_not_read_again(cx: &mut TestAppContext) {
+        let read = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let seen = read.clone();
+        let (session, _) = session_routing(
+            &related(15),
+            move |request| match rel_read(request) {
+                Some(rel) => {
+                    seen.lock().unwrap().push(rel);
+                    topics((rel == 3) as usize)
+                }
+                None => json!([]),
+            },
+            cx,
+        );
+        ready(cx);
+        let schema = session.read_with(cx, |session, _| session.schema_model().unwrap());
+        let key = |rel: usize| builder::relationship_key(&schema.relationships_of("Person")[rel]);
+        // The table lists a row's neighbours without their edges.
+        let with = |n: usize| KnownRelation {
+            count: n as i64,
+            first: Some(
+                (0..n)
+                    .map(|i| Neighbour {
+                        id: format!("t{i}"),
+                        label: None,
+                        edge_id: None,
+                    })
+                    .collect(),
+            ),
+        };
+        let none = || KnownRelation {
+            count: 0,
+            first: None,
+        };
+        let known = HashMap::from([
+            (key(0), with(2)),
+            (key(1), none()),
+            (key(5), none()),
+            (key(9), with(1)),
+        ]);
+        // As the table makes it for the row under its cursor: it waits before it reads.
+        let (view, cx) = inspector(&session, known, true, 720., cx);
+        assert_eq!(
+            rows(&view, cx),
+            ["out:Rel00 2", COUNTING],
+            "what the table counted, down to the first group it did not"
+        );
+        assert_eq!(
+            *read.lock().unwrap(),
+            Vec::<usize>::new(),
+            "before any read"
+        );
+
+        cx.executor().advance_clock(COUNT_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&view, cx),
+            ["out:Rel00 2", "out:Rel03 1", "out:Rel09 1", "Empty 12"],
+            "one order, the schema's, whoever counted"
+        );
+        let mut read = read.lock().unwrap().clone();
+        read.sort();
+        assert_eq!(
+            read,
+            [2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14],
+            "only what the table did not count, each once"
+        );
+    }
+
+    /// Counts landing draw the inspector only when the list changes (`docs/drawing.md`). Of
+    /// fifteen groups landing in order, the twelve with none draw it no times, each of the
+    /// three with neighbours once, as its row appears, and the last once more, as the line
+    /// gives way to the empty row. With the first group's count out, the other fourteen land
+    /// without a draw, and the first then lists every row in one.
+    #[gpui::test]
+    async fn counts_landing_draw_the_inspector_only_as_the_list_changes(cx: &mut TestAppContext) {
+        let answer = |request: &Value| match rel_read(request) {
+            Some(3 | 7 | 11) => topics(2),
+            _ => json!([]),
+        };
+        let (session, _, served) = session_served(&related(15), answer, cx);
+        let hold_all = |served: &crate::test_support::Served| {
+            (0..15)
+                .map(|rel| served.hold(move |read| rel_read(read) == Some(rel)))
+                .collect::<Vec<_>>()
+        };
+        let holds = hold_all(&served);
+        ready(cx);
+        let (view, cx) = hosted_inspector(&session, cx);
+        let renders = |view: &Entity<NodePeek>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.renders)
+        };
+        assert!(renders(&view, cx) > 0, "the inspector is drawn");
+        assert_eq!(rows(&view, cx), [COUNTING]);
+        let mut draws = Vec::new();
+        for hold in holds {
+            let before = renders(&view, cx);
+            hold.send(()).ok();
+            cx.run_until_parked();
+            draws.push(renders(&view, cx) - before);
+        }
+        assert_eq!(
+            draws,
+            [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1],
+            "a draw for each row that appears, and one for the empty row"
+        );
+        assert_eq!(
+            rows(&view, cx),
+            ["out:Rel03 2", "out:Rel07 2", "out:Rel11 2", "Empty 12"]
+        );
+
+        // Out of order: the first group's count lands last.
+        let (session, _, served) = session_served(&related(15), answer, cx);
+        let mut holds = hold_all(&served);
+        cx.run_until_parked();
+        let (view, cx) = hosted_inspector(&session, cx);
+        let first = holds.remove(0);
+        let before = renders(&view, cx);
+        for hold in holds {
+            hold.send(()).ok();
+            cx.run_until_parked();
+        }
+        assert_eq!(renders(&view, cx), before, "nothing to show yet, no draw");
+        assert_eq!(rows(&view, cx), [COUNTING]);
+        first.send(()).ok();
+        cx.run_until_parked();
+        assert_eq!(renders(&view, cx), before + 1, "every row in one draw");
+        assert_eq!(
+            rows(&view, cx),
+            ["out:Rel03 2", "out:Rel07 2", "out:Rel11 2", "Empty 12"]
+        );
+    }
+
     /// A peek of a table's row shows what the table counted without reading it again, and
-    /// opens a small group, reading the neighbours the table did not list once its row is
-    /// drawn; the groups the table did not count are read as drawn.
+    /// opens a small group, reading the neighbours the table did not list before it lists the
+    /// group; the groups the table did not count are counted before they are listed.
     #[gpui::test]
     async fn a_peek_reads_only_what_the_table_did_not(cx: &mut TestAppContext) {
         const KNOWS_AND_LIKES: &str = "node Person {\n  slug: String @key\n  name: String\n}\nedge Knows: Person -> Person\nedge Likes: Person -> Person\n";
@@ -7696,11 +8849,12 @@ mod tests {
         });
     }
 
-    /// A node lists first the relationships it is known to have; the ones known to have none
-    /// fold into one row in the peek, which lists them when opened, and a page hides them
-    /// until its toolbar's eye shows them, as a tree does. One the person is adding to stays
-    /// listed while empty. In the peek, a group laid out before it was counted keeps its place
-    /// whatever its count says, so a count arriving moves no row.
+    /// A node lists the relationships it is known to have; the ones known to have none fold
+    /// into one row in the peek, which lists them when opened, and a page hides them until its
+    /// toolbar's eye shows them, as a tree does. One the person is adding to stays listed while
+    /// empty. A group that took its row before it was counted (in the peek, one whose read was
+    /// still out at its deadline) keeps it whatever its count says, so a count arriving moves
+    /// no row.
     #[gpui::test]
     async fn relationships_with_none_fold_away_until_asked_for(cx: &mut TestAppContext) {
         let (view, cx) = page(session(KNOWS, cx), cx);
@@ -7719,9 +8873,10 @@ mod tests {
             view.page = false;
             assert!(
                 view.list_items().contains(&Item::Group(1)),
-                "the peek keeps it"
+                "in the peek, a group that took its row uncounted keeps it"
             );
-            // As if the table had counted them before the page laid them out.
+            // As if they had been counted before they were laid out: by the table, or by the
+            // peek ahead of listing them.
             for group in &mut view.groups {
                 group.as_drawn = false;
             }
@@ -8748,11 +9903,12 @@ mod tests {
             if held {
                 continue;
             }
-            cx.update(|window, cx| peek.update(cx, |peek, cx| peek.drawn(index, window, cx)));
+            // As when the inspector's list lays its relationships out.
+            cx.update(|window, cx| peek.update(cx, |peek, cx| peek.count_ahead(window, cx)));
             cx.run_until_parked();
             peek.read_with(cx, |peek, _| {
                 let group = &peek.groups[index];
-                let shown = group.neighbours.loaded().expect("read once drawn");
+                let shown = group.neighbours.loaded().expect("read before it is listed");
                 assert_eq!(shown[0].edge_id.as_deref(), Some("e1"), "with its edge");
                 assert!(group.expanded);
             });

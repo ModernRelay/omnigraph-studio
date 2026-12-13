@@ -203,6 +203,8 @@ pub(crate) struct Served {
     holds: Mutex<Vec<Hold>>,
     /// Node types' row counts by name; `/snapshot` answers as before while there are none.
     counts: Mutex<Vec<(String, i64)>>,
+    /// How long every read takes once set, on the clock of the executor given.
+    delay: Mutex<Option<(gpui::BackgroundExecutor, std::time::Duration)>>,
 }
 
 /// The first read `which` matches waits until `until` is sent or dropped.
@@ -223,6 +225,16 @@ impl Served {
             until,
         });
         send
+    }
+
+    /// Has every read take `wait` from here on, on `executor`'s clock, as a server far away
+    /// does: a test moves the clock to let the answers land.
+    pub(crate) fn answer_after(
+        &self,
+        executor: gpui::BackgroundExecutor,
+        wait: std::time::Duration,
+    ) {
+        *self.delay.lock().unwrap() = Some((executor, wait));
     }
 
     /// The reads named `name` sent so far, in order.
@@ -1042,6 +1054,12 @@ fn serve_blobs(
                 // A read held waits for the test, then is answered as the server would answer
                 // it then: a read of the branch at the head it has reached meanwhile.
                 let held = served.as_ref().and_then(|served| served.take(&asked));
+                let delay = served
+                    .as_ref()
+                    .and_then(|served| served.delay.lock().unwrap().clone());
+                if let Some((executor, wait)) = delay {
+                    executor.timer(wait).await;
+                }
                 if let Some(held) = held {
                     held.await.ok();
                     at = at_now(&asked);
