@@ -400,6 +400,8 @@ pub struct Workspace {
     /// The tabs an agent opened through the door (spec 055), which say so in their tooltip
     /// until the person gives one of them a key or a click ([`Workspace::mark_opened_by_agent`]).
     opened_by_agent: HashSet<EntityId>,
+    /// The tabs reopened from a graph's saved state: the person's, though new items.
+    restored_items: HashSet<EntityId>,
     modal: Option<ActiveModal>,
     /// Each dock panel's scrolling host, by the panel view's entity: the host is cached, so a
     /// panel is drawn again only when it notifies.
@@ -752,6 +754,7 @@ impl Workspace {
             drop_target: None,
             press_on_tab: false,
             opened_by_agent: HashSet::new(),
+            restored_items: HashSet::new(),
             modal: None,
             dock_hosts: HashMap::new(),
             inspectors: HashMap::new(),
@@ -1106,6 +1109,12 @@ impl Workspace {
                     open(&item.data, self, window, cx);
                 }
                 let now = self.pane(id).map_or(0, |pane| pane.items.len());
+                if let Some(pane) = self.pane(id) {
+                    let reopened = pane.items[before.min(now)..]
+                        .iter()
+                        .map(|item| item.item_id());
+                    self.restored_items.extend(reopened.collect::<Vec<_>>());
+                }
                 if now > before {
                     pinned += usize::from(index < saved_pane.pinned);
                     // The saved active tab, or the nearest one before it that opened.
@@ -1336,6 +1345,7 @@ impl Workspace {
             .collect();
         self._item_subscriptions
             .retain(|(id, _)| !going.contains(id));
+        self.restored_items.retain(|id| !going.contains(id));
     }
 
     fn show_parked(&mut self, parked: ParkedGraph, window: &mut Window, cx: &mut Context<Self>) {
@@ -1881,6 +1891,22 @@ impl Workspace {
             self._item_subscriptions.retain(|(item, _)| *item != id);
         }
         self.activate_in(pane_id, index, true, window, cx);
+    }
+
+    /// Every tab this window holds, of the shown graph and of each graph open behind it: what
+    /// exists, whichever graph is shown (spec 055, what a call opened).
+    pub fn tab_ids(&self) -> Vec<EntityId> {
+        self.panes
+            .iter()
+            .chain(self.parked.iter().flat_map(|parked| parked.panes.iter()))
+            .flat_map(|pane| pane.items.iter().map(|item| item.item_id()))
+            .collect()
+    }
+
+    /// Whether the tab `id` was reopened from its graph's saved state: the person's tab, though
+    /// it was made after a graph was shown.
+    pub fn was_restored(&self, id: EntityId) -> bool {
+        self.restored_items.contains(&id)
     }
 
     /// Every tab of the shown graph, pane by pane.

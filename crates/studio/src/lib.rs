@@ -2455,6 +2455,106 @@ mod start_tests {
         let _ = people;
     }
 
+    /// A tab the person opened, for the tests of what an agent's call opened.
+    struct PersonsTab(gpui::FocusHandle);
+
+    impl gpui::EventEmitter<studio_workspace::ItemEvent> for PersonsTab {}
+
+    impl gpui::Focusable for PersonsTab {
+        fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
+            self.0.clone()
+        }
+    }
+
+    impl gpui::Render for PersonsTab {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            use gpui::InteractiveElement as _;
+            gpui::div().track_focus(&self.0)
+        }
+    }
+
+    impl studio_workspace::Item for PersonsTab {
+        fn tab_title(&self, _: &App) -> gpui::SharedString {
+            "The person's".into()
+        }
+    }
+
+    /// Shows the list's graph `address` in `handle`'s window, as the person does, and opens a
+    /// tab of theirs in it.
+    fn show_with_a_tab(
+        handle: WindowHandle<Workspace>,
+        address: &Address,
+        cx: &mut TestAppContext,
+    ) -> gpui::EntityId {
+        let key = address.key();
+        handle
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(
+                    Box::new(studio_actions::workspace::OpenListedGraph {
+                        key,
+                        new_window: false,
+                    }),
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let tab = handle
+            .update(cx, |workspace, window, cx| {
+                workspace
+                    .open_item_with(address.graph.clone(), false, window, cx, |_, cx| {
+                        PersonsTab(cx.focus_handle())
+                    })
+                    .expect("opened")
+                    .entity_id()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        tab
+    }
+
+    /// An agent that shows a graph open behind the window's opens no tab: the tabs that come
+    /// into view were the person's all along, and none says it was opened by an agent.
+    #[gpui::test]
+    fn showing_a_graph_open_behind_opens_no_tab(cx: &mut TestAppContext) {
+        let (windows, [notes, people, _], _) = two_windows(cx);
+        let (first, id) = windows[0].clone();
+        // The first window: `notes` with a tab, then `people` with one, then `notes` again.
+        let notes_tab = show_with_a_tab(first, &notes, cx);
+        let people_tab = {
+            // `people` is the second window's: close it there first.
+            windows[1]
+                .0
+                .update(cx, |workspace, window, cx| {
+                    workspace.close_graph(window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            show_with_a_tab(first, &people, cx)
+        };
+        show_with_a_tab(first, &notes, cx);
+        assert_eq!(shown(&windows, cx)[0], "notes");
+
+        let answer = door_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": people.key()}),
+            &id,
+            cx,
+        )
+        .expect("shown");
+        assert_eq!(shown(&windows, cx)[0], "people");
+        let changed = &answer["changed"];
+        assert!(changed.get("tabs_opened").is_none(), "{answer}");
+        assert!(changed.get("tabs_closed").is_none(), "{answer}");
+        first
+            .read_with(cx, |workspace, _| {
+                for tab in [notes_tab, people_tab] {
+                    assert!(!workspace.opened_by_agent(tab), "the person's tab");
+                }
+            })
+            .unwrap();
+    }
+
     /// The list's actions run from a window, as the palette dispatches them: each reads every
     /// window's workspace, the one dispatching included, so none may run inside its update.
     /// Opening a graph no window holds, removing one, and refusing to remove the one shown.

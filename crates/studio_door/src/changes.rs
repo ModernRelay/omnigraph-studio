@@ -1,6 +1,11 @@
 //! What a call changed (spec 055, A call): the tabs opened and closed, the tab in front, and
-//! the saved views created or changed, taken by comparing what Studio describes before the
-//! call and after its effects flush. An action needs no code of its own to say what it did.
+//! the saved views created or changed, taken by comparing Studio before the call and after its
+//! effects flush. An action needs no code of its own to say what it did.
+//!
+//! Tabs are compared by the items each window holds, of the graph it shows and the graphs open
+//! behind it, never by the snapshot, which describes only the graph shown and is capped: a tab
+//! that comes into view when its graph is shown again existed all along. A tab reopened from a
+//! graph's saved state is the person's, and not one the call opened.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,50 +55,50 @@ impl Changed {
     }
 }
 
+/// The tabs Studio holds at one moment, by id, each with whether it was reopened from its
+/// graph's saved state.
+pub type Tabs = Vec<(String, bool)>;
+
+/// Studio at one moment, as a call's answer compares it.
+pub struct Moment<'a> {
+    pub snapshot: &'a WorkspaceSnapshot,
+    pub views: &'a Views,
+    pub tabs: &'a Tabs,
+}
+
 /// What changed between `before` and `after`, for a call that acted in the window `acted`.
-pub fn changed(
-    before: (&WorkspaceSnapshot, &Views),
-    after: (&WorkspaceSnapshot, &Views),
-    acted: &str,
-) -> Changed {
-    let tabs = |snapshot: &WorkspaceSnapshot| -> Vec<String> {
-        snapshot
-            .windows
-            .iter()
-            .flat_map(|window| window.panes.iter())
-            .flat_map(|pane| pane.tabs.iter().map(|tab| tab.id.clone()))
-            .collect()
-    };
-    let (was, now) = (tabs(before.0), tabs(after.0));
-    let was_set: BTreeSet<&String> = was.iter().collect();
-    let now_set: BTreeSet<&String> = now.iter().collect();
+pub fn changed(before: Moment<'_>, after: Moment<'_>, acted: &str) -> Changed {
+    let was: BTreeSet<&String> = before.tabs.iter().map(|(id, _)| id).collect();
+    let now: BTreeSet<&String> = after.tabs.iter().map(|(id, _)| id).collect();
     let mut changed = Changed {
-        tabs_opened: now
+        tabs_opened: after
+            .tabs
             .iter()
-            .filter(|id| !was_set.contains(id))
-            .cloned()
+            .filter(|(id, restored)| !was.contains(id) && !restored)
+            .map(|(id, _)| id.clone())
             .collect(),
-        tabs_closed: was
+        tabs_closed: before
+            .tabs
             .iter()
-            .filter(|id| !now_set.contains(id))
-            .cloned()
+            .filter(|(id, _)| !now.contains(id))
+            .map(|(id, _)| id.clone())
             .collect(),
         focus: None,
         views_created: Vec::new(),
         views_changed: Vec::new(),
         truncated: false,
     };
-    let front_after = front(after.0, acted);
-    if front(before.0, acted) != front_after {
+    let front_after = front(after.snapshot, acted);
+    if front(before.snapshot, acted) != front_after {
         changed.focus = front_after;
     }
-    for ((graph, id), view) in after.1 {
+    for ((graph, id), view) in after.views {
         let key = (graph.clone(), id.clone());
         let named = ViewRef {
             graph: graph.clone(),
             id: id.clone(),
         };
-        match before.1.get(&key) {
+        match before.views.get(&key) {
             None => changed.views_created.push(named),
             Some(was) if was != view => changed.views_changed.push(named),
             Some(_) => {}
@@ -173,17 +178,44 @@ mod tests {
     #[test]
     fn a_call_says_what_it_changed() {
         let none = Views::new();
+        let tabs = |ids: &[(u64, bool)]| -> Tabs {
+            ids.iter()
+                .map(|(id, restored)| (format!("tab:{id}"), *restored))
+                .collect()
+        };
+        let moment = |snapshot, views, tabs| Moment {
+            snapshot,
+            views,
+            tabs,
+        };
         let before = window(&[1, 2], 0, false);
-        assert!(changed((&before, &none), (&before, &none), "window:1").is_empty());
+        let was = tabs(&[(1, false), (2, false)]);
+        assert!(
+            changed(
+                moment(&before, &none, &was),
+                moment(&before, &none, &was),
+                "window:1"
+            )
+            .is_empty()
+        );
 
         let after = window(&[1, 3], 1, false);
+        let now = tabs(&[(1, false), (3, false), (4, true)]);
         let mut views = Views::new();
         views.insert(("g".into(), "v1".into()), json!({"name": "A"}));
         let mut renamed = views.clone();
         renamed.insert(("g".into(), "v1".into()), json!({"name": "B"}));
         renamed.insert(("g".into(), "v2".into()), json!({"name": "C"}));
-        let changed = changed((&before, &views), (&after, &renamed), "window:1");
-        assert_eq!(changed.tabs_opened, ["tab:3"]);
+        let changed = changed(
+            moment(&before, &views, &was),
+            moment(&after, &renamed, &now),
+            "window:1",
+        );
+        assert_eq!(
+            changed.tabs_opened,
+            ["tab:3"],
+            "not tab:4, reopened from saved state"
+        );
         assert_eq!(changed.tabs_closed, ["tab:2"]);
         assert_eq!(
             changed.focus,
@@ -208,5 +240,27 @@ mod tests {
         );
         let json = serde_json::to_value(&changed).unwrap();
         assert!(json.get("truncated").is_none());
+    }
+
+    /// A tab that comes into view when its graph is shown again existed all along: neither
+    /// opened nor closed, though the snapshot shows other tabs now.
+    #[test]
+    fn showing_a_parked_graph_opens_and_closes_nothing() {
+        let none = Views::new();
+        let held: Tabs = vec![("tab:1".into(), false), ("tab:2".into(), false)];
+        let changed = changed(
+            Moment {
+                snapshot: &window(&[1], 0, false),
+                views: &none,
+                tabs: &held,
+            },
+            Moment {
+                snapshot: &window(&[2], 0, false),
+                views: &none,
+                tabs: &held,
+            },
+            "window:1",
+        );
+        assert!(changed.tabs_opened.is_empty() && changed.tabs_closed.is_empty());
     }
 }

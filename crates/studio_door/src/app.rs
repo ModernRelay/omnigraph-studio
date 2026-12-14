@@ -13,7 +13,7 @@ use studio_workspace::workspace_snapshot::{
     RevisionChanged, SnapshotRevision, WorkspaceSnapshot, tab_id, window_id,
 };
 
-use crate::changes::{self, Views};
+use crate::changes::{self, Tabs, Views};
 use crate::check::check;
 use crate::endpoint::{self, Listener, Place};
 use crate::protocol::{Answer, Call, Code, DoorError};
@@ -197,33 +197,54 @@ struct DoParams {
     window: Option<String>,
 }
 
-/// What a `do` checked and ran, and what Studio described before it.
+/// What a `do` checked and ran, and Studio before it.
 struct Ran {
     window: String,
-    before: (WorkspaceSnapshot, Views),
+    before: (WorkspaceSnapshot, Views, Tabs),
+}
+
+/// Studio at one moment, as the answer compares it.
+fn moment((snapshot, views, tabs): &(WorkspaceSnapshot, Views, Tabs)) -> changes::Moment<'_> {
+    changes::Moment {
+        snapshot,
+        views,
+        tabs,
+    }
+}
+
+/// Every tab every window holds, the graphs open behind included, by id, each with whether it
+/// was reopened from its graph's saved state.
+fn live_tabs(cx: &App) -> Tabs {
+    studio_workspace::workspaces(cx)
+        .into_iter()
+        .flat_map(|(workspace, _)| {
+            let workspace = workspace.read(cx);
+            workspace
+                .tab_ids()
+                .into_iter()
+                .map(|id| (tab_id(id), workspace.was_restored(id)))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Runs an action for an agent: checked in the spec's order (the gate, that agents may run it,
 /// its arguments, the window, that it is available there), dispatched in that window through
-/// the registry, and answered once its effects flushed, with the revision and what changed.
+/// the registry, and answered with the revision and what changed once its effects flushed: in
+/// the next update, with nothing awaited between, so no input and no other task runs between
+/// the dispatch and the answer. What an action starts that lands later (a read's rows) is not
+/// in the answer; `events` says when the revision rises again.
 async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
     let ran = cx.update(|cx| check_and_dispatch(raw, cx))?;
-    // The dispatch's effects flushed at the end of that update; what they started that is
-    // ready to run (a tab opened from a task) runs before the answer is taken.
-    smol::future::yield_now().await;
-    if let Some(reason) = cx.update(registry::declined) {
-        return Err(DoorError::new(Code::Declined, reason));
-    }
-    Ok(cx.update(|cx| {
-        let after = (snapshot(cx), views(cx));
-        let changed = changes::changed(
-            (&ran.before.0, &ran.before.1),
-            (&after.0, &after.1),
-            &ran.window,
-        );
+    cx.update(|cx| {
+        if let Some(reason) = registry::declined(cx) {
+            return Err(DoorError::new(Code::Declined, reason));
+        }
+        let after = (snapshot(cx), views(cx), live_tabs(cx));
+        let changed = changes::changed(moment(&ran.before), moment(&after), &ran.window);
         mark_opened_by_agent(&changed.tabs_opened, cx);
-        json!({"window": ran.window, "revision": after.0.revision, "changed": changed})
-    }))
+        Ok(json!({"window": ran.window, "revision": after.0.revision, "changed": changed}))
+    })
 }
 
 fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, DoorError> {
@@ -254,7 +275,7 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, DoorError> {
         return Err(bad_args("", format!("{name} takes no arguments.")));
     }
     check(&args, &schema).map_err(|mismatch| bad_args(&mismatch.field, mismatch.to_string()))?;
-    let before = (snapshot(cx), views(cx));
+    let before = (snapshot(cx), views(cx), live_tabs(cx));
     let window = resolve(&before.0, window.as_deref())?;
     let handle = studio_workspace::workspaces(cx)
         .into_iter()
