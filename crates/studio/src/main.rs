@@ -7,19 +7,17 @@ use gpui::App;
 
 fn main() {
     // A client subcommand (`omnigraph-studio do …`, spec 055) talks to the running Studio and
-    // exits; it never starts the app.
+    // exits; it never starts the app, and neither does a mistyped command. Studio starts with no
+    // arguments or with those its platforms start it with.
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    if args
-        .first()
-        .is_some_and(|first| studio_door::client::is_subcommand(first))
+    if studio_door::client::launch(&args, studio::launches_app) != studio_door::client::Launch::App
     {
         attach_console();
-        if let Some(code) = studio_door::client::run(&args) {
-            std::process::exit(code);
-        }
+        let code = studio_door::client::run(&args, studio::launches_app);
+        std::process::exit(code.unwrap_or(studio_door::client::EXIT_USAGE));
     }
     studio::logging::init();
     let app = gpui_platform::application().with_assets(studio_theme::Assets);

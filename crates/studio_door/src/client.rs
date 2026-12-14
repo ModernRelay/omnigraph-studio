@@ -19,7 +19,7 @@ use studio_actions::registry::{self, Description};
 
 use crate::check::check;
 use crate::endpoint::{self, Place};
-use crate::protocol::{AnswerLine, Code, DoorError};
+use crate::protocol::{AnswerLine, Code, DoorError, MAX_ANSWER_BYTES};
 
 /// Done.
 pub const EXIT_DONE: i32 = 0;
@@ -62,17 +62,47 @@ pub fn is_subcommand(first: &str) -> bool {
     SUBCOMMANDS.contains(&first)
 }
 
-/// Runs the subcommand `args` names (the arguments after the program), and gives its exit
-/// code; none when `args` names no subcommand, and Studio starts as usual.
-pub fn run(args: &[String]) -> Option<i32> {
-    let first = args.first()?;
-    if !is_subcommand(first) {
-        return None;
+/// What the arguments after the program ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    /// Start Studio: no arguments, or only those its platforms start it with, which
+    /// `launches_app` recognises (a link, macOS's process serial number).
+    App,
+    /// One of the client's subcommands, which never starts Studio.
+    Client,
+    /// Neither: a mistyped command. It is refused, and Studio does not start.
+    Unknown,
+}
+
+/// What `args` ask for, given which single arguments start the app.
+pub fn launch(args: &[String], launches_app: impl Fn(&str) -> bool) -> Launch {
+    match args.first() {
+        None => Launch::App,
+        Some(first) if is_subcommand(first) => Launch::Client,
+        Some(_) if args.iter().all(|arg| launches_app(arg)) => Launch::App,
+        Some(_) => Launch::Unknown,
     }
-    let place = Place::of(&studio_settings::data_dir());
-    let mut out = std::io::stdout().lock();
+}
+
+/// Runs the subcommand `args` names (the arguments after the program), and gives its exit
+/// code; none when `args` start Studio as usual. Anything else is refused with exit 2.
+pub fn run(args: &[String], launches_app: impl Fn(&str) -> bool) -> Option<i32> {
     let mut err = std::io::stderr().lock();
-    Some(command(args, &place, &mut out, &mut err))
+    match launch(args, launches_app) {
+        Launch::App => None,
+        Launch::Unknown => Some(usage(
+            &mut err,
+            &format!(
+                "Unknown command `{}`.",
+                args.first().map_or("", String::as_str)
+            ),
+        )),
+        Launch::Client => {
+            let place = Place::of(&studio_settings::data_dir());
+            let mut out = std::io::stdout().lock();
+            Some(command(args, &place, &mut out, &mut err))
+        }
+    }
 }
 
 /// One subcommand, writing to `out` and `err`; its exit code.
@@ -488,26 +518,51 @@ impl Door {
             .map_err(|error| format!("Studio closed the door: {error}"))
     }
 
-    /// The next answer, or none when Studio closed the connection.
-    fn read(&mut self) -> Option<Result<Value, DoorError>> {
-        let mut line = String::new();
-        match self.lines.read_line(&mut line) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(match serde_json::from_str::<AnswerLine>(&line) {
-                Ok(answer) => answer.into_answer(),
-                Err(error) => Err(DoorError::new(
-                    Code::Failed,
-                    format!("Studio answered with something else than an answer: {error}"),
-                )),
-            }),
+    /// The next answer to the call `id`, or none when Studio closed the connection. A line
+    /// longer than the door's answers, one that answers another call, or one that is not
+    /// exactly one result or error, is a failure. A door that holds all its connections says
+    /// `busy` under no id, and that answers any call.
+    fn read(&mut self, id: u64) -> Option<Result<Value, DoorError>> {
+        let failed = |message: String| Some(Err(DoorError::new(Code::Failed, message)));
+        let mut line = Vec::new();
+        let limit = MAX_ANSWER_BYTES as u64 + 2;
+        match (&mut self.lines).take(limit).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
         }
+        if !line.ends_with(b"\n") && line.len() as u64 >= limit {
+            return failed(format!(
+                "Studio answered with more than the door's {MAX_ANSWER_BYTES} bytes."
+            ));
+        }
+        let answer: AnswerLine = match serde_json::from_slice(&line) {
+            Ok(answer) => answer,
+            Err(error) => {
+                return failed(format!(
+                    "Studio answered with something else than an answer: {error}"
+                ));
+            }
+        };
+        let busy = answer.id.is_null()
+            && answer
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == Code::Busy);
+        if answer.id != json!(id) && !busy {
+            return failed(format!(
+                "Studio answered call {} where this one is {id}.",
+                answer.id
+            ));
+        }
+        Some(answer.into_answer())
     }
 
     /// Sends a call and reads its answer. A door that holds all its connections says `busy`
     /// and closes at once, perhaps before the call is written, so the answer is read even then.
     fn call(&mut self, method: &str, params: Value) -> Result<Result<Value, DoorError>, String> {
+        let id = self.next;
         let sent = self.send(method, params);
-        match self.read() {
+        match self.read(id) {
             Some(answer) => Ok(answer),
             None => Err(sent
                 .err()
@@ -608,11 +663,21 @@ fn run_action(
         Ok(door) => door,
         Err(message) => return unreachable(&message, err),
     };
-    // The running Studio's registry is checked against this binary's, which read the arguments.
-    if let Ok(Ok(help)) = door.call("help", Value::Null)
-        && let Some(theirs) = help.get("registry").and_then(Value::as_str)
-        && theirs != crate::registry_revision()
-    {
+    // The running Studio's registry is checked against this binary's, which read the
+    // arguments: a door that does not answer `help` is not asked to run anything.
+    let help = match door.call("help", Value::Null) {
+        Ok(Ok(help)) => help,
+        Ok(Err(error)) => return refused(&error, parsed.json, out, err),
+        Err(message) => return unreachable(&message, err),
+    };
+    let Some(theirs) = help.get("registry").and_then(Value::as_str) else {
+        let error = DoorError::new(
+            Code::Failed,
+            "The door's help names no registry: it is not a Studio this client knows.",
+        );
+        return refused(&error, parsed.json, out, err);
+    };
+    if theirs != crate::registry_revision() {
         writeln!(
             err,
             "Note: the running Studio is another build (registry {theirs}) than this omnigraph-studio (registry {}); its answer is what counts.",
@@ -694,11 +759,12 @@ fn events(
         Ok(door) => door,
         Err(message) => return unreachable(&message, err),
     };
+    let id = door.next;
     if let Err(message) = door.send("events", Value::Null) {
         return unreachable(&message, err);
     }
     loop {
-        match door.read() {
+        match door.read(id) {
             Some(Ok(event)) => {
                 writeln!(out, "{event}")?;
                 out.flush()?;
@@ -730,12 +796,28 @@ mod tests {
         )
     }
 
-    /// Only a subcommand is the client's: anything else starts Studio.
+    /// A subcommand is the client's; what the platforms start Studio with starts it; anything
+    /// else is a mistyped command, refused with 2, and Studio does not start.
     #[test]
-    fn only_a_subcommand_is_the_clients() {
-        assert_eq!(run(&[]), None);
-        assert_eq!(run(&line(&["omnigraph-studio://node?id=1"])), None);
-        assert_eq!(run(&line(&["-psn_0_12345"])), None);
+    fn a_mistyped_command_does_not_start_studio() {
+        let starts = |arg: &str| arg.starts_with("omnigraph-studio://") || arg.starts_with("-psn_");
+        assert_eq!(launch(&[], starts), Launch::App);
+        assert_eq!(
+            launch(&line(&["omnigraph-studio://node?id=1"]), starts),
+            Launch::App
+        );
+        assert_eq!(launch(&line(&["-psn_0_12345"]), starts), Launch::App);
+        assert_eq!(launch(&line(&["view", "--json"]), starts), Launch::Client);
+        assert_eq!(launch(&line(&["veiw"]), starts), Launch::Unknown);
+        assert_eq!(
+            launch(
+                &line(&["omnigraph-studio://node?id=1", "--frobnicate"]),
+                starts
+            ),
+            Launch::Unknown
+        );
+        assert_eq!(run(&line(&["veiw"]), starts), Some(EXIT_USAGE));
+        assert_eq!(run(&[], starts), None);
     }
 
     /// What needs no Studio answers without one; what needs one says it is not there with 4;
@@ -883,6 +965,97 @@ mod tests {
         let (code, out, _) = run(&["view", "--window", "refuse", "--json"]);
         assert_eq!(code, EXIT_FAILED);
         assert!(out.contains("\"refused\""));
+    }
+
+    /// The client trusts only an answer it can tie to its call: one line within the door's
+    /// cap, under its id, with exactly one of a result and an error. A door whose `help`
+    /// fails is not asked to run anything.
+    #[cfg(unix)]
+    #[test]
+    fn the_client_refuses_answers_it_cannot_trust() {
+        use std::io::{BufRead as _, BufReader};
+        use std::sync::{Arc, Mutex};
+
+        /// A door that answers each call's line with what `answer` makes of it, and keeps
+        /// every method it was asked.
+        fn scripted(
+            answer: fn(&Value) -> String,
+        ) -> (tempfile::TempDir, Place, Arc<Mutex<Vec<String>>>) {
+            let dir = tempfile::tempdir().unwrap();
+            let place = Place::of(dir.path());
+            let listener = endpoint::listen(&place).unwrap();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            std::thread::spawn(move || {
+                while let Ok(connection) = listener.accept() {
+                    let mut lines = BufReader::new(connection.reader);
+                    let mut writer = connection.writer;
+                    let mut line = String::new();
+                    while lines.read_line(&mut line).unwrap_or(0) > 0 {
+                        let call: Value = serde_json::from_str(&line).unwrap();
+                        seen.lock()
+                            .unwrap()
+                            .push(call["method"].as_str().unwrap().to_owned());
+                        let mut reply = answer(&call);
+                        reply.push('\n');
+                        if writer.write_all(reply.as_bytes()).is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                }
+            });
+            (dir, place, asked)
+        }
+        fn help(call: &Value) -> String {
+            json!({"id": call["id"], "result": {"registry": crate::registry_revision()}})
+                .to_string()
+        }
+        let run = |place: &Place, args: &[&str]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command(&line(args), place, &mut out, &mut err);
+            (code, String::from_utf8(err).unwrap())
+        };
+        let view = ["view"];
+        let close = ["do", "studio::CloseTab", "tab=tab:3"];
+
+        let (_dir, place, _) = scripted(|_| json!({"id": 99, "result": {}}).to_string());
+        let (code, err) = run(&place, &view);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("answered call 99"), "{err}");
+
+        let (_dir, place, _) = scripted(|call| json!({"id": call["id"]}).to_string());
+        let (code, err) = run(&place, &view);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("neither a result nor an error"), "{err}");
+
+        let (_dir, place, _) = scripted(|call| {
+            json!({"id": call["id"], "result": "x".repeat(MAX_ANSWER_BYTES + 10)}).to_string()
+        });
+        let (code, err) = run(&place, &view);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("more than the door's"), "{err}");
+
+        let (_dir, place, asked) = scripted(|call| {
+            json!({"id": call["id"], "error": {"code": "failed", "message": "no help"}}).to_string()
+        });
+        let (code, _) = run(&place, &close);
+        assert_eq!(code, EXIT_FAILED);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["help"],
+            "nothing is run after a failed help"
+        );
+
+        let (_dir, place, asked) = scripted(|call| {
+            match call["method"].as_str() {
+            Some("help") => help(call),
+            _ => json!({"id": call["id"], "result": {"window": "window:1", "revision": 2, "changed": {}}})
+                .to_string(),
+        }
+        });
+        assert_eq!(run(&place, &close).0, EXIT_DONE);
+        assert_eq!(*asked.lock().unwrap(), ["help", "do"]);
     }
 
     /// `key=value` reads each value by its argument's type, over `--args`.

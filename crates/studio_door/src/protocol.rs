@@ -156,11 +156,19 @@ pub struct AnswerLine {
 }
 
 impl AnswerLine {
+    /// The answer the line gives: exactly one of a result and an error, or a failure.
     pub fn into_answer(self) -> Answer {
         match (self.result, self.error) {
-            (_, Some(error)) => Err(error),
+            (None, Some(error)) => Err(error),
             (Some(result), None) => Ok(result),
-            (None, None) => Ok(Value::Null),
+            (Some(_), Some(_)) => Err(DoorError::new(
+                Code::Failed,
+                "Studio answered with both a result and an error.",
+            )),
+            (None, None) => Err(DoorError::new(
+                Code::Failed,
+                "Studio answered with neither a result nor an error.",
+            )),
         }
     }
 }

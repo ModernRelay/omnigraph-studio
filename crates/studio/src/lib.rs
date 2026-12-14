@@ -41,6 +41,14 @@ use studio_actions::workspace::{
 use studio_update::{UpdateState, Updater};
 use studio_workspace::{SavedGraph, SavedWindow, ToastKind, Workspace};
 
+/// Whether `arg` is one Studio's platforms start it with: an `omnigraph-studio://` link (the
+/// Linux desktop entry's `%u`, the Windows URL protocol's `"%1"`) or the process serial number
+/// older macOS passes (`-psn_…`). Any other argument is a command for the client (spec 055).
+pub fn launches_app(arg: &str) -> bool {
+    !deep_link::links_in_args([std::ffi::OsString::from(arg)]).is_empty()
+        || arg.starts_with("-psn_")
+}
+
 /// Sets up settings, themes, the editor, keymaps, the server registry and every feature.
 pub fn init(cx: &mut App) {
     // Once, before the settings and the graph list are read: what an earlier Studio saved under
