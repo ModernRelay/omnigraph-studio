@@ -614,7 +614,7 @@ pub mod graph {
         #[serde(default)]
         pub separate: bool,
     }
-    entry!(OpenType: person(Window).unbound());
+    entry!(OpenType: agents(AgentEffect::Window).unbound());
 
     /// Open the schema's map: the graph's types and how they relate, one type at a time.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -710,7 +710,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(ShowSetInCards: person(Window).unbound());
+    entry!(ShowSetInCards: agents(AgentEffect::Window).unbound());
 
     /// Draw a query result's nodes on a canvas of their own, linking the nodes of each row
     ///.
@@ -826,7 +826,7 @@ pub mod graph {
         #[schemars(skip)]
         pub list: Option<PageList>,
     }
-    entry!(OpenNodePage: person(Window).unbound());
+    entry!(OpenNodePage: agents(AgentEffect::Window).unbound());
 
     impl OpenNodePage {
         /// A page of one node, from no list, keeping the tab it is opened from.
@@ -901,7 +901,7 @@ pub mod graph {
     pub struct NewQueryWithText {
         pub text: String,
     }
-    entry!(NewQueryWithText: person(Window).unbound());
+    entry!(NewQueryWithText: agents(AgentEffect::Window).unbound());
 
     /// Open a `.gq` file in a query tab; without a path, choose one.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -939,7 +939,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenStoredQuery: person(Window).unbound());
+    entry!(OpenStoredQuery: agents(AgentEffect::Window).unbound());
 
     /// Show a node's history: who changed it, when and how, newest first (spec 046).
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -951,7 +951,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(ShowNodeHistory: person(Window).unbound());
+    entry!(ShowNodeHistory: agents(AgentEffect::Window).unbound());
 
     /// Walk a node's relationships on a canvas of its own.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -966,7 +966,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(ShowNodeOnCanvas: person(Window).unbound());
+    entry!(ShowNodeOnCanvas: agents(AgentEffect::Window).unbound());
 
     /// Walk a node's relationships in a tree of its own.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -981,7 +981,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(ShowNodeInTree: person(Window).unbound());
+    entry!(ShowNodeInTree: agents(AgentEffect::Window).unbound());
 
     /// Open a branch: its review against main, or for main, which merges into nothing, its
     /// history. The window stays on the branch it reads.
@@ -993,7 +993,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenBranch: person(Window).unbound());
+    entry!(OpenBranch: agents(AgentEffect::Window).unbound());
 
     /// Open one branch's commits.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1004,7 +1004,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenBranchHistory: person(Window).unbound());
+    entry!(OpenBranchHistory: agents(AgentEffect::Window).unbound());
 
     /// Open one commit's changes.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1015,7 +1015,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenCommit: person(Window).unbound());
+    entry!(OpenCommit: agents(AgentEffect::Window).unbound());
 
     /// Create a branch that starts at a published commit, with that commit's data and history
     ///.
