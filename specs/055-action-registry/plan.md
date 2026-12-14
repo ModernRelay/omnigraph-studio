@@ -710,3 +710,13 @@ regression test that fails on `f6a2771c`:
   graph's scope** (lower). `do_runs_the_action_and_says_what_changed`,
   `the_agents_section_opens_from_a_graphs_scope`.
 
+Found merging main at `c47d213` (2026-12-15):
+
+- **Main gives a graph its window in one place**, `studio::graph_windows`, since #221 (Zed
+  v1.33.0-pre, where a window opens on a later turn). `ShowLink` and `ShowListedGraph` go
+  through it, as the person's `OpenListedGraph` does, with their own window as the place, and
+  decline a graph another window has open or is opening with.
+- **Main did not build its tests**: #221 made `App::open_window` return a task, and step 2's
+  revision test, merged beside it, unwrapped it as a handle (CI run 49311969186 fails on main).
+  This branch fixes that test, and the door's, with the test context's `add_window`.
+
