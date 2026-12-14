@@ -32,15 +32,22 @@ macro_rules! entry {
 }
 
 /// What a tab shows, in any of its views (spec 020): the answer to "what?", which the sidebar's
-/// rows are made of.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// rows are made of. The workspace snapshot (spec 055) writes it as `"schema"`,
+/// `{"type": "Person"}`, `{"node": {"type": "Person", "id": "p1"}}`, `{"branch": "dev"}` or
+/// `{"commit": "…"}`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Thing {
     /// The graph's schema, as a map or as source text.
     Schema,
     /// A node type or an edge type, by name.
     Type(String),
     /// One node.
-    Node { type_name: String, id: String },
+    Node {
+        #[serde(rename = "type")]
+        type_name: String,
+        id: String,
+    },
     /// A branch, by name.
     Branch(String),
     /// One commit, by id.
@@ -176,8 +183,10 @@ impl Link {
     }
 }
 
-/// One way to see a thing (spec 020): the answer to "how?". Each is a tab of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One way to see a thing (spec 020): the answer to "how?". Each is a tab of its own. Written as
+/// its [`slug`](Self::slug), as a link names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ViewKind {
     Table,
     Page,
@@ -1781,6 +1790,7 @@ mod tests {
             };
             assert_eq!(ViewKind::ALL[position], view);
             assert_eq!(ViewKind::from_slug(&view.slug()), Some(view));
+            assert_eq!(serde_json::to_value(view).unwrap(), view.slug().as_str());
         }
     }
 }
