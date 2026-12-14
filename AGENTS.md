@@ -87,8 +87,10 @@ script/check-bench-features      # studio_bench builds without any crate's test-
 - Follow the layers in `docs/architecture.md`. Feature crates never depend on each other.
 - Only `graph_client` makes requests to Omnigraph servers, and only `studio_update` fetches
   Studio's own releases. Only `graph_store` turns responses into entities.
-- Every new action goes in `studio_actions`, gets a default binding in `assets/keymaps/`, and
-  appears in the palette.
+- Every new action goes in `studio_actions` with its registry entry beside it (spec 055): what
+  it changes and who may run it, `person` unless it is reviewed for agents. It gets a default
+  binding in `assets/keymaps/` unless its entry is `unbound`, and appears in the palette unless
+  its entry is `internal`.
 - For a view's design, load the matching skill in `.agents/skills/` (read through
   `.claude/skills`): `better-ui` for polish (radius, alignment, elevation, motion, icons),
   `better-layout`, `better-typography`, `better-colors`, `better-accessibility`,

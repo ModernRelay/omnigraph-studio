@@ -41,6 +41,7 @@ use graph_store::{EntityKind, GraphSession, Loadable, SessionEvent};
 use serde_json::Value;
 use studio_actions::graph::{OpenQueryFile, OpenSavedView, OpenStoredQuery, OpenType};
 use studio_actions::palette::{NextScope, PreviousScope, ShowScope};
+use studio_actions::registry::{self, Palette};
 use studio_actions::workspace::{
     GoTo, OpenGraph, ShowKeyBindings, SwitchBranch, ToggleCommandPalette,
 };
@@ -1680,16 +1681,6 @@ impl CommandPalette {
     }
 }
 
-/// Actions that make no sense as palette rows: the palette itself, list navigation, and the
-/// global handlers Zed's `editor::init` installs for Zed's own workspace (`workspace::NewFile`
-/// and `workspace::NewWindow` read Zed's `AppState`, which Studio does not have).
-fn hidden(name: &str) -> bool {
-    name == "studio::ToggleCommandPalette"
-        || name.starts_with("menu::")
-        || name.starts_with("workspace::")
-        || name.starts_with("zed::")
-}
-
 /// Rows for the actions available where the person is. The key sheet keeps only those with a
 /// binding there.
 fn add_action_rows(
@@ -1703,9 +1694,12 @@ fn add_action_rows(
     let documentation = cx.action_documentation();
     for action in window.available_actions(cx) {
         let name = action.name();
-        // An app-wide action is available everywhere; one offered only in some states is
-        // listed only in them.
-        if hidden(name) || !studio_actions::offered::is_offered(action.as_ref(), cx) {
+        // The registry says what the palette lists (spec 055): not the palette's own toggle, a
+        // menu's keys or Zed's own workspace's actions, and an app-wide action, available
+        // everywhere, only while the condition its entry declares holds.
+        if registry::palette(name) == Palette::Internal
+            || !registry::is_available(action.as_ref(), cx)
+        {
             continue;
         }
         if mode == Mode::Keys {
@@ -2966,13 +2960,16 @@ mod tests {
         assert_eq!(reached.get(), 0, "the workspace was not asked");
     }
 
+    /// The registry's `palette` leaves out the rows that cannot work in Studio (spec 055); the
+    /// whole app's actions are checked in `crates/studio/tests/registry.rs`.
     #[test]
     fn rows_that_cannot_work_in_studio_are_hidden() {
-        assert!(hidden("studio::ToggleCommandPalette"));
-        assert!(hidden("menu::SelectNext"));
-        assert!(hidden("workspace::NewFile"));
-        assert!(!hidden("studio_query::Run"));
-        assert!(!hidden("editor::SelectAll"));
+        let internal = |name| registry::palette(name) == Palette::Internal;
+        assert!(internal("studio::ToggleCommandPalette"));
+        assert!(internal("menu::SelectNext"));
+        assert!(internal("workspace::NewFile"));
+        assert!(!internal("studio_query::Run"));
+        assert!(!internal("editor::SelectAll"));
     }
 
     /// One graph as a server lists it.

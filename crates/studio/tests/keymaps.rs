@@ -1,7 +1,7 @@
 //! Every binding in Studio's keymaps names an action Studio has, on every platform, and no key
-//! that types a character acts while a text field has focus. Every action without arguments has
-//! a key on every platform, except the few reached from the palette and menus alone. The
-//! person's `keymap.json` wins over Studio's bindings and is read again when it changes.
+//! that types a character acts while a text field has focus. Every Studio action has a key on
+//! every platform or on none, as its registry entry says (spec 055). The person's
+//! `keymap.json` wins over Studio's bindings and is read again when it changes.
 //!
 //! `harness = false`: the macOS platform must be created on the main thread.
 
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gpui::{Action, HeadlessAppContext, KeyContext};
 use settings::{KeymapFile, KeymapFileLoadResult};
+use studio_actions::registry::{self, Key};
 use studio_actions::workspace::{OpenGraph, ToggleCommandPalette};
 
 const KEYMAPS: [(&str, &str); 3] = [
@@ -26,43 +27,6 @@ const KEYMAPS: [(&str, &str); 3] = [
         "windows",
         include_str!("../../../assets/keymaps/default-windows.json"),
     ),
-];
-
-/// The actions without a default key, as in Zed: rare, or destructive enough that a key would
-/// be reached by accident. Each is in the command palette, and most in a menu as well.
-const PALETTE_ONLY: [&str; 28] = [
-    "studio_graph::OpenAsReview",
-    "studio_graph::OpenAsHistory",
-    "studio_graph::OpenAsTable",
-    "studio_graph::OpenAsPage",
-    "studio_graph::OpenAsTree",
-    "studio_graph::OpenAsCanvas",
-    "studio_graph::OpenAsMap",
-    "studio_graph::OpenAsSource",
-    "studio_graph::OpenAsCards",
-    "studio::About",
-    "studio::RevealLog",
-    "studio::OpenDesignSystem",
-    "studio::SplitLeft",
-    "studio::SplitUp",
-    "studio::TogglePinTab",
-    "studio::KeepPreviewTab",
-    "studio::CloseGraph",
-    "studio_graph::OpenHistory",
-    "studio_graph::CreateBranch",
-    "studio_graph::DeleteBranch",
-    "studio_ontology::ShowDomains",
-    // Rare: a view becomes a stored query once, when it is worth sharing (spec 024).
-    "studio_table::CopyAsStoredQuery",
-    // Rare, as Zed's update actions are; the first is in the app menu (spec 017).
-    "studio_update::CheckForUpdates",
-    "studio_update::RestartToUpdate",
-    "studio_update::DownloadUpdate",
-    "studio_update::ViewReleaseNotes",
-    // What a click, a chip's menu or ⌘-click does on a canvas or in a tree, as an action:
-    // rare by key, each in the palette.
-    "studio_canvas::ShowHidden",
-    "studio_canvas::RerootHere",
 ];
 
 /// The platform's command modifier, as keymaps write it.
@@ -105,8 +69,8 @@ fn main() {
     cx.update(studio::init);
     every_keymap_binding_names_a_studio_action(&mut cx);
     println!("test every_keymap_binding_names_a_studio_action ... ok");
-    every_action_has_a_key_or_is_palette_only(&mut cx);
-    println!("test every_action_has_a_key_or_is_palette_only ... ok");
+    every_action_has_the_key_its_entry_says(&mut cx);
+    println!("test every_action_has_the_key_its_entry_says ... ok");
     every_destination_has_a_key();
     println!("test every_destination_has_a_key ... ok");
     no_view_takes_the_keys_of_back_and_forward();
@@ -356,22 +320,20 @@ fn the_cards_letter_keys_are_text_in_a_field(cx: &mut HeadlessAppContext) {
 
 /// An action Studio defines that takes no arguments is bound on every platform unless it is
 /// palette-only, and a palette-only action is bound on none.
-fn every_action_has_a_key_or_is_palette_only(cx: &mut HeadlessAppContext) {
-    // An action without arguments has no schema; one with only optional fields has one.
+/// Every Studio action is bound on every platform when its entry's key is `Default`, and on
+/// none when it is `Unbound` (spec 055): rare or destructive, as in Zed, or taking arguments that
+/// a view, a link or a menu gives.
+fn every_action_has_the_key_its_entry_says(cx: &mut HeadlessAppContext) {
     let actions: Vec<&str> = cx.update(|cx| {
         // An old name kept for people's own keymaps is not an action of its own.
         let renamed = cx.deprecated_actions_to_preferred_actions();
-        cx.action_schemas(&mut schemars::SchemaGenerator::default())
-            .into_iter()
-            .filter(|(name, schema)| {
-                name.starts_with("studio") && schema.is_none() && !renamed.contains_key(name)
-            })
-            .map(|(name, _)| name)
+        cx.all_action_names()
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with("studio") && !renamed.contains_key(name))
             .collect()
     });
-    for name in PALETTE_ONLY {
-        assert!(actions.contains(&name), "{name} is not an action");
-    }
+    assert!(!actions.is_empty());
     for (platform, content) in KEYMAPS {
         let blocks: Vec<serde_json::Value> = serde_json::from_str(content).unwrap();
         let bound: Vec<&str> = blocks
@@ -381,12 +343,13 @@ fn every_action_has_a_key_or_is_palette_only(cx: &mut HeadlessAppContext) {
             .filter_map(|action| action.as_str().or_else(|| action[0].as_str()))
             .collect();
         for name in &actions {
-            let palette_only = PALETTE_ONLY.contains(name);
+            let entry = registry::entry(name).unwrap_or_else(|| panic!("{name} has no entry"));
+            let unbound = entry.key() == Key::Unbound;
             assert!(
-                bound.contains(name) != palette_only,
+                bound.contains(name) != unbound,
                 "{platform}: {name} {}",
-                if palette_only {
-                    "is palette-only but has a key"
+                if unbound {
+                    "is unbound but has a key"
                 } else {
                     "has no key"
                 }

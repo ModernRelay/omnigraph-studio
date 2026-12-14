@@ -10,6 +10,7 @@ path = "src/studio_actions.rs"
 
 [dependencies]
 gpui = { workspace = true }
+inventory = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }

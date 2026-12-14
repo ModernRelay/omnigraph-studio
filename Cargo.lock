@@ -9447,7 +9447,6 @@ dependencies = [
  "relationship_tree",
  "reqwest_client",
  "review",
- "schemars",
  "semver",
  "serde",
  "serde_json",
@@ -9474,6 +9473,7 @@ name = "studio_actions"
 version = "0.4.17"
 dependencies = [
  "gpui",
+ "inventory",
  "schemars",
  "serde",
  "serde_json",

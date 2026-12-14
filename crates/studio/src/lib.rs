@@ -31,7 +31,7 @@ use gpui::{
 };
 use graph_store::graph_list::{At, Entry, Origin};
 use graph_store::{ConnectionRegistry, open_session, open_session_behind};
-use studio_actions::offered;
+use studio_actions::registry;
 use studio_actions::update::{CheckForUpdates, DownloadUpdate, RestartToUpdate, ViewReleaseNotes};
 use studio_actions::workspace::{
     About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenLink, OpenSettings, Quit,
@@ -118,14 +118,15 @@ pub fn init(cx: &mut App) {
         .ok();
     });
     cx.on_action(|_: &About, cx| about::open_about(cx));
-    // App-wide, so the app menu reaches them with no Studio window in front, and each offered
-    // only where it applies (spec 017, "What the person sees"; constitution VIII).
+    // App-wide, so the app menu reaches them with no Studio window in front, and each available
+    // only where it applies, under the condition its registry entry declares (spec 017, "What
+    // the person sees"; spec 055; constitution VIII).
     cx.on_action(|_: &CheckForUpdates, cx| {
         if let Some(updater) = Updater::global(cx) {
             updater.update(cx, |updater, cx| updater.check(cx));
         }
     });
-    offered::when::<CheckForUpdates>(
+    registry::when::<CheckForUpdates>(
         |cx| {
             update_is(cx, |state| {
                 matches!(
@@ -146,7 +147,7 @@ pub fn init(cx: &mut App) {
             cx.defer(|cx| studio_workspace::restart(false, cx));
         }
     });
-    offered::when::<RestartToUpdate>(
+    registry::when::<RestartToUpdate>(
         |cx| update_is(cx, |state| matches!(state, UpdateState::Ready { .. })),
         cx,
     );
@@ -156,7 +157,7 @@ pub fn init(cx: &mut App) {
             cx.open_url(&url);
         }
     });
-    offered::when::<DownloadUpdate>(
+    registry::when::<DownloadUpdate>(
         |cx| update_is(cx, |state| matches!(state, UpdateState::Available { .. })),
         cx,
     );

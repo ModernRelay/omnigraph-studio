@@ -38,6 +38,9 @@ publish = false
 repository = "https://github.com/ModernRelay/omnigraph-studio"
 
 [workspace.dependencies]
+# Collects each Studio action's registry entry from beside its declaration, as GPUI collects the
+# actions themselves (spec 055).
+inventory = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFCGTypes"] }
