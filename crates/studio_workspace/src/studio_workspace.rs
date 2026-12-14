@@ -38,7 +38,6 @@ use studio_actions::graph::{
     OpenAsCanvas, OpenAsCards, OpenAsHistory, OpenAsMap, OpenAsPage, OpenAsReview, OpenAsSource,
     OpenAsTable, OpenAsTree, OpenBranchHistory, OpenCommit,
 };
-use studio_actions::workspace::OpenViewAt;
 use studio_actions::workspace::{
     ActivateItem, ActivateLastItem, ActivateNextGraph, ActivateNextItem, ActivateNextPane,
     ActivatePreviousGraph, ActivatePreviousItem, ActivatePreviousPane, CloseActiveItem,
@@ -46,6 +45,7 @@ use studio_actions::workspace::{
     Refresh, SplitDown, SplitLeft, SplitRight, SplitUp, ToggleActivity, ToggleFocusMode,
     ToggleInspector, TogglePinTab, ToggleSidebar, ToggleZoom,
 };
+use studio_actions::workspace::{CloseTab, OpenViewAt};
 use studio_actions::{ViewKind, ViewLink};
 use studio_settings::{BottomDockLayout, ServerEnvironment, StudioSettings};
 use studio_ui::ds::IconButton;
@@ -1901,6 +1901,22 @@ impl Workspace {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Closes the tab the workspace snapshot names `tab` (`tab:<n>`), wherever it is in this
+    /// window; one with unsaved work asks first, as ⌘W does. A tab this window does not have is
+    /// left alone.
+    pub fn close_tab(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.panes.iter().find_map(|pane| {
+            let index = pane
+                .items
+                .iter()
+                .position(|item| crate::workspace_snapshot::tab_id(item.item_id()) == tab)?;
+            Some((pane.id, index))
+        });
+        if let Some((pane, index)) = place {
+            self.close_in(pane, index, window, cx);
         }
     }
 
@@ -5907,6 +5923,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloseActiveItem, window, cx| {
                 let index = this.pane(this.active_pane).map_or(0, |p| p.active);
                 this.close_item(index, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &CloseTab, window, cx| {
+                this.close_tab(&action.tab, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateNextItem, window, cx| {
                 let (len, active) = this
