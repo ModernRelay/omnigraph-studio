@@ -249,23 +249,18 @@ fn converse(connection: Connection, shared: &Shared) {
         reader,
         mut writer,
         duplex,
+        read_timeout,
     } = connection;
     let mut reader = BufReader::new(reader);
     loop {
-        let mut line = Vec::new();
-        let limit = MAX_CALL_BYTES as u64 + 1;
-        match (&mut reader).take(limit).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        if !line.ends_with(b"\n") && line.len() > MAX_CALL_BYTES {
-            let error = DoorError::new(
-                Code::TooLarge,
-                format!("A call takes at most {MAX_CALL_BYTES} bytes."),
-            );
-            write_line(&mut writer, &Value::Null, &Err(error)).ok();
-            return;
-        }
+        let line = match read_call(&mut reader, &*read_timeout, shared.limits.call_timeout) {
+            Frame::Line(line) => line,
+            Frame::Closed => return,
+            Frame::Refused(error) => {
+                write_line(&mut writer, &Value::Null, &Err(error)).ok();
+                return;
+            }
+        };
         let text = String::from_utf8_lossy(&line);
         let text = text.trim();
         if text.is_empty() {
@@ -313,6 +308,8 @@ fn converse(connection: Connection, shared: &Shared) {
                 }
                 if let Some(first) = first {
                     shared.watch.set_revision(first);
+                    // The caller sends nothing more; its reader waits for it to leave.
+                    read_timeout(None).ok();
                     let reader = duplex.then(|| reader.into_inner());
                     stream_events(reader, writer, &id, first, &shared.watch);
                     return;
@@ -328,7 +325,81 @@ fn converse(connection: Connection, shared: &Shared) {
     }
 }
 
-/// Passes `call` to Studio's main thread and waits for its answer.
+/// One call's line, read from the connection.
+enum Frame {
+    Line(Vec<u8>),
+    /// The caller left, or the connection failed.
+    Closed,
+    /// The call is too long, or did not arrive whole in time: said, then the connection closes,
+    /// since the rest of it cannot be told from the next call.
+    Refused(DoorError),
+}
+
+/// Reads one call: waits for it to start as long as the caller likes (an idle connection is
+/// kept), then takes at most `within` for the rest of the line, and at most
+/// [`MAX_CALL_BYTES`].
+fn read_call(
+    reader: &mut BufReader<Box<dyn Read + Send>>,
+    read_timeout: &dyn Fn(Option<Duration>) -> std::io::Result<()>,
+    within: Duration,
+) -> Frame {
+    if read_timeout(None).is_err() {
+        return Frame::Closed;
+    }
+    match reader.fill_buf() {
+        Ok([]) | Err(_) => return Frame::Closed,
+        Ok(_) => {}
+    }
+    let deadline = Instant::now() + within;
+    let late = || {
+        Frame::Refused(DoorError::new(
+            Code::Timeout,
+            format!(
+                "A call arrives whole within {} s of its first byte.",
+                within.as_secs_f32()
+            ),
+        ))
+    };
+    let mut line = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || read_timeout(Some(left)).is_err() {
+            return late();
+        }
+        let available = match reader.fill_buf() {
+            Ok([]) => return Frame::Closed,
+            Ok(available) => available,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return late();
+            }
+            Err(_) => return Frame::Closed,
+        };
+        let (taken, ended) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(end) => (end + 1, true),
+            None => (available.len(), false),
+        };
+        line.extend_from_slice(&available[..taken]);
+        reader.consume(taken);
+        if line.len() > MAX_CALL_BYTES + usize::from(ended) {
+            return Frame::Refused(DoorError::new(
+                Code::TooLarge,
+                format!("A call takes at most {MAX_CALL_BYTES} bytes."),
+            ));
+        }
+        if ended {
+            return Frame::Line(line);
+        }
+    }
+}
+
+/// Passes `call` to Studio's main thread and waits for its answer, all within one deadline:
+/// a call that cannot even be queued by then (Studio's main thread has not taken up the ones
+/// before it) is answered `timeout` too.
 fn ask(call: Call, shared: &Shared) -> Answer {
     let (reply, answer) = sync_channel(1);
     let deadline = Instant::now() + shared.limits.call_timeout;
@@ -337,9 +408,13 @@ fn ask(call: Call, shared: &Shared) -> Answer {
         deadline,
         reply,
     };
-    if shared.calls.send_blocking(pending).is_err() {
-        return Err(DoorError::new(Code::Failed, "Studio is closing."));
-    }
+    let queued = smol::block_on(smol::future::or(
+        async { Some(shared.calls.send(pending).await.is_ok()) },
+        async {
+            smol::Timer::at(deadline).await;
+            None
+        },
+    ));
     let timeout = DoorError::new(
         Code::Timeout,
         format!(
@@ -347,7 +422,12 @@ fn ask(call: Call, shared: &Shared) -> Answer {
             shared.limits.call_timeout.as_secs_f32()
         ),
     );
-    match answer.recv_timeout(shared.limits.call_timeout) {
+    match queued {
+        Some(true) => {}
+        Some(false) => return Err(DoorError::new(Code::Failed, "Studio is closing.")),
+        None => return Err(timeout),
+    }
+    match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(answer) => answer,
         Err(RecvTimeoutError::Timeout) => Err(timeout),
         // Dropped without an answer: it expired before Studio took it up.
@@ -461,6 +541,7 @@ mod tests {
     struct Caller {
         lines: BufReader<Box<dyn Read + Send>>,
         writer: Box<dyn Write + Send>,
+        timeouts: Box<dyn Fn(Option<Duration>) -> std::io::Result<()> + Send>,
     }
 
     fn caller(door: &Door) -> Caller {
@@ -468,10 +549,16 @@ mod tests {
         Caller {
             lines: BufReader::new(connection.reader),
             writer: connection.writer,
+            timeouts: connection.read_timeout,
         }
     }
 
     impl Caller {
+        /// How long a read waits for Studio before the test gives up on it.
+        fn set_read_timeout(&mut self, timeout: Duration) {
+            (self.timeouts)(Some(timeout)).unwrap();
+        }
+
         /// Writes a line; a door that closed at once (`busy`) is heard by the read after.
         fn send(&mut self, line: &str) {
             let mut text = line.to_owned();
@@ -548,6 +635,56 @@ mod tests {
         studio(&door, |_| None);
         let unanswered = caller.call(r#"{"id": 2, "method": "view"}"#);
         assert_eq!(code(&unanswered), Some(Code::Timeout));
+    }
+
+    /// With Studio's main thread stalled, the queue fills with calls that timed out; a call
+    /// after them still answers `timeout` within its deadline, rather than waiting to be
+    /// queued.
+    #[test]
+    fn the_deadline_holds_while_the_main_thread_is_stalled() {
+        let door = door(Limits {
+            connections: 2,
+            call_timeout: Duration::from_millis(200),
+        });
+        // Studio's main thread takes up nothing: `door.calls` is never read.
+        let mut caller = caller(&door);
+        caller.set_read_timeout(Duration::from_secs(3));
+        for n in 0..4 {
+            let started = Instant::now();
+            let answer = caller.call(&format!(r#"{{"id": {n}, "method": "view"}}"#));
+            assert_eq!(code(&answer), Some(Code::Timeout), "call {n}");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "call {n} took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// A call that starts and never ends is answered `timeout` once its deadline passes, and
+    /// the connection closes; one that waits to start is kept.
+    #[test]
+    fn a_call_arrives_whole_within_its_deadline() {
+        let door = door(Limits {
+            call_timeout: Duration::from_millis(200),
+            ..Limits::default()
+        });
+        studio(&door, |_| Some(Ok(json!({}))));
+        let mut idle = caller(&door);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            idle.call(r#"{"id": 1, "method": "view"}"#).result.is_some(),
+            "an idle caller is kept"
+        );
+
+        let mut slow = caller(&door);
+        slow.set_read_timeout(Duration::from_secs(3));
+        slow.writer.write_all(br#"{"id": 2, "meth"#).unwrap();
+        let started = Instant::now();
+        let answer = slow.read().expect("told why");
+        assert_eq!(code(&answer), Some(Code::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(slow.read().is_none(), "then closed");
     }
 
     /// The door holds a fixed number of connections; one more is told `busy`, and a slot comes

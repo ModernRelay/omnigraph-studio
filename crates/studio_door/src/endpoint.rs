@@ -22,6 +22,10 @@ pub struct Connection {
     /// socket's may; a synchronous named pipe's wait for each other, so there a caller who
     /// leaves an `events` stream is heard at the next write.
     pub duplex: bool,
+    /// Sets how long a read may wait (`None`: as long as it takes). The door waits for a call to
+    /// start for as long as the caller likes, and for the rest of it only until its deadline.
+    /// A synchronous named pipe has no such limit, so on Windows this does nothing.
+    pub read_timeout: Box<dyn Fn(Option<std::time::Duration>) -> io::Result<()> + Send>,
 }
 
 /// Where the door of the Studio with the data directory `data_dir` listens.
@@ -116,11 +120,15 @@ mod platform {
 
     impl Listener {
         /// The next connection from a process of this user's; any other is closed unanswered.
+        /// An answer that cannot be written within the call's timeout closes the connection.
         pub fn accept(&self) -> io::Result<Connection> {
             loop {
                 let (stream, _) = self.listener.accept()?;
                 match peer_uid(&stream) {
-                    Ok(uid) if uid == own_uid() => return halves(stream),
+                    Ok(uid) if uid == own_uid() => {
+                        stream.set_write_timeout(Some(crate::protocol::CALL_TIMEOUT))?;
+                        return halves(stream);
+                    }
                     Ok(uid) => log::warn!("the door closed a connection from user {uid}"),
                     Err(error) => log::warn!("the door could not tell who connected: {error}"),
                 }
@@ -149,10 +157,12 @@ mod platform {
     }
 
     fn halves(stream: UnixStream) -> io::Result<Connection> {
+        let timeouts = stream.try_clone()?;
         Ok(Connection {
             reader: Box::new(stream.try_clone()?),
             writer: Box::new(Writer(stream)),
             duplex: true,
+            read_timeout: Box::new(move |timeout| timeouts.set_read_timeout(timeout)),
         })
     }
 
@@ -446,6 +456,7 @@ mod platform {
             reader: Box::new(Half(stream.clone())),
             writer: Box::new(Half(stream)),
             duplex: false,
+            read_timeout: Box::new(|_| Ok(())),
         }
     }
 
