@@ -858,15 +858,25 @@ impl StudioSettings {
     /// Saves a new view of a stored query for a graph, named `name`, opening as a table.
     /// Returns its id, or `None` when the name is blank or another view of the graph has it.
     pub fn save_query_view(&mut self, graph: &str, name: &str, query: ViewQuery) -> Option<String> {
-        let name = name.trim();
+        let view = SavedView {
+            name: name.to_owned(),
+            query: Some(query),
+            ..SavedView::default()
+        };
+        self.add_view(graph, view)
+    }
+
+    /// Adds `view` to a graph's views, last, under a new id and its name trimmed. Returns its
+    /// id, or `None` when the name is blank or another view of the graph has it.
+    pub fn add_view(&mut self, graph: &str, view: SavedView) -> Option<String> {
+        let name = view.name.trim();
         if name.is_empty() || self.view_name_taken(graph, name, None) {
             return None;
         }
         let view = SavedView {
             id: new_view_id(),
             name: name.to_owned(),
-            query: Some(query),
-            ..SavedView::default()
+            ..view
         };
         let id = view.id.clone();
         self.graphs

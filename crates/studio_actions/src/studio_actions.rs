@@ -817,6 +817,42 @@ pub mod graph {
     }
     entry!(RestoreSavedView: person(Views).unbound());
 
+    /// Save a new view of a graph (spec 024), named and shown as `view` says: a type's filters,
+    /// order, grouping and columns, or a stored query or a file's query with its parameters.
+    /// Studio gives it its id, so `view` has none. A blank name, or one another view of the
+    /// graph has, is refused, and so is a view of no type and no query. A repeat with the same
+    /// `idempotency_key` within 10 minutes creates nothing, so a call sent again after an answer
+    /// was lost makes one view.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct CreateView {
+        /// The graph's key: `server:<url>/<graph>`, or a cluster's, as the workspace snapshot
+        /// names it. The graph is one of your list.
+        pub graph: String,
+        pub view: crate::views::SavedView,
+        /// Names this call, so that a repeat of it creates nothing: at most 128 bytes.
+        #[serde(default)]
+        pub idempotency_key: Option<String>,
+    }
+    entry!(CreateView: agents(AgentEffect::Views).unbound());
+
+    /// Change a graph's saved view (spec 024), by its id: with `name`, rename it; with `view`,
+    /// change what it shows, its filters, order, grouping, columns and a query's parameters,
+    /// keeping its type or its query, its id, name and shape. A blank name, or one another view
+    /// of the graph has, is refused, and nothing is changed.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct UpdateView {
+        /// The graph's key, as for `CreateView`.
+        pub graph: String,
+        pub id: String,
+        #[serde(default)]
+        pub name: Option<String>,
+        #[serde(default)]
+        pub view: Option<crate::views::SavedView>,
+    }
+    entry!(UpdateView: agents(AgentEffect::Views).unbound());
+
     /// Open one node as a page in its own tab, read at the branch head or at a commit.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]

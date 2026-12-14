@@ -22,6 +22,7 @@ mod offers;
 mod pdf;
 mod peek;
 mod relations;
+mod saved_views;
 mod selection_summary;
 mod suggest;
 mod table;
@@ -39,8 +40,8 @@ use gq_language::{Filter, FilterOp};
 use graph_store::GraphSession;
 use serde_json::Value;
 use studio_actions::graph::{
-    OpenBlob, OpenNode, OpenNodePage, OpenSavedView, OpenTextEditor, OpenType, RestoreSavedView,
-    ShowSetInCards, UndoDelete,
+    CreateView, OpenBlob, OpenNode, OpenNodePage, OpenSavedView, OpenTextEditor, OpenType,
+    RestoreSavedView, ShowSetInCards, UndoDelete, UpdateView,
 };
 use studio_settings::CardFormat;
 use studio_workspace::{PanelPosition, ToastKind, Workspace};
@@ -125,6 +126,12 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, action: &RestoreSavedView, _window, cx| {
             restore_saved_view(workspace, action, cx);
+        });
+        workspace.register_action(|workspace, action: &CreateView, _window, cx| {
+            saved_views::create_view(workspace, action, cx);
+        });
+        workspace.register_action(|workspace, action: &UpdateView, _window, cx| {
+            saved_views::update_view(workspace, action, cx);
         });
         workspace.register_action(|workspace, action: &ShowSetInCards, window, cx| {
             // A new tab: it starts from the type's format in the settings.
