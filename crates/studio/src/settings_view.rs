@@ -259,6 +259,13 @@ impl SettingsView {
     ) {
         self.search
             .update(cx, |search, cx| search.set_text("", window, cx));
+        // A section with nothing a graph overrides is listed only for all graphs.
+        let per_graph = studio_settings::fields()
+            .iter()
+            .any(|field| field.per_graph && field.section == section);
+        if !per_graph && self.scope != Scope::All {
+            self.set_scope(Scope::All, window, cx);
+        }
         self.section = Some(section);
         cx.notify();
     }
@@ -1271,6 +1278,29 @@ mod tests {
             .iter()
             .position(|input| input.field.path.join(".") == "default_control_plane")
             .expect("the control plane's address is a text setting")
+    }
+
+    /// The status bar's "Agents can control Studio" opens the Agents section, whose one setting
+    /// is for all graphs, even from a graph's scope, which does not list it.
+    #[gpui::test]
+    fn the_agents_section_opens_from_a_graphs_scope(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            studio_settings::init_test(cx);
+        });
+        let (view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsView::new(Some(("k".into(), "Graph".into())), crate::tell, window, cx)
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.set_scope(Scope::Graph("k".into()), window, cx);
+            view.show_section(AGENTS, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.scope, Scope::All);
+            assert_eq!(view.section, Some(AGENTS));
+        });
     }
 
     /// A value drawn again while a field holds typing not yet written (a control pressed
