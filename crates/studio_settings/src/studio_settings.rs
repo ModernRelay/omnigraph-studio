@@ -472,6 +472,18 @@ impl Default for ModelSettings {
     }
 }
 
+/// What agents outside Studio may do with it (spec 055).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct AgentSettings {
+    /// Lets a program you run, such as a coding agent in a terminal, open and show things in
+    /// Studio's windows and save views, through `omnigraph-studio do`. It cannot write a graph
+    /// or change a setting. Off, it can only ask what Studio offers. A tab an agent opened says
+    /// so until you focus it.
+    #[schemars(title = "Allow agents to control Studio")]
+    pub control: bool,
+}
+
 /// Omnigraph Cloud's control plane, which Studio offers by default (spec 021).
 pub const OMNIGRAPH_CLOUD: &str = "https://platform.omnigraph.dev";
 
@@ -530,6 +542,8 @@ pub struct StudioSettings {
     pub default_control_plane: String,
     #[schemars(extend("x-section" = "Models"))]
     pub models: ModelSettings,
+    #[schemars(extend("x-section" = "Agents"))]
+    pub agents: AgentSettings,
     /// Per-graph overrides, keyed by [`overrides_key`]; edited in the settings tab's graph
     /// scope.
     #[schemars(extend("x-hidden" = true))]
@@ -608,6 +622,7 @@ impl Default for StudioSettings {
             servers: BTreeMap::new(),
             default_control_plane: OMNIGRAPH_CLOUD.to_owned(),
             models: ModelSettings::default(),
+            agents: AgentSettings::default(),
             graphs: BTreeMap::new(),
             panels: BTreeMap::new(),
         }
