@@ -73,6 +73,25 @@ pub(crate) struct Memo<K, V, P> {
     fills: Vec<Weak<()>>,
 }
 
+/// What a memo held when it was drained ([`Memo::drain`]): every entry, its keys and what it
+/// remembered forgetting, moved out whole, so the memo is empty without dropping any of it.
+/// Dropping it frees what the memo held.
+#[must_use = "what a memo held is let go of where dropping it costs no frame"]
+pub(crate) struct Drained<K, V, P> {
+    _entries: HashMap<K, Slot<V, P>>,
+    _order: BTreeMap<u64, K>,
+    _forgotten: HashMap<K, u64>,
+    _pending: BTreeSet<u64>,
+}
+
+impl<K, V, P> Drained<K, V, P> {
+    /// How many entries the memo held.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self._entries.len()
+    }
+}
+
 /// A read that answers many keys at once, opened before it is sent ([`Memo::open_fill`]): what
 /// it answers is kept only for keys not forgotten since. Dropped, it is closed.
 pub(crate) struct Fill {
@@ -217,14 +236,20 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Empties the memo at once and hands back what it held, answers and reads under way: the
+    /// next read asks again, and no fill opened before fills anything. Nothing held is dropped
+    /// here; the caller lets go of it where its cost is nobody's wait (a session, on the
+    /// background executor, since a large page takes milliseconds to free).
+    pub(crate) fn drain(&mut self) -> Drained<K, V, P> {
         self.forgets += 1;
         self.cleared = self.forgets;
-        self.forgotten.clear();
-        self.entries.clear();
-        self.order.clear();
-        self.pending.clear();
         self.bytes = 0;
+        Drained {
+            _entries: std::mem::take(&mut self.entries),
+            _order: std::mem::take(&mut self.order),
+            _forgotten: std::mem::take(&mut self.forgotten),
+            _pending: std::mem::take(&mut self.pending),
+        }
     }
 
     #[cfg(test)]
@@ -365,14 +390,39 @@ mod tests {
 
         let after = memo.open_fill();
         assert!(memo.fill(&after, "moved", 20), "a later read fills it");
-        memo.clear();
-        assert!(!memo.fill(&after, "other", 1), "cleared since it opened");
+        drop(memo.drain());
+        assert!(!memo.fill(&after, "other", 1), "drained since it opened");
         drop((fill, after));
         memo.forget(&"x");
         assert!(
             memo.forgotten.is_empty(),
             "no fill open: nothing remembered"
         );
+    }
+
+    /// A drain empties the memo at once and hands back every entry, answers and reads under
+    /// way, undropped: a read under way when it was drained keeps nothing when it lands, and
+    /// the next read asks again.
+    #[test]
+    fn a_drain_empties_the_memo_and_hands_back_what_it_held() {
+        let page = Rc::new(7);
+        let mut memo: Memo<&'static str, Rc<u32>, ()> =
+            Memo::weighed(8, 100, |value| **value as usize);
+        memo.insert("kept", page.clone());
+        memo.start("slow", ());
+        let drained = memo.drain();
+        assert_eq!((memo.len(), memo.bytes()), (0, 0), "empty at once");
+        assert!(memo.get(&"kept").is_none() && !memo.holds(&"slow"));
+        assert_eq!(drained.len(), 2);
+        assert_eq!(Rc::strong_count(&page), 2, "the drain dropped nothing");
+        assert!(
+            !memo.finish::<()>(&"slow", &Ok(Rc::new(1)), ours),
+            "a read sent before the drain keeps nothing"
+        );
+        drop(drained);
+        assert_eq!(Rc::strong_count(&page), 1, "dropping the drained frees it");
+        memo.insert("kept", page.clone());
+        assert_eq!(memo.bytes(), 7, "the memo keeps answers again");
     }
 
     fn done(memo: &mut Memo<&'static str, u32, ()>, key: &'static str) -> Option<u32> {

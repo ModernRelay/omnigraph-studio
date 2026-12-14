@@ -762,6 +762,15 @@ impl FeedNext {
 /// Answers kept by key, with the read under way shared by everyone who asks meanwhile.
 type ReadMemo<K, V> = Memo<K, V, Pending<V>>;
 
+/// Lets go of what the session forgot, drained from its memos ([`Memo::drain`]) and indexes:
+/// they are empty already, and what they held is dropped on the background executor. Freeing
+/// six pages of an 8,192-change diff takes a frame or more on the main thread: 10 to 17 ms in
+/// a review's measurement, 50 to 59 ms in a debug build (spec 015's validation log;
+/// constitution IX).
+fn release(forgotten: impl Send + 'static, cx: &App) {
+    cx.background_spawn(async move { drop(forgotten) }).detach();
+}
+
 /// A read under way, as a read memo keeps it: a weak handle, so the read stops once every view
 /// that asked for it has dropped it (`counted_read` then gives its slot back to the reads still
 /// wanted), and a ticket, so its answer is filed for it alone (`Memo::finish`).
@@ -1267,7 +1276,7 @@ impl GraphSession {
         if credential != self.credential {
             self.credential = credential;
             self.read_refused = false;
-            self.forget_reads();
+            self.forget_reads(cx);
             self.read_again_for_credential(cx);
         }
         // This graph's refusals alone: a 403 on another graph of the server says nothing of
@@ -1306,19 +1315,36 @@ impl GraphSession {
     /// schema seen at a head, reads it again); and the heads it watches with each branch's
     /// change log, which describe commits, never the rows a view shows: a commit never changes,
     /// and a log only carries an answer forward, from those read since with the new token.
-    fn forget_reads(&mut self) {
-        self.pinned_reads.clear();
-        self.node_indexes.reset();
-        self.seeded_reads.clear();
-        self.pinned_blobs.clear();
-        self.degree_counts.clear();
-        self.pinned_commits.clear();
-        self.seeded_commits.clear();
-        self.degree_commits.clear();
-        self.head_commits.clear();
-        self.commit_change_pages.clear();
-        self.whole_commit_pages.clear();
-        self.diff_pages.clear();
+    fn forget_reads(&mut self, cx: &App) {
+        self.forget_answers(cx);
+        release(self.head_commits.drain(), cx);
+    }
+
+    /// Forgets every answer read at a commit and what indexes them, at once, and frees them on
+    /// the background executor ([`release`]): answers, seeds, Blob cells, relationship counts,
+    /// node-search indexes, commits' changes and diffs between two commits. A new credential
+    /// and a new schema both let all of it go.
+    fn forget_answers(&mut self, cx: &App) {
+        release(
+            (
+                (
+                    self.pinned_reads.drain(),
+                    self.node_indexes.drain(),
+                    self.seeded_reads.drain(),
+                    self.pinned_blobs.drain(),
+                    self.degree_counts.drain(),
+                    self.commit_change_pages.drain(),
+                ),
+                (
+                    self.diff_pages.drain(),
+                    std::mem::take(&mut self.whole_commit_pages),
+                    std::mem::take(&mut self.pinned_commits),
+                    std::mem::take(&mut self.seeded_commits),
+                    std::mem::take(&mut self.degree_commits),
+                ),
+            ),
+            cx,
+        );
     }
 
     /// Reads again, under a new token (or the token held, once the connection is ready again
@@ -1505,7 +1531,7 @@ impl GraphSession {
         // Commits land unseen on a branch no view watches, so a Refresh lets go of every
         // branch's head commit, and a list showing one reads it again. Before, such a head
         // stood until the branch was made, deleted or watched, whatever was refreshed.
-        self.head_commits.clear();
+        release(self.head_commits.drain(), cx);
         self.reload_schema(cx);
         self.reload_branches(cx);
         self.reload_counts(cx);
@@ -1781,7 +1807,7 @@ impl GraphSession {
         };
         match &schema {
             Loadable::Loaded(model) => {
-                self.start_schema_epoch(model);
+                self.start_schema_epoch(model, cx);
                 // The graph's types are drawn apart where their names hash to one tint.
                 self.type_tints =
                     studio_ui::TypeTints::of(model.nodes.iter().map(|node| node.name.as_str()));
@@ -1800,24 +1826,15 @@ impl GraphSession {
 
     /// A text other than the one held starts a new schema epoch: what was kept under the old
     /// one, answers and change logs, is let go.
-    fn start_schema_epoch(&mut self, model: &SchemaModel) {
+    fn start_schema_epoch(&mut self, model: &SchemaModel, cx: &App) {
         if self.schema_text.as_deref() == Some(&*model.source) {
             return;
         }
         self.schema_epoch += 1;
         self.schema_text = Some(model.source.clone());
-        self.pinned_reads.clear();
-        self.node_indexes.reset();
-        self.seeded_reads.clear();
-        self.pinned_blobs.clear();
-        // A change names its type as the schema does now.
-        self.commit_change_pages.clear();
-        self.whole_commit_pages.clear();
-        self.diff_pages.clear();
-        self.degree_counts.clear();
-        self.pinned_commits.clear();
-        self.seeded_commits.clear();
-        self.degree_commits.clear();
+        // Every answer goes, commits' changes and diffs too: a change names its type as the
+        // schema does now.
+        self.forget_answers(cx);
         // Each log starts again at its branch's head, so the next move is read; the schema was
         // just read, so no move before it is left to compare.
         self.change_logs = self
@@ -1884,7 +1901,7 @@ impl GraphSession {
                     && this.schema_text.as_deref() != Some(&*model.source)
                 {
                     // The session reads under it from now; views take it on Refresh.
-                    this.start_schema_epoch(&model);
+                    this.start_schema_epoch(&model, cx);
                     this.schema = Loadable::Loaded(this.named(model));
                     cx.emit(SessionEvent::SchemaMoved);
                     cx.notify();
@@ -1972,7 +1989,7 @@ impl GraphSession {
     /// (the CLI, an agent, a statement), takes its drafts.
     fn forget_branches_changed(&mut self, branches: &[String], cx: &mut Context<Self>) {
         let Some(held) = self.branches.loaded() else {
-            self.head_commits.clear();
+            release(self.head_commits.drain(), cx);
             return;
         };
         // As sets: an agent may leave thousands of branches.
@@ -8700,12 +8717,11 @@ mod tests {
         }
     }
 
-    /// A page of the diff between two commits is read once, for every view that asks: the
-    /// type and Cards tabs on a branch, and its review, all read the branch's diff from its
-    /// merge base. Each is handed the one page read, not a copy of its changes; another
-    /// commit, page or size is another read.
-    #[gpui::test]
-    async fn a_diff_between_two_commits_is_read_once_and_shared(cx: &mut TestAppContext) {
+    /// A session on a server whose every diff answers one page of one change, and the log of
+    /// the `/diff` queries it was asked.
+    fn diff_session(
+        cx: &mut TestAppContext,
+    ) -> (Entity<GraphSession>, Arc<std::sync::Mutex<Vec<String>>>) {
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let logged = asked.clone();
         let http = FakeHttpClient::create(move |request| {
@@ -8738,6 +8754,16 @@ mod tests {
         let session =
             cx.new(|cx| GraphSession::new(connection, "knowledge".into(), "main".into(), cx));
         cx.run_until_parked();
+        (session, asked)
+    }
+
+    /// A page of the diff between two commits is read once, for every view that asks: the
+    /// type and Cards tabs on a branch, and its review, all read the branch's diff from its
+    /// merge base. Each is handed the one page read, not a copy of its changes; another
+    /// commit, page or size is another read.
+    #[gpui::test]
+    async fn a_diff_between_two_commits_is_read_once_and_shared(cx: &mut TestAppContext) {
+        let (session, asked) = diff_session(cx);
         // Two tabs opened together, and a third later.
         let (person, cards) = session.update(cx, |session, cx| {
             (
@@ -8773,6 +8799,40 @@ mod tests {
         }
         let asked_now = snapshot(&asked);
         assert_eq!(asked_now.len(), 4, "{asked_now:?}");
+    }
+
+    /// Both invalidations, a new credential and a new schema, empty the memo at once: the
+    /// next ask reads again. What it held is freed on the background executor, never in the
+    /// update that forgot it, since freeing a large diff's pages takes a frame (constitution
+    /// IX). The page a view held outlives the update and is gone once the executor has run.
+    #[gpui::test]
+    async fn an_invalidation_empties_the_memo_at_once_and_frees_it_off_the_main_thread(
+        cx: &mut TestAppContext,
+    ) {
+        let (session, asked) = diff_session(cx);
+        let Loadable::Loaded(schema) = parse_schema("node Person {\n  slug: String @key\n}\n")
+        else {
+            panic!("the schema parses");
+        };
+        for (read, what) in ["a new credential", "a new schema"].into_iter().enumerate() {
+            let page = session.update(cx, |session, cx| session.diff("c0", "c1", None, 8_192, cx));
+            let page = page.await.unwrap();
+            assert_eq!(snapshot(&asked).len(), read + 1, "{what}: read once more");
+            let freed = Arc::downgrade(&page.changes);
+            drop(page);
+            session.update(cx, |session, cx| {
+                assert_eq!(session.diff_pages.len(), 1, "{what}: kept");
+                if read == 0 {
+                    session.forget_reads(cx);
+                } else {
+                    session.start_schema_epoch(&schema, cx);
+                }
+                assert_eq!(session.diff_pages.len(), 0, "{what}: empty at once");
+                assert!(freed.upgrade().is_some(), "{what}: not freed in the update");
+            });
+            cx.run_until_parked();
+            assert!(freed.upgrade().is_none(), "{what}: freed in the background");
+        }
     }
 
     /// A branch Studio deleted takes its unsaved values with it, and so does one deleted
@@ -10807,7 +10867,7 @@ mod tests {
 
         // The same again once the session holds none of it, as at a commit that changed every
         // group: what the first read learnt of the hubs changes nothing.
-        session.update(cx, |session, _| session.forget_reads());
+        session.update(cx, |session, cx| session.forget_reads(cx));
         let (hubs, ordinary) = read_page(cx).await;
         assert_eq!(settled(&ordinary), Duration::from_secs(8));
         assert_eq!(mean(&ordinary), Duration::from_millis(4500));

@@ -1815,10 +1815,19 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = asked.clone();
         let commit = |id: &str, kind: &str| json!({ "graph_commit_id": id, "graph_manifest_version": 1, "kind": kind, "created_at": 0, "parent_commit_id": "c0" });
+        // The graph's first commit is answered a second late, so its tab's read of its changes,
+        // which does not wait for it, is sent first whatever order the scheduler runs them in.
+        let executor = cx.executor();
         let http = FakeHttpClient::create(move |request| {
             let path = request.uri().path().to_owned();
             seen.lock().unwrap().push(path.clone());
+            let late = path
+                .ends_with("/commits/c0")
+                .then(|| executor.timer(std::time::Duration::from_secs(1)));
             async move {
+                if let Some(late) = late {
+                    late.await;
+                }
                 let cause = |id: &str| json!({ "graph_commit_id": id, "parent_commit_id": "c0", "authored_branch": "main", "authored_at": 0 });
                 let (status, body) = match path.rsplit_once("/commits/") {
                     // As Omnigraph refuses the graph's first commit's changes.
@@ -1949,7 +1958,11 @@ mod tests {
         );
         let own = cx.new(|cx| CommitView::new(session.clone(), "c0".into(), None, cx));
         cx.run_until_parked();
-        assert_eq!(first_changes(), 1);
+        assert_eq!(first_changes(), 1, "asked for while the commit is read");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(first_changes(), 1, "and only once");
         for view in [listed, own] {
             view.read_with(cx, |view, _| {
                 assert!(matches!(view.state, State::Lasting(CommitCounts::First)));

@@ -11065,15 +11065,18 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(row_names(&following, cx), ["read with b"]);
         assert_eq!(row_names(&held, cx), ["read with b"]);
-        let again: Vec<_> = served.sent("studio_page")[before..]
+        // The two reads are sent in one turn, so the order the server takes them in is the
+        // scheduler's, not the tables'.
+        let mut again: Vec<_> = served.sent("studio_page")[before..]
             .iter()
-            .map(|read| (read["token"].clone(), read["at"].clone()))
+            .map(|read| (read["token"].to_string(), read["at"].to_string()))
             .collect();
+        again.sort();
         assert_eq!(
             again,
             [
-                (serde_json::json!("b"), serde_json::json!("c1")),
-                (serde_json::json!("b"), serde_json::json!("c0")),
+                (r#""b""#.to_owned(), r#""c0""#.to_owned()),
+                (r#""b""#.to_owned(), r#""c1""#.to_owned()),
             ],
             "each read again under the new token, at its own commit"
         );
