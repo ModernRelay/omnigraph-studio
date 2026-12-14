@@ -704,12 +704,8 @@ mod tests {
         });
         rises(&mut last, "a tab closed", cx);
 
-        let other = cx.update(|_, cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| Workspace::new(window, cx))
-            })
-            .unwrap()
-        });
+        // Opened at once: `App::open_window` opens on a later turn since Zed v1.33.
+        let other = cx.add_window(Workspace::new);
         rises(&mut last, "a window opened", cx);
         other
             .update(cx, |_, window, _| window.activate_window())
