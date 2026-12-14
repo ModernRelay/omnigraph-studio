@@ -25,10 +25,10 @@
 
 use graph_store::ClusterIdentity;
 use graph_store::graph_list::{Address, At};
-use studio_actions::{Link, Thing, ViewKind};
+use studio_actions::{Thing, ViewKind};
 use url::Url;
 
-pub const SCHEME: &str = "omnigraph-studio";
+pub use studio_workspace::link::{SCHEME, Target, link_to};
 
 /// The `omnigraph-studio://` links among a start's arguments. macOS hands Studio a link through
 /// the app's open-URL event; Linux's desktop entry (`Exec=omnigraph-studio %u`) and Windows' URL
@@ -53,13 +53,6 @@ pub use omnigraph_config::STUDIO_LINK_QUERY_TEXT_MAX as QUERY_TEXT_MAX;
 /// its bytes percent-encoded as three, and room for the rest. A longer one is refused before it
 /// is parsed, whose cost grows with it.
 use omnigraph_config::STUDIO_LINK_MAX as LINK_MAX;
-
-/// Where a link points: a graph, by its address, and optionally a branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    pub address: Address,
-    pub branch: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLink {
@@ -88,77 +81,6 @@ impl DeepLink {
             DeepLink::Connect => None,
         }
     }
-}
-
-/// The link that opens `target` again, at what `link` names when there is one: what Copy Link
-/// puts on the clipboard, as [`parse`] reads it. It carries no token: the reader's Studio reaches
-/// the graph with its own credential.
-pub fn link_to(target: &Target, link: Option<&Link>) -> String {
-    let route = match link {
-        None => "graph",
-        Some(Link::Query { .. }) => "query",
-        Some(Link::Thing { thing, .. }) => match thing {
-            Thing::Schema => "schema",
-            Thing::Type(_) => "type",
-            Thing::Node { .. } => "node",
-            Thing::Branch(_) => "review",
-            Thing::Commit(_) => "commit",
-        },
-    };
-    let mut url = Url::parse(&format!("{SCHEME}://{route}")).expect("a link's own shape parses");
-    {
-        let mut query = url.query_pairs_mut();
-        match &target.address.at {
-            At::Server(url) => {
-                query.append_pair("server", url);
-            }
-            At::Cluster(cluster) => {
-                query
-                    .append_pair("api", &cluster.route)
-                    .append_pair("organization", &cluster.organization)
-                    .append_pair("cluster", &cluster.cluster_id)
-                    .append_pair("incarnation", &cluster.incarnation);
-            }
-        }
-        query.append_pair("graph", &target.address.graph);
-        match link {
-            None => {}
-            Some(Link::Query { text }) => {
-                query.append_pair("text", text);
-            }
-            Some(Link::Thing {
-                thing,
-                view,
-                at_commit,
-            }) => {
-                match thing {
-                    Thing::Schema => {}
-                    Thing::Type(type_name) => {
-                        query.append_pair("type", type_name);
-                    }
-                    Thing::Node { type_name, id } => {
-                        query.append_pair("type", type_name).append_pair("id", id);
-                    }
-                    Thing::Branch(name) => {
-                        query.append_pair("name", name);
-                    }
-                    Thing::Commit(commit) => {
-                        query.append_pair("id", commit);
-                    }
-                }
-                if let Some(view) = view {
-                    query.append_pair("view", &view.slug());
-                }
-                if let Some(commit) = at_commit {
-                    query.append_pair("at", commit);
-                }
-            }
-        }
-        if let Some(branch) = &target.branch {
-            query.append_pair("branch", branch);
-        }
-    }
-    url.to_string()
 }
 
 /// Reads a link, or says what is wrong with it.
@@ -318,6 +240,7 @@ mod tests {
         );
     }
     use super::*;
+    use studio_actions::Link;
 
     fn target() -> Target {
         Target {

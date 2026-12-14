@@ -9,6 +9,7 @@
 
 mod confirm;
 mod item;
+pub mod link;
 pub mod models;
 pub mod open_failure;
 mod pane;
