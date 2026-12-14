@@ -324,7 +324,7 @@ mod platform {
 mod platform {
     use std::io;
 
-    use interprocess::local_socket::traits::{Listener as _, Stream as _};
+    use interprocess::local_socket::traits::{Listener as _, Stream as _, StreamCommon as _};
     use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Stream, ToNsName as _};
     use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
@@ -338,9 +338,87 @@ mod platform {
     pub struct Listener(interprocess::local_socket::Listener);
 
     impl Listener {
+        /// The next connection from a process of this user's; any other is closed unanswered.
         pub fn accept(&self) -> io::Result<Connection> {
-            Ok(halves(self.0.accept()?))
+            loop {
+                let stream = self.0.accept()?;
+                match same_user(&stream) {
+                    Ok(true) => return Ok(halves(stream)),
+                    Ok(false) => log::warn!("the door closed a connection from another user"),
+                    Err(error) => log::warn!("the door could not tell who connected: {error}"),
+                }
+            }
         }
+    }
+
+    /// Whether the process at the other end of `stream` runs as this process's user: its
+    /// token's user SID is this one's. A process that cannot be asked is not.
+    fn same_user(stream: &Stream) -> io::Result<bool> {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        /// The process's token's user, in a buffer aligned for `TOKEN_USER`.
+        fn token_user(process: HANDLE) -> io::Result<Vec<u64>> {
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: `token` is a local the call writes a handle into.
+            if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut length = 0u32;
+            // SAFETY: a null buffer of length 0 asks only for the length, into `length`.
+            unsafe {
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &raw mut length)
+            };
+            let mut buffer = vec![0u64; (length as usize).div_ceil(8).max(1)];
+            // SAFETY: the buffer holds at least `length` bytes and outlives the call.
+            let read = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buffer.as_mut_ptr().cast(),
+                    length,
+                    &raw mut length,
+                )
+            };
+            let error = io::Error::last_os_error();
+            // SAFETY: `token` is the handle opened above, closed once.
+            unsafe { CloseHandle(token) };
+            if read == 0 {
+                return Err(error);
+            }
+            Ok(buffer)
+        }
+
+        let pid = stream
+            .peer_creds()?
+            .pid()
+            .ok_or_else(|| io::Error::other("no process at the other end"))?;
+        // SAFETY: the pseudo-handle of this process needs no closing.
+        let own = token_user(unsafe { GetCurrentProcess() })?;
+        // SAFETY: asks only to read the process's token; a null handle is checked below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Ok(false);
+        }
+        let theirs = token_user(process);
+        // SAFETY: `process` is the handle opened above, closed once.
+        unsafe { CloseHandle(process) };
+        let Ok(theirs) = theirs else {
+            return Ok(false);
+        };
+        // SAFETY: each buffer holds a `TOKEN_USER` that `GetTokenInformation` wrote, whose SID
+        // points into the same buffer, alive for the call.
+        let same = unsafe {
+            let own = &*own.as_ptr().cast::<TOKEN_USER>();
+            let theirs = &*theirs.as_ptr().cast::<TOKEN_USER>();
+            EqualSid(own.User.Sid, theirs.User.Sid) != 0
+        };
+        Ok(same)
     }
 
     /// Both halves read and write the one stream, which `&Stream` does.
@@ -379,15 +457,31 @@ mod platform {
         pipe.to_ns_name::<GenericNamespaced>()
     }
 
+    /// Connects, and sends nothing to a pipe another user's process holds under the name.
     pub fn connect(place: &Place) -> io::Result<Connection> {
-        Ok(halves(Stream::connect(name(place)?)?))
+        let stream = Stream::connect(name(place)?)?;
+        if !same_user(&stream)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is held by another user", place.describe()),
+            ));
+        }
+        Ok(halves(stream))
     }
 
+    /// Listens on the pipe's first instance, which fails while any process holds the name: a
+    /// Studio of this user's, or another user's process, whose pipe the door never yields to
+    /// as its own.
     pub fn listen(place: &Place) -> io::Result<Listener> {
-        if Stream::connect(name(place)?).is_ok() {
+        if let Ok(stream) = Stream::connect(name(place)?) {
+            let whose = if same_user(&stream).unwrap_or(false) {
+                "another Studio answers at"
+            } else {
+                "another user's process holds"
+            };
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
-                format!("another Studio answers at {}", place.describe()),
+                format!("{whose} {}", place.describe()),
             ));
         }
         let sddl = widestring::U16CString::from_str(OWNER_ONLY).map_err(io::Error::other)?;

@@ -9547,6 +9547,7 @@ dependencies = [
  "studio_workspace",
  "tempfile",
  "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
