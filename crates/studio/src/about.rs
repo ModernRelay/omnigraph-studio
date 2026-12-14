@@ -62,7 +62,7 @@ fn open_or_raise(cx: &mut App) {
         window.focus(&focus, cx);
         about
     });
-    crate::after_opening(vec![(opening, ())], |_, _| {}, cx);
+    crate::after_opening(opening, |_, _| {}, cx);
 }
 
 pub(crate) struct AboutWindow {

@@ -406,6 +406,7 @@ disables the token field.
 | 2026-12-04 | A local server that needs a token gets one asked for, kept, and asked for again when wrong | Joint check 3, `omnigraph-server` at `814534e1` behind `script/dev-server` | Holds: its 401 offers no sign-in, a wrong token is refused, the kept one connects the next start |
 | 2026-12-04 | The one-time move with an operator file the CLI wrote | Joint check 4 | Holds, the key that resolves to nothing left in place |
 | 2026-12-04 | Live Omnigraph Cloud sign-in, cluster graphs, a colleague's link, no access, a cluster made again | Manual, on a Mac | Not yet run: needs a browser and a keychain |
+| 2026-12-14 | A reopened window shows its graphs from the turn it exists (Correction 35) | `studio` `a_reopened_window_is_never_without_its_graph`: two saved windows reopened, every window checked after each turn of the executor | Pass. Before, a window had no graph after the third turn |
 
 ## Corrections
 
@@ -642,3 +643,12 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     two-second poll of the operator file and be refused as an unknown server. Before refusing a
     server no source offers, Studio reads the file again (`ConnectionRegistry::read_sources_again`)
     and resolves the link against it as it is now (Resolving a link, rule 3).
+35. **A reopened window was empty for a turn again** (2026-12-14, from review of #221). Zed v1.33's
+    GPUI opens a window on a later turn, so the start opened each saved window as an empty shell
+    and gave it its graphs only once every window had opened: the blank "No graph open" window
+    of Correction 14 came back for a turn. The start now resolves each saved window's graphs
+    first (in the list, a connection for each, a graph listed by two windows in the first) and
+    opens only the windows left with one, each given its graphs as GPUI builds it
+    (`studio::graph_windows::open_window_with`), so no window exists without its graphs; with
+    none left, it opens one window asking for a graph. Links that come meanwhile still wait for
+    the start.

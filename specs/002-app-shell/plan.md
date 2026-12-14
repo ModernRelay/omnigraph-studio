@@ -1096,16 +1096,17 @@ Built: `omnigraph-studio://` links (`studio::deep_link`), registered with macOS 
 and shows the node in Explore and the inspector; `query?…&text=…` opens it with a new query tab
 holding the text, which is not run (at most 64 KB). A link opens in the window that already has
 that graph open (a graph is open in one window at a time), else in the active window, else in a
-new one. A graph open there on another branch moves to the branch the link names, and the window
-says so in a toast, since every tab of it reads and writes that branch from then on. It never
-runs a query, writes, adds a server or carries a token: the server must already be known
-(compared after `graph_client::server_root`, so `127.0.0.1:8787` matches
-`http://127.0.0.1:8787`), and an unknown one is refused with the reason. A link names a server by
-its address alone: of two CLI targets at one address, each with its own credential, it opens on
-the one a window has the graph open on, and with neither it is refused, naming both (since
-2026-10-28; before, it took whichever the CLI listed first). A link longer than its longest query
-text percent-encoded, about 196 KB, is refused before it is read. `studio::OpenLink { url }`
-opens a link from inside Studio.
+new one. A window being opened with the graph counts as having it open: the link waits for it and
+opens there, as does every other way of giving a graph a window (since 2026-12-14,
+`studio::graph_windows`). A graph open there on another branch moves to the branch the link names,
+and the window says so in a toast, since every tab of it reads and writes that branch from then on.
+It never runs a query, writes, adds a server or carries a token: the server must already be known
+(compared after `graph_client::server_root`, so `127.0.0.1:8787` matches `http://127.0.0.1:8787`),
+and an unknown one is refused with the reason. A link names a server by its address alone: of two
+CLI targets at one address, each with its own credential, it opens on the one a window has the
+graph open on, and with neither it is refused, naming both (since 2026-10-28; before, it took
+whichever the CLI listed first). A link longer than its longest query text percent-encoded, about
+196 KB, is refused before it is read. `studio::OpenLink { url }` opens a link from inside Studio.
 
 Copy Link (`studio::CopyLink`, ⌘⌥C, in the Graph menu, as Zed's Copy Path) puts the link to
 where the window is on the clipboard: the node the active tab shows (a page, a tree or canvas of
@@ -1127,6 +1128,7 @@ link carries and no more, so it opens in a Studio that knows the server (since 2
 ## Validation log
 
 | Date | Claim | Check | Result |
+| 2026-12-14 | A graph asked for while its window opens gets that window, and one session (Codex review of #221) | `studio` `a_graph_asked_for_while_its_window_opens_gets_that_window`: from a window showing strategy, the list's Open of knowledge in a new window twice, then its link, in one turn | Pass. Before, the graph had three windows (`[[strategy], [knowledge], [knowledge], [knowledge]]`), each with a session saving under knowledge's key |
 | 2026-12-11 | A sidebar row is flat: one hover fill, one selected fill, crisp, apart from its neighbours', and its Switch reads as a button | `studio_ui` `ds::button::tests::sidebar_rows_keep_apart_and_set_their_actions_concentric` (a selected row over a hovered one with an action: each 26 px, fills `space::ROW_GAP` apart, the action 18 px and `space::ROW_ACTION` in from the fill's top and end; fails with the fill at the row's full height, 0 against 2) and `ds::tests::nested_radii_are_concentric` (`Radii::row_action`, 3 px at the default base); GPUI's `shadow_fragment` at the Zed pin (`crates/gpui_apple/src/shaders.metal`) cuts no hole for an outer shadow; offscreen snapshots (`crates/studio/examples/snapshot.rs`, 1100×640) against `script/dev-server` (Omnigraph `0.18.1`) with three branches besides main, the window on main and agent/feed-prompt-context's review in front, glass and flat, light and dark, before (21ffa20) and after, with the pointer on main, on another branch and on the lit row; and the Data panel with Person's table in front | Before, on glass in a light theme: the sheet 245–247, the hovered row 238, the lit row 210–212 with a 6 px blurred ramp at its edge, its fill touching the hovered row's; the selected Person in the Data panel the same. The drops of `elevation::raised`, kept from the raised white pill of before "Ink on glass", were drawn under the translucent 5 % ink. A ghost Switch stood on every other branch's row at the label's ink. After: hovered 238, lit 232 (5 % ink), crisp, 2 px apart; flat and dark unchanged but for the gap; Switch shows on the row under the pointer, filled and concentric with its corner |
 | 2026-12-07 | A panel button's reason reaches a screen reader, and an open tooltip follows it (review of #202) | `studio_workspace` `a_panel_asks_for_attention_from_its_source`, extended: the tooltip opened over the dot, then the count set to 0 while it shows; fails with the tooltip built once, as before (the reason stayed); `studio_ui` `a_following_tooltip_says_what_its_source_holds_now` (2, 1, then none waiting, while shown). The accessible name and description are set with GPUI's `aria_label` and `aria_description` at the Zed pin; no test reads them: the test platform's `a11y_init` is the default no-op, so a test window's tree is never active (`Window::debug_a11y_tree_json` answers `None`) | Before, the panel buttons had no accessible name, and the dot no accessible meaning |
 | 2026-12-08 | An icon button's indicator is a 6 px dot in a 1 px ring on the icon's corner | `studio_ui` `ds::button::tests::an_indicator_is_a_dot_in_a_hairline_ring_on_the_icons_corner` (the badge `size::DOT` + 2 hairlines square, its edge one hairline past the icon's right and bottom); offscreen snapshots of the status bar's Branches button with a branch besides main, in light, dark and glass, before and after | Before: a 7 px dot in a 2 px ring, 11 px across and 2 px past the corner, the ring a pale cut through the icon's strokes. After: 6 px in 1 px, 8 px across and 1 px past. Zed's `IconWithIndicator` draws a 2 px ring (`size_2p5().border_2()`); Studio keeps its dot and placement and takes `Indicator`'s 1 px border. Every `ds::dot` is 6 px with it (tabs, the drafts bar, types, status, the review's changed property) |
@@ -1258,6 +1260,22 @@ link carries and no more, so it opens in a Studio that knows the server (since 2
 | 2026-11-10 | Dialogs and toasts come up and toasts go as Motion says; the palette never moves | `studio_workspace` `a_toast_that_goes_fades_where_it_was_then_is_gone` (off the stack at once, drawn in its place while it fades, then gone; one run out the same), `motion` `what_comes_up_arrives_within_spec_002s_window_and_goes_faster`; the workspace and `studio_ui` suites | Pass. The motion itself is checked by eye in the running app, not by a test |
 
 ## Corrections
+
+- 2026-12-14 · A graph could get two windows, and two sessions saving its tabs and drafts under
+  one key. From Zed v1.33 GPUI opens a window on a later turn of the main thread (spec 001,
+  Upgrade drills), so a window being opened is not among the workspaces until then. The list's
+  Open in a new window did not wait for it or say it was opening, so a second Open, or the
+  graph's link, before the first window opened found no window with the graph and opened
+  another. `studio::graph_windows` is now the one place a graph is given a window and a session:
+  it finds the window that has the graph open (read from the workspaces, spec 053, Correction
+  16), else a window opening with it, recorded under the graph's key before GPUI is asked for the
+  window, and waits for that one; else it gives the graph the window chosen, or a new one built
+  with the graph in it. The right to show a graph in a window (`GraphSlot`) lives only for the
+  update of that window, so it cannot be used after another window has taken the graph. Links,
+  the list's Open, a start's reopened windows and the environment's graph all go through it.
+  Windows without a graph (New Window, a start that asks for a graph, a message with no window to
+  show it in) are counted in `WindowsOpening`, which now counts windows rather than holding one
+  flag, so the first of two windows opening together no longer releases what waits for both.
 
 - 2026-10-22 · The settings section still gave a graph's key as `<server url>/<graph id>` for its
   overrides and node names, and said what builds before 2026-10-20 filed under a server's name is
