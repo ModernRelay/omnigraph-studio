@@ -7,7 +7,7 @@
 //! to, so it cannot run against a head it was not made from. A review read again closes a
 //! summary not yet confirmed; one running moves its head only by its own writes' receipts.
 
-use gpui::ClickEvent;
+use gpui::MouseDownEvent;
 use graph_store::{UndoPart, UndoWrite, undo_queries};
 
 use super::*;
@@ -38,6 +38,38 @@ pub(crate) enum Confirm {
     Refused(String),
     /// The steps were confirmed: the summary shows how they go, with no confirm.
     Sent,
+}
+
+/// Keeps a multiple click from acting on a bar it did not start on. The bar's controls swap
+/// in place (the summary's confirm where the footer's action was, the footer's action and
+/// checkbox where Cancel was), so the second press of a double click that opened or closed
+/// the summary lands on a control the person never saw.
+#[derive(Default)]
+pub(crate) struct BarGuard {
+    /// The bar the last frame drew.
+    drawn: Option<FinishBar>,
+    /// The bar changed since the last first press: a later press of a sequence under way
+    /// began on another bar.
+    swapped: bool,
+}
+
+impl BarGuard {
+    /// The bar a frame draws: drawn otherwise than the frame before, it is a swap.
+    pub(crate) fn draw(&mut self, bar: &Option<FinishBar>) {
+        if self.drawn != *bar {
+            self.drawn = bar.clone();
+            self.swapped = true;
+        }
+    }
+
+    /// Whether a press in the bar reaches its controls: the first of a sequence does, and
+    /// starts one on the bar as drawn; a later one does only on the bar its first was on.
+    pub(crate) fn takes(&mut self, click_count: usize) -> bool {
+        if click_count <= 1 {
+            self.swapped = false;
+        }
+        !self.swapped
+    }
 }
 
 /// One step of a confirmed finish.
@@ -773,16 +805,34 @@ impl ReviewView {
     /// The bar under the changes, drawn from [`Self::finish_bar`]: the summary in the footer's
     /// place, or the footer, never both, so the bar says which step the person is in:
     /// deciding, or confirming, running and done.
+    ///
+    /// A bar drawn otherwise than the frame before swapped its controls under the pointer: the
+    /// summary's confirm lies where the footer's action was, and the footer's action and
+    /// checkbox where the summary's Cancel was. No control of the bar takes a later press of a
+    /// multiple click begun before the swap ([`BarGuard`]), so a double click acts once, on
+    /// what the person saw.
     pub(super) fn render_finish_bar(
         &mut self,
         bar: Option<FinishBar>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        match bar? {
-            FinishBar::Undecided(why) => Some(Self::render_undecided(why, cx)),
-            FinishBar::Footer { blocked } => self.render_footer(blocked, cx),
-            FinishBar::Summary(confirm) => self.render_finishing(confirm, cx),
-        }
+        self.bar_guard.draw(&bar);
+        let content = match bar? {
+            FinishBar::Undecided(why) => Self::render_undecided(why, cx),
+            FinishBar::Footer { blocked } => self.render_footer(blocked, cx)?,
+            FinishBar::Summary(confirm) => self.render_finishing(confirm, cx)?,
+        };
+        Some(
+            v_flex()
+                .flex_none()
+                .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if !this.bar_guard.takes(event.click_count) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(content)
+                .into_any_element(),
+        )
     }
 
     /// The summary, in the footer's place: what each step does, in order, and how it went; its
@@ -886,11 +936,7 @@ impl ReviewView {
             .when_some(refused.clone(), |button, why| {
                 button.tip(studio_ui::ds::tooltip(why))
             })
-            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                if !second_click(event) {
-                    this.confirm_finish(cx);
-                }
-            }))
+            .on_click(cx.listener(|this, _, _, cx| this.confirm_finish(cx)))
         });
         // The undo being made shows as its own line, and a summary that cannot run as its
         // callout: other reasons show beside the confirm.
@@ -901,11 +947,7 @@ impl ReviewView {
             studio_ui::ds::button("finish-cancel", if over { "Close" } else { "Cancel" })
                 .style(ButtonStyle::Outlined)
                 .key_binding(KeyBinding::for_action_in(&CancelFinish, &focus, cx))
-                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                    if !second_click(event) {
-                        this.cancel_finish(cx);
-                    }
-                }))
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_finish(cx)))
         });
         Some(
             v_flex()
@@ -1096,13 +1138,6 @@ impl ReviewView {
                 .into_any_element(),
         )
     }
-}
-
-/// Whether a click is the second (or later) of a multiple click. The summary opens in the
-/// footer's place, its confirm where the footer's action was: the second click of a double
-/// click on the action lands on it, and must not confirm what the person has not yet read.
-fn second_click(event: &ClickEvent) -> bool {
-    !event.is_keyboard() && event.click_count() > 1
 }
 
 /// The undo of `parts` of `folded`, made off the main thread: a review holds up to 50,000

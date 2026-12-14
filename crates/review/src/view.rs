@@ -527,6 +527,8 @@ pub struct ReviewView {
     selected_leaf: Option<usize>,
     /// The summary of what the footer's action does, open, running or done (spec 054).
     finishing: Option<finish::Finishing>,
+    /// Keeps a multiple click from acting on the bar under the changes once it swapped.
+    bar_guard: finish::BarGuard,
     /// The selected node's relationships the branch did not change, read at the head.
     relations: record::Relations,
     /// The selected change: an entity's own, or one relationship on its card.
@@ -775,6 +777,7 @@ impl ReviewView {
             digests_made: 0,
             selected_leaf: None,
             finishing: None,
+            bar_guard: finish::BarGuard::default(),
             relations: record::Relations::default(),
             selected: None,
             inspected: None,
@@ -5457,6 +5460,117 @@ pub(crate) mod tests {
             (summary(Confirm::Sent), (false, false)),
             "run and done, the summary stays the one bar"
         );
+    }
+
+    /// The bar's controls swap in place: the summary's confirm lies where the footer's action
+    /// was, and the footer's action or checkbox where Cancel was. A double click that opens or
+    /// closes the summary acts once; its second press reaches no control of the bar it did not
+    /// start on, in either direction. A single press then reaches what lies there, which shows
+    /// the second press had a control under it.
+    #[gpui::test]
+    async fn a_double_click_acts_once_on_the_bar_it_started_on(cx: &mut gpui::TestAppContext) {
+        let (view, cx, asked) = finishing_review(cx);
+        // Both bars end at the window's bottom right, their buttons on one line there.
+        let size = cx.update(|window, _| window.viewport_size());
+        let y = size.height - px(space::LG) - px(6.);
+        let right = gpui::point(size.width - px(space::EDGE) - px(4.), y);
+        let click = |cx: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>, count: usize| {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                button: gpui::MouseButton::Left,
+                click_count: count,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                button: gpui::MouseButton::Left,
+                click_count: count,
+            });
+            cx.run_until_parked();
+        };
+        let state = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                (
+                    view.finishing.as_ref().map(|finishing| finishing.started),
+                    view.delete_branch,
+                )
+            })
+        };
+
+        // Opening: the first press is on the footer's action, the second on the confirm.
+        click(cx, right, 1);
+        assert_eq!(
+            state(cx),
+            (Some(false), true),
+            "the action opens the summary"
+        );
+        click(cx, right, 2);
+        assert_eq!(
+            state(cx),
+            (Some(false), true),
+            "the second press confirms nothing"
+        );
+
+        // Closing: Cancel is the summary's first control from the left.
+        let mut x = right.x - px(400.);
+        while state(cx).0.is_some() {
+            assert!(x < right.x, "Cancel is on the bar's line");
+            click(cx, gpui::point(x, y), 1);
+            x += px(2.);
+        }
+        let cancel = gpui::point(x + px(4.), y);
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(state(cx), (Some(false), true));
+        click(cx, cancel, 1);
+        assert_eq!(state(cx), (None, true), "Cancel closes the summary");
+        click(cx, cancel, 2);
+        assert_eq!(
+            state(cx),
+            (None, true),
+            "the second press neither opens it again nor turns the deletion off"
+        );
+        click(cx, cancel, 1);
+        assert_ne!(
+            state(cx),
+            (None, true),
+            "a control of the footer lies there"
+        );
+        assert!(!merge_sent(&asked), "nothing written");
+
+        // A single press on the confirm confirms.
+        view.update(cx, |view, cx| {
+            view.finishing = None;
+            view.delete_branch = true;
+            cx.notify();
+        });
+        cx.simulate_keystrokes("cmd-enter");
+        click(cx, right, 1);
+        assert_eq!(
+            state(cx).0,
+            Some(true),
+            "the confirm lies at the action's end"
+        );
+        assert!(merge_sent(&asked));
+    }
+
+    /// The guard on the bar's swaps, alone: a later press of a sequence is taken only on the
+    /// bar its first press was on.
+    #[test]
+    fn a_press_after_a_swap_is_taken_from_the_next_sequence_on() {
+        let footer = Some(FinishBar::Footer { blocked: None });
+        let summary = Some(FinishBar::Summary(Confirm::Offered));
+        let mut guard = finish::BarGuard::default();
+        guard.draw(&footer);
+        assert!(guard.takes(1), "a first press is always taken");
+        guard.draw(&footer);
+        assert!(guard.takes(2), "the bar it began on");
+        guard.draw(&summary);
+        assert!(!guard.takes(2), "swapped since its first press");
+        assert!(!guard.takes(3));
+        assert!(guard.takes(1), "a new sequence");
+        assert!(guard.takes(2));
     }
 
     /// Another writer deletes the branch while a summary is open and not confirmed: the
