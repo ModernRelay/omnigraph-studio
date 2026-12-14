@@ -1029,7 +1029,7 @@ mod tests {
         let outcomes = session.read_with(cx, |session, _| session.outcomes_logged);
         assert_eq!(outcomes, 0, "nothing was written");
 
-        let schema = cx.update(|_, cx| studio_actions::registry::args("studio_node::OpenText", cx));
+        let schema = studio_actions::registry::args("studio_node::OpenText");
         let properties = schema.unwrap()["properties"].clone();
         let mut names: Vec<_> = properties.as_object().unwrap().keys().cloned().collect();
         names.sort();

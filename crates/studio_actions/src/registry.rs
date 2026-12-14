@@ -307,6 +307,33 @@ pub fn palette(name: &str) -> Palette {
         .unwrap_or(Palette::Internal)
 }
 
+/// Each GPUI action's schema function and doc comment by name, its old names too, read from
+/// the actions GPUI collects at build time. No `App` is needed, so a process that never starts
+/// Studio (the `omnigraph-studio` client) describes the registry as the running app does.
+fn gpui_actions() -> &'static HashMap<&'static str, GpuiAction> {
+    static ACTIONS: OnceLock<HashMap<&'static str, GpuiAction>> = OnceLock::new();
+    ACTIONS.get_or_init(|| {
+        let mut actions = HashMap::new();
+        for data in gpui::generate_list_of_all_registered_actions() {
+            let action = GpuiAction {
+                schema: data.json_schema,
+                documentation: data.documentation,
+            };
+            for alias in data.deprecated_aliases {
+                actions.insert(*alias, action);
+            }
+            actions.insert(data.name, action);
+        }
+        actions
+    })
+}
+
+#[derive(Clone, Copy)]
+struct GpuiAction {
+    schema: fn(&mut schemars::SchemaGenerator) -> Option<schemars::Schema>,
+    documentation: Option<&'static str>,
+}
+
 /// The arguments of the action `name` as a JSON Schema that holds its own definitions, or none
 /// when no action has the name. It is GPUI's schema for the action with every object closed
 /// (`additionalProperties: false`), and `{}` for an action without arguments.
@@ -315,9 +342,10 @@ pub fn palette(name: &str) -> Palette {
 /// saved tabs decode through action types and keep keys of their own beside the action's (a
 /// Cards tab's `format`). So GPUI's schema leaves its objects open. A caller that checks
 /// arguments against this schema refuses a field the action would ignore.
-pub fn args(name: &str, cx: &App) -> Option<serde_json::Value> {
+pub fn args(name: &str) -> Option<serde_json::Value> {
+    let action = gpui_actions().get(name)?;
     let mut generator = schemars::SchemaGenerator::default();
-    let Some(schema) = cx.action_schema_by_name(name, &mut generator)? else {
+    let Some(schema) = (action.schema)(&mut generator) else {
         return Some(serde_json::json!({}));
     };
     let mut schema = schema.to_value();
@@ -329,6 +357,148 @@ pub fn args(name: &str, cx: &App) -> Option<serde_json::Value> {
     }
     close(&mut schema);
     Some(schema)
+}
+
+/// What the registry says of one action: its self-description (spec 055), which the door's
+/// client prints (`actions --json`, `describe`), parses arguments by, and builds the skill's
+/// list from, so none of them is written apart from the binary.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Description {
+    pub name: &'static str,
+    /// Its doc comment.
+    pub description: &'static str,
+    /// Its arguments' schema ([`args`]).
+    pub args: serde_json::Value,
+    /// What it changes.
+    pub effect: Effect,
+    /// When it can run.
+    pub available: Available,
+    /// Arguments that build it: each required one, with a placeholder of its type.
+    pub example: serde_json::Value,
+}
+
+impl serde::Serialize for Effect {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Effect::Window => "window",
+            Effect::Views => "views",
+            Effect::Outside => "outside",
+            Effect::Graph => "graph",
+        })
+    }
+}
+
+impl serde::Serialize for Available {
+    /// `"focus"`, or `{"when": reason}`.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        match self {
+            Available::Focus => serializer.serialize_str("focus"),
+            Available::When(reason) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("when", reason)?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// The description of the Studio action `name`, whoever may run it; none for a name that is not
+/// a Studio action's.
+pub fn describe(name: &str) -> Option<Description> {
+    let (name, entry) = declared().get_key_value(name)?;
+    let args = args(name)?;
+    let description = gpui_actions()
+        .get(name)
+        .and_then(|action| action.documentation)
+        .unwrap_or_default();
+    Some(Description {
+        name,
+        description,
+        example: example(&args, &args),
+        args,
+        effect: entry.effect(),
+        available: entry.available(),
+    })
+}
+
+/// Every action offered to agents ([`Reach::Agents`]), described, by name.
+pub fn offered() -> Vec<Description> {
+    let mut offered: Vec<Description> = entries()
+        .filter(|(_, entry)| matches!(entry.reach(), Reach::Agents(_)))
+        .filter_map(|(name, _)| describe(name))
+        .collect();
+    offered.sort_by_key(|description| description.name);
+    offered
+}
+
+/// A value of `schema`'s shape: an object with each required property, a placeholder string
+/// naming what it holds, the first of an enumeration, and the least of a number. `root` holds
+/// the definitions a `$ref` names.
+fn example(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let found = reference
+            .strip_prefix("#/$defs/")
+            .and_then(|name| root.get("$defs")?.get(name));
+        return found.map_or(Value::Null, |schema| example(schema, root));
+    }
+    if let Some(first) = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+    {
+        return first.clone();
+    }
+    if let Some(constant) = schema.get("const") {
+        return constant.clone();
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(choices) = schema.get(key).and_then(Value::as_array) {
+            let shaped = choices
+                .iter()
+                .find(|choice| choice.get("type") != Some(&json!("null")));
+            return shaped.map_or(Value::Null, |choice| example(choice, root));
+        }
+    }
+    let kind = match schema.get("type") {
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|kind| *kind != "null")
+            .unwrap_or("null"),
+        _ if schema.get("properties").is_some() => "object",
+        _ => return json!({}),
+    };
+    match kind {
+        "object" => {
+            let required: Vec<&str> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let mut object = serde_json::Map::new();
+            for name in required {
+                let property = properties.and_then(|properties| properties.get(name));
+                let value = match property {
+                    Some(property) if property.get("type") == Some(&json!("string")) => {
+                        json!(format!("<{name}>"))
+                    }
+                    Some(property) => example(property, root),
+                    None => Value::Null,
+                };
+                object.insert(name.to_owned(), value);
+            }
+            Value::Object(object)
+        }
+        "array" => json!([]),
+        "string" => json!("<text>"),
+        "integer" | "number" => schema.get("minimum").cloned().unwrap_or(json!(0)),
+        "boolean" => json!(false),
+        _ => Value::Null,
+    }
 }
 
 /// Closes every object schema in `schema`: a property it does not name is refused.
@@ -380,8 +550,9 @@ pub fn is_available(action: &dyn Action, cx: &App) -> bool {
     unavailable(action, cx).is_none()
 }
 
-/// Why `action` is not available now, or none when it is.
-fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
+/// Why `action` is not available now, as its entry says, or none when it is. Whether GPUI's
+/// dispatch reaches it where the person is, GPUI says.
+pub fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
     let name = action.name();
     let Available::When(reason) = entry(name)?.available() else {
         return None;
@@ -519,17 +690,62 @@ mod tests {
 
     /// The arguments' schema closes every object, its definitions' too, and is `{}` for an
     /// action without arguments.
+    #[test]
+    fn the_arguments_schema_is_closed() {
+        let open = args("studio_graph::OpenSavedView").unwrap();
+        assert_eq!(open["additionalProperties"], false);
+        assert_eq!(open["required"], serde_json::json!(["id"]));
+        let hide = args("studio_canvas::HideNodes").unwrap();
+        assert_eq!(hide["additionalProperties"], false);
+        assert_eq!(hide["$defs"]["NodeId"]["additionalProperties"], false);
+        assert_eq!(args("studio::GoBack").unwrap(), serde_json::json!({}));
+        assert!(args("studio::NoSuchAction").is_none());
+    }
+
+    /// The registry describes the actions offered to agents without an `App`, each with its doc
+    /// comment, closed schema, effect, availability and arguments that build it.
     #[gpui::test]
-    fn the_arguments_schema_is_closed(cx: &mut gpui::TestAppContext) {
+    fn the_registry_describes_what_it_offers(cx: &mut gpui::TestAppContext) {
+        let offered = offered();
+        assert!(offered.windows(2).all(|pair| pair[0].name < pair[1].name));
+        let close = offered
+            .iter()
+            .find(|description| description.name == "studio::CloseTab")
+            .expect("CloseTab is offered");
+        assert!(close.description.starts_with("Close one tab by its id"));
+        assert_eq!(close.effect, Effect::Window);
+        assert_eq!(close.available, Available::Focus);
+        assert_eq!(close.example, serde_json::json!({"tab": "<tab>"}));
+        let json = serde_json::to_value(close).unwrap();
+        assert_eq!(json["effect"], "window");
+        assert_eq!(json["available"], "focus");
+        assert!(
+            offered
+                .iter()
+                .all(|d| matches!(d.effect, Effect::Window | Effect::Views))
+        );
+        assert!(
+            offered.iter().all(|d| d.name != "studio::Quit"),
+            "the person's alone"
+        );
+        assert_eq!(
+            describe("studio::Quit").map(|d| d.effect),
+            Some(Effect::Outside)
+        );
+        assert!(
+            describe("editor::Copy").is_none(),
+            "Zed's actions have no entry"
+        );
         cx.update(|cx| {
-            let open = args("studio_graph::OpenSavedView", cx).unwrap();
-            assert_eq!(open["additionalProperties"], false);
-            assert_eq!(open["required"], serde_json::json!(["id"]));
-            let hide = args("studio_canvas::HideNodes", cx).unwrap();
-            assert_eq!(hide["additionalProperties"], false);
-            assert_eq!(hide["$defs"]["NodeId"]["additionalProperties"], false);
-            assert_eq!(args("studio::GoBack", cx).unwrap(), serde_json::json!({}));
-            assert!(args("studio::NoSuchAction", cx).is_none());
+            for description in &offered {
+                assert!(
+                    cx.build_action(description.name, Some(description.example.clone()))
+                        .is_ok(),
+                    "{}'s example builds it: {}",
+                    description.name,
+                    description.example
+                );
+            }
         });
     }
 

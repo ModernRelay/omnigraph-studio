@@ -128,7 +128,7 @@ fn the_palette_leaves_out_what_it_left_out_before(cx: &App) {
 fn every_arguments_schema_is_complete(cx: &App) {
     let mut with_arguments = 0;
     for (name, _) in registry::entries() {
-        let schema = registry::args(name, cx).unwrap_or_else(|| panic!("{name}: no schema"));
+        let schema = registry::args(name).unwrap_or_else(|| panic!("{name}: no schema"));
         if schema == json!({}) {
             assert!(
                 cx.build_action(name, None).is_ok(),
