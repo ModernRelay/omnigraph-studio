@@ -53,6 +53,7 @@ use crate::scope_menu::{ReviewCommit, ScopeMenu};
 use crate::summary;
 
 mod finish;
+use finish::{Confirm, FinishBar};
 mod outline;
 mod record;
 
@@ -526,6 +527,8 @@ pub struct ReviewView {
     selected_leaf: Option<usize>,
     /// The summary of what the footer's action does, open, running or done (spec 054).
     finishing: Option<finish::Finishing>,
+    /// Keeps a multiple click from acting on the bar under the changes once it swapped.
+    bar_guard: finish::BarGuard,
     /// The selected node's relationships the branch did not change, read at the head.
     relations: record::Relations,
     /// The selected change: an entity's own, or one relationship on its card.
@@ -774,6 +777,7 @@ impl ReviewView {
             digests_made: 0,
             selected_leaf: None,
             finishing: None,
+            bar_guard: finish::BarGuard::default(),
             relations: record::Relations::default(),
             selected: None,
             inspected: None,
@@ -2513,12 +2517,16 @@ impl ReviewView {
     #[cfg(test)]
     pub fn merge(&mut self, cx: &mut Context<Self>) {
         let bound = self.bound_head.clone();
-        self.merge_at(bound, cx);
+        let delete = self.delete_after_merge(cx);
+        self.merge_at(bound, delete, cx);
     }
 
-    /// [`Self::merge`] of the branch only while its head is `bound`: a finish's plan passes
-    /// the head its own writes left (spec 054), never one a read since took in its place.
-    pub(crate) fn merge_at(&mut self, bound: Option<String>, cx: &mut Context<Self>) {
+    /// [`Self::merge`] of the branch only while its head is `bound`, deleting it when `delete`:
+    /// a finish's plan passes the head its own writes left (spec 054), never one a read since
+    /// took in its place, and the deletion its summary said, decided when the summary was made.
+    /// Nothing read here or since, neither the checkbox nor what the credential may do,
+    /// changes it: the server refuses a deletion it does not allow, and the merge says so.
+    pub(crate) fn merge_at(&mut self, bound: Option<String>, delete: bool, cx: &mut Context<Self>) {
         if !self.mergeable(cx) || self.merge_refusal(cx).is_some() {
             return;
         }
@@ -2556,7 +2564,6 @@ impl ReviewView {
             let Ok(task) = this.update(cx, |this, cx| {
                 this.merge = MergeState::Merging;
                 cx.notify();
-                let delete = this.delete_after_merge(cx);
                 // The session's log keeps the heads the merge is sent over with its outcome.
                 let sent = MergeSent {
                     source_head: bound.clone(),
@@ -4323,6 +4330,13 @@ impl Render for ReviewView {
             context.add("finishing");
         }
         let decides = self.decides() && self.data.is_some();
+        // What the bar under the changes holds: it is drawn from this, and its keys are
+        // registered from it, as its buttons are enabled (constitution VIII).
+        self.sync_merge_step();
+        let bar = self.finish_bar(cx);
+        let finishes = bar == Some(FinishBar::Footer { blocked: None });
+        let confirms = bar == Some(FinishBar::Summary(Confirm::Offered));
+        let summary = matches!(bar, Some(FinishBar::Summary(_)));
         v_flex()
             .key_context(context)
             .track_focus(&self.focus_handle)
@@ -4356,16 +4370,16 @@ impl Render for ReviewView {
                     this.reject_level(outline::Level::Branch, cx)
                 }))
             })
-            // The footer's action is registered only while it can run, as its button says
-            // (constitution VIII).
-            .when(self.finish_blocked(cx).is_none(), |view| {
+            .when(finishes, |view| {
                 view.on_action(cx.listener(|this, _: &Finish, _, cx| this.finish(cx)))
             })
-            .when(self.finishing.is_some(), |view| {
+            .when(confirms, |view| {
                 view.on_action(
                     cx.listener(|this, _: &ConfirmFinish, _, cx| this.confirm_finish(cx)),
                 )
-                .on_action(cx.listener(|this, _: &CancelFinish, _, cx| this.cancel_finish(cx)))
+            })
+            .when(summary, |view| {
+                view.on_action(cx.listener(|this, _: &CancelFinish, _, cx| this.cancel_finish(cx)))
             })
             // Edit is registered only while the credential may change the branch, as its
             // button is enabled (constitution VIII).
@@ -4394,8 +4408,7 @@ impl Render for ReviewView {
             }))
             .child(header)
             .child(body)
-            .children(self.render_finishing(cx))
-            .children(self.render_footer(cx))
+            .children(self.render_finish_bar(bar, cx))
     }
 }
 
@@ -5404,6 +5417,337 @@ pub(crate) mod tests {
                 || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))),
             "looking and deciding write nothing"
         );
+    }
+
+    /// The review offers one merge at a time (spec 054, Footer and Summary): the bar under the
+    /// changes holds the footer, or the summary in its place, never both, and the keys follow
+    /// it: ⌘↵ opens, Esc closes, ↵ confirms. Asked of [`ReviewView::finish_bar`], which the
+    /// bar is drawn from, so it holds in every build profile.
+    #[gpui::test]
+    async fn the_review_offers_one_merge_at_a_time(cx: &mut gpui::TestAppContext) {
+        let (view, cx, asked) = finishing_review(cx);
+        let bar = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let bar = view.update(cx, |view, cx| view.finish_bar(cx));
+            let keys = cx.update(|window, cx| {
+                (
+                    window.is_action_available(&Finish, cx),
+                    window.is_action_available(&ConfirmFinish, cx),
+                )
+            });
+            (bar, keys)
+        };
+        let footer = Some(FinishBar::Footer { blocked: None });
+        let summary = |confirm| Some(FinishBar::Summary(confirm));
+        assert_eq!(
+            bar(cx),
+            (footer.clone(), (true, false)),
+            "at rest, the footer"
+        );
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(
+            bar(cx),
+            (summary(Confirm::Offered), (false, true)),
+            "open, the summary alone"
+        );
+        cx.simulate_keystrokes("escape");
+        assert_eq!(bar(cx), (footer, (true, false)), "closed, the footer again");
+        cx.simulate_keystrokes("cmd-enter");
+        cx.simulate_keystrokes("enter");
+        assert!(merge_sent(&asked), "confirmed, the merge is sent");
+        assert_eq!(
+            bar(cx),
+            (summary(Confirm::Sent), (false, false)),
+            "run and done, the summary stays the one bar"
+        );
+    }
+
+    /// The bar's controls swap in place: the summary's confirm lies where the footer's action
+    /// was, and the footer's action or checkbox where Cancel was. A double click that opens or
+    /// closes the summary acts once; its second press reaches no control of the bar it did not
+    /// start on, in either direction. A single press then reaches what lies there, which shows
+    /// the second press had a control under it.
+    #[gpui::test]
+    async fn a_double_click_acts_once_on_the_bar_it_started_on(cx: &mut gpui::TestAppContext) {
+        let (view, cx, asked) = finishing_review(cx);
+        // Both bars end at the window's bottom right, their buttons on one line there.
+        let size = cx.update(|window, _| window.viewport_size());
+        let y = size.height - px(space::LG) - px(6.);
+        let right = gpui::point(size.width - px(space::EDGE) - px(4.), y);
+        let click = |cx: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>, count: usize| {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                button: gpui::MouseButton::Left,
+                click_count: count,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                button: gpui::MouseButton::Left,
+                click_count: count,
+            });
+            cx.run_until_parked();
+        };
+        let state = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                (
+                    view.finishing.as_ref().map(|finishing| finishing.started),
+                    view.delete_branch,
+                )
+            })
+        };
+
+        // Opening: the first press is on the footer's action, the second on the confirm.
+        click(cx, right, 1);
+        assert_eq!(
+            state(cx),
+            (Some(false), true),
+            "the action opens the summary"
+        );
+        click(cx, right, 2);
+        assert_eq!(
+            state(cx),
+            (Some(false), true),
+            "the second press confirms nothing"
+        );
+
+        // Closing: Cancel is the summary's first control from the left.
+        let mut x = right.x - px(400.);
+        while state(cx).0.is_some() {
+            assert!(x < right.x, "Cancel is on the bar's line");
+            click(cx, gpui::point(x, y), 1);
+            x += px(2.);
+        }
+        let cancel = gpui::point(x + px(4.), y);
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(state(cx), (Some(false), true));
+        click(cx, cancel, 1);
+        assert_eq!(state(cx), (None, true), "Cancel closes the summary");
+        click(cx, cancel, 2);
+        assert_eq!(
+            state(cx),
+            (None, true),
+            "the second press neither opens it again nor turns the deletion off"
+        );
+        click(cx, cancel, 1);
+        assert_ne!(
+            state(cx),
+            (None, true),
+            "a control of the footer lies there"
+        );
+        assert!(!merge_sent(&asked), "nothing written");
+
+        // A single press on the confirm confirms.
+        view.update(cx, |view, cx| {
+            view.finishing = None;
+            view.delete_branch = true;
+            cx.notify();
+        });
+        cx.simulate_keystrokes("cmd-enter");
+        click(cx, right, 1);
+        assert_eq!(
+            state(cx).0,
+            Some(true),
+            "the confirm lies at the action's end"
+        );
+        assert!(merge_sent(&asked));
+    }
+
+    /// The guard on the bar's swaps, alone: a later press of a sequence is taken only on the
+    /// bar its first press was on.
+    #[test]
+    fn a_press_after_a_swap_is_taken_from_the_next_sequence_on() {
+        let footer = Some(FinishBar::Footer { blocked: None });
+        let summary = Some(FinishBar::Summary(Confirm::Offered));
+        let mut guard = finish::BarGuard::default();
+        guard.draw(&footer);
+        assert!(guard.takes(1), "a first press is always taken");
+        guard.draw(&footer);
+        assert!(guard.takes(2), "the bar it began on");
+        guard.draw(&summary);
+        assert!(!guard.takes(2), "swapped since its first press");
+        assert!(!guard.takes(3));
+        assert!(guard.takes(1), "a new sequence");
+        assert!(guard.takes(2));
+    }
+
+    /// Another writer deletes the branch while a summary is open and not confirmed: the
+    /// confirm is shown disabled, saying why in the words that keep the footer from deciding,
+    /// and ↵ is not registered.
+    #[gpui::test]
+    async fn a_summary_of_a_branch_deleted_since_cannot_be_confirmed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, asked) = finishing_review(cx);
+        cx.simulate_keystrokes("cmd-enter");
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session.clone());
+        session.update(cx, |session, cx| {
+            session.branches = graph_store::Loadable::Loaded(vec!["main".into()]);
+            cx.emit(graph_store::SessionEvent::BranchesChanged);
+        });
+        cx.run_until_parked();
+        let deleted = "feature was deleted".to_owned();
+        view.update(cx, |view, cx| {
+            assert_eq!(
+                view.finish_bar(cx),
+                Some(FinishBar::Summary(Confirm::Refused(deleted)))
+            );
+        });
+        assert!(!cx.update(|window, cx| window.is_action_available(&ConfirmFinish, cx)));
+        assert!(cx.update(|window, cx| window.is_action_available(&CancelFinish, cx)));
+        // A ↵ that was on its way before the frame that withdrew it does nothing.
+        view.update(cx, |view, cx| view.confirm_finish(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.finishing.as_ref().unwrap().started);
+        });
+        assert!(!merge_sent(&asked));
+    }
+
+    /// The deletion is decided once, when the summary is made, and the merge sends what its
+    /// summary said: a 403 elsewhere that drops what the credential may do, the deletion's
+    /// refusal included, does not turn a "keep" into a deletion. A confirmed deletion the
+    /// server then refuses is lost, and the summary says so.
+    #[gpui::test]
+    async fn a_merge_deletes_the_branch_only_as_its_summary_said(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let forbidden = json!({ "error": "forbidden", "code": "forbidden", "disposition": { "action": "refresh", "effects": "none" } });
+        for may_delete in [false, true] {
+            let mut actions = vec!["read", "change", "branch_merge"];
+            if may_delete {
+                actions.push("branch_delete");
+            }
+            let access = json!({ "graph_id": "knowledge", "actor_id": "act-dev", "graph_wide": ["read"], "actions": actions });
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let over = {
+                let (dropped, forbidden) = (dropped.clone(), forbidden.clone());
+                move |path: &str, query: &str, sent: &str| {
+                    if path.ends_with("/access") && query.contains("branch=other") {
+                        // A 403 on another branch: what the credential may do is dropped, and
+                        // read again, which fails, so it stays unknown.
+                        dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Some((403, forbidden.clone()));
+                    }
+                    if path.ends_with("/access")
+                        && dropped.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Some((
+                            500,
+                            json!({ "error": "busy", "code": "internal", "disposition": { "action": "retry", "effects": "none" } }),
+                        ));
+                    }
+                    // The server deletes nothing this time.
+                    (path.ends_with("/branches/merge") && sent.contains("\"delete_branch\":true")).then(|| {
+                        let merge = json!({ "graph_commit_id": "m3", "graph_manifest_version": 4, "kind": "published", "created_at": 0, "parent_commit_id": "m2", "merged_parent_commit_id": "f2" });
+                        (200, json!({ "source": "feature", "target": "main", "outcome": "merged", "commit": merge, "branch_deleted": false, "branch_delete_error_details": { "error": "the policy keeps it" } }))
+                    })
+                }
+            };
+            let (session, asked) = review_server_with(
+                Some(access),
+                false,
+                None,
+                "f2",
+                |_| (500, json!({})),
+                over,
+                cx,
+            );
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                ReviewView::new(session.clone(), "feature".into(), "main".into(), window, cx)
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                assert_eq!(view.delete_after_merge(cx), may_delete);
+                view.finish(cx);
+                let step = &view.finishing.as_ref().expect("the summary is open").steps[0];
+                assert!(
+                    matches!(step.kind, finish::StepKind::Merge { delete } if delete == may_delete)
+                );
+                let then = if may_delete {
+                    ", then delete feature."
+                } else {
+                    ", and keep feature."
+                };
+                assert!(step.words.ends_with(then), "{}", step.words);
+            });
+            session.update(cx, |session, cx| {
+                session.read_access(graph_store::AccessScope::branch("other"), cx)
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                assert!(view.delete_after_merge(cx), "the refusal was dropped");
+                view.confirm_finish(cx);
+            });
+            cx.run_until_parked();
+            let merges: Vec<String> = asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))
+                .cloned()
+                .collect();
+            assert_eq!(merges.len(), 1, "{merges:?}");
+            assert_eq!(
+                merges[0].contains("\"delete_branch\":true"),
+                may_delete,
+                "{merges:?}"
+            );
+            view.read_with(cx, |view, _| {
+                let step = &view.finishing.as_ref().unwrap().steps[0];
+                let finish::StepState::Done(words) = &step.state else {
+                    panic!("{:?}", step.state);
+                };
+                assert_eq!(
+                    words.contains("feature was not deleted: the policy keeps it."),
+                    may_delete,
+                    "{words}"
+                );
+                assert!(!view.branch_deleted);
+            });
+        }
+    }
+
+    /// A review of `feature` with two people added, read whole, focused, with the summary's
+    /// keys bound; and the requests its server was asked since it was read.
+    fn finishing_review(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<ReviewView>,
+        &mut gpui::VisualTestContext,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("cmd-enter", Finish, Some("Review")),
+                gpui::KeyBinding::new("enter", ConfirmFinish, Some("Review && finishing")),
+                gpui::KeyBinding::new("escape", CancelFinish, Some("Review && finishing")),
+            ]);
+        });
+        let (session, asked) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        cx.run_until_parked();
+        asked.lock().unwrap().clear();
+        (view, cx, asked)
+    }
+
+    /// Whether a write was sent: an undo, or a merge that is not a dry run.
+    fn merge_sent(asked: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> bool {
+        asked.lock().unwrap().iter().any(|r| {
+            r.contains("/mutate")
+                || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))
+        })
     }
 
     /// The inspector shows the node whose card holds the selected change (spec 020), read where
@@ -7599,8 +7943,11 @@ pub(crate) mod tests {
                 view.plan().map(|plan| plan.label("main")).as_deref(),
                 Some("Merge into main")
             );
-            assert!(view.render_footer(cx).is_some(), "the footer offers it");
-            assert_eq!(view.finish_blocked(cx), None);
+            assert_eq!(
+                view.finish_bar(cx),
+                Some(FinishBar::Footer { blocked: None }),
+                "the footer offers it"
+            );
             view.finish(cx);
             let words = &view.finishing.as_ref().unwrap().steps[0].words;
             assert_eq!(

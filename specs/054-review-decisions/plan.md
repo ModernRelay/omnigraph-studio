@@ -3,7 +3,8 @@
 Status: in progress · 2026-12-05 · step 1 built (`crates/review/src/decisions.rs`,
 `crates/review/src/view.rs`, `graph_store::fixes::undo_queries`), and on 2026-12-07 changed so an
 undecided change is merged (Design, The rule) and fixed after an independent review (Validation
-log); steps 2 and 3 open (Deferred).
+log), and on 2026-12-11 so the summary takes the footer's place (Design, Footer and Summary),
+fixed after a review of that change on 2026-12-14 (Corrections); steps 2 and 3 open (Deferred).
 Supersedes spec 008's Review layouts (Feed and Split), its Mark reviewed and its per-change
 Revert; spec 008's reading, fixing and merging stand.
 
@@ -40,6 +41,8 @@ and the only way to keep a change out is Revert, a write sent at once, one chang
   the footer's one action states what it will do; its summary lists each write with its branch,
   and deleting a branch says its commits are lost and that this cannot be undone.
 - V (nothing moves under you): deciding never removes or reorders a row; marks change in place.
+  The review's one action stays at the bottom right: the summary's confirm opens where the
+  footer's action was.
 - VI (every control explains itself): every decision button shows its key; a decision that
   cannot be made says why on the disabled control.
 - VIII (keyboard first): every decision is an action with a binding, in the palette while a
@@ -240,7 +243,9 @@ on its row, a kind's glyph only where its type mixes kinds.
   looked at", then while changes are undone "· 3 rejected" (rejected, or following a rejection),
   and when conflicts keep the target's version "· 2 conflicts keep main's version"; Next unseen (N)
   while a leaf is unseen; what the dry run says ("Merges cleanly into main"); "Delete the branch
-  after merging" (spec 008) while a merge is what Finish does; and **one action**, ⌘↵. Its
+  after merging" (spec 008) while a merge is what Finish does; and **one action**, ⌘↵. While the
+  summary is open it takes the footer's place (below), so the review shows one merge (or
+  delete) at a time and the bar under the changes says which step the person is in. Its
   status text (the progress, the dry run's words, why the review decides nothing) is one size and
   style, muted at the body size, the size of its buttons' labels and its checkbox's; its buttons
   are the standard size and their keys are drawn as every button's are. The action's label
@@ -270,14 +275,41 @@ on its row, a kind's glyph only where its type mixes kinds.
   such as a `@card` bound, or an entity only the target changed: a notice under the header shows
   it in the server's words with Show conflicts), and for Delete branch when the credential may
   not delete it.
-- **Summary** (a strip above the footer, opened by ⌘↵ or the action): its title ("Merge into
-  main" or "Delete the branch"), the numbered steps, Cancel (esc) and the primary button (↵):
+- **Summary** (opened by ⌘↵ or the action, in the footer's place until it is closed): its title
+  ("Merge into main" or "Delete the branch"), the numbered steps, Cancel (esc) and the primary
+  button (↵) at the bottom right, where the footer's action was. The bar under the changes is
+  one or the other, never both: drawn above the footer, its filled Merge stood over the
+  footer's filled "Merge 9 changes", two primary merges at once (2026-12-11). What the bar holds
+  is a value, `finish::FinishBar` (the footer with no action and why, the footer and whether
+  its action may run, or the summary and its confirm), worked out from the view's state by one
+  function, `ReviewView::finish_bar`. The bar is drawn from it, ⌘↵ and ↵ are registered from
+  it, and the footer's action and the confirm run only as it says, so a second merge on screen
+  is not a state the bar can hold, and what is drawn and what a key does are one answer.
+  The confirm is offered, shown disabled with why, or gone once confirmed
+  (`finish::Confirm`). It is disabled for the same reasons that keep the footer from deciding
+  (the branch deleted, its head moved, the review read again), then for the summary's own (an
+  undo that cannot be made, the undo being made), the reason beside it. A ↵ pressed before the
+  frame that withdrew the confirm does nothing, and that frame says why.
+  The bar's controls swap in place: the confirm opens where the action was, and closing the
+  summary puts the footer's action and checkbox where Cancel was. A bar drawn otherwise than
+  the frame before takes no later press of a multiple click begun before (`finish::BarGuard`,
+  on the whole bar), in either direction, so a double click acts once, on the control the
+  person saw. Its steps:
   1. "Undo on ops/update-action-items: remove 2 entities the branch added, bound to the head you
      reviewed (FNAMHAFS)." and "… put 3 entities back as at the fork, bound to the commit before,
      so main keeps its version of 2 conflicts." (one write when the undo holds only one kind)
   2. "Merge 21 changes into main, 12 of which you haven't looked at, then delete
      ops/update-action-items." (without the unseen clause when every one was looked at; "Merge
-     ops/update-action-items's history into main; it changes nothing" when no change remains)
+     ops/update-action-items's history into main; it changes nothing" when no change remains;
+     "…, and keep ops/update-action-items." when the footer's checkbox was cleared or may not
+     be set, since the checkbox is not shown while the summary is). Whether the merge deletes
+     the branch is decided once, when the summary is made, and held in the step
+     (`StepKind::Merge { delete }`): the step's words and the merge's request both read it, and
+     `merge_at` takes it as given, reading neither the checkbox nor what the credential may do
+     again. What the credential may do can be dropped while a summary is open (a 403 elsewhere
+     drops every answer), so a "keep" read again could become a deletion; held in the plan, a
+     confirmed merge can only lose its deletion, when the server refuses it ("Merged as
+     M3. ops/update-action-items was not deleted: …"), never gain one
 
   under them, while unseen changes go in: "Changes you haven't looked at go in as they are
   (12): reject one to keep it out." For Delete branch: "Delete ops/update-action-items,
@@ -444,6 +476,9 @@ Removed: `AcceptAndNext` (⌘Y), `RevertAndNext` (⌥⌘Z), `SwitchLayout` (⇧�
 | Type rows without spec 033's Existing and New sections | Keep the sections | The type row's counts say "+1 ~2"; the sections split one type into two rows to decide |
 | Decisions live in the review tab | Persist them with the window; in the session's drafts | A first slice; persisting is step 3. The session's drafts are values to write, these are verdicts on someone else's writes |
 | One action whose label says what happens | Accept all and Merge as separate buttons | The person asked for one smooth path; the label is the summary in a line |
+| The summary takes the footer's place while it is open (2026-12-11) | (a) The footer stays, its action turned into the confirm, the steps in a strip above it; (b) both stay, the footer's action dimmed or outlined; (c) a modal dialog | The person found two Merge buttons, one over the other, and could not tell which acted. (a) keeps the progress, Next unseen and the checkbox on screen while none of them acts (the checkbox was disabled and N unbound while the summary was open): controls that do nothing in this step. (b) still draws two merges. (c) hides the change the person may want to look at again, and is a second surface for one step. In the footer's place the bar under the changes is one step at a time: deciding, then confirming, running and done. What the footer said that the step needs moves into the summary: the unseen count (its own line), the conflicts kept (the undo's words), the delete-after-merge choice (the merge step's words, either way). The controls swapping under the pointer is a double-click hazard the separate strip did not have, in both directions; the bar takes no later press of a multiple click begun on a bar drawn otherwise (2026-12-14) |
+| What the bar holds is one value, `finish::FinishBar`, from one function of the view's state (2026-12-14) | Draw the footer or the summary by branching on `finishing` in the renderer, and guard each key and button by its own check | Separate checks drifted: the confirm stayed enabled for a branch since deleted while `confirm_finish` silently refused, and the test of "one merge" read drawn elements by debug selector, which only debug builds record. One value makes two merges unrepresentable, draws the reason beside a disabled confirm, registers ↵ only where it runs, and is what the test asks, in every build profile |
+| The deletion after a merge is decided when the summary is made, and held in its merge step (2026-12-14) | Read the checkbox and what the credential may do when the merge is sent | Read twice, the summary could say "and keep feature" and the merge delete it: a 403 elsewhere drops what the credential may do between the two reads, and the checked default then wins. Held once, the words and the request cannot disagree; the server may still refuse the deletion, which the step reports |
 | A row shows only its exceptions (round 4) | A mark on every row (○ ✓ – ✕), the kind's glyph on every row, a Whole branch row | The person found the outline crowded. An untouched change is merged, so untouched is the default and looks plain; each fact is said once (totals in the header, a kind by the type's count unless its type mixes kinds); actions show only where the person works (the row hovered or selected, the context menus, the keys) |
 | Looked at is not a decision, and comes from opening a change (round 4) | Accept as a "looked at" verdict; a separate Mark seen button | Accept read as approval, and a verdict joined the dependency rules: accepting a relationship took back its end's rejection. Looking constrains nothing, so it is a second set beside the rejections, and opening a change is the look, as reading a message marks it read; U takes it back |
 | The entity the review opens on is looked at (round 4) | Only a change the person moved to | The record shows it whole; leaving it unseen while it is read would count it unseen in the summary. Folding or filtering the selection away shows another, which is looked at too |
@@ -516,8 +551,33 @@ Engine changes ([spec 012](../012-omnigraph-engine-changes/plan.md),
 | 2026-12-08 | Round 4 frames | `crates/studio/examples/snapshot.rs` against `script/dev-server` (Omnigraph `0.17.1`): `review-uniform` (4 Companies changed, 3 Persons added), `review-demo` (mixed types, two conflicts; Lamport Group and Theo Brandt rejected, a conflict row hovered), the header's ⋯ menu, a type's and an entity's context menu; the same with the round-3 build | As the Outline section says |
 | 2026-12-08 | The footer's action names only the act and what goes in; the progress beside it says what is rejected and what keeps main's version, and the accessible description all of it | `review` `decisions::tests::an_undecided_change_is_merged`, `a_conflict_keeps_the_targets_version_whatever_was_looked_at_before`, `a_label_groups_its_counts`, `a_label_names_only_what_goes_in`; `the_keys_look_and_reject_at_each_level` (the progress with one and with every change rejected). Offscreen snapshots (`crates/studio/examples/snapshot.rs`, 1440×900) against `script/dev-server` (Omnigraph `0.16.0`): `review-clean` (3 Companies moved city, 4 Persons retitled, 2 added) and `review-conflicts` (the same, with main retitling person-000002 and moving company-00004 after the fork), before and after | Pass: "Merge 9 changes" with nothing decided; "2 of 9 looked at · 2 rejected" beside "Merge 7 changes"; "4 of 9 looked at · 1 rejected · 2 conflicts keep main's version" beside "Merge 6 changes"; "9 of 9 looked at · 9 rejected" beside "Delete branch" |
 | 2026-12-08 | Four visual defects in the review, each fixed in the design system | `studio_ui` `ds::button::tests::rows_keep_apart_and_selection_outweighs_hover` (two `ds::list_row`s `space::ROW_GAP` apart; selection's alpha at least 1.5× hover's) and `a_lead_is_centred_on_the_first_line_of_its_name` (the lead's middle within 0.5 px of the name's at 16 and 22 px rems, with a value three lines tall). Offscreen snapshots (`crates/studio/examples/snapshot.rs`, 1440×900) against `script/dev-server` (Omnigraph `0.16.0`), `review-clean`, before (541b7b2) and after: Turing AI selected with Berners-Lee Labs below it hovered; Turing AI rejected; Donald Dijkstra, whose title wraps | Before: the selected and hovered outline rows were 4.7 % and 2.9 % of one grey and touched; the property dot sat on a fixed 6 px offset; the header read "✕ Rejected X" with the key at Zed's 14 px beside a 12 px label; the footer mixed 10 px status text with 12 px labels and 14 px keys. After: selection at the theme's selection grey (7.8 %) over hover's 2.9 %, 2 px apart; the dot is centred on the name's line and stays on the first line of a wrapped value; "Rejected X" and "Edit ↵"; the footer's text at 12 px and its keys at 11 px |
+| 2026-12-11 | The review offers one merge (or delete) at a time: the summary in the footer's place; a double click on the action confirms nothing; the keys still open, close and confirm | `review` `the_review_offers_one_merge_at_a_time` (the drawn action and confirm by debug selector; a double click at the action's right end, which the confirm then covers; ⌘↵, Esc, ↵). On main's drawing it fails with both drawn, `(true, true)`; without `finish::second_click`, at "a double click confirms nothing". Offscreen snapshots (`crates/studio/examples/snapshot.rs`, 1440×900, Linux headless) against `script/dev-server` (Omnigraph `0.18.1`), branch `review-demo` (2 Persons retitled, 1 Company moved city, 1 Person and 1 Company added) and a branch per merged run, light and dark, before (`origin/main`, ffd49ff) and after: at rest, ⌘↵, ↵ while the merge runs, and done | Pass. Before: the summary's filled Merge over the footer's filled "Merge 5 changes"; while the merge ran, the footer's progress, Next unseen, checkbox and action stayed under the running summary, the action cut off at the window's edge. After: the summary alone in the footer's place, its Merge at the bottom right; running and done, the summary alone, then Close. In both, the Linux headless snapshot draws Cancel, Merge and Edit without their keys (↵, Esc), while Close shows Esc: not changed here |
+| 2026-12-14 | A review of #225 found four defects; each fixed so the wrong state cannot be made (Corrections) | `review` `the_review_offers_one_merge_at_a_time` (asks `finish_bar` and the registered keys: the footer at rest, the summary alone with ⌘↵, the footer after Esc, the summary alone with its confirm gone after ↵); `a_double_click_acts_once_on_the_bar_it_started_on` (pointer events at the bar's bottom right, and at Cancel, found by single presses from the left: opening, the second press confirms nothing; closing, it neither opens the summary again nor clears the checkbox; a single press after each reaches the control there); `a_press_after_a_swap_is_taken_from_the_next_sequence_on` (`BarGuard` alone); `a_summary_of_a_branch_deleted_since_cannot_be_confirmed` (the branch list loses `feature` with the summary open: confirm `Refused("feature was deleted")`, ↵ not registered, a ↵ already on its way sends nothing); `a_merge_deletes_the_branch_only_as_its_summary_said` (access refusing `branch_delete`, then a 403 on another branch and a failing read again: the summary said keep, the request sends no deletion; access allowing it and a server that keeps the branch: the step says it was not deleted). Run with `cargo test -p review` and `cargo test -p review --profile release-fast`. Each new test fails with its fix taken out: the merge re-reading the deletion sends `"delete_branch":true`; without the guard the second press confirms; a guard on opening alone lets the second press on Cancel open the summary again; a confirm not reading `decides_not` is `Summary(Offered)` | Pass in both profiles. Under `release-fast` one other test of the crate fails, on main too: `branches::tests::the_branches_button_marks_a_branch_besides_main` finds its dot by debug selector, which that profile does not record; not changed here |
 
 ## Corrections
+
+- 2026-12-14 · A review of #225 found four defects in the summary taking the footer's place.
+  (1) The summary built its "keep"/"delete" words from the checkbox and what the credential may
+  do, and the merge read both again before sending; a 403 elsewhere drops what the credential
+  may do, the checked default then won, and a summary that said "and keep feature" deleted it.
+  The step now holds the deletion, decided once (`StepKind::Merge { delete }`), and `merge_at`
+  takes it. (2) Only the confirm ignored a second press: a double click on Cancel closed the
+  summary and its second press landed on the footer's action or checkbox. The guard is now on
+  the whole bar, for any swap (`finish::BarGuard`). (3) Another writer deleting the branch while
+  a summary was open left its confirm enabled, and `confirm_finish` silently did nothing. The
+  confirm is now drawn from the same `decides_not` that gates the footer, disabled with its
+  reason, and ↵ registered only while it runs. (4) The test of one merge read the drawn buttons
+  by debug selector, which release builds do not record, so it failed under `--profile
+  release-fast`. The bar is now a value from one function (`finish_bar`), which the test asks.
+
+- 2026-12-11 · Two merge buttons. The summary was drawn above the footer, and the footer's
+  filled action stayed on screen while it was open: "Merge" in the summary over "Merge 9
+  changes" in the footer. The person said "merge page has sometimes two merge buttons? it's
+  confusing UX". The summary now takes the footer's place (Design, Footer and Summary;
+  Decisions). No other place on the review offers a merge: the header's ⋯ menu holds Reject all
+  and Mark all looked at, the outline's and record's menus decide entities, and the merge banner
+  under the header reports and offers only Refresh or Show conflicts. The sidebar's branch
+  menu has its own "Merge into main" (spec 008), outside the review tab.
 
 - 2026-12-08 · Round 4. The outline was crowded: a row could show a kind glyph, a count, a fold
   chevron, Accept and Reject on hover and a state mark at its end, under a Whole branch row with
