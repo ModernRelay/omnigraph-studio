@@ -24,8 +24,12 @@ pub(crate) enum StepKind {
     /// (`graph_store::WriteBounds`), sent one after another, each bound to the head the one
     /// before left; `sent` of them have landed.
     Undo { writes: Vec<UndoWrite>, sent: usize },
-    /// The merge of the head the plan's steps left, deleting the branch when that is checked.
-    Merge,
+    /// The merge of the head the plan's steps left, deleting the branch when `delete`: decided
+    /// once, when the summary is made, from the footer's checkbox and what the credential may
+    /// do. The summary's words and the request both read it; nothing read since changes it, so
+    /// a confirmed merge deletes the branch only when its summary said so.
+    Merge { delete: bool },
+
     /// The branch deleted, once its head is read again and is still the one reviewed.
     Delete,
 }
@@ -205,9 +209,11 @@ impl ReviewView {
             Plan::Merge(counts) => {
                 unseen = counts.unseen;
                 parts = Draft::undo_parts(&data.leaves, &self.digest.fates);
+                // Decided here, once: the step's words and its request read the same value.
+                let delete = self.delete_after_merge(cx);
                 // The footer's choice, said in words: the footer and its checkbox are not
                 // shown while the summary is.
-                let then = if self.delete_after_merge(cx) {
+                let then = if delete {
                     format!(", then delete {branch}")
                 } else if branch != "main" {
                     format!(", and keep {branch}")
@@ -227,7 +233,7 @@ impl ReviewView {
                     ),
                 };
                 steps.push(Step {
-                    kind: StepKind::Merge,
+                    kind: StepKind::Merge { delete },
                     words: format!("{what}{then}."),
                     state: StepState::Waiting,
                 });
@@ -398,12 +404,12 @@ impl ReviewView {
         let head = finishing.head.clone();
         match &finishing.steps[at].kind {
             StepKind::Undo { .. } => self.send_undo(at, cx),
-            StepKind::Merge => {
+            &StepKind::Merge { delete } => {
                 if let Some(blocked) = self.merge_blocked(cx).or_else(|| self.merge_refusal(cx)) {
                     self.step_done(at, StepState::Failed(blocked));
                     return;
                 }
-                self.merge_at(Some(head), cx);
+                self.merge_at(Some(head), delete, cx);
             }
             StepKind::Delete => self.delete_reviewed(at, head, cx),
         }
@@ -640,9 +646,11 @@ impl ReviewView {
         cx.notify();
     }
 
-    /// The merge step reads as the merge does (spec 008's states), once it was sent.
+    /// The merge step reads as the merge does (spec 008's states), once it was sent. A merge
+    /// that was to delete the branch and did not says so: a confirmed plan may lose its
+    /// deletion to the server's refusal, and never gains one.
     pub(super) fn sync_merge_step(&mut self) {
-        let target = self.target.clone();
+        let (branch, target) = (self.branch.clone(), self.target.clone());
         let state = match &self.merge {
             MergeState::Idle
             | MergeState::Checking
@@ -651,10 +659,21 @@ impl ReviewView {
                 landed: Check::Reading,
                 ..
             } => return,
-            MergeState::Merged { commit, .. } => StepState::Done(match commit {
-                Some(commit) => format!("Merged as {}.", short_commit_id(commit)),
-                None => format!("{target} already holds it."),
-            }),
+            MergeState::Merged {
+                commit, deleted, ..
+            } => StepState::Done(format!(
+                "{}{}",
+                match commit {
+                    Some(commit) => format!("Merged as {}.", short_commit_id(commit)),
+                    None => format!("{target} already holds it."),
+                },
+                match deleted {
+                    Some(Err(why)) => {
+                        format!(" {branch} was not deleted: {}.", studio_ui::clause(why))
+                    }
+                    _ => String::new(),
+                }
+            )),
             MergeState::Moved { .. } => StepState::Failed(format!(
                 "{} moved since you reviewed it: nothing was merged. Refresh.",
                 self.branch
@@ -675,11 +694,9 @@ impl ReviewView {
         let Some(finishing) = &mut self.finishing else {
             return;
         };
-        if let Some(step) = finishing
-            .steps
-            .iter_mut()
-            .find(|step| matches!(step.kind, StepKind::Merge) && step.state == StepState::Running)
-        {
+        if let Some(step) = finishing.steps.iter_mut().find(|step| {
+            matches!(step.kind, StepKind::Merge { .. }) && step.state == StepState::Running
+        }) {
             step.state = state;
         }
     }

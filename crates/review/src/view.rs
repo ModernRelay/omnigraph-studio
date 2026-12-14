@@ -2513,12 +2513,16 @@ impl ReviewView {
     #[cfg(test)]
     pub fn merge(&mut self, cx: &mut Context<Self>) {
         let bound = self.bound_head.clone();
-        self.merge_at(bound, cx);
+        let delete = self.delete_after_merge(cx);
+        self.merge_at(bound, delete, cx);
     }
 
-    /// [`Self::merge`] of the branch only while its head is `bound`: a finish's plan passes
-    /// the head its own writes left (spec 054), never one a read since took in its place.
-    pub(crate) fn merge_at(&mut self, bound: Option<String>, cx: &mut Context<Self>) {
+    /// [`Self::merge`] of the branch only while its head is `bound`, deleting it when `delete`:
+    /// a finish's plan passes the head its own writes left (spec 054), never one a read since
+    /// took in its place, and the deletion its summary said, decided when the summary was made.
+    /// Nothing read here or since, neither the checkbox nor what the credential may do,
+    /// changes it: the server refuses a deletion it does not allow, and the merge says so.
+    pub(crate) fn merge_at(&mut self, bound: Option<String>, delete: bool, cx: &mut Context<Self>) {
         if !self.mergeable(cx) || self.merge_refusal(cx).is_some() {
             return;
         }
@@ -2556,7 +2560,6 @@ impl ReviewView {
             let Ok(task) = this.update(cx, |this, cx| {
                 this.merge = MergeState::Merging;
                 cx.notify();
-                let delete = this.delete_after_merge(cx);
                 // The session's log keeps the heads the merge is sent over with its outcome.
                 let sent = MergeSent {
                     source_head: bound.clone(),
@@ -5490,6 +5493,112 @@ pub(crate) mod tests {
         assert!(view.read_with(cx, |view, _| view.finishing.as_ref().unwrap().started));
         assert!(sent(&asked), "confirmed, the merge is sent");
         assert!(!shown(cx).0, "no second action while it runs or after");
+    }
+
+    /// The deletion is decided once, when the summary is made, and the merge sends what its
+    /// summary said: a 403 elsewhere that drops what the credential may do, the deletion's
+    /// refusal included, does not turn a "keep" into a deletion. A confirmed deletion the
+    /// server then refuses is lost, and the summary says so.
+    #[gpui::test]
+    async fn a_merge_deletes_the_branch_only_as_its_summary_said(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let forbidden = json!({ "error": "forbidden", "code": "forbidden", "disposition": { "action": "refresh", "effects": "none" } });
+        for may_delete in [false, true] {
+            let mut actions = vec!["read", "change", "branch_merge"];
+            if may_delete {
+                actions.push("branch_delete");
+            }
+            let access = json!({ "graph_id": "knowledge", "actor_id": "act-dev", "graph_wide": ["read"], "actions": actions });
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let over = {
+                let (dropped, forbidden) = (dropped.clone(), forbidden.clone());
+                move |path: &str, query: &str, sent: &str| {
+                    if path.ends_with("/access") && query.contains("branch=other") {
+                        // A 403 on another branch: what the credential may do is dropped, and
+                        // read again, which fails, so it stays unknown.
+                        dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Some((403, forbidden.clone()));
+                    }
+                    if path.ends_with("/access")
+                        && dropped.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Some((
+                            500,
+                            json!({ "error": "busy", "code": "internal", "disposition": { "action": "retry", "effects": "none" } }),
+                        ));
+                    }
+                    // The server deletes nothing this time.
+                    (path.ends_with("/branches/merge") && sent.contains("\"delete_branch\":true")).then(|| {
+                        let merge = json!({ "graph_commit_id": "m3", "graph_manifest_version": 4, "kind": "published", "created_at": 0, "parent_commit_id": "m2", "merged_parent_commit_id": "f2" });
+                        (200, json!({ "source": "feature", "target": "main", "outcome": "merged", "commit": merge, "branch_deleted": false, "branch_delete_error_details": { "error": "the policy keeps it" } }))
+                    })
+                }
+            };
+            let (session, asked) = review_server_with(
+                Some(access),
+                false,
+                None,
+                "f2",
+                |_| (500, json!({})),
+                over,
+                cx,
+            );
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                ReviewView::new(session.clone(), "feature".into(), "main".into(), window, cx)
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                assert_eq!(view.delete_after_merge(cx), may_delete);
+                view.finish(cx);
+                let step = &view.finishing.as_ref().expect("the summary is open").steps[0];
+                assert!(
+                    matches!(step.kind, finish::StepKind::Merge { delete } if delete == may_delete)
+                );
+                let then = if may_delete {
+                    ", then delete feature."
+                } else {
+                    ", and keep feature."
+                };
+                assert!(step.words.ends_with(then), "{}", step.words);
+            });
+            session.update(cx, |session, cx| {
+                session.read_access(graph_store::AccessScope::branch("other"), cx)
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                assert!(view.delete_after_merge(cx), "the refusal was dropped");
+                view.confirm_finish(cx);
+            });
+            cx.run_until_parked();
+            let merges: Vec<String> = asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))
+                .cloned()
+                .collect();
+            assert_eq!(merges.len(), 1, "{merges:?}");
+            assert_eq!(
+                merges[0].contains("\"delete_branch\":true"),
+                may_delete,
+                "{merges:?}"
+            );
+            view.read_with(cx, |view, _| {
+                let step = &view.finishing.as_ref().unwrap().steps[0];
+                let finish::StepState::Done(words) = &step.state else {
+                    panic!("{:?}", step.state);
+                };
+                assert_eq!(
+                    words.contains("feature was not deleted: the policy keeps it."),
+                    may_delete,
+                    "{words}"
+                );
+                assert!(!view.branch_deleted);
+            });
+        }
     }
 
     /// The inspector shows the node whose card holds the selected change (spec 020), read where
