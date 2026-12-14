@@ -6300,7 +6300,7 @@ impl TypeTable {
             && !matches!(self.cells.get(&key), Some(CellState::Draft { .. }))
         {
             window.dispatch_action(
-                Box::new(studio_actions::graph::OpenTextEditor {
+                Box::new(studio_actions::node::OpenText {
                     type_name: self.type_name.clone(),
                     id: row.id.clone(),
                     property: property.name.clone(),
@@ -7829,7 +7829,7 @@ impl TypeTable {
             _ => None,
         });
         window.dispatch_action(
-            Box::new(studio_actions::graph::OpenTextEditor {
+            Box::new(studio_actions::node::OpenText {
                 type_name: self.type_name.clone(),
                 id: key.0,
                 property,
@@ -12844,15 +12844,13 @@ mod tests {
     async fn a_text_cells_expand_opens_it_in_the_editor_with_what_was_typed(
         cx: &mut TestAppContext,
     ) {
-        use studio_actions::graph::OpenTextEditor;
+        use studio_actions::node::OpenText;
         let session = session(PEOPLE, cx);
         let (table, cx) = people_table(&session, cx);
-        let opened: Rc<RefCell<Vec<OpenTextEditor>>> = Rc::default();
+        let opened: Rc<RefCell<Vec<OpenText>>> = Rc::default();
         cx.update(|_, cx| {
             let opened = opened.clone();
-            cx.on_action(move |action: &OpenTextEditor, _| {
-                opened.borrow_mut().push(action.clone())
-            });
+            cx.on_action(move |action: &OpenText, _| opened.borrow_mut().push(action.clone()));
         });
         let col = table.read_with(cx, |table, _| table.column_index("name").unwrap());
         let key = cell_bounds(0, 0, cx);
@@ -12882,7 +12880,7 @@ mod tests {
         assert!(pinned.is_some(), "the table read at a commit");
         assert_eq!(
             opened.borrow().as_slice(),
-            [OpenTextEditor {
+            [OpenText {
                 type_name: "Person".into(),
                 id: "p1".into(),
                 property: "name".into(),

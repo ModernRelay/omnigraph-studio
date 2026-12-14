@@ -2955,7 +2955,7 @@ impl NodePeek {
             None => self.draft_of(name, cx).map(|draft| draft.text),
         };
         window.dispatch_action(
-            Box::new(studio_actions::graph::OpenTextEditor {
+            Box::new(studio_actions::node::OpenText {
                 type_name,
                 id,
                 property: name.to_owned(),

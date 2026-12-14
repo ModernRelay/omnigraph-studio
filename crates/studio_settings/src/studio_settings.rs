@@ -28,6 +28,7 @@ pub use files::{
 };
 
 pub use fields::{Choice, FieldKind, Scope, SettingField, SettingsValues, fields, sections};
+pub use studio_actions::views::{SavedFilter, SavedSort, SavedView, ViewQuery, ViewShape};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -369,124 +370,6 @@ impl CardSize {
     }
 }
 
-/// A named filter, order, grouping and set of columns for one type's table (spec 004), listed
-/// in the sidebar and opened in its own tab (spec 024).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct SavedView {
-    /// What names the view while its name changes: its tab and its row. Empty in a view saved
-    /// before views had ids, which goes by [`SavedView::key`] until it is next changed.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub id: String,
-    pub name: String,
-    /// The shape it opens in: the one last shown.
-    #[serde(skip_serializing_if = "ViewShape::is_table")]
-    pub shape: ViewShape,
-    /// The type a type view shows; empty in a query view.
-    #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
-    pub type_name: String,
-    /// The query a query view runs; `None` in a type view (spec 024).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub query: Option<ViewQuery>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub filters: Vec<SavedFilter>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort: Option<SavedSort>,
-    /// The property the rows are grouped by.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub group_by: Option<String>,
-    /// Column keys the table does not show.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub hidden: Vec<String>,
-    /// Column keys in the order the table shows them; empty is schema order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub order: Vec<String>,
-}
-
-/// The query a view runs (spec 024): a stored query the server serves by name, or one query of
-/// a `.gq` file, with the values of its parameters. The parameters are the view's filters.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct ViewQuery {
-    /// The stored query's name in the graph's catalog; empty in a view of a file's query.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub stored: String,
-    /// The `.gq` file whose query the view runs, by its path; empty in a view of a stored query.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub file: String,
-    /// The name of the query in `file` the view runs.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub name: String,
-    /// The parameters' values, as the parameter bar holds them.
-    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
-    pub params: serde_json::Map<String, serde_json::Value>,
-}
-
-impl ViewQuery {
-    /// What the view runs, as a row's tooltip says it: the stored query's name, or the file's
-    /// query as `people in people.gq`.
-    pub fn label(&self) -> String {
-        if self.file.is_empty() {
-            return self.stored.clone();
-        }
-        let file = std::path::Path::new(&self.file)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.file.clone());
-        format!("{} in {file}", self.name)
-    }
-
-    /// The view runs a query of a `.gq` file, not a stored one.
-    pub fn is_file(&self) -> bool {
-        !self.file.is_empty()
-    }
-}
-
-/// How a view shows its rows (spec 024).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ViewShape {
-    #[default]
-    Table,
-    Tree,
-    Canvas,
-}
-
-impl ViewShape {
-    fn is_table(&self) -> bool {
-        *self == ViewShape::Table
-    }
-}
-
-impl SavedView {
-    /// The view's id: its own, or for one saved before views had ids, one made from its type
-    /// and name, which stay unique per graph until it is changed and given its own.
-    pub fn key(&self) -> String {
-        if self.id.is_empty() {
-            format!("{}/{}", self.type_name, self.name)
-        } else {
-            self.id.clone()
-        }
-    }
-
-    /// Whether `other` shows the same rows the same way: the same filters, order, grouping and
-    /// columns, whatever it is named.
-    pub fn shows_as(&self, other: &SavedView) -> bool {
-        let hidden = |view: &SavedView| {
-            let mut hidden = view.hidden.clone();
-            hidden.sort();
-            hidden
-        };
-        self.type_name == other.type_name
-            && self.query == other.query
-            && self.filters == other.filters
-            && self.sort == other.sort
-            && self.group_by == other.group_by
-            && hidden(self) == hidden(other)
-            && self.order == other.order
-    }
-}
-
 /// A new view's id: 16 random bytes in hex.
 pub fn new_view_id() -> String {
     let mut bytes = [0u8; 16];
@@ -499,23 +382,6 @@ pub fn new_view_id() -> String {
         bytes = nanos.to_le_bytes();
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// A filter as the table holds it: a property or relationship key, an operator's key
-/// (`gq_language::FilterOp::key`) and its value.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct SavedFilter {
-    pub property: String,
-    pub op: String,
-    pub value: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct SavedSort {
-    pub property: String,
-    pub descending: bool,
 }
 
 impl GraphOverrides {
@@ -992,15 +858,25 @@ impl StudioSettings {
     /// Saves a new view of a stored query for a graph, named `name`, opening as a table.
     /// Returns its id, or `None` when the name is blank or another view of the graph has it.
     pub fn save_query_view(&mut self, graph: &str, name: &str, query: ViewQuery) -> Option<String> {
-        let name = name.trim();
+        let view = SavedView {
+            name: name.to_owned(),
+            query: Some(query),
+            ..SavedView::default()
+        };
+        self.add_view(graph, view)
+    }
+
+    /// Adds `view` to a graph's views, last, under a new id and its name trimmed. Returns its
+    /// id, or `None` when the name is blank or another view of the graph has it.
+    pub fn add_view(&mut self, graph: &str, view: SavedView) -> Option<String> {
+        let name = view.name.trim();
         if name.is_empty() || self.view_name_taken(graph, name, None) {
             return None;
         }
         let view = SavedView {
             id: new_view_id(),
             name: name.to_owned(),
-            query: Some(query),
-            ..SavedView::default()
+            ..view
         };
         let id = view.id.clone();
         self.graphs
