@@ -9535,6 +9535,7 @@ dependencies = [
  "graph_store",
  "http_client",
  "interprocess",
+ "libc",
  "log",
  "serde",
  "serde_json",

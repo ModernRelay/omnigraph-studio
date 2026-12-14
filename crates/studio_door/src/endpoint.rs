@@ -1,9 +1,14 @@
-//! Where the door listens (spec 055, The door): a Unix socket at `<data dir>/studio.sock` that
-//! only its owner may open, on macOS and Linux, and on Windows a named pipe whose name comes
-//! from the data directory and that only its owner may open. Both follow Studio's data
-//! directory (`OMNIGRAPH_STUDIO_DATA`, else the installed or the development one), so a
-//! development build never answers for the installed app, and the client finds the Studio that
-//! keeps its data where it does.
+//! Where the door listens (spec 055, The door): on macOS and Linux a Unix socket,
+//! `<data dir>/door/studio.sock`, in a folder only its owner may enter; on Windows a named pipe
+//! whose name comes from the data directory and that only its owner may open. Both follow
+//! Studio's data directory (`OMNIGRAPH_STUDIO_DATA`, else the installed or the development one),
+//! so a development build never answers for the installed app, and the client finds the Studio
+//! that keeps its data where it does.
+//!
+//! On Unix one Studio owns the door at a time: it holds a lock on `door/lock` for as long as it
+//! listens, so two Studios started at once cannot both put a socket in place. Under that lock
+//! it removes only a socket of its own user's that no one answers on, and leaves anything else
+//! it finds at the socket's path. Both ends check that the other runs as the same user.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +27,7 @@ pub struct Connection {
 /// Where the door of the Studio with the data directory `data_dir` listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
-    /// The socket's path; on Windows, the data directory it is named from.
+    /// The socket's path; on Windows, the data directory the pipe is named from.
     pub path: PathBuf,
     /// On Windows, the pipe's name under `\\.\pipe\`.
     pub pipe: Option<String>,
@@ -37,7 +42,7 @@ impl Place {
             }
         } else {
             Self {
-                path: data_dir.join("studio.sock"),
+                path: data_dir.join("door").join("studio.sock"),
                 pipe: None,
             }
         }
@@ -89,22 +94,37 @@ pub fn release(listener: &Listener, place: &Place) {
 
 #[cfg(unix)]
 mod platform {
+    use std::fs::{File, OpenOptions};
     use std::io;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{
+        DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
+        PermissionsExt as _,
+    };
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
 
     use super::{Connection, Place};
 
     pub struct Listener {
         listener: UnixListener,
         /// The socket file's device and inode once it was in place, to tell it from another's.
-        file: Option<(u64, u64)>,
+        file: (u64, u64),
+        /// `door/lock`, locked for as long as this Studio listens.
+        _lock: File,
     }
 
     impl Listener {
+        /// The next connection from a process of this user's; any other is closed unanswered.
         pub fn accept(&self) -> io::Result<Connection> {
-            let (stream, _) = self.listener.accept()?;
-            halves(stream)
+            loop {
+                let (stream, _) = self.listener.accept()?;
+                match peer_uid(&stream) {
+                    Ok(uid) if uid == own_uid() => return halves(stream),
+                    Ok(uid) => log::warn!("the door closed a connection from user {uid}"),
+                    Err(error) => log::warn!("the door could not tell who connected: {error}"),
+                }
+            }
         }
     }
 
@@ -136,8 +156,93 @@ mod platform {
         })
     }
 
+    pub(super) fn own_uid() -> u32 {
+        // SAFETY: `geteuid` takes nothing and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// The user of the process at the other end of `stream`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+        let mut credentials = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the buffer and its length describe `credentials`, which outlives the call.
+        let read = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut credentials).cast(),
+                &raw mut length,
+            )
+        };
+        if read != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(credentials.uid)
+    }
+
+    /// The user of the process at the other end of `stream`.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(super) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: both pointers name locals that outlive the call.
+        let read = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) };
+        if read != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(uid)
+    }
+
+    /// The door's folder: made owner-only if absent, and refused unless it is a real folder of
+    /// this user's that no one else may enter.
+    fn private_folder(dir: &Path, make: bool) -> io::Result<()> {
+        if make {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
+        }
+        let meta = std::fs::symlink_metadata(dir)?;
+        let refused = |why: &str| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} {why}", dir.display()),
+            ))
+        };
+        if !meta.file_type().is_dir() {
+            return refused("is not a folder");
+        }
+        if meta.uid() != own_uid() {
+            return refused("belongs to another user");
+        }
+        if meta.mode() & 0o077 != 0 {
+            if !make {
+                return refused("may be entered by other users");
+            }
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
     pub fn connect(place: &Place) -> io::Result<Connection> {
-        halves(UnixStream::connect(&place.path)?)
+        let dir = place.path.parent().unwrap_or(Path::new("/"));
+        private_folder(dir, false)?;
+        let stream = UnixStream::connect(&place.path)?;
+        if peer_uid(&stream)? != own_uid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the door is held by another user",
+            ));
+        }
+        halves(stream)
     }
 
     pub fn listen(place: &Place) -> io::Result<Listener> {
@@ -145,38 +250,71 @@ mod platform {
         let dir = path
             .parent()
             .ok_or_else(|| io::Error::other("the socket has no folder"))?;
-        std::fs::create_dir_all(dir)?;
-        if path.exists() {
-            if UnixStream::connect(path).is_ok() {
-                return Err(io::Error::new(
+        private_folder(dir, true)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join("lock"))?;
+        // SAFETY: the descriptor is the open file's, which outlives the call.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            return Err(if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
                     io::ErrorKind::AddrInUse,
-                    format!("another Studio answers at {}", path.display()),
-                ));
+                    format!("another Studio holds the door at {}", path.display()),
+                )
+            } else {
+                error
+            });
+        }
+        // Holding the lock: whatever is at the path is no live Studio's but by mistake.
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(meta) => {
+                if !meta.file_type().is_socket() || meta.uid() != own_uid() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "{} is not a socket of this user's; Studio leaves it",
+                            path.display()
+                        ),
+                    ));
+                }
+                match UnixStream::connect(path) {
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            format!("another Studio answers at {}", path.display()),
+                        ));
+                    }
+                    // No one listens on it: a Studio that is gone left it.
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(path)?;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            std::fs::remove_file(path)?;
         }
-        // Bound under a name of its own, made owner-only, and only then put in place, so no
-        // one else can open it between the bind and the change of mode.
-        let made = dir.join(format!(".studio.sock.{}", std::process::id()));
-        std::fs::remove_file(&made).ok();
-        let listener = UnixListener::bind(&made)?;
-        let placed = std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o600))
-            .and_then(|()| std::fs::rename(&made, path));
-        if let Err(error) = placed {
-            std::fs::remove_file(&made).ok();
-            return Err(error);
-        }
-        let file = std::fs::metadata(path)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()));
-        Ok(Listener { listener, file })
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(Listener {
+            listener,
+            file: (meta.dev(), meta.ino()),
+            _lock: lock,
+        })
     }
 
     pub fn release(listener: &Listener, place: &Place) {
-        let now = std::fs::metadata(&place.path)
+        let now = std::fs::symlink_metadata(&place.path)
             .ok()
             .map(|meta| (meta.dev(), meta.ino()));
-        if now.is_some() && now == listener.file {
+        if now == Some(listener.file) {
             std::fs::remove_file(&place.path).ok();
         }
     }
@@ -281,12 +419,12 @@ mod tests {
                 "{pipe}"
             );
         } else {
-            assert_eq!(one.path, Path::new("/data/one/studio.sock"));
+            assert_eq!(one.path, Path::new("/data/one/door/studio.sock"));
         }
     }
 
-    /// The socket is its owner's alone, a second listener leaves a live one alone, and a
-    /// socket left by a Studio that is gone is replaced.
+    /// The socket is its owner's alone, in a folder only its owner enters; a second listener
+    /// leaves a live one alone, and a socket left by a Studio that is gone is replaced.
     #[cfg(unix)]
     #[test]
     fn the_socket_is_owner_only_and_never_taken_from_a_live_studio() {
@@ -294,8 +432,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let place = Place::of(dir.path());
         let listener = listen(&place).unwrap();
-        let mode = std::fs::metadata(&place.path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&place.path), 0o600);
+        assert_eq!(
+            mode(place.path.parent().unwrap()),
+            0o700,
+            "the folder is private"
+        );
         let second = listen(&place).err().expect("a live door is left alone");
         assert_eq!(second.kind(), io::ErrorKind::AddrInUse);
         assert!(connect(&place).is_ok());
@@ -306,9 +449,105 @@ mod tests {
         assert!(connect(&place).is_ok());
         release(&again, &place);
         assert!(!place.path.exists(), "released on quit");
-        assert!(
-            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
-            "nothing else is left in the data directory"
+    }
+
+    /// Studios started at once on one data directory: exactly one holds the door, and the
+    /// socket in place is the one it listens on.
+    #[cfg(unix)]
+    #[test]
+    fn two_studios_starting_at_once_leave_one_door() {
+        use std::sync::{Arc, Barrier};
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let place = Arc::new(Place::of(dir.path()));
+            let barrier = Arc::new(Barrier::new(4));
+            let starts: Vec<_> = (0..4)
+                .map(|_| {
+                    let (place, barrier) = (place.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        listen(&place)
+                    })
+                })
+                .collect();
+            let listeners: Vec<_> = starts
+                .into_iter()
+                .map(|start| start.join().unwrap())
+                .collect();
+            let held: Vec<&Listener> = listeners.iter().filter_map(|l| l.as_ref().ok()).collect();
+            assert_eq!(held.len(), 1, "one Studio holds the door");
+            for refused in listeners.iter().filter_map(|l| l.as_ref().err()) {
+                assert_eq!(refused.kind(), io::ErrorKind::AddrInUse, "{refused}");
+            }
+            // The one that holds it is the one that answers.
+            let accepting = std::thread::scope(|scope| {
+                let accept = scope.spawn(|| held[0].accept().is_ok());
+                let caller = connect(&place);
+                assert!(caller.is_ok(), "the door answers");
+                accept.join().unwrap()
+            });
+            assert!(accepting);
+        }
+    }
+
+    /// Something that is not a socket of this user's at the socket's path is left as it is,
+    /// and the door does not open over it: a file, or a link to one.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_not_a_stale_socket_is_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place::of(dir.path());
+        let folder = place.path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+
+        std::fs::write(&place.path, "the person's file").unwrap();
+        let refused = listen(&place).err().expect("not over a file");
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(&place.path).unwrap(),
+            "the person's file"
         );
+        std::fs::remove_file(&place.path).unwrap();
+
+        let target = dir.path().join("elsewhere.txt");
+        std::fs::write(&target, "kept").unwrap();
+        std::os::unix::fs::symlink(&target, &place.path).unwrap();
+        let refused = listen(&place).err().expect("not over a link");
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{refused}");
+        let link = std::fs::symlink_metadata(&place.path).unwrap();
+        assert!(link.file_type().is_symlink(), "the link stays");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+    }
+
+    /// The door's folder must be this user's and private: the listener makes it so when it is
+    /// its own, and neither end uses one another user owns.
+    #[cfg(unix)]
+    #[test]
+    fn the_doors_folder_is_this_users_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place::of(dir.path());
+        let folder = place.path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = listen(&place).expect("its own folder, made private");
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(listener);
+        // Changing a folder's owner needs root; elsewhere this part cannot be set up.
+        if platform::own_uid() == 0 {
+            std::os::unix::fs::chown(&folder, Some(12345), None).unwrap();
+            let refused = listen(&place).err().expect("another user's folder");
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+            assert!(connect(&place).is_err(), "the client refuses it too");
+        }
+    }
+
+    /// Each end reads who is at the other: this user, on a pair of connected sockets.
+    #[cfg(unix)]
+    #[test]
+    fn each_end_reads_the_peers_user() {
+        let (one, _two) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(platform::peer_uid(&one).unwrap(), platform::own_uid());
     }
 }
