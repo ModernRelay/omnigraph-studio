@@ -26,6 +26,7 @@ other: what two features share moves down a layer.
 | 4 | `studio_workspace` | The window frame: panes, tabs, docks, panels, status bar, modal and toast layers; the links Copy Link writes (`link`); the workspace snapshot, what an agent reads of the windows by identifiers only, and its revision (`workspace_snapshot`, spec 055) | `gpui`, `ui`, `editor` (the token field on a graph's page), `studio_ui`, `studio_actions`, `studio_settings`, `graph_store` |
 | 4 | `change_cards` | One way to show a change (spec 033), wherever Studio shows one: an entity's row and card, its relationship lines, a run's row, the kind's mark, the summary line by type, a listed commit's counts, the states of a change being read, empty or across a schema change, the button that opens a change's node | `gpui`, `ui`, `studio_ui`, `studio_actions`, `graph_store`, `gq_language` |
 | 5 | `command_palette`, `type_table`, `relationship_tree`, `graph_canvas`, `query_editor`, `review`, `history` | One surface each | layers 0–4 |
+| 5 | `studio_door` | The door for agents (spec 055): a socket in the data directory that only its owner opens (a named pipe on Windows), JSON lines with a fixed number of connections, a timeout per call and a cap per answer; the gate (`agents.control`), the window a call names, the arguments against their schema, the dispatch through the registry and what it changed; the `omnigraph-studio` client subcommands and the skill built into the binary | `gpui`, `studio_actions`, `studio_settings`, `studio_workspace`, `smol`, `sha2`; `interprocess` on Windows |
 | 6 | `studio` | The binary: initialises every crate in order, menus, windows, single instance, URL scheme | everything |
 | 6 | `studio_bench` | Studio's benchmarks (`cargo bench -p studio_bench`): a recorded server behind a session and the bootstrap a view needs; built without any crate's `test-support` (`script/check-bench-features`) | `gpui` and `gpui_platform` with `bench-support`, the crates it measures |
 
@@ -123,9 +124,13 @@ write that matched nothing, or a 412, reopens the draft.
   Each declaration carries its registry entry (spec 055). The palette, the keymap test and the
   snapshot tool read the registry (`studio_actions::registry`), and none keeps a list of
   actions of its own. An action that writes a graph cannot be declared for agents. Those
-  agents may run open and show what a task names, save views (`CreateView`, `UpdateView`) and
-  propose text to a node's editor (`EditText`), which the person saves; an agent reads the
-  windows through the workspace snapshot, whose revision rises on every change to it.
+  agents may run open and show what a task names, close a tab by its id (`CloseTab`), save
+  views (`CreateView`, `UpdateView`) and propose text to a node's editor (`EditText`), which
+  the person saves; an agent reads the windows through the workspace snapshot, whose revision
+  rises on every change to it. They reach Studio through `studio_door`'s socket, only while the
+  person has turned on `agents.control`, which no action changes; the client subcommands
+  (`omnigraph-studio do …`) and the skill are written from the registry's own description
+  (`registry::offered`), which needs no running app.
   The person's `keymap.json` loads over them and is read again when it changes; no crate binds
   keys in code, since a reload rebinds from the files alone.
 - Settings are one typed document: built-in defaults, then the user file, then per-graph

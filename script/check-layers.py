@@ -33,6 +33,7 @@ LAYERS = {
     "query_editor": 5,
     "review": 5,
     "history": 5,
+    "studio_door": 5,
     "studio": 6,
     "studio_bench": 6,
 }

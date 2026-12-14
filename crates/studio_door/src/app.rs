@@ -1,0 +1,670 @@
+//! The door's side in Studio (spec 055): the calls the transport passes to the main thread,
+//! answered one at a time, each as one update between two input events, as the palette's
+//! dispatch runs.
+
+use std::sync::Arc;
+
+use gpui::{Action, AnyWindowHandle, App, AsyncApp, Global, Subscription};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use studio_actions::registry::{self, Reach};
+use studio_settings::StudioSettings;
+use studio_workspace::workspace_snapshot::{
+    RevisionChanged, SnapshotRevision, WorkspaceSnapshot, tab_id, window_id,
+};
+
+use crate::changes::{self, Views};
+use crate::check::check;
+use crate::endpoint::{self, Listener, Place};
+use crate::protocol::{Answer, Call, Code, DoorError};
+use crate::resolve::resolve;
+use crate::transport::{self, Limits, Pending, Watch};
+
+/// The open door: what Studio keeps of it while it runs.
+struct Door {
+    listener: Arc<Listener>,
+    place: Place,
+    watch: Arc<Watch>,
+    /// Passes each new revision to `events` once a caller has asked for them.
+    feeding: Option<Subscription>,
+    _settings: Subscription,
+    _quit: Subscription,
+}
+
+impl Global for Door {}
+
+/// Opens the door in Studio's data directory, from launch. A door another Studio holds there
+/// is left to it, and this Studio has none.
+pub fn init(cx: &mut App) {
+    let place = Place::of(&studio_settings::data_dir());
+    match endpoint::listen(&place) {
+        Ok(listener) => open(listener, place, Limits::default(), cx),
+        Err(error) => log::warn!(
+            "agents cannot reach this Studio: its door at {} did not open: {error}",
+            place.describe()
+        ),
+    }
+}
+
+/// Opens the door on `listener`, which listens at `place`.
+pub fn open(listener: Listener, place: Place, limits: Limits, cx: &mut App) {
+    let watch = Arc::new(Watch::new(control(cx)));
+    let listener = Arc::new(listener);
+    let (sender, calls) = smol::channel::bounded::<Pending>(limits.connections);
+    transport::serve(listener.clone(), limits, sender, watch.clone(), crate::help);
+    let _settings = cx.observe_global::<StudioSettings>({
+        let watch = watch.clone();
+        move |cx| watch.set_control(control(cx))
+    });
+    let _quit = cx.on_app_quit(|cx| {
+        if let Some(door) = cx.try_global::<Door>() {
+            endpoint::release(&door.listener, &door.place);
+        }
+        async {}
+    });
+    cx.set_global(Door {
+        listener,
+        place,
+        watch,
+        feeding: None,
+        _settings,
+        _quit,
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(pending) = calls.recv().await {
+            // Its caller was told it timed out: never run it.
+            if pending.expired() {
+                continue;
+            }
+            let answer = answer(&pending.call, cx).await;
+            pending.answer(answer);
+        }
+    })
+    .detach();
+}
+
+/// Whether the person lets agents control Studio: the setting `agents.control`, which is not
+/// an action, so nothing the door runs can turn it on.
+pub fn control(cx: &App) -> bool {
+    cx.try_global::<StudioSettings>()
+        .is_some_and(|settings| settings.agents.control)
+}
+
+fn gate(cx: &App) -> Result<(), DoorError> {
+    if control(cx) {
+        Ok(())
+    } else {
+        Err(DoorError::refused())
+    }
+}
+
+/// Answers one call.
+pub async fn answer(call: &Call, cx: &mut AsyncApp) -> Answer {
+    match call.method.as_str() {
+        "help" => Ok(crate::help(cx.update(|cx| control(cx)))),
+        "view" => cx.update(|cx| view(&call.params, cx)),
+        "do" => run(&call.params, cx).await,
+        "events" => cx.update(events),
+        other => Err(DoorError::new(
+            Code::UnknownMethod,
+            format!(
+                "No method is named {other}; the door's are {}.",
+                crate::protocol::METHODS.join(", ")
+            ),
+        )),
+    }
+}
+
+fn params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, DoorError> {
+    let params = if params.is_null() {
+        Value::Object(Default::default())
+    } else {
+        params.clone()
+    };
+    serde_json::from_value(params).map_err(|error| {
+        DoorError::new(
+            Code::BadRequest,
+            format!("The call's params do not fit: {error}."),
+        )
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewParams {
+    #[serde(default)]
+    window: Option<String>,
+}
+
+/// The workspace snapshot, or one window of it.
+fn view(raw: &Value, cx: &mut App) -> Answer {
+    gate(cx)?;
+    let ViewParams { window } = params(raw)?;
+    let mut snapshot = snapshot(cx);
+    if window.is_some() {
+        let id = resolve(&snapshot, window.as_deref())?;
+        snapshot.windows.retain(|window| window.id == id);
+    }
+    Ok(serde_json::to_value(snapshot).unwrap_or_default())
+}
+
+fn snapshot(cx: &mut App) -> WorkspaceSnapshot {
+    SnapshotRevision::global(cx).update(cx, |revision, cx| revision.snapshot(cx))
+}
+
+/// The saved views as settings hold them, to tell a changed view from the same one.
+fn views(cx: &App) -> Views {
+    let mut views = Views::new();
+    if let Some(settings) = cx.try_global::<StudioSettings>() {
+        for (graph, overrides) in &settings.graphs {
+            for view in &overrides.views {
+                let value = serde_json::to_value(view).unwrap_or_default();
+                views.insert((graph.clone(), view.key()), value);
+            }
+        }
+    }
+    views
+}
+
+/// The revision now, and from now on every new one passed to `events` callers.
+fn events(cx: &mut App) -> Answer {
+    gate(cx)?;
+    let revisions = SnapshotRevision::global(cx);
+    let revision = snapshot(cx).revision;
+    let watch = cx.try_global::<Door>().map(|door| door.watch.clone());
+    if let Some(watch) = watch {
+        watch.set_revision(revision);
+        let feeding = cx
+            .try_global::<Door>()
+            .is_some_and(|door| door.feeding.is_some());
+        if !feeding {
+            let subscription = cx.subscribe(&revisions, move |_, event: &RevisionChanged, _| {
+                watch.set_revision(event.revision)
+            });
+            cx.global_mut::<Door>().feeding = Some(subscription);
+        }
+    }
+    Ok(json!({"revision": revision}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoParams {
+    name: String,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    window: Option<String>,
+}
+
+/// What a `do` checked and ran, and what Studio described before it.
+struct Ran {
+    window: String,
+    before: (WorkspaceSnapshot, Views),
+}
+
+/// Runs an action for an agent: checked in the spec's order (the gate, that agents may run it,
+/// its arguments, the window, that it is available there), dispatched in that window through
+/// the registry, and answered once its effects flushed, with the revision and what changed.
+async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
+    let ran = cx.update(|cx| check_and_dispatch(raw, cx))?;
+    // The dispatch's effects flushed at the end of that update; what they started that is
+    // ready to run (a tab opened from a task) runs before the answer is taken.
+    smol::future::yield_now().await;
+    Ok(cx.update(|cx| {
+        let after = (snapshot(cx), views(cx));
+        let changed = changes::changed(
+            (&ran.before.0, &ran.before.1),
+            (&after.0, &after.1),
+            &ran.window,
+        );
+        mark_opened_by_agent(&changed.tabs_opened, cx);
+        json!({"window": ran.window, "revision": after.0.revision, "changed": changed})
+    }))
+}
+
+fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, DoorError> {
+    gate(cx)?;
+    let DoParams { name, args, window } = params(raw)?;
+    let offered = registry::entry(&name).map(|entry| entry.reach());
+    match offered {
+        Some(Reach::Agents(_)) => {}
+        Some(Reach::Person(_)) => {
+            return Err(DoorError::new(
+                Code::NotOffered,
+                format!("{name} is the person's alone; agents cannot run it."),
+            ));
+        }
+        None => {
+            return Err(DoorError::new(
+                Code::NotOffered,
+                format!(
+                    "No action offered to agents is named {name}. `omnigraph-studio actions` lists them."
+                ),
+            ));
+        }
+    }
+    let args = args.unwrap_or_else(|| json!({}));
+    let schema = registry::args(&name).unwrap_or_else(|| json!({}));
+    let takes_none = schema == json!({});
+    if takes_none && args != json!({}) {
+        return Err(bad_args("", format!("{name} takes no arguments.")));
+    }
+    check(&args, &schema).map_err(|mismatch| bad_args(&mismatch.field, mismatch.to_string()))?;
+    let before = (snapshot(cx), views(cx));
+    let window = resolve(&before.0, window.as_deref())?;
+    let handle = studio_workspace::workspaces(cx)
+        .into_iter()
+        .map(|(_, handle)| handle)
+        .find(|handle| window_id(*handle) == window)
+        .ok_or_else(|| DoorError::new(Code::WindowNotFound, format!("{window} closed.")))?;
+    let action = cx
+        .build_action(&name, Some(args.clone()))
+        .map_err(|error| bad_args("", error.to_string()))?;
+    if let Some(reason) = registry::unavailable(action.as_ref(), cx) {
+        return Err(DoorError::new(Code::NotAvailable, reason));
+    }
+    if !reaches(handle, action.as_ref(), cx) {
+        return Err(DoorError::new(
+            Code::NotAvailable,
+            format!(
+                "Nothing in {window} handles {name} where its keyboard is now. Bring the tab that offers it to the front first."
+            ),
+        ));
+    }
+    let dispatched = handle
+        .update(cx, |_, window, cx| {
+            registry::dispatch(&name, Some(args), window, cx)
+        })
+        .map_err(|_| DoorError::new(Code::WindowNotFound, format!("{window} closed.")))?;
+    dispatched.map_err(|refused| match refused {
+        registry::Refused::Unknown(name) => {
+            DoorError::new(Code::NotOffered, format!("No action is named {name}."))
+        }
+        registry::Refused::Arguments(message) => bad_args("", message),
+        registry::Refused::Unavailable(reason) => DoorError::new(Code::NotAvailable, reason),
+    })?;
+    Ok(Ran { window, before })
+}
+
+fn bad_args(field: &str, message: impl Into<String>) -> DoorError {
+    DoorError {
+        field: Some(field.to_owned()),
+        ..DoorError::new(Code::BadArgs, message)
+    }
+}
+
+/// Whether GPUI's dispatch in `window` reaches a handler of `action`: one on the way from the
+/// window's focused element to its root, or one the app registered. GPUI says whether the app
+/// registered one only together with the window in front's own (`App::is_action_available`),
+/// so where another window is in front and handles it itself, the app's is taken to be there.
+fn reaches(window: AnyWindowHandle, action: &dyn Action, cx: &mut App) -> bool {
+    let in_window = |handle: AnyWindowHandle, cx: &mut App| {
+        handle
+            .update(cx, |_, window, cx| window.is_action_available(action, cx))
+            .unwrap_or(false)
+    };
+    if in_window(window, cx) {
+        return true;
+    }
+    let front_handles_it = cx
+        .active_window()
+        .filter(|front| *front != window)
+        .is_some_and(|front| in_window(front, cx));
+    front_handles_it || cx.is_action_available(action)
+}
+
+/// Marks the tabs a call opened, wherever they are, as opened by an agent.
+fn mark_opened_by_agent(opened: &[String], cx: &mut App) {
+    if opened.is_empty() {
+        return;
+    }
+    for (workspace, _) in studio_workspace::workspaces(cx) {
+        let ids: Vec<_> = workspace
+            .read(cx)
+            .all_items()
+            .map(|item| item.item_id())
+            .filter(|id| opened.contains(&tab_id(*id)))
+            .collect();
+        if !ids.is_empty() {
+            workspace.update(cx, |workspace, cx| workspace.mark_opened_by_agent(ids, cx));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+        InteractiveElement as _, IntoElement, Render, SharedString, TestAppContext,
+        VisualTestContext, Window, div,
+    };
+    use graph_store::GraphSession;
+    use studio_actions::workspace::OpenLink;
+    use studio_actions::{Thing, ViewKind};
+    use studio_workspace::{Item, ItemEvent, Workspace};
+
+    use super::*;
+    use crate::protocol::GATE_CLOSED;
+
+    /// A tab that shows a type as a table.
+    struct Shown {
+        thing: Thing,
+        focus_handle: FocusHandle,
+    }
+
+    impl EventEmitter<ItemEvent> for Shown {}
+
+    impl Focusable for Shown {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for Shown {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle)
+        }
+    }
+
+    impl Item for Shown {
+        fn tab_title(&self, _: &App) -> SharedString {
+            "Shown".into()
+        }
+
+        fn thing(&self, _: &App) -> Option<Thing> {
+            Some(self.thing.clone())
+        }
+
+        fn view_kind(&self, _: &App) -> Option<ViewKind> {
+            Some(ViewKind::Table)
+        }
+    }
+
+    fn idle_session(cx: &mut TestAppContext) -> Entity<GraphSession> {
+        let http = http_client::FakeHttpClient::create(|_| async {
+            Ok(http_client::http::Response::builder()
+                .status(404)
+                .body(http_client::AsyncBody::default())
+                .unwrap())
+        });
+        let server = graph_store::ServerEntry {
+            name: "test".into(),
+            url: "http://127.0.0.1:8787".into(),
+            source: graph_store::ServerSource::Environment,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
+        cx.new(|cx| GraphSession::new(connection, "dev".into(), "main".into(), cx))
+    }
+
+    /// A Studio with one window showing a graph, its door open in a data directory of its own,
+    /// and agents let in or not.
+    fn studio(
+        control: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, &mut VisualTestContext, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            studio_settings::keep_changes_in_memory(cx);
+            set_control(control, cx);
+            let place = Place::of(dir.path());
+            let listener = endpoint::listen(&place).unwrap();
+            open(listener, place, Limits::default(), cx);
+        });
+        let session = idle_session(cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.start_with_no_saved_tabs();
+            workspace.set_session(session, window, cx);
+        });
+        cx.run_until_parked();
+        (workspace, cx, dir)
+    }
+
+    fn set_control(control: bool, cx: &mut App) {
+        studio_settings::update(cx, |settings| settings.agents.control = control);
+    }
+
+    fn open_tab(workspace: &Entity<Workspace>, key: &str, cx: &mut VisualTestContext) -> String {
+        let thing = Thing::Type(key.into());
+        let tab = workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .open_item_with(key.to_owned(), false, window, cx, |_, cx| Shown {
+                    thing,
+                    focus_handle: cx.focus_handle(),
+                })
+                .expect("opened")
+        });
+        cx.run_until_parked();
+        tab_id(tab.entity_id())
+    }
+
+    fn call(method: &str, params: Value, cx: &mut VisualTestContext) -> Answer {
+        let call = Call {
+            id: json!(1),
+            method: method.into(),
+            params,
+        };
+        let task = cx.update(|_, cx| cx.spawn(async move |cx| answer(&call, cx).await));
+        cx.run_until_parked();
+        cx.foreground_executor().block_test(task)
+    }
+
+    fn code(answer: Answer) -> Code {
+        answer.expect_err("refused").code
+    }
+
+    /// While the person has not let agents in, everything but `help` is refused with the
+    /// spec's message; `help` says how to let them in.
+    #[gpui::test]
+    fn the_gate_refuses_all_but_help(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(false, cx);
+        let tab = open_tab(&workspace, "Person", cx);
+        for (method, params) in [
+            ("view", json!({})),
+            ("events", json!(null)),
+            (
+                "do",
+                json!({"name": "studio::CloseTab", "args": {"tab": tab}}),
+            ),
+            ("do", json!({"name": "studio::NoSuchAction"})),
+        ] {
+            let refused = call(method, params, cx).expect_err(method);
+            assert_eq!(refused.code, Code::Refused, "{method}");
+            assert_eq!(refused.message, GATE_CLOSED);
+        }
+        let help = call("help", json!(null), cx).unwrap();
+        assert_eq!(help["control"], false);
+        assert_eq!(help["message"], GATE_CLOSED);
+        assert_eq!(help["registry"], crate::registry_revision());
+        assert!(
+            help["actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("studio::CloseTab"))
+        );
+        let still_open = workspace.read_with(cx, |workspace, _| workspace.all_items().count());
+        assert_eq!(still_open, 1, "nothing was done");
+
+        cx.update(|_, cx| set_control(true, cx));
+        assert!(call("view", json!({}), cx).is_ok());
+        assert_eq!(call("help", json!(null), cx).unwrap()["control"], true);
+    }
+
+    /// `do` checks in the spec's order, each refusal with its code and nothing done: the gate,
+    /// that agents may run the action, its arguments against the schema (naming the field), the
+    /// window, and that the action is available there.
+    #[gpui::test]
+    fn do_checks_in_the_specs_order(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        let tab = open_tab(&workspace, "Person", cx);
+        let run = |params: Value, cx: &mut VisualTestContext| call("do", params, cx);
+
+        assert_eq!(
+            code(run(json!({"name": "studio::Quit"}), cx)),
+            Code::NotOffered
+        );
+        assert_eq!(
+            code(run(json!({"name": "studio::Nope"}), cx)),
+            Code::NotOffered
+        );
+        let bad = run(
+            json!({"name": "studio::CloseTab", "args": {"tab": tab, "pane": 1}, "window": "window:999"}),
+            cx,
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, Code::BadArgs, "arguments before the window");
+        assert_eq!(bad.field.as_deref(), Some("pane"));
+        let missing = run(json!({"name": "studio::CloseTab"}), cx).unwrap_err();
+        assert_eq!(
+            (missing.code, missing.field.as_deref()),
+            (Code::BadArgs, Some("tab"))
+        );
+        assert_eq!(
+            code(run(
+                json!({"name": "studio::GoBack", "args": {"far": true}}),
+                cx
+            )),
+            Code::BadArgs
+        );
+        assert_eq!(
+            code(run(
+                json!({"name": "studio::CloseTab", "args": {"tab": tab}, "window": "window:999"}),
+                cx
+            )),
+            Code::WindowNotFound
+        );
+        // The view strip offers no cards for this tab, so nothing in the window handles it.
+        let unreached = run(json!({"name": "studio_graph::OpenAsCards"}), cx).unwrap_err();
+        assert_eq!(unreached.code, Code::NotAvailable);
+        assert!(
+            unreached
+                .message
+                .contains("handles studio_graph::OpenAsCards"),
+            "{}",
+            unreached.message
+        );
+        assert_eq!(
+            code(run(
+                json!({"name": "studio::CloseTab", "args": {"tab": tab}, "extra": 1}),
+                cx
+            )),
+            Code::BadRequest
+        );
+        let open = workspace.read_with(cx, |workspace, _| workspace.all_items().count());
+        assert_eq!(open, 1, "nothing was done");
+        assert_eq!(
+            code(call("frobnicate", json!(null), cx)),
+            Code::UnknownMethod
+        );
+    }
+
+    /// A call runs through the registry in its window and answers once its effects flush, with
+    /// the revision and what changed; a tab it opened says it was opened by an agent until the
+    /// person acts in it.
+    #[gpui::test]
+    fn do_runs_the_action_and_says_what_changed(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        let first = open_tab(&workspace, "Person", cx);
+        let second = open_tab(&workspace, "Team", cx);
+        let window = call("view", json!({}), cx).unwrap()["windows"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let before = call("view", json!({}), cx).unwrap()["revision"]
+            .as_u64()
+            .unwrap();
+
+        let closed = call(
+            "do",
+            json!({"name": "studio::CloseTab", "args": {"tab": second}, "window": window}),
+            cx,
+        )
+        .unwrap();
+        assert_eq!(closed["window"], window.as_str());
+        assert!(closed["revision"].as_u64().unwrap() > before);
+        assert_eq!(closed["changed"]["tabs_closed"], json!([second]));
+        assert_eq!(closed["changed"]["focus"]["tab"], json!(first));
+
+        // An action that opens a tab, as `OpenLink`'s handler in Studio does.
+        let opener = workspace.downgrade();
+        cx.update(|_, cx| {
+            cx.on_action(move |action: &OpenLink, cx| {
+                let key = action.url.clone();
+                let opener = opener.clone();
+                cx.defer(move |cx| {
+                    let Some(workspace) = opener.upgrade() else {
+                        return;
+                    };
+                    let window = cx.windows()[0];
+                    window
+                        .update(cx, |_, window, cx| {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.open_item_with(key.clone(), false, window, cx, |_, cx| {
+                                    Shown {
+                                        thing: Thing::Type(key),
+                                        focus_handle: cx.focus_handle(),
+                                    }
+                                })
+                            })
+                        })
+                        .ok();
+                });
+            });
+        });
+        let opened = call(
+            "do",
+            json!({"name": "studio::OpenLink", "args": {"url": "Project"}}),
+            cx,
+        )
+        .unwrap();
+        let tabs = opened["changed"]["tabs_opened"].as_array().unwrap().clone();
+        assert_eq!(tabs.len(), 1, "{opened}");
+        let marked = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .all_items()
+                    .filter(|item| workspace.opened_by_agent(item.item_id()))
+                    .map(|item| tab_id(item.item_id()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(marked(cx), vec![tabs[0].as_str().unwrap().to_owned()]);
+
+        let nothing = call(
+            "do",
+            json!({"name": "studio::CloseTab", "args": {"tab": "tab:0"}}),
+            cx,
+        )
+        .unwrap();
+        assert_eq!(
+            nothing["changed"],
+            json!({}),
+            "a tab not here closes nothing"
+        );
+
+        cx.simulate_keystrokes("a");
+        cx.run_until_parked();
+        assert!(marked(cx).is_empty(), "the person typed in it");
+    }
+
+    /// `events` answers with the revision now, and the door's watch follows every rise.
+    #[gpui::test]
+    fn events_follow_the_revision(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        let first = call("events", json!(null), cx).unwrap()["revision"]
+            .as_u64()
+            .unwrap();
+        open_tab(&workspace, "Person", cx);
+        let watch = cx.update(|_, cx| cx.global::<Door>().watch.clone());
+        let now = cx.update(|_, cx| SnapshotRevision::global(cx).read(cx).revision());
+        assert!(now > first);
+        assert_eq!(watch.revision_for_test(), now);
+        cx.update(|_, cx| set_control(false, cx));
+        assert!(!watch.control());
+    }
+}
