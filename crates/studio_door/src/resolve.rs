@@ -12,7 +12,13 @@ use crate::protocol::{Code, DoorError};
 pub fn resolve(snapshot: &WorkspaceSnapshot, named: Option<&str>) -> Result<String, DoorError> {
     let windows = &snapshot.windows;
     let candidates = |fit: &[&WindowSnapshot]| fit.iter().map(|w| candidate(w)).collect();
-    match named.map(str::trim).filter(|named| !named.is_empty()) {
+    if named.is_some_and(|named| named.trim().is_empty()) {
+        return Err(DoorError::new(
+            Code::WindowNotFound,
+            "A blank window names none. Leave the window out for the window in front.",
+        ));
+    }
+    match named.map(str::trim) {
         Some(id) if id.starts_with("window:") => windows
             .iter()
             .find(|window| window.id == id)
@@ -136,9 +142,9 @@ mod tests {
             "the window in front"
         );
         assert_eq!(
-            resolve(&two, Some("  ")).unwrap(),
-            "window:1",
-            "blank names none"
+            code(resolve(&two, Some("  "))),
+            Code::WindowNotFound,
+            "a blank window is not the window in front"
         );
         assert_eq!(code(resolve(&two, Some("window:9"))), Code::WindowNotFound);
         assert_eq!(

@@ -33,8 +33,28 @@ fn main() {
         println!("test the_palette_leaves_out_what_it_left_out_before ... ok");
         every_arguments_schema_is_complete(cx);
         println!("test every_arguments_schema_is_complete ... ok");
+        no_action_offered_to_agents_is_handled_app_wide(cx);
+        println!("test no_action_offered_to_agents_is_handled_app_wide ... ok");
     });
     std::fs::remove_dir_all(&data).ok();
+}
+
+/// An action offered to agents is handled where a window's dispatch reaches it, never by a
+/// handler the app registers for every window, which would act in whichever window it liked
+/// (spec 055). With no window open, GPUI says an action is available only when the app
+/// handles it; the door's check that an action reaches the window it names rests on this.
+fn no_action_offered_to_agents_is_handled_app_wide(cx: &mut App) {
+    assert!(cx.windows().is_empty(), "no window is open");
+    for description in registry::offered() {
+        let action = cx
+            .build_action(description.name, Some(description.example.clone()))
+            .unwrap_or_else(|error| panic!("{}: {error}", description.name));
+        assert!(
+            !cx.is_action_available(action.as_ref()),
+            "{} has an app-wide handler",
+            description.name
+        );
+    }
 }
 
 /// Every action's name, without the old names kept for people's keymaps.

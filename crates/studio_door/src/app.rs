@@ -326,23 +326,13 @@ fn bad_args(field: &str, message: impl Into<String>) -> DoorError {
 }
 
 /// Whether GPUI's dispatch in `window` reaches a handler of `action`: one on the way from the
-/// window's focused element to its root, or one the app registered. GPUI says whether the app
-/// registered one only together with the window in front's own (`App::is_action_available`),
-/// so where another window is in front and handles it itself, the app's is taken to be there.
+/// window's focused element to its root. An action offered to agents has no handler the app
+/// registers for every window, which would act wherever it liked; `studio`'s registry test
+/// holds every offered action to that, so the window's own path is the whole answer.
 fn reaches(window: AnyWindowHandle, action: &dyn Action, cx: &mut App) -> bool {
-    let in_window = |handle: AnyWindowHandle, cx: &mut App| {
-        handle
-            .update(cx, |_, window, cx| window.is_action_available(action, cx))
-            .unwrap_or(false)
-    };
-    if in_window(window, cx) {
-        return true;
-    }
-    let front_handles_it = cx
-        .active_window()
-        .filter(|front| *front != window)
-        .is_some_and(|front| in_window(front, cx));
-    front_handles_it || cx.is_action_available(action)
+    window
+        .update(cx, |_, window, cx| window.is_action_available(action, cx))
+        .unwrap_or(false)
 }
 
 /// Marks the tabs a call opened, wherever they are, as opened by an agent.
@@ -381,6 +371,8 @@ mod tests {
     /// A tab that shows a type as a table.
     struct Shown {
         thing: Thing,
+        /// Its view strip offers its cards.
+        cards: bool,
         focus_handle: FocusHandle,
     }
 
@@ -409,6 +401,17 @@ mod tests {
 
         fn view_kind(&self, _: &App) -> Option<ViewKind> {
             Some(ViewKind::Table)
+        }
+
+        fn views(&self, _: &App) -> Vec<studio_actions::ViewLink> {
+            let mut views = vec![studio_actions::ViewLink::current(ViewKind::Table)];
+            if self.cards {
+                views.push(studio_actions::ViewLink {
+                    current: false,
+                    ..studio_actions::ViewLink::current(ViewKind::Cards)
+                });
+            }
+            views
         }
     }
 
@@ -461,11 +464,22 @@ mod tests {
     }
 
     fn open_tab(workspace: &Entity<Workspace>, key: &str, cx: &mut VisualTestContext) -> String {
+        open_tab_offering(workspace, key, false, cx)
+    }
+
+    /// Opens a tab showing the type `key`, whose view strip offers its cards when `cards`.
+    fn open_tab_offering(
+        workspace: &Entity<Workspace>,
+        key: &str,
+        cards: bool,
+        cx: &mut VisualTestContext,
+    ) -> String {
         let thing = Thing::Type(key.into());
         let tab = workspace.update_in(cx, |workspace, window, cx| {
             workspace
                 .open_item_with(key.to_owned(), false, window, cx, |_, cx| Shown {
                     thing,
+                    cards,
                     focus_handle: cx.focus_handle(),
                 })
                 .expect("opened")
@@ -624,31 +638,19 @@ mod tests {
         // An action that opens a tab: a stand-in for `ShowLink`'s handler, to test the door
         // alone. Studio's own handlers, in two windows, are `studio`'s test
         // `an_agents_call_acts_only_in_the_window_it_names`.
-        let opener = workspace.downgrade();
-        cx.update(|_, cx| {
-            cx.on_action(move |action: &ShowLink, cx| {
+        workspace.update(cx, |workspace, cx| {
+            // Drawn again, so its root carries the handler.
+            cx.notify();
+            workspace.register_action(|workspace, action: &ShowLink, window, cx| {
                 let key = action.url.clone();
-                let opener = opener.clone();
-                cx.defer(move |cx| {
-                    let Some(workspace) = opener.upgrade() else {
-                        return;
-                    };
-                    let window = cx.windows()[0];
-                    window
-                        .update(cx, |_, window, cx| {
-                            workspace.update(cx, |workspace, cx| {
-                                workspace.open_item_with(key.clone(), false, window, cx, |_, cx| {
-                                    Shown {
-                                        thing: Thing::Type(key),
-                                        focus_handle: cx.focus_handle(),
-                                    }
-                                })
-                            })
-                        })
-                        .ok();
+                workspace.open_item_with(key.clone(), false, window, cx, |_, cx| Shown {
+                    thing: Thing::Type(key),
+                    cards: false,
+                    focus_handle: cx.focus_handle(),
                 });
             });
         });
+        cx.run_until_parked();
         let opened = call(
             "do",
             json!({"name": "studio::ShowLink", "args": {"url": "Project"}}),
@@ -683,6 +685,41 @@ mod tests {
         cx.simulate_keystrokes("a");
         cx.run_until_parked();
         assert!(marked(cx).is_empty(), "the person typed in it");
+    }
+
+    /// An action is available where the window named offers it, whatever the window in front
+    /// offers: the first window's tab offers its cards, the second, empty, offers none.
+    #[gpui::test]
+    fn an_action_is_available_where_the_window_named_offers_it(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        open_tab_offering(&workspace, "Person", true, cx);
+        let other = cx.update(|_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Workspace::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let in_front = cx.update(|window, _| window_id(window.window_handle()));
+        let behind = window_id(other.into());
+        let cards = |window: &str, cx: &mut VisualTestContext| {
+            call(
+                "do",
+                json!({"name": "studio_graph::OpenAsCards", "window": window}),
+                cx,
+            )
+        };
+        assert!(
+            cards(&in_front, cx).is_ok(),
+            "the window in front offers it"
+        );
+        let refused = cards(&behind, cx).expect_err("not offered there");
+        assert_eq!(refused.code, Code::NotAvailable, "{}", refused.message);
+        let blank = call("do", json!({"name": "studio::GoBack", "window": ""}), cx)
+            .expect_err("a blank window");
+        assert_eq!(blank.code, Code::WindowNotFound);
     }
 
     /// `events` answers with the revision now, and the door's watch follows every rise.
