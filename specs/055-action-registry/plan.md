@@ -310,6 +310,28 @@ installed Studio. Its list of actions comes from the registry. Its rules:
 
   None of these is built now: no plugin exists to need it (YAGNI).
 
+  Rules for that design, from an open agentic IDE whose plugins run as full-trust code (read
+  2026-12-14 at its commit `1df26c3a`):
+  - **A grant is checked across a process or WASM boundary,** never by which objects a plugin
+    is handed inside Studio. That IDE's grants are injection tokens in its server process, and
+    its own docs say they prove nothing. Its open issues show one plugin can patch another. Its
+    one real containment is agent scripts in QuickJS on WASM.
+  - **A plugin's default key never displaces a binding that exists;** it stays unbound.
+  - **The registry has a revision** that `help` and `actions --json` report, so an agent notices
+    that entries joined or left. That IDE's running sessions keep a tool's old schema after a
+    plugin reloads.
+  - **One version number at the plugin boundary.** That IDE has six independent version axes,
+    and preview code with no compatibility promise.
+
+  Its evidence also supports what step 1 built:
+  - Its palette commands, HTTP routes and CLI are three hand-kept layers, and its commands take
+    no arguments and return nothing. Its issues show the drift that follows.
+  - Its operations record no effect, so agents get the whole CLI. The one read/write split is an
+    allowlist kept by hand, and approvals an agent can answer itself are "decorative".
+  - Its plugin panels are code in the app's own document, which costs seconds per thread switch
+    and shifts layout while they load.
+  - Its settings and keybindings live in SQLite, and its users ask for files.
+
   Prior art, read 2026-12-11:
   - Zed's extensions contribute data and processes only: no panels, no actions and no
     key bindings. Its WASM API keeps ten frozen versions with translation code for each, and
