@@ -293,6 +293,31 @@ installed Studio. Its list of actions comes from the registry. Its rules:
     generalized to pages.
   - Plugin code, if ever needed, would run sandboxed, with deny-by-default grants checked where
     each effect happens, and a narrow versioned API.
+
+  The registry step 1 built is fixed when Studio is built, which every built-in action needs
+  and no more. `inventory` collects the entries into a map that is filled once and keyed by
+  `&'static str`, and `Available::When` carries a `&'static str` reason
+  (`crates/studio_actions/src/registry.rs`). Plugins would change this, and nothing else:
+  - The map becomes a `Global` with owned names, which entries can join and leave while Studio
+    runs. Built-in entries are still collected by `inventory` at start.
+  - An entry names its owner (`studio`, or `plugin.<id>`), and a plugin's entry carries its own
+    argument schema and description, because no GPUI type holds them.
+  - `dispatch` runs a plugin's entry through `studio::Run { name, args }`, so the palette and
+    keymaps bind it as any action.
+  - A `registry_changed` event is sent when entries join or leave. A key binding or saved call
+    to an entry that left is reported as unknown, as a keymap entry for a removed action is today.
+  - A reason becomes owned text.
+
+  None of these is built now: no plugin exists to need it (YAGNI).
+
+  Prior art, read 2026-12-11:
+  - Zed's extensions contribute data and processes only: no panels, no actions and no
+    key bindings. Its WASM API keeps ten frozen versions with translation code for each, and
+    its capability grants default to everything.
+  - The terminal workspace app above has an unpublished, out-of-process plugin mechanism and no
+    UI extensions.
+
+  Neither has plugin panels, so Studio would be the first to describe them as data.
 - **Per-action results.** An optional result schema on an entry, for actions whose answer is not
   visible in the snapshot.
 - **Settings as actions.** Settings reachable through the door, except `agents.control`.
