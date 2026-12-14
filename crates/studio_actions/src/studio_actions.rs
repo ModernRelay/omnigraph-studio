@@ -766,21 +766,6 @@ pub mod graph {
     }
     entry!(OpenNode: person(Window).unbound());
 
-    /// Open a node's text property in an editor of its own with its preview, read at a commit
-    /// (the one a field was being edited at) or the branch head, showing text already typed.
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_graph)]
-    pub struct OpenTextEditor {
-        pub type_name: String,
-        pub id: String,
-        pub property: String,
-        #[serde(default)]
-        pub read_at: Option<String>,
-        #[serde(default)]
-        pub text: Option<String>,
-    }
-    entry!(OpenTextEditor: person(Window).unbound());
-
     /// Put back what a delete removed, its nodes and their relationships, in one commit, while
     /// the branch is still at the delete's commit (spec 004). Offered by the toast a delete
     /// leaves; `what` names the deleted rows in the outcome.
@@ -1295,6 +1280,73 @@ pub mod blob {
 
 pub mod node {
     use crate::registry::prelude::*;
+    use gpui::Action;
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    /// Open a node's text property in an editor of its own, beside its preview, or bring its
+    /// tab to the front where it is open. Saving it stays yours (`SaveText`).
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_node, deprecated_aliases = ["studio_graph::OpenTextEditor"])]
+    pub struct OpenText {
+        pub type_name: String,
+        pub id: String,
+        pub property: String,
+        /// The commit to read the value at, the one a field was being edited at; none reads the
+        /// branch head. Studio's own views give it, never the action's JSON.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub read_at: Option<String>,
+        /// Text typed in a field before it was opened here, shown over the value read. Studio's
+        /// own views give it, never the action's JSON: an agent proposes text with `EditText`.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub text: Option<String>,
+    }
+    entry!(OpenText: agents(AgentEffect::Window).unbound());
+
+    impl OpenText {
+        /// The property's editor, reading the branch head, with nothing typed.
+        pub fn new(
+            type_name: impl Into<String>,
+            id: impl Into<String>,
+            property: impl Into<String>,
+        ) -> Self {
+            Self {
+                type_name: type_name.into(),
+                id: id.into(),
+                property: property.into(),
+                read_at: None,
+                text: None,
+            }
+        }
+    }
+
+    /// Propose an edit to a node's text property: open it in its editor, as `OpenText` does,
+    /// and change the editor's text as typing would, all the edits or none. The text is not
+    /// saved: you save it, or undo the edit with the editor's Undo.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_node)]
+    pub struct EditText {
+        pub type_name: String,
+        pub id: String,
+        pub property: String,
+        /// Each over the editor's text as it is when the edit lands, none overlapping another.
+        pub edits: Vec<TextEdit>,
+    }
+    entry!(EditText: agents(AgentEffect::Window).unbound());
+
+    /// One change to a text: what lies between two UTF-8 byte offsets becomes `text`.
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+    pub struct TextEdit {
+        pub start: usize,
+        pub end: usize,
+        pub text: String,
+        /// What lies between `start` and `end` now, as the edit was written against: empty to
+        /// insert. When the text there is other, because the person typed since, no edit of
+        /// the call is made.
+        pub old: String,
+    }
 
     actions!(
         studio_node,
