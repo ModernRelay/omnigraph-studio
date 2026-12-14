@@ -10,6 +10,7 @@
 //! view, a link or a menu. The keymap test (`crates/studio/tests/keymaps.rs`) reads the entries.
 
 pub mod registry;
+pub mod views;
 
 /// Declares actions without arguments, as GPUI's `actions!` does, each with its registry entry
 /// after a colon: `/// Doc comment.` then `Name: person(Window).unbound(),`.
