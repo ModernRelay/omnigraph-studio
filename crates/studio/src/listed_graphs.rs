@@ -6,7 +6,7 @@
 //! their own window alone and never add to the list: a graph another window has open, or one
 //! not in the list, is declined, and the door answers with why.
 
-use gpui::{App, Entity, Window};
+use gpui::{AnyWindowHandle, App, Entity};
 use graph_store::ConnectionRegistry;
 use graph_store::graph_list::Address;
 use studio_actions::workspace::{
@@ -16,14 +16,13 @@ use studio_workspace::{ToastKind, Workspace};
 
 /// Registers the actions with every new workspace. Each reads every window's workspace, this
 /// one's included, which cannot be read while an action updates it: so a handler only names its
-/// workspace and runs once that update has ended.
+/// workspace and runs once that update has ended. Open runs once the window's update has ended
+/// too, as it may open the graph in that window through its handle.
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|_, action: &OpenListedGraph, window, cx| {
-            let (this, action) = (cx.entity(), action.clone());
-            window.defer(cx, move |window, cx| {
-                open_listed(&this, &action, window, cx)
-            });
+            let (this, here, action) = (cx.entity(), window.window_handle(), action.clone());
+            cx.defer(move |cx| open_listed(this, here, &action, cx));
         });
         workspace.register_action(|_, action: &ShowLink, window, cx| {
             let (this, url) = (cx.entity(), action.url.clone());
@@ -151,12 +150,13 @@ fn listed(key: &str, cx: &App) -> Option<Address> {
         .map(|entry| entry.address.clone())
 }
 
-/// Opens the list's graph `action` names: shown where a window has it open, else opened in
-/// `workspace`'s window, or with `new_window` in a window of its own.
+/// Opens the list's graph `action` names: shown where a window has it open or is opening with
+/// it, else opened in `workspace`'s window, `here`, or with `new_window` in a window of its own
+/// ([`crate::graph_windows::with_graph_window`]).
 fn open_listed(
-    workspace: &Entity<Workspace>,
+    workspace: Entity<Workspace>,
+    here: AnyWindowHandle,
     action: &OpenListedGraph,
-    window: &mut Window,
     cx: &mut App,
 ) {
     let Some(address) = listed(&action.key, cx) else {
@@ -170,45 +170,20 @@ fn open_listed(
             "Studio cannot reach {}: sign in to its control plane first.",
             address.graph
         );
-        return refuse(workspace, message, cx);
+        return refuse(&workspace, message, cx);
     };
-    let graph = address.graph.clone();
-    let url = connection.read(cx).server.url.clone();
-    let here = workspace.read(cx).open_session_for(&url, &graph, cx);
-    let elsewhere = here
-        .is_none()
-        .then(|| crate::window_holding(&connection, &graph, cx))
-        .flatten();
-    if let Some(session) = here
-        .as_ref()
-        .or_else(|| elsewhere.as_ref().map(|(_, session)| session))
-        && let Err(message) = crate::check_graph_connection(&connection, session, cx)
-    {
-        return refuse(workspace, message, cx);
-    }
-    match (here, elsewhere) {
-        (None, Some((handle, session))) => {
-            handle
-                .update(cx, |root, window, cx| {
-                    if let Ok(workspace) = root.downcast::<Workspace>() {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.show_graph(session.entity_id(), window, cx)
-                        });
-                    }
-                    window.activate_window();
-                })
-                .ok();
-        }
-        (None, None) if action.new_window => {
-            cx.open_window(crate::window_options(None, cx), move |window, cx| {
-                let workspace = crate::new_workspace(window, cx);
-                crate::show_graph_in(&workspace, connection, graph, None, window, cx);
-                workspace
-            })
-            .ok();
-        }
-        _ => crate::show_graph_in(workspace, connection, graph, None, window, cx),
-    }
+    let place = (!action.new_window).then_some(here);
+    crate::graph_windows::with_graph_window(
+        connection,
+        address.graph,
+        move |_| place,
+        move |message, cx| refuse(&workspace, message, cx),
+        |slot, window, cx| {
+            slot.show(None, window, cx);
+            window.activate_window();
+        },
+        cx,
+    );
 }
 
 /// Why the graph at `address` cannot leave its address now: a window has it open, whose tabs

@@ -1,5 +1,5 @@
 [toolchain]
-# Zed's toolchain at the pinned tag (v1.32.0). Bump together with the Zed pin.
+# Zed's toolchain at the pinned tag (v1.33.0-pre). Bump together with the Zed pin.
 channel = "1.100.0"
 profile = "minimal"
 components = ["rustfmt", "clippy", "rust-src"]
