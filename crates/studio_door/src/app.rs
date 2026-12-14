@@ -722,12 +722,8 @@ mod tests {
     fn an_action_is_available_where_the_window_named_offers_it(cx: &mut TestAppContext) {
         let (workspace, cx, _dir) = studio(true, cx);
         open_tab_offering(&workspace, "Person", true, cx);
-        let other = cx.update(|_, cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| Workspace::new(window, cx))
-            })
-            .unwrap()
-        });
+        // Opened at once: `App::open_window` opens on a later turn.
+        let other = cx.add_window(Workspace::new);
         cx.run_until_parked();
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
