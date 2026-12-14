@@ -3,6 +3,7 @@
 
 mod about;
 mod activity;
+mod agents_status;
 mod cloud_settings;
 pub mod deep_link;
 #[cfg(debug_assertions)]
@@ -68,6 +69,8 @@ pub fn init(cx: &mut App) {
     query_editor::init(cx);
     review::init(cx);
     history::init(cx);
+    // Last: the door runs only the actions the crates above registered (spec 055).
+    studio_door::init(cx);
 
     #[cfg(debug_assertions)]
     studio_workspace::register_item_kind(cx, "design-system", |_, workspace, window, cx| {
@@ -211,6 +214,10 @@ pub fn init(cx: &mut App) {
                 )))
             },
         );
+        // While the person lets agents control Studio, the status bar says so (spec 055).
+        let this = cx.entity().downgrade();
+        let agents = cx.new(|_| agents_status::AgentsStatus::new(this));
+        workspace.add_status_item(agents.into(), studio_door::control, cx);
         if let Some(updater) = Updater::global(cx) {
             let status = cx.new(|cx| update_status::UpdateStatus::new(updater.clone(), cx));
             workspace.add_status_item(

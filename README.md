@@ -44,6 +44,15 @@ the link reaches Studio once its desktop entry handles the scheme: copy `share/a
 `xdg-mime default omnigraph-studio.desktop x-scheme-handler/omnigraph-studio`. The Windows
 installer registers the scheme itself.
 
+An agent in a terminal, such as a coding agent, can drive Studio's windows with the actions you
+run yourself, once you turn on Settings › Agents › Allow agents to control Studio. It reads what
+the windows show with `omnigraph-studio view` and runs an action with `omnigraph-studio do`: it
+opens a type's nodes as a table or as cards, a node, a query or a branch's review, saves a view,
+or proposes text that you save. It cannot write a graph or change a setting, and the status bar
+says when agents can act. `omnigraph-studio skill show` prints the guide to give it, and
+`omnigraph-studio actions` lists what it may run. On macOS the binary is
+`/Applications/Omnigraph Studio.app/Contents/MacOS/omnigraph-studio`.
+
 The server needs to run Omnigraph 0.14 or later.
 
 A server that asks for a token gets it from Studio's own keychain item for that server: type it

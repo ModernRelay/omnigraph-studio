@@ -80,6 +80,10 @@ const NODE_NAMES: &str = "Node names";
 /// settings pages).
 pub(crate) const CLOUD: &str = "Omnigraph Cloud";
 
+/// The section of `agents.control` (spec 055), which the status bar's "Agents can control
+/// Studio" opens.
+pub(crate) const AGENTS: &str = "Agents";
+
 /// A text setting's field. It writes when the person presses Enter or leaves it, not on every
 /// key, and when the tab closes or Studio quits with typing in it; it shows the setting's value
 /// again whenever it changes elsewhere, unless it holds typing not yet written.
@@ -244,6 +248,19 @@ impl SettingsView {
             }
             input.shown = text;
         }
+    }
+
+    /// Shows the section `section`, with the search cleared.
+    pub(crate) fn show_section(
+        &mut self,
+        section: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search
+            .update(cx, |search, cx| search.set_text("", window, cx));
+        self.section = Some(section);
+        cx.notify();
     }
 
     /// The graph whose scope the tab offers: the window's, which can change while the tab is

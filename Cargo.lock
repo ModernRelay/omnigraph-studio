@@ -9479,6 +9479,7 @@ dependencies = [
  "settings",
  "smol",
  "studio_actions",
+ "studio_door",
  "studio_settings",
  "studio_theme",
  "studio_ui",

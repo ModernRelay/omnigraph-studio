@@ -6,6 +6,21 @@
 use gpui::App;
 
 fn main() {
+    // A client subcommand (`omnigraph-studio do …`, spec 055) talks to the running Studio and
+    // exits; it never starts the app.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if args
+        .first()
+        .is_some_and(|first| studio_door::client::is_subcommand(first))
+    {
+        attach_console();
+        if let Some(code) = studio_door::client::run(&args) {
+            std::process::exit(code);
+        }
+    }
     studio::logging::init();
     let app = gpui_platform::application().with_assets(studio_theme::Assets);
     // `omnigraph-studio://` links arrive outside the app's context, at a start or later; each
@@ -41,3 +56,22 @@ fn main() {
         .detach();
     });
 }
+
+/// A release build on Windows has no console of its own: a client subcommand run from a terminal
+/// writes to that terminal's, unless its output already goes somewhere (a pipe, a file).
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: both take no pointers; a failure leaves the process as it was.
+    unsafe {
+        let output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if output.is_null() || output == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_console() {}
