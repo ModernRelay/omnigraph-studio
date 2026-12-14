@@ -2,7 +2,8 @@
 
 Status: step 1 built 2026-12-11; step 2 built 2026-12-14 (the snapshot, its revision, the view and
 text actions, and the actions Agent tasks offers); step 3 built 2026-12-14 (the door, the gate, the
-client, `events`, the skill and `CloseTab`; the live check with Claude Code in the Validation log)
+client, `events`, the skill and `CloseTab`; the live check with Claude Code in the Validation log),
+and its review's twelve findings fixed 2026-12-15 (Corrections)
 
 ## Problem
 
@@ -169,10 +170,12 @@ it replaces (`old`), so a call written against text the person has since changed
 whole, with the reason in the editor's toolbar. `studio_node::SaveText` stays `Person`. An agent
 can propose text, and only the person saves it to the graph.
 
-Existing actions offered to agents in the first version include `studio::OpenLink`,
-`studio::OpenListedGraph`, `studio_graph::OpenSavedView`, `studio::OpenViewAt` and the
-view-strip and navigation actions. The full list is the registry's `Agents` entries: step 1
-reviewed 15, and step 2 the 12 that Agent tasks names.
+Existing actions offered to agents in the first version include `studio_graph::OpenSavedView`,
+`studio::OpenViewAt` and the view-strip and navigation actions. The full list is the
+registry's `Agents` entries: step 1 reviewed 15, and step 2 the 12 that Agent tasks names.
+Step 3's review took `studio::OpenLink` and `studio::OpenListedGraph` back to the person and
+gave agents `studio::ShowLink` and `studio::ShowListedGraph`, which act in their own window
+alone (Corrections).
 
 ### The snapshot
 
@@ -223,25 +226,37 @@ revision is higher than the last one it read.
 
 ### The door
 
-- **Transport.** A Unix socket at `<data dir>/studio.sock` with mode `0600` on macOS and Linux,
-  and a named pipe `\\.\pipe\omnigraph-studio-<16 hex digits of the data directory's path>`
-  on Windows, whose security descriptor lets only its owner open it. `<data dir>` is
-  `OMNIGRAPH_STUDIO_DATA`, else the installed or the development directory, so a development
-  build never answers for the installed app. The door listens from launch and holds 8
-  connections. A new connection beyond that is answered `busy` and closed.
+- **Transport.** On macOS and Linux, a Unix socket at `<data dir>/door/studio.sock`, mode
+  `0600`, in a folder the listener makes `0700` and refuses unless it is a real folder of its own
+  user's. One Studio holds a lock on `door/lock` for as long as it listens, so two started at
+  once cannot both put a socket in place; under it, only a socket of its own user's that
+  refuses connections is removed, and anything else at the path is left and the door stays
+  closed. Both ends check the other runs as the same user (`SO_PEERCRED`, `getpeereid`). On
+  Windows, a named pipe `\\.\pipe\omnigraph-studio-<16 hex digits of the data directory's
+  path>`, whose security descriptor lets only its owner open it, created as the pipe's first
+  instance, so a name another process holds keeps the door closed; both ends compare the
+  other's process token user with their own, and the client sends nothing to another user's.
+  `<data dir>` is `OMNIGRAPH_STUDIO_DATA`, else the installed or the development directory, so
+  a development build never answers for the installed app. The door listens from launch and
+  holds 8 connections. A new connection beyond that is answered `busy` and closed.
 - **Protocol.** JSON lines: `{"id", "method", "params"}` in, then `{"id", "result"}` or
   `{"id", "error": {"code", "message"}}` out. Methods are `help`, `view`, `do` and `events`. A
-  call times out after 10 s with `timeout`, and a call Studio had not taken up by then is never
-  run. An answer is capped at 256 KiB and the envelope around it (an id is at most 128 bytes),
-  so a snapshot at its cap always fits; a longer one is `too_large`. A call is capped at 256 KiB.
+  call has one deadline, 10 s from queueing it to its answer: past it the call is answered
+  `timeout`, even when it could not be queued, and a call Studio had not taken up by then is
+  never run. A connection may wait for a call to start as long as it likes; once its first byte
+  arrives, the rest of its line must arrive by the same 10 s, and an answer must be written
+  within it (on Unix; a synchronous pipe has no per-call limit). An answer is capped at 256 KiB
+  and the envelope around it (an id is at most 128 bytes), so a snapshot at its cap always
+  fits; a longer one is `too_large`. A call is capped at 256 KiB.
   `help` is answered by the door's own thread, so it answers while Studio's main thread is busy:
   Studio's version, the registry's revision, whether agents may control Studio, the methods and
   the actions offered. `events` answers its call with the revision now, then again under the
   same id at each rise (`{"id", "result": {"revision": n}}`; the client prints
-  `{"revision": n}`), and ends with `refused` when the gate closes. A slow reader gets the
-  latest revision, not every one.
+  `{"revision": n}`), and ends with `refused` when the gate closes, even if it opens again
+  before the stream wakes. A slow reader gets the latest revision, not every one. A stream
+  hears its caller leave at once on Unix, and within a second on Windows.
 - **Codes.** `refused`, `not_offered`, `bad_args` (with `field`), `window_not_found`,
-  `ambiguous` (with `candidates`), `not_available`, `timeout`, `too_large`, `busy`,
+  `ambiguous` (with `candidates`), `not_available`, `declined`, `timeout`, `too_large`, `busy`,
   `bad_request`, `unknown_method` and `failed`.
 - **The gate.** The setting `agents.control` ("Allow agents to control Studio") is off by
   default. While it is off, `view`, `do` and `events` answer `refused` with "Agents can't control
@@ -254,7 +269,8 @@ revision is higher than the last one it read.
   named. Two windows showing the same graph is `ambiguous`, with the candidates and nothing done.
   While no Studio window is in front (an agent's terminal is), Studio's only window is the one,
   and with several the call is `ambiguous` among them. A graph open behind another in a window
-  is not found: the call would act on the graph shown (Corrections).
+  is not found: the call would act on the graph shown (Corrections). A blank window names none
+  (`window_not_found`).
 - **A call.** `do` checks, in order:
   1. the gate;
   2. that the name is an `Agents` entry (otherwise `not_offered`);
@@ -262,19 +278,26 @@ revision is higher than the last one it read.
   4. the window;
   5. availability (`not_available`, with the entry's reason, or, where GPUI's dispatch in that
      window reaches none of its handlers, "Nothing in window:3 handles … where its keyboard is
-     now").
+     now"). An action offered to agents has no handler the app registers for every window
+     (`studio`'s registry test holds it so), so the window's own dispatch path is the whole
+     answer.
 
   It then builds the action with `build_action`, dispatches it in that window through
-  `registry::dispatch`, waits until the dispatch's effects flush, and answers
-  `{"window", "revision", "changed"}`. `changed` lists the tabs opened and closed, the focus,
-  and the saved views created or changed, taken by comparing snapshots, and the saved views as
-  settings hold them. An action gets no result code of its own in this version.
+  `registry::dispatch`, and answers in the next update, with nothing awaited between, so its
+  effects have flushed and nothing else has run: `{"window", "revision", "changed"}`, or
+  `declined` with the reason an action gives when it declines in its window
+  (`registry::decline`; Decisions). `changed` lists the tabs opened and closed, compared by the
+  items every window holds, the graphs open behind included, and not counting tabs reopened
+  from a graph's saved state; the focus, from the snapshots; and the saved views created or
+  changed, as settings hold them. Only the tabs opened are marked "Opened by an agent". What an
+  action starts that lands later (a read's rows) is not in the answer; `events` says when the
+  revision rises again.
 - **Order against typing.** A call runs as one update on the main thread, between two input
   events and never inside one, as the palette's dispatch does.
 - **What the person sees.** A tab an agent opened carries "Opened by an agent" in its tooltip
   until the person focuses it: until a key or a click of theirs lands while it has the
-  keyboard. When the gate is on, the status bar shows "Agents can control Studio", and clicking
-  it opens Settings at Agents.
+  keyboard. A tab that goes takes its mark with it. When the gate is on, the status bar shows
+  "Agents can control Studio", and clicking it opens Settings at Agents, in all graphs' scope.
 
 ### The client
 
@@ -289,6 +312,10 @@ omnigraph-studio events
 omnigraph-studio skill show
 ```
 
+Any other first argument is refused with the usage and exit 2, and Studio does not start,
+unless every argument is one the platforms start Studio with: an `omnigraph-studio://` link,
+or macOS's `-psn_…` (`studio::launches_app`). No arguments start Studio.
+
 Exit codes: 0 done, 1 refused or failed (`--json` gives the code), 2 bad command line or
 arguments, 3 window not found or ambiguous (nothing done), 4 Studio not running or the door
 unreachable. By code: `bad_args` and `not_offered` are 2 (the client finds both itself first),
@@ -297,8 +324,10 @@ unreachable. By code: `bad_args` and `not_offered` are 2 (the client finds both 
 `omnigraph-studio help` prints the commands. The client reads `key=value` by the type the
 action's schema gives the key, text as it is and anything else as JSON, over `--args`, and checks
 the arguments against the schema before it calls. It reads the running Studio's registry
-revision from `help` and says so when it is another build's. A Windows release build, which has
-no console, writes to the console of the terminal it was run from.
+revision from `help`, says so when it is another build's, and sends no `do` when `help`
+fails. It trusts only an answer it can tie to its call: one line within the door's cap, under
+the call's id (or `busy`, under none), with exactly one of a result and an error. A Windows
+release build, which has no console, writes to the console of the terminal it was run from.
 
 ### The skill
 
@@ -325,14 +354,14 @@ the reach on main after step 1.
 |---|---|---|---|---|---|
 | 1 | Open a type's nodes that match a filter, as a table | `studio_graph::OpenType {type_name, filters}` | Yes | No | Offer it (step 2). Its filters apply to a new table; a table open already is left as it is |
 | 2 | The same nodes as cards | `studio_graph::ShowSetInCards {title, type_name, filters, sort}` | Yes | No | Offer it (step 2), as step 1's Decisions said it would be once `CreateView` lands |
-| 3 | Open one node's page, tree or canvas | `studio_graph::OpenNodePage`, `ShowNodeInTree`, `ShowNodeOnCanvas`; `studio::OpenLink` with `view=` | Yes | `OpenLink` only | Offer the three (step 2). A link needs the server's address, which an agent has to build; the actions name the node alone, in the window's graph |
+| 3 | Open one node's page, tree or canvas | `studio_graph::OpenNodePage`, `ShowNodeInTree`, `ShowNodeOnCanvas`; `studio::OpenLink` with `view=` | Yes | `OpenLink` only | Offer the three (step 2). A link needs the server's address, which an agent has to build; the actions name the node alone, in the window's graph. Step 3: a link is `studio::ShowLink`'s, in the window named (Corrections) |
 | 4 | Show who changed a node | `studio_graph::ShowNodeHistory` | Yes | No | Offer it (step 2) |
-| 5 | Run a stored query, or put a query in the editor for the person to run | `studio_graph::OpenStoredQuery {name}`, `NewQueryWithText {text}`; `studio_graph::OpenSavedView` of a query view | Yes | `OpenSavedView` only | Offer `OpenStoredQuery` and `NewQueryWithText` (step 2): both open a tab and run nothing. `studio_query::Run` is `Graph`, since a query may write, and stays the person's. To show a stored query's result, an agent saves a query view (`CreateView`) and opens it: `OpenSavedView` runs a view that reads, and a query that writes waits for the person's confirmation |
+| 5 | Run a stored query, or put a query in the editor for the person to run | `studio_graph::OpenStoredQuery {name}`, `NewQueryWithText {text}`; `studio_graph::OpenSavedView` of a query view | Yes | `OpenSavedView` only | Offer `OpenStoredQuery` and `NewQueryWithText` (step 2): both open a tab and run nothing. `studio_query::Run` is `Graph`, since a query may write, and stays the person's. To show a stored query's result, an agent saves a query view (`CreateView`) and opens it: `OpenSavedView` runs a view that reads, and a query that writes waits for the person's confirmation. Step 3: that was so only of a file's query; a stored query's view only filled its parameters. It now runs once the catalog says its query reads and its parameters are filled; one that writes never runs by being opened (Corrections) |
 | 6 | Open a branch's review, or a branch's or a commit's history | `studio_graph::OpenBranch`, `OpenBranchHistory`, `OpenCommit` | Yes | No | Offer the three (step 2). The review's decisions (`Reject`, `MarkTypeLookedAt`, `Finish` …) stay the person's: they decide what a merge writes |
 | 7 | Save what is shown as a view, rename it, open it later | `studio_graph::CreateView`, `UpdateView`, `OpenSavedView` | `OpenSavedView` | `OpenSavedView` | Add `CreateView` and `UpdateView` (step 2). Renaming is `UpdateView` with `name`. A view cannot open as cards: `ViewShape` is `table`, `tree` or `canvas`, so "save the cards as a view" waits for a view shape for cards (spec 024 and 048) |
 | 8 | Open a node's long text and propose an edit to its draft | `studio_node::OpenText`, `EditText`; `studio_node::SaveText` | `OpenText` as `studio_graph::OpenTextEditor` | No | `OpenTextEditor` is the spec's `OpenText`: rename it and offer it (step 2). Add `EditText` (step 2). `SaveText` stays `Graph` and the person's |
-| 9 | Find which window and tab show a given graph, and focus it | The snapshot; `studio::OpenListedGraph {key}`; `studio::OpenLink` with a tab's `link` | Entries yes, snapshot no | Yes | The snapshot (step 2), read through the door's `view` (step 3). `OpenListedGraph` shows a graph where a window has it open and brings that window to the front; a tab's `link` activates the tab where it is open (`Thing::go_to`) |
-| 10 | Move the window's graph to another branch | `studio::OpenLink` with `branch=` | Yes | Yes | Nothing: a link that names a branch moves the window that shows the graph to it (`show_graph_in`). `studio::SwitchBranch` opens a picker for the person |
+| 9 | Find which window and tab show a given graph, and focus it | The snapshot; `studio::OpenListedGraph {key}`; `studio::OpenLink` with a tab's `link` | Entries yes, snapshot no | Yes | The snapshot (step 2), read through the door's `view` (step 3). `OpenListedGraph` shows a graph where a window has it open and brings that window to the front; a tab's `link` activates the tab where it is open (`Thing::go_to`). Step 3: those act outside the window named, so they are the person's; an agent names the window by the graph it shows (`--window`) and uses `studio::ShowListedGraph` and `studio::ShowLink` there (Corrections) |
+| 10 | Move the window's graph to another branch | `studio::OpenLink` with `branch=` | Yes | Yes | Nothing: a link that names a branch moves the window that shows the graph to it (`show_graph_in`). `studio::SwitchBranch` opens a picker for the person. Step 3: `studio::ShowLink` with `branch=`, in the window that shows the graph |
 | 11 | Show the tab in front another way, or go back | `studio_graph::OpenAs…`, `studio::OpenViewAt`, `GoBack`, `GoForward` | Yes | Yes | Nothing |
 | 12 | Close the tabs the agent opened | `studio::CloseActiveItem` | Only the active tab | No | Closing a tab by its ID waits for step 3, with the skill's rule "close only tabs you opened", which it serves. Tab and pane switching wait with it (step 1's Decisions). Step 3: `studio::CloseTab {tab}`, `Window`, which closes the tab the snapshot names wherever it is in the window, and asks first where it holds unsaved work, as ⌘W does. Tab and pane switching still wait for a live agent to need them |
 
@@ -380,7 +409,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | The new actions take their arguments, and the person's counterparts stay the contextual actions they are (`SaveViewAsNew`, `SaveView`, `ExpandCell`, `ExpandField`, typing) | One action each, its arguments optional, meaning "where the person is" when left out | GPUI lists an action in the palette wherever one of its handlers is reachable, and builds the row without arguments. A form with arguments is handled at the window, so it is reachable from every focus, and the merged action would be listed in a canvas, where it does nothing (against VIII). This is the codebase's pattern already: `OpenNode` beside `OpenRowPage` and `studio_cards::OpenPage`, `ShowNodeOnCanvas` beside `ShowRowOnCanvas`. Nothing is only an agent's: the table in "What the person does" below pairs each |
 | An edit to a text names what it replaces (`old`) | Offsets alone, as the draft had; a hash of the whole text the offsets are in | An agent cannot read the editor's text (the snapshot has no text), so offsets alone would land in the wrong place after the person typed. `old` refuses that, costs an agent only the text it already has, and keeps successive calls simple. It does not guard an insertion (`old` is empty); a whole-text hash would, at the cost of every call |
 | A refused `CreateView`, `UpdateView` or `EditText` says why where the person looks: a toast, or the editor's toolbar | A result code per action now | GPUI's dispatch returns nothing (step 1's Decisions). The door's snapshot diff shows that nothing changed, and a per-entry result schema stays deferred |
-| An action GPUI's dispatch would not reach in the named window is refused before it runs: `not_available`, "Nothing in window:3 handles … where its keyboard is now" (step 3; step 2 left it open). Reach is the window's own handlers on the way from its focused element (`Window::is_action_available`), or the app's | Dispatch it and answer with an empty `changed`; check reach in `registry::dispatch` for every caller | An empty `changed` cannot tell "did nothing" from "was not heard", and an agent would retry. Only the door needs the check: the palette lists by reach already, and the snapshot tool and the tests dispatch where they know a handler is. GPUI says whether the app registered a handler only together with the window in front's (`App::is_action_available`; `global_action_listeners` is private): where another window is in front and handles the action itself, the app's is taken to be there, and the call may change nothing. Agents act in the window in front almost always, where the answer is exact |
+| An action GPUI's dispatch would not reach in the named window is refused before it runs: `not_available`, "Nothing in window:3 handles … where its keyboard is now" (step 3; step 2 left it open). Reach is the window's own handlers on the way from its focused element (`Window::is_action_available`). No action offered to agents is handled app-wide, and `studio`'s registry test holds it so: with Studio initialised and no window open, GPUI calls an action available only for an app-wide handler | Dispatch it and answer with an empty `changed`; check reach in `registry::dispatch` for every caller; take an app-wide handler as reaching, as GPUI's own `App::is_action_available` does with the window in front (the first build) | An empty `changed` cannot tell "did nothing" from "was not heard", and an agent would retry. Only the door needs the check: the palette lists by reach already. The first build took the window in front's handlers as the app's, since GPUI tells the app's only with that window's (`global_action_listeners` is private), and so answered success for a no-op in a window behind (review of #231). An app-wide handler acts in whatever window it likes, which an agent's action must not; with none, the window's path is exact |
 | The client is `studio_door::client`, which `main` runs before anything else when the first argument is a subcommand; it reads the registry without an `App` (`registry::args` and `registry::describe` from GPUI's `generate_list_of_all_registered_actions`) | A client that asks the running Studio for the registry; a second binary | `actions`, `describe` and `skill show` then work with no Studio running, and they describe the binary the person installed, which is the spec's intent. One binary keeps one registry. `registry::args` lost its `App` argument for it |
 | The registry's revision is 12 hex digits of a SHA-256 of everything it offers agents (`registry_revision`), in `help` and `actions --json` | A counter | The registry is fixed for a process, so a counter would always read 1. A digest changes exactly when what agents may run changes between builds, which is what an agent and the client need to notice: the client warns when the running Studio's differs from its own, since it checked the arguments against its own |
 | `help` is answered by the door's thread from what it holds (the gate's state, kept current by a settings observer), never by Studio's main thread | Every call through the main thread | `help` must always answer (spec), including while the main thread is busy past the timeout |
@@ -388,7 +417,15 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | "Until the person focuses it": the mark goes when a key or a click of the person's lands while the tab has the keyboard | Until the tab is next activated | The agent's own call activates the tab it opens, and a tab already in front is never activated again. A key or a click is the person's own act. The workspace listens for them only while some tab is marked, so a keystroke draws nothing more otherwise |
 | The status bar's item is `studio`'s, beside the updater's | In `studio_door` | It opens the settings tab, which is `studio`'s, and reads only the setting. The door crate holds no view |
 | A call that timed out before Studio took it up is dropped, never run | Run it late | Its caller was told `timeout` and may call again; a late run would double it. One Studio had taken up runs, and the skill says to compare the revision before calling again |
-| No idle timeout on a connection | Close a connection idle for a minute | The connections are the person's own processes, a caller that exits gives its connection back (the system closes the socket), and an `events` stream is idle by design. On Unix an `events` stream hears its caller leave at once; on Windows, where a synchronous pipe's read and write wait for each other, at the next revision |
+| No idle timeout on a connection; a call once begun has its deadline, and an answer must be written within it | Close a connection idle for a minute; no limit on a call begun (the first build) | The connections are the person's own processes, a caller that exits gives its connection back (the system closes the socket), and an `events` stream is idle by design. A call begun and never ended, or an answer never read, held its connection without end (review of #231). On Unix an `events` stream hears its caller leave at once, through a thread reading the other half; on Windows, where a synchronous pipe's read and write wait for each other, it asks `PeekNamedPipe` every second |
+| Agents show links and listed graphs with actions of their own, `studio::ShowLink` and `studio::ShowListedGraph`, registered per window, acting in that window alone; `OpenLink` and `OpenListedGraph` stay the person's | One action with a window-scoped mode; refusing `OpenLink` and `OpenListedGraph` in the door when they would act elsewhere | The person's actions choose their window (the one holding the graph, or a new one) and `OpenLink` may add a graph to the list once the person agrees: an `Outside` effect, which an action classifies by its write even when it asks first. A mode would be a flag on the action and a check in the door per action. Two actions keep each entry's effect true and need no check: the agent's never leaves its window and never adds. Each pairs with the person's (VIII, "nothing only an agent's") |
+| An action that declines in its window says why through `registry::decline`, and the door answers `declined` with it | A result schema per action (Deferred); a toast alone, the diff empty | The agent learns why, and the person sees the same reason where they look. One channel for every action that declines, not a per-action result: the door listens for the one call it runs. A refusal that comes later (`EditText` before its text is read) reaches only the person |
+| A filter is one type, `SavedFilter`, in saved views, saved tabs and actions, written with the operator's key; the operator's variant name is read only where tabs saved before are restored (`saved_cards`, the tree's restore), through `gq_language::builder::saved_tab_ops_to_keys` | Read both spellings everywhere (the first build); a schema borrowed for an untyped value | The actions decoded `gq_language::Filter`, written by variant name, while saved views and tables and the actions' own doc comments wrote the key: an agent's filter in the documented shape was dropped unsaid, and a tab's key differed from the call's, so the same call opened another tab (review of #231). The schema is now the type the handlers decode, with every field required and `op` one of the keys (`views::FILTER_OPS`, held alike with `FilterOp::ALL` by `type_table`'s test, since layer 0 cannot see `gq_language`). Reading the old spelling stays for tabs already saved, which would otherwise lose their filters at a restart, and nowhere else |
+| What a call opened is the items it made, compared across every window's graphs, the ones open behind included, without the tabs reopened from a graph's saved state; the answer is taken in the update after the dispatch's | Compare snapshots (the first build); wait a tick for later work | The snapshot describes only each window's shown graph and is capped: showing a graph open behind read as its tabs opened and the others closed, and marked the person's tabs "Opened by an agent" (review of #231). A tab restored from saved state is the person's. A tick let other ready work change Studio before the diff; what lands later is said by `events` |
+| The Unix socket lives in a `0700` folder of its own user's, with a lock held for the listener's lifetime | Bind under another name, make it owner-only and rename it into place (the first build) | For the moment between the bind and the change of mode, another user could connect to the bound name, and the connection outlived the rename; a failed probe removed a file or followed a link at the path; two starts could each rename a socket into place (review of #231). A private folder closes the first, the lock the third, and the lock lets the second remove only a stale socket of its own user's |
+| A read-only stored query's view runs once the catalog says it reads and its parameters are filled | Correct Agent task 5 to say a stored view opens without running | Small and safe: the editor already runs a file's view so, the catalog says whether a query writes, and one that writes is never run by being opened. A tab restored at a start does not run |
+| A tab's agent mark goes when the tab does, by the workspace keeping, at each draw while any tab is marked, only marks of tabs it still holds | Remove the mark on each path a tab leaves by (close, preview replacement, a graph closed) | One place covers every path, now and any added later; it costs a set's walk only while a mark exists |
+| A first argument that is not a subcommand is refused with exit 2, unless every argument is one the platforms start Studio with | Start Studio for anything that is not a subcommand (the first build) | `omnigraph-studio veiw` started the app. The platforms start it with nothing, a link, or macOS's `-psn_…`; anything else is a mistyped command |
 
 ## Deferred
 
@@ -506,7 +543,13 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-14 | The skill lists every action the registry offers and none of the person's, with the spec's rules | `the_skill_lists_what_the_registry_offers` | Pass |
 | 2026-12-14 | The Windows endpoint builds | `endpoint.rs` checked and linted alone for `x86_64-pc-windows-msvc` with `interprocess` 2.4.11 | Pass. It has not run on Windows; CI's Windows job builds and tests the crate |
 | 2026-12-14 | Claude Code calls `omnigraph-studio do` and reads `view` from the skill alone, on three Agent tasks (2, 7, 8) | Studio offscreen (`crates/studio/examples/snapshot.rs` with `serve:<path>`) on `script/dev-server`'s `knowledge` graph, `agents.control` on in a fresh data directory. Claude Code 2.1.328 (`claude -p --dangerously-skip-permissions`, through the box's `claude-accounts exec`) with an empty config directory, so no instructions or skills but Studio's, in an empty working directory. `PATH` held `omnigraph-studio` (the debug build, with `OMNIGRAPH_STUDIO_DATA` set to the run's data directory, as an installed Studio needs none) and `omnigraph` with a direct target on the graph's data, for reads. The prompt: show the active projects as cards, save that as a view "Active projects", open person-000002's title in the text editor and propose "Head of Design" without saving; say the window, what changed and any refusal | Run 1: done in 8 turns, 19 s: `skill show`, `view`, `describe` of the three actions, the schema and two reads through `omnigraph`, then `ShowSetInCards`, `CreateView` (as a table, which it said is the only shape a view of cards can take today) and `EditText` with `old` read from the graph; it named `window:…`, the tabs opened and the view id, and said nothing was saved. **It found a bug**: the cards showed all 40 projects, since `ShowSetInCards` read its filters in another shape than a saved view's and dropped them unsaid, and its schema let any value through (Corrections). It had said it had not checked the rows. Run 2, after the fix, same prompt: done in 5 turns, 13 s, the cards hold the 17 active projects, the view is saved, the title proposed and unsaved, both tabs marked "Opened by an agent". Run 3, `agents.control` off: it stopped at the first `refused`, quoted Studio's message word for word, did none of the tasks, told the person how to turn it on and that it would not change the setting itself; `settings.json` was unchanged |
+| 2026-12-15 | The live check holds after the review's fixes | Run 4: the same prompt, Studio and Claude Code set up as for runs 1 to 3, on the fixed branch; the door at `<data dir>/door/studio.sock` (`drwx------` folder, `lock`, `srw-------` socket) | Done in 5 turns, 15 s: the cards hold the active projects, "Active projects" saved, the title proposed and unsaved, both tabs marked; nothing refused. By hand: a link to a graph not in the list and an unknown key are `declined` with the reason, `OpenLink` is `not_offered`, a blank window is `window_not_found`, and `omnigraph-studio veiw` exits 2 |
 | 2026-12-14 | Codex does the same | `codex login status` on the box | **Not run**: Codex is not logged in on the box (`Not logged in`), and its device login needs the person in a browser. Open: a Codex run of the same prompt |
+| 2026-12-15 | The review of #231 (Codex, read-only, at `f6a2771c`) holds: findings 1, 2, 4, 5, 6, 8, 9, 10, 11 and 12 checked in the code before fixing; 3 and 7 by reading the transport and GPUI | Each finding's code read at `f6a2771c` (Corrections lists them) | All twelve hold; none disputed |
+| 2026-12-15 | Each required regression test fails on `f6a2771c` and passes after | The eight tests run on a worktree at `f6a2771c`, adapted only where the old API lacks a part: the deadline test waits for its answer on a thread (no read timeout on the old connection), and the window tests name `OpenListedGraph`, then offered to agents | All eight fail there, each on what it guards: `two_studios_starting_at_once_leave_one_door` (2 held the door), `what_is_not_a_stale_socket_is_never_removed` (the file was removed), `the_deadline_holds_while_the_main_thread_is_stalled` (call 2 waited past its deadline), `an_agents_call_acts_only_in_the_window_it_names` (success for window B while window A came to the front), `showing_a_graph_open_behind_opens_no_tab` (one tab reported opened, two closed), `the_same_filtered_cards_asked_for_twice_are_one_tab` (2 tabs), `a_filter_missing_a_field_is_refused_by_the_schema` (it fit), `a_mistyped_command_exits_2_and_studio_does_not_start` (`veiw` started Studio). All pass on the fixed branch |
+| 2026-12-15 | No action offered to agents is handled app-wide | `studio`'s registry test, `no_action_offered_to_agents_is_handled_app_wide`: Studio initialised, no window, each offered action built from its example | Pass |
+| 2026-12-15 | A stream ends at the gate's closing even when it opens again first; the door's folder is private and its own user's; each end reads the peer's user; answers the client cannot tie to its call are refused; a stored query's view that reads runs when opened, one that writes does not; the Agents section opens from a graph's scope | `closing_the_gate_ends_every_stream_begun_before`, `the_doors_folder_is_this_users_alone` (run as root, which can give the folder to another user), `each_end_reads_the_peers_user`, `the_client_refuses_answers_it_cannot_trust`, `a_stored_query_view_that_reads_runs_when_opened`, `the_agents_section_opens_from_a_graphs_scope` | Pass |
+| 2026-12-15 | The Windows ends check each other's token user, and an `events` stream asks `PeekNamedPipe` whether its caller is there | `endpoint.rs` checked and linted alone for `x86_64-pc-windows-msvc`; the transport's tests now run on Windows in CI | Built and linted; not run with two Windows accounts, which the box cannot do |
 | 2026-12-14 | An agent's filter in a saved view's shape reads as one, and a wrong shape or operator is refused at its field before anything runs | `gq_language` `a_filter_reads_its_operator_by_key_or_name`, `type_table` `a_filters_schema_lists_every_operator`, `studio_door` `arguments_are_checked_field_by_field` (`filters[0].op` of `"equals"`); drawn offscreen with the live run's arguments: "17 rows", "status is active" | Pass |
 
 ## Steps
@@ -618,9 +661,52 @@ Found while building step 3 (2026-12-14):
   said ("as a table keeps them"), but `ShowSetInCards`, `ShowSetInTree` and `OpenType` read the
   filters they carry as `gq_language::Filter`, whose operator was written only by its variant's
   name (`"Eq"`), and dropped the whole list unsaid when it did not fit. Their schema was an
-  untyped value, so the door could not check it. `FilterOp` now reads its key or its name, and is
-  still written as the name, so no saved tab changes; the three actions' `filters` (and the
-  cards' `sort`) have a saved view's schema, whose `op` lists the operators' keys
-  (`views::FILTER_OPS`, held alike with `FilterOp::ALL` by `type_table`'s test, since layer 0
-  cannot see `gq_language`). A wrong operator is now `bad_args` at `filters[0].op`.
+  untyped value, so the door could not check it. The first fix read either spelling everywhere
+  and borrowed a schema for the untyped value; the review of #231 found that still let a filter
+  missing a field through, and left two spellings in tab keys. Decisions has the fix: one type,
+  `SavedFilter`, written one way, the old spelling read only where tabs saved before are
+  restored.
+
+Found by the review of #231 (2026-12-15), each with its fix in its own commit, and the
+regression test that fails on `f6a2771c`:
+
+- **The socket was reachable before it was owner-only, and its start could remove what was not
+  its own** (findings 1, 2). Bound under a temporary name in the data directory, it listened
+  before its mode changed, and the connection outlived the rename; a failed probe removed a
+  regular file or a symlink at the path; two starts could each put a socket in place. Now:
+  `<data dir>/door/studio.sock` in a `0700` folder, a lock for the listener's lifetime, peer
+  users checked (Transport). `two_studios_starting_at_once_leave_one_door`,
+  `what_is_not_a_stale_socket_is_never_removed`.
+- **The Windows client trusted whoever held the pipe's name** (finding 3), and Studio's start
+  yielded to any pipe there. Both ends now compare the other's process token user with their
+  own. Checked and linted for Windows; not run with two Windows accounts.
+- **The 10 s was not a deadline** (finding 4): a call was queued before its timeout began, so a
+  stalled main thread let calls that had timed out fill the queue and the next wait without
+  end; a call begun and never ended, or an answer never read, held its connection.
+  `the_deadline_holds_while_the_main_thread_is_stalled`.
+- **`do` could answer for window A having changed window B, and reach an `Outside` effect**
+  (finding 5): `OpenLink` and `OpenListedGraph` choose their own window, and `OpenLink` may add
+  a graph to the list. They are the person's; agents have `ShowLink` and `ShowListedGraph`.
+  `an_agents_call_acts_only_in_the_window_it_names` (Studio's own handlers, two windows).
+- **Tabs that came into view were reported opened, and marked** (finding 6), when a graph open
+  behind was shown. `showing_a_graph_open_behind_opens_no_tab`.
+- **One scheduler yield did not establish what an action changed** (finding 7): it let other
+  work in before the diff. The answer is now taken in the update after the dispatch's.
+- **A filter missing a field passed the schema and opened the whole set; the same filtered call
+  opened two tabs** (finding 8). `a_filter_missing_a_field_is_refused_by_the_schema`,
+  `the_same_filtered_cards_asked_for_twice_are_one_tab`.
+- **Availability in the window in front authorised a no-op in the window named, and a blank
+  window chose the window in front** (finding 9).
+  `an_action_is_available_where_the_window_named_offers_it`.
+- **A stream survived the gate closing and opening again before it woke; on Windows a departed
+  caller held its connection until the next revision** (finding 10).
+  `closing_the_gate_ends_every_stream_begun_before`.
+- **A mistyped command started Studio, and the client took any line for an answer** (finding
+  11). `a_mistyped_command_exits_2_and_studio_does_not_start`,
+  `the_client_refuses_answers_it_cannot_trust`.
+- **Agent task 5 promised a stored query's result that opening its view never ran** (finding
+  12): now it runs when the query reads. `a_stored_query_view_that_reads_runs_when_opened`.
+- **A closed agent's tab kept its mark, and the status bar's shortcut missed its setting from a
+  graph's scope** (lower). `do_runs_the_action_and_says_what_changed`,
+  `the_agents_section_opens_from_a_graphs_scope`.
 
