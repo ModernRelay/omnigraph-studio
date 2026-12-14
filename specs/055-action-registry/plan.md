@@ -310,6 +310,18 @@ installed Studio. Its list of actions comes from the registry. Its rules:
 
   None of these is built now: no plugin exists to need it (YAGNI).
 
+  Where plugin code would run, in a Rust app:
+  - **Not in-process as native code.** Rust has no stable ABI for loaded libraries, and code
+    loaded that way has the whole process's rights. JavaScript apps load plugins in-process
+    because their runtime makes that cheap, and it gives them no isolation.
+  - **WASM, through the component model,** as Zed's extensions do: a plugin written in Rust (or
+    anything that targets `wasm32-wasip2`), with a WIT world that offers registry entries,
+    descriptions of panels and pages, and host calls checked against grants. `wasmtime` 48 is in
+    Studio's build already, through Zed's `language` crate and tree-sitter's `wasm` feature
+    (`Cargo.lock`), so it adds no runtime.
+  - **Or a child process** speaking the door's protocol (step 3), for a plugin that needs more
+    than WASM gives. It is isolated by the operating system and can be killed.
+
   Rules for that design, from an open agentic IDE whose plugins run as full-trust code (read
   2026-12-14 at its commit `1df26c3a`):
   - **A grant is checked across a process or WASM boundary,** never by which objects a plugin
