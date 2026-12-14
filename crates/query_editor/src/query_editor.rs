@@ -105,7 +105,8 @@ fn open_file(
 /// Opens the tab running the stored query `name`, or the one already open (spec 007). `values`,
 /// a remembered tab's, fill the parameters. A query the catalog has not been read for yet opens
 /// and takes its parameters when it is. With `view`, it is that saved view's tab (spec 024),
-/// and with `preview` the pane's preview tab.
+/// and with `preview` the pane's preview tab; with `run`, a view's tab just opened runs once the
+/// catalog says its query reads.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_stored(
     workspace: &mut Workspace,
@@ -114,6 +115,7 @@ pub(crate) fn open_stored(
     at_commit: Option<String>,
     view: Option<String>,
     preview: bool,
+    run: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<QueryEditor>> {
@@ -155,6 +157,11 @@ pub(crate) fn open_stored(
     // A view's tab already open keeps the values it shows, saved or not.
     if let Some(values) = values.filter(|_| made) {
         editor.update(cx, |editor, cx| editor.fill_params(&values, window, cx));
+    }
+    // A view just opened runs with its values once it knows the query reads; a tab restored
+    // at a start does not.
+    if made && run {
+        editor.update(cx, |editor, cx| editor.run_view_when_ready(window, cx));
     }
     Some(editor)
 }
@@ -274,6 +281,7 @@ pub fn init(cx: &mut App) {
             values,
             text("at_commit"),
             text("view"),
+            false,
             false,
             window,
             cx,
@@ -408,6 +416,7 @@ pub fn init(cx: &mut App) {
                 None,
                 action.view.clone(),
                 action.preview,
+                action.view.is_some(),
                 window,
                 cx,
             );
