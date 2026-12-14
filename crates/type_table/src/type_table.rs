@@ -922,6 +922,14 @@ fn undo_delete(workspace: &mut Workspace, action: &UndoDelete, cx: &mut Context<
 mod tests {
     use super::*;
 
+    /// The operators a filter's schema lists are the ones Studio reads (spec 055): the action
+    /// layer cannot see `gq_language`, so this holds the two alike.
+    #[test]
+    fn a_filters_schema_lists_every_operator() {
+        let keys: Vec<&str> = FilterOp::ALL.iter().map(|op| op.key()).collect();
+        assert_eq!(keys, studio_actions::views::FILTER_OPS);
+    }
+
     /// A view deleted from a table's Views menu goes as one deleted from the sidebar: that view
     /// alone, by its id, with Undo on the toast (constitution IV). The menu used to delete by
     /// type and name, at once and with no toast.

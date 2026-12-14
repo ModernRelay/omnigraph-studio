@@ -129,8 +129,40 @@ impl SavedView {
 #[serde(default)]
 pub struct SavedFilter {
     pub property: String,
+    /// One of [`FILTER_OPS`].
+    #[schemars(schema_with = "filter_op_schema")]
     pub op: String,
     pub value: serde_json::Value,
+}
+
+/// Every filter operator's key (`gq_language::FilterOp::key`), which the schema of a filter's
+/// `op` lists so that a caller that checks arguments refuses another (spec 055). This layer
+/// cannot see `gq_language`; `type_table`'s test holds the two alike.
+pub const FILTER_OPS: [&str; 20] = [
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "contains",
+    "starts_with",
+    "search",
+    "in",
+    "is_empty",
+    "is_not_empty",
+    "today",
+    "this_week",
+    "last_30_days",
+    "has_any",
+    "has_none",
+    "related_to",
+    "expr",
+    "where_related",
+];
+
+fn filter_op_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type": "string", "enum": FILTER_OPS})
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

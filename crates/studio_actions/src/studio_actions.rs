@@ -614,9 +614,10 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
-        /// Filters a new table opens with, as a table saves them; an open table is left as it
-        /// is, since it may hold other work.
+        /// Filters a new table opens with, each `{property, op, value}` as a saved view keeps
+        /// it; an open table is left as it is, since it may hold other work.
         #[serde(default)]
+        #[schemars(with = "Option<Vec<crate::views::SavedFilter>>")]
         pub filters: Option<serde_json::Value>,
         /// With `filter_id`: open the filtered rows in a tab of their own, which can be closed,
         /// and leave the type's open table as it is.
@@ -667,8 +668,9 @@ pub mod graph {
         /// The type it reads, and the table it came from; none for a query's result.
         #[serde(default)]
         pub type_name: Option<String>,
-        /// The filters it reads under, as a table keeps them.
+        /// The filters it reads under, each `{property, op, value}` as a saved view keeps it.
         #[serde(default)]
+        #[schemars(with = "Option<Vec<crate::views::SavedFilter>>")]
         pub filters: Option<serde_json::Value>,
         /// The nodes it holds, when they are listed rather than read.
         #[serde(default)]
@@ -696,11 +698,13 @@ pub mod graph {
         /// The set in words, as its tab names it: "Note, design".
         pub title: String,
         pub type_name: String,
-        /// The filters it reads under, as a table keeps them.
+        /// The filters it reads under, each `{property, op, value}` as a saved view keeps it.
         #[serde(default)]
+        #[schemars(with = "Option<Vec<crate::views::SavedFilter>>")]
         pub filters: Option<serde_json::Value>,
         /// The order it reads in: `{"property", "descending"}`, as a table keeps it.
         #[serde(default)]
+        #[schemars(with = "Option<crate::views::SavedSort>")]
         pub sort: Option<serde_json::Value>,
         /// The rows it holds, by id, when they are listed rather than read.
         #[serde(default)]

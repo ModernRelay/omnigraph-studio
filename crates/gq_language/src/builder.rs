@@ -205,8 +205,10 @@ impl BuiltQuery {
     }
 }
 
-/// A comparison on one property, or a test on one relationship (spec 004).
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+/// A comparison on one property, or a test on one relationship (spec 004). Written as its
+/// variant's name (`"Eq"`), as Studio's saved tabs hold it, and read as that or as its key
+/// (`"eq"`, [`FilterOp::key`]), as saved views and agents write it (spec 055).
+#[derive(serde::Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOp {
     Eq,
     Ne,
@@ -242,9 +244,28 @@ pub enum FilterOp {
     Where,
 }
 
+impl<'de> serde::Deserialize<'de> for FilterOp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        FilterOp::from_key(&name)
+            .or_else(|| {
+                FilterOp::ALL
+                    .into_iter()
+                    .find(|op| format!("{op:?}") == name)
+            })
+            .ok_or_else(|| {
+                let keys: Vec<&str> = FilterOp::ALL.iter().map(|op| op.key()).collect();
+                serde::de::Error::custom(format!(
+                    "`{name}` is not a filter's operator; one of {}",
+                    keys.join(", ")
+                ))
+            })
+    }
+}
+
 impl FilterOp {
     /// Every operator, for [`FilterOp::from_key`].
-    const ALL: [FilterOp; 20] = [
+    pub const ALL: [FilterOp; 20] = [
         FilterOp::Eq,
         FilterOp::Ne,
         FilterOp::Lt,
@@ -4077,6 +4098,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// An operator reads as its key, as saved views and agents write it, and as its variant's
+    /// name, as saved tabs hold it; it is written as the name; anything else is refused.
+    #[test]
+    fn a_filter_reads_its_operator_by_key_or_name() {
+        let by_key: Filter =
+            serde_json::from_value(json!({"property": "status", "op": "eq", "value": "active"}))
+                .unwrap();
+        let by_name: Filter =
+            serde_json::from_value(json!({"property": "status", "op": "Eq", "value": "active"}))
+                .unwrap();
+        assert_eq!(by_key, by_name);
+        assert_eq!(by_key.op, FilterOp::Eq);
+        assert_eq!(serde_json::to_value(by_key).unwrap()["op"], "Eq");
+        for op in FilterOp::ALL {
+            let read: FilterOp = serde_json::from_value(json!(op.key())).unwrap();
+            assert_eq!(read, op);
+        }
+        let wrong = serde_json::from_value::<FilterOp>(json!("equals")).unwrap_err();
+        assert!(
+            wrong.to_string().contains("not a filter's operator"),
+            "{wrong}"
+        );
+    }
     use crate::check::check;
     use crate::schema::tests::dev;
 
