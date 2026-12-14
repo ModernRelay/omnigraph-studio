@@ -397,6 +397,9 @@ pub struct Workspace {
     drop_target: Option<(PaneId, Option<SplitDirection>)>,
     /// A press landed on a tab: its strip does not start a window move.
     press_on_tab: bool,
+    /// The tabs an agent opened through the door (spec 055), which say so in their tooltip
+    /// until the person gives one of them a key or a click ([`Workspace::mark_opened_by_agent`]).
+    opened_by_agent: HashSet<EntityId>,
     modal: Option<ActiveModal>,
     /// Each dock panel's scrolling host, by the panel view's entity: the host is cached, so a
     /// panel is drawn again only when it notifies.
@@ -748,6 +751,7 @@ impl Workspace {
             tabs_scrolled_to: RefCell::default(),
             drop_target: None,
             press_on_tab: false,
+            opened_by_agent: HashSet::new(),
             modal: None,
             dock_hosts: HashMap::new(),
             inspectors: HashMap::new(),
@@ -1918,6 +1922,49 @@ impl Workspace {
         if let Some((pane, index)) = place {
             self.close_in(pane, index, window, cx);
         }
+    }
+
+    /// Marks the tabs `ids` as opened by an agent: each says so in its tooltip until the person
+    /// gives it a key or a click.
+    pub fn mark_opened_by_agent(
+        &mut self,
+        ids: impl IntoIterator<Item = EntityId>,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.opened_by_agent.len();
+        let here: Vec<EntityId> = ids
+            .into_iter()
+            .filter(|id| self.find_item(*id).is_some())
+            .collect();
+        self.opened_by_agent.extend(here);
+        if self.opened_by_agent.len() != before {
+            cx.notify();
+        }
+    }
+
+    /// Whether the tab `id` was opened by an agent and the person has not acted in it since.
+    pub fn opened_by_agent(&self, id: EntityId) -> bool {
+        self.opened_by_agent.contains(&id)
+    }
+
+    /// A key or a click from the person: once it has landed, a tab an agent opened that has the
+    /// keyboard is the person's.
+    fn person_acted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |this, window, cx| {
+            let before = this.opened_by_agent.len();
+            let panes = &this.panes;
+            this.opened_by_agent.retain(|id| {
+                let focused = panes
+                    .iter()
+                    .flat_map(|pane| pane.items.iter())
+                    .find(|item| item.item_id() == *id)
+                    .is_some_and(|item| item.focus_handle(cx).contains_focused(window, cx));
+                !focused
+            });
+            if this.opened_by_agent.len() != before {
+                cx.notify();
+            }
+        });
     }
 
     /// The active pane's tabs.
@@ -4387,6 +4434,7 @@ impl Workspace {
                 let dirty = item.is_dirty(cx);
                 let stale = item.is_stale(cx);
                 let item_id = item.item_id();
+                let by_agent = self.opened_by_agent.contains(&item_id);
                 // With a split, the active pane's tab reads at full strength and the others'
                 // active tabs are muted, so the focused document is clear.
                 let strong = selected && (!split || focused_pane);
@@ -4459,6 +4507,9 @@ impl Workspace {
                             )
                     })
                     .cursor_pointer()
+                    .when(by_agent, |tab| {
+                        tab.tip(studio_ui::ds::tooltip("Opened by an agent"))
+                    })
                     .child(
                         h_flex()
                             .gap(px(studio_ui::ds::space::SM))
@@ -5927,6 +5978,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, action: &CloseTab, window, cx| {
                 this.close_tab(&action.tab, window, cx);
             }))
+            // The person's key or click on a tab an agent opened: the tab no longer says so.
+            .when(!self.opened_by_agent.is_empty(), |root| {
+                root.capture_any_mouse_down(
+                    cx.listener(|this, _, window, cx| this.person_acted(window, cx)),
+                )
+                .capture_key_down(cx.listener(|this, _, window, cx| this.person_acted(window, cx)))
+            })
             .on_action(cx.listener(|this, _: &ActivateNextItem, window, cx| {
                 let (len, active) = this
                     .pane(this.active_pane)
