@@ -51,15 +51,21 @@ each graph's saved views. `revision` rises by one at every change to any of it. 
 row values and no text: read those with the `omnigraph` CLI.
 
 `do` answers with the `window` it acted in, the new `revision`, and what `changed`: tabs opened
-and closed, the tab in front, views created and changed. An action that Studio refused in its
-own window (a taken view name, text that no longer fits) changes nothing, and Studio tells the
-person why there.
+and closed, the tab in front, views created and changed. An action acts only in that window.
+One that declines there (a taken view name, text that no longer fits, a graph another window
+has open) changes nothing, answers `declined` with why, and tells the person the same.
+
+To show what a tab's `link` names, or any `omnigraph-studio://` link, in a window, use
+`studio::ShowLink`; to show a graph of the person's list, `studio::ShowListedGraph` with its
+key. Neither adds a graph to the list: when a link names one that is not in it, tell the person,
+who opens the link themselves.
 
 ## Rules
 
 - Act in the window the person names (`--window` takes a window's id or the graph key it
   shows). Otherwise act in the focused one, and say which window you acted in. When Studio
-  answers `ambiguous`, ask the person which of the candidates they mean.
+  answers `ambiguous`, ask the person which of the candidates they mean. A graph another window
+  has open is that window's: act there.
 - Read `view` before acting. After a call that timed out, read `view` and compare the revision
   before you call again: the call may have run.
 - Close only tabs you opened, with `studio::CloseTab`. A tab you opened says so to the person
