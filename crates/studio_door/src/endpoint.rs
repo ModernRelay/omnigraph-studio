@@ -26,6 +26,9 @@ pub struct Connection {
     /// start for as long as the caller likes, and for the rest of it only until its deadline.
     /// A synchronous named pipe has no such limit, so on Windows this does nothing.
     pub read_timeout: Box<dyn Fn(Option<std::time::Duration>) -> io::Result<()> + Send>,
+    /// Whether the other end is still there, asked without reading: where the connection is
+    /// not `duplex`, an `events` stream asks it now and then, since it cannot wait to read.
+    pub alive: Box<dyn Fn() -> bool + Send>,
 }
 
 /// Where the door of the Studio with the data directory `data_dir` listens.
@@ -163,6 +166,8 @@ mod platform {
             writer: Box::new(Writer(stream)),
             duplex: true,
             read_timeout: Box::new(move |timeout| timeouts.set_read_timeout(timeout)),
+            // A reader thread hears the other end leave.
+            alive: Box::new(|| true),
         })
     }
 
@@ -452,12 +457,37 @@ mod platform {
 
     fn halves(stream: Stream) -> Connection {
         let stream = std::sync::Arc::new(stream);
+        let peeked = stream.clone();
         Connection {
             reader: Box::new(Half(stream.clone())),
             writer: Box::new(Half(stream)),
             duplex: false,
             read_timeout: Box::new(|_| Ok(())),
+            alive: Box::new(move || still_there(&peeked)),
         }
+    }
+
+    /// Whether the client is still at the other end: `PeekNamedPipe` fails once it has gone,
+    /// and reads nothing, so it neither waits nor takes anything the client sent.
+    fn still_there(stream: &Stream) -> bool {
+        use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let Stream::NamedPipe(pipe) = stream;
+        let handle = pipe.inner().as_handle().as_raw_handle();
+        let mut available = 0u32;
+        // SAFETY: the handle is the stream's, alive for the call; the null buffer of length 0
+        // asks only how much waits, into `available`.
+        let peeked = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &raw mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        peeked != 0
     }
 
     fn name(place: &Place) -> io::Result<interprocess::local_socket::Name<'static>> {

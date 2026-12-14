@@ -82,6 +82,9 @@ pub struct Watch {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Watched {
     control: bool,
+    /// Rises each time the person stops letting agents control Studio: a stream that began
+    /// before ends, even when the gate opened again before it woke.
+    closed: u64,
     revision: u64,
     /// Rises whenever a caller of `events` leaves, so its stream wakes and ends.
     left: u64,
@@ -111,7 +114,12 @@ impl Watch {
     }
 
     pub fn set_control(&self, control: bool) {
-        self.update(|state| state.control = control);
+        self.update(|state| {
+            if state.control && !control {
+                state.closed += 1;
+            }
+            state.control = control;
+        });
     }
 
     pub fn set_revision(&self, revision: u64) {
@@ -136,15 +144,20 @@ impl Watch {
 
     /// Waits until the revision passes `last`, agents may no longer control Studio, or `gone`
     /// is set; says which.
-    fn wait(&self, last: u64, gone: &AtomicBool) -> Watched {
+    /// Waits at most `within` until the revision passes `last`, the gate closes after
+    /// `closed`, or `gone` is set; gives the state then.
+    fn wait(&self, last: u64, closed: u64, gone: &AtomicBool, within: Duration) -> Watched {
         let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = self
+        let (state, _) = self
             .changed
-            .wait_while(state, |state| {
-                state.control && state.revision <= last && !gone.load(Ordering::SeqCst)
+            .wait_timeout_while(state, within, |state| {
+                state.control
+                    && state.closed == closed
+                    && state.revision <= last
+                    && !gone.load(Ordering::SeqCst)
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *state
@@ -250,6 +263,7 @@ fn converse(connection: Connection, shared: &Shared) {
         mut writer,
         duplex,
         read_timeout,
+        alive,
     } = connection;
     let mut reader = BufReader::new(reader);
     loop {
@@ -298,6 +312,8 @@ fn converse(connection: Connection, shared: &Shared) {
                 }
             }
             "events" => {
+                // The gate as it was before Studio checked it: closed since, the stream ends.
+                let closed = shared.watch.read().closed;
                 let answer = ask(call, shared);
                 let first = answer
                     .as_ref()
@@ -311,7 +327,13 @@ fn converse(connection: Connection, shared: &Shared) {
                     // The caller sends nothing more; its reader waits for it to leave.
                     read_timeout(None).ok();
                     let reader = duplex.then(|| reader.into_inner());
-                    stream_events(reader, writer, &id, first, &shared.watch);
+                    let stream = Stream {
+                        id: &id,
+                        first,
+                        closed,
+                        alive: &*alive,
+                    };
+                    stream_events(reader, writer, stream, &shared.watch);
                     return;
                 }
             }
@@ -440,13 +462,30 @@ fn ask(call: Call, shared: &Shared) -> Answer {
 
 /// Writes the revision each time it rises, under the `events` call's id, until the caller
 /// leaves or agents may no longer control Studio, which is said once, as `refused`.
+/// One `events` stream: its call's id, the revision it began at, the gate's closings then,
+/// and how to ask whether its caller is still there.
+struct Stream<'a> {
+    id: &'a Value,
+    first: u64,
+    closed: u64,
+    alive: &'a (dyn Fn() -> bool + Send),
+}
+
+/// How often a stream asks whether its caller is still there, where it cannot hear it leave.
+const ALIVE_EVERY: Duration = Duration::from_secs(1);
+
 fn stream_events(
     reader: Option<Box<dyn Read + Send>>,
     mut writer: Box<dyn std::io::Write + Send>,
-    id: &Value,
-    first: u64,
+    stream: Stream<'_>,
     watch: &Arc<Watch>,
 ) {
+    let Stream {
+        id,
+        first,
+        closed,
+        alive,
+    } = stream;
     // The caller sends nothing more on this connection; reading to its end hears it leave.
     let gone = Arc::new(AtomicBool::new(false));
     if let Some(mut reader) = reader {
@@ -464,13 +503,16 @@ fn stream_events(
     }
     let mut last = first;
     loop {
-        let state = watch.wait(last, &gone);
-        if gone.load(Ordering::SeqCst) {
+        let state = watch.wait(last, closed, &gone, ALIVE_EVERY);
+        if gone.load(Ordering::SeqCst) || !alive() {
             return;
         }
-        if !state.control {
+        if !state.control || state.closed != closed {
             write_line(&mut writer, id, &Err(DoorError::refused())).ok();
             return;
+        }
+        if state.revision <= last {
+            continue;
         }
         last = state.revision;
         if write_line(&mut writer, id, &Ok(json!({"revision": last}))).is_err() {
@@ -486,7 +528,7 @@ fn write_line(writer: &mut dyn Write, id: &Value, answer: &Answer) -> std::io::R
     writer.flush()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::io::BufReader;
 
@@ -662,7 +704,9 @@ mod tests {
     }
 
     /// A call that starts and never ends is answered `timeout` once its deadline passes, and
-    /// the connection closes; one that waits to start is kept.
+    /// the connection closes; one that waits to start is kept. A synchronous named pipe has no
+    /// read timeout, so on Windows such a call holds its connection.
+    #[cfg(unix)]
     #[test]
     fn a_call_arrives_whole_within_its_deadline() {
         let door = door(Limits {
@@ -774,6 +818,28 @@ mod tests {
         assert!(caller.read().is_none());
     }
 
+    /// A stream that began while the gate was open ends when it closes, even when it opens
+    /// again before the stream wakes: that stream's consent is spent.
+    #[test]
+    fn closing_the_gate_ends_every_stream_begun_before() {
+        let door = door(Limits::default());
+        studio(&door, |call| match call.method.as_str() {
+            "events" => Some(Ok(json!({"revision": 1}))),
+            _ => None,
+        });
+        let mut caller = caller(&door);
+        caller.set_read_timeout(Duration::from_secs(3));
+        assert_eq!(
+            caller.call(r#"{"id": 1, "method": "events"}"#).result,
+            Some(json!({"revision": 1}))
+        );
+        door.watch.set_control(false);
+        door.watch.set_control(true);
+        let ended = caller.read().expect("the stream says it ended");
+        assert_eq!(code(&ended), Some(Code::Refused));
+        assert!(caller.read().is_none(), "and closes");
+    }
+
     /// A caller that leaves an `events` stream gives its connection back without waiting for
     /// a revision.
     #[test]
@@ -787,7 +853,7 @@ mod tests {
         caller.call(r#"{"id": 1, "method": "events"}"#);
         drop(caller);
         let mut freed = false;
-        for _ in 0..100 {
+        for _ in 0..300 {
             let mut next = super::tests::caller(&door);
             if code(&next.call(r#"{"id": 1, "method": "help"}"#)) != Some(Code::Busy) {
                 freed = true;
