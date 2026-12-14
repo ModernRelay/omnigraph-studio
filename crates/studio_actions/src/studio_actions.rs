@@ -334,14 +334,7 @@ pub mod workspace {
     /// Show or hide the inspector, the right dock: what the active tab has selected (spec 020).
     /// Space in a table, a tree and a canvas, which each had an action of their own for it.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(
-        namespace = studio,
-        deprecated_aliases = [
-            "studio_table::PeekRow",
-            "studio_tree::PeekSelected",
-            "studio_canvas::PeekSelected"
-        ]
-    )]
+    #[action(namespace = studio)]
     pub struct ToggleInspector;
     entry!(ToggleInspector: person(Window));
 
@@ -627,7 +620,7 @@ pub mod graph {
 
     /// Open the schema's map: the graph's types and how they relate, one type at a time.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_graph, deprecated_aliases = ["studio_graph::OpenOntology"])]
+    #[action(namespace = studio_graph)]
     pub struct OpenMap {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
@@ -637,7 +630,7 @@ pub mod graph {
 
     /// Open the schema's source, read-only; with a type, at its declaration.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_graph, deprecated_aliases = ["studio_graph::OpenSchema"])]
+    #[action(namespace = studio_graph)]
     pub struct OpenSource {
         #[serde(default)]
         pub type_name: Option<String>,
@@ -1063,7 +1056,7 @@ pub mod table {
 
     /// Walk from the row under the cursor, on a canvas of its own.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
-    #[action(namespace = studio_table, deprecated_aliases = ["studio_table::ExploreRow"])]
+    #[action(namespace = studio_table)]
     pub struct ShowRowOnCanvas;
     entry!(ShowRowOnCanvas: person(Window));
 
@@ -1287,7 +1280,7 @@ pub mod node {
     /// Open a node's text property in an editor of its own, beside its preview, or bring its
     /// tab to the front where it is open. Saving it stays yours (`SaveText`).
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_node, deprecated_aliases = ["studio_graph::OpenTextEditor"])]
+    #[action(namespace = studio_node)]
     pub struct OpenText {
         pub type_name: String,
         pub id: String,
