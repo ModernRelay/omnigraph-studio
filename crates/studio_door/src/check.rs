@@ -240,6 +240,38 @@ mod tests {
         check(&value, &schema).expect_err("does not fit")
     }
 
+    /// A filter missing a field is refused by the action's schema, at that field, before
+    /// anything runs: never taken as a filter with nothing in it, nor dropped with the others.
+    #[test]
+    fn a_filter_missing_a_field_is_refused_by_the_schema() {
+        for (filter, field) in [
+            (
+                json!({"property": "status", "op": "eq"}),
+                "filters[0].value",
+            ),
+            (
+                json!({"property": "status", "value": "active"}),
+                "filters[0].op",
+            ),
+            (
+                json!({"op": "eq", "value": "active"}),
+                "filters[0].property",
+            ),
+        ] {
+            let args = json!({"title": "Projects", "type_name": "Project", "filters": [filter]});
+            for name in ["studio_graph::ShowSetInCards", "studio_graph::OpenType"] {
+                let args = if name == "studio_graph::OpenType" {
+                    json!({"type_name": "Project", "filters": args["filters"]})
+                } else {
+                    args.clone()
+                };
+                let refused = mismatch(args, name);
+                assert_eq!(refused.field, field, "{name}");
+                assert_eq!(refused.message, "is required");
+            }
+        }
+    }
+
     /// Every action offered to agents takes its own example, and each mismatch names the
     /// argument at fault.
     #[test]
