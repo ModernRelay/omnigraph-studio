@@ -57,6 +57,9 @@ pub enum Code {
     Ambiguous,
     /// The action is not available in that window now; the message says why.
     NotAvailable,
+    /// The action ran and declined in its window, which says why to the person too; nothing
+    /// was done.
+    Declined,
     /// Studio did not answer in [`CALL_TIMEOUT`].
     Timeout,
     /// The call or its answer is longer than the door takes.
@@ -80,6 +83,7 @@ impl Code {
             Code::Busy => 4,
             Code::Refused
             | Code::NotAvailable
+            | Code::Declined
             | Code::Timeout
             | Code::TooLarge
             | Code::BadRequest

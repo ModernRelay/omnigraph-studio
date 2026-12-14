@@ -283,10 +283,9 @@ impl TextEditor {
                 });
             }
             Err(reason) => {
-                self.state = State::Failed(Notice::new(
-                    Tone::Invalid,
-                    format!("Edit not made: {reason}"),
-                ));
+                let message = format!("Edit not made: {reason}");
+                studio_actions::registry::decline(message.clone(), cx);
+                self.state = State::Failed(Notice::new(Tone::Invalid, message));
                 cx.notify();
             }
         }

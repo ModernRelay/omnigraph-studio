@@ -2279,6 +2279,182 @@ mod start_tests {
         })
     }
 
+    /// An agent's call through the door (spec 055): `do` with `args` in `window`, answered as
+    /// the door answers it.
+    fn door_do(
+        name: &str,
+        args: serde_json::Value,
+        window: &str,
+        cx: &mut TestAppContext,
+    ) -> studio_door::protocol::Answer {
+        let call = studio_door::protocol::Call {
+            id: serde_json::json!(1),
+            method: "do".into(),
+            params: serde_json::json!({"name": name, "args": args, "window": window}),
+        };
+        let task = cx.update(|cx| cx.spawn(async move |cx| studio_door::answer(&call, cx).await));
+        cx.run_until_parked();
+        cx.foreground_executor().block_test(task)
+    }
+
+    /// Two windows, each with its door id.
+    type Windows = [(WindowHandle<Workspace>, String); 2];
+
+    /// Two windows of a Studio whose list holds `notes` and `people` on one server and
+    /// `tasks` on another, the door open to agents: the first shows `notes`, the second
+    /// `people`. Their door ids, and the list's addresses.
+    fn two_windows(cx: &mut TestAppContext) -> (Windows, [Address; 3], Entity<ConnectionRegistry>) {
+        let (registry, servers, _asked) = studio_with_servers(cx);
+        cx.update(|cx| {
+            studio_settings::keep_changes_in_memory(cx);
+            studio_settings::update(cx, |settings| settings.agents.control = true);
+            listed_graphs::init(cx);
+        });
+        let notes = listed(&servers[0], "notes", cx);
+        let people = listed(&servers[0], "people", cx);
+        let tasks = listed(&servers[1], "tasks", cx);
+        let windows = [&notes, &people].map(|address| {
+            let handle = cx.add_window(|window, cx| {
+                let mut workspace = Workspace::new(window, cx);
+                workspace.start_with_no_saved_tabs();
+                workspace
+            });
+            let key = address.key();
+            handle
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(studio_actions::workspace::OpenListedGraph {
+                            key,
+                            new_window: false,
+                        }),
+                        cx,
+                    )
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let id = studio_workspace::workspace_snapshot::window_id(handle.into());
+            (handle, id)
+        });
+        (windows, [notes, people, tasks], registry)
+    }
+
+    /// The graph each window shows.
+    fn shown(windows: &Windows, cx: &mut TestAppContext) -> Vec<String> {
+        windows
+            .iter()
+            .map(|(handle, _)| {
+                handle
+                    .read_with(cx, |workspace, cx| {
+                        workspace
+                            .session()
+                            .map(|session| session.read(cx).graph_id.clone())
+                            .unwrap_or_default()
+                    })
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// With Studio's own handlers and two windows, an agent's call acts in the window it names
+    /// or is declined there, saying why; it never moves another window, and never adds to the
+    /// list. Opening a link or a graph as the person does, in whichever window, is the
+    /// person's alone.
+    #[gpui::test]
+    fn an_agents_call_acts_only_in_the_window_it_names(cx: &mut TestAppContext) {
+        let (windows, [notes, people, tasks], registry) = two_windows(cx);
+        assert_eq!(shown(&windows, cx), ["notes", "people"]);
+        let second = windows[1].1.clone();
+
+        // `notes` is the first window's: the second does not take it.
+        let taken = door_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": notes.key()}),
+            &second,
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(taken.code, studio_door::protocol::Code::Declined);
+        assert!(taken.message.contains(&windows[0].1), "{}", taken.message);
+        assert_eq!(shown(&windows, cx), ["notes", "people"], "nothing moved");
+
+        // A graph no window has opens in the window named, which says so.
+        let opened = door_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": tasks.key()}),
+            &second,
+            cx,
+        )
+        .expect("shown");
+        assert_eq!(opened["window"], second.as_str());
+        assert_eq!(shown(&windows, cx), ["notes", "tasks"]);
+
+        // A link: the same, and one to a graph not in the list adds nothing and asks nothing.
+        let url = |graph: &str| {
+            format!("omnigraph-studio://graph?server=https%3A%2F%2Fa.test&graph={graph}")
+        };
+        let back = door_do(
+            "studio::ShowLink",
+            serde_json::json!({"url": url("people")}),
+            &second,
+            cx,
+        )
+        .expect("shown");
+        assert_eq!(back["window"], second.as_str());
+        assert_eq!(shown(&windows, cx), ["notes", "people"]);
+        let listed_before = registry.read_with(cx, |registry, _| registry.entries().len());
+        // The test's servers are the development server's kind, whose every graph a link opens;
+        // a graph on another server is not in the list.
+        let unlisted_url =
+            "omnigraph-studio://graph?server=https%3A%2F%2Felsewhere.test&graph=secrets";
+        let unlisted = door_do(
+            "studio::ShowLink",
+            serde_json::json!({"url": unlisted_url}),
+            &second,
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(unlisted.code, studio_door::protocol::Code::Declined);
+        assert!(
+            unlisted.message.contains("not in your graphs"),
+            "{}",
+            unlisted.message
+        );
+        let listed_after = registry.read_with(cx, |registry, _| registry.entries().len());
+        assert_eq!(listed_after, listed_before, "nothing added to the list");
+        for (handle, _) in &windows {
+            let asking = handle
+                .read_with(cx, |workspace, _| workspace.has_modal())
+                .unwrap();
+            assert!(!asking, "no window asks to add it");
+        }
+        let elsewhere = door_do(
+            "studio::ShowLink",
+            serde_json::json!({"url": url("notes")}),
+            &second,
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(elsewhere.code, studio_door::protocol::Code::Declined);
+        assert_eq!(shown(&windows, cx), ["notes", "people"]);
+
+        // The person's own actions, which act in any window or add to the list.
+        for (name, args) in [
+            ("studio::OpenLink", serde_json::json!({"url": url("notes")})),
+            (
+                "studio::OpenListedGraph",
+                serde_json::json!({"key": notes.key()}),
+            ),
+        ] {
+            let refused = door_do(name, args, &second, cx).expect_err(name);
+            assert_eq!(
+                refused.code,
+                studio_door::protocol::Code::NotOffered,
+                "{name}"
+            );
+        }
+        let _ = people;
+    }
+
     /// The list's actions run from a window, as the palette dispatches them: each reads every
     /// window's workspace, the one dispatching included, so none may run inside its update.
     /// Opening a graph no window holds, removing one, and refusing to remove the one shown.

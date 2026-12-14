@@ -564,6 +564,47 @@ pub fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
     (!holds).then_some(reason)
 }
 
+/// Why an action that ran declined in its window, for the one caller listening ([`listen`]):
+/// the door, which runs an action for an agent and answers with this reason (spec 055).
+#[derive(Default)]
+struct Declined {
+    listening: bool,
+    reason: Option<String>,
+}
+
+impl Global for Declined {}
+
+/// Says that the action running declined, with the reason it also gives the person in its
+/// window (a toast, a notice). Only the first reason is kept; with no caller listening, it is
+/// the person's alone.
+pub fn decline(reason: impl Into<String>, cx: &mut App) {
+    if !cx.has_global::<Declined>() {
+        return;
+    }
+    let declined = cx.global_mut::<Declined>();
+    if declined.listening && declined.reason.is_none() {
+        declined.reason = Some(reason.into());
+    }
+}
+
+/// Listens for an action to decline ([`decline`]) until [`declined`] is asked.
+pub fn listen(cx: &mut App) {
+    cx.set_global(Declined {
+        listening: true,
+        reason: None,
+    });
+}
+
+/// Why the action run since [`listen`] declined, if it did; stops listening.
+pub fn declined(cx: &mut App) -> Option<String> {
+    if !cx.has_global::<Declined>() {
+        return None;
+    }
+    let declined = cx.global_mut::<Declined>();
+    declined.listening = false;
+    declined.reason.take()
+}
+
 /// Why [`dispatch`] ran nothing.
 #[derive(Debug)]
 pub enum Refused {

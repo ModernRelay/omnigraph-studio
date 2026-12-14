@@ -447,7 +447,9 @@ pub mod workspace {
     pub struct OpenLink {
         pub url: String,
     }
-    entry!(OpenLink: agents(AgentEffect::Window).unbound());
+    // It opens where the link's graph is, in any window, and may add a graph to the list (once
+    // the person agrees), which is not what a window shows: agents have `ShowLink` (spec 055).
+    entry!(OpenLink: person(Outside).unbound());
 
     /// Open a graph of your list, by its address's key (spec 053): in this window, or in a
     /// window of its own with `new_window`. A graph a window has open already is shown there.
@@ -458,7 +460,28 @@ pub mod workspace {
         #[serde(default)]
         pub new_window: bool,
     }
-    entry!(OpenListedGraph: agents(AgentEffect::Window).unbound());
+    // It brings another window to the front, or opens one: agents act in the window they name,
+    // with `ShowListedGraph` (spec 055).
+    entry!(OpenListedGraph: person(Window).unbound());
+
+    /// Show what an `omnigraph-studio://` link names in this window: a graph of your list, a
+    /// node or a query to read. Nothing is added to your list: a link to a graph not in it is
+    /// declined, and so is one to a graph another window has open, which is shown there.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio)]
+    pub struct ShowLink {
+        pub url: String,
+    }
+    entry!(ShowLink: agents(AgentEffect::Window).unbound());
+
+    /// Show a graph of your list in this window, by its address's key, as the workspace
+    /// snapshot names it. A graph another window has open is declined: it is shown there.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio)]
+    pub struct ShowListedGraph {
+        pub key: String,
+    }
+    entry!(ShowListedGraph: agents(AgentEffect::Window).unbound());
 
     /// Take a graph out of your list, by its address's key, and delete what Studio keeps of it
     /// on this computer: its tabs, drafts and saved queries. The graph itself is not touched.

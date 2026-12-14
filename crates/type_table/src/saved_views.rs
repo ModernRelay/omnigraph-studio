@@ -219,6 +219,7 @@ fn session_of<'a>(graph: &str, open: &'a [Session], cx: &App) -> Option<&'a Sess
 }
 
 fn refuse(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>) {
+    studio_actions::registry::decline(message.clone(), cx);
     workspace.show_toast(ToastKind::Error, message, cx);
 }
 

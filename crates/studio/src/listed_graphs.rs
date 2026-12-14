@@ -1,11 +1,17 @@
 //! The graph list's actions (spec 053): open a graph of the list, take one out, and give one the
 //! address its source names now. The palette's Graphs scope offers them by an address's key;
 //! Studio runs them here, where its windows and what it saves of a graph are known.
+//!
+//! And their counterparts for agents (spec 055), `ShowLink` and `ShowListedGraph`, which act in
+//! their own window alone and never add to the list: a graph another window has open, or one
+//! not in the list, is declined, and the door answers with why.
 
 use gpui::{App, Entity, Window};
 use graph_store::ConnectionRegistry;
 use graph_store::graph_list::Address;
-use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
+use studio_actions::workspace::{
+    OpenListedGraph, RemoveListedGraph, ShowLink, ShowListedGraph, UpdateListedGraph,
+};
 use studio_workspace::{ToastKind, Workspace};
 
 /// Registers the actions with every new workspace. Each reads every window's workspace, this
@@ -17,6 +23,18 @@ pub(crate) fn init(cx: &mut App) {
             let (this, action) = (cx.entity(), action.clone());
             window.defer(cx, move |window, cx| {
                 open_listed(&this, &action, window, cx)
+            });
+        });
+        workspace.register_action(|_, action: &ShowLink, window, cx| {
+            let (this, url) = (cx.entity(), action.url.clone());
+            window.defer(cx, move |window, cx| {
+                show_link_here(&this, &url, window, cx)
+            });
+        });
+        workspace.register_action(|_, action: &ShowListedGraph, window, cx| {
+            let (this, key) = (cx.entity(), action.key.clone());
+            window.defer(cx, move |window, cx| {
+                show_listed_here(&this, &key, window, cx)
             });
         });
         workspace.register_action(|_, action: &RemoveListedGraph, window, cx| {
@@ -36,6 +54,91 @@ fn refuse(workspace: &Entity<Workspace>, message: String, cx: &mut App) {
     workspace.update(cx, |workspace, cx| {
         workspace.show_toast(ToastKind::Error, message, cx)
     });
+}
+
+/// Declines the action running in `workspace`'s window: tells the person there, and the door,
+/// which ran it for an agent, why (spec 055).
+fn decline(workspace: &Entity<Workspace>, message: String, cx: &mut App) {
+    studio_actions::registry::decline(message.clone(), cx);
+    refuse(workspace, message, cx);
+}
+
+/// `ShowLink`: what the link names, in this window alone ([`show_here`]).
+fn show_link_here(workspace: &Entity<Workspace>, url: &str, window: &mut Window, cx: &mut App) {
+    let link = match crate::deep_link::parse(url) {
+        Ok(link) => link,
+        Err(message) => return decline(workspace, message, cx),
+    };
+    let Some(target) = link.target().cloned() else {
+        let message = "This link names no graph to show.".to_owned();
+        return decline(workspace, message, cx);
+    };
+    let Some(connection) = crate::listed_connection(&target.address, cx) else {
+        let message = format!(
+            "{} is not in your graphs. Opening the link yourself asks to add it.",
+            target.address.graph
+        );
+        return decline(workspace, message, cx);
+    };
+    let action = crate::link_action(&link);
+    show_here(
+        workspace,
+        connection,
+        target.address.graph,
+        target.branch,
+        action,
+        window,
+        cx,
+    );
+}
+
+/// `ShowListedGraph`: the list's graph, in this window alone ([`show_here`]).
+fn show_listed_here(workspace: &Entity<Workspace>, key: &str, window: &mut Window, cx: &mut App) {
+    let Some(address) = listed(key, cx) else {
+        let message = format!("No graph in your list has the key {key}.");
+        return decline(workspace, message, cx);
+    };
+    let registry = ConnectionRegistry::global(cx);
+    let Some(connection) =
+        registry.update(cx, |registry, cx| registry.connection_for(&address, cx))
+    else {
+        let message = format!(
+            "Studio cannot reach {}: sign in to its control plane first.",
+            address.graph
+        );
+        return decline(workspace, message, cx);
+    };
+    show_here(workspace, connection, address.graph, None, None, window, cx);
+}
+
+/// Shows `graph` in `workspace`'s window, moved to `branch` when one is named, then runs
+/// `action` there; declined when another window has the graph open, since its tabs and drafts
+/// are that window's.
+fn show_here(
+    workspace: &Entity<Workspace>,
+    connection: Entity<graph_store::Connection>,
+    graph: String,
+    branch: Option<String>,
+    action: Option<Box<dyn gpui::Action>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some((handle, session)) = crate::window_holding(&connection, &graph, cx) {
+        if handle != window.window_handle() {
+            let message = format!(
+                "{graph} is open in {}. Act in that window.",
+                studio_workspace::workspace_snapshot::window_id(handle)
+            );
+            return decline(workspace, message, cx);
+        }
+        if let Err(message) = crate::check_graph_connection(&connection, &session, cx) {
+            return decline(workspace, message, cx);
+        }
+    }
+    crate::show_graph_in(workspace, connection, graph, branch, window, cx);
+    if let Some(action) = action {
+        window.dispatch_action(action, cx);
+    }
 }
 
 /// The address of the list's graph whose key is `key`.

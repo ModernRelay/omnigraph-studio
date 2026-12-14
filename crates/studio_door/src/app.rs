@@ -211,6 +211,9 @@ async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
     // The dispatch's effects flushed at the end of that update; what they started that is
     // ready to run (a tab opened from a task) runs before the answer is taken.
     smol::future::yield_now().await;
+    if let Some(reason) = cx.update(registry::declined) {
+        return Err(DoorError::new(Code::Declined, reason));
+    }
     Ok(cx.update(|cx| {
         let after = (snapshot(cx), views(cx));
         let changed = changes::changed(
@@ -272,11 +275,18 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, DoorError> {
             ),
         ));
     }
-    let dispatched = handle
-        .update(cx, |_, window, cx| {
-            registry::dispatch(&name, Some(args), window, cx)
-        })
-        .map_err(|_| DoorError::new(Code::WindowNotFound, format!("{window} closed.")))?;
+    // A handler that declines in the window says why, and the call answers with it.
+    registry::listen(cx);
+    let dispatched = handle.update(cx, |_, window, cx| {
+        registry::dispatch(&name, Some(args), window, cx)
+    });
+    let dispatched = dispatched.map_err(|_| {
+        registry::declined(cx);
+        DoorError::new(Code::WindowNotFound, format!("{window} closed."))
+    })?;
+    if dispatched.is_err() {
+        registry::declined(cx);
+    }
     dispatched.map_err(|refused| match refused {
         registry::Refused::Unknown(name) => {
             DoorError::new(Code::NotOffered, format!("No action is named {name}."))
@@ -340,7 +350,7 @@ mod tests {
         VisualTestContext, Window, div,
     };
     use graph_store::GraphSession;
-    use studio_actions::workspace::OpenLink;
+    use studio_actions::workspace::ShowLink;
     use studio_actions::{Thing, ViewKind};
     use studio_workspace::{Item, ItemEvent, Workspace};
 
@@ -590,10 +600,12 @@ mod tests {
         assert_eq!(closed["changed"]["tabs_closed"], json!([second]));
         assert_eq!(closed["changed"]["focus"]["tab"], json!(first));
 
-        // An action that opens a tab, as `OpenLink`'s handler in Studio does.
+        // An action that opens a tab: a stand-in for `ShowLink`'s handler, to test the door
+        // alone. Studio's own handlers, in two windows, are `studio`'s test
+        // `an_agents_call_acts_only_in_the_window_it_names`.
         let opener = workspace.downgrade();
         cx.update(|_, cx| {
-            cx.on_action(move |action: &OpenLink, cx| {
+            cx.on_action(move |action: &ShowLink, cx| {
                 let key = action.url.clone();
                 let opener = opener.clone();
                 cx.defer(move |cx| {
@@ -618,7 +630,7 @@ mod tests {
         });
         let opened = call(
             "do",
-            json!({"name": "studio::OpenLink", "args": {"url": "Project"}}),
+            json!({"name": "studio::ShowLink", "args": {"url": "Project"}}),
             cx,
         )
         .unwrap();
