@@ -13,6 +13,7 @@ use studio_settings::{CardCover, CoverShape};
 use super::*;
 use crate::test_support::{changed, session_served, session_with_files};
 use gq_language::FilterOp;
+use graph_store::test_server::snapshot;
 
 const NOTES: &str =
     "node Note {\n  slug: String @key\n  title: String\n  attachment: Blob?\n  scan: Blob?\n}\n";
@@ -2974,11 +2975,8 @@ async fn a_filter_keeps_the_covers_and_the_branchs_marks(cx: &mut TestAppContext
             assert!(cards.covers[&cover_key(shown)].held() > 0);
         }
     });
-    assert!(
-        blobs.reads.lock().unwrap().is_empty(),
-        "a file was read again: {:?}",
-        blobs.reads.lock().unwrap()
-    );
+    let reads_now = snapshot(&blobs.reads);
+    assert!(reads_now.is_empty(), "a file was read again: {reads_now:?}");
 }
 
 /// A test that takes no value ("is today", "is empty") has no value field, so its draft is

@@ -4450,13 +4450,12 @@ mod tests {
             block_on(client.blob_head("g", &cell("empty"), at)).unwrap(),
             BlobMeta::Null
         );
+        let seen_now = seen.lock().unwrap().clone();
         assert!(
-            seen.lock()
-                .unwrap()
+            seen_now
                 .iter()
                 .all(|request| request.ends_with("Some(NoFollow)")),
-            "no request follows a redirect: {:?}",
-            seen.lock().unwrap()
+            "no request follows a redirect: {seen_now:?}"
         );
     }
 

@@ -14,6 +14,17 @@ use serde_json::{Value, json};
 use crate::connection::{Connection, ServerEntry, ServerSource};
 use crate::session::GraphSession;
 
+/// What a log a test shares with a fake server or a subscription holds now: locked, copied
+/// and released before anything is asserted on it. An assertion that locks the log in its
+/// condition and again in its message holds the first guard while it asks for the second, so a
+/// failure deadlocks instead of reporting; asserted on the copy, it cannot. A log poisoned by a
+/// panic elsewhere is still read, so the failure that poisoned it is the one reported.
+pub fn snapshot<T: Clone>(log: &Mutex<T>) -> T {
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// The rows a read other than the head probe answers with, from its request body.
 pub type Rows = Box<dyn Fn(&Value) -> Value + Send>;
 

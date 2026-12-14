@@ -10960,6 +10960,7 @@ fn sideways_scroll(
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
+    use graph_store::test_server::snapshot;
 
     use crate::model::filter_parts;
     use crate::test_support::{PEOPLE, changed, session, session_followed};
@@ -13166,7 +13167,8 @@ mod tests {
         draft("name", "Ada".into(), "Ada King", cx);
         // Typed over a list the row no longer holds: a conflict, not a write.
         draft("tags", serde_json::json!(["math"]), "math, art", cx);
-        assert_eq!(sent.lock().unwrap().len(), 2, "{:?}", sent.lock().unwrap());
+        let sent_now = snapshot(&sent);
+        assert_eq!(sent_now.len(), 2, "{sent_now:?}");
         assert_eq!(sent.lock().unwrap()[0]["if_graph_commit"], "c1");
         assert!(sent.lock().unwrap()[1].get("if_graph_commit").is_none());
         table.read_with(cx, |table, _| {

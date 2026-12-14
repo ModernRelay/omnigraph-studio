@@ -4515,6 +4515,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use graph_store::test_server::snapshot;
 
     fn change(id: &str, after: Value) -> FoldedChange {
         FoldedChange {
@@ -7301,14 +7302,12 @@ pub(crate) mod tests {
             assert!(matches!(view.preview, Preview::Unread));
         });
         cx.run_until_parked();
+        let asked_now = snapshot(&asked);
         assert!(
-            !asked
-                .lock()
-                .unwrap()
+            !asked_now
                 .iter()
                 .any(|request| request.contains("\"dry_run\":true")),
-            "{:?}",
-            asked.lock().unwrap()
+            "{asked_now:?}"
         );
     }
 

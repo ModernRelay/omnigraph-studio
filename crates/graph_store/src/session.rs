@@ -5585,6 +5585,7 @@ mod tests {
 
     use super::*;
     use crate::connection::{ConnectionState, ServerEntry, ServerSource};
+    use crate::test_server::snapshot;
     use crate::token::{NoToken, Token, TokenSource};
 
     /// The branches besides `main` are counted from the ordered list's length and its first
@@ -7448,13 +7449,15 @@ mod tests {
             session.watch_head("feature", cx)
         });
         cx.run_until_parked();
-        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "{asked_now:?}");
         assert!(!connection.read_with(cx, |connection, _| connection.watched()));
 
         // A view wants the catalog while the graph is parked: it is read with the first reads.
         session.update(cx, |session, cx| session.want_stored_queries(cx));
         cx.run_until_parked();
-        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "{asked_now:?}");
 
         session.update(cx, |session, cx| session.set_shown(true, cx));
         cx.run_until_parked();
@@ -7516,11 +7519,8 @@ mod tests {
         asked.lock().unwrap().clear();
         cx.executor().advance_clock(RECHECK_FIRST);
         cx.run_until_parked();
-        assert!(
-            asked.lock().unwrap().is_empty(),
-            "parked: {:?}",
-            asked.lock()
-        );
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "parked: {asked_now:?}");
 
         session.update(cx, |session, cx| session.set_shown(true, cx));
         cx.run_until_parked();
@@ -7539,10 +7539,10 @@ mod tests {
             session.set_shown(true, cx);
         });
         cx.run_until_parked();
+        let asked_now = snapshot(&asked);
         assert!(
-            asked.lock().unwrap().is_empty(),
-            "shown again within the wait: {:?}",
-            asked.lock()
+            asked_now.is_empty(),
+            "shown again within the wait: {asked_now:?}"
         );
 
         // Its connection back while it waits (the server was gone, each recheck then making the
@@ -8748,12 +8748,8 @@ mod tests {
         let (person, cards) = (person.await.unwrap(), cards.await.unwrap());
         let later = session.update(cx, |session, cx| session.diff("c0", "c1", None, 8_192, cx));
         let later = later.await.unwrap();
-        assert_eq!(
-            asked.lock().unwrap().len(),
-            1,
-            "{:?}",
-            asked.lock().unwrap()
-        );
+        let asked_now = snapshot(&asked);
+        assert_eq!(asked_now.len(), 1, "{asked_now:?}");
         assert_eq!(person.changes.len(), 1);
         assert_eq!(person.next_page_token.as_deref(), Some("t2"));
         for (tab, page) in [("cards", &cards), ("later", &later)] {
@@ -8775,12 +8771,8 @@ mod tests {
                 read.await.unwrap();
             }
         }
-        assert_eq!(
-            asked.lock().unwrap().len(),
-            4,
-            "{:?}",
-            asked.lock().unwrap()
-        );
+        let asked_now = snapshot(&asked);
+        assert_eq!(asked_now.len(), 4, "{asked_now:?}");
     }
 
     /// A branch Studio deleted takes its unsaved values with it, and so does one deleted
@@ -9182,11 +9174,8 @@ mod tests {
             connection.set_token(Some("rw".into()), cx)
         });
         cx.run_until_parked();
-        assert!(
-            shown.lock().unwrap().is_empty(),
-            "a parked graph read {:?}",
-            shown.lock().unwrap()
-        );
+        let shown_now = snapshot(&shown);
+        assert!(shown_now.is_empty(), "a parked graph read {shown_now:?}");
         assert_eq!(accesses.load(Ordering::SeqCst), 0, "nor what it may do");
         assert!(
             heard.take().is_empty(),
@@ -9729,10 +9718,10 @@ mod tests {
         let session =
             cx.update(|cx| open_session(connection.clone(), "knowledge".into(), "main".into(), cx));
         cx.run_until_parked();
+        let asked_now = snapshot(&asked);
         assert!(
-            asked.lock().unwrap().is_empty(),
-            "nothing sent without the token: {:?}",
-            asked.lock()
+            asked_now.is_empty(),
+            "nothing sent without the token: {asked_now:?}"
         );
         assert!(matches!(
             session.read_with(cx, |session, _| session.schema.clone()),
@@ -9816,7 +9805,8 @@ mod tests {
         connection.update(cx, |connection, cx| connection.cancel(cx));
         cx.run_until_parked();
         assert_eq!(state(&connection, cx), ConnectionState::Idle);
-        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "{asked_now:?}");
         give.send("good")
             .expect("the ask the window waits on goes on");
         cx.run_until_parked();
@@ -9836,10 +9826,10 @@ mod tests {
         assert_eq!(state(&connection, cx), ConnectionState::Connecting);
         session.update(cx, |session, cx| session.refresh(cx));
         cx.run_until_parked();
+        let asked_now = snapshot(&asked);
         assert!(
-            asked.lock().unwrap().is_empty(),
-            "nothing sent without the token: {:?}",
-            asked.lock()
+            asked_now.is_empty(),
+            "nothing sent without the token: {asked_now:?}"
         );
         connection.update(cx, |connection, cx| connection.cancel(cx));
         session.update(cx, |session, cx| session.refresh(cx));
@@ -10031,11 +10021,8 @@ mod tests {
         );
         // Views never heard of a move back to m: one pinned at n would find m unrelated and
         // offer newer data that never clears.
-        assert!(
-            moves.lock().unwrap().is_empty(),
-            "{:?}",
-            moves.lock().unwrap()
-        );
+        let moves_now = snapshot(&moves);
+        assert!(moves_now.is_empty(), "{moves_now:?}");
     }
 
     /// One of Studio's own commits whose answer names no parent is placed by a head
