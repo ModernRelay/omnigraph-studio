@@ -53,6 +53,7 @@ use crate::scope_menu::{ReviewCommit, ScopeMenu};
 use crate::summary;
 
 mod finish;
+use finish::{Confirm, FinishBar};
 mod outline;
 mod record;
 
@@ -4326,6 +4327,13 @@ impl Render for ReviewView {
             context.add("finishing");
         }
         let decides = self.decides() && self.data.is_some();
+        // What the bar under the changes holds: it is drawn from this, and its keys are
+        // registered from it, as its buttons are enabled (constitution VIII).
+        self.sync_merge_step();
+        let bar = self.finish_bar(cx);
+        let finishes = bar == Some(FinishBar::Footer { blocked: None });
+        let confirms = bar == Some(FinishBar::Summary(Confirm::Offered));
+        let summary = matches!(bar, Some(FinishBar::Summary(_)));
         v_flex()
             .key_context(context)
             .track_focus(&self.focus_handle)
@@ -4359,16 +4367,16 @@ impl Render for ReviewView {
                     this.reject_level(outline::Level::Branch, cx)
                 }))
             })
-            // The footer's action is registered only while it can run, as its button says
-            // (constitution VIII).
-            .when(self.finish_blocked(cx).is_none(), |view| {
+            .when(finishes, |view| {
                 view.on_action(cx.listener(|this, _: &Finish, _, cx| this.finish(cx)))
             })
-            .when(self.finishing.is_some(), |view| {
+            .when(confirms, |view| {
                 view.on_action(
                     cx.listener(|this, _: &ConfirmFinish, _, cx| this.confirm_finish(cx)),
                 )
-                .on_action(cx.listener(|this, _: &CancelFinish, _, cx| this.cancel_finish(cx)))
+            })
+            .when(summary, |view| {
+                view.on_action(cx.listener(|this, _: &CancelFinish, _, cx| this.cancel_finish(cx)))
             })
             // Edit is registered only while the credential may change the branch, as its
             // button is enabled (constitution VIII).
@@ -4397,7 +4405,7 @@ impl Render for ReviewView {
             }))
             .child(header)
             .child(body)
-            .children(self.render_finish_bar(cx))
+            .children(self.render_finish_bar(bar, cx))
     }
 }
 
@@ -5408,91 +5416,81 @@ pub(crate) mod tests {
         );
     }
 
-    /// The review offers one merge at a time (spec 054, Footer and Summary): at rest the
-    /// footer's action; with the summary open, the summary's confirm in the footer's place and
-    /// no footer under it. The keys go on working: ⌘↵ opens, Esc closes, ↵ confirms. The confirm
-    /// lies under the action, so the second click of a double click on the action lands on it,
-    /// and does not confirm what the person has not read.
+    /// The review offers one merge at a time (spec 054, Footer and Summary): the bar under the
+    /// changes holds the footer, or the summary in its place, never both, and the keys follow
+    /// it: ⌘↵ opens, Esc closes, ↵ confirms. Asked of [`ReviewView::finish_bar`], which the
+    /// bar is drawn from, so it holds in every build profile.
     #[gpui::test]
     async fn the_review_offers_one_merge_at_a_time(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            studio_theme::init_test(cx);
-            editor::init(cx);
-            cx.bind_keys([
-                gpui::KeyBinding::new("cmd-enter", Finish, Some("Review")),
-                gpui::KeyBinding::new("enter", ConfirmFinish, Some("Review && finishing")),
-                gpui::KeyBinding::new("escape", CancelFinish, Some("Review && finishing")),
-            ]);
-        });
-        let (session, asked) = reviewed_server_writing(false, cx);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
-        });
-        cx.run_until_parked();
-        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
-        asked.lock().unwrap().clear();
-        let shown = |cx: &mut gpui::VisualTestContext| {
+        let (view, cx, asked) = finishing_review(cx);
+        let bar = |cx: &mut gpui::VisualTestContext| {
             cx.run_until_parked();
-            (
-                cx.debug_bounds("finish-action").is_some(),
-                cx.debug_bounds("finish-confirm").is_some(),
-            )
+            let bar = view.update(cx, |view, cx| view.finish_bar(cx));
+            let keys = cx.update(|window, cx| {
+                (
+                    window.is_action_available(&Finish, cx),
+                    window.is_action_available(&ConfirmFinish, cx),
+                )
+            });
+            (bar, keys)
         };
-        let sent = |asked: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
-            asked.lock().unwrap().iter().any(|r| {
-                r.contains("/mutate")
-                    || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))
-            })
-        };
-        assert_eq!(shown(cx), (true, false), "at rest, the footer's action");
-        cx.simulate_keystrokes("cmd-enter");
-        assert!(view.read_with(cx, |view, _| view.finishing.is_some()));
+        let footer = Some(FinishBar::Footer { blocked: None });
+        let summary = |confirm| Some(FinishBar::Summary(confirm));
         assert_eq!(
-            shown(cx),
-            (false, true),
-            "open, the summary's confirm alone"
+            bar(cx),
+            (footer.clone(), (true, false)),
+            "at rest, the footer"
+        );
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(
+            bar(cx),
+            (summary(Confirm::Offered), (false, true)),
+            "open, the summary alone"
         );
         cx.simulate_keystrokes("escape");
-        assert!(view.read_with(cx, |view, _| view.finishing.is_none()));
-        assert_eq!(shown(cx), (true, false), "closed, the footer again");
-
-        // A double click on the action opens the summary and confirms nothing.
-        let action = cx.debug_bounds("finish-action").unwrap();
-        let at = gpui::point(action.right() - px(4.), action.center().y);
-        let click = |cx: &mut gpui::VisualTestContext, count: usize| {
-            cx.simulate_event(gpui::MouseDownEvent {
-                position: at,
-                modifiers: gpui::Modifiers::none(),
-                button: gpui::MouseButton::Left,
-                click_count: count,
-                first_mouse: false,
-            });
-            cx.simulate_event(gpui::MouseUpEvent {
-                position: at,
-                modifiers: gpui::Modifiers::none(),
-                button: gpui::MouseButton::Left,
-                click_count: count,
-            });
-        };
-        click(cx, 1);
-        assert_eq!(shown(cx), (false, true));
-        let confirm = cx.debug_bounds("finish-confirm").unwrap();
-        assert!(
-            confirm.contains(&at),
-            "the confirm is where the action was: {confirm:?} at {at:?}"
-        );
-        click(cx, 2);
-        view.read_with(cx, |view, _| {
-            let finishing = view.finishing.as_ref().expect("the summary is open");
-            assert!(!finishing.started, "a double click confirms nothing");
-        });
-        assert!(!sent(&asked), "nothing written");
-
-        // ↵ confirms; running and done, the summary stays the one bar.
+        assert_eq!(bar(cx), (footer, (true, false)), "closed, the footer again");
+        cx.simulate_keystrokes("cmd-enter");
         cx.simulate_keystrokes("enter");
-        assert!(view.read_with(cx, |view, _| view.finishing.as_ref().unwrap().started));
-        assert!(sent(&asked), "confirmed, the merge is sent");
-        assert!(!shown(cx).0, "no second action while it runs or after");
+        assert!(merge_sent(&asked), "confirmed, the merge is sent");
+        assert_eq!(
+            bar(cx),
+            (summary(Confirm::Sent), (false, false)),
+            "run and done, the summary stays the one bar"
+        );
+    }
+
+    /// Another writer deletes the branch while a summary is open and not confirmed: the
+    /// confirm is shown disabled, saying why in the words that keep the footer from deciding,
+    /// and ↵ is not registered.
+    #[gpui::test]
+    async fn a_summary_of_a_branch_deleted_since_cannot_be_confirmed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, asked) = finishing_review(cx);
+        cx.simulate_keystrokes("cmd-enter");
+        cx.run_until_parked();
+        let session = view.read_with(cx, |view, _| view.session.clone());
+        session.update(cx, |session, cx| {
+            session.branches = graph_store::Loadable::Loaded(vec!["main".into()]);
+            cx.emit(graph_store::SessionEvent::BranchesChanged);
+        });
+        cx.run_until_parked();
+        let deleted = "feature was deleted".to_owned();
+        view.update(cx, |view, cx| {
+            assert_eq!(
+                view.finish_bar(cx),
+                Some(FinishBar::Summary(Confirm::Refused(deleted)))
+            );
+        });
+        assert!(!cx.update(|window, cx| window.is_action_available(&ConfirmFinish, cx)));
+        assert!(cx.update(|window, cx| window.is_action_available(&CancelFinish, cx)));
+        // A ↵ that was on its way before the frame that withdrew it does nothing.
+        view.update(cx, |view, cx| view.confirm_finish(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.finishing.as_ref().unwrap().started);
+        });
+        assert!(!merge_sent(&asked));
     }
 
     /// The deletion is decided once, when the summary is made, and the merge sends what its
@@ -5599,6 +5597,43 @@ pub(crate) mod tests {
                 assert!(!view.branch_deleted);
             });
         }
+    }
+
+    /// A review of `feature` with two people added, read whole, focused, with the summary's
+    /// keys bound; and the requests its server was asked since it was read.
+    fn finishing_review(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<ReviewView>,
+        &mut gpui::VisualTestContext,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("cmd-enter", Finish, Some("Review")),
+                gpui::KeyBinding::new("enter", ConfirmFinish, Some("Review && finishing")),
+                gpui::KeyBinding::new("escape", CancelFinish, Some("Review && finishing")),
+            ]);
+        });
+        let (session, asked) = reviewed_server_writing(false, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session, "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        cx.run_until_parked();
+        asked.lock().unwrap().clear();
+        (view, cx, asked)
+    }
+
+    /// Whether a write was sent: an undo, or a merge that is not a dry run.
+    fn merge_sent(asked: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> bool {
+        asked.lock().unwrap().iter().any(|r| {
+            r.contains("/mutate")
+                || (r.contains("/branches/merge?") && !r.contains("\"dry_run\":true"))
+        })
     }
 
     /// The inspector shows the node whose card holds the selected change (spec 020), read where
@@ -7794,8 +7829,11 @@ pub(crate) mod tests {
                 view.plan().map(|plan| plan.label("main")).as_deref(),
                 Some("Merge into main")
             );
-            assert!(view.render_footer(cx).is_some(), "the footer offers it");
-            assert_eq!(view.finish_blocked(cx), None);
+            assert_eq!(
+                view.finish_bar(cx),
+                Some(FinishBar::Footer { blocked: None }),
+                "the footer offers it"
+            );
             view.finish(cx);
             let words = &view.finishing.as_ref().unwrap().steps[0].words;
             assert_eq!(

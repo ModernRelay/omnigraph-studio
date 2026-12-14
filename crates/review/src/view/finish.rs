@@ -1,6 +1,7 @@
 //! The footer's one action and its summary (spec 054): what the draft comes to, in a label;
-//! then the summary in the footer's place, and, confirmed, the undo of what does not land on the branch, the merge of the rest, or the
-//! branch's deletion, each step's outcome in order, never sent again by itself.
+//! then the summary in the footer's place, and, confirmed, the undo of what does not land on the
+//! branch, the merge of the rest, or the branch's deletion, each step's outcome in order, never
+//! sent again by itself.
 //!
 //! A summary is a plan of one review: it holds the fold it was made from and the head it binds
 //! to, so it cannot run against a head it was not made from. A review read again closes a
@@ -11,6 +12,33 @@ use graph_store::{UndoPart, UndoWrite, undo_queries};
 
 use super::*;
 use crate::decisions::Finish as Plan;
+
+/// What the summary says while its undo is made, and why its confirm waits.
+const MAKING_THE_UNDO: &str = "Making the undo…";
+
+/// What the bar under the changes holds ([`ReviewView::finish_bar`]): the footer or the
+/// summary, one or the other, with one action at most.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FinishBar {
+    /// The footer with no action: why the review decides nothing now.
+    Undecided(String),
+    /// The footer: how much was looked at, whether the merge deletes the branch, and its one
+    /// action, enabled unless `blocked` says why not.
+    Footer { blocked: Option<String> },
+    /// The summary in the footer's place, and its confirm.
+    Summary(Confirm),
+}
+
+/// The summary's confirm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    /// It runs the steps: ↵ and the button.
+    Offered,
+    /// Shown disabled, saying why; ↵ is not registered.
+    Refused(String),
+    /// The steps were confirmed: the summary shows how they go, with no confirm.
+    Sent,
+}
 
 /// One step of a confirmed finish.
 pub(crate) struct Step {
@@ -29,7 +57,6 @@ pub(crate) enum StepKind {
     /// do. The summary's words and the request both read it; nothing read since changes it, so
     /// a confirmed merge deletes the branch only when its summary said so.
     Merge { delete: bool },
-
     /// The branch deleted, once its head is read again and is still the one reviewed.
     Delete,
 }
@@ -135,9 +162,6 @@ impl ReviewView {
         if let Some(why) = self.decides_not() {
             return Some(why);
         }
-        if self.finishing.is_some() {
-            return Some("The summary is open".to_owned());
-        }
         let plan = self.plan()?;
         if let Some(blocked) = self.merge_blocked(cx) {
             return Some(blocked);
@@ -173,7 +197,7 @@ impl ReviewView {
     /// head it was read at; the undo is made off the main thread. Nothing is written until it is
     /// confirmed.
     pub(super) fn finish(&mut self, cx: &mut Context<Self>) {
-        if self.finish_blocked(cx).is_some() {
+        if self.finish_bar(cx) != Some(FinishBar::Footer { blocked: None }) {
             return;
         }
         let Some(plan) = self.plan() else { return };
@@ -363,26 +387,71 @@ impl ReviewView {
         cx.notify();
     }
 
-    /// ↵ in the summary: runs its steps in order, once, while the review it was made from is
-    /// the one shown and still decides.
+    /// ↵ in the summary, or its confirm: runs its steps in order, once. It runs only where the
+    /// bar offers the confirm ([`Self::finish_bar`]), which draws it disabled, saying why, and
+    /// registers ↵ only while it is offered. A key pressed before the frame that withdrew it
+    /// still reaches here, and does nothing: that frame says why.
     pub(super) fn confirm_finish(&mut self, cx: &mut Context<Self>) {
-        let current = self.data.as_ref().map(|data| data.folded.clone());
-        let decides = self.decides_not().is_none();
+        if self.finish_bar(cx) != Some(FinishBar::Summary(Confirm::Offered)) {
+            return;
+        }
         let Some(finishing) = &mut self.finishing else {
             return;
         };
-        let same = current.is_some_and(|folded| Arc::ptr_eq(&folded, &finishing.folded));
-        if finishing.started
-            || finishing.building
-            || finishing.blocked.is_some()
-            || !same
-            || !decides
-        {
-            return;
-        }
         finishing.started = true;
         self.run_next_step(cx);
         cx.notify();
+    }
+
+    /// Whether the summary's confirm runs its steps now, or why not: the same reasons that keep
+    /// the footer from deciding ([`Self::decides_not`]), then the summary's own.
+    fn confirm(&self, finishing: &Finishing) -> Confirm {
+        if finishing.started {
+            return Confirm::Sent;
+        }
+        let why = self
+            .decides_not()
+            .or_else(|| finishing.blocked.clone())
+            .or_else(|| finishing.building.then(|| MAKING_THE_UNDO.to_owned()))
+            .or_else(|| {
+                let same = self
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| Arc::ptr_eq(&data.folded, &finishing.folded));
+                (!same).then(|| {
+                    "The review was read again after this summary was made: close it and \
+                     finish again"
+                        .to_owned()
+                })
+            });
+        match why {
+            Some(why) => Confirm::Refused(why),
+            None => Confirm::Offered,
+        }
+    }
+
+    /// What the bar under the changes holds now (spec 054, Footer and Summary): the summary
+    /// while one is open, else the footer, else nothing. The bar is drawn from it, the footer's
+    /// and the summary's keys are registered from it, and a confirm runs only as it says, so
+    /// what the person sees and what a key or a click does are one answer. It holds one action
+    /// at most: the page offers one merge (or delete) at a time.
+    pub(super) fn finish_bar(&self, cx: &App) -> Option<FinishBar> {
+        if let Some(finishing) = &self.finishing {
+            return Some(FinishBar::Summary(self.confirm(finishing)));
+        }
+        let data = self.data.as_ref()?;
+        if !matches!(self.load, LoadState::Ready)
+            || (data.folded.changes.is_empty() && data.commits.is_empty())
+        {
+            return None;
+        }
+        if let Some(why) = self.decides_not() {
+            return Some(FinishBar::Undecided(why));
+        }
+        self.plan()?;
+        Some(FinishBar::Footer {
+            blocked: self.finish_blocked(cx),
+        })
     }
 
     /// Sends the first step still waiting; a step that did not land stops the rest.
@@ -701,21 +770,24 @@ impl ReviewView {
         }
     }
 
-    /// The bar under the changes, which holds the review's one action: the summary while one
-    /// is open, in the footer's place, else the footer. Never both, so the page offers one
-    /// merge (or delete) at a time, and the bar says which step the person is in: deciding, or
-    /// confirming, running and done (spec 054, Footer and Summary).
-    pub(super) fn render_finish_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.finishing.is_some() {
-            self.render_finishing(cx)
-        } else {
-            self.render_footer(cx)
+    /// The bar under the changes, drawn from [`Self::finish_bar`]: the summary in the footer's
+    /// place, or the footer, never both, so the bar says which step the person is in:
+    /// deciding, or confirming, running and done.
+    pub(super) fn render_finish_bar(
+        &mut self,
+        bar: Option<FinishBar>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match bar? {
+            FinishBar::Undecided(why) => Some(Self::render_undecided(why, cx)),
+            FinishBar::Footer { blocked } => self.render_footer(blocked, cx),
+            FinishBar::Summary(confirm) => self.render_finishing(confirm, cx),
         }
     }
 
-    /// The summary, in the footer's place: what each step does, in order, and how it went.
-    fn render_finishing(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.sync_merge_step();
+    /// The summary, in the footer's place: what each step does, in order, and how it went; its
+    /// confirm as `confirm` says.
+    fn render_finishing(&self, confirm: Confirm, cx: &mut Context<Self>) -> Option<AnyElement> {
         let finishing = self.finishing.as_ref()?;
         let focus = self.focus_handle.clone();
         let title = match finishing.plan {
@@ -790,9 +862,15 @@ impl ReviewView {
                 .gap(px(space::SM))
                 .items_center()
                 .child(studio_ui::ds::spinner())
-                .child(studio_ui::ds::text::meta("Making the undo…"))
+                .child(studio_ui::ds::text::meta(MAKING_THE_UNDO))
         });
-        let primary = (!finishing.started).then(|| {
+        // Disabled, it says why (constitution VI): the same words that keep the footer from
+        // deciding, or the summary's own.
+        let refused = match &confirm {
+            Confirm::Refused(why) => Some(why.clone()),
+            Confirm::Offered | Confirm::Sent => None,
+        };
+        let primary = (confirm != Confirm::Sent).then(|| {
             studio_ui::ds::button(
                 "finish-confirm",
                 match finishing.plan {
@@ -801,13 +879,23 @@ impl ReviewView {
                 },
             )
             .style(ButtonStyle::Filled)
-            .disabled(finishing.blocked.is_some() || finishing.building)
-            .key_binding(KeyBinding::for_action_in(&ConfirmFinish, &focus, cx))
+            .disabled(refused.is_some())
+            .when(refused.is_none(), |button| {
+                button.key_binding(KeyBinding::for_action_in(&ConfirmFinish, &focus, cx))
+            })
+            .when_some(refused.clone(), |button, why| {
+                button.tip(studio_ui::ds::tooltip(why))
+            })
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 if !second_click(event) {
                     this.confirm_finish(cx);
                 }
             }))
+        });
+        // The undo being made shows as its own line, and a summary that cannot run as its
+        // callout: other reasons show beside the confirm.
+        let refused = refused.filter(|why| {
+            why != MAKING_THE_UNDO && finishing.blocked.as_deref() != Some(why.as_str())
         });
         let close = (!running).then(|| {
             studio_ui::ds::button("finish-cancel", if over { "Close" } else { "Cancel" })
@@ -837,14 +925,16 @@ impl ReviewView {
                 }))
                 .child(
                     h_flex()
-                        .justify_end()
                         .gap(px(space::CONTROLS))
-                        .children(close)
-                        .children(primary.map(|primary| {
+                        .items_center()
+                        .child(
                             div()
-                                .debug_selector(|| "finish-confirm".into())
-                                .child(primary)
-                        })),
+                                .flex_1()
+                                .min_w_0()
+                                .children(refused.map(studio_ui::ds::text::muted)),
+                        )
+                        .children(close)
+                        .children(primary),
                 )
                 .into_any_element(),
         )
@@ -873,30 +963,31 @@ impl ReviewView {
         progress
     }
 
-    /// Under the changes: how much was looked at, whether the merge deletes the branch, and the
-    /// one action, its label saying what it does.
-    pub(super) fn render_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let data = self.data.as_ref()?;
-        if !matches!(self.load, LoadState::Ready)
-            || (data.folded.changes.is_empty() && data.commits.is_empty())
-        {
-            return None;
-        }
-        let focus = self.focus_handle.clone();
-        let row = h_flex()
+    /// The footer's row, its action or why it has none.
+    fn footer_row(cx: &App) -> gpui::Div {
+        h_flex()
             .flex_none()
             .px(px(space::EDGE))
             .py(px(space::LG))
             .gap(px(space::CONTROLS))
             .items_center()
             .border_t_1()
-            .border_color(studio_ui::ds::surface::rule(cx));
-        if let Some(why) = self.decides_not() {
-            return Some(
-                row.child(studio_ui::ds::text::muted(why))
-                    .into_any_element(),
-            );
-        }
+            .border_color(studio_ui::ds::surface::rule(cx))
+    }
+
+    /// The footer of a review that decides nothing now: why, and no action.
+    fn render_undecided(why: String, cx: &App) -> AnyElement {
+        Self::footer_row(cx)
+            .child(studio_ui::ds::text::muted(why))
+            .into_any_element()
+    }
+
+    /// Under the changes: how much was looked at, whether the merge deletes the branch, and the
+    /// one action, its label saying what it does, enabled unless `blocked` says why not.
+    fn render_footer(&self, blocked: Option<String>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let data = self.data.as_ref()?;
+        let focus = self.focus_handle.clone();
+        let row = Self::footer_row(cx);
         let plan = self.plan()?;
         let (looked, rejected) = (self.digest.looked, self.digest.rejected);
         let total = data.leaves.len();
@@ -959,7 +1050,6 @@ impl ReviewView {
             ))),
             _ => None,
         };
-        let blocked = self.finish_blocked(cx);
         let action = studio_ui::ds::button("finish", plan.label(&self.target))
             .aria_description(plan.description(&self.target))
             .style(ButtonStyle::Filled)
@@ -1002,11 +1092,7 @@ impl ReviewView {
                         }),
                     )
                 })
-                .child(
-                    div()
-                        .debug_selector(|| "finish-action".into())
-                        .child(action),
-                )
+                .child(action)
                 .into_any_element(),
         )
     }
