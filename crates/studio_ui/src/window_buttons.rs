@@ -15,7 +15,8 @@
 
 // Forked from zed-industries/zed crates/platform_title_bar/src/platforms/platform_windows.rs
 // and crates/platform_title_bar/src/platforms/platform_linux.rs @ c84af5b99cbc (compared at
-// 53049128656d, v1.32.0: the drawings are unchanged)
+// 53049128656d, v1.32.0, and 87d09998c570, v1.33.0-pre: the drawings are unchanged; Zed's
+// Windows buttons now set their height with `h` rather than equal `min_h` and `max_h`)
 
 use std::rc::Rc;
 
