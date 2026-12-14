@@ -685,6 +685,35 @@ mod tests {
         cx.simulate_keystrokes("a");
         cx.run_until_parked();
         assert!(marked(cx).is_empty(), "the person typed in it");
+
+        // A tab closed before the person acted in it takes its mark with it.
+        let again = call(
+            "do",
+            json!({"name": "studio::ShowLink", "args": {"url": "Team"}}),
+            cx,
+        )
+        .unwrap();
+        let tab = again["changed"]["tabs_opened"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(marked(cx), std::slice::from_ref(&tab));
+        let id = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .all_items()
+                .map(|item| item.item_id())
+                .find(|id| tab_id(*id) == tab)
+                .unwrap()
+        });
+        call(
+            "do",
+            json!({"name": "studio::CloseTab", "args": {"tab": tab}}),
+            cx,
+        )
+        .unwrap();
+        cx.run_until_parked();
+        let kept = workspace.read_with(cx, |workspace, _| workspace.opened_by_agent(id));
+        assert!(!kept, "no mark is left for a tab that is gone");
     }
 
     /// An action is available where the window named offers it, whatever the window in front

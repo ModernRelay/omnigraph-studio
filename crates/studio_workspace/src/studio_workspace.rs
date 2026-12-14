@@ -5961,6 +5961,12 @@ impl Render for Workspace {
             });
         }
         self.keep_focus_drawn(window, cx);
+        // A tab an agent opened that has gone (closed, replaced as a preview, its graph closed)
+        // takes its mark with it, so the window stops listening for the person's keys.
+        if !self.opened_by_agent.is_empty() {
+            let held: HashSet<EntityId> = self.tab_ids().into_iter().collect();
+            self.opened_by_agent.retain(|id| held.contains(id));
+        }
         // As Zed's workspace does: the window's rem size is the UI font size, which every `ui`
         // size is relative to, and the root carries the UI font.
         let ui_font = theme_settings::setup_ui_font(window, cx);
