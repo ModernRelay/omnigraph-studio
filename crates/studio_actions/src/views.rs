@@ -124,9 +124,10 @@ impl SavedView {
 }
 
 /// A filter as the table holds it: a property or relationship key, an operator's key
-/// (`gq_language::FilterOp::key`) and its value.
+/// (`gq_language::FilterOp::key`) and its value (`null` for an operator that takes none). The
+/// one way a filter is written, in saved views, saved tabs and actions (spec 055). Each field
+/// is required, so a filter missing one is refused where it is read, never taken as another.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
 pub struct SavedFilter {
     pub property: String,
     /// One of [`FILTER_OPS`].
@@ -165,9 +166,10 @@ fn filter_op_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({"type": "string", "enum": FILTER_OPS})
 }
 
+/// An order as the table holds it: a property, ascending unless `descending`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
 pub struct SavedSort {
     pub property: String,
+    #[serde(default)]
     pub descending: bool,
 }

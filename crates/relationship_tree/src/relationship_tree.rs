@@ -17,7 +17,7 @@ use gpui::{
     KeyDownEvent, ListSizingBehavior, Render, ScrollStrategy, Subscription,
     UniformListScrollHandle, Window, uniform_list,
 };
-use gq_language::builder::GroupBy;
+use gq_language::builder::{Filter, FilterOp, GroupBy};
 use graph_store::{
     Entry, EntryKind, Exploration, ExplorationEvent, GraphSession, Loadable, Neighbour, NodeRef,
     SessionEvent, SetRoots,
@@ -51,11 +51,13 @@ const TREE_KIND: &str = "tree";
 /// Registers the tree's tab and the action that opens it. The tree's keys are in `assets/keymaps/`.
 pub fn init(cx: &mut App) {
     studio_workspace::register_item_kind(cx, TREE_KIND, |data, workspace, window, cx| {
-        if let Some(set) = data
-            .get("set")
-            .cloned()
-            .and_then(|set| serde_json::from_value::<ShowSetInTree>(set).ok())
-        {
+        if let Some(set) = data.get("set").cloned().and_then(|mut set| {
+            // A tab saved before filters were written by key holds operators by name.
+            if let Some(filters) = set.get_mut("filters") {
+                gq_language::builder::saved_tab_ops_to_keys(filters);
+            }
+            serde_json::from_value::<ShowSetInTree>(set).ok()
+        }) {
             open_set(workspace, set, false, window, cx);
             return;
         }
@@ -133,7 +135,7 @@ fn set_key(graph_id: &str, set: &ShowSetInTree) -> SharedString {
     set.at_commit.hash(&mut hasher);
     set.filters
         .as_ref()
-        .map(ToString::to_string)
+        .map(|filters| serde_json::to_string(filters).unwrap_or_default())
         .hash(&mut hasher);
     for node in set.nodes.iter().flatten() {
         node.type_name.hash(&mut hasher);
@@ -173,18 +175,25 @@ fn set_roots(set: &ShowSetInTree) -> SetRoots {
                 .collect(),
         ),
         None => {
-            let filters = match set.filters.clone() {
-                Some(filters) => serde_json::from_value(filters),
-                None => Ok(Vec::new()),
-            };
+            let saved = set.filters.as_deref().unwrap_or_default();
+            let filters: Option<Vec<Filter>> = saved
+                .iter()
+                .map(|filter| {
+                    Some(Filter {
+                        property: filter.property.clone(),
+                        op: FilterOp::from_key(&filter.op)?,
+                        value: filter.value.clone(),
+                    })
+                })
+                .collect();
             match filters {
-                Ok(filters) => SetRoots::Filtered {
+                Some(filters) => SetRoots::Filtered {
                     type_name: set.type_name.clone().unwrap_or_default(),
                     filters,
                     total: set.total,
                 },
                 // Filters this build cannot read: no rows, never every row under the set's name.
-                Err(_) => SetRoots::Listed(Vec::new()),
+                None => SetRoots::Listed(Vec::new()),
             }
         }
     }
@@ -2073,12 +2082,11 @@ mod tests {
         ShowSetInTree {
             title: "Person, Berlin".into(),
             type_name: Some("Person".into()),
-            filters: serde_json::to_value(vec![gq_language::builder::Filter {
+            filters: Some(vec![studio_actions::views::SavedFilter {
                 property: "name".into(),
-                op: gq_language::builder::FilterOp::Contains,
+                op: "contains".into(),
                 value: "a".into(),
-            }])
-            .ok(),
+            }]),
             nodes: None,
             total: None,
             at_commit: None,
@@ -2366,7 +2374,11 @@ mod tests {
         });
         let berlin = person_set(None);
         let london = ShowSetInTree {
-            filters: Some(serde_json::json!(["London"])),
+            filters: Some(vec![studio_actions::views::SavedFilter {
+                property: "city".into(),
+                op: "eq".into(),
+                value: "London".into(),
+            }]),
             ..person_set(None)
         };
         assert_eq!(set_key("g", &berlin), set_key("g", &person_set(Some("p2"))));

@@ -511,16 +511,11 @@ impl TypeCards {
                 .and_then(|settings| settings.card_format(&graph, &opening.type_name))
                 .unwrap_or_default()
         });
-        let filters: Vec<Filter> = opening
-            .filters
-            .clone()
-            .and_then(|filters| serde_json::from_value(filters).ok())
-            .unwrap_or_default();
-        let sort = opening.sort.as_ref().and_then(|sort| {
-            Some(Sort {
-                property: sort.get("property")?.as_str()?.to_owned(),
-                descending: sort.get("descending")?.as_bool()?,
-            })
+        let filters: Vec<Filter> =
+            crate::filters_from(opening.filters.as_deref().unwrap_or_default());
+        let sort = opening.sort.as_ref().map(|sort| Sort {
+            property: sort.property.clone(),
+            descending: sort.descending,
         });
         let scope = opening.at_commit.is_none().then(|| {
             session.update(cx, |session, _| {
@@ -634,12 +629,8 @@ impl TypeCards {
         ShowSetInCards {
             title: self.words(),
             type_name: self.type_name.clone(),
-            filters: (!self.filters.is_empty())
-                .then(|| serde_json::to_value(&self.filters).ok())
-                .flatten(),
-            sort: self.sort.as_ref().map(|sort| {
-                serde_json::json!({"property": sort.property, "descending": sort.descending})
-            }),
+            filters: self.filters_written(),
+            sort: self.sort.as_ref().map(crate::saved_sort),
             ids: self.ids.clone(),
             at_commit: self.at_commit.clone(),
             snapshot: None,
@@ -2685,10 +2676,9 @@ impl TypeCards {
         })
     }
 
-    fn filters_value(&self) -> Option<Value> {
-        (!self.filters.is_empty())
-            .then(|| serde_json::to_value(&self.filters).ok())
-            .flatten()
+    /// The tab's filters as actions and saved tabs write them; none when it has none.
+    fn filters_written(&self) -> Option<Vec<studio_settings::SavedFilter>> {
+        (!self.filters.is_empty()).then(|| crate::saved_filters(&self.filters))
     }
 
     // ---- drawing ----
@@ -4077,13 +4067,13 @@ impl Item for TypeCards {
                 filter_id: None,
                 via: None,
                 preview: true,
-                filters: self.filters_value(),
+                filters: self.filters_written(),
                 separate: false,
             })),
             ViewKind::Tree => Some(Box::new(ShowSetInTree {
                 title: self.words(),
                 type_name: Some(self.type_name.clone()),
-                filters: self.filters_value(),
+                filters: self.filters_written(),
                 nodes: self.picked_nodes().or_else(|| {
                     self.ids.as_ref().map(|ids| {
                         ids.iter()

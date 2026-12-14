@@ -205,10 +205,10 @@ impl BuiltQuery {
     }
 }
 
-/// A comparison on one property, or a test on one relationship (spec 004). Written as its
-/// variant's name (`"Eq"`), as Studio's saved tabs hold it, and read as that or as its key
-/// (`"eq"`, [`FilterOp::key`]), as saved views and agents write it (spec 055).
-#[derive(serde::Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+/// A comparison on one property, or a test on one relationship (spec 004). Studio writes it as
+/// its key ([`FilterOp::key`]) everywhere it saves or passes a filter; its serde form, the
+/// variant's name, is read only from tabs saved before (spec 055, [`saved_tab_ops_to_keys`]).
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOp {
     Eq,
     Ne,
@@ -244,22 +244,26 @@ pub enum FilterOp {
     Where,
 }
 
-impl<'de> serde::Deserialize<'de> for FilterOp {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        FilterOp::from_key(&name)
-            .or_else(|| {
-                FilterOp::ALL
-                    .into_iter()
-                    .find(|op| format!("{op:?}") == name)
-            })
-            .ok_or_else(|| {
-                let keys: Vec<&str> = FilterOp::ALL.iter().map(|op| op.key()).collect();
-                serde::de::Error::custom(format!(
-                    "`{name}` is not a filter's operator; one of {}",
-                    keys.join(", ")
-                ))
-            })
+/// Rewrites each filter's `op` in a saved tab's `filters` from its variant's name (`"Eq"`) to
+/// its key (`"eq"`). Cards and tree tabs saved before Studio wrote every filter by its key
+/// (spec 055) hold the name, and restoring them, which alone calls this, reads them by key.
+/// An `op` that is neither is left, to be refused as unknown.
+pub fn saved_tab_ops_to_keys(filters: &mut Value) {
+    let Some(filters) = filters.as_array_mut() else {
+        return;
+    };
+    for filter in filters {
+        let Some(op) = filter.get_mut("op") else {
+            continue;
+        };
+        let named = op.as_str().and_then(|name| {
+            FilterOp::ALL
+                .into_iter()
+                .find(|candidate| format!("{candidate:?}") == name)
+        });
+        if let Some(named) = named {
+            *op = Value::String(named.key().to_owned());
+        }
     }
 }
 
@@ -4099,29 +4103,31 @@ mod tests {
 
     use super::*;
 
-    /// An operator reads as its key, as saved views and agents write it, and as its variant's
-    /// name, as saved tabs hold it; it is written as the name; anything else is refused.
+    /// A saved tab's filters written by an operator's variant name read by its key after
+    /// [`saved_tab_ops_to_keys`]; a key, or an unknown name, is left as it is.
     #[test]
-    fn a_filter_reads_its_operator_by_key_or_name() {
-        let by_key: Filter =
-            serde_json::from_value(json!({"property": "status", "op": "eq", "value": "active"}))
-                .unwrap();
-        let by_name: Filter =
-            serde_json::from_value(json!({"property": "status", "op": "Eq", "value": "active"}))
-                .unwrap();
-        assert_eq!(by_key, by_name);
-        assert_eq!(by_key.op, FilterOp::Eq);
-        assert_eq!(serde_json::to_value(by_key).unwrap()["op"], "Eq");
+    fn a_saved_tabs_operator_names_become_keys() {
+        let mut filters = json!([
+            {"property": "status", "op": "Eq", "value": "active"},
+            {"property": "owner", "op": "IsEmpty", "value": null},
+            {"property": "name", "op": "contains", "value": "a"},
+            {"property": "x", "op": "Frobnicate", "value": 1}
+        ]);
+        saved_tab_ops_to_keys(&mut filters);
+        let ops: Vec<&str> = filters
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|filter| filter["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["eq", "is_empty", "contains", "Frobnicate"]);
         for op in FilterOp::ALL {
-            let read: FilterOp = serde_json::from_value(json!(op.key())).unwrap();
-            assert_eq!(read, op);
+            let mut one = json!([{"property": "p", "op": format!("{op:?}"), "value": null}]);
+            saved_tab_ops_to_keys(&mut one);
+            assert_eq!(FilterOp::from_key(one[0]["op"].as_str().unwrap()), Some(op));
         }
-        let wrong = serde_json::from_value::<FilterOp>(json!("equals")).unwrap_err();
-        assert!(
-            wrong.to_string().contains("not a filter's operator"),
-            "{wrong}"
-        );
     }
+
     use crate::check::check;
     use crate::schema::tests::dev;
 
