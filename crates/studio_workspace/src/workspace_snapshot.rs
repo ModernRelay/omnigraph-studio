@@ -694,12 +694,14 @@ mod tests {
         });
         rises(&mut last, "a tab closed", cx);
 
-        let other = cx.update(|_, cx| {
+        // GPUI opens a window on a later turn (spec 001, Upgrade drills).
+        let opening = cx.update(|_, cx| {
             cx.open_window(Default::default(), |window, cx| {
                 cx.new(|cx| Workspace::new(window, cx))
             })
-            .unwrap()
         });
+        cx.run_until_parked();
+        let other = gpui::block_on(opening).unwrap();
         rises(&mut last, "a window opened", cx);
         other
             .update(cx, |_, window, _| window.activate_window())
