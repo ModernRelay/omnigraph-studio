@@ -9,11 +9,23 @@
 //! forgets the least recently used first. A read nobody waits for any more (every view that
 //! asked dropped it) goes before any answer, and a lookup finds nothing for it.
 //!
+//! A weighed memo keeps the answers it holds within a budget of bytes. An answer heavier than
+//! the whole budget is never kept: the readers that shared its read get it, and the next read
+//! asks again. A large answer is weighed where it was decoded, off the main thread
+//! ([`Weighed`]), so keeping it reads a number.
+//!
+//! Whatever leaves a memo (an answer evicted, replaced, forgotten or too heavy to keep, and
+//! everything a clear lets go of) leaves through one path, [`Memo::let_go`], which hands it to
+//! the background executor ([`Release`]): a page of thousands of changes takes milliseconds to
+//! free, which no frame should wait for (constitution IX).
+//!
 //! A read that answers many keys at once (one detailed branch list for every branch's head)
 //! fills them through a [`Fill`] opened before it is sent: a key forgotten after that, or a
 //! memo cleared, is not filled, by the same rule.
 
 use std::sync::{Arc, Weak};
+
+use gpui::BackgroundExecutor;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
@@ -39,8 +51,56 @@ pub(crate) enum Held<V, P> {
     Pending(P),
 }
 
-/// How a memo weighs one answer, in bytes.
+/// How a memo weighs one answer, in bytes. A memo calls it on the main thread, as it keeps an
+/// answer, so for a large answer it reads a weight measured before ([`Weighed::weight`]).
 pub(crate) type Weigh<V> = fn(&V) -> usize;
+
+/// An answer and what it weighs, measured where it was decoded, on the background executor, so
+/// a memo keeping it never walks it on the main thread. A page of 8,192 changes takes about
+/// 11 ms to weigh (spec 015's validation log).
+#[derive(Clone)]
+pub(crate) struct Weighed<T> {
+    value: T,
+    weight: usize,
+}
+
+impl<T> Weighed<T> {
+    /// `value` with its weight, as `weigh` measures it. Called off the main thread.
+    pub(crate) fn measure(value: T, weigh: fn(&T) -> usize) -> Self {
+        let weight = weigh(&value);
+        Self { value, weight }
+    }
+
+    /// What it weighs, as measured: a memo's [`Weigh`] for weighed answers.
+    pub(crate) fn weight(&self) -> usize {
+        self.weight
+    }
+
+    pub(crate) fn value(&self) -> &T {
+        &self.value
+    }
+
+    pub(crate) fn into_value(self) -> T {
+        self.value
+    }
+}
+
+/// Where what leaves a memo is let go of: the background executor. A session hands the same
+/// executor whatever else it forgets at once (its node-search indexes, the maps of commits it
+/// holds answers at).
+#[derive(Clone)]
+pub(crate) struct Release(BackgroundExecutor);
+
+impl Release {
+    pub(crate) fn new(executor: BackgroundExecutor) -> Self {
+        Self(executor)
+    }
+
+    /// Drops `gone` on the background executor.
+    pub(crate) fn later(&self, gone: impl Send + 'static) {
+        self.0.spawn(async move { drop(gone) }).detach();
+    }
+}
 
 /// One key's entry: what is held, what its answer weighs (nothing while under way), and when
 /// it was last used.
@@ -71,25 +131,8 @@ pub(crate) struct Memo<K, V, P> {
     forgotten: HashMap<K, u64>,
     /// The fills open, while their reads are out.
     fills: Vec<Weak<()>>,
-}
-
-/// What a memo held when it was drained ([`Memo::drain`]): every entry, its keys and what it
-/// remembered forgetting, moved out whole, so the memo is empty without dropping any of it.
-/// Dropping it frees what the memo held.
-#[must_use = "what a memo held is let go of where dropping it costs no frame"]
-pub(crate) struct Drained<K, V, P> {
-    _entries: HashMap<K, Slot<V, P>>,
-    _order: BTreeMap<u64, K>,
-    _forgotten: HashMap<K, u64>,
-    _pending: BTreeSet<u64>,
-}
-
-impl<K, V, P> Drained<K, V, P> {
-    /// How many entries the memo held.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self._entries.len()
-    }
+    /// Where everything that leaves goes ([`Self::let_go`]).
+    release: Release,
 }
 
 /// A read that answers many keys at once, opened before it is sent ([`Memo::open_fill`]): what
@@ -99,8 +142,14 @@ pub(crate) struct Fill {
     _open: Arc<()>,
 }
 
-impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
-    pub(crate) fn new(capacity: usize) -> Self {
+impl<K, V, P> Memo<K, V, P>
+where
+    K: Hash + Eq + Clone + Send + 'static,
+    V: Clone + Send + 'static,
+    P: Clone + Pend + Send + 'static,
+{
+    /// A memo of at most `capacity` entries, letting go of what leaves it through `release`.
+    pub(crate) fn new(capacity: usize, release: Release) -> Self {
         Self {
             entries: HashMap::new(),
             order: BTreeMap::new(),
@@ -113,14 +162,20 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
             cleared: 0,
             forgotten: HashMap::new(),
             fills: Vec::new(),
+            release,
         }
     }
 
     /// A memo that also keeps the answers it holds within `budget`, as `weigh` measures them.
-    pub(crate) fn weighed(capacity: usize, budget: usize, weigh: Weigh<V>) -> Self {
+    pub(crate) fn weighed(
+        capacity: usize,
+        budget: usize,
+        weigh: Weigh<V>,
+        release: Release,
+    ) -> Self {
         Self {
             budget: Some((budget, weigh)),
-            ..Self::new(capacity)
+            ..Self::new(capacity, release)
         }
     }
 
@@ -158,12 +213,14 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
 
     /// Records a read under way for `key`.
     pub(crate) fn start(&mut self, key: K, pending: P) {
-        self.put(key, Held::Pending(pending));
+        self.put(key, Held::Pending(pending), 0);
     }
 
-    /// Records how the read under way for `key` ended: an answer is kept, a failure forgotten.
-    /// It counts only while `key` still holds that read (`ours` tells it apart): a read whose
-    /// key was forgotten, evicted or started again since changes nothing. Whether it counted.
+    /// Records how the read under way for `key` ended: an answer is kept, unless it weighs more
+    /// than the whole budget, and a failure forgotten; either way the read is let go of, and
+    /// the next read asks again. It counts only while `key` still holds that read (`ours`
+    /// tells it apart): a read whose key was forgotten, evicted or started again since changes
+    /// nothing. Whether the answer was kept.
     pub(crate) fn finish<E>(
         &mut self,
         key: &K,
@@ -174,9 +231,19 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
             Some(Held::Pending(pending)) if ours(pending) => {}
             _ => return false,
         }
-        match result {
-            Ok(value) => self.put(key.clone(), Held::Done(value.clone())),
-            Err(_) => self.forget(key),
+        let weight = match result {
+            Ok(value) => self.weight(value),
+            Err(_) => {
+                self.forget(key);
+                return false;
+            }
+        };
+        if self.too_heavy(weight) {
+            self.forget(key);
+            return false;
+        }
+        if let Ok(value) = result {
+            self.put(key.clone(), Held::Done(value.clone()), weight);
         }
         true
     }
@@ -187,9 +254,17 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
         self.held(key).is_some()
     }
 
-    /// Keeps `value` as the answer for `key`.
-    pub(crate) fn insert(&mut self, key: K, value: V) {
-        self.put(key, Held::Done(value));
+    /// Keeps `value` as the answer for `key`, unless it weighs more than the whole budget:
+    /// then nothing is held for `key`, and `value` is let go of. Whether it was kept.
+    pub(crate) fn insert(&mut self, key: K, value: V) -> bool {
+        let weight = self.weight(&value);
+        if self.too_heavy(weight) {
+            self.forget(&key);
+            self.let_go(vec![Held::Done(value)]);
+            return false;
+        }
+        self.put(key, Held::Done(value), weight);
+        true
     }
 
     /// Opens a fill for a read about to be sent that answers many keys ([`Self::fill`]).
@@ -210,8 +285,7 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
         if self.cleared > fill.since || forgotten || self.holds(&key) {
             return false;
         }
-        self.insert(key, value);
-        true
+        self.insert(key, value)
     }
 
     /// Whether a fill is open; once none is, what was forgotten need not be remembered.
@@ -229,27 +303,55 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
         if self.filling() {
             self.forgotten.insert(key.clone(), self.forgets);
         }
-        if let Some(slot) = self.entries.remove(key) {
-            self.bytes -= slot.weight;
-            self.order.remove(&slot.used);
-            self.pending.remove(&slot.used);
+        if let Some(held) = self.remove(key) {
+            self.let_go(vec![held]);
         }
     }
 
-    /// Empties the memo at once and hands back what it held, answers and reads under way: the
-    /// next read asks again, and no fill opened before fills anything. Nothing held is dropped
-    /// here; the caller lets go of it where its cost is nobody's wait (a session, on the
-    /// background executor, since a large page takes milliseconds to free).
-    pub(crate) fn drain(&mut self) -> Drained<K, V, P> {
+    /// Empties the memo at once, answers and reads under way: the next read asks again, and no
+    /// fill opened before fills anything. What it held is let go of off the main thread
+    /// ([`Self::let_go`]).
+    pub(crate) fn clear(&mut self) {
         self.forgets += 1;
         self.cleared = self.forgets;
         self.bytes = 0;
-        Drained {
-            _entries: std::mem::take(&mut self.entries),
-            _order: std::mem::take(&mut self.order),
-            _forgotten: std::mem::take(&mut self.forgotten),
-            _pending: std::mem::take(&mut self.pending),
+        let entries = std::mem::take(&mut self.entries);
+        let held = (
+            std::mem::take(&mut self.order),
+            std::mem::take(&mut self.forgotten),
+            std::mem::take(&mut self.pending),
+        );
+        if !entries.is_empty() {
+            self.release.later((entries, held));
         }
+    }
+
+    /// The one way out of the memo: what left it is dropped on the background executor. Reads
+    /// under way alone are dropped here, since each is a handle that holds no answer, so
+    /// looking up or evicting one spawns nothing.
+    fn let_go(&self, gone: Vec<Held<V, P>>) {
+        if gone.iter().any(|held| matches!(held, Held::Done(_))) {
+            self.release.later(gone);
+        }
+    }
+
+    /// Takes `key`'s entry out of the memo's books, handing back what it held.
+    fn remove(&mut self, key: &K) -> Option<Held<V, P>> {
+        let slot = self.entries.remove(key)?;
+        self.bytes -= slot.weight;
+        self.order.remove(&slot.used);
+        self.pending.remove(&slot.used);
+        Some(slot.held)
+    }
+
+    /// What `value` weighs here: nothing in a memo without a budget.
+    fn weight(&self, value: &V) -> usize {
+        self.budget.map_or(0, |(_, weigh)| weigh(value))
+    }
+
+    /// Whether an answer of `weight` is heavier than the whole budget, so never kept.
+    fn too_heavy(&self, weight: usize) -> bool {
+        self.budget.is_some_and(|(budget, _)| weight > budget)
     }
 
     #[cfg(test)]
@@ -262,11 +364,9 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
         self.bytes
     }
 
-    fn put(&mut self, key: K, held: Held<V, P>) {
-        let weight = match (&held, self.budget) {
-            (Held::Done(value), Some((_, weigh))) => weigh(value),
-            _ => 0,
-        };
+    /// Holds `held` for `key`, weighing `weight`, which is never more than the budget.
+    fn put(&mut self, key: K, held: Held<V, P>, weight: usize) {
+        let mut gone = Vec::new();
         self.clock += 1;
         let used = self.clock;
         let under_way = matches!(held, Held::Pending(_));
@@ -277,6 +377,7 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
             self.bytes -= old.weight;
             self.order.remove(&old.used);
             self.pending.remove(&old.used);
+            gone.push(old.held);
         }
         self.bytes += weight;
         self.order.insert(used, key);
@@ -284,10 +385,11 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
             self.pending.insert(used);
         }
         // Over the entry cap, the reads nobody waits for go first: they hold nothing anyone
-        // will use. Then the least recently used answers; the entry just kept stays, whatever
-        // it weighs. A read someone waits for weighs nothing, so letting it go frees no bytes
-        // and loses what it shares: the next identical ask would send it again, and its answer
-        // would be kept for nobody. Only the entry cap lets one go, once no answer is left to.
+        // will use. Then the least recently used answers; the entry just kept stays, and it
+        // fits the budget alone. A read someone waits for weighs nothing, so letting it go
+        // frees no bytes and loses what it shares: the next identical ask would send it again,
+        // and its answer would be kept for nobody. Only the entry cap lets one go, once no
+        // answer is left to.
         if self.entries.len() > self.capacity {
             self.drop_unwanted(used);
         }
@@ -300,13 +402,13 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
             let Some(oldest) = self.oldest(used, !over_count) else {
                 break;
             };
-            if let Some(gone) = self.order.remove(&oldest)
-                && let Some(slot) = self.entries.remove(&gone)
+            if let Some(key) = self.order.remove(&oldest)
+                && let Some(held) = self.remove(&key)
             {
-                self.bytes -= slot.weight;
-                self.pending.remove(&oldest);
+                gone.push(held);
             }
         }
+        self.let_go(gone);
     }
 
     /// Lets go of every read under way that nobody waits for, other than the one used at
@@ -366,16 +468,22 @@ impl<K: Hash + Eq + Clone, V: Clone, P: Clone + Pend> Memo<K, V, P> {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::{Rc, Weak};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui::TestAppContext;
 
     use super::*;
+
+    fn release(cx: &TestAppContext) -> Release {
+        Release::new(cx.executor())
+    }
 
     /// A read that answers many keys fills only those not forgotten after it opened, nor held:
     /// its answer was read before a forget and may be what was forgotten. A clear after it
     /// opened fills nothing; a fill opened after a forget fills that key.
-    #[test]
-    fn a_fill_keeps_nothing_forgotten_since_it_opened() {
-        let mut memo: Memo<&'static str, u32, ()> = Memo::new(8);
+    #[gpui::test]
+    fn a_fill_keeps_nothing_forgotten_since_it_opened(cx: &mut TestAppContext) {
+        let mut memo: Memo<&'static str, u32, ()> = Memo::new(8, release(cx));
         memo.forget(&"early");
         let fill = memo.open_fill();
         memo.insert("held", 1);
@@ -390,8 +498,8 @@ mod tests {
 
         let after = memo.open_fill();
         assert!(memo.fill(&after, "moved", 20), "a later read fills it");
-        drop(memo.drain());
-        assert!(!memo.fill(&after, "other", 1), "drained since it opened");
+        memo.clear();
+        assert!(!memo.fill(&after, "other", 1), "cleared since it opened");
         drop((fill, after));
         memo.forget(&"x");
         assert!(
@@ -400,29 +508,141 @@ mod tests {
         );
     }
 
-    /// A drain empties the memo at once and hands back every entry, answers and reads under
-    /// way, undropped: a read under way when it was drained keeps nothing when it lands, and
-    /// the next read asks again.
-    #[test]
-    fn a_drain_empties_the_memo_and_hands_back_what_it_held() {
-        let page = Rc::new(7);
-        let mut memo: Memo<&'static str, Rc<u32>, ()> =
-            Memo::weighed(8, 100, |value| **value as usize);
+    /// A clear empties the memo at once, answers and reads under way: a read under way when it
+    /// was cleared keeps nothing when it lands, and the next read asks again. What it held is
+    /// freed on the background executor, not in the clear.
+    #[gpui::test]
+    fn a_clear_empties_the_memo_at_once_and_frees_it_off_the_main_thread(cx: &mut TestAppContext) {
+        let page = Arc::new(7);
+        let mut memo: Memo<&'static str, Arc<u32>, ()> =
+            Memo::weighed(8, 100, |value| **value as usize, release(cx));
         memo.insert("kept", page.clone());
         memo.start("slow", ());
-        let drained = memo.drain();
+        memo.clear();
         assert_eq!((memo.len(), memo.bytes()), (0, 0), "empty at once");
         assert!(memo.get(&"kept").is_none() && !memo.holds(&"slow"));
-        assert_eq!(drained.len(), 2);
-        assert_eq!(Rc::strong_count(&page), 2, "the drain dropped nothing");
+        assert_eq!(Arc::strong_count(&page), 2, "the clear dropped nothing");
         assert!(
-            !memo.finish::<()>(&"slow", &Ok(Rc::new(1)), ours),
-            "a read sent before the drain keeps nothing"
+            !memo.finish::<()>(&"slow", &Ok(Arc::new(1)), ours),
+            "a read sent before the clear keeps nothing"
         );
-        drop(drained);
-        assert_eq!(Rc::strong_count(&page), 1, "dropping the drained frees it");
+        cx.run_until_parked();
+        assert_eq!(Arc::strong_count(&page), 1, "freed off the main thread");
         memo.insert("kept", page.clone());
         assert_eq!(memo.bytes(), 7, "the memo keeps answers again");
+    }
+
+    /// Every way an answer leaves the memo hands it to the background executor: evicted for
+    /// the entry cap or the budget, replaced by a newer answer, forgotten, cleared, or given
+    /// to it too heavy to keep. None is freed in the call that let it go.
+    #[gpui::test]
+    fn whatever_leaves_the_memo_is_freed_off_the_main_thread(cx: &mut TestAppContext) {
+        let weigh: Weigh<Arc<u32>> = |value| **value as usize;
+        let leaves = |what: &str, cx: &mut TestAppContext, page: Arc<u32>| {
+            assert_eq!(Arc::strong_count(&page), 2, "{what}: not freed in the call");
+            cx.run_until_parked();
+            assert_eq!(
+                Arc::strong_count(&page),
+                1,
+                "{what}: freed off the main thread"
+            );
+        };
+
+        let mut memo: Memo<_, _, ()> = Memo::weighed(2, 100, weigh, release(cx));
+        let page = Arc::new(1);
+        memo.insert("a", page.clone());
+        memo.insert("b", Arc::new(1));
+        memo.insert("c", Arc::new(1));
+        assert!(!memo.holds(&"a"));
+        leaves("evicted for the entry cap", cx, page);
+
+        let page = Arc::new(60);
+        memo.insert("big", page.clone());
+        memo.insert("bigger", Arc::new(60));
+        assert!(!memo.holds(&"big"));
+        leaves("evicted for the budget", cx, page);
+
+        let page = Arc::new(5);
+        memo.insert("same", page.clone());
+        memo.insert("same", Arc::new(6));
+        leaves("replaced", cx, page);
+
+        let page = Arc::new(5);
+        memo.insert("gone", page.clone());
+        memo.forget(&"gone");
+        leaves("forgotten", cx, page);
+
+        let page = Arc::new(500);
+        assert!(!memo.insert("heavy", page.clone()));
+        leaves("too heavy to keep", cx, page);
+
+        let page = Arc::new(5);
+        memo.insert("held", page.clone());
+        memo.clear();
+        leaves("cleared", cx, page);
+    }
+
+    /// An answer heavier than the whole budget is never kept: the read under way for it is let
+    /// go of, and the answers held stay. Every reader that shared the read already has it; the
+    /// next read asks again.
+    #[gpui::test]
+    fn an_answer_heavier_than_the_budget_is_never_kept(cx: &mut TestAppContext) {
+        let mut memo: Memo<&'static str, u32, ()> =
+            Memo::weighed(8, 10, |value| *value as usize, release(cx));
+        memo.insert("small", 4);
+        memo.start("huge", ());
+        assert!(
+            !memo.finish::<()>(&"huge", &Ok(30), ours),
+            "an answer heavier than the budget is not kept"
+        );
+        assert!(
+            memo.held(&"huge").is_none(),
+            "nor its read: the next asks again"
+        );
+        assert_eq!((done(&mut memo, "small"), memo.bytes()), (Some(4), 4));
+        assert!(!memo.insert("huge", 11));
+        assert!(!memo.holds(&"huge"));
+        assert_eq!(memo.bytes(), 4, "nothing held was let go of to make room");
+        assert!(
+            memo.insert("whole", 10),
+            "an answer of the whole budget is kept"
+        );
+        assert!(!memo.holds(&"small"));
+        // A newer answer too heavy to keep leaves no older one in its place.
+        memo.insert("key", 2);
+        assert!(!memo.insert("key", 20));
+        assert!(!memo.holds(&"key"));
+    }
+
+    static MEASURED: AtomicUsize = AtomicUsize::new(0);
+
+    fn measured(value: &u32) -> usize {
+        MEASURED.fetch_add(1, Ordering::SeqCst);
+        *value as usize
+    }
+
+    /// A weighed answer is measured once, where it is decoded ([`Weighed::measure`]), and a
+    /// memo keeping it reads that weight: keeping, evicting and replacing it walk nothing.
+    #[gpui::test]
+    fn a_weighed_answer_is_kept_at_the_weight_it_was_measured_at(cx: &mut TestAppContext) {
+        let mut memo: Memo<&'static str, Weighed<u32>, ()> =
+            Memo::weighed(8, 10, Weighed::weight, release(cx));
+        let page = Weighed::measure(6, measured);
+        let other = Weighed::measure(6, measured);
+        assert_eq!(MEASURED.load(Ordering::SeqCst), 2);
+        memo.start("page", ());
+        assert!(memo.finish::<()>(&"page", &Ok(page.clone()), ours));
+        assert_eq!(memo.bytes(), 6);
+        memo.insert("other", other);
+        assert!(!memo.holds(&"page"), "evicted for the budget");
+        memo.insert("other", page);
+        assert_eq!(memo.bytes(), 6);
+        assert_eq!(
+            MEASURED.load(Ordering::SeqCst),
+            2,
+            "the memo weighed nothing again"
+        );
+        assert_eq!(memo.peek(&"other").map(|page| *page.value()), Some(6));
     }
 
     fn done(memo: &mut Memo<&'static str, u32, ()>, key: &'static str) -> Option<u32> {
@@ -436,9 +656,9 @@ mod tests {
         true
     }
 
-    #[test]
-    fn answers_are_kept_failures_forgotten_and_the_oldest_goes_first() {
-        let mut memo: Memo<&'static str, u32, ()> = Memo::new(2);
+    #[gpui::test]
+    fn answers_are_kept_failures_forgotten_and_the_oldest_goes_first(cx: &mut TestAppContext) {
+        let mut memo: Memo<&'static str, u32, ()> = Memo::new(2, release(cx));
         memo.start("a", ());
         assert!(matches!(memo.get(&"a"), Some(Held::Pending(()))));
         memo.finish::<()>(&"a", &Ok(1), ours);
@@ -469,21 +689,22 @@ mod tests {
         assert_eq!(done(&mut memo, "b"), Some(2));
     }
 
-    #[test]
-    fn a_weighed_memo_keeps_its_answers_within_the_budget() {
+    #[gpui::test]
+    fn a_weighed_memo_keeps_its_answers_within_the_budget(cx: &mut TestAppContext) {
         // Each answer weighs its value; ten bytes at most.
-        let mut memo: Memo<&'static str, u32, ()> = Memo::weighed(100, 10, |value| *value as usize);
+        let mut memo: Memo<&'static str, u32, ()> =
+            Memo::weighed(100, 10, |value| *value as usize, release(cx));
         memo.insert("a", 4);
         memo.insert("b", 4);
         assert_eq!(memo.bytes(), 8);
         memo.insert("c", 4);
         assert_eq!(done(&mut memo, "a"), None, "the oldest went to make room");
         assert_eq!(memo.bytes(), 8);
-        // An answer heavier than the budget is kept alone.
+        // An answer heavier than the budget is not kept, and makes no room.
         memo.insert("d", 30);
-        assert_eq!(memo.len(), 1);
-        assert_eq!(memo.bytes(), 30);
-        memo.forget(&"d");
+        assert_eq!((memo.len(), memo.bytes()), (2, 8));
+        memo.forget(&"b");
+        memo.forget(&"c");
         assert_eq!(memo.bytes(), 0);
         // Under way, an answer weighs nothing; kept, it weighs what it is.
         memo.start("e", ());
@@ -496,9 +717,10 @@ mod tests {
     /// after it, however heavy, push out older answers, and the read stays to be shared and
     /// to keep its answer. The entry cap counts it, letting an answer go first, and it only
     /// once no answer is left to.
-    #[test]
-    fn the_byte_budget_never_lets_a_read_under_way_go() {
-        let mut memo: Memo<&'static str, u32, ()> = Memo::weighed(4, 10, |value| *value as usize);
+    #[gpui::test]
+    fn the_byte_budget_never_lets_a_read_under_way_go(cx: &mut TestAppContext) {
+        let mut memo: Memo<&'static str, u32, ()> =
+            Memo::weighed(4, 10, |value| *value as usize, release(cx));
         memo.insert("old", 2);
         memo.start("slow", ());
         // Heavier together than the budget: the answers before go, the read under way stays.
@@ -510,8 +732,8 @@ mod tests {
             "the older answers went"
         );
         assert_eq!(memo.bytes(), 6);
-        // An answer heavier than the budget alone keeps the read beside it.
-        memo.insert("c", 30);
+        // An answer of the whole budget alone keeps the read beside it.
+        memo.insert("c", 10);
         assert!(matches!(memo.held(&"slow"), Some(Held::Pending(()))));
         assert_eq!(memo.len(), 2);
         assert!(
@@ -521,7 +743,8 @@ mod tests {
         assert_eq!(done(&mut memo, "slow"), Some(1));
 
         // Four entries at most: an answer goes before a read under way, even a newer answer.
-        let mut memo: Memo<&'static str, u32, ()> = Memo::weighed(4, 100, |value| *value as usize);
+        let mut memo: Memo<&'static str, u32, ()> =
+            Memo::weighed(4, 100, |value| *value as usize, release(cx));
         memo.start("first", ());
         memo.start("second", ());
         memo.insert("a", 1);
@@ -531,7 +754,7 @@ mod tests {
         assert!(memo.holds(&"first") && memo.holds(&"second"));
         assert!(!memo.holds(&"a"));
         // With only reads under way to let go, the oldest goes.
-        let mut memo: Memo<&'static str, u32, ()> = Memo::new(2);
+        let mut memo: Memo<&'static str, u32, ()> = Memo::new(2, release(cx));
         memo.start("first", ());
         memo.start("second", ());
         memo.start("third", ());
@@ -557,9 +780,9 @@ mod tests {
         }
     }
 
-    fn ask() -> (Rc<()>, Asked) {
-        let asker = Rc::new(());
-        let asked = Asked(Rc::downgrade(&asker));
+    fn ask() -> (Arc<()>, Asked) {
+        let asker = Arc::new(());
+        let asked = Asked(Arc::downgrade(&asker));
         (asker, asked)
     }
 
@@ -567,9 +790,9 @@ mod tests {
     /// it, so the next ask sends it again, and over the entry cap it goes before any answer,
     /// however old. Reads started and left one after another, as prefetching a neighbour and
     /// moving on, scrolling past rows or typing in a search do, never push out an answer.
-    #[test]
-    fn a_read_nobody_waits_for_goes_before_any_answer() {
-        let mut memo: Memo<&'static str, u32, Asked> = Memo::new(3);
+    #[gpui::test]
+    fn a_read_nobody_waits_for_goes_before_any_answer(cx: &mut TestAppContext) {
+        let mut memo: Memo<&'static str, u32, Asked> = Memo::new(3, release(cx));
         memo.insert("old", 1);
         let (waiting, asked) = ask();
         memo.start("waited", asked);
@@ -589,7 +812,7 @@ mod tests {
         assert_eq!(memo.len(), 2);
         assert!(memo.pending.is_empty());
 
-        let mut memo: Memo<&'static str, u32, Asked> = Memo::new(2);
+        let mut memo: Memo<&'static str, u32, Asked> = Memo::new(2, release(cx));
         memo.insert("answer", 1);
         for key in ["a", "b", "c", "d", "e"] {
             let (_asker, asked) = ask();
@@ -610,9 +833,9 @@ mod tests {
 
     /// An answer is kept for the read it answers only: a key read again, or forgotten, since
     /// keeps what came after.
-    #[test]
-    fn an_older_read_never_replaces_a_newer_one() {
-        let mut memo: Memo<&'static str, u32, u64> = Memo::new(4);
+    #[gpui::test]
+    fn an_older_read_never_replaces_a_newer_one(cx: &mut TestAppContext) {
+        let mut memo: Memo<&'static str, u32, u64> = Memo::new(4, release(cx));
         memo.start("list", 1);
         // Read again (a Refresh) before the first came back.
         memo.forget(&"list");

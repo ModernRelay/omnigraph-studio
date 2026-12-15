@@ -528,9 +528,9 @@ impl NodeIndexes {
     }
 
     /// Forgets every index, and every read still out, at once: their answers land nowhere.
-    /// What was held is handed back undropped, as a memo's drain hands back its entries
-    /// ([`crate::memo::Memo::drain`]): the indexes hold up to [`INDEX_BUDGET_BYTES`], which the
-    /// session frees on the background executor.
+    /// What was held is handed back undropped: the indexes hold up to [`INDEX_BUDGET_BYTES`],
+    /// which the session frees on the background executor, as a memo frees what it clears
+    /// ([`crate::memo::Memo::clear`]).
     #[must_use = "what the indexes held is let go of where dropping it costs no frame"]
     pub(crate) fn drain(&mut self) -> DrainedIndexes {
         self.generation += 1;
