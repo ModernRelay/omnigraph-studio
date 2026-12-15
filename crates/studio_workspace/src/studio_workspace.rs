@@ -955,9 +955,9 @@ impl Workspace {
             sidebar_open: self.left.open,
             inspector_open: self.right.open,
             activity_open: self.bottom.open,
-            left_panel: self.left.active_id().map(|id| id.to_string()),
-            right_panel: self.right.active_id().map(|id| id.to_string()),
-            bottom_panel: self.bottom.active_id().map(|id| id.to_string()),
+            left_panel: self.left.chosen_id().map(|id| id.to_string()),
+            right_panel: self.right.chosen_id().map(|id| id.to_string()),
+            bottom_panel: self.bottom.chosen_id().map(|id| id.to_string()),
             left_size: Some(self.left.size),
             right_size: Some(self.right.size),
             bottom_size: Some(self.bottom.size),
@@ -1034,16 +1034,14 @@ impl Workspace {
                 dock.resize(size, available);
             }
         }
+        // A panel the dock does not hold yet is held and shown once it is added: a window's
+        // graph is restored as the window is built, before the features add their panels.
         for (dock, id) in [
             (&mut self.left, &saved.left_panel),
             (&mut self.right, &saved.right_panel),
             (&mut self.bottom, &saved.bottom_panel),
         ] {
-            if let Some(id) = id {
-                let open = dock.open;
-                dock.activate(id);
-                dock.open = open;
-            }
+            dock.choose(id.as_deref());
         }
     }
 
@@ -2597,6 +2595,15 @@ impl Workspace {
             .and_then(|focus| focus(cx));
         if let Some(focus) = focus {
             window.focus(&focus, cx);
+        }
+    }
+
+    /// The panel the dock at `position` shows when it is open.
+    pub fn active_panel(&self, position: PanelPosition) -> Option<SharedString> {
+        match position {
+            PanelPosition::Left => self.left.active_id(),
+            PanelPosition::Right => self.right.active_id(),
+            PanelPosition::Bottom => self.bottom.active_id(),
         }
     }
 

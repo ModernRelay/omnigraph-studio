@@ -1868,6 +1868,66 @@ mod start_tests {
         );
     }
 
+    /// A window reopened with a graph whose saved state shows Branches in the sidebar shows
+    /// Branches: its graph is restored as GPUI builds the window, before the features add their
+    /// panels, so the choice waits for its panel. Nothing saves the panel that was first over it
+    /// meanwhile.
+    #[gpui::test]
+    fn a_reopened_window_keeps_its_saved_panel(cx: &mut TestAppContext) {
+        let address = Address::server("http://127.0.0.1:8788", "docks").unwrap();
+        let mut list = GraphList::new();
+        list.add(Entry::new(address.clone(), Origin::Manual));
+        studio_with_list(list, "version: 1\n", cx);
+        cx.update(|cx| {
+            type_table::init(cx);
+            query_editor::init(cx);
+            review::init(cx);
+        });
+        let file = studio_workspace::workspace_file(&studio_settings::data_dir(), &address.key());
+        let saved_panel = |file: &std::path::Path| -> Option<String> {
+            studio_settings::writes_done();
+            let text = std::fs::read_to_string(file).ok()?;
+            serde_json::from_str::<studio_workspace::SavedWorkspace>(&text)
+                .ok()?
+                .left_panel
+        };
+        let saved = studio_workspace::SavedWorkspace {
+            sidebar_open: true,
+            left_panel: Some("branches".into()),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+        let window: SavedWindow = serde_json::from_value(serde_json::json!({
+            "graphs": [{"address": address, "branch": "main"}],
+            "shown": 0,
+        }))
+        .unwrap();
+        cx.update(|cx| {
+            begin_opening(cx);
+            reopen_saved(vec![window], cx)
+        });
+        cx.run_until_parked();
+        // Past the delay a change is saved after.
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let (workspace, _) = cx.read(studio_workspace::workspaces).remove(0);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace
+                    .active_panel(studio_workspace::PanelPosition::Left)
+                    .as_deref(),
+                Some("branches")
+            );
+        });
+        assert_eq!(saved_panel(&file).as_deref(), Some("branches"));
+        // The person's own choice is saved.
+        workspace.update(cx, |workspace, cx| workspace.activate_panel("types", cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(saved_panel(&file).as_deref(), Some("types"));
+    }
+
     /// A start's windows show their graphs from the turn they exist: each is given its graphs
     /// as it is built, so none shows "No graph open" first (spec 053, Correction 14).
     #[gpui::test]
