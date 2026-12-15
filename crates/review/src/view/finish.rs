@@ -3,11 +3,12 @@
 //! branch, the merge of the rest, or the branch's deletion, each step's outcome in order, never
 //! sent again by itself.
 //!
-//! A summary is a plan of one review: it holds the fold it was made from and the head it binds
-//! to, so it cannot run against a head it was not made from. A review read again closes a
-//! summary not yet confirmed; one running moves its head only by its own writes' receipts.
+//! A summary is a plan of one review: it holds which footer plan it was made from and the head
+//! it binds to, so it cannot run against a head it was not made from, nor be shown once the plan
+//! it said has moved. A review read again, a decision or a new dry run closes a summary not yet
+//! confirmed; one running moves its head only by its own writes' receipts.
 
-use gpui::MouseDownEvent;
+use gpui::{KeyContext, MouseDownEvent};
 use graph_store::{UndoPart, UndoWrite, undo_queries};
 
 use super::*;
@@ -104,8 +105,9 @@ pub(crate) enum StepState {
 /// The summary of what the footer's action does: being made, open, running, or done.
 pub(crate) struct Finishing {
     pub plan: Plan,
-    /// The fold the plan was made from.
-    folded: Arc<FoldedChanges>,
+    /// The footer plan it was made from ([`ReviewView::plan_basis`]): the digest and the dry run
+    /// as they were. Not yet confirmed, it is shown only while that is the current plan.
+    basis: u64,
     /// The branch head the plan's writes bind to: the head the review was read at, then each
     /// of the plan's own writes' commits, and nothing else.
     pub head: String,
@@ -186,6 +188,15 @@ impl ReviewView {
         if self.finishing.as_ref().is_some_and(|f| !f.started) {
             self.finishing = None;
         }
+    }
+
+    /// What the footer's plan is made from moved: the digest was worked out again (a decision,
+    /// the conflicts shown, the changes read again) or the dry run was asked or answered (the
+    /// target moved). The plan is a new one, and a summary of the old one not yet confirmed
+    /// closes, so the footer shows the new plan. A confirmed one runs the plan it said.
+    pub(super) fn plan_moved(&mut self) {
+        self.plan_basis += 1;
+        self.close_finish_unstarted();
     }
 
     /// Why the footer's action may not open its summary now (constitution VI); `None` when it
@@ -298,7 +309,7 @@ impl ReviewView {
         let building = !parts.is_empty();
         let mut finishing = Finishing {
             plan,
-            folded: data.folded.clone(),
+            basis: self.plan_basis,
             head,
             unseen,
             steps,
@@ -444,18 +455,7 @@ impl ReviewView {
         let why = self
             .decides_not()
             .or_else(|| finishing.blocked.clone())
-            .or_else(|| finishing.building.then(|| MAKING_THE_UNDO.to_owned()))
-            .or_else(|| {
-                let same = self
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| Arc::ptr_eq(&data.folded, &finishing.folded));
-                (!same).then(|| {
-                    "The review was read again after this summary was made: close it and \
-                     finish again"
-                        .to_owned()
-                })
-            });
+            .or_else(|| finishing.building.then(|| MAKING_THE_UNDO.to_owned()));
         match why {
             Some(why) => Confirm::Refused(why),
             None => Confirm::Offered,
@@ -467,8 +467,16 @@ impl ReviewView {
     /// and the summary's keys are registered from it, and a confirm runs only as it says, so
     /// what the person sees and what a key or a click does are one answer. It holds one action
     /// at most: the page offers one merge (or delete) at a time.
+    ///
+    /// A summary not yet confirmed is the plan of the footer it was made from, and is the bar
+    /// only while that is the current plan ([`Self::plan_moved`]): a stale plan, such as Delete
+    /// after the target resolved the conflicts that made it, is never shown nor confirmed.
     pub(super) fn finish_bar(&self, cx: &App) -> Option<FinishBar> {
-        if let Some(finishing) = &self.finishing {
+        if let Some(finishing) = self
+            .finishing
+            .as_ref()
+            .filter(|finishing| finishing.started || finishing.basis == self.plan_basis)
+        {
             return Some(FinishBar::Summary(self.confirm(finishing)));
         }
         let data = self.data.as_ref()?;
@@ -811,16 +819,22 @@ impl ReviewView {
     /// checkbox where the summary's Cancel was. No control of the bar takes a later press of a
     /// multiple click begun before the swap ([`BarGuard`]), so a double click acts once, on
     /// what the person saw.
+    ///
+    /// Within one bar nothing moves: each button lays out its key whether or not the key is
+    /// taken (`ds::Button::key_visible`), and the keys are those of `keys`, the key context
+    /// this frame sets, so a bar's first frame shows the keys its next does.
     pub(super) fn render_finish_bar(
         &mut self,
         bar: Option<FinishBar>,
+        keys: &KeyContext,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         self.bar_guard.draw(&bar);
         let content = match bar? {
             FinishBar::Undecided(why) => Self::render_undecided(why, cx),
-            FinishBar::Footer { blocked } => self.render_footer(blocked, cx)?,
-            FinishBar::Summary(confirm) => self.render_finishing(confirm, cx)?,
+            FinishBar::Footer { blocked } => self.render_footer(blocked, keys, window, cx)?,
+            FinishBar::Summary(confirm) => self.render_finishing(confirm, keys, window, cx)?,
         };
         Some(
             v_flex()
@@ -837,9 +851,14 @@ impl ReviewView {
 
     /// The summary, in the footer's place: what each step does, in order, and how it went; its
     /// confirm as `confirm` says.
-    fn render_finishing(&self, confirm: Confirm, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_finishing(
+        &self,
+        confirm: Confirm,
+        keys: &KeyContext,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let finishing = self.finishing.as_ref()?;
-        let focus = self.focus_handle.clone();
         let title = match finishing.plan {
             Plan::Delete(_) => "Delete the branch".to_owned(),
             Plan::Merge(_) => format!("Merge into {}", self.target),
@@ -930,9 +949,15 @@ impl ReviewView {
             )
             .style(ButtonStyle::Filled)
             .disabled(refused.is_some())
-            .when(refused.is_none(), |button| {
-                button.key_binding(KeyBinding::for_action_in(&ConfirmFinish, &focus, cx))
-            })
+            // ↵ is laid out while it waits, and shows once it is taken: the confirm is one
+            // width, so Cancel beside it never moves under the pointer.
+            .key_binding(studio_ui::ds::key_in_context(
+                &ConfirmFinish,
+                keys,
+                window,
+                cx,
+            ))
+            .key_visible(refused.is_none())
             .when_some(refused.clone(), |button, why| {
                 button.tip(studio_ui::ds::tooltip(why))
             })
@@ -946,9 +971,30 @@ impl ReviewView {
         let close = (!running).then(|| {
             studio_ui::ds::button("finish-cancel", if over { "Close" } else { "Cancel" })
                 .style(ButtonStyle::Outlined)
-                .key_binding(KeyBinding::for_action_in(&CancelFinish, &focus, cx))
+                .key_binding(studio_ui::ds::key_in_context(
+                    &CancelFinish,
+                    keys,
+                    window,
+                    cx,
+                ))
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_finish(cx)))
         });
+        let controls = h_flex()
+            .gap(px(space::CONTROLS))
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .children(refused.map(studio_ui::ds::text::muted)),
+            )
+            .children(close)
+            .children(primary);
+        #[cfg(test)]
+        let controls = {
+            let drawn = self.drawn_controls.clone();
+            controls.on_children_prepainted(move |bounds, _, _| *drawn.borrow_mut() = bounds)
+        };
         Some(
             v_flex()
                 .flex_none()
@@ -965,19 +1011,7 @@ impl ReviewView {
                 .children(finishing.blocked.clone().map(|blocked| {
                     studio_ui::ds::callout(Severity::Error, blocked).into_any_element()
                 }))
-                .child(
-                    h_flex()
-                        .gap(px(space::CONTROLS))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .children(refused.map(studio_ui::ds::text::muted)),
-                        )
-                        .children(close)
-                        .children(primary),
-                )
+                .child(controls)
                 .into_any_element(),
         )
     }
@@ -1026,9 +1060,14 @@ impl ReviewView {
 
     /// Under the changes: how much was looked at, whether the merge deletes the branch, and the
     /// one action, its label saying what it does, enabled unless `blocked` says why not.
-    fn render_footer(&self, blocked: Option<String>, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_footer(
+        &self,
+        blocked: Option<String>,
+        keys: &KeyContext,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let data = self.data.as_ref()?;
-        let focus = self.focus_handle.clone();
         let row = Self::footer_row(cx);
         let plan = self.plan()?;
         let (looked, rejected) = (self.digest.looked, self.digest.rejected);
@@ -1057,7 +1096,7 @@ impl ReviewView {
         let next = (looked < total).then(|| {
             studio_ui::ds::button("next-unseen", "Next unseen")
                 .style(ButtonStyle::Subtle)
-                .key_binding(KeyBinding::for_action_in(&NextOpen, &focus, cx))
+                .key_binding(studio_ui::ds::key_in_context(&NextOpen, keys, window, cx))
                 .on_click(cx.listener(|this, _, window, cx| this.next_open(window, cx)))
         });
         // What the dry run read with the review says a merge would do now.
@@ -1095,9 +1134,9 @@ impl ReviewView {
         let action = studio_ui::ds::button("finish", plan.label(&self.target))
             .aria_description(plan.description(&self.target))
             .style(ButtonStyle::Filled)
-            .when(blocked.is_none(), |button| {
-                button.key_binding(KeyBinding::for_action_in(&Finish, &focus, cx))
-            })
+            // As the confirm's: laid out while blocked, so the checkbox beside it stays put.
+            .key_binding(studio_ui::ds::key_in_context(&Finish, keys, window, cx))
+            .key_visible(blocked.is_none())
             .disabled(blocked.is_some())
             .tip_fn({
                 let title =

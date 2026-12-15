@@ -351,6 +351,7 @@ pub struct Button {
     start_icon: Option<Icon>,
     end_icon: Option<Icon>,
     key_binding: Option<KeyBinding>,
+    key_visible: bool,
     value: Option<SharedString>,
     label_hidden: bool,
 }
@@ -367,6 +368,7 @@ impl Button {
             start_icon: None,
             end_icon: None,
             key_binding: None,
+            key_visible: true,
             value: None,
             label_hidden: false,
         }
@@ -408,6 +410,18 @@ impl Button {
     /// The keys that do what the button does, after its label.
     pub fn key_binding(mut self, key_binding: impl Into<Option<KeyBinding>>) -> Self {
         self.key_binding = key_binding.into();
+        self
+    }
+
+    /// Whether the key binding shows. Hidden, it keeps its place, so the button is one width
+    /// whether or not its key does anything now: a button whose key came and went (a confirm
+    /// disabled while it waits, then enabled) grew and pushed what was beside it under the
+    /// pointer (constitution V). Pass the key in every state and say here whether it is taken.
+    /// A hidden key keeps the room it would take shown, so pass one already resolved
+    /// (`ds::key_in_context`): an action's key bound to nothing shows as nothing, but hidden it
+    /// keeps the gap before it.
+    pub fn key_visible(mut self, visible: bool) -> Self {
+        self.key_visible = visible;
         self
     }
 
@@ -579,11 +593,24 @@ impl RenderOnce for Button {
                             }))
                             // One size for every button's keys, a step under its label,
                             // muted; Zed's own default is its larger body size.
+                            // Laid out whether or not it shows (`key_visible`).
                             .children(self.key_binding.map(|key| {
                                 let key = key.size(rems_from_px(ds::text::KEY_HINT));
-                                match key_ink {
+                                let key = match key_ink {
                                     Some(ink) => key.color(ink),
                                     None => key,
+                                };
+                                // Shown, the key as Zed draws it: one bound to nothing is
+                                // `display: none` and takes no gap. Hidden, it sits in an
+                                // invisible slot of its own width.
+                                if self.key_visible {
+                                    key.into_any_element()
+                                } else {
+                                    h_flex()
+                                        .flex_none()
+                                        .invisible()
+                                        .child(key)
+                                        .into_any_element()
                                 }
                             })),
                     )
@@ -1284,6 +1311,57 @@ mod tests {
             Variant::from(ButtonStyle::Tinted(TintColor::Error)),
             Variant::Destructive
         );
+    }
+
+    /// A button is one width whether its key shows or not (`key_visible`): hidden, the key
+    /// keeps its place, so a button whose key comes and goes moves nothing beside it (spec 054,
+    /// the review's confirm). The widths come from the row's own layout, so this holds in every
+    /// build profile.
+    #[gpui::test]
+    fn a_hidden_key_keeps_its_place(cx: &mut TestAppContext) {
+        struct Keyed(std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>);
+        impl gpui::Render for Keyed {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                use std::rc::Rc;
+                use ui::prelude::*;
+                let key = || {
+                    ui::KeyBinding::from_keystrokes(
+                        Rc::from(vec![gpui::KeybindingKeystroke::from_keystroke(
+                            gpui::Keystroke::parse("enter").unwrap(),
+                        )]),
+                        false,
+                    )
+                };
+                let drawn = self.0.clone();
+                h_flex()
+                    .items_start()
+                    .on_children_prepainted(move |bounds, _, _| *drawn.borrow_mut() = bounds)
+                    .child(ds::button("shown", "Merge").key_binding(key()))
+                    .child(
+                        ds::button("hidden", "Merge")
+                            .key_binding(key())
+                            .key_visible(false)
+                            .disabled(true),
+                    )
+                    .child(ds::button("none", "Merge"))
+            }
+        }
+        cx.update(studio_theme::init_test);
+        let drawn = std::rc::Rc::<std::cell::RefCell<Vec<_>>>::default();
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| Keyed(drawn.clone()));
+        cx.run_until_parked();
+        let widths: Vec<f32> = drawn
+            .borrow()
+            .iter()
+            .map(|b| f32::from(b.size.width))
+            .collect();
+        assert_eq!(widths.len(), 3);
+        assert_eq!(widths[0], widths[1], "hidden, the key keeps its place");
+        assert!(widths[1] > widths[2], "a key takes room: {widths:?}");
     }
 
     /// Rows a list highlights, and a property row led by a mark (spec 054's outline and record).

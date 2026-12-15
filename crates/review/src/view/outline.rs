@@ -484,28 +484,31 @@ impl ReviewView {
             .count()
     }
 
-    /// Works the draft out again ([`Digest`]), for the frames that follow.
+    /// Works the draft out again ([`Digest`]), for the frames that follow. The footer's plan is
+    /// the digest's, so a summary not yet confirmed closes with it ([`Self::plan_moved`]).
     pub(super) fn refresh_digest(&mut self) {
         #[cfg(test)]
         {
             self.digests_made += 1;
         }
-        let Some(data) = &self.data else {
-            self.digest = Digest::default();
-            return;
+        self.digest = match &self.data {
+            None => Digest::default(),
+            Some(data) => {
+                let leaves = &data.leaves;
+                let (fates, looked, rejected) = self.draft.tally(leaves, &self.conflicted);
+                let branch = Draft::mark(&fates, &leaves.all());
+                let plan = Some(crate::decisions::Finish::of(leaves, &fates));
+                Digest {
+                    fates,
+                    plan,
+                    looked,
+                    rejected,
+                    branch,
+                    types: Default::default(),
+                }
+            }
         };
-        let leaves = &data.leaves;
-        let (fates, looked, rejected) = self.draft.tally(leaves, &self.conflicted);
-        let branch = Draft::mark(&fates, &leaves.all());
-        let plan = Some(crate::decisions::Finish::of(leaves, &fates));
-        self.digest = Digest {
-            fates,
-            plan,
-            looked,
-            rejected,
-            branch,
-            types: Default::default(),
-        };
+        self.plan_moved();
     }
 
     /// Marks `leaves` looked at, or not, and the digest with them: nothing is written and
