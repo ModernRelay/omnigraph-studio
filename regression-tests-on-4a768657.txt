@@ -1,0 +1,170 @@
+===== 01-env-inherited.txt
+thread 'process::evidence1::a_child_inherits_studios_token' (11592) panicked at crates/agent_provider/src/process.rs:258:9:
+{"dir":"out","line":"{\"type\":\"x\",\"token\":\"sentinel-studio\"}","ms":0,"seq":1}
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.55s
+
+===== 03-approval-hides-old.txt
+thread 'process::evidence3::an_approval_hides_what_it_authorizes' (25150) panicked at crates/agent_provider/src/process.rs:441:9:
+assertion `left == right` failed: the command approved showed as Some("echo hi")
+  left: Some("echo hi")
+--
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 59 filtered out; finished in 0.30s
+
+===== 04-session-grant-old.txt
+thread 'process::evidence4::a_session_grant_allows_every_later_use_of_the_tool' (21253) panicked at crates/agent_provider/src/process.rs:438:9:
+`rm -rf ~` was allowed without asking: Some("{\"response\":{\"request_id\":\"r2\",\"response\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"rm -rf ~\"}},\"subtype\":\"success\"},\"type\":\"control_response\"}")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+--
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 58 filtered out; finished in 0.20s
+
+===== 05-tree-outlives.txt
+drop took 565.654µs on the caller's thread
+thread 'process::evidence5::dropping_a_session_leaves_what_its_program_started' (7676) panicked at crates/agent_provider/src/process.rs:302:9:
+process 7685, started by the agent's program, outlived its session
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 1.34s
+error: test failed, to rerun pass `-p agent_provider --lib`
+
+===== 06-07-11-12-adapters-old.txt
+process::evidence_turns::finding_7_codex_stop_before_the_turn_is_named_is_lost --- FAILED
+thread 'process::evidence_turns::finding_6_claude_is_given_a_second_message_while_it_runs' (41047) panicked at crates/agent_provider/src/process.rs:449:9:
+while turn one ran, Claude was given: {"message":{"content":[{"text":"Two","type":"text"}],"role":"user"},"type":"user"}
+thread 'process::evidence_turns::finding_11_codex_loses_a_message_given_only_whole' (41045) panicked at crates/agent_provider/src/process.rs:471:9:
+assertion `left == right` failed: the reply given whole was lost
+thread 'process::evidence_turns::finding_12_codex_asks_only_the_first_question' (41046) panicked at crates/agent_provider/src/process.rs:484:9:
+the second question was never asked; Codex got {"id":7,"result":{"answers":{"q1":{"answers":["x"]}}}}
+---- process::evidence_turns::finding_7_codex_stop_before_the_turn_is_named_is_lost stdout ----
+thread 'process::evidence_turns::finding_7_codex_stop_before_the_turn_is_named_is_lost' (41048) panicked at crates/agent_provider/src/process.rs:460:9:
+Stop was never asked of Codex; it wrote None
+    process::evidence_turns::finding_7_codex_stop_before_the_turn_is_named_is_lost
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.51s
+
+===== 09-output-unbounded.txt
+thread 'conversation::evidence9::an_output_without_line_ends_grows_without_bound' (18230) panicked at crates/agent_chat/src/conversation.rs:1134:9:
+one tool's output holds 10000000 bytes
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+--
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.32s
+
+
+===== 10-17-recorder-old.txt
+running 5 tests
+
+thread 'evidence::a_folder_others_may_open_is_refused' (15874) panicked at src/lib.rs:37:9:
+a 0755 folder was recorded into
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+evidence::a_folder_others_may_open_is_refused --- FAILED
+file mode 644, folder mode 755
+
+thread 'evidence::a_recording_is_open_to_its_owner_alone' (15875) panicked at src/lib.rs:26:9:
+assertion `left == right` failed: the file
+  left: 420
+ right: 384
+evidence::a_recording_is_open_to_its_owner_alone --- FAILED
+
+thread 'evidence::line_numbers_follow_the_files_order_under_two_writers' (15876) panicked at src/lib.rs:67:9:
+assertion `left == right` failed: line numbers out of the file's order
+  left: 1374
+ right: 0
+evidence::line_numbers_follow_the_files_order_under_two_writers --- FAILED
+..
+failures:
+
+failures:
+    evidence::a_folder_others_may_open_is_refused
+    evidence::a_recording_is_open_to_its_owner_alone
+    evidence::line_numbers_follow_the_files_order_under_two_writers
+
+test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+error: test failed, to rerun pass `--lib`
+
+===== 13-after.txt
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.00s
+
+===== 13-declined-edit.txt
+---- activity::evidence13::a_declined_edit_is_not_titled_as_done stdout ----
+
+thread 'activity::evidence13::a_declined_edit_is_not_titled_as_done' (4436) panicked at crates/agent_chat/src/activity.rs:284:9:
+assertion `left != right` failed: a declined edit is titled as done
+  left: "Edited cards.rs"
+ right: "Edited cards.rs"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    activity::evidence13::a_declined_edit_is_not_titled_as_done
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p agent_chat --lib`
+
+===== 14-history-old.txt
+sessions::evidence14::a_file_of_another_version_is_left_as_it_is --- FAILED
+thread 'sessions::evidence14::a_damaged_file_is_set_aside_not_written_over' (23581) panicked at crates/agent_chat/src/sessions.rs:715:9:
+the unreadable file was written over and kept nowhere
+---- sessions::evidence14::a_file_of_another_version_is_left_as_it_is stdout ----
+thread 'sessions::evidence14::a_file_of_another_version_is_left_as_it_is' (23582) panicked at crates/agent_chat/src/sessions.rs:728:9:
+assertion `left == right` failed: a later release's file was written over
+  left: "{\n  \"version\": 1,\n  \"sessions\": []\n}"
+ right: "{\"version\": 2, \"sessions\": [], \"threads\": [\"kept\"]}"
+thread 'tests::evidence14_quitting_keeps_each_session_as_it_stands' (23583) panicked at crates/agent_chat/src/tests.rs:628:5:
+the last message was not kept at quit: Some(Reply { text: "Pages now carry a **cursor**: the last row's sort key and id. The next page asks for rows after it, so an insert ahead of the page no longer repeats a row.\n\n- `Page::after(cursor)` replaces `offset`\n- 9 paging tests pass" })
+    sessions::evidence14::a_file_of_another_version_is_left_as_it_is
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.08s
+
+===== 15-markdown-every-reply.txt
+thread 'tests::streaming_into_the_last_reply_makes_its_markdown_alone' (26295) panicked at crates/agent_chat/src/tests.rs:696:5:
+only the last reply's source is made: [2, 5, 8, 11, 14, 17, 20, 23, 26, 2, 5, 8, 11, 14, 17, 20, 23, 26, 2, 5, 8, 11, 14, 17, 20, 23, 26]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+--
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.05s
+
+error: test failed, to rerun pass `-p agent_chat --lib`
+
+===== 15-typing-draws-transcript.txt
+thread 'tests::the_composer_and_the_transcript_draw_apart' (31829) panicked at crates/agent_chat/src/tests.rs:967:5:
+assertion `left == right` failed: typing leaves the transcript as it was
+  left: 30
+ right: 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+--
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.24s
+
+error: test failed, to rerun pass `-p agent_chat --lib`
+
+===== 16-attention-all-sessions.txt
+thread 'tests::every_running_session_asks_for_attention_not_only_the_docks' (20696) panicked at crates/agent_chat/src/tests.rs:671:5:
+A works
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+--
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.08s
+
+error: test failed, to rerun pass `-p agent_chat --lib`
+
+===== 16-bottom-dock-buttons.txt
+thread 'tests::every_dock_offers_a_panel_that_needs_no_graph_by_one_rule' (9060) panicked at crates/studio_workspace/src/studio_workspace.rs:8867:13:
+assertion `left == right` failed: the same rule in the Bottom dock
+  left: (false, false)
+ right: (true, false)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+--
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 108 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `-p studio_workspace --lib`
+
+===== 17-replay-forgives-old.txt
+thread 'replay::evidence17::a_replay_fails_on_a_line_it_does_not_expect' (13976) panicked at src/replay.rs:448:9:
+Studio wrote n=9 where the recording expects n=1, and the replay answered as recorded: Ok("{\"answer\":1}")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s
+
+===== 18-model-name.txt
+test render::tests::any_model_name_is_shown_without_panicking ... FAILED
+test render::tests::any_model_name_is_shown_without_panicking ... FAILED
+thread 'render::tests::any_model_name_is_shown_without_panicking' (3899) panicked at crates/agent_chat/src/render.rs:70:30:
+thread 'render::tests::any_model_name_is_shown_without_panicking' (3898) panicked at crates/agent_chat/src/render.rs:70:30:
+
