@@ -28,6 +28,7 @@ use graph_store::{
 };
 use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
 use studio_ui::ds::{self, Tipped as _, space};
+use studio_workspace::graph_windows::GraphWindow;
 use studio_workspace::open_failure::{self, Offer, OpenFailure, Place};
 use ui::prelude::*;
 
@@ -442,21 +443,6 @@ impl GraphsState {
         self.token.focus_handle(cx).is_focused(window)
             || self.label.focus_handle(cx).is_focused(window)
     }
-}
-
-/// Whether a window has the graph at `address` open: it keeps its address, and its place in the
-/// list, until it is closed (spec 053, Correction 16). Read from the workspaces themselves, so the
-/// window handling the event counts too.
-pub fn open_in_a_window(address: &Address, cx: &App) -> bool {
-    studio_workspace::workspaces(cx)
-        .into_iter()
-        .any(|(workspace, _)| {
-            workspace
-                .read(cx)
-                .open_graphs()
-                .iter()
-                .any(|(session, _)| session.read(cx).address == *address)
-        })
 }
 
 /// Whether `plane` holds a sign-in, or has one: what lists its clusters, as a graph's page
@@ -1650,15 +1636,17 @@ impl CommandPalette {
                 here,
                 ..
             } => {
-                // A graph open in a window keeps its address and its place in the list until it
-                // is closed (spec 053, Correction 16).
-                let open = open_in_a_window(address, cx);
-                if open && need.is_none() {
-                    status = Some(if *here {
-                        "Open in this window".into()
-                    } else {
-                        "Open in another window".into()
-                    });
+                // A graph open in a window, or in one being opened, keeps its address and its
+                // place in the list until it is closed (spec 053, Correction 16).
+                let held = studio_workspace::graph_windows::window_saving(address, cx);
+                let open = held.is_held();
+                if need.is_none() {
+                    status = match held {
+                        GraphWindow::Open(..) if *here => Some("Open in this window".into()),
+                        GraphWindow::Open(..) => Some("Open in another window".into()),
+                        GraphWindow::Opening => Some("Opening in a new window".into()),
+                        GraphWindow::Free => None,
+                    };
                 }
                 // Why a button that changes its address or list is off, on the button.
                 let held =
