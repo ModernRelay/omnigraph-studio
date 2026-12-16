@@ -218,11 +218,10 @@ impl AgentChatPanel {
     /// end over it.
     pub(crate) fn render_transcript(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now = studio_motion::now(cx);
-        let animate = studio_motion::enabled(cx);
         let (moving, empty) = {
             let conversation = self.conversation(cx);
             (conversation.moving(now), conversation.entries.is_empty())
@@ -230,10 +229,13 @@ impl AgentChatPanel {
         for index in &moving {
             self.list.remeasure_items(*index..*index + 1);
         }
-        // An animation frame draws the part it is asked from, this one.
-        studio_motion::keep_animating(
-            animate && (!moving.is_empty() || self.tiles_moving(now)),
-            window,
+        // The tiles start to move as their rows are built, which the list does as it lays
+        // itself out, after this.
+        let rows_moving = !moving.is_empty();
+        let frames = self.frames_while(
+            move |view, now| rows_moving || view.tiles_moving(now),
+            now,
+            cx,
         );
         self.ensure_pulse(cx);
 
@@ -265,7 +267,40 @@ impl AgentChatPanel {
             )
             .child(ds::bottom_fade(cx))
             .when(show_jump, |area| area.child(self.render_jump(cx)))
+            .child(frames)
             .into_any_element()
+    }
+
+    /// Asks for the next frame of the part being drawn while `moving` says that something in
+    /// it moves, looked at once the part's content has been built and laid out: a card, a
+    /// tile or the send button starts its motion as it is drawn (a row as the list lays it
+    /// out), so a look taken before then misses the motion just started, and its first frame,
+    /// cached, stays (fourth review of #235, finding 1). It goes last among the part's
+    /// children, whose prepaint comes after every other's. An animation frame draws the part
+    /// it is asked from.
+    fn frames_while(
+        &self,
+        moving: impl Fn(&Self, Instant) -> bool + 'static,
+        now: Instant,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity().downgrade();
+        let animate = studio_motion::enabled(cx);
+        canvas(
+            move |_, window, cx| {
+                if animate
+                    && view
+                        .upgrade()
+                        .is_some_and(|view| moving(view.read(cx), now))
+                {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
     }
 
     /// The part under the transcript: the approval in front, the composer or the question
@@ -278,7 +313,6 @@ impl AgentChatPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now = studio_motion::now(cx);
-        let animate = studio_motion::enabled(cx);
         let (asked, waiting) = {
             let conversation = self.conversation(cx);
             (
@@ -289,12 +323,13 @@ impl AgentChatPanel {
                 !conversation.approvals.is_empty(),
             )
         };
-        studio_motion::keep_animating(
-            animate
-                && (self.shelf_moving(waiting, now)
-                    || self.send_moving(now)
-                    || self.card_moving(now)),
-            window,
+        // The card, the approval and the send button start to move as they are drawn, below.
+        let frames = self.frames_while(
+            move |view, now| {
+                view.shelf_moving(waiting, now) || view.send_moving(now) || view.card_moving(now)
+            },
+            now,
+            cx,
         );
         // A question takes the focus when it is asked, and only from the view the person is
         // in: a session shown twice asks once, and a draw never takes the focus back from where
@@ -329,6 +364,7 @@ impl AgentChatPanel {
                     .size_full(),
                 ),
             )
+            .child(frames)
             .into_any_element()
     }
 
