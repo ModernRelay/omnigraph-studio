@@ -34,6 +34,12 @@ pub const EXIT_WINDOW: i32 = 3;
 /// Studio is not running, or its control socket cannot be reached.
 pub const EXIT_UNREACHABLE: i32 = 4;
 
+/// The variable that names the window `view` and `do` act in when no `--window` is given: Studio
+/// sets it for the agent its agent panel runs, to the panel's window (spec 056, "The agent knows
+/// it's in Studio"). An explicit `--window` wins; a window it names that Studio does not have is
+/// `window_not_found`, never the window in front.
+pub const WINDOW_VAR: &str = "OMNIGRAPH_STUDIO_WINDOW";
+
 const SUBCOMMANDS: [&str; 8] = [
     "actions", "describe", "view", "do", "events", "skill", "help", "--help",
 ];
@@ -54,6 +60,10 @@ Commands that need no running Studio:
   actions [--json]                 The actions offered to agents
   describe <name> [--json]         One action: what it does, its arguments
   skill show                       The guide for agents
+
+--window takes a window's id or the graph key it shows. Without it, `view` and
+`do` act in the window $OMNIGRAPH_STUDIO_WINDOW names when it is set (Studio's
+agent panel sets it for its agent), else in the window in front.
 
 Studio's palette command \"Studio: install command\" puts omnigraph-studio on PATH.
 
@@ -104,8 +114,11 @@ pub fn run(args: &[String], launches_app: impl Fn(&str) -> bool) -> Option<i32> 
         )),
         Launch::Client => {
             let place = Place::of(&studio_settings::data_dir());
+            let window = std::env::var(WINDOW_VAR)
+                .ok()
+                .filter(|window| !window.is_empty());
             let mut out = std::io::stdout().lock();
-            Some(command(args, &place, &mut out, &mut err))
+            Some(command(args, &place, window.as_deref(), &mut out, &mut err))
         }
     }
 }
@@ -116,9 +129,16 @@ pub fn run(args: &[String], launches_app: impl Fn(&str) -> bool) -> Option<i32> 
 /// it for ever.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() + 5);
 
-/// One subcommand, writing to `out` and `err`; its exit code.
-pub fn command(args: &[String], place: &Place, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    command_within(args, place, ANSWER_WAIT, out, err)
+/// One subcommand, writing to `out` and `err`; its exit code. `window` is the window `view` and
+/// `do` act in when the command line names none ([`WINDOW_VAR`]).
+pub fn command(
+    args: &[String],
+    place: &Place,
+    window: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    command_within(args, place, window, ANSWER_WAIT, out, err)
 }
 
 /// [`command`], waiting at most `wait` for each answer, but for the events after a stream's
@@ -126,14 +146,20 @@ pub fn command(args: &[String], place: &Place, out: &mut dyn Write, err: &mut dy
 pub fn command_within(
     args: &[String],
     place: &Place,
+    window: Option<&str>,
     wait: Duration,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let parsed = match Parsed::from(args) {
+    let mut parsed = match Parsed::from(args) {
         Ok(parsed) => parsed,
         Err(message) => return usage(err, &message),
     };
+    // The window named on the command line wins; else the one the caller was given. Only the
+    // commands that take a window use it, so it never makes another command a usage error.
+    if parsed.window.is_none() && matches!(parsed.command.as_str(), "view" | "do") {
+        parsed.window = window.map(str::to_owned);
+    }
     let result = match parsed.command.as_str() {
         "help" | "--help" => write!(out, "{USAGE}").map(|()| EXIT_DONE),
         "actions" => actions(&parsed, out, err),
@@ -855,7 +881,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let place = Place::of(dir.path());
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = command(&line(args), &place, &mut out, &mut err);
+        let code = command(&line(args), &place, None, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -995,7 +1021,7 @@ mod tests {
         });
         let run = |args: &[&str]| {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = command(&line(args), &place, &mut out, &mut err);
+            let code = command(&line(args), &place, None, &mut out, &mut err);
             (
                 code,
                 String::from_utf8(out).unwrap(),
@@ -1034,6 +1060,87 @@ mod tests {
         assert!(out.contains("\"refused\""));
     }
 
+    /// The window the caller was given ([`WINDOW_VAR`], which Studio's agent panel sets for its
+    /// agent) is the one `view` and `do` name when the command line names none; `--window` wins
+    /// over it; one Studio does not have is `window_not_found` (exit 3), never the window in
+    /// front, which only a call naming no window at all gets. Commands that take no window are
+    /// not refused for it.
+    #[cfg(unix)]
+    #[test]
+    fn the_window_the_caller_was_given_is_the_default() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::transport::{Limits, Watch, serve};
+
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place::of(dir.path());
+        let listener = endpoint::listen(&place).unwrap();
+        let (sender, calls) = smol::channel::bounded(8);
+        serve(
+            Arc::new(listener),
+            Limits::default(),
+            sender,
+            Arc::new(Watch::new(true)),
+            |_| json!({"registry": crate::registry_revision()}),
+        );
+        // What each call named, as Studio received it: `null` for none.
+        let named = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let naming = named.clone();
+        std::thread::spawn(move || {
+            while let Ok(pending) = calls.recv_blocking() {
+                let window = pending.call.params["window"].clone();
+                naming.lock().unwrap().push(window.clone());
+                let answer = match window.as_str() {
+                    // Studio's own rule (`resolve`): an id it does not have is not found.
+                    Some("window:9") => Err(CallError::new(
+                        Code::WindowNotFound,
+                        "Studio has no window window:9.",
+                    )),
+                    Some(id) => Ok(json!({"window": id, "revision": 7, "changed": {}})),
+                    None => Ok(json!({"window": "window:1", "revision": 7, "changed": {}})),
+                };
+                pending.answer(answer);
+            }
+        });
+        let run = |args: &[&str], given: Option<&str>| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command(&line(args), &place, given, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let last = || named.lock().unwrap().last().cloned().unwrap();
+        let close = ["do", "studio::CloseTab", "tab=tab:3"];
+
+        let (code, out) = run(&close, Some("window:4"));
+        assert_eq!(code, EXIT_DONE);
+        assert_eq!(
+            last(),
+            json!("window:4"),
+            "the given window, with no --window"
+        );
+        assert!(out.contains("in window:4"), "{out}");
+        assert_eq!(run(&["view", "--json"], Some("window:4")).0, EXIT_DONE);
+        assert_eq!(last(), json!("window:4"));
+
+        let mut explicit = close.to_vec();
+        explicit.extend(["--window", "window:2"]);
+        assert_eq!(run(&explicit, Some("window:4")).0, EXIT_DONE);
+        assert_eq!(last(), json!("window:2"), "--window wins");
+
+        assert_eq!(run(&close, Some("window:9")).0, EXIT_WINDOW);
+        assert_eq!(last(), json!("window:9"), "never the window in front");
+
+        assert_eq!(run(&close, None).0, EXIT_DONE);
+        assert_eq!(last(), Value::Null, "Studio picks only when none is named");
+
+        let calls = named.lock().unwrap().len();
+        assert_eq!(run(&["actions"], Some("window:4")).0, EXIT_DONE);
+        assert_eq!(
+            named.lock().unwrap().len(),
+            calls,
+            "`actions` asks Studio nothing"
+        );
+    }
+
     /// The client waits a bounded time for each answer: a Studio that took the connection and
     /// then answers nothing (stopped, or no longer serving it) gives `timeout` at the deadline,
     /// for a call, the `help` before a `do`, and an `events` stream's first answer, rather than a
@@ -1059,7 +1166,7 @@ mod tests {
             std::thread::spawn(move || {
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let wait = Duration::from_millis(300);
-                let code = command_within(&called, &place, wait, &mut out, &mut err);
+                let code = command_within(&called, &place, None, wait, &mut out, &mut err);
                 sender.send((code, String::from_utf8(err).unwrap())).ok();
             });
             let (code, err) = done
@@ -1118,7 +1225,7 @@ mod tests {
         }
         let run = |place: &Place, args: &[&str]| {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = command(&line(args), place, &mut out, &mut err);
+            let code = command(&line(args), place, None, &mut out, &mut err);
             (code, String::from_utf8(err).unwrap())
         };
         let view = ["view"];

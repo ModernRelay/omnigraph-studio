@@ -74,9 +74,10 @@ who opens the link themselves.
 ## Rules
 
 - Act in the window the person names (`--window` takes a window's id or the graph key it
-  shows). Otherwise act in the focused one, and say which window you acted in. When Studio
-  answers `ambiguous`, ask the person which of the candidates they mean. A graph another window
-  has open is that window's: act there.
+  shows). Otherwise act in the window `OMNIGRAPH_STUDIO_WINDOW` names when it is set (Studio's
+  agent panel sets it to its own window), else in the focused one, and
+  say which window you acted in. When Studio answers `ambiguous`, ask the person which of the
+  candidates they mean. A graph another window has open is that window's: act there.
 - Read `view` before acting. After a call that timed out, read `view` and compare the revision
   before you call again: the call may have run.
 - Close only tabs you opened, with `studio::CloseTab`. A tab you opened says so to the person

@@ -328,6 +328,11 @@ arguments, 3 window not found or ambiguous (nothing done), 4 Studio not running 
 unreachable. By code: `bad_args` and `not_offered` are 2 (the client finds both itself first),
 `window_not_found` and `ambiguous` 3, `busy` 4, and every other 1.
 
+Without `--window`, `view` and `do` name the window `OMNIGRAPH_STUDIO_WINDOW` names, when it is
+set and not empty: Studio's agent panel sets it for its agent, to the panel's window (spec 056,
+"The agent knows it's in Studio"). `--window` wins over it, and an id Studio does not have is
+`window_not_found`, as any named window is, never the window in front.
+
 `omnigraph-studio help` prints the commands. The client reads `key=value` by the type the
 action's schema gives the key, text as it is and anything else as JSON, over `--args`, and checks
 the arguments against the schema before it calls. It reads the running Studio's registry
