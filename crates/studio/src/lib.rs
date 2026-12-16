@@ -52,6 +52,23 @@ pub fn launches_app(arg: &str) -> bool {
 }
 
 /// Sets up settings, themes, the editor, keymaps, the server registry and every feature.
+/// Finds, off the main thread, the `omnigraph-studio` that is this Studio beside its binary, and
+/// tells the agent panel: an agent that may control Studio gets its folder first on its PATH
+/// (spec 056, "The agent knows it's in Studio"), whether or not the person installed the
+/// command.
+fn find_studio_command(cx: &mut App) {
+    let found = cx.background_spawn(async {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| command_line::folder_with_command(&exe))
+    });
+    cx.spawn(async move |cx| {
+        let folder = found.await;
+        cx.update(|cx| agent_chat::set_studio_command(folder, cx));
+    })
+    .detach();
+}
+
 pub fn init(cx: &mut App) {
     // Once, before the settings and the graph list are read: what an earlier Studio saved under
     // its CLI targets' names moves to the graph list's addresses (spec 053). A later start finds
@@ -80,6 +97,7 @@ pub fn init(cx: &mut App) {
     review::init(cx);
     history::init(cx);
     agent_chat::init(cx);
+    find_studio_command(cx);
     // Last: the control socket runs only the actions the crates above registered (spec 055).
     studio_control::init(cx);
 

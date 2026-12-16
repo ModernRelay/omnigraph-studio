@@ -9984,6 +9984,7 @@ version = "0.4.17"
 dependencies = [
  "address",
  "agent_chat",
+ "agent_provider",
  "command_palette",
  "control_client",
  "editor",

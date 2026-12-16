@@ -105,6 +105,8 @@ serde_json = { workspace = true }
 # Reads the first-run recipe's cluster.yaml back.
 serde_norway = { workspace = true }
 tempfile = { workspace = true }
+# The variables the agent panel gives its agent, against the names their readers use (spec 056).
+agent_provider = { workspace = true }
 
 [lints]
 workspace = true

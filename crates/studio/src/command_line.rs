@@ -44,6 +44,15 @@ impl Placement {
     }
 }
 
+/// The folder of the binary at `exe` when the command is there too: the binary itself (an
+/// installed Studio), or a copy or link of it beside another binary of Studio's (the offscreen
+/// snapshot tool). `None` when there is none: a test, or a development build run another way.
+pub(crate) fn folder_with_command(exe: &Path) -> Option<PathBuf> {
+    let folder = exe.parent()?;
+    let command = folder.join(format!("{COMMAND}{}", std::env::consts::EXE_SUFFIX));
+    command.is_file().then(|| folder.to_owned())
+}
+
 /// What installing did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Installed {
@@ -429,6 +438,34 @@ pub(crate) fn said(outcome: &Result<Installed, NotInstalled>, placement: &Placem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The variables the agent panel gives its agent (spec 056) are the ones the command reads:
+    /// the window it acts in, and the data directory whose control socket it calls.
+    #[test]
+    fn the_agent_is_given_the_variables_the_command_reads() {
+        assert_eq!(
+            agent_provider::given_names().collect::<Vec<_>>(),
+            [
+                studio_control::client::WINDOW_VAR,
+                studio_settings::DATA_VAR
+            ]
+        );
+    }
+
+    /// The command is found where the binary is: the binary itself, or a copy beside it; a
+    /// folder without one has none.
+    #[test]
+    fn the_command_is_found_beside_the_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = dir
+            .path()
+            .join(format!("{COMMAND}{}", std::env::consts::EXE_SUFFIX));
+        let other = dir.path().join("snapshot");
+        assert_eq!(folder_with_command(&other), None);
+        std::fs::write(&command, "").unwrap();
+        assert_eq!(folder_with_command(&command), Some(dir.path().to_owned()));
+        assert_eq!(folder_with_command(&other), Some(dir.path().to_owned()));
+    }
 
     /// Each platform's place for the command: a link in a folder on PATH, or Studio's folder on
     /// the user's PATH.

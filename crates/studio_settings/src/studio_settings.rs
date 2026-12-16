@@ -704,6 +704,9 @@ struct SettingsFileState {
 
 impl Global for SettingsFileState {}
 
+/// The variable that names Studio's data directory ([`data_dir`]).
+pub const DATA_VAR: &str = "OMNIGRAPH_STUDIO_DATA";
+
 /// Studio's data directory, for every crate: `OMNIGRAPH_STUDIO_DATA`, else
 /// `~/Library/Application Support/Omnigraph Studio` on macOS, `%APPDATA%\Omnigraph Studio` on
 /// Windows, `$XDG_CONFIG_HOME/omnigraph-studio` elsewhere. A binary run from a Cargo build
@@ -719,7 +722,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 fn find_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("OMNIGRAPH_STUDIO_DATA")
+    if let Ok(dir) = std::env::var(DATA_VAR)
         && !dir.is_empty()
     {
         return PathBuf::from(dir);
