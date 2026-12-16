@@ -129,15 +129,38 @@ pub(crate) fn link_as_admin(exe: &Path, dir: &Path) -> Result<Installed, NotInst
     }
 }
 
-/// The user's PATH with `dir` added at its end, or none when it holds `dir` already, compared
-/// as Windows compares folders: without case, and with or without a trailing `\`.
+/// The user's PATH as Windows keeps it: its text, with `%VARIABLE%`s unexpanded, and whether
+/// Windows expands them (`REG_EXPAND_SZ`, as it comes) or not (`REG_SZ`). It is written back
+/// with both as they were, so an entry such as `%USERPROFILE%\bin` stays one.
 #[cfg(any(windows, test))]
-pub(crate) fn with_dir(path: &str, dir: &str) -> Option<String> {
-    let same = |entry: &str| {
-        entry.trim_end_matches(['\\', '/']).to_lowercase()
-            == dir.trim_end_matches(['\\', '/']).to_lowercase()
-    };
-    if path.split(';').any(same) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UserPath {
+    pub text: String,
+    pub expands: bool,
+}
+
+/// Where the user's PATH is kept: the registry on Windows ([`registry::Registry`]), a stand-in
+/// in tests.
+#[cfg(any(windows, test))]
+pub(crate) trait UserEnvironment {
+    /// The user's PATH; `None` when the user has none of their own; an error when it could not
+    /// be read whole, in which case nothing is written.
+    fn read(&mut self) -> Result<Option<UserPath>, String>;
+    fn write(&mut self, path: &UserPath) -> Result<(), String>;
+    /// `entry` with its variables expanded, to compare it with a folder.
+    fn expand(&self, entry: &str) -> String;
+}
+
+/// The PATH text `path` with `dir` added at its end, or none when it holds `dir` already,
+/// compared as Windows compares folders: each entry `expand`ed, without case, and with or
+/// without a trailing `\`.
+#[cfg(any(windows, test))]
+pub(crate) fn with_dir(path: &str, dir: &str, expand: impl Fn(&str) -> String) -> Option<String> {
+    let folder = |entry: &str| entry.trim_end_matches(['\\', '/']).to_lowercase();
+    if path
+        .split(';')
+        .any(|entry| folder(&expand(entry)) == folder(dir))
+    {
         return None;
     }
     let path = path.trim_end_matches(';');
@@ -148,42 +171,186 @@ pub(crate) fn with_dir(path: &str, dir: &str) -> Option<String> {
     })
 }
 
-/// Adds `dir` to the user's PATH, through PowerShell, which also tells Windows the environment
-/// changed, so a terminal opened next has it.
-#[cfg(windows)]
-pub(crate) fn add_to_user_path(dir: &Path, exe: &Path) -> Result<Installed, NotInstalled> {
-    let read = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "[Environment]::GetEnvironmentVariable('Path', 'User')",
-        ])
-        .output()
-        .map_err(|error| NotInstalled::Failed(error.to_string()))?;
-    let path = String::from_utf8_lossy(&read.stdout).trim().to_owned();
-    let dir_text = dir.display().to_string();
-    let Some(new) = with_dir(&path, &dir_text) else {
+/// Adds `dir` to the user's PATH in `environment`, read and written whole: a PATH that could
+/// not be read is never written over.
+#[cfg(any(windows, test))]
+pub(crate) fn add_to_user_path(
+    dir: &Path,
+    exe: &Path,
+    environment: &mut impl UserEnvironment,
+) -> Result<Installed, NotInstalled> {
+    let path = environment.read().map_err(NotInstalled::Failed)?;
+    let UserPath { text, expands } = path.unwrap_or(UserPath {
+        text: String::new(),
+        expands: true,
+    });
+    let dir = dir.to_str().ok_or_else(|| {
+        NotInstalled::Failed(format!(
+            "Studio's folder, {}, is not text PATH can hold",
+            dir.display()
+        ))
+    })?;
+    let Some(text) = with_dir(&text, dir, |entry| environment.expand(entry)) else {
         return Ok(Installed::Already {
             path: exe.to_path_buf(),
         });
     };
-    let write = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "[Environment]::SetEnvironmentVariable('Path', $env:OMNIGRAPH_STUDIO_PATH, 'User')",
-        ])
-        .env("OMNIGRAPH_STUDIO_PATH", new)
-        .output()
-        .map_err(|error| NotInstalled::Failed(error.to_string()))?;
-    if write.status.success() {
-        Ok(Installed::Made {
-            path: exe.to_path_buf(),
-        })
-    } else {
-        Err(NotInstalled::Failed(
-            String::from_utf8_lossy(&write.stderr).trim().to_owned(),
-        ))
+    environment
+        .write(&UserPath { text, expands })
+        .map_err(NotInstalled::Failed)?;
+    Ok(Installed::Made {
+        path: exe.to_path_buf(),
+    })
+}
+
+/// The user's PATH in the registry (`HKEY_CURRENT_USER\Environment`, `Path`), read without
+/// expanding it and as UTF-16, so nothing in it is lost, and written back with its type. Windows
+/// is then told the environment changed, so a terminal opened next has it.
+#[cfg(windows)]
+pub(crate) mod registry {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+
+    use super::{UserEnvironment, UserPath};
+
+    pub(crate) struct Registry;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    fn open(access: u32) -> Result<Key, String> {
+        let mut key: HKEY = std::ptr::null_mut();
+        let name = wide("Environment");
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, access, &mut key) };
+        if status == ERROR_SUCCESS {
+            Ok(Key(key))
+        } else {
+            Err(format!(
+                "your environment could not be opened (error {status})"
+            ))
+        }
+    }
+
+    impl UserEnvironment for Registry {
+        fn read(&mut self) -> Result<Option<UserPath>, String> {
+            let key = open(KEY_QUERY_VALUE)?;
+            let name = wide("Path");
+            let (mut kind, mut size) = (0u32, 0u32);
+            let status = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    &mut kind,
+                    std::ptr::null_mut(),
+                    &mut size,
+                )
+            };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if status != ERROR_SUCCESS {
+                return Err(format!("your PATH could not be read (error {status})"));
+            }
+            let mut data = vec![0u16; (size as usize).div_ceil(2)];
+            let mut read = (data.len() * 2) as u32;
+            let status = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    &mut kind,
+                    data.as_mut_ptr().cast(),
+                    &mut read,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(format!("your PATH could not be read (error {status})"));
+            }
+            if kind != REG_SZ && kind != REG_EXPAND_SZ {
+                return Err("your PATH is not text; add Studio's folder to it yourself".into());
+            }
+            data.truncate(read as usize / 2);
+            while data.last() == Some(&0) {
+                data.pop();
+            }
+            let text = String::from_utf16(&data).map_err(|_| {
+                "your PATH holds text Studio cannot read whole; add Studio's folder to it yourself"
+                    .to_owned()
+            })?;
+            Ok(Some(UserPath {
+                text,
+                expands: kind == REG_EXPAND_SZ,
+            }))
+        }
+
+        fn write(&mut self, path: &UserPath) -> Result<(), String> {
+            let key = open(KEY_SET_VALUE)?;
+            let name = wide("Path");
+            let data = wide(&path.text);
+            let kind = if path.expands { REG_EXPAND_SZ } else { REG_SZ };
+            let status = unsafe {
+                RegSetValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    0,
+                    kind,
+                    data.as_ptr().cast(),
+                    (data.len() * 2) as u32,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(format!("your PATH could not be saved (error {status})"));
+            }
+            let environment = wide("Environment");
+            let mut result = 0usize;
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    environment.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    5000,
+                    &mut result,
+                )
+            };
+            Ok(())
+        }
+
+        fn expand(&self, entry: &str) -> String {
+            let source = wide(entry);
+            let size =
+                unsafe { ExpandEnvironmentStringsW(source.as_ptr(), std::ptr::null_mut(), 0) };
+            if size == 0 {
+                return entry.to_owned();
+            }
+            let mut expanded = vec![0u16; size as usize];
+            let written =
+                unsafe { ExpandEnvironmentStringsW(source.as_ptr(), expanded.as_mut_ptr(), size) };
+            if written == 0 || written > size {
+                return entry.to_owned();
+            }
+            expanded.truncate(written as usize - 1);
+            String::from_utf16(&expanded).unwrap_or_else(|_| entry.to_owned())
+        }
     }
 }
 
@@ -200,7 +367,7 @@ pub(crate) fn install(exe: &Path, placement: &Placement) -> Result<Installed, No
             }
         },
         #[cfg(windows)]
-        Placement::UserPath { dir } => add_to_user_path(dir, exe),
+        Placement::UserPath { dir } => add_to_user_path(dir, exe, &mut registry::Registry),
         #[allow(unreachable_patterns)]
         _ => Err(NotInstalled::Failed(
             "this platform puts the command elsewhere".into(),
@@ -335,17 +502,89 @@ mod tests {
         assert_eq!(names, [COMMAND], "nothing else is left in the folder");
     }
 
-    /// The user's PATH gains Studio's folder once, compared as Windows compares folders.
+    /// A user's PATH as a test holds it: what reading it gives, and what was written.
+    struct Held {
+        read: Result<Option<UserPath>, String>,
+        written: Vec<UserPath>,
+    }
+
+    impl UserEnvironment for Held {
+        fn read(&mut self) -> Result<Option<UserPath>, String> {
+            self.read.clone()
+        }
+        fn write(&mut self, path: &UserPath) -> Result<(), String> {
+            self.written.push(path.clone());
+            Ok(())
+        }
+        fn expand(&self, entry: &str) -> String {
+            entry.replace("%LOCALAPPDATA%", r"C:\Users\Zoë\AppData\Local")
+        }
+    }
+
+    fn held(read: Result<Option<UserPath>, String>) -> Held {
+        Held {
+            read,
+            written: Vec::new(),
+        }
+    }
+
+    /// The user's PATH gains Studio's folder once, compared as Windows compares folders, its
+    /// variables expanded. It is written back as it was read, its other entries' text, variables
+    /// and letters outside ASCII as they were and its type kept; a PATH that could not be read is
+    /// never written over, and the person is told why.
     #[test]
     fn studios_folder_joins_the_users_path_once() {
-        let dir = r"C:\Users\ada\AppData\Local\Programs\Omnigraph Studio";
+        let dir = Path::new(r"C:\Users\Zoë\AppData\Local\Programs\Omnigraph Studio");
+        let exe = dir.join("omnigraph-studio.exe");
+        let path = |text: &str, expands| UserPath {
+            text: text.to_owned(),
+            expands,
+        };
+
+        let mut environment = held(Ok(Some(path(r"%USERPROFILE%\bin;C:\Tools\Zoë;", true))));
+        assert!(matches!(
+            add_to_user_path(dir, &exe, &mut environment),
+            Ok(Installed::Made { .. })
+        ));
         assert_eq!(
-            with_dir(r"C:\Windows;C:\Tools;", dir).as_deref(),
-            Some(r"C:\Windows;C:\Tools;C:\Users\ada\AppData\Local\Programs\Omnigraph Studio")
+            environment.written,
+            [path(
+                r"%USERPROFILE%\bin;C:\Tools\Zoë;C:\Users\Zoë\AppData\Local\Programs\Omnigraph Studio",
+                true
+            )]
         );
-        assert_eq!(with_dir("", dir).as_deref(), Some(dir));
-        let upper = r"C:\Windows;C:\USERS\ADA\APPDATA\LOCAL\PROGRAMS\OMNIGRAPH STUDIO\";
-        assert_eq!(with_dir(upper, dir), None, "already there");
+
+        let mut environment = held(Ok(Some(path(r"C:\Tools", false))));
+        add_to_user_path(dir, &exe, &mut environment).unwrap();
+        assert!(!environment.written[0].expands, "a REG_SZ PATH stays one");
+
+        let mut environment = held(Ok(None));
+        add_to_user_path(dir, &exe, &mut environment).unwrap();
+        assert_eq!(environment.written[0].text, dir.to_str().unwrap());
+
+        for there in [
+            r"C:\Windows;C:\USERS\ZOË\APPDATA\LOCAL\PROGRAMS\OMNIGRAPH STUDIO\",
+            r"%LOCALAPPDATA%\Programs\Omnigraph Studio",
+        ] {
+            let mut environment = held(Ok(Some(path(there, true))));
+            assert!(matches!(
+                add_to_user_path(dir, &exe, &mut environment),
+                Ok(Installed::Already { .. })
+            ));
+            assert!(environment.written.is_empty(), "{there}");
+        }
+
+        let mut environment = held(Err("your PATH could not be read (error 5)".into()));
+        assert_eq!(
+            add_to_user_path(dir, &exe, &mut environment),
+            Err(NotInstalled::Failed(
+                "your PATH could not be read (error 5)".into()
+            ))
+        );
+        assert!(
+            environment.written.is_empty(),
+            "nothing replaces a PATH not read"
+        );
     }
 
     /// The person is told where the command is, and when its folder is not on PATH.

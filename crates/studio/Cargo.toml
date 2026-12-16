@@ -71,9 +71,10 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_platform = { workspace = true }
-# The system's animation effects (`reduce_motion.rs`), and the console of the terminal a
-# release build's client subcommands were run from (`main.rs`).
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Console"] }
+# The system's animation effects (`reduce_motion.rs`), the console of the terminal a release
+# build's client subcommands were run from (`main.rs`), and the user's PATH in the registry
+# (`command_line.rs`).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Environment"] }
 
 [[test]]
 name = "settings_apply"
