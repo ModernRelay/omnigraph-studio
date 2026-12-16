@@ -1979,3 +1979,69 @@ fn a_rows_menu_offers_delete_as_the_session_is_now(cx: &mut TestAppContext) {
         "closed, it may be deleted"
     );
 }
+
+/// Fourth review of #235, finding 3: a save that failed on the write thread changed what the
+/// store says without telling its entity, so the Sessions panel, drawn cached, went on saying
+/// nothing (or an old failure after a retry landed). The outcome reaches the main thread, and
+/// the store is notified when what failed changes, and only then.
+#[gpui::test]
+fn a_failed_save_and_its_retry_are_told_to_the_sessions_panel(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions");
+    let history = SessionStore::load(dir.clone());
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(history, cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    workspace.update_in(cx, |workspace, _, cx| {
+        workspace.activate_panel(crate::SESSIONS_PANEL_ID, cx)
+    });
+    cx.run_until_parked();
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    let told = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _told = cx.update(|_, cx| {
+        let told = told.clone();
+        cx.observe(&store, move |_, _| told.set(told.get() + 1))
+    });
+    let session = |text: &str, at: u64| sessions::SavedSession {
+        title: text.into(),
+        created_ms: at,
+        updated_ms: at,
+        entries: vec![std::sync::Arc::new(sessions::SavedEntry::User {
+            text: text.into(),
+        })],
+        ..sessions::SavedSession::empty("a")
+    };
+    // Put and applied without a notification of its own, so any that follows is the write's.
+    std::fs::write(&dir, b"not a folder").unwrap();
+    store.update(cx, |store, _| store.put(session("first", 1)));
+    studio_settings::writes_done();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(told.get(), 1, "the failure is told");
+    assert!(
+        cx.debug_bounds("agent-sessions-problem").is_some(),
+        "and drawn in the Sessions panel"
+    );
+
+    // The same failure again changes nothing that is drawn.
+    store.update(cx, |store, _| store.put(session("again", 2)));
+    studio_settings::writes_done();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(told.get(), 1, "an unchanged failure is not told again");
+
+    std::fs::remove_file(&dir).unwrap();
+    store.update(cx, |store, _| store.put(session("landed", 3)));
+    studio_settings::writes_done();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(told.get(), 2, "the retry that landed is told");
+    assert!(cx.debug_bounds("agent-sessions-problem").is_none());
+}

@@ -458,8 +458,25 @@ pub struct Writes {
     waiters: Mutex<HashMap<String, Vec<Waiter>>>,
     /// Why each session's last write failed, if it did.
     failed: Mutex<BTreeMap<String, String>>,
+    /// Says on the main thread that what failed changed, so what the store tells the person
+    /// is drawn again (fourth review of #235, finding 3).
+    told: Told,
     index: Mutex<IndexState>,
     index_wanted: AtomicU64,
+}
+
+/// A signal from the write thread that what failed changed: one waits to be taken at most,
+/// so changes in a row are told once.
+struct Told {
+    send: smol::channel::Sender<()>,
+    take: smol::channel::Receiver<()>,
+}
+
+impl Default for Told {
+    fn default() -> Self {
+        let (send, take) = smol::channel::bounded(1);
+        Self { send, take }
+    }
 }
 
 #[derive(Default)]
@@ -478,6 +495,27 @@ impl Writes {
     /// Why a write failed, the first if several did.
     pub fn failed(&self) -> Option<String> {
         lock(&self.failed).values().next().cloned()
+    }
+
+    /// What the write thread says each time what failed changes: a signal to take, on the main
+    /// thread, as a write's outcome.
+    pub fn failures_changed(&self) -> smol::channel::Receiver<()> {
+        self.told.take.clone()
+    }
+
+    /// Session `id`'s last write failed (`Some`, why) or landed: what failed changes, and is
+    /// told, only when it is not what it was.
+    fn set_failed(&self, id: &str, why: Option<String>) {
+        let changed = {
+            let mut failed = lock(&self.failed);
+            match why {
+                Some(why) => failed.insert(id.to_owned(), why.clone()) != Some(why),
+                None => failed.remove(id).is_some(),
+            }
+        };
+        if changed {
+            self.told.send.try_send(()).ok();
+        }
     }
 
     /// Takes the index as read.
@@ -509,7 +547,7 @@ impl Writes {
                 .and_then(|()| stamp(&path));
             let result = match written {
                 Ok(stamp) => {
-                    lock(&writes.failed).remove(&id);
+                    writes.set_failed(&id, None);
                     lock(&writes.index)
                         .rows
                         .insert(id.clone(), IndexRow::of(&session, stamp));
@@ -520,7 +558,7 @@ impl Writes {
                         "Studio could not save a session ({error}). What you see is kept while \
                          Studio runs, and saved again with your next change."
                     );
-                    lock(&writes.failed).insert(id.clone(), said.clone());
+                    writes.set_failed(&id, Some(said.clone()));
                     Err(said)
                 }
             };
@@ -545,7 +583,7 @@ impl Writes {
                     log::warn!("Studio could not remove {}: {error}", path.display());
                 }
             }
-            lock(&writes.failed).remove(&id);
+            writes.set_failed(&id, None);
             lock(&writes.index).rows.remove(&id);
             writes.tell(&id, None, &Err("The session was removed.".to_owned()));
         });
