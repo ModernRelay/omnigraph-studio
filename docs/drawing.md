@@ -29,7 +29,8 @@ Measured against Zed v1.23.2 (`crates/gpui/src/window.rs`, `view.rs`):
   there from outside.
 - A large part of a tab (a grid, a canvas) is a view of its own, drawn cached, made with the
   tab. The tab answers `Item::caches_its_parts` with `true`, so its pane does not cache the
-  whole tab and draw the part again with it.
+  whole tab and draw the part again with it. A dock panel does the same with
+  `Workspace::set_panel_caches_its_parts`, so its host is drawn uncached.
 - `notify` only for state the view draws. A handler that runs on every key (`BufferEdited`)
   does not notify a view the field is not inside; the view around the field draws again
   anyway.
@@ -91,6 +92,7 @@ the interaction and asserts the count:
 | `type_table` `a_frame_lays_out_only_the_lines_near_the_view` | With 5,000 rows read, a frame of `CardsGrid` builds the cards of the lines meeting the view and half a screen either side (under 200 in the test's window), at the end, in the middle and at the start; a card is one element id and one click handler |
 | `type_table` `counts_landing_draw_the_inspector_only_as_the_list_changes` | The inspector counts a node's relationship groups before it lists them (spec 014, 2026-12-13), so a count can land for a group with no row yet: it draws the view only when the list changes. Of fifteen groups landing in order, the twelve with none draw it no times, each of the three with neighbours once, as its row shows, and the last once more, as "Counting relationships…" gives way to the empty row; with the first group's count out, the other fourteen land without a draw and the first then lists every row in one. The view is drawn cached, as its dock's host draws it |
 | `studio_workspace` `a_tab_that_caches_its_parts_keeps_them_while_a_field_changes` | A tab that caches its parts keeps them while a field changes; a cached tab draws them again, which is the GPUI behavior the opt-out exists for |
+| `studio_workspace` `a_panel_that_caches_its_parts_keeps_them_while_a_field_changes` | The same for a dock panel, in the right, bottom and left docks: one that caches its parts keeps them while a field changes, and one in a cached host draws them again |
 
 Draw counts are exact, so they run in CI. Times are not: the machine's load moves them several
 times over.

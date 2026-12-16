@@ -75,6 +75,9 @@ pub struct PanelEntry<V = AnyView> {
     /// in the button's tooltip; `None` while it asks nothing. Its feature derives it from an
     /// entity ([`crate::Workspace::set_panel_attention`]), and the workspace keeps it current.
     pub attention: Option<Attention>,
+    /// Whether the panel has something to show with no graph open (an agent's sessions, kept
+    /// for all of Studio): its dock and button stay while the window shows no graph.
+    pub without_graph: bool,
 }
 
 /// What a panel says to ask for attention (after Zed's `Panel::icon_label`): a dot on its
@@ -224,6 +227,7 @@ impl<V> Dock<V> {
                 if panel.attention.is_none() {
                     panel.attention = self.panels[index].attention.take();
                 }
+                panel.without_graph |= self.panels[index].without_graph;
                 self.panels[index] = panel;
             }
             None => self.panels.push(panel),
@@ -282,6 +286,7 @@ mod tests {
             actions: None,
             focus: None,
             attention: None,
+            without_graph: false,
         }
     }
 
