@@ -595,6 +595,7 @@
       "cmd-alt-2": "studio_agent_chat::UseCodex",
       "cmd-alt-backspace": "studio_agent_chat::SkipQuestion",
       "cmd-alt-e": "studio_agent_chat::OpenSessionInTab",
+      "cmd-alt-f": "studio_agent_chat::PickWorkingFolder",
       "alt-1": ["studio_agent_chat::ChooseOption", { "index": 0 }],
       "alt-2": ["studio_agent_chat::ChooseOption", { "index": 1 }],
       "alt-3": ["studio_agent_chat::ChooseOption", { "index": 2 }]
@@ -628,6 +629,7 @@
       "cmd-alt-2": "studio_agent_chat::UseCodex",
       "cmd-alt-backspace": "studio_agent_chat::SkipQuestion",
       "cmd-alt-e": "studio_agent_chat::OpenSessionInTab",
+      "cmd-alt-f": "studio_agent_chat::PickWorkingFolder",
       "alt-1": ["studio_agent_chat::ChooseOption", { "index": 0 }],
       "alt-2": ["studio_agent_chat::ChooseOption", { "index": 1 }],
       "alt-3": ["studio_agent_chat::ChooseOption", { "index": 2 }]

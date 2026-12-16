@@ -22,8 +22,8 @@ use gpui::{
     WeakEntity, Window, px,
 };
 use studio_actions::agent_chat::{
-    Allow, AnswerQuestion, ChooseOption, Deny, NewConversation, PlayDemo, Send, SkipQuestion, Stop,
-    ToggleApprovalDetails, UseClaudeCode, UseCodex,
+    Allow, AnswerQuestion, ChooseOption, Deny, NewConversation, PickWorkingFolder, PlayDemo, Send,
+    SkipQuestion, Stop, ToggleApprovalDetails, UseClaudeCode, UseCodex,
 };
 use studio_ui::motion as studio_motion;
 use ui::PopoverMenuHandle;
@@ -771,6 +771,19 @@ impl AgentChatPanel {
 
     pub(crate) fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
         self.live.update(cx, |live, cx| live.set_effort(effort, cx));
+    }
+
+    /// [`PickWorkingFolder`], from its key or the folder chip: the system's folder picker, while
+    /// the session's agent may change ([`LiveSession::may_switch`]), as the chip offers it.
+    pub(crate) fn pick_working_folder(
+        &mut self,
+        _: &PickWorkingFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.read(cx).may_switch() {
+            self.pick_folder(window, cx);
+        }
     }
 
     /// Opens the system's folder picker for this session's working folder, directories only; the

@@ -1990,6 +1990,9 @@ pub mod agent_chat {
             /// Open the agent panel's session in a tab of its own, or bring its tab to the
             /// front.
             OpenSessionInTab: person(Window),
+            /// Pick the folder the session's agent works in, with the system's folder picker,
+            /// from its next start on.
+            PickWorkingFolder: person(Outside),
         ]
     );
 
