@@ -308,6 +308,63 @@ mod tests {
         });
     }
 
+    /// Every key of the agent panel reaches the panel, whether the composer has the keyboard or
+    /// another part of the panel does. Zed's editor keymap binds some of them (`ctrl-y` is Redo,
+    /// `ctrl-alt-backspace` deletes a subword), and GPUI ranks the deepest context first, so a
+    /// key bound only in the panel's context was lost while the person typed (second review of
+    /// PR #232, found by the signed-in acceptance run: Allow did nothing).
+    #[gpui::test]
+    fn the_agent_panels_keys_reach_it_from_the_composer(cx: &mut gpui::TestAppContext) {
+        let sections: serde_json::Value =
+            settings::parse_json_with_comments(STUDIO_KEYMAP).unwrap();
+        let keys: Vec<(String, String)> = sections
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|section| section["context"] == "AgentChat")
+            .expect("the panel's keys")["bindings"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, action)| {
+                let action = action.as_str().or_else(|| action[0].as_str()).unwrap();
+                (key.clone(), action.to_owned())
+            })
+            .collect();
+        assert!(!keys.is_empty());
+        let stack = |contexts: &[&str]| -> Vec<gpui::KeyContext> {
+            contexts
+                .iter()
+                .map(|context| gpui::KeyContext::parse(context).unwrap())
+                .collect()
+        };
+        let focuses = [
+            stack(&["Workspace", "AgentChat", "AgentComposer", "Editor"]),
+            stack(&["Workspace", "AgentChat"]),
+        ];
+        cx.update(|cx| {
+            settings::init(cx);
+            bind_defaults(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            for focus in &focuses {
+                for (key, action) in &keys {
+                    // A keystroke that fails to parse keeps its text; the test's keys live on.
+                    let key: &'static str = Box::leak(key.clone().into_boxed_str());
+                    let (bindings, _) =
+                        keymap.bindings_for_input(&[gpui::Keystroke::parse(key).unwrap()], focus);
+                    assert_eq!(
+                        bindings
+                            .first()
+                            .map(|binding| binding.action().name().to_owned()),
+                        Some(action.clone()),
+                        "{key} with {focus:?}"
+                    );
+                }
+            }
+        });
+    }
+
     /// The file Studio writes for the person reads as it stands, binding nothing until a line
     /// is uncommented.
     #[test]

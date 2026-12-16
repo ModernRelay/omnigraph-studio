@@ -1,0 +1,41 @@
+[package]
+name = "agent_chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/agent_chat.rs"
+
+[dependencies]
+agent_provider = { workspace = true }
+# The sessions' recency groups are days on this computer's calendar.
+chrono = { workspace = true }
+editor = { workspace = true }
+gpui = { workspace = true }
+# The composer's draft, a buffer every view of a session edits; `editor` already builds it.
+language = { workspace = true }
+# Zed's markdown renderer for the agent's replies; `editor` already builds it.
+markdown = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+studio_actions = { workspace = true }
+# Studio's data directory and its atomic writes, for the sessions file.
+studio_settings = { workspace = true }
+# The panel's tokens: its inks, tiles and sizes (`studio_theme::agent`).
+studio_theme = { workspace = true }
+studio_ui = { workspace = true }
+studio_workspace = { workspace = true }
+ui = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+graph_store = { workspace = true, features = ["test-support"] }
+http_client = { workspace = true, features = ["test-support"] }
+studio_settings = { workspace = true, features = ["test-support"] }
+studio_theme = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

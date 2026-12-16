@@ -103,4 +103,7 @@ GPL-3.0-or-later, because Studio links Zed's GPL-3.0 crates ([LICENSE](LICENSE))
 itself is MIT and is not affected: Studio talks to it over HTTP and links only the MIT-licensed
 `omnigraph-compiler`. The Inter font is under the SIL Open Font License 1.1, and the
 [Nucleo](https://nucleoapp.com) icons in `assets/icons/nucleo/` are used under Nucleo's own
-licence, not the GPL ([NOTICE](assets/icons/nucleo/NOTICE)).
+licence, not the GPL ([NOTICE](assets/icons/nucleo/NOTICE)). The agent panel ports parts of
+[MonoCode](https://github.com/hardbeat920/monocode)'s conversation UI
+([NOTICE](crates/agent_chat/NOTICE)) and the design of [bb](https://github.com/get-bb/bb)'s
+provider bridge ([NOTICE](crates/agent_provider/NOTICE)), both under the MIT licence.

@@ -79,6 +79,7 @@ pub fn init(cx: &mut App) {
     query_editor::init(cx);
     review::init(cx);
     history::init(cx);
+    agent_chat::init(cx);
     // Last: the control socket runs only the actions the crates above registered (spec 055).
     studio_control::init(cx);
 
@@ -2559,6 +2560,7 @@ mod start_tests {
             query_editor::init(cx);
             review::init(cx);
             history::init(cx);
+            agent_chat::init(cx);
         });
         let (_workspace, cx) = cx.add_window_view(Workspace::new);
         cx.update(|window, _| window.refresh());
