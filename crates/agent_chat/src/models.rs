@@ -26,9 +26,12 @@ const MOST_SCOPES: usize = 64;
 /// How a scope's program is asked: [`agent_provider::ask_models`], or a stand-in in tests. Its
 /// last argument says when to stop ([`crate::found::Probes`]).
 #[derive(Clone, Copy)]
-pub(crate) struct Asker(
-    pub fn(ProviderId, Option<PathBuf>, Access, &dyn Fn() -> bool) -> Result<Offered, String>,
-);
+pub(crate) struct Asker(pub Ask);
+
+/// What asks a program which models it has: the agent, its folder when made, the access, and
+/// what says to stop.
+pub(crate) type Ask =
+    fn(ProviderId, Option<PathBuf>, Access, &dyn Fn() -> bool) -> Result<Offered, String>;
 
 impl Global for Asker {}
 
