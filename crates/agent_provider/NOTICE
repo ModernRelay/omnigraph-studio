@@ -1,0 +1,40 @@
+Source ported from bb
+=====================
+
+The design of the agent's event grammar, its delta assembler, item
+presentation and record mode was ported from bb (https://github.com/get-bb/bb),
+revision 1df26c3a8407b0ceae6ea0276e3961e7ccfc0b34, under the MIT licence below.
+Each ported item carries a "Ported from" or "Design from" get-bb/bb line
+naming its source:
+
+- crates/agent_provider/src/delta.rs:
+  docs/provider-bridge-protocol.md, the thread/delta grammar
+- crates/agent_provider/src/assembler.rs:
+  packages/provider-bridge-protocol/src/assembler/delta-assembler.ts and
+  thread-event-grammar.ts
+- crates/agent_provider/src/event.rs, Presentation:
+  docs/provider-plugin-api.md, "Presentation"
+- crates/agent_provider/src/record.rs and replay.rs:
+  docs/provider-bridge-protocol.md, "Record mode"
+
+MIT License
+
+Copyright (c) 2026 Michael Yong
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
