@@ -135,9 +135,63 @@ corner radius and the reduced-motion setting as every other view does.
 
 ### Sessions
 
-One store for all of Studio, `agent-sessions.json` in Studio's data directory, written whole on
-Studio's write thread (`studio_settings::write_atomic_in_turn`). Its key is the session's own id;
-no graph, branch, tab or window takes part in it. Each window has a Sessions panel in its left dock
+One store for all of Studio. Its key is the session's own id; no graph, branch, tab or window
+takes part in it. On disk it is a folder, `agent-sessions/` in Studio's data directory
+(`history.rs`), only the person may open on Unix:
+
+| File | What it holds | Written |
+|---|---|---|
+| `<id>.json` | One session whole: its version, head (title, times, model, usage), its entries from the first it keeps (`earlier`: how many before it were let go), draft, whether its agent was working, and the state of its journal it holds (`journal`) | Whole and in one step (`write_atomic`), owner-only, on Studio's write thread, from the newest save of that session only |
+| `<id>.journal` | While a turn runs: what it added since the file was written, one record per line (below) | Appended and synced on the write thread; the records the file holds leave it when the file is written, and the journal goes once none is left |
+| `index.json` | A row per session: title, times, and its file's length and modification time | After the files it describes; derived from them |
+
+The Sessions list is drawn from the index, so starting Studio reads no session in full; a
+session is read when it is opened (`SessionStore::open`, on the write thread, so after every
+write of it), and shown under its title until it is. The index is derived, never a second
+source of truth: a row is used only while its file still has the length and time it records;
+a file with no row or another one is read and its row made again, a row whose file is gone
+goes, and a missing, damaged or other-version index is made again from every file. Nothing
+is only in the index but the count of sessions let go, which a rebuilt index starts again from
+nothing.
+
+Each session is bounded alone (`BUDGET.session_bytes`, its file as written), so Studio never
+writes a file it would refuse to read, and the history keeps at most `sessions` sessions and
+`history_bytes` of files together: the least recently used go first, files and all, counted in
+the list; an open session never goes. One damaged session fails alone: its file and journal are
+set aside beside it (`<id>.damaged-<ms>.json`, `.journal`), the list says where, and the others
+load. A session another release wrote, or one too large or unreadable, is left as it is and
+never written over; only a folder that cannot be listed stops the whole history being written.
+
+#235 never shipped, so there is no migration: nothing reads an `agent-sessions.json`, the single
+file the history was before this layout.
+
+**Written ahead.** A message the person sends is in its session's file before any agent is
+given it: `LiveSession::say` keeps the session and waits for that save to land
+(`SessionStore::landing`, by revision: a save of an older change never answers for a newer one);
+only then is it given to the agent, in the order sent. One that cannot be written is not sent,
+and the conversation says why. While it waits, the message holds the session (`busy`), and
+Stop withdraws it. While the agent works, what changed is appended to the session's journal at
+most every `journal_every` (500 ms), one record per step, each at most `journal_step_bytes`; a
+larger step, or a journal past `journal_bytes`, is not appended and the session is written
+whole instead.
+
+The journal is a chain (`journal.rs`). The file says which state of it it holds; each record
+says the state it follows and the one it makes, its head, and what changed as operations on the
+entries' kept form: an entry whole, text added at a text's end, a trace's time, a step or an
+item of a trace, each addressed by its ordinal from the session's first entry ever, so bounds
+that let the earliest go never move what a record names. Reading a session replays, over its
+file, the records that follow it one after another; a record the file holds is passed over, a
+line cut short is passed over, and after a gap (a step written whole whose write did not land)
+nothing later is applied, so what is read is always a state the session was in.
+
+**Crash semantics.** Studio quitting ends a turn it cuts off with `QUIT_NOTICE` and keeps the
+session as no longer working. Studio stopping any other way (a crash, a kill, the power) leaves
+the session's file, or its journal's last record, saying its agent was working. Read again,
+such a session ends with "Studio stopped while the agent was working: this turn did not finish,
+and nothing was sent again." (`journal::CRASH_NOTICE`), never a silent stop: its tools still
+running show as stopped, nothing of the turn is sent again, and it is written back with its
+journal folded in, so it says so once. Lost is at most the last `journal_every` of the agent's
+work before the stop; a message the person sent and the agent was given is never lost. Each window has a Sessions panel in its left dock
 (`agent-sessions`), which shows with no graph open (`Workspace::set_panel_works_without_graph`, as
 the agent panel does)
 and whose button carries a dot while the agent works or waits on the person; it and the
@@ -200,14 +254,20 @@ Each fix here closes a class:
   refused, never asked blind; the card's body scrolls within one bound.
 - **One budget table** (`BUDGET`) bounds admission (a message over it stays in the composer),
   what waits for the panel by count and by bytes (each event weighed on all it carries), what a
-  running session holds, each saved entry, label and draft, and the history file by its bytes as
-  written.
+  running session holds, each saved entry, label and draft, each session's file by its bytes as
+  written, the history's sessions together, and each step and whole of a journal.
 - **The store owns every change** of a session by revision, newest kept; clearing a draft and
-  deleting a session are revisions, and a deleted session never returns. The file is read
-  bounded and measured off the main thread, written whole on Studio's write thread, never larger
-  than the reader takes (open sessions over the budget: nothing written, the last file kept, the
-  person told), and private to the person on every platform (owner-only mode on Unix, an
-  access list naming only them on Windows).
+  deleting a session are revisions, and a deleted session never returns: its files are removed
+  after every write of it asked for before, and no later save or journal record of it is taken.
+  Each session's file is read bounded and measured off the main thread, written whole on
+  Studio's write thread, never larger than the reader takes (each session is bounded alone),
+  and private to the person on every platform (owner-only mode on Unix, an access list naming
+  only them on Windows).
+- **A change is the work of what changed** (the open item of round 3). The conversation marks
+  the entries whose kept form may have changed (`Conversation::take_touched`); keeping a change
+  takes the kept form of those alone, on the main thread, and shares every other entry with the
+  store (`Arc<SavedEntry>`); bounding, measuring and writing are off the main thread, and only
+  that session's file is written. Nothing compares a whole snapshot with the last.
 - **Replies are their messages by identity**, per turn, and drawn from their parts in order, so a
   correction mends exactly its own message and a queued message never splits a running reply.
 - **A strict replay holds Studio to every line**: no wildcard; each program line waits until
@@ -219,7 +279,8 @@ Each fix here closes a class:
   it hides; a tick visits only what streams or moves; tests count work built (`docs/drawing.md`).
 - **Keys**: the panel's keys are bound in the composer's context too, and its blocks come last,
   so Zed's editor keymap never wins while the person types.
-- **Quit** keeps every session once, and a turn quit cut off says so when it is shown again.
+- **Quit** keeps every session once, and a turn quit cut off says so when it is shown again;
+  a turn a crash cut off says so too (`CRASH_NOTICE`), from what was written ahead.
 
 ## Decisions
 
@@ -250,6 +311,23 @@ Each fix here closes a class:
   cached part, which a word redraws, and a cached view inside a redrawn part is redrawn too. The
   cost is bounded by the screen (40 rows per word at 303 and at 603 entries) and measured in
   `docs/drawing.md`.
+- **One file per session, an index derived from them.** Specific form: keep the single file and
+  write it less often. General form: a file per session, bounded alone, and an index that only
+  says what the list draws and is checked against the files. For the general form: a change
+  writes the work of its session alone, one damaged session fails alone, the list draws without
+  reading every session, and the bound a session must fit is the reader's, so no history is
+  ever written that Studio would refuse to read; the cross-file budget (`file_bytes`) and the
+  "too large to write" state go. Against it: more files, a rule for when the index is believed,
+  and a session opened from the index is read before it is shown. What it trades away: one
+  atomic step for the whole history; nothing reads two sessions together.
+- **Written ahead, as a chain.** Specific form: write the whole session on every step of a
+  turn. General form: the message in the session's file before the agent is given it, and the
+  turn's progress as records that each name the state they follow, addressed by ordinal. For
+  the general form: steps are bounded by what changed, a record can never apply to a state it
+  was not made for, and the file and its journal can be written in either order without losing
+  or doubling anything. Against it: a diff of the kept form, and a replay. What it trades away:
+  the last `journal_every` of a turn, at a crash.
+- **No migration from `agent-sessions.json`.** #235 never shipped, so no person has that file.
 - **Live execution is a step of its own.** This part ships no way to run a program: no
   supervisor, no environment, no launcher, no setting. Three reviews found that the conversation
   had converged while running agents kept finding new classes of defect, so the two are
@@ -263,15 +341,18 @@ tree with platform containment (a Linux subreaper, a macOS process group, a Wind
 environment built from lists; the Codex app-server protocol; launch generations that withdraw
 authority when settings change; resume of the provider's own conversation where it ran;
 private recordings of a running program; and the native test suites. What it still has open is
-listed there. This part's history file is read by it as a set of demo sessions.
+listed there. This part's history (`agent-sessions/`) is read by it as a set of demo sessions.
 
 ## Deferred
 
 - A streamed word rebuilds every row on screen. That is bounded by the screen, not by the
   history, and measured (Decisions).
-- Each change to a running session still builds a snapshot of its conversation and compares it on
-  the main thread: work proportional to the session, at most its 1 MB budget. Removing it needs a
-  change counter in `conversation.rs`.
+- Keeping a change takes, on the main thread, the kept form of each entry it changed, whole: a
+  trace that changed by one call is taken whole (its other items cloned), which a long turn's
+  trace makes the largest single cost, every `journal_every` while it works. Taking it by item
+  needs the conversation to mark items, not entries.
+- A message written into a session still being read from its file waits for the read; quitting
+  in those milliseconds does not keep it.
 - Per-word fade of streamed text; the reference's tail-following spring.
 - Steering: a message sent while a turn runs waits for the next turn.
 - A session's tab is not remembered after a restart (no `Item::serialize`). Its tabs park with
@@ -309,3 +390,15 @@ listed there. This part's history file is read by it as a set of demo sessions.
   recorder tests in `agent_provider`). The demo's closing line no longer points at an agent
   picker. `agent_chat` 99 and `agent_provider` 68 tests pass, three runs each, and Studio's whole
   check list passes.
+- 2026-12-16: a file per session, a derived index and a write-ahead journal (above). Tests on
+  disk: the index drawn without reading sessions and a session read when opened; the index made
+  again when missing, damaged or behind a changed file; a damaged session set aside while the
+  others load; another release's session left alone; the history's bounds over files, the
+  evicted files removed; a deleted session's files gone and no late record bringing them back;
+  a failed save told to whoever waits; the journal's diff, chain, gaps and ordinals
+  (`journal.rs`); a crash mid-turn read back from the records alone, with its notice, once
+  (`sessions.rs`); and through a window, the demo played on a store on disk, the message
+  given to the agent only after its save landed, Studio "killed" while the agent waits on an
+  approval, and the session read again from disk holding the message, every entry shown and
+  `CRASH_NOTICE`. A change of one entry in a session of 300 takes one entry's kept form
+  (`docs/drawing.md`). Offscreen shots of a restored crashed session are in the PR.
