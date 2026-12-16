@@ -3,8 +3,8 @@
 **Status**: prototype, 2026-12-11; revised after three reviews of PR #232 (2026-12-15), split
 on 2026-12-16 into the conversation and its demo (#235) and live execution, which this
 plan's "Live execution" adds: Claude Code and Codex run on this computer behind an
-experimental setting, off by default, in a working folder the person sets. Revised after a
-fourth review, of #235 (2026-12-16).
+experimental setting that is on by default (since 2026-12-16), each session in a working folder
+that needs no setup. Revised after a fourth review, of #235 (2026-12-16).
 
 ## Problem
 
@@ -465,12 +465,62 @@ title names the agent); attaching files is not built.
 ## Live execution
 
 What this adds to the conversation and its demo: Claude Code and Codex run on this computer
-(`agent_provider::local`, `process::run` and one `Protocol` per agent), behind Settings, Agents
-(experimental), Run local agents, off by default, and only in the working folder set there. Each
-session runs as a generation with an immutable launch configuration (`launch.rs`); the composer
-chooses the agent, its model and its access, and the footer shows the folder and whether the
-session is recorded. A session written before live execution (the conversation and its demo's
-`agent-sessions/`) reads as a demo session (`SavedSession`'s defaults).
+(`agent_provider::local`, `process::run` and one `Protocol` per agent). Settings, Agents
+(experimental), Run local agents is on by default and is the off switch. Each session runs as a
+generation with an immutable launch configuration (`launch.rs`); the composer chooses the agent,
+its model and its access, the footer shows the folder and whether the session is recorded, and
+the agent menu shows which agents Studio found. A session written before live execution (the
+conversation and its demo's `agent-sessions/`) reads as a demo session (`SavedSession`'s
+defaults).
+
+### On by default, with no setup (2026-12-16)
+
+After trying the combined build, local agents were made the default and the first message needs
+no setup. What that changes, and what it does not:
+
+- **On by default.** `agents.live` defaults to true; turning it off is the off switch, which
+  ends every live generation as before. Consent is unchanged: nothing of an agent's session runs
+  until the person sends a message, Ask first is the access every session starts with, and every
+  approval card still asks.
+- **What runs before the first message.** To show which agents are here, Studio looks for them
+  (below): it reads the login shell's PATH, and runs each agent's program found there twice,
+  briefly and read-only (its version command, and its sign-in check), each under a supervisor of
+  its own and ended after 10 s, with the environment a launch would give it. It looks when a
+  panel view is made, when the agent menu opens and the last look is older than 30 s, and when
+  the person asks. Nothing is looked at while local agents are off.
+- **What on by default trades away.** The containment gaps of round 3 now ship on by default,
+  where before they shipped behind a setting the person turned on: on macOS a descendant that
+  makes its own process group or session leaves the contract and outlives its session; on
+  Windows, if Studio dies between creating the program and placing it in its job, the program is
+  left suspended, never run. Neither runs anything the person did not allow. The rest of "What
+  on by default trades away" below holds too.
+- **A working folder with no setup.** A session's folder is one answer, resolved once at launch
+  (`LocalAgents::asked`) and recorded in its launch configuration: the folder picked for the
+  session, else the setting's (`agents.folder`, now the default for new sessions rather than a
+  precondition), else Studio's own, Omnigraph Studio in the documents folder the platform names
+  (`dirs::document_dir`: macOS's Documents, Windows' known Documents folder, XDG's on Linux; the
+  home folder when there is none). Studio's own is made by the launch that first needs it, on the
+  supervisor's thread, so a person who never runs an agent never gets one. Each folder asked for
+  is checked off the main thread; the home folder itself and the file system's root are refused,
+  said on the chip.
+- **The folder picker.** The chip under the composer opens the system's folder picker
+  (`prompt_for_paths`, directories only). The folder picked is the session's, kept with it
+  (`SavedSession::folder`); another folder is another scope, so an elevated access returns to
+  Ask first and the provider's conversation, which ran elsewhere, is not resumed there.
+- **Which agents are here.** Each provider row says how to find its program (`Detect`: the
+  version command, the oldest release Studio checked, a cheap sign-in check, how to sign in and
+  where to get it); nothing outside the table names a provider. `agent_provider::detect` finds
+  the program the way a launch does, on the PATH a launch runs with (one cached search, read again
+  when the person asks) and with the environment a launch builds, so "found" is the program a
+  launch starts and "signed in" is what it sees. The agent menu shows each agent as found (its
+  path under the pointer), too old (with the minimum), not signed in (with the command), or not
+  installed (which opens where to get it); only a usable agent's models can be picked, and
+  picking or launching an unusable one says why in the conversation. With none found, the panel
+  says so and offers the demo. Diri (`acp_catalog.odin`) only checks that files exist and spawns
+  nothing; Studio runs the two probes because it reports a version and a sign-in, which a file
+  cannot tell. On Windows the system finds the program at launch, as before; the look finds it
+  the way the system does (`PATHEXT`), which can differ when a folder outside the PATH comes first
+  in the system's search.
 
 ### Running an agent safely (first review)
 
@@ -649,8 +699,8 @@ tested and failed at their edges. Each change below closes the class it names:
   sessions per folder, so a new working folder starts fresh. Verified against signed-in Claude
   Code (Acceptance matrix).
 - **The empty state says exactly what the agent can reach**, built from the provider's policy row:
-  its own sign-in, the working folder set in Settings, what it does with and without asking, and
-  that Studio gives it nothing of its own.
+  its own sign-in, the session's working folder, that it starts when a message is sent, what it
+  does with and without asking, and that Studio gives it nothing of its own.
 - **Recording is refused on Windows** rather than written with unchecked access rights. The
   history file there is private from its creation (an owner-only access list); recordings could
   use the same writer, but are still refused until a native run checks them.
@@ -809,14 +859,10 @@ which named the exact command.
 Two captures are strict parity fixtures (`claude-real-approvals.ndjson`,
 `claude-real-question-queue.ndjson`), sanitized, read line by line, and played on every change.
 
-## What blocks merging behind the experimental setting
+## What on by default trades away
 
-Nothing found in the code, after round 3, once CI is green. Two containment gaps remain and are
-stated where they apply: a Windows program left suspended, never run, if Studio dies at its
-creation, and a macOS descendant that makes its own group. Neither runs anything the person did
-not allow. The reviewer may still choose to refuse macOS until it has a stronger contract.
-
-## What still blocks live agents on by default
+Local agents are on by default since 2026-12-16 (On by default, above). What round 3 listed as
+blocking that is now shipped as a known gap, each still open:
 
 - Codex's signed-in matrix and parity captures.
 - Full access exercised by an account that is not root.
@@ -832,6 +878,11 @@ not allow. The reviewer may still choose to refuse macOS until it has a stronger
 - The per-change snapshot on the main thread (Deferred), and performance near the history limit
   measured on a release build, not only the debug build `docs/drawing.md` reports.
 - Keyboard and focus with two views of one session, beyond the unit tests.
+- From the evaluation of Diri (2026-12-16): a crash mid-turn (not a quit) restores the turn with
+  its tools stopped and no notice, and loses what was accepted after the last save; one provider
+  conversation may be resumed by two processes (a second Studio, or the same id in a terminal),
+  which corrupts its transcript; and on Windows a child inherits every inheritable handle, where
+  an allow-list (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) would pass only its three.
 
 ## Validation log
 
@@ -942,6 +993,16 @@ not allow. The reviewer may still choose to refuse macOS until it has a stronger
   buttons show. Two runs of the new `snapshot-set` view draw the same picture. `agent_chat` 118
   (three runs), `studio` 81 and `studio_workspace` 114 tests pass, with the one of
   `studio_workspace` that fails only as root.
+- 2026-12-16: on by default, with no setup (above). Tests: a session's folder is its own, else
+  the setting's, else Studio's (`a_sessions_folder_is_its_own_else_the_settings_else_studios`);
+  Studio's own is made at launch, a missing one is said, the home folder and the root are refused
+  (`a_folder_is_ready_to_make_missing_or_refused`); a picked folder is the next launch's, written
+  with the session, read back after a restart and launched in again when restored
+  (`a_picked_folder_is_the_sessions_across_a_restart`); each agent is found, too old, signed out
+  or missing from a PATH of stand-ins (`each_agent_is_found_too_old_signed_out_or_missing`); an
+  agent not found is not picked and says why (`an_agent_not_found_is_not_picked_and_says_why`).
+  Offscreen with stand-in agents and a stand-in login shell: the first run's chip reads Omnigraph
+  Studio where it read Local agents off, and the agent menu shows each state.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
