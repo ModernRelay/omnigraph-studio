@@ -597,6 +597,7 @@
   {
     "context": "QuestionCard",
     "bindings": {
+      "enter": "studio_agent_chat::AnswerQuestion",
       "1": ["studio_agent_chat::ChooseOption", { "index": 0 }],
       "2": ["studio_agent_chat::ChooseOption", { "index": 1 }],
       "3": ["studio_agent_chat::ChooseOption", { "index": 2 }],

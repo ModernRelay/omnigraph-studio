@@ -709,6 +709,8 @@ fn questions(request: &str, params: &Value) -> Result<Questions, String> {
                 options,
                 shape: AnswerShape {
                     words: asked.get("isOther").and_then(Value::as_bool) == Some(true),
+                    // Codex's questions take one option each.
+                    several: false,
                 },
                 place: None,
             };
@@ -1143,10 +1145,7 @@ impl Protocol for AppServer {
                     .map(Questions::answers)
                     .into_iter()
                     .flatten()
-                    .map(|(id, _, chosen)| {
-                        let chosen: Vec<&str> = chosen.into_iter().collect();
-                        (id.to_owned(), json!({"answers": chosen}))
-                    })
+                    .map(|(id, _, chosen)| (id.to_owned(), json!({"answers": chosen})))
                     .collect();
                 out.write(&json!({"id": pending.rpc_id, "result": {"answers": answers}}));
             }

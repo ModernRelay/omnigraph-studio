@@ -8,7 +8,7 @@
 
 use std::time::Instant;
 
-use agent_provider::{Access, Answer, Approval, Decision, PROVIDERS, ProviderId, ToolKind};
+use agent_provider::{Access, Answer, Decision, PROVIDERS, ProviderId, ToolKind};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -23,9 +23,9 @@ use gpui::{
     AnyElement, App, Context, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
     TextRun, Window, canvas, div, list, prelude::*, px, relative,
 };
-use markdown::{MarkdownElement, MarkdownFont, MarkdownStyle};
+use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use studio_actions::agent_chat::{
-    Allow, Deny, PlayDemo, Send, SkipQuestion, Stop, ToggleApprovalDetails,
+    Allow, AnswerQuestion, Deny, PlayDemo, Send, SkipQuestion, Stop, ToggleApprovalDetails,
 };
 use studio_theme::agent::{Ink, Tile, code_font, ink};
 use studio_ui::ds::{self, Tipped as _, Variant, radii, size, space, surface, text, timeline};
@@ -152,6 +152,14 @@ fn reply_style(window: &Window, cx: &App) -> MarkdownStyle {
     style
 }
 
+/// What the approval card in front shows, made once for it: its inspection, and its document
+/// ready to draw, if it has one.
+#[derive(Clone)]
+pub(crate) struct Inspected {
+    inspection: Rc<Inspection>,
+    document: Option<gpui::Entity<Markdown>>,
+}
+
 /// What the approval card draws of the approval in front, besides its inspection.
 struct Front {
     id: agent_provider::InteractionId,
@@ -226,6 +234,7 @@ impl Render for AgentChatPanel {
             .on_action(cx.listener(Self::deny))
             .on_action(cx.listener(Self::toggle_approval_details))
             .on_action(cx.listener(Self::choose_option))
+            .on_action(cx.listener(Self::answer_question))
             .on_action(cx.listener(Self::skip_question))
             .size_full()
             .bg(surface::document(cx))
@@ -1041,7 +1050,7 @@ impl AgentChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let shelf = self.render_shelf(now, details.clone(), cx);
+        let shelf = self.render_shelf(now, details.clone(), window, cx);
         let composer_foot = composer_foot.clone();
         let composer = self.render_composer(window, cx).into_any_element();
         // A question's card stands on the composer's foot and may rise to the view's top.
@@ -1103,22 +1112,38 @@ impl AgentChatPanel {
         &mut self,
         now: Instant,
         measured: Measured,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // What the card shows of the approval in front, taken without copying what it would do:
         // that is inspected once per approval and kept (second review of PR #232, finding 16).
         let live = self.live.clone();
-        let Some((approval, _)) = live.read(cx).conversation.approvals.front() else {
-            // No card: this view's keys decide nothing.
-            self.ledge = None;
-            return None;
+        let (approval, shown) = {
+            let Some((approval, _)) = live.read(cx).conversation.approvals.front() else {
+                // No card: this view's keys decide nothing.
+                self.ledge = None;
+                return None;
+            };
+            // Kept, or made now for a card that is new.
+            let shown = match &self.inspection {
+                Some((id, kept)) if *id == approval.id => Ok(kept.clone()),
+                _ => Err(inspect(&approval.operation)),
+            };
+            let front = Front {
+                id: approval.id.clone(),
+                title: approval.title.clone(),
+                reason: approval.reason.clone(),
+            };
+            (front, shown)
         };
-        let inspection = self.inspection_of(approval);
-        let approval = Front {
-            id: approval.id.clone(),
-            title: approval.title.clone(),
-            reason: approval.reason.clone(),
+        let Inspected {
+            inspection,
+            document,
+        } = match shown {
+            Ok(kept) => kept,
+            Err(fresh) => self.keep_inspection(&approval.id, fresh, cx),
         };
+        let verbs = inspection.verbs;
         let id = approval.id.clone();
         let decide = |decision: Decision| {
             let id = id.clone();
@@ -1128,16 +1153,18 @@ impl AgentChatPanel {
             .flex_none()
             .gap(px(space::XS))
             .child(
-                ds::button("agent-deny", "Deny")
-                    .variant(Variant::Ghost)
-                    .tip(ds::tooltip_for_action("Deny", &Deny).clear_of(&self.foot))
-                    .on_click(decide(Decision::Deny)),
+                div().debug_selector(|| "agent-deny".into()).child(
+                    ds::button("agent-deny", verbs.deny)
+                        .variant(Variant::Ghost)
+                        .tip(ds::tooltip_for_action(verbs.deny, &Deny).clear_of(&self.foot))
+                        .on_click(decide(Decision::Deny)),
+                ),
             )
             .child(
                 div().debug_selector(|| "agent-allow".into()).child(
-                    ds::button("agent-allow", "Allow once")
+                    ds::button("agent-allow", verbs.allow)
                         .variant(Variant::Primary)
-                        .tip(ds::tooltip_for_action("Allow once", &Allow).clear_of(&self.foot))
+                        .tip(ds::tooltip_for_action(verbs.allow, &Allow).clear_of(&self.foot))
                         .on_click(decide(Decision::Allow)),
                 ),
             );
@@ -1234,6 +1261,16 @@ impl AgentChatPanel {
             Some(detail) => card.detail(detail),
             None => card,
         };
+        // A document it would carry out (a plan), whole, as a reply is drawn.
+        let card = match document {
+            Some(document) => card.detail(
+                div()
+                    .debug_selector(|| "agent-approval-document".into())
+                    .pt(px(space::XS))
+                    .child(MarkdownElement::new(document, reply_style(window, cx))),
+            ),
+            None => card,
+        };
         let shown = self.shelf_progress(&approval.id, now, studio_motion::enabled(cx));
         Some(
             div()
@@ -1249,16 +1286,24 @@ impl AgentChatPanel {
         )
     }
 
-    /// What the card in front shows, made once for it rather than on every frame.
-    fn inspection_of(&mut self, approval: &Approval) -> Rc<Inspection> {
-        match &self.inspection {
-            Some((id, inspection)) if *id == approval.id => inspection.clone(),
-            _ => {
-                let inspection = Rc::new(inspect(&approval.operation));
-                self.inspection = Some((approval.id.clone(), inspection.clone()));
-                inspection
-            }
-        }
+    /// Keeps what the new card in front, `id`, shows, made once for it rather than on every
+    /// frame: its inspection, and its document ready to draw.
+    fn keep_inspection(
+        &mut self,
+        id: &agent_provider::InteractionId,
+        inspection: Inspection,
+        cx: &mut Context<Self>,
+    ) -> Inspected {
+        let document = inspection
+            .document
+            .clone()
+            .map(|document| cx.new(|cx| Markdown::new(document.into(), None, None, cx)));
+        let inspected = Inspected {
+            inspection: Rc::new(inspection),
+            document,
+        };
+        self.inspection = Some((id.clone(), inspected.clone()));
+        inspected
     }
 
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1685,17 +1730,21 @@ impl AgentChatPanel {
             )
     }
 
-    /// The question the agent asks, as a card laid over the composer.
-    /// `room`: how tall the card may be, from the composer's foot to the view's top, once
-    /// measured; its question and options scroll between its title line and its footer
+    /// The question the agent asks, as a card laid over the composer: an option answers it,
+    /// or, where it takes several, each option is picked or unpicked, and Answer sends all that
+    /// are picked. `room`: how tall the card may be, from the composer's foot to the view's top,
+    /// once measured; its question and options scroll between its title line and its footer
     /// (fourth review of #235, finding 5).
     fn render_question(&self, room: Option<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (question, _) = self.conversation(cx).question.clone()?;
+        let several = question.shape.several;
+        let picked = self.picked(&question.id).to_vec();
         let corner = radii(cx).sm;
         let options = question.options.iter().enumerate().map(|(index, option)| {
             let hover = surface::hover(cx);
             h_flex()
                 .id(("agent-option", index))
+                .debug_selector(move || format!("agent-option-{index}"))
                 .items_start()
                 .gap(px(space::MD))
                 .px(px(space::MD))
@@ -1703,6 +1752,13 @@ impl AgentChatPanel {
                 .rounded(px(corner))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
+                .when(several, |row| {
+                    row.child(ds::check_box(
+                        ("agent-option-check", index),
+                        ui::ToggleState::from(picked.contains(&index)),
+                        cx,
+                    ))
+                })
                 .child(ds::tag(format!("{}", index + 1), cx))
                 .child(
                     v_flex()
@@ -1715,12 +1771,30 @@ impl AgentChatPanel {
                 .on_click({
                     // The card it was drawn on, by its identity (round 2, finding 2).
                     let id = question.id.clone();
-                    cx.listener(move |this, _, window, cx| {
-                        this.answer(&id, Answer::Option(index), window, cx)
-                    })
+                    cx.listener(move |this, _, window, cx| this.choose(&id, index, window, cx))
                 })
         });
         let count = question.options.len().min(9);
+        // Nothing to say of a question of one option: the option says it.
+        let hint = match (several, picked.len()) {
+            (true, 0) => Some("Pick all that apply".to_owned()),
+            (true, n) => Some(format!("{n} picked")),
+            (false, _) if count > 1 => Some(format!("Press 1–{count} to choose")),
+            (false, _) => None,
+        };
+        let answer = several.then(|| {
+            div().debug_selector(|| "agent-answer".into()).child(
+                ds::button("agent-answer", "Answer")
+                    .variant(Variant::Primary)
+                    .disabled(picked.is_empty())
+                    .tip(ds::tooltip_for_action("Answer", &AnswerQuestion).clear_of(&self.foot))
+                    .on_click({
+                        // The card it was drawn on (round 2, finding 2).
+                        let id = question.id.clone();
+                        cx.listener(move |this, _, window, cx| this.answer_picked(&id, window, cx))
+                    }),
+            )
+        });
         Some(
             ds::card(cx)
                 // Every control of the card (its options and Skip) is named by this question's
@@ -1764,9 +1838,7 @@ impl AgentChatPanel {
                 )
                 .child(
                     ds::card_footer(cx)
-                        .child(div().flex_1().children(
-                            (count > 1).then(|| text::meta(format!("Press 1–{count} to choose"))),
-                        ))
+                        .child(div().flex_1().children(hint.map(text::meta)))
                         .child(
                             div().debug_selector(|| "agent-skip".into()).child(
                                 ds::button("agent-skip", "Skip")
@@ -1783,7 +1855,8 @@ impl AgentChatPanel {
                                         })
                                     }),
                             ),
-                        ),
+                        )
+                        .children(answer),
                 )
                 .into_any_element(),
         )

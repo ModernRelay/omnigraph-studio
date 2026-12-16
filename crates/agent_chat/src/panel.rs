@@ -22,7 +22,7 @@ use gpui::{
     WeakEntity, Window, px,
 };
 use studio_actions::agent_chat::{
-    Allow, ChooseOption, Deny, NewConversation, PlayDemo, Send, SkipQuestion, Stop,
+    Allow, AnswerQuestion, ChooseOption, Deny, NewConversation, PlayDemo, Send, SkipQuestion, Stop,
     ToggleApprovalDetails, UseClaudeCode, UseCodex,
 };
 use studio_ui::motion as studio_motion;
@@ -201,12 +201,15 @@ pub struct AgentChatPanel {
     pub(crate) details_open: Option<InteractionId>,
     /// The question this view last drew, so it takes the focus only when a new one is asked.
     pub(crate) question_seen: Option<InteractionId>,
+    /// The options this view's person has picked so far of the question in front, where it
+    /// takes several, in the order they were picked.
+    pub(crate) picked: Option<(InteractionId, Vec<usize>)>,
     /// The question card crossfading with the composer: shown or not, and since when.
     card: Option<(bool, Instant)>,
     /// The approval on the ledge, and when it arrived.
     pub(crate) ledge: Option<(InteractionId, Instant)>,
     /// What the approval card in front shows, made once for it.
-    pub(crate) inspection: Option<(InteractionId, Rc<crate::inspect::Inspection>)>,
+    pub(crate) inspection: Option<(InteractionId, crate::render::Inspected)>,
     pub(crate) list_width: Rc<Cell<Option<Pixels>>>,
     pub(crate) composer_width: Rc<Cell<Option<Pixels>>>,
     /// Where the part under the transcript (the approval, the composer or the question, the
@@ -379,6 +382,7 @@ impl AgentChatPanel {
             approval_open: None,
             details_open: None,
             question_seen: None,
+            picked: None,
             #[cfg(test)]
             built: std::cell::Cell::new((0, 0)),
             card: None,
@@ -835,7 +839,69 @@ impl AgentChatPanel {
         cx: &mut Context<Self>,
     ) {
         if self.live.update(cx, |live, cx| live.answer(id, answer, cx)) {
+            self.picked = None;
             window.focus(&self.composer.focus_handle(cx), cx);
+        }
+    }
+
+    /// Option `index` of question `id`: its answer, or, where the question takes several,
+    /// picked or unpicked, to be answered with the rest ([`AgentChatPanel::answer_picked`]).
+    pub(crate) fn choose(
+        &mut self,
+        id: &InteractionId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let several = self
+            .conversation(cx)
+            .question
+            .as_ref()
+            .filter(|(question, _)| question.id == *id)
+            .map(|(question, _)| (question.shape.several, question.options.len()));
+        match several {
+            Some((true, options)) if index < options => {
+                let picked = match &mut self.picked {
+                    Some((of, picked)) if of == id => picked,
+                    other => &mut other.insert((id.clone(), Vec::new())).1,
+                };
+                match picked.iter().position(|at| *at == index) {
+                    Some(at) => {
+                        picked.remove(at);
+                    }
+                    None => picked.push(index),
+                }
+                // The card is in the part under the transcript, which is cached.
+                self.under.update(cx, |_, cx| cx.notify());
+            }
+            Some((true, _)) => {}
+            _ => self.answer(id, Answer::Option(index), window, cx),
+        }
+    }
+
+    /// What this view's person has picked of question `id`.
+    pub(crate) fn picked(&self, id: &InteractionId) -> &[usize] {
+        match &self.picked {
+            Some((of, picked)) if of == id => picked,
+            _ => &[],
+        }
+    }
+
+    /// Answers question `id`, which takes several, with every option picked; nothing while
+    /// none is.
+    pub(crate) fn answer_picked(
+        &mut self,
+        id: &InteractionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picked = self.picked(id).to_vec();
+        if !picked.is_empty() {
+            let answer = Answer::Options {
+                picked,
+                words: None,
+            };
+            self.answer(id, answer, window, cx);
         }
     }
 
@@ -846,7 +912,18 @@ impl AgentChatPanel {
         cx: &mut Context<Self>,
     ) {
         if let Some(id) = self.question_seen.clone() {
-            self.answer(&id, Answer::Option(action.index), window, cx);
+            self.choose(&id, action.index, window, cx);
+        }
+    }
+
+    pub(crate) fn answer_question(
+        &mut self,
+        _: &AnswerQuestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.question_seen.clone() {
+            self.answer_picked(&id, window, cx);
         }
     }
 
