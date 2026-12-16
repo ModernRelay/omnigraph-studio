@@ -210,8 +210,13 @@ fn the_demo_streams_runs_tools_and_waits_for_the_person() {
         unreachable!()
     };
     assert_eq!(question.options.len(), 3);
+    // Answered as a view answers it: the person's choice is said in the conversation.
+    let answered = played
+        .conversation
+        .answer(&question.id, &Answer::Option(1), Instant::now())
+        .expect("the question in front takes its option");
     played.session().send(Command::Answer {
-        question: question.id,
+        question: answered.id,
         answer: Answer::Option(1),
     });
     played.turn_ended();
@@ -226,7 +231,19 @@ fn the_demo_streams_runs_tools_and_waits_for_the_person() {
             window: 200_000
         })
     );
-    assert_eq!(conversation.entries.len(), 3, "message, trace, reply");
+    // The person's answer is said where they gave it: below the reply that asked, above the
+    // one that answers it (fourth review of #235, finding 2).
+    let kinds: Vec<&str> = conversation
+        .entries
+        .iter()
+        .map(|entry| match &entry.kind {
+            EntryKind::User(_) => "user",
+            EntryKind::Trace(_) => "trace",
+            EntryKind::Reply(_) => "reply",
+            EntryKind::Notice { .. } => "notice",
+        })
+        .collect();
+    assert_eq!(kinds, ["user", "trace", "reply", "user", "reply"]);
     assert_eq!(
         played.shape(1),
         [
@@ -252,8 +269,17 @@ fn the_demo_streams_runs_tools_and_waits_for_the_person() {
     let reply = played.reply(2);
     assert!(reply.starts_with("The flicker came from clearing **every**"));
     assert!(
-        reply.ends_with("All 13 type table tests pass.\n\nOkay, leaving it at the one-line fix."),
-        "the answer to the question follows in the same reply: {reply}"
+        reply.ends_with("All 13 type table tests pass."),
+        "the reply that asked ends where it asked: {reply}"
+    );
+    assert!(matches!(
+        &conversation.entries[3].kind,
+        EntryKind::User(said) if said == &answered.options[1].label
+    ));
+    assert_eq!(
+        played.reply(4),
+        "Okay, leaving it at the one-line fix.",
+        "what the turn wrote after the answer is a reply below it"
     );
 }
 

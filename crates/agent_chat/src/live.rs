@@ -1120,36 +1120,10 @@ impl LiveSession {
         answer: Answer,
         cx: &mut Context<Self>,
     ) -> bool {
-        let takes = self
-            .conversation
-            .question
-            .as_ref()
-            .is_some_and(|(question, _)| {
-                question.id == *id
-                    && match &answer {
-                        Answer::Option(index) => *index < question.options.len(),
-                        Answer::Text(_) => question.shape.words,
-                        Answer::Skip => true,
-                    }
-            });
-        if !takes {
-            return false;
-        }
-        let Some(question) = self.conversation.take_question(id) else {
+        let now = studio_motion::now(cx);
+        let Some(question) = self.conversation.answer(id, &answer, now) else {
             return false;
         };
-        let said = match &answer {
-            Answer::Option(index) => question
-                .options
-                .get(*index)
-                .map(|option| option.label.clone()),
-            Answer::Text(text) => Some(text.clone()),
-            Answer::Skip => None,
-        };
-        if let Some(said) = said {
-            let now = studio_motion::now(cx);
-            self.conversation.push_user(said, now);
-        }
         self.send_command(Command::Answer {
             question: question.id,
             answer,
