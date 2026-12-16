@@ -124,18 +124,39 @@ pub struct SavedSession {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub journal: u64,
     /// The provider's own conversation (Claude Code's session, Codex's thread), which the
-    /// agent resumes when the person next writes, so it remembers what was said.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_session: Option<String>,
-    /// The canonical folder `provider_session` ran in, which a resume must run in too. A
-    /// session kept before Studio wrote it (third review of PR #232, finding 10) has none,
+    /// agent resumes when the person next writes, so it remembers what was said: with the
+    /// agent that named it and the canonical folder it ran in. A session kept before Studio
+    /// wrote them together (`provider_session` and `provider_session_folder` apart) has none,
     /// and its agent starts fresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_session_folder: Option<PathBuf>,
+    pub provider_conversation: Option<KeptConversation>,
     /// The folder picked for the session under its composer, where its agent works in place of
     /// the setting's or Studio's own. None picked: the session follows them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+}
+
+/// The provider's own conversation as a session keeps it: the agent whose it is, its id and the
+/// canonical folder it ran in, one value. An id is never kept apart from the agent that named
+/// it, so a session whose agent changed (to the demo's, say) never hands it to another
+/// (fourth review of PR #232, finding 7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptConversation {
+    /// The program of the agent that named it: `claude` or `codex`.
+    pub provider: String,
+    pub id: String,
+    pub folder: PathBuf,
+}
+
+impl KeptConversation {
+    /// The agent whose it is; `None` for a program this Studio does not run, whose conversation
+    /// is never resumed.
+    pub fn provider_id(&self) -> Option<ProviderId> {
+        agent_provider::PROVIDERS
+            .iter()
+            .find(|provider| provider.program == self.provider)
+            .map(|provider| provider.id)
+    }
 }
 
 /// The program of a session written before live execution: the demo's, Claude Code.
@@ -173,8 +194,7 @@ impl SavedSession {
             draft: String::new(),
             working: false,
             journal: 0,
-            provider_session: None,
-            provider_session_folder: None,
+            provider_conversation: None,
             folder: None,
         }
     }
@@ -192,8 +212,7 @@ impl SavedSession {
             model_name: self.model_name.clone(),
             usage: self.usage,
             working: self.working,
-            provider_session: self.provider_session.clone(),
-            provider_session_folder: self.provider_session_folder.clone(),
+            provider_conversation: self.provider_conversation.clone(),
             folder: self.folder.clone(),
         }
     }
@@ -224,8 +243,7 @@ impl SavedSession {
             model_name,
             usage,
             working,
-            provider_session,
-            provider_session_folder,
+            provider_conversation,
             folder,
         } = head;
         self.title = title;
@@ -240,8 +258,7 @@ impl SavedSession {
         self.model_name = model_name;
         self.usage = usage;
         self.working = working;
-        self.provider_session = provider_session;
-        self.provider_session_folder = provider_session_folder;
+        self.provider_conversation = provider_conversation;
         self.folder = folder;
     }
 
@@ -1164,11 +1181,16 @@ pub(crate) fn bound(session: &mut SavedSession) {
     let meta = BUDGET.meta_bytes;
     bound_start(&mut session.title, meta);
     bound_start(&mut session.provider, meta);
-    for text in [&mut session.model_name, &mut session.provider_session]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(text) = &mut session.model_name {
         bound_start(text, meta);
+    }
+    // An id is whole or useless: one past the bound is not kept, and the agent starts fresh.
+    if session
+        .provider_conversation
+        .as_ref()
+        .is_some_and(|kept| kept.id.len() > meta || kept.provider.len() > meta)
+    {
+        session.provider_conversation = None;
     }
     for entry in &mut session.entries {
         // Only an entry past its bounds is copied out of what it shares.
@@ -2277,7 +2299,11 @@ mod tests {
 
         let mut unwritable = said("a", noon() + 1);
         unwritable.folder = Some(PathBuf::from(std::ffi::OsStr::from_bytes(b"/work/\xff")));
-        unwritable.provider_session_folder = unwritable.folder.clone();
+        unwritable.provider_conversation = Some(KeptConversation {
+            provider: "claude".to_owned(),
+            id: "s1".to_owned(),
+            folder: unwritable.folder.clone().unwrap(),
+        });
         store.put(unwritable);
         studio_settings::writes_done();
         assert_eq!(

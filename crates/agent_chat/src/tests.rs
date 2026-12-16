@@ -1675,7 +1675,8 @@ fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppConte
     live_agents(folder.path(), cx);
     let canonical = folder.path().canonicalize().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    let kept = |provider_session: Option<(&str, &std::path::Path)>, cx: &mut VisualTestContext| {
+    let kept = |provider_session: Option<(&str, &str, &std::path::Path)>,
+                cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
             let now = studio_ui::motion::now(cx);
             let mut saved = crate::seeds::demo_sessions(now, sessions::now_ms())
@@ -1684,8 +1685,12 @@ fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppConte
                 .unwrap();
             saved.id = crate::live::new_id();
             saved.demo = false;
-            saved.provider_session = provider_session.map(|(id, _)| id.to_owned());
-            saved.provider_session_folder = provider_session.map(|(_, folder)| folder.to_owned());
+            saved.provider_conversation =
+                provider_session.map(|(provider, id, folder)| sessions::KeptConversation {
+                    provider: provider.to_owned(),
+                    id: id.to_owned(),
+                    folder: folder.to_owned(),
+                });
             let id = saved.id.clone();
             store(cx).unwrap().update(cx, |store, cx| {
                 store.put(saved);
@@ -1726,7 +1731,7 @@ fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppConte
 
     // The agent's conversation was kept: it is asked for. The stand-in names another, so the
     // conversation says it starts fresh, and keeps the new one.
-    let id = kept(Some(("s_kept", &canonical)), cx);
+    let id = kept(Some(("claude", "s_kept", &canonical)), cx);
     panel.update_in(cx, |panel, window, cx| {
         panel.switch_session(&id, window, cx)
     });
@@ -1747,22 +1752,17 @@ fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppConte
         })
     );
 
-    // Third review of PR #232, finding 10: one kept in another folder, or kept before Studio
-    // wrote where it ran, is not resumed; the conversation says it starts fresh first.
+    // Third review of PR #232, finding 10: one kept in another folder is not resumed; nor,
+    // fourth review, finding 7, one another agent named (Codex's thread, in a session now
+    // Claude Code's), nor one of an agent this Studio does not run. The conversation says it
+    // starts fresh first.
     let other = elsewhere.path().canonicalize().unwrap();
-    for provider_session in [Some(("s_elsewhere", other.as_path())), None] {
-        let id = kept(provider_session, cx);
-        if provider_session.is_none() {
-            // Kept with its conversation but not where it ran, as Studio kept it before.
-            cx.update(|_, cx| {
-                store(cx).unwrap().update(cx, |store, cx| {
-                    let mut saved = store.get(&id).cloned().unwrap();
-                    saved.provider_session = Some("s_unplaced".to_owned());
-                    store.put(saved);
-                    cx.notify();
-                })
-            });
-        }
+    for provider_session in [
+        ("claude", "s_elsewhere", other.as_path()),
+        ("codex", "th_codex", canonical.as_path()),
+        ("gemini", "g_other", canonical.as_path()),
+    ] {
+        let id = kept(Some(provider_session), cx);
         panel.update_in(cx, |panel, window, cx| {
             panel.switch_session(&id, window, cx)
         });
@@ -1872,8 +1872,11 @@ fn a_refused_resume_sends_nothing_and_the_next_message_starts_fresh(cx: &mut Tes
         saved.demo = false;
         saved.provider = agent_provider::ProviderId::Codex.info().program.to_owned();
         saved.model_id = None;
-        saved.provider_session = Some("th_kept".to_owned());
-        saved.provider_session_folder = Some(canonical.clone());
+        saved.provider_conversation = Some(sessions::KeptConversation {
+            provider: "codex".to_owned(),
+            id: "th_kept".to_owned(),
+            folder: canonical.clone(),
+        });
         let id = saved.id.clone();
         store(cx).unwrap().update(cx, |store, cx| {
             store.put(saved);
@@ -1971,8 +1974,11 @@ fn a_conversation_open_in_another_studio_is_not_resumed(cx: &mut TestAppContext)
             .unwrap();
         saved.id = crate::live::new_id();
         saved.demo = false;
-        saved.provider_session = Some("s_shared".to_owned());
-        saved.provider_session_folder = Some(canonical.clone());
+        saved.provider_conversation = Some(sessions::KeptConversation {
+            provider: "claude".to_owned(),
+            id: "s_shared".to_owned(),
+            folder: canonical.clone(),
+        });
         let id = saved.id.clone();
         store(cx).unwrap().update(cx, |store, cx| {
             store.put(saved);
@@ -2640,7 +2646,7 @@ fn a_live_session_read_after_studio_was_killed_mid_turn_resumes_its_agent(cx: &m
         std::fs::read(&journal).is_ok_and(|bytes| {
             crate::journal::records(&bytes).iter().any(|record| {
                 record.head.working
-                    && record.head.provider_session.is_some()
+                    && record.head.provider_conversation.is_some()
                     && !record.ops.is_empty()
             })
         })
@@ -2664,13 +2670,13 @@ fn a_live_session_read_after_studio_was_killed_mid_turn_resumes_its_agent(cx: &m
     assert!(!read.working);
     assert!(!read.demo, "still the live agent's");
     assert_eq!(read.provider_id(), agent_provider::ProviderId::ClaudeCode);
-    assert!(
-        read.provider_session.is_some(),
-        "its conversation, to resume"
-    );
+    let conversation = read
+        .provider_conversation
+        .expect("its conversation, to resume");
+    assert_eq!(conversation.provider, "claude", "whose it is");
     assert_eq!(
-        read.provider_session_folder,
-        Some(folder.path().canonicalize().unwrap()),
+        conversation.folder,
+        folder.path().canonicalize().unwrap(),
         "where it ran"
     );
 }
@@ -4246,6 +4252,74 @@ fn turning_local_agents_off_stops_every_probe(cx: &mut TestAppContext) {
     assert!(
         probed.iter().any(|(_, stopped)| !stopped),
         "probes run again once local agents are on: {probed:?}"
+    );
+}
+
+/// Fourth review of PR #232, finding 7: turning the demo on in an idle Codex conversation made
+/// the session Claude Code's and kept Codex's thread id apart from the agent that named it, so
+/// once saved and read again it was passed to `claude --resume`. The kept conversation carries
+/// its agent; restored, it is still Codex's, and Claude Code never resumes it.
+#[gpui::test]
+fn a_kept_conversation_stays_its_agents_across_the_demo(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let canonical = folder.path().canonicalize().unwrap();
+    let (_workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    let mut saved = sessions::SavedSession::empty(&crate::live::new_id());
+    saved.provider = agent_provider::ProviderId::Codex.info().program.to_owned();
+    saved.demo = false;
+    saved
+        .entries
+        .push(std::sync::Arc::new(sessions::SavedEntry::User {
+            text: "Earlier".to_owned(),
+        }));
+    saved.provider_conversation = Some(sessions::KeptConversation {
+        provider: "codex".to_owned(),
+        id: "th_codex".to_owned(),
+        folder: canonical.clone(),
+    });
+    let id = saved.id.clone();
+    store.update(cx, |store, _| store.put(saved));
+    let live = cx
+        .update(|_, cx| crate::live::live(&id, &store, cx))
+        .expect("restored");
+    live.update(cx, |live, cx| live.set_demo(true, cx));
+    assert_eq!(
+        live.read_with(cx, |live, _| live.provider),
+        agent_provider::ProviderId::ClaudeCode,
+        "the demo is Claude Code's"
+    );
+
+    // Saved and read again, as a restart would.
+    live.update(cx, |live, cx| live.persist_now(cx));
+    cx.run_until_parked();
+    let kept = store.read_with(cx, |store, _| store.get(&id).cloned().unwrap());
+    assert_eq!(
+        kept.provider_conversation
+            .as_ref()
+            .map(|kept| kept.provider.as_str()),
+        Some("codex"),
+        "kept with the agent that named it"
+    );
+    let mut again = kept.clone();
+    again.id = crate::live::new_id();
+    let again_id = again.id.clone();
+    store.update(cx, |store, _| store.put(again));
+    let again = cx
+        .update(|_, cx| crate::live::live(&again_id, &store, cx))
+        .expect("restored");
+    again.update(cx, |live, cx| live.set_demo(false, cx));
+    let resume = cx.update(|_, cx| again.read(cx).next_launch(cx).map(|next| next.resume));
+    assert_eq!(resume, Ok(None), "Claude Code never resumes Codex's thread");
+    assert_eq!(
+        again.read_with(cx, |live, _| live.provider_session.clone()),
+        Some(crate::launch::ProviderSession {
+            id: "th_codex".to_owned(),
+            provider: agent_provider::ProviderId::Codex,
+            folder: canonical,
+        }),
+        "still Codex's"
     );
 }
 

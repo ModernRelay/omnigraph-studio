@@ -95,6 +95,25 @@ impl ProviderSession {
         })
     }
 
+    /// It as a session keeps it.
+    pub fn kept(&self) -> crate::sessions::KeptConversation {
+        crate::sessions::KeptConversation {
+            provider: self.provider.info().program.to_owned(),
+            id: self.id.clone(),
+            folder: self.folder.clone(),
+        }
+    }
+
+    /// A conversation a session kept, with the agent that named it; `None` for an agent this
+    /// Studio does not run.
+    pub fn of_kept(kept: &crate::sessions::KeptConversation) -> Option<Self> {
+        Some(Self {
+            id: kept.id.clone(),
+            provider: kept.provider_id()?,
+            folder: kept.folder.clone(),
+        })
+    }
+
     /// Whether a generation of `provider`, live or the demo, working in the canonical `folder`,
     /// may resume it: the same agent, live, in the same folder. Anything else would continue a
     /// conversation in a context it never ran in.
