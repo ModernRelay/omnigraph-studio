@@ -39,7 +39,19 @@ impl Provider for Codex {
 struct Pending {
     rpc_id: Value,
     questions: Option<Questions>,
+    /// For an approval of a file change, the item whose changes it shows, and why it was asked:
+    /// a revision of those changes asks again (fourth review of PR #232, finding 1).
+    files: Option<FilesAsked>,
 }
+
+/// What an approval of a file change rests on: the item that holds its changes.
+struct FilesAsked {
+    item: String,
+    reason: Option<String>,
+}
+
+/// How an approval of a file change is titled, whenever it is asked.
+const FILES_TITLE: &str = "Apply these changes?";
 
 /// The message the server was given, from Studio's `turn/start` to the turn's end: Studio's
 /// request, the JSON-RPC id that asked, the server's turn once the answer to that request names
@@ -475,7 +487,7 @@ impl AppServer {
             "item/fileChange/requestApproval" => self
                 .file_operation(tool_id.as_deref(), params)
                 .map(|operation| Asked::Approval {
-                    title: "Apply these changes?",
+                    title: FILES_TITLE,
                     operation,
                 }),
             "item/tool/requestUserInput" => questions(&request, params).map(Asked::Questions),
@@ -498,11 +510,16 @@ impl AppServer {
         };
         match asked {
             Asked::Approval { title, operation } => {
+                let files = matches!(operation, Operation::Files { .. }).then(|| FilesAsked {
+                    item: tool_id.clone().unwrap_or_default(),
+                    reason: reason.clone(),
+                });
                 given.asks.insert(
                     request.clone(),
                     Pending {
                         rpc_id,
                         questions: None,
+                        files,
                     },
                 );
                 out.emit(Delta::Approval {
@@ -525,6 +542,7 @@ impl AppServer {
                     Pending {
                         rpc_id,
                         questions: Some(questions),
+                        files: None,
                     },
                 );
             }
@@ -540,7 +558,11 @@ impl AppServer {
                 "it would also let it write anywhere under {root} for the rest of the session"
             ));
         }
-        let item = item.ok_or("it named no change")?;
+        self.files_of(item.ok_or("it named no change")?)
+    }
+
+    /// The operation the changes of item `item` are now, as this turn was last shown them.
+    fn files_of(&self, item: &str) -> Result<Operation, String> {
         let changes = self.given.as_ref().map(|given| &given.changes);
         match changes.and_then(|changes| changes.get(item)) {
             Some(Ok(changes)) if !changes.is_empty() => Ok(Operation::Files {
@@ -549,6 +571,75 @@ impl AppServer {
             Some(Ok(_)) => Err("it showed no file of the change".to_owned()),
             Some(Err(why)) => Err(why.clone()),
             None => Err("it did not show the change first".to_owned()),
+        }
+    }
+
+    /// Codex says what the changes of item `item` are, when it starts the item and each time
+    /// it revises the patch (`item/fileChange/patchUpdated`). An approval that waits on those
+    /// changes showed what they were, so it no longer describes what it would allow: it is
+    /// withdrawn, and asked again about the changes as they are now, under a new instance, so a
+    /// decision on the card that showed the old ones reaches nothing; changes Studio cannot show
+    /// whole are declined (fourth review of PR #232, finding 1).
+    fn revise_changes(&mut self, item: &str, changes: Option<&Value>, out: &Out) {
+        let changes: Result<Vec<FileChange>, String> = changes
+            .and_then(Value::as_array)
+            .ok_or_else(|| "it gave no changes".to_owned())
+            .and_then(|changes| changes.iter().map(file_change).collect());
+        let Some(given) = &mut self.given else {
+            return;
+        };
+        if given.changes.get(item) == Some(&changes) {
+            return;
+        }
+        given.changes.insert(item.to_owned(), changes);
+        let waiting: Vec<String> = given
+            .asks
+            .iter()
+            .filter(|(_, pending)| pending.files.as_ref().is_some_and(|f| f.item == item))
+            .map(|(request, _)| request.clone())
+            .collect();
+        for request in waiting {
+            let operation = self.files_of(item);
+            let Some(given) = &mut self.given else {
+                return;
+            };
+            out.emit(Delta::Resolved {
+                id: InteractionId::of_program(request.clone(), 0),
+            });
+            match operation {
+                Ok(operation) => {
+                    let reason = given
+                        .asks
+                        .get(&request)
+                        .and_then(|pending| pending.files.as_ref())
+                        .and_then(|files| files.reason.clone());
+                    out.emit(Delta::Notice(
+                        "Codex changed what it proposes while you were asked; Studio asks again \
+                         about the changes as they are now."
+                            .to_owned(),
+                    ));
+                    out.emit(Delta::Approval {
+                        approval: Approval {
+                            id: InteractionId::of_program(request, 0),
+                            item: None,
+                            title: FILES_TITLE.to_owned(),
+                            reason,
+                            operation,
+                        },
+                        item_key: Some(item.to_owned()),
+                    });
+                }
+                Err(why) => {
+                    if let Some(pending) = given.asks.remove(&request) {
+                        self.refuse(
+                            pending.rpc_id,
+                            "item/fileChange/requestApproval",
+                            &format!("it changed what it proposes, and {why}"),
+                            out,
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -767,17 +858,10 @@ impl AppServer {
                     .detail(item.get("command").and_then(Value::as_str)),
             ),
             "fileChange" => {
-                let changes: Result<Vec<FileChange>, String> = item
-                    .get("changes")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| "it gave no changes".to_owned())
-                    .and_then(|changes| changes.iter().map(file_change).collect());
-                if let Some(given) = &mut self.given {
-                    if started {
-                        given.changes.insert(key.clone(), changes);
-                    } else {
-                        given.changes.remove(&key);
-                    }
+                if started {
+                    self.revise_changes(&key, item.get("changes"), out);
+                } else if let Some(given) = &mut self.given {
+                    given.changes.remove(&key);
                 }
                 let paths: Vec<&str> = item
                     .get("changes")
@@ -1184,6 +1268,11 @@ impl Protocol for AppServer {
                 if let Some(item) = params.get("item") {
                     self.item(item, true, out);
                 }
+            }
+            // A revised patch for a change under way: what its approval shows is replaced.
+            (None, "item/fileChange/patchUpdated") => {
+                let item = text(&params, "itemId").to_owned();
+                self.revise_changes(&item, params.get("changes"), out);
             }
             (None, "item/completed") => {
                 if let Some(item) = params.get("item") {
