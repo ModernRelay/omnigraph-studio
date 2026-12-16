@@ -5,7 +5,9 @@
 //! are on. It is kept, and taken again when the agent menu opens and the last is older than
 //! [`LOOK_AGAIN_AFTER`], when the panel is first shown, and when the person asks (which also reads
 //! the login shell's PATH again, for an agent installed since). A launch reads the same answer:
-//! an agent the look found unusable is not started, and the conversation says why.
+//! an agent the look found unusable is not started, and the conversation says why. Each agent a
+//! look finds is then asked which models it has (`models.rs`); a look the person asks for
+//! forgets what they said, so they are asked again.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -57,6 +59,11 @@ pub(crate) fn look(fresh: bool, cx: &mut App) {
         return;
     }
     state.looking = true;
+    // Asked again, each program says again which models it has: one installed since may offer
+    // others.
+    if fresh {
+        crate::models::forget(cx);
+    }
     let detect = cx.try_global::<Detector>().copied().unwrap_or_default().0;
     let look = cx.background_spawn(async move {
         PROVIDERS
@@ -72,6 +79,8 @@ pub(crate) fn look(fresh: bool, cx: &mut App) {
             state.at = Some(Instant::now());
             state.looking = false;
             for session in live::all(cx) {
+                // Each agent found is asked which models it has before the menu is opened.
+                crate::models::want(&session, cx);
                 session.update(cx, |_, cx| {
                     cx.emit(LiveEvent::Named);
                     cx.notify();

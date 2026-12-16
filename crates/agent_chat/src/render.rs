@@ -1322,17 +1322,44 @@ impl AgentChatPanel {
         let spoken = live.conversation.model.clone();
         let has_value = !self.composer.read(cx).text(cx).trim().is_empty();
         let info = provider.info();
-        let model = info.models[chosen].label;
-        let model_label = if chosen == 0 {
-            model_name(spoken.as_deref()).unwrap_or_else(|| model.to_owned())
-        } else {
-            model.to_owned()
+        // What its program said it offers, else its row's list.
+        let shown = crate::models::shown(live, provider, cx);
+        let chosen = chosen.map(str::to_owned);
+        let effort = live.shown_effort().map(str::to_owned);
+        let model_label = match &chosen {
+            Some(id) => shown
+                .offered
+                .model(Some(id))
+                .map_or_else(|| id.clone(), |model| model.label.clone()),
+            None => {
+                model_name(spoken.as_deref()).unwrap_or_else(|| crate::models::DEFAULT.to_owned())
+            }
         };
+        // The efforts the model offers, as its program said; a chosen one the program did not
+        // list stays shown beside the default, so it can be taken back.
+        let mut efforts = shown.efforts(chosen.as_deref());
+        if efforts.is_empty()
+            && let Some(effort) = &effort
+        {
+            efforts = [None, Some(effort.clone())]
+                .into_iter()
+                .map(|id| crate::models::Choice {
+                    label: id.as_deref().map_or_else(
+                        || crate::models::DEFAULT.to_owned(),
+                        crate::models::capitalized,
+                    ),
+                    id,
+                    about: None,
+                })
+                .collect();
+        }
+        let offers_effort = !efforts.is_empty();
         // A tab keeps its conversation's agent once anything was said in it.
         let other_agents = self.can_change_agent(cx);
 
         let entity = cx.entity().downgrade();
-        let current = (provider, chosen);
+        let session = self.live.clone();
+        let current = (provider, chosen.clone());
         // Not while a turn runs: its program would go with what it was doing (finding 8).
         let may_switch = live.may_switch();
         let model_select = PopoverMenu::new("agent-model-menu")
@@ -1354,12 +1381,18 @@ impl AgentChatPanel {
             )
             .menu(move |window, cx| {
                 let entity = entity.clone();
-                // Which agents are here, looked for again when the last look is old.
+                let session = session.clone();
+                let current = current.clone();
+                // Which agents are here, looked for again when the last look is old, and which
+                // models each offers, asked once for where it would run.
                 crate::found::look(false, cx);
-                Some(ds::menu::ContextMenu::build(
-                    window,
-                    cx,
-                    move |mut menu, _, cx| {
+                crate::models::want(&session, cx);
+                let observed = session.clone();
+                // Built again while open, as a look or an answer lands: each notifies the
+                // session. It still closes on a pick.
+                let menu =
+                    ds::menu::ContextMenu::build_persistent(window, cx, move |menu, _, cx| {
+                        let mut menu = menu.keep_open_on_confirm(false);
                         for info in PROVIDERS
                             .iter()
                             .filter(|info| other_agents || info.id == current.0)
@@ -1372,22 +1405,37 @@ impl AgentChatPanel {
                             if !usable {
                                 continue;
                             }
-                            for (index, model) in info.models.iter().enumerate() {
+                            let shown = crate::models::shown(session.read(cx), info.id, cx);
+                            if let Some((note, why)) = shown.note(info.label) {
+                                let note = ds::menu::ContextMenuEntry::new(note)
+                                    .icon(match shown.source {
+                                        crate::models::Source::Asking => IconName::Clock,
+                                        _ => IconName::Info,
+                                    })
+                                    .disabled(true);
+                                menu = menu.item(match why {
+                                    Some(why) => note.aside(why),
+                                    None => note,
+                                });
+                            }
+                            let provider = info.id;
+                            for choice in shown.models() {
                                 let entity = entity.clone();
-                                let provider = info.id;
-                                menu = menu.toggleable_entry(
-                                    model.label,
-                                    current == (provider, index),
-                                    ui::IconPosition::Start,
-                                    None,
+                                let toggled = current == (provider, choice.id.clone());
+                                let id = choice.id;
+                                menu = menu.item(choice_row(
+                                    choice.label,
+                                    choice.about,
+                                    toggled,
                                     move |window, cx| {
+                                        let id = id.clone();
                                         entity
                                             .update(cx, |this, cx| {
-                                                this.choose_model(provider, index, window, cx)
+                                                this.choose_model(provider, id, window, cx)
                                             })
                                             .ok();
                                     },
-                                );
+                                ));
                             }
                         }
                         if crate::found::can_look(cx) {
@@ -1398,9 +1446,67 @@ impl AgentChatPanel {
                             );
                         }
                         menu
-                    },
-                ))
+                    });
+                menu.update(cx, |_, cx| {
+                    cx.observe_in(&observed, window, |menu, _, window, cx| {
+                        menu.rebuild(window, cx)
+                    })
+                    .detach()
+                });
+                Some(menu)
             });
+        let entity = cx.entity().downgrade();
+        // The effort alone, after the icon for reasoning: the pill stays short beside the
+        // model's and the access's.
+        let effort_label = effort.as_deref().map_or_else(
+            || crate::models::DEFAULT.to_owned(),
+            crate::models::capitalized,
+        );
+        let effort_select = offers_effort.then(|| {
+            let chosen_effort = effort.clone();
+            PopoverMenu::new("agent-effort-menu")
+                .with_handle(self.effort_menu.clone())
+                .anchor(gpui::Anchor::BottomLeft)
+                .trigger(
+                    ds::value_select("agent-effort", effort_label)
+                        .start_icon(Icon::new(IconName::ToolThink))
+                        .disabled(!may_switch)
+                        .when(!self.effort_menu.is_deployed(), |select| {
+                            select.tip(ds::tooltip(if may_switch {
+                                "Choose how much the model reasons before it answers"
+                            } else {
+                                "Stop the agent, or let it finish, to change its effort"
+                            }))
+                        }),
+                )
+                .menu(move |window, cx| {
+                    let entity = entity.clone();
+                    let efforts = efforts.clone();
+                    let chosen_effort = chosen_effort.clone();
+                    Some(ds::menu::ContextMenu::build(
+                        window,
+                        cx,
+                        move |mut menu, _, _| {
+                            menu = menu.header("Effort");
+                            for choice in efforts.iter().cloned() {
+                                let entity = entity.clone();
+                                let toggled = chosen_effort == choice.id;
+                                let id = choice.id;
+                                menu = menu.item(choice_row(
+                                    choice.label,
+                                    choice.about,
+                                    toggled,
+                                    move |_, cx| {
+                                        let id = id.clone();
+                                        entity.update(cx, |this, cx| this.set_effort(id, cx)).ok();
+                                    },
+                                ));
+                            }
+                            menu
+                        },
+                    ))
+                })
+        });
         let entity = cx.entity().downgrade();
         // What the program was told at launch, and so what is left to the person (finding 2):
         // in the agent's own words, as its row in the provider table says them. Not while a
@@ -1491,6 +1597,13 @@ impl AgentChatPanel {
                                     .debug_selector(|| "agent-model-select".into())
                                     .child(model_select),
                             )
+                            .when_some(effort_select, |strip, effort_select| {
+                                strip.child(
+                                    div()
+                                        .debug_selector(|| "agent-effort-select".into())
+                                        .child(effort_select),
+                                )
+                            })
                             .child(
                                 div()
                                     .debug_selector(|| "agent-access-select".into())
@@ -1875,6 +1988,23 @@ fn tokens_label(tokens: u64) -> String {
         0..=999 => tokens.to_string(),
         1_000..=999_999 => format!("{}k", (tokens as f64 / 1000.).round()),
         _ => format!("{:.1}M", tokens as f64 / 1_000_000.),
+    }
+}
+
+/// A row of the model or the effort menu: its name, ticked when chosen, and what is said of it
+/// under the pointer.
+fn choice_row(
+    label: String,
+    about: Option<String>,
+    toggled: bool,
+    handler: impl Fn(&mut Window, &mut App) + 'static,
+) -> ds::menu::ContextMenuEntry {
+    let row = ds::menu::ContextMenuEntry::new(label)
+        .toggleable(ui::IconPosition::Start, toggled)
+        .handler(handler);
+    match about {
+        Some(about) => row.aside(about),
+        None => row,
     }
 }
 

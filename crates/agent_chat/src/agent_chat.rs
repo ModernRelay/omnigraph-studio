@@ -19,6 +19,7 @@ mod inspect;
 mod journal;
 mod launch;
 mod live;
+mod models;
 mod motion;
 mod pacer;
 mod panel;

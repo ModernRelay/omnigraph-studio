@@ -85,8 +85,16 @@ pub struct SavedSession {
     /// none, and is Claude Code's demo.
     #[serde(default = "demo_provider")]
     pub provider: String,
-    #[serde(default)]
-    pub model: usize,
+    /// The model chosen as Studio before model ids kept it: its place in Claude Code's fixed
+    /// list ([`LEGACY_MODELS`]). Read, never written: [`Self::model`] reads it.
+    #[serde(default, rename = "model", skip_serializing)]
+    pub legacy_model: usize,
+    /// The model chosen, by the id its program gave; none: the program's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// The effort chosen for it, by the id its program gave; none: the model's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Played by the demo. Every session written before live execution was.
     #[serde(default = "written_by_the_demo")]
     pub demo: bool,
@@ -141,6 +149,10 @@ pub(crate) fn written_by_the_demo() -> bool {
     true
 }
 
+/// The models Studio offered Claude Code, by place, before it kept a model's id: Default (the
+/// program's own), then its aliases. A session kept then names its model by its place here.
+const LEGACY_MODELS: [Option<&str>; 4] = [None, Some("opus"), Some("sonnet"), Some("haiku")];
+
 impl SavedSession {
     /// A session with nothing in it.
     pub fn empty(id: &str) -> Self {
@@ -148,7 +160,9 @@ impl SavedSession {
             id: id.to_owned(),
             title: String::new(),
             provider: ProviderId::ClaudeCode.info().program.to_owned(),
-            model: 0,
+            legacy_model: 0,
+            model_id: None,
+            effort: None,
             demo: true,
             created_ms: 0,
             updated_ms: 0,
@@ -170,7 +184,8 @@ impl SavedSession {
         Head {
             title: self.title.clone(),
             provider: self.provider.clone(),
-            model: self.model,
+            model_id: self.model(),
+            effort: self.effort.clone(),
             demo: self.demo,
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
@@ -183,12 +198,26 @@ impl SavedSession {
         }
     }
 
+    /// The model chosen: by its id, or, in a session kept before ids were, by its place in the
+    /// list Studio offered then (Codex's held only its default).
+    pub fn model(&self) -> Option<String> {
+        if self.model_id.is_some() || self.provider_id() != ProviderId::ClaudeCode {
+            return self.model_id.clone();
+        }
+        LEGACY_MODELS
+            .get(self.legacy_model)
+            .copied()
+            .flatten()
+            .map(str::to_owned)
+    }
+
     /// Takes `head` as its own: everything of it but its entries, draft and journal state.
     pub fn set_head(&mut self, head: Head) {
         let Head {
             title,
             provider,
-            model,
+            model_id,
+            effort,
             demo,
             created_ms,
             updated_ms,
@@ -201,7 +230,10 @@ impl SavedSession {
         } = head;
         self.title = title;
         self.provider = provider;
-        self.model = model;
+        // The head names its model by id, as the session is written.
+        self.legacy_model = 0;
+        self.model_id = model_id;
+        self.effort = effort;
         self.demo = demo;
         self.created_ms = created_ms;
         self.updated_ms = updated_ms;
@@ -1617,7 +1649,7 @@ mod tests {
         let session = full(&mut store, "s1").expect("read");
         assert_eq!(session.journal, 2, "its record applied");
         assert_eq!(session.provider, "claude");
-        assert_eq!(session.model, 0);
+        assert_eq!(session.model(), None);
         assert!(session.demo);
         assert_eq!(session.provider_id(), ProviderId::ClaudeCode);
         let row: history::IndexRow = serde_json::from_str(

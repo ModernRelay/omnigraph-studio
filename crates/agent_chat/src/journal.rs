@@ -34,14 +34,17 @@ pub const CRASH_NOTICE: &str = "Studio stopped before this turn finished. Nothin
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub title: String,
-    /// The agent's program, model and whether the demo plays it ([`SavedSession::provider`]),
-    /// with its defaults: a record written before live execution is the demo's.
+    /// The agent's program and whether the demo plays it ([`SavedSession::provider`]), with
+    /// their defaults: a record written before live execution is the demo's.
     #[serde(default = "crate::sessions::demo_provider")]
     pub provider: String,
-    #[serde(default)]
-    pub model: usize,
     #[serde(default = "crate::sessions::written_by_the_demo")]
     pub demo: bool,
+    /// The model and effort chosen, by the ids its program gave ([`SavedSession::model_id`]).
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
     #[serde(default)]

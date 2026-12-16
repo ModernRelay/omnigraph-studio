@@ -2,9 +2,9 @@
 //! finding 1).
 //!
 //! A **generation** is one run of a session's program. It is started from a [`LaunchConfig`],
-//! validated once and fixed for the generation's life: the agent, its model, the demo or a
-//! live program, the working folder (canonical, checked off the main thread), the access its
-//! program was told, whether it is recorded, and the provider's conversation it resumes.
+//! validated once and fixed for the generation's life: the agent, its model and effort, the demo
+//! or a live program, the working folder (canonical, checked off the main thread), the access
+//! its program was told, whether it is recorded, and the provider's conversation it resumes.
 //! Everything the panel shows of a running agent (the folder in its footer, its access and
 //! model) is read from the running generation, and from the next one's configuration only
 //! when none runs, said as such.
@@ -33,8 +33,10 @@ use crate::live::{self, LiveSession};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchConfig {
     pub provider: ProviderId,
-    /// The model chosen, by its place in the provider's list.
-    pub model: usize,
+    /// The model chosen, by the id its program gave (`None`: the program's default).
+    pub model: Option<String>,
+    /// The effort chosen, by the id its program gave (`None`: the model's default).
+    pub effort: Option<String>,
     /// The scripted demo in place of the provider's program.
     pub demo: bool,
     /// The folder it works in, canonical: resolved once, at launch.
@@ -50,18 +52,21 @@ pub(crate) struct LaunchConfig {
 
 impl LaunchConfig {
     /// Whether a generation started from `self` runs what `next` would: the same agent, model,
-    /// program, folder, access and recording. Which conversation it resumes does not matter.
+    /// effort, program, folder, access and recording. Which conversation it resumes does not
+    /// matter.
     pub fn same_scope(&self, next: &LaunchConfig) -> bool {
         (
             self.provider,
-            self.model,
+            &self.model,
+            &self.effort,
             self.demo,
             &self.folder,
             self.access,
             self.recording,
         ) == (
             next.provider,
-            next.model,
+            &next.model,
+            &next.effort,
             next.demo,
             &next.folder,
             next.access,

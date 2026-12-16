@@ -98,6 +98,7 @@ mod codex {
             access: crate::Access::Ask,
             resume: None,
             model: None,
+            effort: None,
             cwd: std::env::temp_dir(),
             make_cwd: false,
             context: crate::PromptContext::default(),
@@ -158,6 +159,38 @@ mod codex {
             "{seen:#?}"
         );
         assert!(at(|e| matches!(e, AgentEvent::TurnDispatched { .. })).is_some());
+    }
+
+    /// A chosen model and effort reach Codex as its row says: the model with the thread it
+    /// makes, the effort with each turn; none chosen, neither is sent.
+    #[test]
+    fn the_chosen_model_goes_with_the_thread_and_the_effort_with_each_turn() {
+        let config = crate::SessionConfig {
+            access: crate::Access::Ask,
+            resume: None,
+            model: Some("gpt-5.5".to_owned()),
+            effort: Some("high".to_owned()),
+            cwd: std::env::temp_dir(),
+            make_cwd: false,
+            context: crate::PromptContext::default(),
+        };
+        let program = fake(AppServer::new(&config));
+        assert_eq!(program.reads()["method"], "initialize");
+        assert_eq!(program.reads()["method"], "initialized");
+        let thread = program.reads();
+        assert_eq!(thread["method"], "thread/start");
+        assert_eq!(thread["params"]["model"], "gpt-5.5");
+        assert!(thread["params"].get("effort").is_none());
+        program.says(json!({"id": thread["id"], "result": made("th1")}));
+        program.session.say("One".to_owned());
+        let start = turn_start(&program);
+        assert_eq!(start["params"]["effort"], "high");
+        assert!(start["params"].get("model").is_none());
+
+        let program = started();
+        program.session.say("One".to_owned());
+        let start = turn_start(&program);
+        assert!(start["params"].get("effort").is_none());
     }
 
     /// Finding 6: a second message is given to the server only once the first turn ends.
@@ -323,6 +356,7 @@ mod codex {
             access: crate::Access::Ask,
             resume: None,
             model: None,
+            effort: None,
             cwd: std::env::temp_dir(),
             make_cwd: false,
             context: crate::PromptContext::default(),
@@ -752,6 +786,7 @@ mod codex {
             access: crate::Access::Ask,
             resume: None,
             model: None,
+            effort: None,
             cwd: std::env::temp_dir(),
             make_cwd: false,
             context: crate::PromptContext::default(),
@@ -830,6 +865,7 @@ mod codex {
     fn a_kept_thread_is_resumed_or_the_session_ends() {
         let config = crate::SessionConfig {
             model: None,
+            effort: None,
             cwd: std::env::temp_dir(),
             make_cwd: false,
             access: crate::Access::Ask,
@@ -896,6 +932,7 @@ mod claude {
         Claude::new(&crate::SessionConfig {
             access: crate::Access::Ask,
             model: None,
+            effort: None,
             cwd: std::path::PathBuf::from("/work"),
             make_cwd: false,
             resume: None,
@@ -1544,6 +1581,7 @@ mod claude {
         ] {
             let program = fake(Claude::new(&crate::SessionConfig {
                 model: None,
+                effort: None,
                 cwd: std::env::temp_dir(),
                 make_cwd: false,
                 access: crate::Access::Ask,

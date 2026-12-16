@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use crate::models::{self, Stage};
 use crate::process::{self, Out, Protocol, text};
 use crate::questions::{Questions, Step};
 use crate::{
@@ -211,6 +212,7 @@ enum Stop {
 #[derive(Default)]
 pub(crate) struct AppServer {
     model: Option<String>,
+    effort: Option<String>,
     cwd: String,
     access: crate::Access,
     next_id: u64,
@@ -226,6 +228,7 @@ impl AppServer {
     pub(crate) fn new(config: &SessionConfig) -> Self {
         Self {
             model: config.model.clone(),
+            effort: config.effort.clone(),
             cwd: config.cwd.to_string_lossy().into_owned(),
             resuming: config.resume.clone(),
             access: config.access,
@@ -245,9 +248,8 @@ impl AppServer {
             params["sandbox"] = json!(sandbox);
         }
         params["approvalsReviewer"] = json!(REVIEWER);
-        if let Some(model) = &self.model {
-            params["model"] = json!(model);
-        }
+        // The model and effort chosen, where the row says they go.
+        self.pass(Stage::Thread, &mut params);
         let method = match &self.resuming {
             Some(thread) => {
                 params["threadId"] = json!(thread);
@@ -257,6 +259,16 @@ impl AppServer {
             None => "thread/start",
         };
         self.thread_request = Some(self.request(out, method, params));
+    }
+
+    /// Puts the chosen model and effort into the parameters of a request at `stage`.
+    fn pass(&self, stage: Stage, params: &mut Value) {
+        ProviderId::Codex.info().models.fields(
+            stage,
+            self.model.as_deref(),
+            self.effort.as_deref(),
+            params,
+        );
     }
 
     fn request(&mut self, out: &Out, method: &str, params: Value) -> u64 {
@@ -274,11 +286,9 @@ impl AppServer {
             });
             return;
         };
-        let rpc = self.request(
-            out,
-            "turn/start",
-            json!({"threadId": thread, "input": [{"type": "text", "text": message, "text_elements": []}]}),
-        );
+        let mut params = json!({"threadId": thread, "input": [{"type": "text", "text": message, "text_elements": []}]});
+        self.pass(Stage::Turn, &mut params);
+        let rpc = self.request(out, "turn/start", params);
         self.given = Some(Given {
             request,
             rpc,
@@ -835,16 +845,130 @@ impl AppServer {
     }
 }
 
+/// The parameters of Studio's `initialize`.
+fn initialize() -> Value {
+    json!({
+        "clientInfo": {"name": "omnigraph-studio", "title": "Omnigraph Studio", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": null,
+    })
+}
+
+/// How Codex is asked which models it has: its app server, `initialize`, then `model/list`, page
+/// by page (`ModelListParams`, `ModelListResponse` in codex-cli 0.170.0's
+/// `codex app-server generate-ts`). Which models it lists does not depend on the access.
+pub(crate) fn models_query(_: crate::Access) -> models::Query {
+    models::Query {
+        args: vec!["app-server".to_owned()],
+        dialect: Box::new(ModelList::default()),
+    }
+}
+
+/// Codex's side of `model/list`: the id of the page asked for, and the models so far.
+#[derive(Default)]
+struct ModelList {
+    asked: u64,
+    pages: usize,
+    offered: models::Offered,
+}
+
+impl ModelList {
+    fn page(&mut self, cursor: Option<&str>) -> Value {
+        self.asked += 1;
+        let mut params = json!({});
+        if let Some(cursor) = cursor {
+            params["cursor"] = json!(cursor);
+        }
+        json!({"id": self.asked, "method": "model/list", "params": params})
+    }
+}
+
+impl models::Dialect for ModelList {
+    fn start(&mut self) -> Vec<Value> {
+        self.asked = 1;
+        vec![
+            json!({"id": 1, "method": "initialize", "params": initialize()}),
+            json!({"method": "initialized"}),
+            self.page(None),
+        ]
+    }
+
+    fn line(&mut self, line: &Value) -> models::Step {
+        // A notice, or a request of the server's: neither answers Studio.
+        if line.get("method").is_some() {
+            return models::Step::Wait;
+        }
+        let Some(id) = line.get("id").and_then(Value::as_u64) else {
+            return models::Step::Wait;
+        };
+        if let Some(error) = line.get("error") {
+            let message = models::bounded(error.get("message").and_then(Value::as_str));
+            return models::Step::Done(Err(
+                message.unwrap_or_else(|| "It refused without saying why.".to_owned())
+            ));
+        }
+        if id != self.asked {
+            return models::Step::Wait;
+        }
+        let result = line.get("result").unwrap_or(&Value::Null);
+        let Some(data) = result.get("data").and_then(Value::as_array) else {
+            return models::Step::Done(Err("It gave no models.".to_owned()));
+        };
+        let listed: Vec<(bool, models::Model)> = data
+            .iter()
+            .filter(|model| model.get("hidden").and_then(Value::as_bool) != Some(true))
+            .filter_map(|model| {
+                let field = |name: &str| model.get(name).and_then(Value::as_str);
+                let efforts = model
+                    .get("supportedReasoningEfforts")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|effort| {
+                        Some(models::Effort {
+                            id: models::bounded(
+                                effort.get("reasoningEffort").and_then(Value::as_str),
+                            )?,
+                            about: models::bounded(
+                                effort.get("description").and_then(Value::as_str),
+                            ),
+                        })
+                    });
+                let listed = models::model(
+                    // What `thread/start` takes is the model, which the preset's id names too.
+                    field("model").or(field("id")),
+                    field("displayName"),
+                    field("description"),
+                    efforts,
+                    field("defaultReasoningEffort"),
+                )?;
+                Some((
+                    model.get("isDefault").and_then(Value::as_bool) == Some(true),
+                    listed,
+                ))
+            })
+            .collect();
+        for (default, model) in &listed {
+            if *default && self.offered.default.is_none() {
+                self.offered.default = Some(model.clone());
+            }
+        }
+        models::keep(
+            &mut self.offered.models,
+            listed.into_iter().map(|(_, model)| model),
+        );
+        self.pages += 1;
+        match result.get("nextCursor").and_then(Value::as_str) {
+            Some(cursor) if self.pages < models::MOST_PAGES => {
+                models::Step::Write(vec![self.page(Some(cursor))])
+            }
+            _ => models::Step::Done(Ok(std::mem::take(&mut self.offered))),
+        }
+    }
+}
+
 impl Protocol for AppServer {
     fn start(&mut self, out: &Out) {
-        self.request(
-            out,
-            "initialize",
-            json!({
-                "clientInfo": {"name": "omnigraph-studio", "title": "Omnigraph Studio", "version": env!("CARGO_PKG_VERSION")},
-                "capabilities": null,
-            }),
-        );
+        self.request(out, "initialize", initialize());
         out.write(&json!({"method": "initialized"}));
         self.open_thread(out);
     }

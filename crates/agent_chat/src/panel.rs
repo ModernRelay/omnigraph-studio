@@ -157,7 +157,11 @@ struct Under {
     question: Option<InteractionId>,
     running: bool,
     provider: ProviderId,
-    model: usize,
+    model: Option<String>,
+    effort: Option<String>,
+    /// What the menus offer for its agent: which models and efforts, and where the list came
+    /// from.
+    offered: crate::models::Shown,
     access: Access,
     spoken: Option<String>,
     usage: Option<(u64, u64)>,
@@ -187,6 +191,7 @@ pub struct AgentChatPanel {
     /// This view's editor over the session's draft.
     pub(crate) composer: Entity<Editor>,
     pub(crate) model_menu: PopoverMenuHandle<studio_ui::ds::menu::ContextMenu>,
+    pub(crate) effort_menu: PopoverMenuHandle<studio_ui::ds::menu::ContextMenu>,
     pub(crate) permission_menu: PopoverMenuHandle<studio_ui::ds::menu::ContextMenu>,
     pub(crate) send_morph: SendMorph,
     /// Each tile's morph toward its chevron (`true`) or back, and since when.
@@ -286,7 +291,7 @@ impl AgentChatPanel {
             Some(live) => (live, None),
             None => {
                 let demo = std::env::var_os("OMNIGRAPH_STUDIO_AGENT_DEMO").is_some();
-                let live = live::fresh(&store, ProviderId::ClaudeCode, 0, demo, cx);
+                let live = live::fresh(&store, ProviderId::ClaudeCode, None, None, demo, cx);
                 let starting = (!read).then(|| live.entity_id());
                 (live, starting)
             }
@@ -373,6 +378,7 @@ impl AgentChatPanel {
             list,
             rows,
             model_menu: PopoverMenuHandle::default(),
+            effort_menu: PopoverMenuHandle::default(),
             permission_menu: PopoverMenuHandle::default(),
             send_morph: SendMorph::default(),
             tiles: RefCell::new(HashMap::new()),
@@ -422,7 +428,9 @@ impl AgentChatPanel {
                 .map(|(question, _)| question.id.clone()),
             running: conversation.is_running(),
             provider: live.provider,
-            model: live.model,
+            model: live.model.clone(),
+            effort: live.effort.clone(),
+            offered: crate::models::shown(live, live.provider, cx),
             access: live.access,
             spoken: conversation.model.clone(),
             usage: conversation.usage.map(|usage| (usage.used, usage.window)),
@@ -633,14 +641,20 @@ impl AgentChatPanel {
     /// Keeps the session shown and starts a new one with the same agent (the dock's view).
     pub fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.live.read(cx);
-        let (provider, model, demo) = (current.provider, current.model, current.demo);
-        self.new_session_with(provider, model, demo, window, cx);
+        let (provider, model, effort, demo) = (
+            current.provider,
+            current.model.clone(),
+            current.effort.clone(),
+            current.demo,
+        );
+        self.new_session_with(provider, model, effort, demo, window, cx);
     }
 
     fn new_session_with(
         &mut self,
         provider: ProviderId,
-        model: usize,
+        model: Option<String>,
+        effort: Option<String>,
         demo: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -650,7 +664,7 @@ impl AgentChatPanel {
         }
         self.persist(cx);
         // A new session asks first, whatever the last one was allowed (finding 2).
-        let live = live::fresh(&self.store, provider, model, demo, cx);
+        let live = live::fresh(&self.store, provider, model, effort, demo, cx);
         self.show(live, window, cx);
     }
 
@@ -682,7 +696,7 @@ impl AgentChatPanel {
             return;
         }
         self.seed_demo(cx);
-        self.new_session_with(ProviderId::ClaudeCode, 0, true, window, cx);
+        self.new_session_with(ProviderId::ClaudeCode, None, None, true, window, cx);
         self.live.update(cx, |live, cx| live.rename(DEMO_TITLE, cx));
         self.say(DEMO_PROMPT.to_owned(), cx);
     }
@@ -707,10 +721,10 @@ impl AgentChatPanel {
         }
         if live.conversation.entries.is_empty() {
             self.live
-                .update(cx, |live, cx| live.choose(provider, 0, cx));
+                .update(cx, |live, cx| live.choose(provider, None, cx));
         } else {
             let demo = live.demo;
-            self.new_session_with(provider, 0, demo, window, cx);
+            self.new_session_with(provider, None, None, demo, window, cx);
         }
     }
 
@@ -743,7 +757,7 @@ impl AgentChatPanel {
     pub(crate) fn choose_model(
         &mut self,
         provider: ProviderId,
-        model: usize,
+        model: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -753,6 +767,10 @@ impl AgentChatPanel {
                 live.choose(provider, model, cx);
             }
         });
+    }
+
+    pub(crate) fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+        self.live.update(cx, |live, cx| live.set_effort(effort, cx));
     }
 
     /// Opens the system's folder picker for this session's working folder, directories only; the
