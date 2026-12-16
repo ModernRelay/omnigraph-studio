@@ -2300,3 +2300,115 @@ fn the_demos_clock_is_moved_only_while_the_demo_pauses(cx: &mut TestAppContext) 
         "the demo plays on, its clock moved again"
     );
 }
+
+/// Asks `live`'s person to approve a command of `lines` lines, as its agent would.
+fn asks_long(live: &Entity<crate::live::LiveSession>, lines: usize, cx: &mut VisualTestContext) {
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        let mut approval = crate::conversation::approval("long");
+        approval.operation = agent_provider::Operation::Command {
+            command: (0..lines)
+                .map(|n| format!("echo line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            cwd: "/work".to_owned(),
+            may_move: false,
+            environment: None,
+        };
+        live.conversation
+            .apply(agent_provider::AgentEvent::ApprovalRequested(approval), now);
+        live.after_change(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Draws the window until it rests, every part drawn again: as many frames as it asks for.
+fn settle(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    frames_until_rest(cx);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+/// Fourth review of #235, finding 5: an approval's details were held to a fixed height and a
+/// question's card had no bound, so in a short bottom dock the card's controls, or its
+/// details, fell outside the dock. The part under the transcript takes its bound from the
+/// panel's height: the approval's controls stay in the panel and its details scroll in what
+/// is left; a question's card stays in the panel, its options scrolling between its title and
+/// its Skip.
+#[gpui::test]
+fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+        let mut settings = studio_settings::StudioSettings::get(cx).clone();
+        settings.panels.insert(
+            crate::PANEL_ID.to_owned(),
+            studio_settings::PanelPlacement {
+                dock: Some(studio_settings::DockSide::Bottom),
+            },
+        );
+        cx.set_global(settings);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(420.)));
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    let view = cx
+        .debug_bounds("agent-chat-view")
+        .expect("the panel is drawn");
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+
+    asks_long(&live, 60, cx);
+    settle(cx);
+    let allow = cx.debug_bounds("agent-allow").expect("Allow is drawn");
+    let body = cx
+        .debug_bounds("agent-approval-body")
+        .expect("the details are drawn");
+    assert!(
+        view.contains(&allow.origin) && view.contains(&allow.bottom_right()),
+        "Allow is in the panel: {allow:?} in {view:?}"
+    );
+    assert!(
+        body.size.height > gpui::px(0.)
+            && body.top() >= view.top()
+            && body.bottom() <= view.bottom(),
+        "the details, scrolling, are in the panel: {body:?} in {view:?}"
+    );
+
+    let approval = live.read_with(cx, |live, _| live.conversation.approvals[0].0.id.clone());
+    live.update(cx, |live, cx| {
+        live.decide(&approval, agent_provider::Decision::Allow, cx)
+    });
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        let options: Vec<String> = (0..12).map(|n| format!("Option {n}")).collect();
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        live.conversation.apply(
+            agent_provider::AgentEvent::QuestionAsked(crate::conversation::asked("many", &options)),
+            now,
+        );
+        live.after_change(cx);
+    });
+    settle(cx);
+    let card = cx
+        .debug_bounds("agent-question-card")
+        .expect("the question is drawn");
+    let skip = cx.debug_bounds("agent-skip").expect("Skip is drawn");
+    assert!(
+        card.top() >= view.top() && card.bottom() <= view.bottom(),
+        "the question's card is in the panel: {card:?} in {view:?}"
+    );
+    assert!(
+        view.contains(&skip.origin) && view.contains(&skip.bottom_right()),
+        "Skip is in the panel: {skip:?} in {view:?}"
+    );
+}
