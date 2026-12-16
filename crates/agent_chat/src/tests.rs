@@ -3293,6 +3293,33 @@ fn a_generation_reconciled_as_it_accepts_a_message_ends_after_it(cx: &mut TestAp
     );
 }
 
+/// The composer's model and access pills are lifted, their outline a ring outside their box,
+/// in a row that cuts what does not fit it: the row's clip must lie a ring outside each pill, or
+/// it cuts their outline (2026-12-16: it did, top, bottom and the first pill's start).
+#[gpui::test]
+fn the_composers_pills_keep_their_outlines(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let _panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    cx.run_until_parked();
+    let ring = gpui::px(studio_ui::ds::elevation::RING);
+    let strip = cx
+        .debug_bounds("agent-composer-controls")
+        .expect("the composer's controls are drawn");
+    for pill in ["agent-model-select", "agent-access-select"] {
+        let pill = cx.debug_bounds(pill).expect("the pill is drawn");
+        assert!(
+            pill.left() - ring >= strip.left()
+                && pill.top() - ring >= strip.top()
+                && pill.right() + ring <= strip.right()
+                && pill.bottom() + ring <= strip.bottom(),
+            "{pill:?} lies a ring inside {strip:?}"
+        );
+    }
+}
+
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open
 /// in tab, New, zoom, close) off the panel's edge, since the title would not give way. The
 /// title takes what the buttons leave and ends in an ellipsis; every button stays in the dock.
