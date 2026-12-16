@@ -1212,6 +1212,29 @@ impl Feed {
     }
 }
 
+/// A question with options, as a protocol asks it, for tests: presented, an instance of its
+/// own.
+#[cfg(test)]
+pub(crate) fn asked(request: &str, options: &[&str]) -> Question {
+    Question {
+        id: InteractionId {
+            instance: InteractionId::next_instance(),
+            ..InteractionId::of_program(request, 0)
+        },
+        header: None,
+        prompt: format!("{request}?"),
+        options: options
+            .iter()
+            .map(|label| agent_provider::QuestionOption {
+                label: (*label).to_owned(),
+                detail: None,
+            })
+            .collect(),
+        shape: agent_provider::AnswerShape { words: false },
+        place: None,
+    }
+}
+
 /// An approval of a command, as a protocol asks it, for tests.
 #[cfg(test)]
 pub(crate) fn approval(request: &str) -> Approval {
