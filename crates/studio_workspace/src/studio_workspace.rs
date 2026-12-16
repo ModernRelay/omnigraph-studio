@@ -2724,10 +2724,27 @@ impl Workspace {
             .is_some_and(|panel| self.panel_usable(panel))
     }
 
+    /// Whether a dock is drawn: open, with a panel in front that can be drawn now. What its
+    /// toggle shows and flips, so a dock open over a panel that waits for a graph reads as
+    /// hidden, as it looks.
+    fn dock_shown(&self, position: PanelPosition) -> bool {
+        self.dock(position).visible() && self.dock_usable(position)
+    }
+
+    /// Shows a dock that is not drawn, or hides one that is: its toggle's one rule.
+    fn toggle_dock(
+        &mut self,
+        position: PanelPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.dock_shown(position);
+        self.set_dock_open(position, !shown, window, cx);
+    }
+
     /// Whether the sidebar (the left dock) is drawn.
     pub fn sidebar_shown(&self) -> bool {
-        self.left.visible()
-            && self.dock_usable(PanelPosition::Left)
+        self.dock_shown(PanelPosition::Left)
             && self.zoomed != Some(Zoomed::Dock(PanelPosition::Left))
     }
 
@@ -4029,7 +4046,7 @@ impl Workspace {
     /// The status bar's first button, as Zed's sidebar toggle: shows or hides the sidebar, its
     /// icon drawn as the sidebar is.
     fn render_sidebar_toggle(&self) -> impl IntoElement {
-        let open = self.left.open;
+        let open = self.dock_shown(PanelPosition::Left);
         IconButton::new(
             "toggle-sidebar",
             if open {
@@ -4224,7 +4241,9 @@ impl Workspace {
         }
     }
 
-    /// Opens or hides a dock; hiding the zoomed one ends the zoom.
+    /// Opens or hides a dock; hiding the zoomed one ends the zoom. A dock opened over a panel
+    /// that cannot be drawn now (one that waits for a graph, with none open) shows the first
+    /// that can, so opening it always shows something.
     fn set_dock_open(
         &mut self,
         position: PanelPosition,
@@ -4234,6 +4253,17 @@ impl Workspace {
     ) {
         if !open && self.dock_has_focus(position, window, cx) {
             self.focus_active_tab(window, cx);
+        }
+        if open && !self.dock_usable(position) {
+            let usable = self
+                .dock(position)
+                .panels
+                .iter()
+                .find(|panel| self.panel_usable(panel))
+                .map(|panel| panel.id.clone());
+            if let Some(id) = usable {
+                self.dock_mut(position).choose(Some(&id));
+            }
         }
         self.dock_mut(position).open = open;
         if !open && self.zoomed == Some(Zoomed::Dock(position)) {
@@ -6437,13 +6467,13 @@ impl Render for Workspace {
             })
             .on_drag_move(cx.listener(Self::resize_dock))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                this.set_dock_open(PanelPosition::Left, !this.left.open, window, cx)
+                this.toggle_dock(PanelPosition::Left, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
                 this.toggle_inspector(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleActivity, window, cx| {
-                this.set_dock_open(PanelPosition::Bottom, !this.bottom.open, window, cx)
+                this.toggle_dock(PanelPosition::Bottom, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleZoom, window, cx| this.toggle_zoom(window, cx)))
             .when(has_tab || self.focus_mode.is_some(), |root| {
@@ -7394,6 +7424,19 @@ mod tests {
         for handle in [behind, front] {
             handle
                 .update(cx, |workspace, window, cx| {
+                    // A sidebar the toggle can show: a panel that needs no graph.
+                    let view = cx.new(|cx| Other {
+                        focus_handle: cx.focus_handle(),
+                    });
+                    workspace.add_panel(
+                        PanelPosition::Left,
+                        "kept",
+                        "Kept",
+                        IconName::Table,
+                        view.into(),
+                        cx,
+                    );
+                    workspace.set_panel_works_without_graph("kept", cx);
                     window.focus(&workspace.focus_handle(cx), cx)
                 })
                 .unwrap();
@@ -7404,7 +7447,7 @@ mod tests {
         cx.run_until_parked();
         let open = |handle: WindowHandle<Workspace>, cx: &mut gpui::TestAppContext| {
             handle
-                .read_with(cx, |workspace, _| workspace.left.open)
+                .read_with(cx, |workspace, _| workspace.sidebar_shown())
                 .unwrap()
         };
         let (was_behind, was_front) = (open(behind, cx), open(front, cx));
@@ -7418,7 +7461,11 @@ mod tests {
             .update(cx, |workspace, window, cx| {
                 studio_actions::registry::dispatch("studio::ToggleSidebar", None, window, cx)
                     .unwrap();
-                assert_eq!(workspace.left.open, was_behind, "not before effects flush");
+                assert_eq!(
+                    workspace.sidebar_shown(),
+                    was_behind,
+                    "not before effects flush"
+                );
             })
             .unwrap();
         cx.run_until_parked();
@@ -9285,6 +9332,53 @@ mod tests {
             cx.debug_bounds("status-bar").is_some(),
             "the status bar carries its button"
         );
+    }
+
+    /// Fourth review of #235, finding 9: with no graph open, a left dock left open over a panel
+    /// that waits for a graph draws nothing, and its toggle read the dock's `open` and closed
+    /// it: the first press hid a sidebar already hidden. The toggle follows what is drawn, and
+    /// opening the dock shows a panel that can be drawn.
+    #[gpui::test]
+    fn the_sidebar_toggle_shows_a_usable_panel_with_no_graph_open(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            for id in ["graph-only", "kept"] {
+                let view = cx.new(|cx| Other {
+                    focus_handle: cx.focus_handle(),
+                });
+                workspace.add_panel(
+                    PanelPosition::Left,
+                    id,
+                    id,
+                    IconName::Table,
+                    view.into(),
+                    cx,
+                );
+            }
+            workspace.set_panel_works_without_graph("kept", cx);
+            workspace.activate_panel("graph-only", cx);
+            window.focus(&workspace.focus_handle(cx), cx);
+            assert!(workspace.left.open && !workspace.sidebar_shown());
+        });
+        cx.dispatch_action(ToggleSidebar);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace.sidebar_shown(),
+                "the first press shows the sidebar"
+            );
+            assert_eq!(
+                workspace.active_panel(PanelPosition::Left).as_deref(),
+                Some("kept")
+            );
+        });
+        cx.dispatch_action(ToggleSidebar);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.sidebar_shown(), "the second hides it");
+        });
     }
 
     /// Hiding a dock, or zooming a pane over it, gives the keyboard back to the tab from
