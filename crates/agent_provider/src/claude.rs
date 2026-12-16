@@ -135,6 +135,8 @@ pub(crate) struct Claude {
     /// [`ProviderInfo::context_window`]: crate::ProviderInfo::context_window
     used: Option<u64>,
     window: Option<u64>,
+    /// Studio asked it to stop the turn it has.
+    stopping: bool,
 }
 
 /// What one turn asked of the person: its waiting requests, and the tool calls they refused.
@@ -240,13 +242,18 @@ impl Protocol for Claude {
                         out.emit(Delta::Usage(ContextUsage { used, window }));
                     }
                 }
-                let end = if line.get("is_error").and_then(Value::as_bool) == Some(true) {
-                    TurnEnd::Failed(text(&line, "result").to_owned())
-                } else if text(&line, "subtype") == "error_during_execution" {
+                // A turn it stopped when asked ends `error_during_execution`, which 2.1.328
+                // marks `is_error` (a signed-in run, 2026-12-16): interrupted, not failed.
+                let failed = line.get("is_error").and_then(Value::as_bool) == Some(true);
+                let stopped = text(&line, "subtype") == "error_during_execution";
+                let end = if stopped && (self.stopping || !failed) {
                     TurnEnd::Interrupted
+                } else if failed {
+                    TurnEnd::Failed(text(&line, "result").to_owned())
                 } else {
                     TurnEnd::Done
                 };
+                self.stopping = false;
                 // The result holds the turn's last reply whole (findings 11 and 13 of the
                 // reviews). A reply still streaming, whose whole message never came, is mended by
                 // it; a reply it never streamed is drawn from it.
@@ -369,6 +376,7 @@ impl Protocol for Claude {
                 }
             }
             Command::Interrupt => {
+                self.stopping = true;
                 self.requests += 1;
                 out.write(&json!({
                     "type": "control_request",
