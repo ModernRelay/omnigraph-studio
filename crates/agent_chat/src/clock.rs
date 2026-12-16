@@ -12,49 +12,90 @@ use agent_provider::Clock;
 const STALL: Duration = Duration::from_secs(5);
 
 pub struct DrivenClock {
-    now: Mutex<Instant>,
+    held: Mutex<Held>,
     moved: Condvar,
+    /// Says that a pause has begun: one waits to be taken at most.
+    begun: (smol::channel::Sender<()>, smol::channel::Receiver<()>),
+    /// How many times GPUI's clock moved it, for the test that holds an idle demo to costing
+    /// nothing.
+    #[cfg(test)]
+    moves: std::sync::atomic::AtomicUsize,
+}
+
+struct Held {
+    now: Instant,
+    /// The pauses waiting on it now.
+    sleepers: usize,
 }
 
 impl DrivenClock {
     pub fn new(now: Instant) -> Arc<Self> {
         Arc::new(Self {
-            now: Mutex::new(now),
+            held: Mutex::new(Held { now, sleepers: 0 }),
             moved: Condvar::new(),
+            begun: smol::channel::bounded(1),
+            #[cfg(test)]
+            moves: Default::default(),
         })
     }
 
     /// GPUI's clock reads `now`.
     pub fn set(&self, now: Instant) {
-        if let Ok(mut held) = self.now.lock()
-            && now > *held
+        #[cfg(test)]
+        self.moves
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut held) = self.held.lock()
+            && now > held.now
         {
-            *held = now;
+            held.now = now;
             self.moved.notify_all();
         }
+    }
+
+    /// Whether a pause waits on the clock now: only then need it be moved. The demo waiting on
+    /// the person, or for what they say next, waits on no pause (fourth review of #235,
+    /// finding 8).
+    pub fn waited_on(&self) -> bool {
+        self.held.lock().is_ok_and(|held| held.sleepers > 0)
+    }
+
+    /// Signalled when a pause begins: what moves the clock waits on this while nothing waits on
+    /// the clock.
+    pub fn pause_begun(&self) -> smol::channel::Receiver<()> {
+        self.begun.1.clone()
+    }
+
+    /// How many times GPUI's clock moved it (tests).
+    #[cfg(test)]
+    pub fn moves(&self) -> usize {
+        self.moves.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 impl Clock for DrivenClock {
     fn now(&self) -> Instant {
-        self.now
+        self.held
             .lock()
-            .map(|now| *now)
+            .map(|held| held.now)
             .unwrap_or_else(|_| Instant::now())
     }
 
     fn sleep(&self, duration: Duration) {
-        let Ok(mut now) = self.now.lock() else {
+        let Ok(mut held) = self.held.lock() else {
             return;
         };
-        let until = *now + duration;
+        let until = held.now + duration;
+        held.sleepers += 1;
+        self.begun.0.try_send(()).ok();
         let started = Instant::now();
-        while *now < until && started.elapsed() < STALL {
-            match self.moved.wait_timeout(now, STALL) {
-                Ok((held, _)) => now = held,
+        while held.now < until && started.elapsed() < STALL {
+            match self.moved.wait_timeout(held, STALL) {
+                Ok((again, _)) => held = again,
+                // Poisoned: nothing more is counted on it.
                 Err(_) => return,
             }
         }
+        held.sleepers -= 1;
     }
 }
 
@@ -71,7 +112,13 @@ mod tests {
         clock.set(start + Duration::from_millis(50));
         std::thread::sleep(Duration::from_millis(20));
         assert!(!done.is_finished());
+        assert!(clock.waited_on(), "a pause waits on it");
         clock.set(start + Duration::from_millis(120));
         done.join().unwrap();
+        assert!(!clock.waited_on(), "and no longer once it has ended");
+        assert!(
+            clock.pause_begun().try_recv().is_ok(),
+            "its beginning was said"
+        );
     }
 }

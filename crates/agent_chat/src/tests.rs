@@ -2249,3 +2249,54 @@ fn with_motion_reduced_a_turn_that_ends_is_drawn_folded_at_once(cx: &mut TestApp
         "the first draw after the turn's end draws the trace folded: none of its steps is built"
     );
 }
+
+/// Fourth review of #235, finding 8: the demo's clock was moved with GPUI's about 60 times a
+/// second for as long as its session lived, the demo waiting on the person or played out. It
+/// is moved only while a pause of the demo waits on it: while the demo waits on an approval,
+/// time passes and the clock is not moved; decided, the demo plays on to its end.
+#[gpui::test]
+fn the_demos_clock_is_moved_only_while_the_demo_pauses(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.play_demo(&studio_actions::agent_chat::PlayDemo, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    until(cx, |cx| {
+        cx.update(|_, cx| !live.read(cx).conversation.approvals.is_empty())
+    });
+    let clock = live.read_with(cx, |live, _| live.clock.clone().expect("the demo's clock"));
+    assert!(clock.moves() > 0, "the demo's pauses moved it");
+    // The demo plays out its lines before the approval, then waits on the person: a round of
+    // the app's clock passes with nothing waiting on the demo's, and it is not moved.
+    let mut last = clock.moves();
+    until(cx, |_| {
+        let now = clock.moves();
+        let rested = now == last && !clock.waited_on();
+        last = now;
+        rested
+    });
+    let moves = clock.moves();
+    for _ in 0..40 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        clock.moves(),
+        moves,
+        "two seconds waiting on the person moved the clock no times"
+    );
+
+    let approval = live.read_with(cx, |live, _| live.conversation.approvals[0].0.id.clone());
+    live.update(cx, |live, cx| {
+        live.decide(&approval, agent_provider::Decision::Allow, cx)
+    });
+    until(cx, |cx| {
+        cx.update(|_, cx| live.read(cx).conversation.question.is_some())
+    });
+    assert!(
+        clock.moves() > moves,
+        "the demo plays on, its clock moved again"
+    );
+}
