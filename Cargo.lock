@@ -10059,6 +10059,7 @@ dependencies = [
  "serde_path_to_error",
  "settings",
  "studio_actions",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
