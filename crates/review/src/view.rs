@@ -527,8 +527,16 @@ pub struct ReviewView {
     selected_leaf: Option<usize>,
     /// The summary of what the footer's action does, open, running or done (spec 054).
     finishing: Option<finish::Finishing>,
+    /// Which footer plan is current: counts each time the digest is worked out again or the
+    /// dry run is asked or answered ([`Self::plan_moved`]). A summary holds the count it was
+    /// made at and is shown only while that count is current ([`Self::finish_bar`]).
+    plan_basis: u64,
     /// Keeps a multiple click from acting on the bar under the changes once it swapped.
     bar_guard: finish::BarGuard,
+    /// The summary's row of controls as the last frame laid it out (the space for why its
+    /// confirm waits, Cancel, the confirm), for the test that they do not move.
+    #[cfg(test)]
+    drawn_controls: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
     /// The selected node's relationships the branch did not change, read at the head.
     relations: record::Relations,
     /// The selected change: an entity's own, or one relationship on its card.
@@ -777,7 +785,10 @@ impl ReviewView {
             digests_made: 0,
             selected_leaf: None,
             finishing: None,
+            plan_basis: 0,
             bar_guard: finish::BarGuard::default(),
+            #[cfg(test)]
+            drawn_controls: Default::default(),
             relations: record::Relations::default(),
             selected: None,
             inspected: None,
@@ -965,7 +976,7 @@ impl ReviewView {
         }
         self.names.clear();
         self._names_task = None;
-        self.preview = Preview::Unread;
+        self.set_preview(Preview::Unread);
         self._preview_task = None;
         // A read under way is the old token's: landing, it would show its cards.
         self._load_task = None;
@@ -1164,7 +1175,7 @@ impl ReviewView {
                     self.search_after(None, cx);
                 }
                 self.read_names(ends, head, cx);
-                self.preview = Preview::Unread;
+                self.set_preview(Preview::Unread);
                 self._preview_task = None;
                 // A head that moved while this was read, a fix of this review's included, is
                 // offered as newer: the cards show the head read. Compared before the dry run,
@@ -1232,7 +1243,7 @@ impl ReviewView {
     /// Asks what a merge would do now, by a dry run: the branch reads as merging cleanly, or
     /// its conflicts show before anyone merges. A dry run that cannot be read says nothing.
     fn read_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview = Preview::Reading;
+        self.set_preview(Preview::Reading);
         self.preview_target = self.session.read(cx).head(&self.target).map(str::to_owned);
         let read = self.session.update(cx, |session, cx| {
             session.merge_preview(&self.branch, &self.target, cx)
@@ -1246,7 +1257,7 @@ impl ReviewView {
                 Err(_) => Preview::Unread,
             };
             this.update(cx, |this, cx| {
-                this.preview = preview;
+                this.set_preview(preview);
                 cx.notify();
             })
             .ok();
@@ -1263,7 +1274,7 @@ impl ReviewView {
         // changes they do not show. Refresh reads it with the review.
         if self.newer {
             self.preview_again = false;
-            self.preview = Preview::Unread;
+            self.set_preview(Preview::Unread);
             self._preview_task = None;
             return;
         }
@@ -1285,8 +1296,15 @@ impl ReviewView {
         if self.scope.is_none() && changed && self.merge_refusal(cx).is_none() {
             self.read_preview(cx);
         } else {
-            self.preview = Preview::Unread;
+            self.set_preview(Preview::Unread);
         }
+    }
+
+    /// What a merge would do now, as the dry run says. The footer's plan and whether it may run
+    /// rest on it, so a summary not yet confirmed closes ([`Self::plan_moved`]).
+    fn set_preview(&mut self, preview: Preview) {
+        self.preview = preview;
+        self.plan_moved();
     }
 
     /// The conflicts the conflicts view lists: a merge's, else a dry run's.
@@ -1792,8 +1810,8 @@ impl ReviewView {
     }
 
     /// Rejects `leaves`, or takes their rejection back when every one is rejected (spec 054):
-    /// nothing is written. A summary open and not started closes, since it said what the draft
-    /// was.
+    /// nothing is written. A summary open and not started closes with the digest it was made
+    /// from ([`Self::plan_moved`]), since it said what the draft was.
     fn reject(&mut self, leaves: &[usize], cx: &mut Context<Self>) {
         if !self.decides() || self.finish_running() {
             return;
@@ -1801,7 +1819,6 @@ impl ReviewView {
         let Some(data) = &self.data else { return };
         self.draft.reject(&data.leaves, &self.conflicted, leaves);
         self.refresh_digest();
-        self.close_finish_unstarted();
         cx.notify();
     }
 
@@ -2407,7 +2424,7 @@ impl ReviewView {
         self.newer = true;
         // Its confirmation describes the head the review was read at, which moved.
         self.close_finish_unstarted();
-        self.preview = Preview::Unread;
+        self.set_preview(Preview::Unread);
         self._preview_task = None;
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
@@ -4324,19 +4341,22 @@ impl Render for ReviewView {
         };
         // Typing in the search box must not move between entities, nor decide on them; the
         // summary takes ↵ and Esc while it is open.
-        let mut context =
-            studio_ui::ds::search_key_context("Review", &self.search.focus_handle(cx), window, cx);
-        if self.finishing.is_some() {
-            context.add("finishing");
-        }
-        let decides = self.decides() && self.data.is_some();
         // What the bar under the changes holds: it is drawn from this, and its keys are
-        // registered from it, as its buttons are enabled (constitution VIII).
+        // registered from it, as its buttons are enabled (constitution VIII), its key context
+        // included.
         self.sync_merge_step();
         let bar = self.finish_bar(cx);
         let finishes = bar == Some(FinishBar::Footer { blocked: None });
         let confirms = bar == Some(FinishBar::Summary(Confirm::Offered));
         let summary = matches!(bar, Some(FinishBar::Summary(_)));
+        let mut context =
+            studio_ui::ds::search_key_context("Review", &self.search.focus_handle(cx), window, cx);
+        if summary {
+            context.add("finishing");
+        }
+        // The bar's buttons show the keys of this frame's context, not the frame before's.
+        let bar_keys = context.clone();
+        let decides = self.decides() && self.data.is_some();
         v_flex()
             .key_context(context)
             .track_focus(&self.focus_handle)
@@ -4408,7 +4428,7 @@ impl Render for ReviewView {
             }))
             .child(header)
             .child(body)
-            .children(self.render_finish_bar(bar, cx))
+            .children(self.render_finish_bar(bar, &bar_keys, window, cx))
     }
 }
 
@@ -5513,14 +5533,11 @@ pub(crate) mod tests {
             "the second press confirms nothing"
         );
 
-        // Closing: Cancel is the summary's first control from the left.
-        let mut x = right.x - px(400.);
-        while state(cx).0.is_some() {
-            assert!(x < right.x, "Cancel is on the bar's line");
-            click(cx, gpui::point(x, y), 1);
-            x += px(2.);
-        }
-        let cancel = gpui::point(x + px(4.), y);
+        // Closing: Cancel's middle, where the summary laid it out; the footer's action lies
+        // there once it closes.
+        let cancel = view.read_with(cx, |view, _| view.drawn_controls.borrow()[1].center());
+        click(cx, cancel, 1);
+        assert_eq!(state(cx), (None, true), "Cancel lies there");
         cx.simulate_keystrokes("cmd-enter");
         assert_eq!(state(cx), (Some(false), true));
         click(cx, cancel, 1);
@@ -5604,6 +5621,174 @@ pub(crate) mod tests {
         view.read_with(cx, |view, _| {
             assert!(!view.finishing.as_ref().unwrap().started);
         });
+        assert!(!merge_sent(&asked));
+    }
+
+    /// Spec 054, Corrections (2026-12-15): a summary not yet confirmed is the plan of the dry
+    /// run it was made from. Every change conflicted when it opened, so it offered only Delete;
+    /// the target then resolved the conflicts and the dry run read again merges cleanly. The
+    /// summary closes and the footer offers the new plan, the merge. Before, the summary kept
+    /// offering Delete. A confirmed summary runs the plan it said whatever is read since.
+    #[gpui::test]
+    async fn a_summary_closes_when_the_dry_run_moves_its_plan(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("cmd-enter", Finish, Some("Review")),
+                gpui::KeyBinding::new("enter", ConfirmFinish, Some("Review && finishing")),
+                gpui::KeyBinding::new("escape", CancelFinish, Some("Review && finishing")),
+            ]);
+        });
+        let added = |id: &str| json!({ "kind": "node", "type": { "id": "Person", "name": "Person" }, "id": id, "op": "insert", "before": null, "after": { "properties": { "slug": id, "name": "x" } } });
+        let block = |id: &str, parent: &str, change: Value| json!({ "cause": { "graph_commit_id": id, "parent_commit_id": parent, "authored_branch": "feature", "authored_at": 0, "actor_id": "act-dev" }, "changes": [change] });
+        let feed = json!({ "blocks": [block("f1", "m1", added("p1")), block("f2", "f1", added("p2"))], "cursor": "c", "caught_up": true });
+        let conflicted = std::sync::Arc::new(AtomicBool::new(true));
+        let over = {
+            let conflicted = conflicted.clone();
+            move |path: &str, _: &str, sent: &str| {
+                (path.ends_with("/branches/merge")
+                    && sent.contains("\"dry_run\":true")
+                    && conflicted.load(Ordering::SeqCst))
+                .then(|| {
+                    let conflict = |id: &str| json!({ "entity_kind": "node", "type_name": "Person", "kind": "divergent_update", "message": "changed on both", "entity_id": id });
+                    (
+                        409,
+                        json!({ "error": "merge conflicts", "code": "conflict", "merge_conflicts": [conflict("p1"), conflict("p2")] }),
+                    )
+                })
+            }
+        };
+        let (session, asked) = review_server_with(
+            None,
+            false,
+            Some(feed),
+            "f2",
+            |_| (500, json!({})),
+            over,
+            cx,
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ReviewView::new(session.clone(), "feature".into(), "main".into(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| window.focus(&view.focus_handle, cx));
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let (bar, label, summary) = view.update(cx, |view, cx| {
+                (
+                    view.finish_bar(cx),
+                    view.plan().map(|plan| plan.label("main")),
+                    view.finishing
+                        .as_ref()
+                        .map(|finishing| finishing.plan.label("main")),
+                )
+            });
+            let keys = cx.update(|window, cx| {
+                (
+                    window.is_action_available(&Finish, cx),
+                    window.is_action_available(&ConfirmFinish, cx),
+                )
+            });
+            (bar, label, summary, keys)
+        };
+        let footer = Some(FinishBar::Footer { blocked: None });
+        assert_eq!(
+            shown(cx),
+            (
+                footer.clone(),
+                Some("Delete branch".into()),
+                None,
+                (true, false)
+            ),
+            "every change conflicts: nothing lands"
+        );
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(
+            shown(cx),
+            (
+                Some(FinishBar::Summary(Confirm::Offered)),
+                Some("Delete branch".into()),
+                Some("Delete branch".into()),
+                (false, true)
+            ),
+            "the summary offers the deletion"
+        );
+
+        // main resolves the conflicts: it moves, and the dry run read again merges cleanly.
+        conflicted.store(false, Ordering::SeqCst);
+        session.update(cx, |_, cx| {
+            cx.emit(graph_store::SessionEvent::HeadMoved {
+                branch: "main".into(),
+                head: "m3".into(),
+            })
+        });
+        assert_eq!(
+            shown(cx),
+            (footer, Some("Merge 2 changes".into()), None, (true, false)),
+            "the summary of the deletion closed, and the footer offers the merge"
+        );
+        assert!(!merge_sent(&asked), "nothing written");
+
+        // Confirmed, a summary runs the plan it said: a dry run or a digest since leaves it.
+        cx.simulate_keystrokes("cmd-enter");
+        cx.simulate_keystrokes("enter");
+        assert!(merge_sent(&asked));
+        view.update(cx, |view, cx| {
+            view.set_preview(Preview::Unread);
+            view.refresh_digest();
+            assert_eq!(view.finish_bar(cx), Some(FinishBar::Summary(Confirm::Sent)));
+        });
+    }
+
+    /// Spec 054, Corrections (2026-12-15): no control of the summary moves between its frames.
+    /// While its undo is made the confirm waits, and ↵ does nothing; once made, ↵ confirms. The
+    /// confirm lays out its key in both, and both frames show the keys of the summary's own
+    /// key context, so Cancel and the confirm keep their bounds from the summary's first frame
+    /// on. Before, the waiting confirm left ↵ out and its first frame read the keys of the
+    /// footer's context, so the confirm widened once the undo was made and Cancel moved left,
+    /// part of its old place then an enabled Merge. Bounds come from the row's own layout, so
+    /// this holds in every build profile.
+    #[gpui::test]
+    async fn the_summarys_controls_stay_put_while_its_undo_is_made(cx: &mut gpui::TestAppContext) {
+        let (view, cx, asked) = finishing_review(cx);
+        // A rejection, so the summary makes an undo off the main thread.
+        view.update(cx, |view, cx| {
+            let p1 = leaf_of_id(view, "p1", None);
+            view.reject(&[p1], cx);
+        });
+        cx.run_until_parked();
+        let controls = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.drawn_controls.borrow().clone())
+        };
+        // Opened, and drawn once before the undo is made.
+        view.update(cx, |view, cx| view.finish(cx));
+        let building = controls(cx);
+        view.update(cx, |view, cx| {
+            assert!(view.finishing.as_ref().expect("open").building);
+            assert_eq!(
+                view.finish_bar(cx),
+                Some(FinishBar::Summary(Confirm::Refused(
+                    "Making the undo…".into()
+                )))
+            );
+        });
+        cx.run_until_parked();
+        let ready = controls(cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(
+                view.finish_bar(cx),
+                Some(FinishBar::Summary(Confirm::Offered))
+            );
+        });
+        assert_eq!(building.len(), 3, "why it waits, Cancel and the confirm");
+        assert_eq!(building[1], ready[1], "Cancel keeps its place");
+        assert_eq!(
+            building[2], ready[2],
+            "the confirm keeps its place and width"
+        );
         assert!(!merge_sent(&asked));
     }
 

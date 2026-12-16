@@ -3477,6 +3477,26 @@ pub fn state_detail(text: impl Into<SharedString>) -> Div {
         .child(text::meta(text))
 }
 
+/// The key `action` takes in `context`, the key context a view sets in the frame it is drawing.
+/// Zed's `KeyBinding::for_action_in` reads the contexts of the frame before, so a control whose
+/// view changed its context in this frame (the review's summary adds `finishing` as it opens)
+/// drew without its key in its first frame and with it in the next, and moved what was beside it
+/// (constitution V). `context` is matched alone, without the contexts around it, as Studio's
+/// keymaps name a view's context. Nothing when no key is bound there.
+pub fn key_in_context(
+    action: &dyn gpui::Action,
+    context: &gpui::KeyContext,
+    window: &Window,
+    cx: &App,
+) -> Option<ui::KeyBinding> {
+    let binding =
+        window.highest_precedence_binding_for_action_in_context(action, context.clone())?;
+    Some(ui::KeyBinding::from_keystrokes(
+        binding.keystrokes().into(),
+        ui::KeyBinding::is_vim_mode(cx),
+    ))
+}
+
 /// An action an empty or error state offers: an outlined button with its key, read in the
 /// view's context. The caller says what a click does.
 pub fn state_action(
