@@ -995,7 +995,9 @@ pub fn prepare(session: impl Into<Arc<SavedSession>>) -> Prepared {
 fn size(session: &SavedSession) -> usize {
     #[cfg(test)]
     MEASURED.with(|measured| measured.set(measured.get() + 1));
-    history::session_bytes(session).len()
+    // One that cannot be written is never written, and counts for nothing (fourth review of
+    // PR #232, finding 3).
+    history::session_bytes(session).map_or(0, |bytes| bytes.len())
 }
 
 #[cfg(test)]
@@ -1822,7 +1824,7 @@ mod tests {
         renamed.title = "Renamed elsewhere".to_owned();
         std::fs::write(
             session_path(dir.path(), "a"),
-            history::session_bytes(&renamed),
+            history::session_bytes(&renamed).unwrap(),
         )
         .unwrap();
         std::fs::remove_file(session_path(dir.path(), "b")).unwrap();
@@ -2256,6 +2258,36 @@ mod tests {
         studio_settings::writes_done();
         assert_eq!(store.problem(), None);
         assert!(kept(&dir, "a").is_some());
+    }
+
+    /// Fourth review of PR #232, finding 3: a folder whose path is not text (a Unix path of
+    /// bytes that are not UTF-8) could not be written as JSON, and the session's file was
+    /// written as nothing over its history. A session that cannot be written as it is leaves
+    /// its file as it was, and the failure is said.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_cannot_be_written_leaves_its_file_whole() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
+        store.put(said("a", noon()));
+        studio_settings::writes_done();
+        let before = std::fs::read(history::session_path(dir.path(), "a")).unwrap();
+        assert!(!before.is_empty());
+
+        let mut unwritable = said("a", noon() + 1);
+        unwritable.folder = Some(PathBuf::from(std::ffi::OsStr::from_bytes(b"/work/\xff")));
+        unwritable.provider_session_folder = unwritable.folder.clone();
+        store.put(unwritable);
+        studio_settings::writes_done();
+        assert_eq!(
+            std::fs::read(history::session_path(dir.path(), "a")).unwrap(),
+            before,
+            "the file holds the session as it was last written"
+        );
+        let problem = store.problem().expect("said");
+        assert!(problem.contains("could not save"), "{problem}");
+        assert_eq!(kept(dir.path(), "a").unwrap().updated_ms, noon());
     }
 
     /// Third review of PR #232, finding 8: a trace of many calls, each within its own bounds,

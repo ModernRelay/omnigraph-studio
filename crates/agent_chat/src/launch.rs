@@ -185,6 +185,10 @@ pub(crate) const OFF: &str = "Local agents are off. Turn on Run local agents in 
 const CHECKING: &str = "Studio is still checking the working folder. Send again in a moment.";
 const HOME_REFUSED: &str = "No agent works in your home folder as a whole: it holds everything \
                             of yours. Pick a folder inside it under the composer.";
+/// Why a folder whose path is not text is refused: the session keeps its folder as JSON, which
+/// holds only text (fourth review of PR #232, finding 3).
+pub(crate) const NOT_TEXT: &str = "Studio can work only in a folder whose path is text \
+                                   (UTF-8), which this one's is not. Pick another, or rename it.";
 const ROOT_REFUSED: &str = "No agent works at the top of the file system: it holds everything on \
                             this computer. Pick a folder inside it under the composer.";
 
@@ -297,6 +301,10 @@ pub(crate) fn checked(asked: &Path, owned: bool, home: Option<&Path>) -> Folder 
             _ => return Folder::Missing,
         }
     };
+    // What a session keeps of where its agent ran must be written as it is.
+    if path.to_str().is_none() {
+        return Folder::Refused(NOT_TEXT);
+    }
     let home = home.and_then(|home| std::fs::canonicalize(home).ok());
     if home.as_deref() == Some(path.as_path()) {
         return Folder::Refused(HOME_REFUSED);
@@ -532,6 +540,28 @@ mod tests {
         assert_eq!(
             checked(&root, false, Some(home.path())),
             Folder::Refused(ROOT_REFUSED)
+        );
+    }
+
+    /// Fourth review of PR #232, finding 3: a folder whose path is not text could not be kept
+    /// in a session's file. It is refused before an agent runs there, even when a link with a
+    /// name of text leads to it. (Linux: macOS's file systems refuse such names.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_whose_path_is_not_text_is_refused() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let bytes = home.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir(&bytes).unwrap();
+        assert_eq!(
+            checked(&bytes, false, Some(home.path())),
+            Folder::Refused(NOT_TEXT)
+        );
+        let link = home.path().join("cafe");
+        std::os::unix::fs::symlink(&bytes, &link).unwrap();
+        assert_eq!(
+            checked(&link, false, Some(home.path())),
+            Folder::Refused(NOT_TEXT)
         );
     }
 }
