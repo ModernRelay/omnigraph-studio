@@ -70,6 +70,9 @@ pub enum LiveEvent {
     Changed { changed: Vec<usize>, rows: usize },
     /// Its title changed (a tab's title).
     Named,
+    /// Its first `rows` entries went, to keep it within its budget, and one notice stands in
+    /// their place: the rows after move up.
+    Released { rows: usize },
 }
 
 pub struct LiveSession {
@@ -113,11 +116,15 @@ pub struct LiveSession {
     /// The kept form of each of its entries from `lead` on, as last taken: what the store is
     /// given, shared, and what its journal's records are made from.
     kept: Vec<Arc<SavedEntry>>,
+    /// What each kept entry weighs ([`sessions::weight`]), and what they weigh together: what
+    /// the session holds, against [`agent_provider::Budget::live_session_bytes`].
+    weights: Vec<usize>,
+    pub(crate) held: usize,
     /// Entries shown before the kept ones that are not the session's own: the notice that
     /// stands for those its bounds let go.
     lead: usize,
     /// The ordinal of its first kept entry: how many of its entries were let go before it.
-    origin: u64,
+    pub(crate) origin: u64,
     /// Whether an entry's kept form changed since the store was last given the session.
     unkept: bool,
     /// The head and draft the store was last given.
@@ -317,6 +324,8 @@ impl LiveSession {
             tickets: 0,
             opening: None,
             kept: Vec::new(),
+            weights: Vec::new(),
+            held: 0,
             lead: 0,
             origin: 0,
             unkept: false,
@@ -402,6 +411,12 @@ impl LiveSession {
         self.lead = self.conversation.entries.len() - saved.entries.len();
         self.origin = saved.earlier;
         self.kept = saved.entries.clone();
+        self.weights = self
+            .kept
+            .iter()
+            .map(|entry| sessions::weight(entry))
+            .collect();
+        self.held = self.weights.iter().sum();
         self.unkept = false;
         self.submitted = Some((saved.head(), saved.draft.clone()));
         self.journal = Chain {
@@ -718,8 +733,10 @@ impl LiveSession {
     }
 
     /// Takes the kept form of the entries that changed since it was last taken: the work of
-    /// what changed, never of the whole conversation.
-    fn take_kept(&mut self, now: Instant) {
+    /// what changed, never of the whole conversation. Then keeps the open session within its
+    /// budget ([`Self::keep_within_budget`]); true when that let entries go.
+    fn take_kept(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = studio_motion::now(cx);
         for index in self.conversation.take_touched() {
             let Some(at) = index.checked_sub(self.lead) else {
                 continue;
@@ -727,24 +744,92 @@ impl LiveSession {
             // Entries only ever come at the end, so one is never missed; were one, it is taken.
             while self.kept.len() < at {
                 let missed = self.kept.len() + self.lead;
-                if let Some(entry) = self.conversation.entries.get(missed) {
-                    self.kept
-                        .push(Arc::new(sessions::snapshot_entry(entry, now)));
-                    self.journal.unjournaled.insert(missed - self.lead);
-                }
+                let Some(entry) = self.conversation.entries.get(missed) else {
+                    break;
+                };
+                let saved = sessions::snapshot_entry(entry, now);
+                self.weights.push(sessions::weight(&saved));
+                self.held += sessions::weight(&saved);
+                self.kept.push(Arc::new(saved));
+                self.journal.unjournaled.insert(missed - self.lead);
             }
             let Some(entry) = self.conversation.entries.get(index) else {
                 continue;
             };
             let saved = sessions::snapshot_entry(entry, now);
+            let weight = sessions::weight(&saved);
             match self.kept.get_mut(at) {
                 Some(kept) if **kept == saved => continue,
-                Some(kept) => *kept = Arc::new(saved),
-                None => self.kept.push(Arc::new(saved)),
+                Some(kept) => {
+                    *kept = Arc::new(saved);
+                    self.held = self.held - self.weights[at] + weight;
+                    self.weights[at] = weight;
+                }
+                None => {
+                    self.kept.push(Arc::new(saved));
+                    self.weights.push(weight);
+                    self.held += weight;
+                }
             }
             self.unkept = true;
             self.journal.unjournaled.insert(at);
         }
+        self.keep_within_budget(now, cx)
+    }
+
+    /// Keeps the open session within [`agent_provider::Budget::live_session_bytes`]: past it,
+    /// its earliest entries go, whole, down to three quarters of it, with what was made from
+    /// them (their markdown, their items' places), and a notice in their place says how many
+    /// went, as a kept session's does. The turn the agent is on, and the last entry, stay.
+    /// True when entries went (fourth review of #235, finding 4).
+    fn keep_within_budget(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
+        let budget = agent_provider::BUDGET.live_session_bytes;
+        if self.held <= budget {
+            return false;
+        }
+        let floor = budget / 4 * 3;
+        let movable = (self.conversation.first_held().saturating_sub(self.lead))
+            .min(self.kept.len().saturating_sub(1));
+        let mut gone = 0;
+        while gone < movable && self.held > floor {
+            self.held -= self.weights[gone];
+            gone += 1;
+        }
+        if gone == 0 {
+            return false;
+        }
+        // The rows that go: the notice that stood for what went before, and the entries.
+        let rows = self.lead + gone;
+        self.origin += gone as u64;
+        self.conversation.release_front(
+            rows,
+            EntryKind::Notice {
+                text: sessions::earlier_entries(self.origin),
+                error: false,
+            },
+            now,
+        );
+        self.lead = 1;
+        self.kept.drain(..gone);
+        self.weights.drain(..gone);
+        let journaled = gone.min(self.journal.entries.len());
+        self.journal.entries.drain(..journaled);
+        self.journal.unjournaled = std::mem::take(&mut self.journal.unjournaled)
+            .into_iter()
+            .filter_map(|at| at.checked_sub(gone))
+            .collect();
+        let moved = |index: usize| index.checked_sub(rows).map(|index| index + 1);
+        self.markdown = std::mem::take(&mut self.markdown)
+            .into_iter()
+            .filter_map(|(index, markdown)| moved(index).map(|index| (index, markdown)))
+            .collect();
+        self.caret = std::mem::take(&mut self.caret)
+            .into_iter()
+            .filter_map(moved)
+            .collect();
+        self.unkept = true;
+        cx.emit(LiveEvent::Released { rows });
+        true
     }
 
     /// The session's head as it stands now.
@@ -775,8 +860,11 @@ impl LiveSession {
             self.persist(cx);
             return;
         }
-        let now = studio_motion::now(cx);
-        self.take_kept(now);
+        if self.take_kept(cx) {
+            // Entries went: the session is written whole, which no record has to follow.
+            self.persist(cx);
+            return;
+        }
         let head = self.head(self.busy());
         let mut ops = Vec::new();
         for at in std::mem::take(&mut self.journal.unjournaled) {
@@ -1041,8 +1129,7 @@ impl LiveSession {
             return Keep::Nothing;
         }
         let draft = self.draft.read(cx).snapshot(cx).text();
-        let now = studio_motion::now(cx);
-        self.take_kept(now);
+        self.take_kept(cx);
         if self.kept.is_empty() && draft.trim().is_empty() {
             // A draft-only session whose draft was cleared leaves the history; one never kept
             // has nothing to clear.

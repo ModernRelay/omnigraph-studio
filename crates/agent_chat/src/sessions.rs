@@ -879,8 +879,44 @@ thread_local! {
     pub(crate) static SNAPSHOTTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What `entry` weighs against [`agent_provider::Budget::live_session_bytes`]: the text it
+/// keeps, and a little for each part of it. Read from what the session took anyway, so
+/// weighing is no work beyond what changed.
+pub(crate) fn weight(entry: &SavedEntry) -> usize {
+    const PART: usize = 64;
+    let text = |text: &str| text.len() + PART;
+    match entry {
+        SavedEntry::User { text: said } | SavedEntry::Reply { text: said } => text(said),
+        SavedEntry::Notice { text: said, .. } => text(said),
+        SavedEntry::Trace { model, steps, .. } => {
+            model.as_deref().map_or(PART, text)
+                + steps
+                    .iter()
+                    .map(|step| match step {
+                        SavedStep::Note { text: said } => text(said),
+                        SavedStep::Phase { items, .. } => {
+                            PART + items
+                                .iter()
+                                .map(|item| match item {
+                                    SavedItem::Thought { text: said, .. } => text(said),
+                                    SavedItem::Call(call) => {
+                                        text(&call.tool)
+                                            + text(&call.title)
+                                            + call.detail.as_deref().map_or(0, text)
+                                            + text(&call.output)
+                                            + call.summary.as_deref().map_or(0, text)
+                                    }
+                                })
+                                .sum::<usize>()
+                        }
+                    })
+                    .sum::<usize>()
+        }
+    }
+}
+
 /// The notice that stands for a session's earliest entries, let go.
-fn earlier_entries(n: u64) -> String {
+pub(crate) fn earlier_entries(n: u64) -> String {
     if n == 1 {
         "1 earlier entry of this session was not kept.".to_owned()
     } else {

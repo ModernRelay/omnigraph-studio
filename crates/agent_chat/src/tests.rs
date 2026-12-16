@@ -2412,3 +2412,77 @@ fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext
         "Skip is in the panel: {skip:?} in {view:?}"
     );
 }
+
+/// Fourth review of #235, finding 4: only a session's saved copy was bounded; an open session
+/// kept every message, reply, trace, item place and markdown entity for as long as it was
+/// open. Past `live_session_bytes` its earliest entries go, whole, with what was made from
+/// them, and a notice in their place says how many; the views' rows follow, and the session
+/// kept is the one shown.
+#[gpui::test]
+fn an_open_session_lets_its_earliest_entries_go_past_its_budget(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, _, cx| {
+        workspace.activate_panel(crate::PANEL_ID, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let budget = agent_provider::BUDGET.live_session_bytes;
+    // Each reply as long as a kept entry may be.
+    let long = "word ".repeat(agent_provider::BUDGET.entry_bytes / 5);
+    let turns = (budget / long.len()) as u64 + 8;
+    for turn in 1..=turns {
+        reply_turn(&live, turn, &long, (true, true), cx);
+        live.update(cx, |live, cx| {
+            live.persist(cx);
+        });
+        cx.run_until_parked();
+    }
+    let (entries, held, markdown, first, origin) = live.read_with(cx, |live, _| {
+        (
+            live.conversation.entries.len(),
+            live.held,
+            live.markdown.keys().copied().max(),
+            match &live.conversation.entries[0].kind {
+                crate::conversation::EntryKind::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            },
+            live.origin,
+        )
+    });
+    assert!(held <= budget, "it holds {held} of {budget}");
+    assert!(origin > 0, "its earliest entries went");
+    // Each turn is the person's message, the agent's trace and its reply; a notice stands for
+    // those that went.
+    assert_eq!(
+        entries as u64 + origin,
+        turns * 3 + 1,
+        "every entry is held or went"
+    );
+    assert!(origin >= 3, "{origin} went");
+    assert!(
+        first
+            .as_ref()
+            .is_some_and(|text| text.contains(&format!("{origin} earlier entries"))),
+        "a notice stands for them: {first:?}"
+    );
+    assert!(
+        markdown.is_some_and(|last| last < entries),
+        "the markdown of what went went with it"
+    );
+    let markdowns = live.read_with(cx, |live, _| live.markdown.len());
+    assert!(
+        markdowns < turns as usize,
+        "{markdowns} markdown entities held"
+    );
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let rows = panel.read_with(cx, |panel, _| panel.list.item_count());
+    assert_eq!(rows, entries, "the view's rows follow");
+
+    // The session kept is the one shown: its entries after those that went.
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    let kept = cx.update(|_, cx| store(cx).unwrap().read(cx).get(&id).cloned());
+    let kept = kept.expect("kept");
+    assert!(kept.earlier >= origin);
+    assert!(kept.entries.len() < entries);
+}

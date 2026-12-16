@@ -377,6 +377,7 @@ impl AgentChatPanel {
         [
             cx.subscribe(live, |this, _, event: &LiveEvent, cx| match event {
                 LiveEvent::Changed { changed, rows } => this.on_changed(changed, *rows, cx),
+                LiveEvent::Released { rows } => this.on_released(*rows, cx),
                 // The title is drawn by the dock's title line and the tab, which observe the
                 // view; the observation below notifies them.
                 LiveEvent::Named => {}
@@ -426,6 +427,18 @@ impl AgentChatPanel {
         self.under_shows = None;
         self.redraw_under_if_changed(cx);
         cx.notify();
+    }
+
+    /// The session's first `rows` entries went, one notice in their place: the list lets their
+    /// rows go and keeps the rest, measured, where they are; the tiles' motion, kept by row,
+    /// starts again.
+    fn on_released(&mut self, rows: usize, cx: &mut Context<Self>) {
+        let rows = rows.min(self.rows);
+        self.list.splice(0..rows, 1);
+        self.rows = self.rows - rows + 1;
+        self.tiles.borrow_mut().clear();
+        self.hovered = None;
+        self.redraw_transcript(cx);
     }
 
     /// Brings the list's rows up to the session's entries.
