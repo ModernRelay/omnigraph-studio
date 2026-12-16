@@ -28,8 +28,8 @@ only for changes the person should follow, none where the system reduces motion)
 - Zed's `markdown` crate renders replies (`markdown::MarkdownElement`, `MarkdownFont::Agent`).
 - GPUI's `ListState` with `FollowMode::Tail` keeps a list at its end while it grows.
 - Claude Code's streaming JSON dialect (`claude -p --input-format stream-json --output-format
-  stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`, Claude Code
-  2.1.328), which the demo's recordings and two captures of a signed-in run are in, and `codex
+  stream-json --verbose --include-partial-messages --permission-prompt-tool stdio
+  --replay-user-messages`, Claude Code 2.1.328), which the demo's recordings and two captures of a signed-in run are in, and `codex
   app-server` (codex-cli 0.170.0; protocol from `codex app-server generate-ts`).
 - The removed panel's PATH resolution (`git show 4797874^:crates/agent_panel/src/program.rs`)
   is reused as `agent_provider::path`; nothing else of it.
@@ -76,10 +76,11 @@ assembler (`docs/provider-bridge-protocol.md`), its item presentation
   carry the program's own keys: a turn opened or ended (`TurnOpen`, `TurnBoundary`, which may
   claim a turn that never started), an item opened or closed with its full shape, text or
   output streamed into one. One `Assembler` per session makes every `AgentEvent` from them,
-  with `TurnId`s and `ItemId`s it mints, and keeps the rules: a turn moves accepted →
-  dispatched → started → ended (done, failed or interrupted), each once; a message sent while a
-  turn runs waits its turn; text opens its item, output never does; an item finishes once, and
-  a turn's open items finish before it ends. A delta that breaks a rule is dropped with a
+  with `TurnId`s and `ItemId`s it mints, and keeps the rules: a turn moves accepted → sent →
+  dispatched → started → ended (done, failed or interrupted), each once (dispatched when the
+  agent says it read the message, Delivery below); a message sent while a turn runs waits its
+  turn; text opens its item, output never does; an item finishes once, and a turn's open items
+  finish before it ends. A delta that breaks a rule is dropped with a
   warning naming it (`Violation`, bb's rule names). A watchdog says once when the oldest
   waiting message has not started after `STALL_AFTER` (30 s); the turn stays live, so the
   person can stop it. `Conversation` finds each item by its id and each trace by its turn.
@@ -150,9 +151,9 @@ takes part in it. On disk it is a folder, `agent-sessions/` in Studio's data dir
 
 | File | What it holds | Written |
 |---|---|---|
-| `<id>.json` | One session whole: its version, head (title, times, model, usage), its entries from the first it keeps (`earlier`: how many before it were let go), draft, whether its agent was working, and the state of its journal it holds (`journal`) | Whole and in one step (`write_atomic`), owner-only, on Studio's write thread, from the newest save of that session only |
+| `<id>.json` | One session whole: its version, head (title, times, its agent, the model and effort chosen and the one the agent named, usage, the agent's own conversation and the folder it ran in, the folder picked), its entries from the first it keeps (`earlier`: how many before it were let go), draft, whether its agent was working, and the state of its journal it holds (`journal`) | Whole and in one step (`write_atomic`), owner-only, on Studio's write thread, from the newest save of that session only |
 | `<id>.journal` | While a turn runs: what it added since the file was written, one record per line (below) | Appended and synced on the write thread; the records the file holds leave it when the file is written, and the journal goes once none is left |
-| `index.json` | A row per session: title, times, and its file's length and modification time | After the files it describes; derived from them |
+| `index.json` | A row per session: title, its agent, times, and its file's length and modification time | After the files it describes; derived from them |
 
 The Sessions list is drawn from the index, so starting Studio reads no session in full; a
 session is read when it is opened (`SessionStore::open`, on the write thread, so after every
@@ -202,7 +203,10 @@ such a session ends with "Studio stopped before this turn finished. Nothing was 
 (`journal::CRASH_NOTICE`), never a silent stop: its tools still
 running show as stopped, nothing of the turn is sent again, and it is written back with its
 journal folded in, so it says so once. Lost is at most the last `journal_every` of the agent's
-work before the stop; a message the person sent and the agent was given is never lost. Each window has a Sessions panel in its left dock
+work before the stop; a message the person sent and the agent was given is never lost. A live
+agent's session is written ahead and journaled as the demo's is, and its head holds the agent's
+own conversation from the first record after the agent names it, so the next message resumes
+that conversation where it ran. Each window has a Sessions panel in its left dock
 (`agent-sessions`), which shows with no graph open (`Workspace::set_panel_works_without_graph`, as
 the agent panel does)
 and whose button carries a dot while the agent works or waits on the person; it and the
@@ -254,7 +258,7 @@ Three reviews of PR #232 found defects in what this part ships as well as in liv
 Each fix here closes a class:
 
 - **The assembler owns execution state**, as a typed state machine (Decisions): a turn moves
-  accepted, dispatched, started, ended, each once; one waits while another runs; Stop and its
+  accepted, sent, dispatched, started, ended, each once; one waits while another runs; Stop and its
   deadline go through it. Work the session accepted holds the session, its program and its events
   until its end is drawn (`LiveSession::busy`), which retention, switching and quit read.
 - **Every interaction has a typed identity** (`InteractionId`: the run, the turn, the request, a
@@ -586,8 +590,9 @@ each release. Each program now says what it offers:
   model's efforts as its program said them (the default first, naming the model's own), shown
   only when the model offers any or one is chosen. An effort the next model offers too is kept
   when the model changes; one it does not is the default again.
-- **Kept with the session.** `SavedSession` writes `model_id` and `effort`; a file written
-  before reads its `model`, the place in Claude Code's old list, as that list's alias. Both are
+- **Kept with the session.** `SavedSession` writes `model_id` and `effort`, and so does each
+  journal record's head; a file written before reads its `model`, the place in Claude Code's old
+  list, as that list's alias. Both are
   in the launch configuration, so a change of either is a new scope, as a model change was.
 
 ### Running an agent safely (first review)
@@ -617,7 +622,7 @@ it did not set, with execution state spread over the adapters. Each fix removes 
   it acts (`Approval::scope`); a request Studio cannot show is refused. There is no lasting
   grant: allow once, or deny.
 - **Data at rest**: recordings owner-only (0700 folder, 0600 file from creation), said in the log
-  and the panel, and fixtures only once sanitized (`examples/fixture.rs`); the sessions file is
+  and the panel, and fixtures only once sanitized (`examples/fixture.rs`); a session's file is
   never written over unread, a damaged one is set aside, drafts are kept, and every running
   session is kept at quit.
 - **Drawing**: the transcript and the part under it are cached views; a change makes only the
@@ -664,8 +669,8 @@ classes open. Each change below closes a class:
   Nothing is sent again.
 - **One budget table** (`BUDGET`) bounds admission (a message over it stays in the composer),
   queues by count and by bytes, what a running session holds, each saved entry and draft (the cut
-  said), and the history file by the bytes written. Open sessions are never evicted; an oversized
-  file is not read.
+  said), and the history by the bytes written (each session's file since the history became a file
+  per session). Open sessions are never evicted; an oversized file is not read.
 - **One store lifecycle** merges work done while the history loads, keeps draft-only sessions,
   seeds only gaps, writes off the main thread, says when a save fails, and keeps at quit, with a
   notice on a turn quit cut off. Sessions can be deleted.
@@ -731,8 +736,9 @@ tested and failed at their edges. Each change below closes the class it names:
   falls back on its own.
 - **Budgets hold for everything held.** A session down to one oversized trace drops its earliest
   steps and calls, said. Names and labels have their own bound (`meta_bytes`). The history's
-  bytes are checked as written: when open sessions together pass the file's budget, nothing is
-  written, the last good file stays, and the list says why. Every waiting event is weighed on all
+  bytes are checked as written. (Then, when open sessions together passed the one file's budget,
+  nothing was written and the list said why; since the history became a file per session, each
+  session is bounded alone, and that state is gone: Sessions.) Every waiting event is weighed on all
   it carries. Three queues are bounded by bytes: the lines waiting for a recording's file, the
   lines waiting for the program to read (`program_waiting_bytes`), and what Codex says before
   naming its turn.
@@ -772,7 +778,7 @@ tested and failed at their edges. Each change below closes the class it names:
   its own sign-in, the session's working folder, that it starts when a message is sent, what it
   does with and without asking, and that Studio gives it nothing of its own.
 - **Recording is refused on Windows** rather than written with unchecked access rights. The
-  history file there is private from its creation (an owner-only access list); recordings could
+  history's files there are private from their creation (an owner-only access list); recordings could
   use the same writer, but are still refused until a native run checks them.
 - **A refused resume sends nothing.** Specific form: fall back to a fresh thread and send the
   message, with a notice. General form: a resume is a boundary the person sees before any work
@@ -864,8 +870,8 @@ tested and failed at their edges. Each change below closes the class it names:
   the OS lock, which also ends with its holder. Against: one file open on the main thread when a
   generation starts or names its conversation; and a program Studio starts at the moment a lock
   is let go holds a copy of its file from its fork until it execs (the file is close-on-exec), so
-  for that moment the lock is still held and a resume is refused, said, as any held one is. **What it cannot cover:** a program started
-  outside Studio takes no lock. `claude --resume <id>` or `codex resume <id>` in a terminal can
+  for that moment the lock is still held and a resume is refused, said, as any held one is.
+  **What it cannot cover:** a program started outside Studio takes no lock. `claude --resume <id>` or `codex resume <id>` in a terminal can
   still run a conversation a Studio runs, and the two then corrupt its transcript as before;
   Studio cannot see it, and nothing in this design stops it. That is a remaining risk, not a
   fixed one.
@@ -987,14 +993,14 @@ test, it ran and failed (outputs kept with the PR's evidence). Two proposed fixe
 | 5 | Stop during startup could still send the prompt | Fixed: nothing is given until the program is up; the PATH search ends with Stop and is contained |
 | 6 | Platform containment holes; malformed output and writer failure unsettled | Fixed in part: Linux deadlines nested and capability checked, macOS closes every inherited descriptor, Windows checks the suspended thread and bounds every wait, and malformed output or a failed writer ends the session. Open: Studio dying between creating a Windows program and placing it in its job leaves it suspended, never run (since closed: From the evaluation of Diri); a macOS descendant that makes its own group or session leaves the contract |
 | 7 | A fast terminal event could lose an accepted turn; quit counted sessions twice | Fixed: accepted work held until its end is applied, read by retention, switching, reconciliation and quit; one deduplicated quit snapshot |
-| 8 | Budgets allowed unreadable files, destructive eviction and unbounded queues | Fixed: structural trace bound, `meta_bytes`, bytes checked as written (nothing written past the file's budget, said), every event weighed whole, and the recording queue, program input and Codex's early notices bounded by bytes. The per-line check may pass the event bytes by one line (8 MB), stated in the table |
+| 8 | Budgets allowed unreadable files, destructive eviction and unbounded queues | Fixed: structural trace bound, `meta_bytes`, bytes checked as written (nothing written past the file's budget, said; since the file per session, each session bounded alone), every event weighed whole, and the recording queue, program input and Codex's early notices bounded by bytes. The per-line check may pass the event bytes by one line (8 MB), stated in the table |
 | 9 | Background saves could lose drafts and bring back deleted sessions | Fixed: the store owns revisions; clear and delete are revisions; disk-backed tests |
 | 10 | Resume crossed agents, the demo and folders; Codex fell back silently | Fixed: resume identity with provider, live and folder; a refused resume sends nothing |
 | 11 | Consent missed a cell's type, each edit's reach, a command's kind and environment; the inspector could grow | Fixed: each in the operation and shown beside its edit; other Codex command kinds declined; the whole card body in one bounded scroll |
 | 12 | Interleaved replies could read out of order | Fixed: the pacer follows the parts; Claude's fallback per message |
 | 13 | Strict replay could pass before a late write | Fixed: acknowledged progression and a sealed verdict. Integration found the opposite fault (a correct quick answer failed, about 1 run in 8): fixed with `CLOSING` |
 | 14 | Recording went on after saying it stopped; Windows history access unchecked | Fixed: failure is final and told in its own session; owner-only history on Windows (run in CI only) |
-| 15 | History loading and saving serialized on the main thread | Fixed in part: loading bounded and measured off the main thread, a change handed over without a copy. Open: the per-change snapshot (Deferred) |
+| 15 | History loading and saving serialized on the main thread | Fixed: loading bounded and measured off the main thread, a change handed over without a copy; the per-change snapshot, then open, is gone too (a change takes the entries it changed alone: What the reviews settled) |
 | 16 | The disabled-agent test changed the process's environment | Fixed: the check runs in a child process with its own environment |
 
 The integration also found that one storage test took 23 s of a core and starved the tests
@@ -1053,15 +1059,14 @@ blocking that is now shipped as a known gap, each still open:
 - A provider conversation a Studio runs can still be resumed from a terminal (`claude --resume`,
   `codex resume`), which takes no lock, and the two corrupt its transcript (From the evaluation
   of Diri).
-- The per-change snapshot on the main thread (Deferred), and performance near the history limit
-  measured on a release build, not only the debug build `docs/drawing.md` reports.
+- Performance near the history limit measured on a release build, not only the debug build
+  `docs/drawing.md` reports.
 - Keyboard and focus with two views of one session, beyond the unit tests.
-- From the evaluation of Diri (2026-12-16): a crash mid-turn (not a quit) restores the turn with
-  its tools stopped and no notice, and loses what was accepted after the last save; and one
-  provider conversation may be resumed by a terminal (`claude --resume`, `codex resume`) while
-  a Studio runs it, which corrupts its transcript. (Two Studios resuming one conversation, and a
-  Windows child inheriting every inheritable handle, are fixed: From the evaluation of Diri,
-  above.)
+- (Closed since the evaluation of Diri, 2026-12-16: a crash mid-turn, which restored the turn
+  with its tools stopped and no notice and lost what was accepted after the last save, now ends
+  it with `CRASH_NOTICE` and loses no message the person sent (Sessions, written ahead); two
+  Studios resuming one conversation, and a Windows child inheriting every inheritable handle, are
+  fixed: From the evaluation of Diri, above.)
 
 ## Validation log
 
@@ -1224,6 +1229,17 @@ blocking that is now shipped as a known gap, each still open:
   Code's row marked as Studio's list when its stand-in does not answer. At the panel's default
   width, the access pill's chevron is cut when the effort pill is shown (the strip cuts what
   does not fit).
+- 2026-12-16: live execution rebased onto the file per session, its index and journal (#235),
+  with the delivery, Windows creation, conversation-lock and model streams on top. A session's
+  file, its index row and each journal record's head carry its agent, model and effort, the
+  agent's own conversation and the folder it ran in, and the folder picked; a file, row or record
+  written before reads as the demo's (`a_session_written_before_live_execution_reads_as_the_demo`).
+  Through a window, a live agent (a stand-in speaking Claude Code's protocol) on a store on disk:
+  its message given to the program only after its save landed, Studio "killed" while the agent
+  waits on an approval, and the session read again holding the message once, `CRASH_NOTICE`, the
+  live agent and its conversation, resumable where it ran
+  (`a_live_session_read_after_studio_was_killed_mid_turn_resumes_its_agent`). `agent_chat` 136
+  (three runs) and `agent_provider` 152 tests pass; clippy for Linux, macOS and Windows.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
