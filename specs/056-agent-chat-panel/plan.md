@@ -488,12 +488,12 @@ no setup. What that changes, and what it does not:
   its own and ended after 10 s, with the environment a launch would give it. It looks when a
   panel view is made, when the agent menu opens and the last look is older than 30 s, and when
   the person asks. Nothing is looked at while local agents are off.
-- **What on by default trades away.** The containment gaps of round 3 now ship on by default,
-  where before they shipped behind a setting the person turned on: on macOS a descendant that
-  makes its own process group or session leaves the contract and outlives its session; on
-  Windows, if Studio dies between creating the program and placing it in its job, the program is
-  left suspended, never run. Neither runs anything the person did not allow. The rest of "What
-  on by default trades away" below holds too.
+- **What on by default trades away.** The containment gap of round 3 now ships on by default,
+  where before it shipped behind a setting the person turned on: on macOS a descendant that
+  makes its own process group or session leaves the contract and outlives its session. It runs
+  nothing the person did not allow. Round 3's Windows gap, a program left suspended when Studio
+  died between creating it and placing it in its job, is closed (From the evaluation of Diri,
+  below). The rest of "What on by default trades away" below holds too.
 - **A working folder with no setup.** A session's folder is one answer, resolved once at launch
   (`LocalAgents::asked`) and recorded in its launch configuration: the folder picked for the
   session, else the setting's (`agents.folder`, now the default for new sessions rather than a
@@ -610,8 +610,10 @@ classes open. Each change below closes a class:
   in its own group and outlives Studio, ending the tree when Studio's pipe closes (Linux: a child
   subreaper, so `setsid` descendants end too; macOS: the contract is the agent's process group,
   and a descendant that makes its own group is outside it); on Windows the child is created
-  suspended, put in a checked job object, then resumed. `live_supported()` refuses local agents on
-  any other system.
+  inside a kill-on-close job object by Studio's own `CreateProcessW`
+  (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), inheriting its three pipe ends and no other handle
+  (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). `live_supported()` refuses local agents on any other
+  system, and on a Windows that cannot create a program inside a job (before Windows 10).
 - **Accepted work is an obligation from the same update** (`Session::has_work`), which retention,
   switching and model or access changes read. Only Codex's answer to `turn/start` names its turn;
   notices that come first wait for it, and missing ids end the session. Stop has a 10 s deadline,
@@ -651,8 +653,8 @@ tested and failed at their edges. Each change below closes the class it names:
   the supervisor's (7 s), so the owner of the cleanup is never ended during it. Linux checks at
   run time that it has child subreapers and `/proc` children lists, and refuses local agents
   without them. The macOS reaper closes every descriptor it inherited. On Windows the program
-  must have one thread, suspended once, before it runs, and every failed step kills it with a
-  bounded wait.
+  is created inside its job (since the Diri evaluation; round 3 checked a suspended start), so a
+  failed step means nothing was created, and every wait for a killed program is bounded.
 - **A program is given nothing until it is up.** A protocol's `start` runs only once the program
   has started, and a message asked for before then waits in the assembler. A Stop before then
   means the program is never given it. The search for the PATH runs under the same supervisor,
@@ -740,7 +742,7 @@ tested and failed at their edges. Each change below closes the class it names:
   (0.170.0); a release that drops them fails closed.
 - **Containment is a contract per platform, and Studio fails closed without it.** Linux: the
   reaper's own unreaped children, checked at run time. macOS: the agent's process group. Windows:
-  a job object, entered while suspended. A platform without its contract refuses local agents.
+  a job object the program is created in. A platform without its contract refuses local agents.
   Disputed from the review: pidfds would add nothing over the unreaped-child check, since every
   process the reaper signals is its own child.
 - **Delivery is what the agent says, not what Studio wrote.** Specific form: Claude Code's echo
@@ -764,6 +766,28 @@ tested and failed at their edges. Each change below closes the class it names:
   table by tool. For: consent, revocation, budgets and identity hold without new code. Against:
   "Allow" and "Deny" mean approve and keep planning here. What it trades away: editing the plan
   in the card.
+
+### From the evaluation of Diri (2026-12-16)
+
+- **Windows creates the program inside its job.** Specific form: keep std's `Command`, created
+  suspended, put in its job and resumed, checking the one thread. General form: Studio's own
+  `CreateProcessW` (`agent_provider::create_process`) with a process-thread attribute list. The
+  job, kill-on-close, is made first; `PROC_THREAD_ATTRIBUTE_JOB_LIST` names it at creation, so
+  there is no moment, suspended or not, in which the program is outside it, and Studio dying at
+  any point leaves nothing behind. `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` passes the program its
+  three pipe ends and nothing else, where before it inherited every inheritable handle Studio
+  held. Every step before `CreateProcessW` is checked and nothing after it can fail; a failure
+  closes what was made and leaves an empty job to close. The rest is std's, so a program starts
+  as it did: the program found as std finds it, batch files under `cmd.exe` with std's quoting,
+  arguments quoted as std quotes them, the environment block built from the built environment in
+  Windows' order, and Studio's pipe ends overlapped, wrapped in std's `ChildStdin`,
+  `ChildStdout` and `ChildStderr`. A Windows without the job attribute (before Windows 10) refuses
+  local agents (`live_supported`). For: containment holds at every instant, and a leaked handle
+  can no longer hold a pipe or a file open. Against: about 500 lines that follow std by hand.
+  What it trades away: std's process lock. A program Studio starts through std at the instant a
+  child's pipe ends are inheritable can inherit them too, as with std's own spawn. Tests that run
+  only on Windows CI: the program is in its job as it is created (`IsProcessInJob`), and an
+  inheritable file of the test's is written by a child std starts and not by one Studio starts.
 
 ## Deferred
 
@@ -862,7 +886,7 @@ test, it ran and failed (outputs kept with the PR's evidence). Two proposed fixe
 | 3 | Revocation left decisions valid; a synthetic `Exited`; Codex's effective policy unchecked | Fixed: one irreversible revocation through the assembler, ended when reaped; reviewer requested, effective configuration checked |
 | 4 | Valid Codex plan and diff notices ended the session; turn state outside the turn | Fixed: placement by shape table, per-turn state, start answered once, legacy methods declined, early resolution kept |
 | 5 | Stop during startup could still send the prompt | Fixed: nothing is given until the program is up; the PATH search ends with Stop and is contained |
-| 6 | Platform containment holes; malformed output and writer failure unsettled | Fixed in part: Linux deadlines nested and capability checked, macOS closes every inherited descriptor, Windows checks the suspended thread and bounds every wait, and malformed output or a failed writer ends the session. Open: Studio dying between creating a Windows program and placing it in its job leaves it suspended, never run; a macOS descendant that makes its own group or session leaves the contract |
+| 6 | Platform containment holes; malformed output and writer failure unsettled | Fixed in part: Linux deadlines nested and capability checked, macOS closes every inherited descriptor, Windows checks the suspended thread and bounds every wait, and malformed output or a failed writer ends the session. Open: Studio dying between creating a Windows program and placing it in its job leaves it suspended, never run (since closed: From the evaluation of Diri); a macOS descendant that makes its own group or session leaves the contract |
 | 7 | A fast terminal event could lose an accepted turn; quit counted sessions twice | Fixed: accepted work held until its end is applied, read by retention, switching, reconciliation and quit; one deduplicated quit snapshot |
 | 8 | Budgets allowed unreadable files, destructive eviction and unbounded queues | Fixed: structural trace bound, `meta_bytes`, bytes checked as written (nothing written past the file's budget, said), every event weighed whole, and the recording queue, program input and Codex's early notices bounded by bytes. The per-line check may pass the event bytes by one line (8 MB), stated in the table |
 | 9 | Background saves could lose drafts and bring back deleted sessions | Fixed: the store owns revisions; clear and delete are revisions; disk-backed tests |
@@ -924,8 +948,8 @@ blocking that is now shipped as a known gap, each still open:
   supervisor has no native lifecycle test, and no test kills a whole Studio abruptly.
 - macOS containment is the agent's process group: a descendant that makes its own group escapes.
   Refuse macOS by default, or contain it some other way.
-- Windows: creating the program inside its job at once (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), which
-  needs Studio's own `CreateProcessW`; and a native run of the owner-only history file.
+- Windows: a native run of the owner-only history file. (Creating the program inside its job,
+  and passing it only its three handles, is done: From the evaluation of Diri, above.)
 - Windows recording is refused rather than private.
 - The per-change snapshot on the main thread (Deferred), and performance near the history limit
   measured on a release build, not only the debug build `docs/drawing.md` reports.
@@ -933,8 +957,8 @@ blocking that is now shipped as a known gap, each still open:
 - From the evaluation of Diri (2026-12-16): a crash mid-turn (not a quit) restores the turn with
   its tools stopped and no notice, and loses what was accepted after the last save; one provider
   conversation may be resumed by two processes (a second Studio, or the same id in a terminal),
-  which corrupts its transcript; and on Windows a child inherits every inheritable handle, where
-  an allow-list (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) would pass only its three.
+  which corrupts its transcript. (That a Windows child inherited every inheritable handle is
+  fixed: From the evaluation of Diri, above.)
 
 ## Validation log
 

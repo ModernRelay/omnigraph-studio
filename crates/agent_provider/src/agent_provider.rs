@@ -21,6 +21,8 @@ mod budget;
 mod claude;
 mod clock;
 mod codex;
+#[cfg(windows)]
+mod create_process;
 mod delta;
 mod demo;
 mod detect;

@@ -29,19 +29,21 @@
 //! - **macOS.** No subreaper: the contract is the agent's process group. Everything in it ends
 //!   with the session, Studio's quit and Studio's death; a descendant that starts a group or
 //!   session of its own leaves the contract, as it leaves a terminal's.
-//! - **Windows.** The program is created suspended, put in a job object that kills every
-//!   process in it when its last handle closes (when the supervisor ends it, and when Studio
-//!   dies), and only then let run, so nothing it starts is ever outside the job. Each call is
-//!   checked, the program must have its one thread, suspended once, before it is let run, and
-//!   if anything fails it is killed before it ran and the start fails; every wait for a killed
-//!   program is bounded. What is not closed: Studio dying between creating the program and
-//!   putting it in its job leaves it suspended, never run. Creating it in its job at once
-//!   (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) needs std's unstable `raw_attribute` or Studio's own
-//!   `CreateProcessW`.
+//! - **Windows.** The program is created inside a job object that kills every process in it
+//!   when its last handle closes (when the supervisor ends it, and when Studio dies), so nothing
+//!   it starts is ever outside the job: Studio's own `CreateProcessW` ([`crate::create_process`])
+//!   names the job at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), and there is no moment, not
+//!   even a suspended one, in which the program exists outside it. The same call passes it its
+//!   three standard handles and no other (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). The job is made
+//!   first; if anything fails the program was never created, and the job, which holds nothing,
+//!   is closed. A Windows that cannot create a program inside a job (before Windows 10) runs no
+//!   local agent ([`live_supported`]). Every wait for a killed program is bounded.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::io::Write as _;
-use std::process::{ChildStderr, ChildStdout, Stdio};
+use std::path::PathBuf;
+use std::process::{ChildStderr, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::Duration;
@@ -61,25 +63,60 @@ pub(crate) const GRACE: Duration = Duration::from_secs(2);
 const CLEANUP: Duration = Duration::from_secs(7);
 
 /// Whether this system can contain an agent's tree as [`supervise`] promises, or why not:
-/// local agents are refused where it cannot. On Linux what the reaper relies on is looked at
-/// on this system, once, rather than assumed (third review of PR #232, finding 6): a kernel
+/// local agents are refused where it cannot. What the platform relies on is looked at on this
+/// system, once, rather than assumed (third review of PR #232, finding 6): on Linux a kernel
 /// without child subreapers, or without the list of a process's children in `/proc`, could not
-/// end what leaves the agent's group.
+/// end what leaves the agent's group; a Windows before 10 cannot create a program inside its
+/// job.
 pub fn live_supported() -> Result<(), &'static str> {
+    static CONTAINED: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
+    *CONTAINED.get_or_init(contained)
+}
+
+/// [`live_supported`], looked at.
+fn contained() -> Result<(), &'static str> {
     #[cfg(target_os = "linux")]
     {
-        static CONTAINED: std::sync::OnceLock<Result<(), &'static str>> =
-            std::sync::OnceLock::new();
-        *CONTAINED.get_or_init(reaper::contained)
+        reaper::contained()
     }
-    #[cfg(not(target_os = "linux"))]
-    if cfg!(any(target_os = "macos", windows)) {
+    #[cfg(windows)]
+    {
+        crate::create_process::supported()
+    }
+    #[cfg(target_os = "macos")]
+    {
         Ok(())
-    } else {
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
         Err(
-            "Local agents run on macOS, Linux and Windows only: Studio cannot end what an \
-             agent starts on this system.",
+            "Local agents run on macOS, Linux and Windows only: Studio cannot end what an agent \
+             starts on this system.",
         )
+    }
+}
+
+/// What a supervisor starts: a program, its arguments, the folder it starts in (Studio's own
+/// when `None`), and its whole environment. Nothing of Studio's environment reaches the program
+/// unless it is here, on every platform (finding 1 of PR #232's review).
+#[derive(Clone, Debug)]
+pub(crate) struct Invocation {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub cwd: Option<PathBuf>,
+    pub env: BTreeMap<OsString, OsString>,
+}
+
+impl Invocation {
+    /// The command std starts it with, its standard handles not yet set.
+    #[cfg(unix)]
+    pub(crate) fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).env_clear().envs(&self.env);
+        if let Some(cwd) = &self.cwd {
+            command.current_dir(cwd);
+        }
+        command
     }
 }
 
@@ -203,14 +240,14 @@ fn stopped(stop: &mpsc::Receiver<Duration>) -> bool {
 /// What a session says of a program stopped before it started.
 pub(crate) const STOPPED_BEFORE_START: &str = "The agent was stopped before it started.";
 
-/// Starts a supervisor that makes the command on its own thread (an `Err` from `make` is a
+/// Starts a supervisor that makes the invocation on its own thread (an `Err` from `make` is a
 /// program that cannot be found, or a stop while it was looked for, with why) and starts and
 /// watches it. `make` is given whether a stop has been asked, so a slow search (the login
 /// shell's PATH) ends with the stop (third review of PR #232, finding 5). `lines` are written to the
 /// program's input, in order, once it has started. A supervisor that cannot start fails the
 /// start.
 pub(crate) fn supervise<L: AsRef<str> + Send + 'static>(
-    make: impl FnOnce(&dyn Fn() -> bool) -> Result<std::process::Command, String> + Send + 'static,
+    make: impl FnOnce(&dyn Fn() -> bool) -> Result<Invocation, String> + Send + 'static,
     lines: mpsc::Receiver<L>,
 ) -> Result<Supervised, StartError> {
     let (stop, stop_rx) = mpsc::channel();
@@ -248,19 +285,15 @@ pub(crate) fn supervise<L: AsRef<str> + Send + 'static>(
             if is_stopped() {
                 return not_started(STOPPED_BEFORE_START);
             }
-            let mut command = match make(&is_stopped) {
-                Ok(command) => command,
+            let invocation = match make(&is_stopped) {
+                Ok(invocation) => invocation,
                 Err(why) => return not_started(&why),
             };
             if is_stopped() {
                 return not_started(STOPPED_BEFORE_START);
             }
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let program = command.get_program().to_owned();
-            let mut child = match tree::spawn(&mut command, &is_stopped) {
+            let program = &invocation.program;
+            let mut child = match tree::spawn(&invocation, &is_stopped) {
                 Ok(child) => child,
                 Err(error) => {
                     return not_started(&format!(
@@ -416,7 +449,9 @@ mod tree {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{CLEANUP, reaper};
+    use std::process::Stdio;
+
+    use super::{CLEANUP, Invocation, reaper};
 
     /// The reaper (Studio's own child), and the pipe that speaks to it.
     pub(in crate::supervise) struct Child {
@@ -463,12 +498,17 @@ mod tree {
     /// Starts the reaper, which starts the agent. Unix cannot hold a process back from running
     /// once forked: a stop asked meanwhile ends it at once.
     pub(in crate::supervise) fn spawn(
-        command: &mut std::process::Command,
+        invocation: &Invocation,
         stopped: &dyn Fn() -> bool,
     ) -> std::io::Result<Child> {
         let (read, write) = control_pipe()?;
         let control = read.as_raw_fd();
-        command.process_group(0);
+        let mut command = invocation.command();
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
         // SAFETY: `split` makes only async-signal-safe calls (see `reaper`).
         unsafe {
             command.pre_exec(move || reaper::split(control));
@@ -933,193 +973,119 @@ mod reaper {
 
 #[cfg(windows)]
 mod tree {
-    use std::os::windows::io::AsRawHandle as _;
-    use std::os::windows::process::CommandExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::process::{ChildStderr, ChildStdin, ChildStdout};
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
     };
 
-    /// The program, and the job that holds its tree.
+    use super::Invocation;
+    use crate::create_process;
+
+    /// The program, the job that holds its tree, and the pipes not yet taken. The job is
+    /// dropped after the process, and closing it kills what is left in it.
     pub(in crate::supervise) struct Child {
-        child: std::process::Child,
-        job: HANDLE,
+        process: OwnedHandle,
+        job: OwnedHandle,
+        pub stdin: Option<ChildStdin>,
+        pub stdout: Option<ChildStdout>,
+        pub stderr: Option<ChildStderr>,
     }
 
-    // SAFETY: a job handle may be used and closed from any thread.
-    unsafe impl Send for Child {}
-
-    impl std::ops::Deref for Child {
-        type Target = std::process::Child;
-        fn deref(&self) -> &Self::Target {
-            &self.child
+    /// The job every process of the tree is in, killed when its last handle closes.
+    pub(in crate::supervise) fn job() -> std::io::Result<OwnedHandle> {
+        // SAFETY: no name, no security attributes.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
         }
-    }
-
-    impl std::ops::DerefMut for Child {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.child
-        }
-    }
-
-    impl Drop for Child {
-        fn drop(&mut self) {
-            // SAFETY: the job is ours; closing its last handle kills what is left in it.
-            unsafe { CloseHandle(self.job) };
-        }
-    }
-
-    /// The job every process of the tree will be in, killed when its last handle closes.
-    fn job() -> std::io::Result<HANDLE> {
-        // SAFETY: plain Win32 calls; the limits live on the stack for the call.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return Err(std::io::Error::last_os_error());
-            }
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set = SetInformationJobObject(
-                job,
+        // SAFETY: just made, ours alone.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        // SAFETY: zeroed is a valid value; the flag set is.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: a live job; the limits live on the stack for the call.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            if set == 0 {
-                let error = std::io::Error::last_os_error();
-                CloseHandle(job);
-                return Err(error);
-            }
-            Ok(job)
+            )
+        };
+        if set == 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok(job)
     }
 
     /// How long a process that was killed is waited for before the supervisor goes on: a
     /// process that cannot end (stuck in a driver) does not hold the supervisor for good.
     const REAP_WITHIN: Duration = Duration::from_secs(5);
 
-    /// Kills `child`, if it has not exited, and waits for it, at most [`REAP_WITHIN`]; whether
-    /// it ended well.
-    fn kill_and_reap(child: &mut std::process::Child) -> bool {
-        child.kill().ok();
-        let deadline = std::time::Instant::now() + REAP_WITHIN;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(super::POLL);
+    /// The program's exit code, once it has exited; `Err` when Windows cannot say.
+    fn exit_code(child: &Child, within: Duration) -> std::io::Result<Option<u32>> {
+        let within = u32::try_from(within.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: a live process handle of ours.
+        match unsafe { WaitForSingleObject(child.process.as_raw_handle(), within) } {
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                // SAFETY: a live process handle; `code` is a valid out value.
+                if unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut code) } == 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                _ => {
-                    log::warn!("agent: a killed program had not ended within its bound");
-                    return false;
-                }
+                Ok(Some(code))
             }
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(std::io::Error::last_os_error()),
         }
     }
 
-    /// Lets the suspended process `pid` run: its one thread, suspended once, as
-    /// `CREATE_SUSPENDED` left it. Anything else (no thread, a second one, one not suspended or
-    /// suspended more than once) is not the process Studio created and contained, and is an
-    /// error: the caller kills it (third review of PR #232, finding 6). Std closes the primary
-    /// thread's handle at once, so the thread is found by the process's id.
-    fn resume(pid: u32) -> std::io::Result<()> {
-        // SAFETY: plain Win32 calls on handles opened and closed here.
-        unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                return Err(std::io::Error::last_os_error());
-            }
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-            let mut threads = Vec::new();
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == pid {
-                    threads.push(entry.th32ThreadID);
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
-            let [thread] = threads[..] else {
-                return Err(std::io::Error::other(format!(
-                    "the program had {} threads before it ran, not one",
-                    threads.len()
-                )));
-            };
-            let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, thread);
-            if thread.is_null() {
-                return Err(std::io::Error::last_os_error());
-            }
-            // The count before this call: 1 for a thread suspended once, now let run.
-            let before = ResumeThread(thread);
-            let error = std::io::Error::last_os_error();
-            CloseHandle(thread);
-            match before {
-                1 => Ok(()),
-                u32::MAX => Err(error),
-                count => Err(std::io::Error::other(format!(
-                    "the program's thread was suspended {count} times, not once"
-                ))),
-            }
-        }
-    }
-
-    /// Creates the program suspended, puts it in its job, and only then lets it run; any step
-    /// that fails kills it before it ran. A stop asked meanwhile kills it the same way.
+    /// Creates the program inside a new job, running; a stop asked meanwhile ends it at once.
+    /// The job is made first, so the program is in it from the moment it exists; should
+    /// anything fail, nothing was created, and the job, empty, is closed.
     pub(in crate::supervise) fn spawn(
-        command: &mut std::process::Command,
+        invocation: &Invocation,
         stopped: &dyn Fn() -> bool,
     ) -> std::io::Result<Child> {
-        command.creation_flags(CREATE_SUSPENDED);
-        let mut child = command.spawn()?;
-        let contained = job().and_then(|job| {
-            // SAFETY: both handles are live.
-            let assigned =
-                unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) };
-            if assigned == 0 {
-                let error = std::io::Error::last_os_error();
-                // SAFETY: the job is ours and holds nothing.
-                unsafe { CloseHandle(job) };
-                return Err(error);
-            }
-            Ok(job)
-        });
-        let job = match contained {
-            Ok(job) => job,
-            Err(error) => {
-                // Still suspended: it never ran, so it started nothing.
-                kill_and_reap(&mut child);
-                return Err(error);
-            }
+        let job = job()?;
+        let created = create_process::create(invocation, &job)?;
+        let mut child = Child {
+            process: created.process,
+            job,
+            stdin: Some(created.stdin),
+            stdout: Some(created.stdout),
+            stderr: Some(created.stderr),
         };
-        let mut child = Child { child, job };
         if stopped() {
             end(&mut child, Duration::ZERO, &mpsc::channel().1);
             return Err(std::io::Error::other("stopped as it started"));
         }
-        if let Err(error) = resume(child.child.id()) {
-            end(&mut child, Duration::ZERO, &mpsc::channel().1);
-            return Err(error);
-        }
         Ok(child)
     }
 
+    /// The job that holds the program's tree (for tests).
+    #[cfg(test)]
+    pub(in crate::supervise) fn job_of(child: &Child) -> &OwnedHandle {
+        &child.job
+    }
+
+    /// The program's process (for tests).
+    #[cfg(test)]
+    pub(in crate::supervise) fn process_of(child: &Child) -> &OwnedHandle {
+        &child.process
+    }
+
     pub(in crate::supervise) fn exited(child: &mut Child) -> bool {
-        child
-            .child
-            .try_wait()
-            .map_or(true, |status| status.is_some())
+        exit_code(child, Duration::ZERO).map_or(true, |code| code.is_some())
     }
 
     /// Ends the tree: every process of the job, at once. Windows has no TERM to send a program
@@ -1131,18 +1097,26 @@ mod tree {
         _grace: Duration,
         _stop: &mpsc::Receiver<Duration>,
     ) -> bool {
-        let exited = child.child.try_wait().ok().flatten();
+        let exited = exit_code(child, Duration::ZERO).ok().flatten();
         // SAFETY: the job is ours.
-        if unsafe { TerminateJobObject(child.job, 1) } == 0 {
+        if unsafe { TerminateJobObject(child.job.as_raw_handle(), 1) } == 0 {
             log::warn!(
                 "agent: the job would not end: {}",
                 std::io::Error::last_os_error()
             );
         }
-        match exited {
+        if let Some(code) = exited {
             // It exited by itself: its status is its own, not the job's ending.
-            Some(status) => status.success(),
-            None => kill_and_reap(&mut child.child),
+            return code == 0;
+        }
+        // SAFETY: the process is ours; killing one already ended fails harmlessly.
+        unsafe { TerminateProcess(child.process.as_raw_handle(), 1) };
+        match exit_code(child, REAP_WITHIN) {
+            Ok(Some(code)) => code == 0,
+            _ => {
+                log::warn!("agent: a killed program had not ended within its bound");
+                false
+            }
         }
     }
 }
@@ -1234,18 +1208,20 @@ pub(crate) mod tests {
         assert_eq!(reaper::mine(pid), None, "reaped: no longer ours");
     }
 
+    /// `/bin/sh -c script`, with the tests' own environment.
+    fn sh_invocation(script: &str) -> Invocation {
+        Invocation {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: None,
+            env: std::env::vars_os().collect(),
+        }
+    }
+
     fn sh(script: &str) -> Supervised {
         let script = script.to_owned();
         let (_lines, lines) = mpsc::channel::<String>();
-        supervise(
-            move |_| {
-                let mut command = std::process::Command::new("/bin/sh");
-                command.args(["-c", &script]);
-                Ok(command)
-            },
-            lines,
-        )
-        .unwrap()
+        supervise(move |_| Ok(sh_invocation(&script)), lines).unwrap()
     }
 
     /// The first line the program writes: here, the id of a process it started.
@@ -1346,7 +1322,12 @@ pub(crate) mod tests {
 
         let (_lines, lines) = mpsc::channel::<String>();
         let unstartable = supervise(
-            |_| Ok(std::process::Command::new("/nonexistent/agent")),
+            |_| {
+                Ok(Invocation {
+                    program: "/nonexistent/agent".into(),
+                    ..sh_invocation("")
+                })
+            },
             lines,
         )
         .unwrap();
@@ -1363,11 +1344,7 @@ pub(crate) mod tests {
         lines.send("one".to_owned()).unwrap();
         lines.send("two".to_owned()).unwrap();
         let supervised = supervise(
-            |_| {
-                let mut command = std::process::Command::new("/bin/sh");
-                command.args(["-c", "read a; read b; echo \"$a $b\""]);
-                Ok(command)
-            },
+            |_| Ok(sh_invocation("read a; read b; echo \"$a $b\"")),
             lines_rx,
         )
         .unwrap();
@@ -1390,9 +1367,7 @@ pub(crate) mod tests {
             move |_| {
                 // Finding the program takes a while.
                 std::thread::sleep(Duration::from_millis(300));
-                let mut command = std::process::Command::new("/bin/sh");
-                command.args(["-c", &script]);
-                Ok(command)
+                Ok(sh_invocation(&script))
             },
             lines,
         )
@@ -1446,19 +1421,13 @@ pub(crate) mod tests {
     /// else, which is what Studio's death does to it.
     #[test]
     fn studios_death_ends_the_tree() {
-        let mut command = std::process::Command::new("/bin/sh");
         let script = if cfg!(target_os = "linux") {
             // On Linux, a descendant that left the agent's group ends too.
             "sleep 300 & echo $!; setsid sleep 300 & echo $!; sleep 300"
         } else {
             "sleep 300 & echo $!; sleep 300 & echo $!; sleep 300"
         };
-        command
-            .args(["-c", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = tree::spawn(&mut command, &|| false).unwrap();
+        let mut child = tree::spawn(&sh_invocation(script), &|| false).unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut pids = Vec::new();
         for _ in 0..2 {
@@ -1499,5 +1468,198 @@ pub(crate) mod tests {
 
     fn child_control(child: &mut tree::Child) -> Option<std::fs::File> {
         tree::take_control(child)
+    }
+}
+
+/// Windows only, run by the Windows CI job: the program is created inside its job, its pipes
+/// carry its input and output, and it inherits its three standard handles and no other.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::ffi::OsString;
+    use std::io::Read as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+
+    use super::*;
+
+    /// The variable that tells [`inherited_handle_probe`] which handle to write to.
+    const PROBE: &str = "AGENT_PROVIDER_INHERITED_HANDLE";
+
+    /// `program` with `args`, with the tests' own environment and `extra`.
+    fn invocation(program: &str, args: &[&str], extra: &[(&str, &str)]) -> Invocation {
+        let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        env.extend(
+            extra
+                .iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
+        Invocation {
+            program: program.into(),
+            args: args.iter().map(OsString::from).collect(),
+            cwd: None,
+            env,
+        }
+    }
+
+    /// Runs `invocation` under a supervisor with `lines` for its input: how it ended and all
+    /// it wrote.
+    fn run(invocation: Invocation, lines: &[&str]) -> (Exit, String) {
+        let (to_program, from_test) = mpsc::channel::<String>();
+        for line in lines {
+            to_program.send((*line).to_owned()).unwrap();
+        }
+        let supervised = supervise(move |_| Ok(invocation), from_test).unwrap();
+        let started = supervised.started.recv().unwrap();
+        let mut output = String::new();
+        let mut stdout = started.stdout;
+        stdout.read_to_string(&mut output).unwrap();
+        drop(to_program);
+        (supervised.exit.recv().unwrap(), output)
+    }
+
+    /// Third review of PR #232: the program was created suspended and put in its job after,
+    /// and Studio dying between the two left it suspended. It is in its job as it is created.
+    #[test]
+    fn a_program_is_in_its_job_from_the_start() {
+        // Waits for a line it is never given.
+        let program = invocation("cmd.exe", &["/d", "/c", "set /p line="], &[]);
+        let mut child = tree::spawn(&program, &|| false).unwrap();
+        let mut in_job = 0;
+        // SAFETY: two live handles; `in_job` is a valid out value.
+        let asked = unsafe {
+            IsProcessInJob(
+                tree::process_of(&child).as_raw_handle(),
+                tree::job_of(&child).as_raw_handle(),
+                &mut in_job,
+            )
+        };
+        assert_ne!(asked, 0, "{}", std::io::Error::last_os_error());
+        assert_ne!(in_job, 0, "the program is outside its job");
+        assert!(!tree::exited(&mut child));
+        tree::end(&mut child, Duration::ZERO, &mpsc::channel().1);
+        assert!(tree::exited(&mut child));
+    }
+
+    /// What is written to the program reaches it, what it writes reaches Studio, and how it
+    /// exits is its own.
+    #[test]
+    fn a_program_reads_its_input_and_writes_its_output() {
+        let echo = invocation(
+            "cmd.exe",
+            &["/d", "/v:on", "/c", "set /p line=& echo got !line!"],
+            &[],
+        );
+        let (exit, output) = run(echo, &["hello"]);
+        assert!(output.contains("got hello"), "{output}");
+        assert_eq!(exit, Exit::Ended { success: true });
+        let (exit, _) = run(invocation("cmd.exe", &["/d", "/c", "exit 3"], &[]), &[]);
+        assert_eq!(exit, Exit::Ended { success: false });
+    }
+
+    /// A batch file (an agent installed by npm is one) runs under `cmd.exe`, its arguments
+    /// whole.
+    #[test]
+    fn a_batch_file_runs_with_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent.cmd");
+        std::fs::write(&script, "@echo off\r\necho batch %~1\r\n").unwrap();
+        let program = script.to_str().unwrap();
+        let (exit, output) = run(invocation(program, &["two words"], &[]), &[]);
+        assert!(output.contains("batch two words"), "{output}");
+        assert_eq!(exit, Exit::Ended { success: true });
+    }
+
+    /// The program's environment is the one built for it, nothing else of Studio's.
+    #[test]
+    fn a_program_is_given_only_its_environment() {
+        let mut program = invocation("cmd.exe", &["/d", "/c", "set"], &[]);
+        program.env.retain(|name, _| {
+            name.to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("SystemRoot"))
+        });
+        program.env.insert("STUDIO_GIVEN".into(), "yes".into());
+        let (_, output) = run(program, &[]);
+        assert!(output.contains("STUDIO_GIVEN=yes"), "{output}");
+        assert!(
+            !output.to_ascii_uppercase().contains("USERPROFILE="),
+            "{output}"
+        );
+    }
+
+    /// The Diri evaluation (2026-12-16): a child inherited every inheritable handle Studio
+    /// held. An inheritable file of the test's is written by a child std starts (which passes
+    /// no list, the control) and not by one Studio starts, which inherits only its pipes.
+    #[test]
+    fn a_program_inherits_no_handle_but_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let leak = |name: &str| {
+            let path = dir.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            // SAFETY: a live handle of ours.
+            let set = unsafe {
+                SetHandleInformation(
+                    file.as_raw_handle(),
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                )
+            };
+            assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+            let value = (file.as_raw_handle() as usize).to_string();
+            (path, file, value)
+        };
+        let test = std::env::current_exe().unwrap();
+        let probe = [
+            "--exact",
+            "supervise::windows_tests::inherited_handle_probe",
+            "--include-ignored",
+            "--test-threads=1",
+        ];
+
+        let (control, _control_file, value) = leak("control");
+        let output = std::process::Command::new(&test)
+            .args(probe)
+            .env(PROBE, &value)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            !std::fs::read(&control).unwrap().is_empty(),
+            "the probe could not write to a handle it inherited: it proves nothing"
+        );
+
+        let (kept, _kept_file, value) = leak("kept");
+        let (exit, output) = run(
+            invocation(test.to_str().unwrap(), &probe, &[(PROBE, &value)]),
+            &[],
+        );
+        assert!(
+            output.contains("1 passed"),
+            "the probe did not run: {output}"
+        );
+        assert_eq!(exit, Exit::Ended { success: true });
+        assert!(
+            std::fs::read(&kept).unwrap().is_empty(),
+            "the program inherited a handle that was not its own"
+        );
+    }
+
+    /// The child half of the test above: writes to the handle it is named, if it has it.
+    #[ignore = "run by a_program_inherits_no_handle_but_its_own in a child process"]
+    #[test]
+    fn inherited_handle_probe() {
+        use std::io::Write as _;
+        use std::os::windows::io::FromRawHandle as _;
+        let Some(value) = std::env::var_os(PROBE) else {
+            return;
+        };
+        let handle: usize = value.to_str().unwrap().parse().unwrap();
+        // SAFETY: a handle this process may or may not hold: a write to one it does not hold
+        // fails. Never closed, as it is not known to be ours.
+        let file = std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle)
+        });
+        (&*file).write_all(b"inherited").ok();
     }
 }

@@ -187,13 +187,12 @@ fn probe(
     let (_, lines) = mpsc::channel::<String>();
     let supervised = supervise::supervise(
         move |_| {
-            let mut command = std::process::Command::new(&program);
-            command
-                .args(&args)
-                .current_dir(std::env::temp_dir())
-                .env_clear()
-                .envs(env);
-            Ok(command)
+            Ok(supervise::Invocation {
+                program: program.into(),
+                args: args.into_iter().map(OsString::from).collect(),
+                cwd: Some(std::env::temp_dir()),
+                env,
+            })
         },
         lines,
     )

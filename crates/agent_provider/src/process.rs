@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::lines::{Line, MAX_LINE, lines};
 use crate::record::{self, Direction};
 use crate::session::{Input, Pipeline};
-use crate::supervise::{self, Exit, Supervised, Tree, supervise};
+use crate::supervise::{self, Exit, Invocation, Supervised, Tree, supervise};
 use crate::{
     Assembler, Clock, Command, Delta, ProviderInfo, RequestId, Session, StartError, SystemClock,
     path,
@@ -267,7 +267,7 @@ fn too_long(bytes: usize) -> String {
     )
 }
 
-/// The command that starts `program` for `provider` in `cwd`: with the environment built for
+/// What starts `program` for `provider` in `cwd`: with the environment built for
 /// it from `parent` ([`crate::env::built`]) and the PATH found, nothing else of Studio's. `Err`
 /// says the program is not on that PATH.
 pub(crate) fn command(
@@ -277,7 +277,7 @@ pub(crate) fn command(
     cwd: &Path,
     parent: impl IntoIterator<Item = (OsString, OsString)>,
     stopped: &dyn Fn() -> bool,
-) -> Result<std::process::Command, StartError> {
+) -> Result<Invocation, StartError> {
     // RECORD_DIR is on no list: the program never records itself.
     let mut env = crate::env::built(provider.env, parent);
     let program = path::resolve(program, &mut env, stopped).map_err(|why| {
@@ -286,9 +286,12 @@ pub(crate) fn command(
             path::Unresolved::Stopped => supervise::STOPPED_BEFORE_START.to_owned(),
         })
     })?;
-    let mut command = std::process::Command::new(&program);
-    command.args(args).current_dir(cwd).env_clear().envs(env);
-    Ok(command)
+    Ok(Invocation {
+        program: program.into(),
+        args: args.iter().map(OsString::from).collect(),
+        cwd: Some(cwd.to_owned()),
+        env,
+    })
 }
 
 /// Starts `provider`'s program and runs `protocol` over its standard input and output, recorded
@@ -797,6 +800,7 @@ pub(crate) mod tests {
         let cwd = std::env::temp_dir();
         let output = command(claude, "/usr/bin/env", &[], &cwd, studio, &|| false)
             .unwrap()
+            .command()
             .output()
             .unwrap();
         let given = String::from_utf8(output.stdout).unwrap();
