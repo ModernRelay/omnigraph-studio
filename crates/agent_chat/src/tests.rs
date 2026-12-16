@@ -3885,6 +3885,240 @@ fn a_plan_is_approved_or_kept_planning_from_its_card(cx: &mut TestAppContext) {
     }
 }
 
+/// How many times a stand-in program was asked which models it has.
+static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A model as Codex's `model/list` gives one: `efforts` by id, its default among them.
+fn listed(id: &str, label: &str, efforts: &[&str], default: &str) -> agent_provider::Model {
+    agent_provider::Model {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        about: Some(format!("{label}, as its program says")),
+        efforts: efforts
+            .iter()
+            .map(|effort| agent_provider::Effort {
+                id: (*effort).to_owned(),
+                about: None,
+            })
+            .collect(),
+        default_effort: Some(default.to_owned()),
+    }
+}
+
+/// Codex says its models; Claude Code does not answer.
+fn codex_says(
+    provider: agent_provider::ProviderId,
+    _: Option<std::path::PathBuf>,
+    _: agent_provider::Access,
+) -> Result<agent_provider::Offered, String> {
+    match provider {
+        agent_provider::ProviderId::Codex => {
+            let sol = listed("gpt-6.2-sol", "GPT-6.2-Sol", &["low", "high", "max"], "low");
+            Ok(agent_provider::Offered {
+                default: Some(sol.clone()),
+                models: vec![
+                    sol,
+                    listed("gpt-5.5", "GPT-5.5", &["low", "medium"], "medium"),
+                ],
+            })
+        }
+        agent_provider::ProviderId::ClaudeCode => Err("It did not answer in time.".to_owned()),
+    }
+}
+
+/// [`codex_says`], counted in [`ASKED`]: for the one test that counts.
+fn codex_says_counted(
+    provider: agent_provider::ProviderId,
+    folder: Option<std::path::PathBuf>,
+    access: agent_provider::Access,
+) -> Result<agent_provider::Offered, String> {
+    ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    codex_says(provider, folder, access)
+}
+
+/// What the agent menu offers for `provider`, once its program has answered.
+fn offered(
+    live: &Entity<crate::live::LiveSession>,
+    provider: agent_provider::ProviderId,
+    cx: &mut VisualTestContext,
+) -> crate::models::Shown {
+    let mut shown = None;
+    until(cx, |cx| {
+        let now = cx.update(|_, cx| crate::models::shown(live.read(cx), provider, cx));
+        let answered = now.source != crate::models::Source::Asking;
+        shown = Some(now);
+        answered
+    });
+    shown.unwrap()
+}
+
+fn labels(choices: &[crate::models::Choice]) -> Vec<&str> {
+    choices.iter().map(|choice| choice.label.as_str()).collect()
+}
+
+/// Item 9: the agent menu offers the models each agent's program said, with each model's
+/// efforts beside it, and marks the provider row's list, which it offers when a program did not
+/// say, as Studio's, with why. Each program is asked once for where it would run; Look for
+/// agents again asks again.
+#[gpui::test]
+fn the_menu_offers_what_each_agent_said_and_marks_studios_list(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| cx.set_global(crate::models::Asker(codex_says_counted)));
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let asked = ASKED.load(std::sync::atomic::Ordering::SeqCst);
+    cx.update(|_, cx| crate::found::look(false, cx));
+
+    let codex = offered(&live, agent_provider::ProviderId::Codex, cx);
+    assert_eq!(codex.source, crate::models::Source::Program);
+    assert_eq!(codex.note("Codex"), None, "no mark over what it said");
+    assert_eq!(
+        labels(&codex.models()),
+        ["Default", "GPT-6.2-Sol", "GPT-5.5"]
+    );
+    assert_eq!(
+        codex.models()[0].about.as_deref(),
+        Some("GPT-6.2-Sol, as its program says"),
+        "the default names the model it runs"
+    );
+    let efforts = codex.efforts(None);
+    assert_eq!(labels(&efforts), ["Default", "Low", "High", "Max"]);
+    assert_eq!(
+        efforts[0].about.as_deref(),
+        Some("Low"),
+        "the model's default"
+    );
+    assert_eq!(
+        labels(&codex.efforts(Some("gpt-5.5"))),
+        ["Default", "Low", "Medium"]
+    );
+
+    let claude = offered(&live, agent_provider::ProviderId::ClaudeCode, cx);
+    let row: Vec<String> = agent_provider::ProviderId::ClaudeCode
+        .info()
+        .models
+        .fallback
+        .iter()
+        .map(|model| model.label.to_owned())
+        .collect();
+    assert_eq!(
+        claude.models()[1..]
+            .iter()
+            .map(|choice| choice.label.clone())
+            .collect::<Vec<_>>(),
+        row,
+        "its row's list"
+    );
+    assert_eq!(
+        claude.note("Claude Code"),
+        Some((
+            "Studio's list: Claude Code did not say which models it has".to_owned(),
+            Some("It did not answer in time.".to_owned())
+        ))
+    );
+    assert!(claude.efforts(None).is_empty(), "no efforts it did not say");
+
+    // Asked once for where each would run.
+    assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst) - asked, 2);
+    cx.update(|_, cx| crate::models::want(&live, cx));
+    cx.run_until_parked();
+    assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst) - asked, 2);
+    // Looking again asks again.
+    cx.update(|_, cx| crate::found::look(true, cx));
+    offered(&live, agent_provider::ProviderId::Codex, cx);
+    offered(&live, agent_provider::ProviderId::ClaudeCode, cx);
+    assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst) - asked, 4);
+}
+
+/// Item 9: a model is chosen by the id its program gave, and an effort beside it; the next
+/// launch carries both, and a change of either is another scope. An effort the next model
+/// offers too is kept; one it does not is its default again. Both are written with the session
+/// and read back; a session kept before ids were reads its model's place in the old list.
+#[gpui::test]
+fn a_chosen_model_and_effort_are_launched_and_kept(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| cx.set_global(crate::models::Asker(codex_says)));
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    cx.update(|_, cx| crate::found::look(false, cx));
+    offered(&live, agent_provider::ProviderId::Codex, cx);
+    let codex = agent_provider::ProviderId::Codex;
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_model(codex, Some("gpt-6.2-sol".to_owned()), window, cx)
+    });
+    let before = cx.update(|_, cx| live.read(cx).next_launch(cx)).unwrap();
+    panel.update(cx, |panel, cx| panel.set_effort(Some("low".to_owned()), cx));
+    let launch = cx.update(|_, cx| live.read(cx).next_launch(cx)).unwrap();
+    assert_eq!(launch.provider, codex);
+    assert_eq!(launch.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(launch.effort.as_deref(), Some("low"));
+    assert!(!before.same_scope(&launch), "another effort, another scope");
+
+    // GPT-5.5 offers Low too: it is kept. GPT-6.2-Sol's High is not GPT-5.5's.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_model(codex, Some("gpt-5.5".to_owned()), window, cx)
+    });
+    assert_eq!(
+        live.read_with(cx, |live, _| live.effort.clone()).as_deref(),
+        Some("low")
+    );
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_model(codex, Some("gpt-6.2-sol".to_owned()), window, cx)
+    });
+    panel.update(cx, |panel, cx| {
+        panel.set_effort(Some("high".to_owned()), cx)
+    });
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_model(codex, Some("gpt-5.5".to_owned()), window, cx)
+    });
+    assert_eq!(live.read_with(cx, |live, _| live.effort.clone()), None);
+    panel.update(cx, |panel, cx| {
+        panel.set_effort(Some("medium".to_owned()), cx)
+    });
+
+    // Written with the session, and read back.
+    let composer = cx.update(|_, cx| panel.read(cx).composer.clone());
+    composer.update_in(cx, |editor, window, cx| editor.insert("Next", window, cx));
+    cx.run_until_parked();
+    live.update(cx, |live, cx| live.persist_now(cx));
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    let mut kept = store
+        .read_with(cx, |store, _| store.get(&id).cloned())
+        .unwrap();
+    let json = serde_json::to_string(&kept).unwrap();
+    kept = serde_json::from_str(&json).unwrap();
+    assert_eq!(kept.model().as_deref(), Some("gpt-5.5"));
+    assert_eq!(kept.effort.as_deref(), Some("medium"));
+    kept.id = "kept-model".into();
+    store.update(cx, |store, _| store.put(kept));
+    let again = cx
+        .update(|_, cx| crate::live::live("kept-model", &store, cx))
+        .expect("restored");
+    let launch = cx.update(|_, cx| again.read(cx).next_launch(cx)).unwrap();
+    assert_eq!(
+        (
+            launch.provider,
+            launch.model.as_deref(),
+            launch.effort.as_deref()
+        ),
+        (codex, Some("gpt-5.5"), Some("medium"))
+    );
+
+    // Kept before ids: Claude Code's second model was Opus.
+    let old: sessions::SavedSession = serde_json::from_str(
+        r#"{"id":"old","title":"Old","provider":"claude","model":1,"demo":false,"created_ms":1,"updated_ms":2}"#,
+    )
+    .unwrap();
+    assert_eq!(old.model().as_deref(), Some("opus"));
+    assert_eq!(old.effort, None);
+}
+
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open
 /// in tab, New, zoom, close) off the panel's edge, since the title would not give way. The
 /// title takes what the buttons leave and ends in an ellipsis; every button stays in the dock.
