@@ -249,7 +249,7 @@ pub(crate) fn end_all(
 /// looked at on the executor's clock, as the agent's events are ([`TEST_POLL`]): the write
 /// thread's send would wake the task from a thread GPUI's test scheduler does not own. `None`
 /// when the write thread said nothing (it stopped).
-async fn landed<T>(landing: Landing<T>, cx: &mut gpui::AsyncApp) -> Option<T> {
+pub(crate) async fn landed<T>(landing: Landing<T>, cx: &mut gpui::AsyncApp) -> Option<T> {
     let landed = match landing {
         Landing::Now(value) => return Some(value),
         Landing::Later(landed) => landed,

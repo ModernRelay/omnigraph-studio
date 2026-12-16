@@ -233,6 +233,7 @@ impl Render for SessionsPanel {
         if let Some(problem) = store.problem() {
             list = list.child(
                 div()
+                    .debug_selector(|| "agent-sessions-problem".into())
                     .px(px(space::LG))
                     .py(px(space::SM))
                     .child(text::meta(problem)),

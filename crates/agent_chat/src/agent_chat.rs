@@ -91,7 +91,22 @@ pub fn init(cx: &mut App) {
 
 /// [`init`] with a store of the caller's (tests).
 pub fn init_with_store(kept: SessionStore, cx: &mut App) {
+    let failures = kept.failures_changed();
     let held = cx.new(|_| kept);
+    // A write's outcome reaches the main thread: what could not be written, or now has been,
+    // is drawn where the store is shown (fourth review of #235, finding 3).
+    let told = held.downgrade();
+    cx.spawn(async move |cx| {
+        while live::landed(history::Landing::Later(failures.clone()), cx)
+            .await
+            .is_some()
+        {
+            if told.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
     cx.set_global(Sessions(held));
     // Quitting, in one order (third review of PR #232, finding 7): every session is taken once;
     // each is kept as it stands, its reply so far, its draft and whether its agent was working;

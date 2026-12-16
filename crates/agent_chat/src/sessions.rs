@@ -495,6 +495,12 @@ impl SessionStore {
         &self.kept
     }
 
+    /// Signalled, from Studio's write thread, each time what could not be written changes:
+    /// the store's entity is notified then, so [`Self::problem`] is drawn as it is.
+    pub(crate) fn failures_changed(&self) -> smol::channel::Receiver<()> {
+        self.writes.failures_changed()
+    }
+
     /// What the person should know of the history: sessions set aside, left unwritten, or that
     /// could not be written.
     pub fn problem(&self) -> Option<String> {
