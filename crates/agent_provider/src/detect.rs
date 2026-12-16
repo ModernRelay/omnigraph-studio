@@ -85,6 +85,9 @@ pub enum Found {
         path: PathBuf,
         version: Option<Version>,
     },
+    /// It is here, and did not answer its version command or its sign-in check: it could not
+    /// be run, or did not end within [`PROBE_WITHIN`]. Whether it works is unknown.
+    Unanswered { path: PathBuf },
     /// It is on no folder of the PATH a launch runs with.
     Missing,
 }
@@ -108,6 +111,15 @@ impl Found {
             Found::SignedOut { .. } => Some(format!(
                 "{} is not signed in. Run `{}` in a terminal, then look again from the agent menu.",
                 provider.label, detect.sign_in
+            )),
+            Found::Unanswered { .. } => Some(format!(
+                "{} did not answer Studio's checks within {} seconds, so Studio cannot tell \
+                 whether it works. Run `{} {}` in a terminal to see what it says, then look \
+                 again from the agent menu.",
+                provider.label,
+                PROBE_WITHIN.as_secs(),
+                provider.program,
+                detect.version.join(" "),
             )),
             Found::Missing => Some(format!(
                 "Studio did not find {} on this computer. Install it from {}, then look again from \
@@ -148,8 +160,13 @@ pub(crate) fn detect_on(
         return Some(Found::Missing);
     };
     let detect = &provider.detect;
-    let version = probe(&found, detect.version, env, stopped)?
-        .and_then(|(_, output)| Version::first_in(&output));
+    // A check it did not answer is no evidence either way: what it found is unknown, never
+    // ready (fourth review of PR #232, finding 8).
+    let unanswered = |path: PathBuf| Found::Unanswered { path };
+    let version = match probe(&found, detect.version, env, stopped)? {
+        Probed::Answered { output, .. } => Version::first_in(&output),
+        Probed::Unanswered => return Some(unanswered(found)),
+    };
     if let Some(version) = version
         && version < detect.minimum
     {
@@ -158,9 +175,11 @@ pub(crate) fn detect_on(
             version,
         });
     }
-    // A check that could not run says nothing: the launch will say what is wrong, if anything.
     let signed_out = match detect.signed_in {
-        Some(args) => probe(&found, args, env, stopped)?.is_some_and(|(success, _)| !success),
+        Some(args) => match probe(&found, args, env, stopped)? {
+            Probed::Answered { success, .. } => !success,
+            Probed::Unanswered => return Some(unanswered(found)),
+        },
         None => false,
     };
     Some(if signed_out {
@@ -210,15 +229,40 @@ pub(crate) fn wait_for<T>(
     }
 }
 
+/// What a probe learned of a program.
+#[derive(Debug, PartialEq, Eq)]
+enum Probed {
+    /// It ended within its time: whether it ended well, and the start of its output.
+    Answered { success: bool, output: String },
+    /// It did not answer: it could not be run, or did not end within [`PROBE_WITHIN`]. What
+    /// it would have said is unknown, so nothing is taken from it (fourth review of PR #232,
+    /// finding 8).
+    Unanswered,
+}
+
+/// Reads a probe's error stream to its end and keeps none of it, so the program never waits to
+/// write there while Studio waits for it to end (fourth review of PR #232, finding 8). Every
+/// probe's is let go this way: the version and sign-in checks', and the question of models'.
+pub(crate) fn let_go(stream: impl std::io::Read + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("agent-probe-stderr".into())
+        .spawn(move || {
+            let mut stream = stream;
+            std::io::copy(&mut stream, &mut std::io::sink()).ok();
+        })
+        .map(drop)
+}
+
 /// Runs `program` with `args` and `env` under a supervisor, its input closed, for at most
-/// [`PROBE_WITHIN`]: whether it ended well, and the start of its output. `Some(None)` when it
-/// could not run or did not end in time; `None` once `stopped` says so. Either way it is ended.
+/// [`PROBE_WITHIN`]: what it answered, if it did; `None` once `stopped` says so. Either way it
+/// is ended. Both its output streams are read to their end, the first [`PROBE_OUTPUT`] bytes of
+/// its output kept, so a program that writes much never waits on Studio.
 fn probe(
     program: &Path,
     args: &[&str],
     env: &BTreeMap<OsString, OsString>,
     stopped: &dyn Fn() -> bool,
-) -> Option<Option<(bool, String)>> {
+) -> Option<Probed> {
     let deadline = Instant::now() + PROBE_WITHIN;
     let (program, args, env) = (
         program.to_owned(),
@@ -238,39 +282,38 @@ fn probe(
         },
         lines,
     ) else {
-        return Some(None);
+        return Some(Probed::Unanswered);
     };
     let stop = supervised.tree.stop.clone();
     let ended = |why: Unwaited| {
         stop.now(Duration::ZERO);
-        (why != Unwaited::Stopped).then_some(None)
+        (why != Unwaited::Stopped).then_some(Probed::Unanswered)
     };
     let started = match wait_for(&supervised.started, deadline, stopped) {
         Ok(started) => started,
         Err(why) => return ended(why),
     };
     let (output_tx, output) = mpsc::channel();
-    std::thread::Builder::new()
+    let mut stdout = started.stdout;
+    let read = std::thread::Builder::new()
         .name("agent-probe-output".into())
         .spawn(move || {
-            let mut text = String::new();
-            started
-                .stdout
-                .take(PROBE_OUTPUT)
-                .read_to_string(&mut text)
+            let mut kept = Vec::new();
+            (&mut stdout).take(PROBE_OUTPUT).read_to_end(&mut kept).ok();
+            output_tx
+                .send(String::from_utf8_lossy(&kept).into_owned())
                 .ok();
-            output_tx.send(text).ok();
-        })
-        .ok()?;
+            std::io::copy(&mut stdout, &mut std::io::sink()).ok();
+        });
+    if read.is_err() || let_go(started.stderr).is_err() {
+        return ended(Unwaited::Gone);
+    }
     match wait_for(&supervised.exit, deadline, stopped) {
-        Ok(supervise::Exit::Ended { success }) => {
-            let text = wait_for(&output, deadline, stopped);
-            if text == Err(Unwaited::Stopped) {
-                return ended(Unwaited::Stopped);
-            }
-            Some(Some((success, text.unwrap_or_default())))
-        }
-        Ok(supervise::Exit::NotStarted(_)) => Some(None),
+        Ok(supervise::Exit::Ended { success }) => match wait_for(&output, deadline, stopped) {
+            Ok(output) => Some(Probed::Answered { success, output }),
+            Err(why) => ended(why),
+        },
+        Ok(supervise::Exit::NotStarted(_)) => Some(Probed::Unanswered),
         Err(why) => ended(why),
     }
 }
@@ -396,6 +439,55 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(!signed_in.exists(), "the sign-in check never ran");
         assert_eq!(detect(provider.id, false, &|| true), None, "nothing starts");
+    }
+
+    /// Fourth review of PR #232, finding 8: a probe read its output's first bytes and never its
+    /// error stream, so a program that wrote more than a pipe holds waited until its time was
+    /// up, and a check that did not answer was taken as no evidence against it: Ready. Both
+    /// streams are read to their end now, and a check that does not answer leaves the agent
+    /// unknown, never ready.
+    #[test]
+    fn a_probe_reads_all_a_program_writes_and_an_unanswered_check_is_unknown() {
+        let provider = ProviderId::ClaudeCode.info();
+        let minimum = provider.detect.minimum;
+        let newer = Version(minimum.0, minimum.1, minimum.2 + 1);
+        let look_in = |dir: &Path| {
+            let search =
+                std::env::join_paths([dir, Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+            let env = BTreeMap::from([(OsString::from("PATH"), search.clone())]);
+            detect_on(provider, &search, &env, &|| false).unwrap()
+        };
+        let loud = scripted(
+            provider.program,
+            &format!(
+                "echo {newer}; head -c 1048576 /dev/zero >&2; head -c 1048576 /dev/zero; exit 0"
+            ),
+            "head -c 1048576 /dev/zero >&2; exit 0",
+        );
+        let began = Instant::now();
+        assert_eq!(
+            look_in(loud.path()),
+            Found::Ready {
+                path: loud.path().join(provider.program),
+                version: Some(newer),
+            }
+        );
+        assert!(
+            began.elapsed() < PROBE_WITHIN / 2,
+            "nothing waited on a full pipe: {:?}",
+            began.elapsed()
+        );
+
+        let hangs = scripted(provider.program, &format!("echo {newer}"), "sleep 300");
+        let found = look_in(hangs.path());
+        assert_eq!(
+            found,
+            Found::Unanswered {
+                path: hangs.path().join(provider.program)
+            }
+        );
+        assert!(!found.usable());
+        assert!(found.why_not(provider).unwrap().contains("did not answer"));
     }
 
     #[test]
