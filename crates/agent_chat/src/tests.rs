@@ -1907,3 +1907,75 @@ fn keeping_a_change_takes_the_changed_entries_alone(cx: &mut TestAppContext) {
     let kept = cx.update(|_, cx| store(cx).unwrap().read(cx).get(&id).cloned().unwrap());
     assert_eq!(kept.entries.len(), 301);
 }
+
+/// Right-clicks session `id`'s row in the Sessions panel; the labels of its menu's Delete entry
+/// that are drawn.
+fn delete_entry_of(id: &str, cx: &mut VisualTestContext) -> (bool, bool) {
+    let row = cx
+        .debug_bounds(Box::leak(format!("agent-session-{id}").into_boxed_str()))
+        .expect("the row is drawn");
+    cx.simulate_mouse_down(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let offered = cx.debug_bounds("MENU_ITEM-Delete…").is_some();
+    let refused = cx
+        .debug_bounds("MENU_ITEM-Delete (close it first)")
+        .is_some();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    (offered, refused)
+}
+
+/// Fourth review of #235, finding 11: opening and closing a session changes whether it may be
+/// deleted, and drew no row, so a row's menu offered what its last draw knew: Delete off after
+/// the session's last tab closed. The menu reads it as it opens.
+#[gpui::test]
+fn a_rows_menu_offers_delete_as_the_session_is_now(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    seed(cx);
+    workspace.update_in(cx, |workspace, _, cx| {
+        workspace.activate_panel(crate::SESSIONS_PANEL_ID, cx)
+    });
+    let tab = open_tab(&workspace, "demo-review", cx);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(
+        delete_entry_of("demo-review", cx),
+        (false, true),
+        "open in a tab, it is not deleted"
+    );
+
+    let index = workspace.read_with(cx, |workspace, _| {
+        workspace
+            .items()
+            .iter()
+            .position(|item| item.item_id() == tab.entity_id())
+            .unwrap()
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.close_item(index, window, cx)
+    });
+    drop(tab);
+    // The frame drawn last holds the tab's view until the next is drawn: one drawn for the
+    // workspace alone, which draws no cached panel again, as a window refresh would.
+    workspace.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, cx| crate::live::running("demo-review", cx))
+            .is_none(),
+        "nothing shows it now"
+    );
+    assert_eq!(
+        delete_entry_of("demo-review", cx),
+        (true, false),
+        "closed, it may be deleted"
+    );
+}
