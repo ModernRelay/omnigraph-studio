@@ -20,8 +20,8 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use agent_provider::{
-    AgentEvent, Approval, Assembler, BUDGET, ContextUsage, Delta, InteractionId, ItemId, ItemKind,
-    ItemShape, Outcome, Presentation, Question, RequestId, ToolKind, TurnEnd, TurnId,
+    AgentEvent, Answer, Approval, Assembler, BUDGET, ContextUsage, Delta, InteractionId, ItemId,
+    ItemKind, ItemShape, Outcome, Presentation, Question, RequestId, ToolKind, TurnEnd, TurnId,
 };
 
 use crate::motion::{ENTER, Folding, GLIDE};
@@ -1006,6 +1006,50 @@ impl Conversation {
         self.unsettle(fold.entry());
         // A fold is how it is drawn, not what is kept.
         self.changed.push(fold.entry());
+    }
+
+    /// The person answers question `id` with `answer`, if it is the one in front and the answer
+    /// is one it takes: the question goes, and what they chose is said as their message. An
+    /// answer is said within its question's turn, so that turn's reply so far stays above it
+    /// and what the turn writes next starts a reply of its own below it (fourth review of
+    /// #235, finding 2); a message sent for a later turn leaves the running reply as it is
+    /// ([`Self::push_user`]). The question, or `None` when refused.
+    pub fn answer(
+        &mut self,
+        id: &InteractionId,
+        answer: &Answer,
+        now: Instant,
+    ) -> Option<Question> {
+        let takes = self.question.as_ref().is_some_and(|(question, _)| {
+            question.id == *id
+                && match answer {
+                    Answer::Option(index) => *index < question.options.len(),
+                    Answer::Text(_) => question.shape.words,
+                    Answer::Skip => true,
+                }
+        });
+        if !takes {
+            return None;
+        }
+        let question = self.take_question(id)?;
+        let said = match answer {
+            Answer::Option(index) => question
+                .options
+                .get(*index)
+                .map(|option| option.label.clone()),
+            Answer::Text(text) => Some(text.clone()),
+            Answer::Skip => None,
+        };
+        if let Some(said) = said {
+            if let Some(turn) = question.id.turn
+                && let Some(index) = self.replies.remove(&turn)
+            {
+                self.end_reply(index);
+                self.touch(index);
+            }
+            self.push_user(said, now);
+        }
+        Some(question)
     }
 
     /// Whether a fold is open (or opening).
