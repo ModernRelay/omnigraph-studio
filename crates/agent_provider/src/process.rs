@@ -5,7 +5,7 @@
 //! The child's tree is ended when its session is dropped or shut down ([`supervise`]).
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -267,27 +267,26 @@ fn too_long(bytes: usize) -> String {
     )
 }
 
-/// What starts `program` for `provider` in `cwd`: with the environment built for
-/// it from `parent` ([`crate::env::built`]) and the PATH found, nothing else of Studio's. `Err`
-/// says the program is not on that PATH.
+/// What starts `program` for `provider` in `cwd`: with the environment built for it from
+/// `parent` ([`crate::env::built`]) and the PATH `search`, nothing else of Studio's. The program
+/// started is the one [`path::locate`] finds on `search`, as a look for agents finds it, by its
+/// whole path on every platform: Windows starts that file, a batch file under `cmd.exe`, never
+/// a name it would look for again with other rules. `Err` says the program is not on `search`.
 pub(crate) fn command(
     provider: &ProviderInfo,
     program: &str,
     args: &[String],
     cwd: &Path,
     parent: impl IntoIterator<Item = (OsString, OsString)>,
-    stopped: &dyn Fn() -> bool,
+    search: &OsStr,
 ) -> Result<Invocation, StartError> {
     // RECORD_DIR is on no list: the program never records itself.
     let mut env = crate::env::built(provider.env, parent);
-    let program = path::resolve(program, &mut env, stopped).map_err(|why| {
-        StartError(match why {
-            path::Unresolved::Missing(named) => path::missing_message(&named),
-            path::Unresolved::Stopped => supervise::STOPPED_BEFORE_START.to_owned(),
-        })
-    })?;
+    env.insert(OsString::from("PATH"), search.to_owned());
+    let program =
+        path::locate(program, search).ok_or_else(|| StartError(path::missing_message(program)))?;
     Ok(Invocation {
-        program: program.into(),
+        program: program.into_os_string(),
         args: args.iter().map(OsString::from).collect(),
         cwd: Some(cwd.to_owned()),
         env,
@@ -355,7 +354,9 @@ pub(crate) fn run(
     } = supervise(
         move |stopped| {
             enter(&cwd, make_cwd)?;
-            command(provider, provider.program, &args, &cwd, parent, stopped)
+            let search = path::agent_path(stopped)
+                .ok_or_else(|| supervise::STOPPED_BEFORE_START.to_owned())?;
+            command(provider, provider.program, &args, &cwd, parent, &search)
                 .map_err(|error| error.0)
         },
         lines_rx,
@@ -831,11 +832,18 @@ pub(crate) mod tests {
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
         let claude = crate::ProviderId::ClaudeCode.info();
         let cwd = std::env::temp_dir();
-        let output = command(claude, "/usr/bin/env", &[], &cwd, studio, &|| false)
-            .unwrap()
-            .command()
-            .output()
-            .unwrap();
+        let output = command(
+            claude,
+            "env",
+            &[],
+            &cwd,
+            studio,
+            OsStr::new("/usr/bin:/bin"),
+        )
+        .unwrap()
+        .command()
+        .output()
+        .unwrap();
         let given = String::from_utf8(output.stdout).unwrap();
         assert!(!given.contains("sentinel"), "{given}");
         assert!(!given.contains("OMNIGRAPH"), "{given}");
@@ -1084,6 +1092,104 @@ pub(crate) mod tests {
         assert_eq!(
             exited.as_deref(),
             Some(path::missing_message("studio-no-such-agent").as_str())
+        );
+    }
+}
+
+/// Fourth review of PR #232, finding 5, on every platform (CI runs it on Windows): a look found
+/// an agent by one search (on Windows, with `PATHEXT`'s endings, so an npm install's
+/// `agent.cmd`) and a launch started it by another (on Windows, the bare name, looked for as
+/// `agent.exe`), so an agent shown found could not start. Both use [`path::locate`] now: the
+/// program a look finds is the one a launch starts, and it runs.
+#[cfg(test)]
+mod found_is_started {
+    use std::io::Read as _;
+
+    use super::*;
+
+    static AGENT: ProviderInfo = ProviderInfo {
+        id: crate::ProviderId::ClaudeCode,
+        label: "agent",
+        program: "agent",
+        models: crate::Models {
+            fallback: &[],
+            model: crate::Pass::Arg("--model"),
+            effort: crate::Pass::Arg("--effort"),
+            ask: None,
+        },
+        context_window: 0,
+        env: &[],
+        credentials: &[],
+        policies: &[],
+        detect: crate::Detect {
+            version: &["--version"],
+            minimum: crate::Version(0, 0, 0),
+            signed_in: None,
+            sign_in: "",
+            install: "",
+        },
+    };
+
+    /// A folder holding `agent` as its platform's installers leave one: a script on Unix, a
+    /// batch file (and no `.exe`) on Windows. It prints `started` and its first argument.
+    fn installed() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = dir.path().join("agent");
+            std::fs::write(&script, "#!/bin/sh\necho started \"$1\"\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::write(
+            dir.path().join("agent.cmd"),
+            "@echo off\r\necho started %~1\r\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_program_a_look_finds_is_the_one_a_launch_starts() {
+        let dir = installed();
+        let mut folders = vec![dir.path().to_owned()];
+        // What a batch file and a script need to run: the system's own folders.
+        folders.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let search = std::env::join_paths(folders).unwrap();
+        let env = std::collections::BTreeMap::from([(OsString::from("PATH"), search.clone())]);
+        let found = match crate::detect::detect_on(&AGENT, &search, &env, &|| false) {
+            Some(crate::Found::Ready { path, .. }) => path,
+            other => panic!("found: {other:?}"),
+        };
+        let invocation = command(
+            &AGENT,
+            AGENT.program,
+            &["hi".to_owned()],
+            &std::env::temp_dir(),
+            std::env::vars_os(),
+            &search,
+        )
+        .unwrap();
+        assert_eq!(
+            Path::new(&invocation.program),
+            found,
+            "the launch starts what the look found"
+        );
+
+        let (to_program, written) = mpsc::channel::<String>();
+        let supervised = supervise(move |_| Ok(invocation), written).unwrap();
+        let started = supervised.started.recv().unwrap();
+        let mut output = String::new();
+        let mut stdout = started.stdout;
+        stdout.read_to_string(&mut output).unwrap();
+        drop(to_program);
+        assert!(output.contains("started hi"), "{output}");
+        assert_eq!(
+            supervised.exit.recv().unwrap(),
+            Exit::Ended { success: true }
         );
     }
 }

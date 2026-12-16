@@ -137,7 +137,7 @@ fn passes(name: &str, own: &[&str]) -> bool {
 
 /// The environment a program whose provider names `own` starts with, from `parent` (Studio's
 /// own): only the variables listed, with their values as they are. PATH is not among them: the
-/// caller sets the PATH it found ([`crate::path::resolve`]).
+/// caller sets the PATH it found ([`crate::process::command`]).
 pub(crate) fn built(
     own: &[&str],
     parent: impl IntoIterator<Item = (OsString, OsString)>,
