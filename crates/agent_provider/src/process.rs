@@ -294,6 +294,45 @@ pub(crate) fn command(
     })
 }
 
+/// Checks, on the supervisor, just before the program is found and started, that `cwd` is still
+/// the folder the panel checked: made first when `make` (Studio's own folder), then a folder
+/// whose canonical path is `cwd` itself, which the panel resolved canonical when it was chosen.
+/// A check made once is no grant for later: a folder replaced since by a link to the home
+/// folder, the root or another project, or by anything but a folder, is refused, so an agent
+/// never runs, or resumes a conversation, anywhere but where it was allowed to (fourth review
+/// of PR #232, finding 2).
+pub(crate) fn enter(cwd: &Path, make: bool) -> Result<(), String> {
+    if make {
+        std::fs::create_dir_all(cwd).map_err(|error| {
+            format!(
+                "Studio could not make the folder {}: {error}",
+                cwd.display()
+            )
+        })?;
+    }
+    let now = std::fs::canonicalize(cwd).map_err(|error| {
+        format!(
+            "Studio could not find the working folder {}: {error}",
+            cwd.display()
+        )
+    })?;
+    if now != cwd {
+        return Err(format!(
+            "The working folder {} now leads to {}, not to the folder Studio checked, so Studio \
+             started nothing. Pick the folder again under the composer.",
+            cwd.display(),
+            now.display()
+        ));
+    }
+    if !now.is_dir() {
+        return Err(format!(
+            "The working folder {} is no longer a folder, so Studio started nothing.",
+            cwd.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Starts `provider`'s program and runs `protocol` over its standard input and output, recorded
 /// when [`crate::RECORD_DIR`] is set. Returns at once: the program is found and started by its
 /// supervisor, off the caller's thread ([`supervise`]); one that cannot start ends the session
@@ -315,14 +354,7 @@ pub(crate) fn run(
         ..
     } = supervise(
         move |stopped| {
-            if make_cwd {
-                std::fs::create_dir_all(&cwd).map_err(|error| {
-                    format!(
-                        "Studio could not make the folder {}: {error}",
-                        cwd.display()
-                    )
-                })?;
-            }
+            enter(&cwd, make_cwd)?;
             command(provider, provider.program, &args, &cwd, parent, stopped)
                 .map_err(|error| error.0)
         },
@@ -760,7 +792,7 @@ mod lifetimes {
             let session = run(
                 &tests::SH,
                 &["-c".to_owned(), "cat".to_owned()],
-                &std::env::temp_dir(),
+                &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
                 false,
                 crate::claude::Claude::default(),
             )
@@ -845,7 +877,7 @@ pub(crate) mod tests {
         let session = run(
             &SH,
             &["-c".to_owned(), script],
-            dir.path(),
+            &std::fs::canonicalize(dir.path()).unwrap(),
             false,
             crate::claude::Claude::default(),
         )
@@ -895,6 +927,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// Fourth review of PR #232, finding 2: the working folder was checked once, when it was
+    /// chosen, and that check stood for every later launch. A folder replaced since by a link to
+    /// another (here, standing for the home folder or another project) is refused on the
+    /// supervisor before the program starts, as is Studio's own folder made under a parent that
+    /// now leads elsewhere; the program never runs, and the session says why.
+    #[test]
+    fn a_folder_that_now_leads_elsewhere_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (checked, elsewhere) = (root.join("project"), root.join("elsewhere"));
+        std::fs::create_dir(&checked).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        assert_eq!(enter(&checked, false), Ok(()), "the folder as checked");
+        std::fs::remove_dir(&checked).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &checked).unwrap();
+
+        let ran = root.join("ran");
+        let script = format!("touch {}; cat", ran.display());
+        let session = run(
+            &SH,
+            &["-c".to_owned(), script],
+            &checked,
+            false,
+            crate::claude::Claude::default(),
+        )
+        .unwrap();
+        session.say("Hello".to_owned());
+        let seen = until(&session, |event| {
+            matches!(event, crate::AgentEvent::Exited { .. })
+        });
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                crate::AgentEvent::TurnEnded { end: crate::TurnEnd::Failed(why), .. }
+                    if why.contains("now leads to")
+            )),
+            "the message is not sent, and says why: {seen:#?}"
+        );
+        assert!(!ran.exists(), "the program never ran");
+
+        // Studio's own folder, made under a parent that now leads elsewhere.
+        let own = checked.join("Omnigraph Studio");
+        assert!(enter(&own, true).unwrap_err().contains("now leads to"));
+        // A file where the folder was.
+        std::fs::remove_file(&checked).unwrap();
+        std::fs::write(&checked, "").unwrap();
+        assert!(enter(&checked, false).is_err());
+    }
+
     /// Round 2, finding 8: a program that closed its input while keeping its output open left
     /// the session waiting for good. The broken pipe ends the program and the session, said so,
     /// and nothing is sent again.
@@ -903,7 +984,7 @@ pub(crate) mod tests {
         let session = run(
             &SH,
             &["-c".to_owned(), "exec 0<&-; sleep 300".to_owned()],
-            &std::env::temp_dir(),
+            &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
             false,
             crate::claude::Claude::default(),
         )
@@ -951,7 +1032,7 @@ pub(crate) mod tests {
                 r#"while read -r line; do printf '%s\n' "${line%\}},\"isReplay\":true}"; done"#
                     .to_owned(),
             ],
-            &std::env::temp_dir(),
+            &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
             false,
             crate::claude::Claude::default(),
         )
@@ -988,7 +1069,7 @@ pub(crate) mod tests {
         let session = run(
             &MISSING,
             &[],
-            &std::env::temp_dir(),
+            &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
             false,
             crate::claude::Claude::default(),
         )

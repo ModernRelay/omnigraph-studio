@@ -299,7 +299,8 @@ pub struct SessionConfig {
     /// The effort chosen, by the id its program gave; `None`: the model's own default.
     pub effort: Option<String>,
     /// The folder the agent works in: the session's, the setting's or Studio's own, as the panel
-    /// resolved it, never a guess.
+    /// resolved it, never a guess. Canonical: a live program starts only if it still leads
+    /// here when it starts (`process::enter`).
     pub cwd: PathBuf,
     /// Whether `cwd` is Studio's own folder, not made yet: the launch that first needs it makes
     /// it, on the supervisor's thread, so a person who never runs an agent never gets one.
