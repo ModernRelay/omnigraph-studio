@@ -12,6 +12,8 @@ path = "src/agent_chat.rs"
 agent_provider = { workspace = true }
 # The sessions' recency groups are days on this computer's calendar.
 chrono = { workspace = true }
+# Where Studio's own working folder goes: the documents folder, by each platform's convention.
+dirs = { workspace = true }
 editor = { workspace = true }
 gpui = { workspace = true }
 # The composer's draft, a buffer every view of a session edits; `editor` already builds it.

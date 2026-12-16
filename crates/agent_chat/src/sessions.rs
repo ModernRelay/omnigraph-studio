@@ -124,6 +124,10 @@ pub struct SavedSession {
     /// and its agent starts fresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_session_folder: Option<PathBuf>,
+    /// The folder picked for the session under its composer, where its agent works in place of
+    /// the setting's or Studio's own. None picked: the session follows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 /// The program of a session written before live execution: the demo's, Claude Code.
@@ -157,6 +161,7 @@ impl SavedSession {
             journal: 0,
             provider_session: None,
             provider_session_folder: None,
+            folder: None,
         }
     }
 
@@ -174,6 +179,7 @@ impl SavedSession {
             working: self.working,
             provider_session: self.provider_session.clone(),
             provider_session_folder: self.provider_session_folder.clone(),
+            folder: self.folder.clone(),
         }
     }
 
@@ -191,6 +197,7 @@ impl SavedSession {
             working,
             provider_session,
             provider_session_folder,
+            folder,
         } = head;
         self.title = title;
         self.provider = provider;
@@ -203,6 +210,7 @@ impl SavedSession {
         self.working = working;
         self.provider_session = provider_session;
         self.provider_session_folder = provider_session_folder;
+        self.folder = folder;
     }
 
     pub fn provider_id(&self) -> ProviderId {

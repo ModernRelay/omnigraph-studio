@@ -9,11 +9,17 @@ use crate::{AgentChatPanel, SessionStore, panel_of, sessions, store};
 fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     cx.update(|cx| {
         studio_theme::init_test(cx);
-        studio_settings::init_test(cx);
+        hermetic(cx);
         editor::init(cx);
         crate::init_with_store(SessionStore::in_memory(), cx);
     });
     cx.add_window_view(Workspace::new)
+}
+
+/// Studio's settings for a test, local agents off until it turns them on
+/// (`studio_settings::init_test`).
+fn hermetic(cx: &mut gpui::App) {
+    studio_settings::init_test(cx);
 }
 
 fn panel(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<AgentChatPanel> {
@@ -1429,7 +1435,7 @@ fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppConte
 
     cx.update(|cx| {
         studio_theme::init_test(cx);
-        studio_settings::init_test(cx);
+        hermetic(cx);
         editor::init(cx);
         crate::init_with_store(SessionStore::unread(path.clone()), cx);
     });
@@ -1486,8 +1492,8 @@ fn live_agents(folder: &std::path::Path, cx: &mut VisualTestContext) {
     until(cx, |cx| {
         cx.update(|_, cx| {
             matches!(
-                cx.global::<crate::launch::LocalAgents>().folder,
-                crate::launch::Folder::Ready(_)
+                cx.global::<crate::launch::LocalAgents>().found(None),
+                Some(crate::launch::Folder::Ready { .. })
             )
         })
     });
@@ -1543,7 +1549,7 @@ fn a_generation_keeps_its_launch_and_ends_when_the_folder_changes(cx: &mut TestA
     until(cx, |cx| {
         live.read_with(cx, |live, _| !live.conversation.is_running())
     });
-    let (label, _) = cx.update(|_, cx| crate::launch::folder_label(live.read(cx), cx));
+    let label = cx.update(|_, cx| crate::launch::folder_chip(live.read(cx), cx).label);
     assert_eq!(
         label,
         first.path().file_name().unwrap().to_string_lossy(),
@@ -1563,8 +1569,11 @@ fn a_generation_keeps_its_launch_and_ends_when_the_folder_changes(cx: &mut TestA
     let ready = second.path().canonicalize().unwrap();
     until(cx, |cx| {
         cx.update(|_, cx| {
-            cx.global::<crate::launch::LocalAgents>().folder
-                == crate::launch::Folder::Ready(ready.clone())
+            cx.global::<crate::launch::LocalAgents>().found(None)
+                == Some(&crate::launch::Folder::Ready {
+                    path: ready.clone(),
+                    make: false,
+                })
         })
     });
     live.update(cx, |live, cx| live.say("And now?".to_owned(), cx));
@@ -3318,6 +3327,76 @@ fn the_composers_pills_keep_their_outlines(cx: &mut TestAppContext) {
             "{pill:?} lies a ring inside {strip:?}"
         );
     }
+}
+
+/// A folder picked for a session is that session's: its next launch resolves there, it is
+/// written with the session and read back after a restart, and a session restored from what was
+/// written works there again.
+#[gpui::test]
+fn a_picked_folder_is_the_sessions_across_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(crate::history::DIR);
+    let picked = dir.path().join("project");
+    std::fs::create_dir(&picked).unwrap();
+    studio_settings::writes_done();
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        hermetic(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::load(path.clone()), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    cx.update(|_, cx| studio_settings::keep_changes_in_memory(cx));
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = true));
+    live.update(cx, |live, cx| live.set_folder(picked.clone(), cx));
+    until(cx, |cx| {
+        cx.update(|_, cx| {
+            matches!(
+                cx.global::<crate::launch::LocalAgents>()
+                    .found(Some(&picked)),
+                Some(crate::launch::Folder::Ready { .. })
+            )
+        })
+    });
+    let launch = cx
+        .update(|_, cx| live.read(cx).next_launch(cx))
+        .expect("an agent may start there");
+    assert_eq!(launch.folder, picked.canonicalize().unwrap());
+    assert!(!launch.make_folder);
+    // A session is kept once it holds something: its draft.
+    let composer = cx.update(|_, cx| panel.read(cx).composer.clone());
+    composer.update_in(cx, |editor, window, cx| editor.insert("Next", window, cx));
+    cx.run_until_parked();
+    live.update(cx, |live, cx| live.persist_now(cx));
+    cx.run_until_parked();
+    studio_settings::writes_done();
+
+    let kept = read_now(&mut SessionStore::load(path.clone()), &id).expect("the session is kept");
+    assert_eq!(
+        kept.folder.as_ref(),
+        Some(&picked),
+        "read back after a restart"
+    );
+
+    // Restored from what was written, under another id, it works there again.
+    let mut restored = kept;
+    restored.id = "restored".into();
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    store.update(cx, |store, _| store.put(restored));
+    let again = cx
+        .update(|_, cx| crate::live::live("restored", &store, cx))
+        .expect("restored");
+    assert_eq!(
+        again.read_with(cx, |again, _| again.folder.clone()),
+        Some(picked.clone())
+    );
+    let launch = cx
+        .update(|_, cx| again.read(cx).next_launch(cx))
+        .expect("an agent may start there");
+    assert_eq!(launch.folder, picked.canonicalize().unwrap());
 }
 
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open
