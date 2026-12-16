@@ -350,7 +350,8 @@ pub mod workspace {
     entry!(OpenViewAt: agents(AgentEffect::Window));
 
     /// Close one tab by its id, as the workspace snapshot names it (`tab:12`), wherever it is
-    /// in the window. A tab with unsaved work asks first, as closing it with ⌘W does.
+    /// in the window, a graph open behind included. A tab with unsaved work asks first, as
+    /// closing it with ⌘W does; behind, where that cannot be asked, it is declined.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio)]
     pub struct CloseTab {

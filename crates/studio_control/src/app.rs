@@ -705,11 +705,12 @@ mod tests {
             json!({"name": "studio::CloseTab", "args": {"tab": "tab:0"}}),
             cx,
         )
-        .unwrap();
-        assert_eq!(
-            nothing["changed"],
-            json!({}),
-            "a tab not here closes nothing"
+        .expect_err("a tab not here is declined");
+        assert_eq!(nothing.code, Code::Declined);
+        assert!(
+            nothing.message.contains("no tab tab:0"),
+            "{}",
+            nothing.message
         );
 
         cx.simulate_keystrokes("a");

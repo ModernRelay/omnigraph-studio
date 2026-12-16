@@ -1934,18 +1934,48 @@ impl Workspace {
     }
 
     /// Closes the tab the workspace snapshot names `tab` (`tab:<n>`), wherever it is in this
-    /// window; one with unsaved work asks first, as ⌘W does. A tab this window does not have is
-    /// left alone.
+    /// window: one of the graph shown asks first when it holds unsaved work, as ⌘W does; one of
+    /// a graph open behind closes there. One behind with unsaved work is refused, since the
+    /// question needs its graph shown, and so is a tab the window does not have, each with an
+    /// error that says why and how (spec 055).
     pub fn close_tab(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let place = self.panes.iter().find_map(|pane| {
-            let index = pane
-                .items
-                .iter()
-                .position(|item| crate::workspace_snapshot::tab_id(item.item_id()) == tab)?;
+        let named = |id: EntityId| crate::workspace_snapshot::tab_id(id) == tab;
+        let shown = self.panes.iter().find_map(|pane| {
+            let index = pane.items.iter().position(|item| named(item.item_id()))?;
             Some((pane.id, index))
         });
-        if let Some((pane, index)) = place {
+        if let Some((pane, index)) = shown {
             self.close_in(pane, index, window, cx);
+            return;
+        }
+        let behind = self.parked.iter().find_map(|parked| {
+            let item = parked
+                .panes
+                .iter()
+                .flat_map(|pane| pane.items.iter())
+                .find(|item| named(item.item_id()))?;
+            Some((item.item_id(), item.is_dirty(cx), parked.session.clone()))
+        });
+        match behind {
+            Some((id, false, _)) => {
+                self.close_parked(id);
+                cx.notify();
+            }
+            Some((_, true, session)) => {
+                let graph = session.read(cx).overrides_key();
+                self.show_toast(
+                    ToastKind::Error,
+                    format!(
+                        "{tab} holds unsaved work, and its graph {graph} is open behind the one this window shows. Closing it asks first, which needs the graph shown: show it with studio::ShowListedGraph, then close the tab."
+                    ),
+                    cx,
+                );
+            }
+            None => self.show_toast(
+                ToastKind::Error,
+                format!("This window has no tab {tab}. `view` lists the tabs it shows."),
+                cx,
+            ),
         }
     }
 
@@ -10857,6 +10887,57 @@ mod tests {
                     ("people", Some(branch))
                 );
             }
+        });
+    }
+
+    /// CloseTab closes the tab it names wherever it is in the window: one of a graph open behind
+    /// closes there, and the graph shows without it. One behind with unsaved work, and one the
+    /// window does not have, are refused with why, which the control socket hears (spec 055).
+    #[gpui::test]
+    fn close_tab_closes_a_tab_of_a_graph_open_behind(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let notes = idle_session("https://a.test", "notes", cx);
+        let people = idle_session("https://b.test", "people", cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        let split = |cx: &mut Context<Split>| Split {
+            field: cx.new(|_| Field),
+            part: cx.new(|_| Part { renders: 0 }),
+            caches: false,
+            focus_handle: cx.focus_handle(),
+        };
+        let (kept, closing, unsaved) = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.graph_order.push(notes.entity_id());
+            workspace.subscribe_session(notes.clone(), cx);
+            let kept = workspace.add_item(window, cx, |_, cx| split(cx));
+            let closing = workspace.add_item(window, cx, |_, cx| split(cx));
+            let unsaved = workspace.add_item(window, cx, |_, cx| Unsaved {
+                focus_handle: cx.focus_handle(),
+            });
+            workspace.add_behind(people.clone(), None, cx);
+            workspace.show_graph(people.entity_id(), window, cx);
+            (kept, closing, unsaved)
+        });
+        let close = |id: EntityId, cx: &mut gpui::VisualTestContext| {
+            let tab = crate::workspace_snapshot::tab_id(id);
+            workspace.update_in(cx, |workspace, window, cx| {
+                studio_actions::registry::listen(cx);
+                workspace.close_tab(&tab, window, cx);
+                studio_actions::registry::declined(cx)
+            })
+        };
+        assert_eq!(close(closing.entity_id(), cx), None);
+        let declined = close(unsaved.entity_id(), cx).expect("unsaved work behind is refused");
+        assert!(declined.contains("unsaved work"), "{declined}");
+        assert!(declined.contains("studio::ShowListedGraph"), "{declined}");
+        let declined = close(EntityId::from(999_999u64), cx).expect("no such tab");
+        assert!(declined.contains("This window has no tab"), "{declined}");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_graph(notes.entity_id(), window, cx);
+            let tabs: Vec<EntityId> = workspace.all_items().map(|item| item.item_id()).collect();
+            assert_eq!(tabs, [kept.entity_id(), unsaved.entity_id()]);
         });
     }
 
