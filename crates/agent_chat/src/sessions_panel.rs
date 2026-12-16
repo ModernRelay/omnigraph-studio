@@ -8,7 +8,7 @@
 //! shows with no graph open.
 //!
 //! Its title line carries New ([`SessionsActions`]), as the dock's other panels carry theirs; the
-//! agent panel's carries Open in Tab and New ([`AgentActions`]).
+//! agent panel's carries Demo, Open in Tab and New ([`AgentActions`]).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -20,7 +20,7 @@ use studio_actions::agent_chat::{DeleteSession, NewConversation, OpenSessionInTa
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_ui::ds::{self, Tipped as _, space, text};
 use studio_workspace::{Attention, Workspace};
-use ui::{Clickable as _, Color, IconName, right_click_menu, v_flex};
+use ui::{Clickable as _, Color, IconName, Toggleable as _, right_click_menu, v_flex};
 
 use crate::live::{self, LiveSession};
 use crate::render::provider_mark;
@@ -245,7 +245,7 @@ impl Render for SessionsPanel {
                 let selected = session.id == active;
                 let id: SharedString = session.id.clone().into();
                 let need = self.need(&session.id);
-                let working = need == Some(Need::Working);
+                let (working, provider) = (need == Some(Need::Working), session.provider_id());
                 // An answer or a decision waits: the accent's dot, as the panel's button carries.
                 let waiting = matches!(need, Some(Need::Answer | Need::Decision));
                 let (chat, workspace) = (self.chat.clone(), self.workspace.clone());
@@ -261,7 +261,7 @@ impl Render for SessionsPanel {
                         let start = if working {
                             ds::working_mark().into_any_element()
                         } else {
-                            provider_mark(live::PROVIDER, cx).into_any_element()
+                            provider_mark(provider, cx).into_any_element()
                         };
                         let row = ds::SidebarRow::new(
                             SharedString::from(format!("agent-session-{id}")),
@@ -386,13 +386,51 @@ impl Render for SessionsActions {
     }
 }
 
-/// The agent panel's buttons in its dock's title line: its session in a tab, and a new session.
-pub struct AgentActions;
+/// The agent panel's buttons in its dock's title line: the demo, its session in a tab, and a new
+/// session.
+pub struct AgentActions {
+    chat: WeakEntity<AgentChatPanel>,
+    demo: bool,
+    _observe: Subscription,
+}
+
+impl AgentActions {
+    pub fn new(chat: &Entity<AgentChatPanel>, cx: &mut Context<Self>) -> Self {
+        Self {
+            chat: chat.downgrade(),
+            demo: chat.read(cx).demo(cx),
+            _observe: cx.observe(chat, |this: &mut Self, chat, cx| {
+                let demo = chat.read(cx).demo(cx);
+                if demo != this.demo {
+                    this.demo = demo;
+                    cx.notify();
+                }
+            }),
+        }
+    }
+}
 
 impl Render for AgentActions {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let chat = self.chat.clone();
+        let demo = self.demo;
         ui::h_flex()
             .gap(px(space::XXS))
+            .child(
+                ds::row_button("agent-demo", "Demo")
+                    .variant(ds::Variant::Ghost)
+                    .toggle_state(demo)
+                    .tip(ds::tooltip(if demo {
+                        "The next message goes to the demo, a recorded Claude Code"
+                    } else {
+                        "Send the next message to the demo, a recorded Claude Code"
+                    }))
+                    .on_click(move |_, _, cx| {
+                        if let Some(chat) = chat.upgrade() {
+                            chat.update(cx, |chat, cx| chat.set_demo(!demo, cx));
+                        }
+                    }),
+            )
             .child(
                 // As a link opened in a tab of its own: the session beside the graph's tabs.
                 ds::row_icon_button("agent-open-in-tab", IconName::ArrowUpRight)

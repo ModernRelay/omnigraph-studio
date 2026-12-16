@@ -1,7 +1,6 @@
-//! A coding agent's conversation as a stream of events (prototype, spec 056). Today one
-//! provider exists: the demo, a recording of Claude Code played back through Claude Code's own
-//! protocol, so it plays a realistic conversation with nothing installed or signed in. Running
-//! an agent on this computer is the next step (spec 056, "Live execution").
+//! A local coding agent as a stream of events (prototype, spec 056): one conversation with
+//! Claude Code or Codex, run as a child process on this computer, or a scripted stand-in that
+//! plays a realistic conversation without either installed or signed in.
 //!
 //! Every provider speaks the same small vocabulary: [`AgentEvent`] out, messages
 //! ([`Session::say`]) and [`Command`]s in. A provider's protocol reads its program's dialect as
@@ -21,14 +20,19 @@ mod assembler;
 mod budget;
 mod claude;
 mod clock;
+mod codex;
 mod delta;
 mod demo;
+mod env;
 mod event;
+mod lines;
+mod path;
 mod process;
 mod questions;
 mod record;
 mod replay;
 mod session;
+mod supervise;
 
 pub use assembler::{Action, Assembler, Program, STALL_AFTER, TurnState, Violation};
 pub use budget::{BUDGET, Budget};
@@ -41,33 +45,213 @@ pub use event::{
     ItemKind, ItemShape, Label, NotebookMode, Operation, Outcome, Presentation, Question,
     QuestionOption, RequestId, ToolKind, TurnEnd, TurnId, glyph,
 };
-pub use record::{Direction, Entry, Flag, Origin, Recording, describe, scan};
+pub use record::{
+    Direction, Entry, Flag, Origin, RECORD_DIR, Recording, RecordingState, RecordingStatus,
+    describe, recording_dir, scan,
+};
 pub use replay::{Matching, ReplayProvider, Verdict};
 pub use session::Session;
+pub use supervise::{live_supported, shutdown_all};
 
 use std::path::PathBuf;
 
-/// Which agent a conversation is in the dialect of. The demo plays Claude Code's.
+/// Which agent a conversation runs, as the header's switcher lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProviderId {
     ClaudeCode,
+    Codex,
 }
 
-/// What a provider is, as data: its name and its program, whose dialect its recordings speak.
+/// One model a provider offers: what the person reads, and what is passed to the program
+/// (`None`: the program's own default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub label: &'static str,
+    pub arg: Option<&'static str>,
+}
+
+/// What the agent may do without asking the person, as the panel offers it. A session starts
+/// with [`Access::Ask`], whatever another session had (finding 2 of PR #232's review).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Access {
+    #[default]
+    Ask,
+    Full,
+}
+
+impl Access {
+    pub const ALL: [Access; 2] = [Access::Ask, Access::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Access::Ask => "Ask first",
+            Access::Full => "Full access",
+        }
+    }
+}
+
+/// How a provider's program is told, at launch, what it may do: the arguments it starts with,
+/// or the settings of the conversation it makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    /// Arguments its program starts with (Claude Code).
+    Args(&'static [&'static str]),
+    /// Its conversation's approval policy and sandbox (Codex's `thread/start`).
+    Thread {
+        approval: &'static str,
+        sandbox: &'static str,
+    },
+}
+
+/// One access as a provider enforces it: what its program is told at launch, and what that
+/// leaves to the person, in the words the panel shows. Set at launch, never inferred from how
+/// Studio answers: the program itself decides what to ask, so it is told (finding 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    pub access: Access,
+    pub launch: Launch,
+    pub says: &'static str,
+}
+
+/// What a provider is, as data: its name, its program, and the models it offers.
 pub struct ProviderInfo {
     pub id: ProviderId,
     pub label: &'static str,
     pub program: &'static str,
+    pub models: &'static [ModelChoice],
     /// The size of the model's context window when the agent does not report one.
     pub context_window: u64,
+    /// The variables of Studio's environment its program may read besides the ones every
+    /// program may (`env::BASE`): its configuration folder and its credentials. Nothing else of
+    /// Studio's environment reaches it (finding 1 of PR #232's review).
+    pub env: &'static [&'static str],
+    /// Which of [`Self::env`] are its credentials: a secret's name may be listed only here, for
+    /// the provider it belongs to.
+    pub credentials: &'static [&'static str],
+    /// Each access, as this provider enforces it: one row per [`Access`] (a test checks).
+    pub policies: &'static [Policy],
 }
 
-pub const PROVIDERS: &[ProviderInfo] = &[ProviderInfo {
-    id: ProviderId::ClaudeCode,
-    label: "Claude Code",
-    program: "claude",
-    context_window: 200_000,
-}];
+impl ProviderInfo {
+    /// How this provider enforces `access`.
+    pub fn policy(&self, access: Access) -> &'static Policy {
+        self.policies
+            .iter()
+            .find(|policy| policy.access == access)
+            .expect("every provider has a row for every access")
+    }
+}
+
+pub const PROVIDERS: &[ProviderInfo] = &[
+    ProviderInfo {
+        id: ProviderId::ClaudeCode,
+        label: "Claude Code",
+        program: "claude",
+        models: &[
+            ModelChoice {
+                label: "Default",
+                arg: None,
+            },
+            ModelChoice {
+                label: "Opus",
+                arg: Some("opus"),
+            },
+            ModelChoice {
+                label: "Sonnet",
+                arg: Some("sonnet"),
+            },
+            ModelChoice {
+                label: "Haiku",
+                arg: Some("haiku"),
+            },
+        ],
+        context_window: 200_000,
+        env: &[
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
+        credentials: &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
+        policies: &[
+            Policy {
+                access: Access::Ask,
+                // Every tool that needs permission asks, and no settings file's rules allow
+                // one past the person.
+                launch: Launch::Args(&["--permission-mode", "manual", "--setting-sources", ""]),
+                // Claude Code's own table for its manual mode (code.claude.com/docs/en/
+                // permissions, 2026-12): reads, a built-in set of read-only commands, its plan
+                // and memory files and preapproved documentation sites need no approval.
+                says: "Claude Code asks you before it changes a file, runs a command that is \
+                       not on its own list of read-only ones, searches the web or fetches a \
+                       page. Without asking, it reads files and runs read-only commands (ls, \
+                       cat, grep, git status and the like) in the working folder, writes its \
+                       own plan and memory files, and fetches a few documentation sites. Your \
+                       Claude Code settings files are not loaded, so none of their rules let \
+                       anything else past you.",
+            },
+            Policy {
+                access: Access::Full,
+                launch: Launch::Args(&["--dangerously-skip-permissions"]),
+                says: "Claude Code runs commands, changes files and fetches pages without \
+                       asking, wherever your account can.",
+            },
+        ],
+    },
+    ProviderInfo {
+        id: ProviderId::Codex,
+        label: "Codex",
+        program: "codex",
+        models: &[ModelChoice {
+            label: "Default",
+            arg: None,
+        }],
+        context_window: 272_000,
+        env: &["CODEX_HOME", "OPENAI_BASE_URL", "OPENAI_API_KEY"],
+        credentials: &["OPENAI_API_KEY"],
+        policies: &[
+            Policy {
+                access: Access::Ask,
+                launch: Launch::Thread {
+                    approval: "untrusted",
+                    sandbox: "read-only",
+                },
+                says: "Codex asks you before it runs a command it does not know to be safe, and \
+                       before any change to a file. Its commands run in a read-only sandbox. It \
+                       reads files without asking.",
+            },
+            Policy {
+                access: Access::Full,
+                launch: Launch::Thread {
+                    approval: "never",
+                    sandbox: "danger-full-access",
+                },
+                says: "Codex runs commands and changes files without asking, with no sandbox.",
+            },
+        ],
+    },
+];
+
+#[cfg(test)]
+#[test]
+fn every_provider_says_how_it_enforces_every_access() {
+    for provider in PROVIDERS {
+        for access in Access::ALL {
+            let rows = provider
+                .policies
+                .iter()
+                .filter(|policy| policy.access == access)
+                .count();
+            assert_eq!(rows, 1, "{} {access:?}", provider.label);
+            assert!(!provider.policy(access).says.is_empty());
+        }
+    }
+}
 
 impl ProviderId {
     pub fn info(self) -> &'static ProviderInfo {
@@ -87,8 +271,15 @@ pub struct PromptContext {}
 /// How a conversation starts.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
-    /// The folder the agent works in, which a command's approval shows.
+    pub model: Option<String>,
+    /// The folder the agent works in: the one the person set, never a guess.
     pub cwd: PathBuf,
+    /// What it may do without asking, which its program is told at launch.
+    pub access: Access,
+    /// The provider's own conversation to continue (Claude Code's session, Codex's thread), so
+    /// the agent remembers what was said before; `None` starts a fresh one. Whether it was
+    /// continued is said by [`AgentEvent::Conversation`].
+    pub resume: Option<String>,
     pub context: PromptContext,
 }
 
@@ -100,4 +291,12 @@ pub struct StartError(pub String);
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn start(&self, config: SessionConfig) -> Result<Session, StartError>;
+}
+
+/// The provider that runs `id`'s program on this computer.
+pub fn local(id: ProviderId) -> Box<dyn Provider> {
+    match id {
+        ProviderId::ClaudeCode => Box::new(claude::ClaudeCode),
+        ProviderId::Codex => Box::new(codex::Codex),
+    }
 }

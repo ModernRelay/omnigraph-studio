@@ -379,8 +379,8 @@ fn afterwards() -> Tape {
     tape.block(
         1,
         "text",
-        "This is a **demo** conversation, played from a recording. Running an agent on this \
-         computer comes in a later version of Studio.",
+        "This is a **demo** conversation, played from a recording. Pick Claude Code or Codex in \
+         the header to talk to an agent on this computer.",
     );
     tape.finish(1);
     tape

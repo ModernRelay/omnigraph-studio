@@ -1,0 +1,24 @@
+{"recording": 1, "program": "codex", "origin": "authored", "note": "authored in codex-cli 0.170.0's app-server dialect: interleaved streams, streamed output, a recorded interrupt"}
+{"seq": 1, "ms": 0, "dir": "in", "line": "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"omnigraph-studio\",\"title\":\"Omnigraph Studio\",\"version\":\"<varies>\"},\"capabilities\":null}}"}
+{"seq": 2, "ms": 0, "dir": "in", "line": "{\"method\":\"initialized\"}"}
+{"seq": 3, "ms": 0, "dir": "in", "line": "{\"id\":2,\"method\":\"thread/start\",\"params\":{\"cwd\":\"<varies>\",\"approvalPolicy\":\"untrusted\",\"sandbox\":\"read-only\",\"approvalsReviewer\":\"user\"}}"}
+{"seq": 4, "ms": 120, "dir": "out", "line": "{\"id\":1,\"result\":{\"userAgent\":\"codex_cli_rs/0.170.0\"}}"}
+{"seq": 5, "ms": 180, "dir": "out", "line": "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_rec\"},\"model\":\"gpt-5.5-codex\",\"modelProvider\":\"openai\",\"cwd\":\"<varies>\",\"approvalPolicy\":\"untrusted\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"readOnly\",\"networkAccess\":false}}}"}
+{"seq": 6, "ms": 180, "dir": "in", "line": "{\"id\":3,\"method\":\"turn/start\",\"params\":{\"threadId\":\"thr_rec\",\"input\":[{\"type\":\"text\",\"text\":\"Why is the build slow?\",\"text_elements\":[]}]}}"}
+{"seq": 7, "ms": 220, "dir": "out", "line": "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_rec\",\"status\":\"inProgress\"}}}"}
+{"seq": 8, "ms": 230, "dir": "out", "line": "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thr_rec\",\"turn\":{\"id\":\"turn_rec\",\"status\":\"inProgress\"}}}"}
+{"seq": 9, "ms": 430, "dir": "out", "line": "{\"method\":\"item/started\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_rec\",\"summary\":[]}}}"}
+{"seq": 10, "ms": 450, "dir": "out", "line": "{\"method\":\"item/started\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"item\":{\"type\":\"agentMessage\",\"id\":\"msg_rec\",\"text\":\"\"}}}"}
+{"seq": 11, "ms": 510, "dir": "out", "line": "{\"method\":\"item/reasoning/summaryTextDelta\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"itemId\":\"rs_rec\",\"delta\":\"Checking \"}}"}
+{"seq": 12, "ms": 570, "dir": "out", "line": "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"itemId\":\"msg_rec\",\"delta\":\"The build \"}}"}
+{"seq": 13, "ms": 630, "dir": "out", "line": "{\"method\":\"item/reasoning/summaryTextDelta\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"itemId\":\"rs_rec\",\"delta\":\"the timings.\"}}"}
+{"seq": 14, "ms": 690, "dir": "out", "line": "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"itemId\":\"msg_rec\",\"delta\":\"spends most of its time linking.\"}}"}
+{"seq": 15, "ms": 720, "dir": "out", "line": "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"item\":{\"type\":\"agentMessage\",\"id\":\"msg_rec\",\"text\":\"The build spends most of its time linking.\"}}}"}
+{"seq": 16, "ms": 730, "dir": "out", "line": "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_rec\",\"summary\":[\"Checking the timings.\"]}}}"}
+{"seq": 17, "ms": 740, "dir": "out", "line": "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"tokenUsage\":{\"last\":{\"totalTokens\":18200},\"modelContextWindow\":272000}}}"}
+{"seq": 18, "ms": 820, "dir": "out", "line": "{\"method\":\"item/started\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"item\":{\"type\":\"commandExecution\",\"id\":\"cmd_rec\",\"command\":\"cargo build --timings\",\"status\":\"inProgress\"}}}"}
+{"seq": 19, "ms": 1120, "dir": "out", "line": "{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"itemId\":\"cmd_rec\",\"delta\":\"   Compiling omnigraph-compiler v0.18.1\\n\"}}"}
+{"seq": 20, "ms": 1420, "dir": "out", "line": "{\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\",\"itemId\":\"cmd_rec\",\"delta\":\"   Compiling studio v0.4.17\\n\"}}"}
+{"seq": 21, "ms": 2320, "dir": "in", "line": "{\"id\":4,\"method\":\"turn/interrupt\",\"params\":{\"threadId\":\"thr_rec\",\"turnId\":\"turn_rec\"}}"}
+{"seq": 22, "ms": 2350, "dir": "out", "line": "{\"id\":4,\"result\":{}}"}
+{"seq": 23, "ms": 2390, "dir": "out", "line": "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr_rec\",\"turn\":{\"id\":\"turn_rec\",\"status\":\"interrupted\"}}}"}

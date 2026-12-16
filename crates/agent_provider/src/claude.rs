@@ -1,20 +1,70 @@
-//! Claude Code's streaming JSON dialect (`--input-format stream-json --output-format
-//! stream-json`, with partial messages for text as it is written and permission prompts asked on
-//! the same stream): what its program writes, read as deltas, and what Studio writes back. The
-//! demo's recordings are in this dialect and are read by this protocol, so the demo takes the
-//! path a running Claude Code would; starting the program itself is the next step (spec 056).
+//! Claude Code over its streaming JSON mode: `claude -p --input-format stream-json
+//! --output-format stream-json`, with partial messages for text as it is written and
+//! permission prompts asked on the same stream (`--permission-prompt-tool stdio`).
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::process::{Out, Protocol, text};
+use crate::process::{self, Out, Protocol, text};
 use crate::questions::{Questions, Step};
 use crate::{
     AnswerShape, Approval, CellType, Command, ContextUsage, Decision, Delta, FileChange,
     FileChangeKind, InteractionId, ItemKind, ItemShape, Label, NotebookMode, Operation, Outcome,
-    Presentation, Question, QuestionOption, RequestId, SessionConfig, ToolKind, TurnEnd,
+    Presentation, Provider, ProviderId, Question, QuestionOption, RequestId, Session,
+    SessionConfig, StartError, ToolKind, TurnEnd,
 };
+
+pub(crate) struct ClaudeCode;
+
+impl Provider for ClaudeCode {
+    fn id(&self) -> ProviderId {
+        ProviderId::ClaudeCode
+    }
+
+    fn start(&self, config: SessionConfig) -> Result<Session, StartError> {
+        process::run(
+            ProviderId::ClaudeCode.info(),
+            &args(&config),
+            &config.cwd,
+            Claude::new(&config),
+        )
+    }
+}
+
+/// The arguments Claude Code starts with: its streaming mode, the model, and what it may do
+/// without asking ([`crate::Policy`]).
+fn args(config: &SessionConfig) -> Vec<String> {
+    {
+        let mut args: Vec<String> = [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        if let Some(model) = &config.model {
+            args.extend(["--model".to_owned(), model.clone()]);
+        }
+        // Its own session, continued, so it remembers the conversation so far.
+        if let Some(session) = &config.resume {
+            args.extend(["--resume".to_owned(), session.clone()]);
+        }
+        // What it may do without asking, told at launch (finding 2).
+        if let crate::Launch::Args(launch) =
+            ProviderId::ClaudeCode.info().policy(config.access).launch
+        {
+            args.extend(launch.iter().map(|arg| (*arg).to_owned()));
+        }
+        args
+    }
+}
 
 /// A permission prompt the program waits on: its request and the tool's input, which an
 /// answer sends back.
@@ -33,6 +83,8 @@ struct Pending {
 /// message and block (`msg_1:0`), tool calls by their id.
 #[derive(Default)]
 pub(crate) struct Claude {
+    /// The session it was started to resume.
+    resume: Option<String>,
     /// Whether it has named its session yet.
     named: bool,
     /// The message it was given and has not finished.
@@ -85,6 +137,8 @@ impl Claude {
     pub(crate) fn new(config: &SessionConfig) -> Self {
         Self {
             cwd: config.cwd.to_string_lossy().into_owned(),
+            // The session it was started to resume, which its init then names, or not.
+            resume: config.resume.clone(),
             ..Self::default()
         }
     }
@@ -135,7 +189,7 @@ impl Protocol for Claude {
                     self.named = true;
                     out.emit(Delta::Conversation {
                         id: session.to_owned(),
-                        resumed: false,
+                        resumed: self.resume.as_deref() == Some(session),
                     });
                 }
             }
@@ -921,6 +975,44 @@ fn questions(id: &str, input: &Value) -> Result<Questions, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finding 2 of PR #232's review: what Claude Code may do without asking is told at launch,
+    /// from the provider's row for the access chosen.
+    #[test]
+    fn claude_code_is_told_its_access_at_launch() {
+        let config = |access| SessionConfig {
+            model: None,
+            cwd: std::env::temp_dir(),
+            access,
+            resume: None,
+            context: crate::PromptContext::default(),
+        };
+        let ask = args(&config(crate::Access::Ask));
+        let at = ask
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .unwrap();
+        assert_eq!(ask[at + 1], "manual");
+        let at = ask
+            .iter()
+            .position(|arg| arg == "--setting-sources")
+            .unwrap();
+        assert_eq!(
+            ask[at + 1],
+            "",
+            "no settings file allows anything past the person"
+        );
+        assert!(!ask.iter().any(|arg| arg.contains("skip-permissions")));
+        let full = args(&config(crate::Access::Full));
+        assert!(full.contains(&"--dangerously-skip-permissions".to_owned()));
+        let resumed = args(&SessionConfig {
+            resume: Some("s_kept".to_owned()),
+            ..config(crate::Access::Ask)
+        });
+        let at = resumed.iter().position(|arg| arg == "--resume").unwrap();
+        assert_eq!(resumed[at + 1], "s_kept", "its own session, continued");
+        assert!(!full.contains(&"manual".to_owned()));
+    }
 
     #[test]
     fn a_tools_row_names_its_command_or_file() {

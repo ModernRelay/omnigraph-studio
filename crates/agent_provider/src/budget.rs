@@ -52,13 +52,20 @@ pub struct Budget {
     /// The most events that wait for the panel to take them, and their bytes: past either,
     /// the program's output is read no further until the panel catches up. Every event is
     /// weighed on all it carries. Room is looked for before each line of output, so the events
-    /// of one line may pass the bytes by at most what one line makes.
+    /// of one line may pass the bytes by at most what one line makes, a line being at most
+    /// 8 MB (`lines::MAX_LINE`).
     pub waiting_events: usize,
     pub waiting_event_bytes: usize,
     /// The most approvals and questions one turn may have waiting; one more is refused, said.
     pub interactions_per_turn: usize,
     /// The most rule violations a session keeps; past it, only their count grows.
     pub violations: usize,
+    /// The most bytes of lines that wait for a recording's file; past it the recording stops,
+    /// said, rather than hold more or skip lines.
+    pub recording_waiting_bytes: usize,
+    /// The most bytes of lines that wait for the program to read them. A program that leaves
+    /// this much unread has stopped reading: its session ends, said, rather than hold more.
+    pub program_waiting_bytes: usize,
     /// The most one name or label keeps at rest (a title, a model's name, a tool's headline,
     /// detail or summary); past it, its start is kept.
     pub meta_bytes: usize,
@@ -83,6 +90,8 @@ pub const BUDGET: Budget = Budget {
     waiting_event_bytes: 16 << 20,
     interactions_per_turn: 32,
     violations: 256,
+    recording_waiting_bytes: 16 << 20,
+    program_waiting_bytes: 16 << 20,
     meta_bytes: 4 << 10,
 };
 
@@ -127,6 +136,9 @@ mod tests {
         assert!(budget.live_text_bytes <= budget.waiting_event_bytes);
         assert!(budget.waiting_messages >= 1 && budget.sessions >= 1);
         assert!(budget.meta_bytes * 16 <= budget.entry_bytes);
+        // The longest line there is can wait for a recording, and stretch the events' bytes.
+        assert!(crate::lines::MAX_LINE <= budget.recording_waiting_bytes);
+        assert!(crate::lines::MAX_LINE <= budget.waiting_event_bytes);
         assert!(
             budget
                 .refuse_message(&"x".repeat(budget.message_bytes))

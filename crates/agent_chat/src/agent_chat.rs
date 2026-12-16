@@ -1,12 +1,10 @@
-//! The agent chat panel (prototype, spec 056): a conversation with a coding agent, in a dock.
-//! Today the agent is the demo, a recorded Claude Code conversation played back, so nothing runs
-//! and nothing is sent; running an agent on this computer is the next step (spec 056). The panel
-//! is a thin client of `agent_provider`: it draws the provider's events and sends the person's
-//! messages and decisions back. It gives the agent nothing of Studio's: no graph, token, CLI or
-//! tool server.
+//! The agent chat panel (prototype, spec 056): a conversation with Claude Code or Codex on this
+//! computer, in a dock, with a scripted demo that needs neither. The panel is a thin client of
+//! `agent_provider`: it draws the provider's events and sends the person's messages and
+//! decisions back. It gives the agent nothing of Studio's: no graph, token, CLI or tool server.
 //!
 //! Two panels per window: the conversation in the right dock ([`PANEL_ID`]), its title the
-//! session's and its Open in Tab and New buttons in the dock's title line; and every session Studio
+//! session's and its Demo and New buttons in the dock's title line; and every session Studio
 //! keeps in the left dock ([`SESSIONS_PANEL_ID`]), which shows with no graph open.
 //!
 //! Layer 5 (`docs/architecture.md`).
@@ -17,6 +15,7 @@ mod conversation;
 mod history;
 mod inspect;
 mod journal;
+mod launch;
 mod live;
 mod motion;
 mod pacer;
@@ -96,6 +95,7 @@ pub(crate) fn init_with_history(path: std::path::PathBuf, cx: &mut App) {
 /// [`init`] with a store of the caller's (tests).
 pub fn init_with_store(kept: SessionStore, cx: &mut App) {
     let failures = kept.failures_changed();
+    launch::init(cx);
     let held = cx.new(|_| kept);
     // A write's outcome reaches the main thread: what could not be written, or now has been,
     // is drawn where the store is shown (fourth review of #235, finding 3).
@@ -114,7 +114,7 @@ pub fn init_with_store(kept: SessionStore, cx: &mut App) {
     cx.set_global(Sessions(held));
     // Quitting, in one order (third review of PR #232, finding 7): every session is taken once;
     // each is kept as it stands, its reply so far, its draft and whether its agent was working;
-    // the history is saved and its writes waited for; and only then are the agents ended.
+    // the history is saved and its writes waited for; and only then are the programs ended.
     cx.on_app_quit(|cx| {
         // An app shut down while a panic unwinds (a headless Studio's context dropped, as the
         // offscreen tool's is) did not quit: it stopped. What it was doing is not kept as a
@@ -170,7 +170,7 @@ pub fn init_with_store(kept: SessionStore, cx: &mut App) {
             workspace.set_panel_caches_its_parts(&panel.clone().into(), cx);
             // The conversation reads nothing of a graph either.
             workspace.set_panel_works_without_graph(PANEL_ID, cx);
-            let actions = cx.new(|_| sessions_panel::AgentActions);
+            let actions = cx.new(|cx| sessions_panel::AgentActions::new(&panel, cx));
             workspace.set_panel_actions(PANEL_ID, actions.into(), cx);
             // The dock's title line names the conversation shown.
             workspace.set_panel_title(PANEL_ID, panel.read(cx).title(cx), cx);
@@ -204,6 +204,8 @@ pub fn init_with_store(kept: SessionStore, cx: &mut App) {
             // Allow, Deny, an option and Skip are not forwarded: a decision is taken only in the
             // view the keyboard is in, on the card that view shows, never by showing the dock
             // and deciding what it holds in one step (round 2 of PR #232's review, finding 2).
+            forward(workspace, &panel, AgentChatPanel::use_claude);
+            forward(workspace, &panel, AgentChatPanel::use_codex);
         }
         // A kept session deleted from the history, asked first; never one open in Studio.
         workspace.register_action(|_, action: &DeleteSession, window, cx| {
@@ -222,7 +224,10 @@ pub fn init_with_store(kept: SessionStore, cx: &mut App) {
             let answer = window.prompt(
                 gpui::PromptLevel::Warning,
                 &format!("Delete \u{201c}{title}\u{201d}?"),
-                Some("Its conversation and unsent text are deleted. This cannot be undone."),
+                Some(
+                    "Its conversation and unsent text are deleted; the agent's own files and its \
+                     changes are not. This cannot be undone.",
+                ),
                 &["Delete", "Cancel"],
                 cx,
             );

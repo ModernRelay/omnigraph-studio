@@ -3,12 +3,12 @@
 //! its phases on the tile of their main kind of work and the agent's working mark
 //! (`ds::working_mark`) while they run; the reply as markdown; and at the foot a floating card
 //! (`ds::floating_card`) over a fade, with the approval (`ds::request_card`) or the question
-//! card above it and the context gauge (`ds::gauge_ring`) under it. Its title and its Open in Tab
-//! and New buttons are in the dock's own title line; the sessions are a panel of their own.
+//! card above it and the context gauge (`ds::gauge_ring`) under it. Its title and its Demo and
+//! New buttons are in the dock's own title line; the sessions are a panel of their own.
 
 use std::time::Instant;
 
-use agent_provider::{Answer, Approval, Decision, ProviderId, ToolKind};
+use agent_provider::{Access, Answer, Approval, Decision, PROVIDERS, ProviderId, ToolKind};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -30,22 +30,19 @@ use studio_actions::agent_chat::{
 use studio_theme::agent::{Ink, Tile, code_font, ink};
 use studio_ui::ds::{self, Tipped as _, Variant, radii, size, space, surface, text, timeline};
 use studio_ui::motion as studio_motion;
-use ui::{Clickable as _, Color, Icon, IconName, LabelCommon as _, h_flex, v_flex};
+use ui::Disableable as _;
+use ui::{Clickable as _, Color, Icon, IconName, LabelCommon as _, PopoverMenu, h_flex, v_flex};
 
 use crate::conversation::{EntryKind, Fold, Item, Phase, Step, ToolCall, ToolStatus, Trace};
-use crate::live::PROVIDER;
 use crate::motion::{self, Disclosure, LINE, arrival};
 use crate::panel::{AgentChatPanel, DETAIL_LINES, Face, TileKey};
 use gpui::Focusable as _;
-
-/// What the demo is, for its empty conversation and the line under the composer: one
-/// sentence, under the agent's name or on the "Demo" it explains.
-const DEMO_NOTE: &str = "A recording: nothing runs or is sent.";
 
 /// A provider's mark, as Zed draws it.
 pub(crate) fn provider_icon(provider: ProviderId) -> IconName {
     match provider {
         ProviderId::ClaudeCode => IconName::AiClaude,
+        ProviderId::Codex => IconName::AiOpenAi,
     }
 }
 
@@ -53,6 +50,7 @@ pub(crate) fn provider_icon(provider: ProviderId) -> IconName {
 fn provider_tile(provider: ProviderId) -> Tile {
     match provider {
         ProviderId::ClaudeCode => Tile::Claude,
+        ProviderId::Codex => Tile::Codex,
     }
 }
 
@@ -95,7 +93,7 @@ pub(crate) fn model_name(model: Option<&str>) -> Option<String> {
         }
         return Some(name);
     }
-    Some(model.to_owned())
+    Some(model.replace("gpt", "GPT").replace("-codex", " Codex"))
 }
 
 /// "Opus 5.5 working for 7s", or "worked for 2m 5s" once done.
@@ -264,7 +262,7 @@ impl AgentChatPanel {
         self.ensure_pulse(cx);
 
         let body = if empty {
-            self.render_empty().into_any_element()
+            self.render_empty(cx).into_any_element()
         } else {
             list(
                 self.list.clone(),
@@ -414,13 +412,19 @@ impl AgentChatPanel {
             .into_any_element()
     }
 
-    fn render_empty(&self) -> impl IntoElement {
-        ds::empty_state(provider_icon(PROVIDER), PROVIDER.info().label)
+    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let provider = self.provider(cx);
+        let info = provider.info();
+        // What the agent can reach, in its provider's words for the access it would run with
+        // (second review of PR #232): never more reassuring than its policy row.
+        let live = self.live.read(cx);
+        let note = crate::launch::reach(provider, live.shown_access(), live.demo);
+        ds::empty_state(provider_icon(provider), info.label)
             .child(
                 div()
                     .max_w(px(size::FIELD_WIDE))
                     .text_center()
-                    .child(text::muted(DEMO_NOTE)),
+                    .child(text::muted(note)),
             )
             .child(
                 ds::button("agent-play-demo", "Play the demo")
@@ -572,11 +576,12 @@ impl AgentChatPanel {
         );
         let title = work_title(model.as_deref(), trace.seconds(now), live);
         let key = TileKey::Trace(index);
-        let face = provider_tile(PROVIDER);
+        let provider = self.provider(cx);
+        let face = provider_tile(provider);
         let morph = self.tile_morph(key, trace.open.is_open() && expandable, now, animate);
         let tile = timeline::tile_morph(
             face,
-            tile_mark(provider_icon(PROVIDER), face, cx).into_any_element(),
+            tile_mark(provider_icon(provider), face, cx).into_any_element(),
             ds::icon::chevron(open, timeline::tile_ink(face, cx)).into_any_element(),
             morph,
             cx,
@@ -1236,8 +1241,131 @@ impl AgentChatPanel {
 
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.composer.focus_handle(cx).contains_focused(window, cx);
-        let running = self.live.read(cx).conversation.is_running();
+        let live = self.live.read(cx);
+        let running = live.conversation.is_running();
+        // A running agent shows what its program was started with; none running, what the next
+        // will be (second review of PR #232, finding 1).
+        let (provider, chosen, access) = (
+            live.launched()
+                .map_or(live.provider, |launched| launched.provider),
+            live.shown_model(),
+            live.shown_access(),
+        );
+        let running_generation = live.launched().is_some();
+        let spoken = live.conversation.model.clone();
         let has_value = !self.composer.read(cx).text(cx).trim().is_empty();
+        let info = provider.info();
+        let model = info.models[chosen].label;
+        let model_label = if chosen == 0 {
+            model_name(spoken.as_deref()).unwrap_or_else(|| model.to_owned())
+        } else {
+            model.to_owned()
+        };
+        // A tab keeps its conversation's agent once anything was said in it.
+        let other_agents = self.can_change_agent(cx);
+
+        let entity = cx.entity().downgrade();
+        let current = (provider, chosen);
+        // Not while a turn runs: its program would go with what it was doing (finding 8).
+        let may_switch = live.may_switch();
+        let model_select = PopoverMenu::new("agent-model-menu")
+            .with_handle(self.model_menu.clone())
+            .anchor(gpui::Anchor::BottomLeft)
+            .trigger(
+                ds::value_select("agent-model", model_label)
+                    .start_icon(Icon::new(provider_icon(provider)))
+                    .disabled(!may_switch)
+                    // A tooltip over its own open menu would hide it (found by the signed-in
+                    // acceptance run, where the access menu's covered its choices).
+                    .when(!self.model_menu.is_deployed(), |select| {
+                        select.tip(ds::tooltip(if may_switch {
+                            "Choose the agent and its model"
+                        } else {
+                            "Stop the agent, or let it finish, to change its model"
+                        }))
+                    }),
+            )
+            .menu(move |window, cx| {
+                let entity = entity.clone();
+                Some(ds::menu::ContextMenu::build(
+                    window,
+                    cx,
+                    move |mut menu, _, _| {
+                        for info in PROVIDERS
+                            .iter()
+                            .filter(|info| other_agents || info.id == current.0)
+                        {
+                            menu = menu.header(info.label);
+                            for (index, model) in info.models.iter().enumerate() {
+                                let entity = entity.clone();
+                                let provider = info.id;
+                                menu = menu.toggleable_entry(
+                                    model.label,
+                                    current == (provider, index),
+                                    ui::IconPosition::Start,
+                                    None,
+                                    move |window, cx| {
+                                        entity
+                                            .update(cx, |this, cx| {
+                                                this.choose_model(provider, index, window, cx)
+                                            })
+                                            .ok();
+                                    },
+                                );
+                            }
+                        }
+                        menu
+                    },
+                ))
+            });
+        let entity = cx.entity().downgrade();
+        // What the program was told at launch, and so what is left to the person (finding 2):
+        // in the agent's own words, as its row in the provider table says them. Not while a
+        // turn runs: its program starts again with the new access.
+        let says = if running_generation {
+            format!("Running as told at its start: {}", info.policy(access).says)
+        } else {
+            format!("From your next message: {}", info.policy(access).says)
+        };
+        let access_select = PopoverMenu::new("agent-access-menu")
+            .with_handle(self.permission_menu.clone())
+            .anchor(gpui::Anchor::BottomLeft)
+            .trigger(
+                ds::value_select("agent-access", access.label())
+                    .start_icon(Icon::new(match access {
+                        Access::Ask => IconName::Lock,
+                        Access::Full => IconName::LockOff,
+                    }))
+                    .disabled(!may_switch)
+                    .when(!self.permission_menu.is_deployed(), |select| {
+                        select.tip(ds::tooltip(says))
+                    }),
+            )
+            .menu(move |window, cx| {
+                let entity = entity.clone();
+                Some(ds::menu::ContextMenu::build(
+                    window,
+                    cx,
+                    move |mut menu, _, _| {
+                        menu = menu.header("Access");
+                        for choice in Access::ALL {
+                            let entity = entity.clone();
+                            menu = menu.toggleable_entry(
+                                choice.label(),
+                                access == choice,
+                                ui::IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    entity
+                                        .update(cx, |this, cx| this.set_access(choice, cx))
+                                        .ok();
+                                },
+                            );
+                        }
+                        menu
+                    },
+                ))
+            });
         let send = self.render_send(running, has_value, window, cx);
         let measured = self.composer_width.clone();
         ds::floating_card(focused, cx)
@@ -1268,7 +1396,15 @@ impl AgentChatPanel {
                     .child(ds::icon_button("agent-add", IconName::Plus).tip(
                         ds::tooltip("Attaching files is not available yet").clear_of(&self.foot),
                     ))
-                    .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap(px(space::XS))
+                            .child(model_select)
+                            .child(access_select),
+                    )
                     .child(send),
             )
     }
@@ -1415,7 +1551,7 @@ impl AgentChatPanel {
             .into_any_element()
     }
 
-    /// The line under the composer: that the demo plays, and how full its context is.
+    /// The line under the composer: where the agent works, and how full its context is.
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let usage = self.conversation(cx).usage;
         let ratio = usage.map(|usage| usage.fraction());
@@ -1438,13 +1574,41 @@ impl AgentChatPanel {
             .min_w_0()
             .px(px(space::LG))
             .gap(px(space::LG))
-            .child(
+            .child({
+                let (folder, about) = crate::launch::folder_label(self.live.read(cx), cx);
                 div()
-                    .id("agent-demo")
-                    .debug_selector(|| "agent-demo".into())
-                    .child(ds::meta(IconName::Folder, "Demo"))
-                    .tip(ds::tooltip(DEMO_NOTE).clear_of(&self.foot)),
-            )
+                    .id("agent-folder")
+                    .child(ds::meta(IconName::Folder, folder))
+                    .tip(ds::tooltip(about).clear_of(&self.foot))
+            })
+            // Recording keeps every line a session's program and Studio exchange, so the panel
+            // says so wherever the conversation is shown: from the session's own recorder, as it
+            // stands (round 2 of PR #232's review, finding 11).
+            .when_some(self.live.read(cx).recording(), |row, recording| {
+                let (icon, label, tip) = match recording {
+                    agent_provider::RecordingState::Writing(file) => (
+                        IconName::Eye,
+                        "Recording",
+                        format!("This session is recorded in full to {}", file.display()),
+                    ),
+                    agent_provider::RecordingState::Failed(why) => {
+                        (IconName::Warning, "Not recording", why)
+                    }
+                    agent_provider::RecordingState::Starting => (
+                        IconName::Eye,
+                        "Recording",
+                        "This session's recording is being set up; every line will be kept"
+                            .to_owned(),
+                    ),
+                };
+                row.child(
+                    div()
+                        .id("agent-recording")
+                        .child(ds::meta(icon, label))
+                        .tip(ds::tooltip(tip).clear_of(&self.foot)),
+                )
+            })
+
             .child(div().flex_1())
             .child(
                 div()
@@ -1615,5 +1779,9 @@ mod tests {
             "Opus 5.5 worked for 2m 5s"
         );
         assert_eq!(work_title(None, 120, false), "Worked for 2m");
+        assert_eq!(
+            model_name(Some("gpt-5.5-codex")).as_deref(),
+            Some("GPT-5.5 Codex")
+        );
     }
 }

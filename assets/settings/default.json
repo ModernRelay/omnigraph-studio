@@ -28,6 +28,9 @@
     "careful": "anthropic/claude-sonnet-5.5",
     "key_stored": false
   },
+  "agents": {
+    "live": false
+  },
   "control": {
     "enabled": true
   },

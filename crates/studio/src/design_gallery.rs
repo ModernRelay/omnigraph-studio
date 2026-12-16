@@ -958,7 +958,8 @@ fn agent_work(cx: &App) -> impl IntoElement {
         )
         .child(mark(IconName::ToolPencil, Tile::Edit))
         .child(mark(IconName::MagnifyingGlass, Tile::Search))
-        .child(mark(IconName::ZedAgent, Tile::Delegate));
+        .child(mark(IconName::ZedAgent, Tile::Delegate))
+        .child(mark(IconName::AiOpenAi, Tile::Codex));
     let answers = |id: &str| {
         h_flex()
             .gap(px(space::XS))

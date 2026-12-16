@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use agent_provider::{Answer, DEMO_PROMPT, Decision, InteractionId};
+use agent_provider::{Access, Answer, DEMO_PROMPT, Decision, InteractionId, ProviderId};
 use editor::{Editor, EditorMode};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle,
@@ -23,9 +23,10 @@ use gpui::{
 };
 use studio_actions::agent_chat::{
     Allow, ChooseOption, Deny, NewConversation, PlayDemo, Send, SkipQuestion, Stop,
-    ToggleApprovalDetails,
+    ToggleApprovalDetails, UseClaudeCode, UseCodex,
 };
 use studio_ui::motion as studio_motion;
+use ui::PopoverMenuHandle;
 
 use crate::conversation::{Conversation, Fold};
 use crate::live::{self, LiveEvent, LiveSession};
@@ -155,7 +156,17 @@ struct Under {
     approval: Option<InteractionId>,
     question: Option<InteractionId>,
     running: bool,
+    provider: ProviderId,
+    model: usize,
+    access: Access,
+    spoken: Option<String>,
     usage: Option<(u64, u64)>,
+    other_agents: bool,
+    recording: Option<agent_provider::RecordingState>,
+    /// The running generation's launch configuration, which the menus and footer show.
+    launched: Option<crate::launch::LaunchConfig>,
+    /// Local agents and their folder as the settings allow them, which the footer shows.
+    agents: Option<crate::launch::LocalAgents>,
 }
 
 pub struct AgentChatPanel {
@@ -175,6 +186,8 @@ pub struct AgentChatPanel {
     rows: usize,
     /// This view's editor over the session's draft.
     pub(crate) composer: Entity<Editor>,
+    pub(crate) model_menu: PopoverMenuHandle<studio_ui::ds::menu::ContextMenu>,
+    pub(crate) permission_menu: PopoverMenuHandle<studio_ui::ds::menu::ContextMenu>,
     pub(crate) send_morph: SendMorph,
     /// Each tile's morph toward its chevron (`true`) or back, and since when.
     tiles: RefCell<HashMap<TileKey, Folding>>,
@@ -269,7 +282,8 @@ impl AgentChatPanel {
         let (live, starting) = match newest {
             Some(live) => (live, None),
             None => {
-                let live = live::fresh(&store, cx);
+                let demo = std::env::var_os("OMNIGRAPH_STUDIO_AGENT_DEMO").is_some();
+                let live = live::fresh(&store, ProviderId::ClaudeCode, 0, demo, cx);
                 let starting = (!read).then(|| live.entity_id());
                 (live, starting)
             }
@@ -352,6 +366,8 @@ impl AgentChatPanel {
             live,
             list,
             rows,
+            model_menu: PopoverMenuHandle::default(),
+            permission_menu: PopoverMenuHandle::default(),
             send_morph: SendMorph::default(),
             tiles: RefCell::new(HashMap::new()),
             hovered: None,
@@ -386,7 +402,8 @@ impl AgentChatPanel {
 
     /// Draws the part under the transcript again when what it shows of the session changed.
     fn redraw_under_if_changed(&mut self, cx: &mut App) {
-        let conversation = &self.live.read(cx).conversation;
+        let live = self.live.read(cx);
+        let conversation = &live.conversation;
         let shows = Under {
             approval: conversation
                 .approvals
@@ -397,7 +414,15 @@ impl AgentChatPanel {
                 .as_ref()
                 .map(|(question, _)| question.id.clone()),
             running: conversation.is_running(),
+            provider: live.provider,
+            model: live.model,
+            access: live.access,
+            spoken: conversation.model.clone(),
             usage: conversation.usage.map(|usage| (usage.used, usage.window)),
+            other_agents: self.docked || conversation.entries.is_empty(),
+            recording: live.recording(),
+            launched: live.launched().cloned(),
+            agents: cx.try_global::<crate::launch::LocalAgents>().cloned(),
         };
         if self.under_shows.as_ref() != Some(&shows) {
             self.under_shows = Some(shows);
@@ -436,9 +461,12 @@ impl AgentChatPanel {
             cx.subscribe(live, |this, _, event: &LiveEvent, cx| match event {
                 LiveEvent::Changed { changed, rows } => this.on_changed(changed, *rows, cx),
                 LiveEvent::Released { rows } => this.on_released(*rows, cx),
-                // The title is drawn by the dock's title line and the tab, which observe the
-                // view; the observation below notifies them.
-                LiveEvent::Named => {}
+                LiveEvent::Named => {
+                    // The empty state names the agent, as the composer's menu does.
+                    this.redraw_transcript(cx);
+                    this.under_shows = None;
+                    this.redraw_under_if_changed(cx);
+                }
             }),
             cx.observe(live, |this, _, cx| {
                 this.redraw_under_if_changed(cx);
@@ -544,6 +572,14 @@ impl AgentChatPanel {
         self.live.read(cx).title.clone()
     }
 
+    pub fn provider(&self, cx: &App) -> ProviderId {
+        self.live.read(cx).provider
+    }
+
+    pub(crate) fn demo(&self, cx: &App) -> bool {
+        self.live.read(cx).demo
+    }
+
     /// The conversation shown.
     pub fn conversation<'a>(&self, cx: &'a App) -> &'a Conversation {
         &self.live.read(cx).conversation
@@ -587,13 +623,27 @@ impl AgentChatPanel {
         self.new_session(window, cx);
     }
 
-    /// Keeps the session shown and starts a new one (the dock's view).
+    /// Keeps the session shown and starts a new one with the same agent (the dock's view).
     pub fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.live.read(cx);
+        let (provider, model, demo) = (current.provider, current.model, current.demo);
+        self.new_session_with(provider, model, demo, window, cx);
+    }
+
+    fn new_session_with(
+        &mut self,
+        provider: ProviderId,
+        model: usize,
+        demo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.docked {
             return;
         }
         self.persist(cx);
-        let live = live::fresh(&self.store, cx);
+        // A new session asks first, whatever the last one was allowed (finding 2).
+        let live = live::fresh(&self.store, provider, model, demo, cx);
         self.show(live, window, cx);
     }
 
@@ -625,9 +675,71 @@ impl AgentChatPanel {
             return;
         }
         self.seed_demo(cx);
-        self.new_session(window, cx);
+        self.new_session_with(ProviderId::ClaudeCode, 0, true, window, cx);
         self.live.update(cx, |live, cx| live.rename(DEMO_TITLE, cx));
         self.say(DEMO_PROMPT.to_owned(), cx);
+    }
+
+    /// Talks to another agent: in this conversation if nothing was said in it, else in a new
+    /// one (the dock's view; a tab keeps its conversation's agent).
+    pub(crate) fn choose_provider(
+        &mut self,
+        provider: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = self.live.read(cx);
+        if live.provider == provider {
+            return;
+        }
+        if live.conversation.entries.is_empty() {
+            self.live
+                .update(cx, |live, cx| live.choose(provider, 0, cx));
+        } else {
+            let demo = live.demo;
+            self.new_session_with(provider, 0, demo, window, cx);
+        }
+    }
+
+    /// Whether this view can change its conversation's agent to another.
+    pub(crate) fn can_change_agent(&self, cx: &App) -> bool {
+        self.docked || self.live.read(cx).conversation.entries.is_empty()
+    }
+
+    pub(crate) fn use_claude(
+        &mut self,
+        _: &UseClaudeCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_provider(ProviderId::ClaudeCode, window, cx);
+    }
+
+    pub(crate) fn use_codex(&mut self, _: &UseCodex, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_provider(ProviderId::Codex, window, cx);
+    }
+
+    pub(crate) fn set_demo(&mut self, demo: bool, cx: &mut Context<Self>) {
+        self.live.update(cx, |live, cx| live.set_demo(demo, cx));
+    }
+
+    pub(crate) fn set_access(&mut self, access: Access, cx: &mut Context<Self>) {
+        self.live.update(cx, |live, cx| live.set_access(access, cx));
+    }
+
+    pub(crate) fn choose_model(
+        &mut self,
+        provider: ProviderId,
+        model: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_provider(provider, window, cx);
+        self.live.update(cx, |live, cx| {
+            if live.provider == provider {
+                live.choose(provider, model, cx);
+            }
+        });
     }
 
     /// Decides approval `id`, the card the person acted on: a button captures the card it was
