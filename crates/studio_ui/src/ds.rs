@@ -829,6 +829,11 @@ pub mod surface {
 pub mod elevation {
     use super::*;
 
+    /// How far a lifted control's outline lies outside its box: the ring every [`Lift`] draws
+    /// first, as its spread. A control reports its box, so whatever cuts at its box (a clipping
+    /// row sized to it) cuts its outline; [`super::control_strip`] keeps its clip this far out.
+    pub const RING: f32 = size::HAIRLINE;
+
     /// One CSS `box-shadow` layer, in the reference's own terms: `blur` is CSS's, and `spread`
     /// grows (or shrinks) the box it is cast from.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -910,25 +915,25 @@ pub mod elevation {
     /// theme; the ring alone in a dark one. The ring comes first.
     const LIGHT: [[Layer; 3]; 3] = [
         [
-            Layer::black(15. / 255., 0., 0., 1.),
+            Layer::black(15. / 255., 0., 0., RING),
             Layer::black(15. / 255., 1., 2., -1.),
             Layer::black(10. / 255., 2., 4., 0.),
         ],
         [
-            Layer::black(20. / 255., 0., 0., 1.),
+            Layer::black(20. / 255., 0., 0., RING),
             Layer::black(20. / 255., 1., 2., -1.),
             Layer::black(15. / 255., 2., 4., 0.),
         ],
         [
-            Layer::black(31. / 255., 0., 0., 1.),
+            Layer::black(31. / 255., 0., 0., RING),
             Layer::black(26. / 255., 1., 2., -1.),
             Layer::black(20. / 255., 2., 4., 0.),
         ],
     ];
     const DARK: [Layer; 3] = [
-        Layer::white(20. / 255., 0., 0., 1.),
-        Layer::white(33. / 255., 0., 0., 1.),
-        Layer::white(51. / 255., 0., 0., 1.),
+        Layer::white(20. / 255., 0., 0., RING),
+        Layer::white(33. / 255., 0., 0., RING),
+        Layer::white(51. / 255., 0., 0., RING),
     ];
 
     /// The layers of [`LIGHT`] or [`DARK`] at `lift`, the ring first.
@@ -3514,6 +3519,16 @@ pub fn value_select(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
     button(id, label)
         .variant(button::Variant::Outline)
         .end_icon(Icon::new(IconName::ChevronDown))
+}
+
+/// A row of lifted controls (pills, selects, outlined buttons) that cuts what does not fit it,
+/// so a narrow row never draws one over what follows it. A lifted control draws its outline
+/// [`elevation::RING`] outside its box, and a clip at the box cuts that outline; the strip
+/// keeps its clip a ring away on every side, so its height is its controls' with their
+/// outlines, read from the ring the outlines are drawn with. A row that clips lifted controls
+/// is this one.
+pub fn control_strip() -> Div {
+    h_flex().min_w_0().overflow_hidden().p(px(elevation::RING))
 }
 
 /// A labelled button at a control's height, still a pill: among controls that line up on one

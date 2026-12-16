@@ -114,6 +114,9 @@ views=(
   "map|studio_graph::OpenMap"
   "query-editor|$NEW_QUERY|studio_query::Run"
   "open-graph|studio::OpenGraph"
+  # The design gallery's last section (agent work): the composer's pills in a control strip,
+  # whose outlines a clip at their box would cut (spec 002, "Shadows, not borders").
+  "design-agent-work|key:escape|studio::OpenDesignSystem|key:escape|scroll:0,-30000,at=600:500|scroll:0,-30000,at=600:500|scroll:0,-30000,at=600:500"
 )
 
 failed=0

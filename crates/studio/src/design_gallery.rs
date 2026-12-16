@@ -982,7 +982,29 @@ fn agent_work(cx: &App) -> impl IntoElement {
             div().absolute().left_0().right_0().bottom_0().child(
                 ds::floating_card(false, cx)
                     .p(px(space::LG))
-                    .child(text::state("Ask, build, or describe a change…")),
+                    .gap(px(space::MD))
+                    .child(text::state("Ask, build, or describe a change…"))
+                    // The composer's controls: its pills in a strip that may clip them, which
+                    // keeps their outlines inside its clip (`ds::control_strip`).
+                    .child(
+                        h_flex()
+                            .gap(px(space::XS))
+                            .child(ds::icon_button("g-composer-add", IconName::Plus))
+                            .child(
+                                ds::control_strip()
+                                    .flex_1()
+                                    .gap(px(space::XS))
+                                    .child(
+                                        ds::value_select("g-composer-model", "Sonnet 5.5")
+                                            .start_icon(ui::Icon::new(IconName::AiClaude)),
+                                    )
+                                    .child(
+                                        ds::value_select("g-composer-access", "Ask first")
+                                            .start_icon(ui::Icon::new(IconName::Lock)),
+                                    ),
+                            )
+                            .child(ds::icon_button("g-composer-send", IconName::ArrowUp)),
+                    ),
             ),
         );
     v_flex()
