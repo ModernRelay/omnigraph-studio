@@ -4,7 +4,8 @@
 on 2026-12-16 into the conversation and its demo (#235) and live execution, which this
 plan's "Live execution" adds: Claude Code and Codex run on this computer behind an
 experimental setting that is on by default (since 2026-12-16), each session in a working folder
-that needs no setup. Revised after a fourth review, of #235 (2026-12-16).
+that needs no setup. Revised after a fourth review of each (2026-12-16): of #235 (Fourth
+review, under Design) and of #232 (Corrections), #232 rebased onto #235's.
 
 ## Problem
 
@@ -272,7 +273,9 @@ Each fix here closes a class:
   refused, never asked blind; the card's body scrolls within one bound, which the view's height
   lowers: the details take what the rest of the part under the transcript leaves of it (at least
   three lines), so its controls stay in view in a short dock. A question's card rises at most
-  to the view's top, its options scrolling between its title line and its Skip.
+  to the view's top, its options scrolling between its title line and its Skip. A plan
+  (`Operation::Plan`) is an approval whose details are its plan, and a question that takes
+  several options is the same card, its Answer in the footer beside Skip: both are bounded alike.
 - **One budget table** (`BUDGET`) bounds admission (a message over it stays in the composer),
   what waits for the panel by count and by bytes (each event weighed on all it carries), what a
   running session holds, each saved entry, label and draft, each session's file by its bytes as
@@ -295,8 +298,9 @@ Each fix here closes a class:
   that session's file is written. Nothing compares a whole snapshot with the last.
 - **Replies are their messages by identity**, per turn, and drawn from their parts in order, so a
   correction mends exactly its own message and a queued message never splits a running reply.
-  An answer to a question is said within its turn (`Conversation::answer`): the turn's reply so
-  far stays above it, and what the turn writes next is a reply of its own below it.
+  An answer to a question is said within its turn (`Conversation::answer`, by
+  `Question::chosen`, several options comma-separated): the turn's reply so far stays above it,
+  and what the turn writes next is a reply of its own below it.
 - **A strict replay holds Studio to every line**: no wildcard; each program line waits until
   Studio has finished with the one before; the verdict is given only once the recording has played
   to its end and Studio's side has closed. A line Studio writes before the program's lines that
@@ -321,14 +325,14 @@ part. Each fix closes its class and has a regression test that fails without it.
 
 | Finding | Outcome | Regression test |
 |---|---|---|
-| 1. A question asked with the keyboard elsewhere drew its card at nothing and asked for no next frame | Held. Each part asks for its next frame after its content is built: the card, the approval and the send button start as the part under the transcript is drawn, a tile as the list builds its row | `what_starts_to_move_as_it_is_drawn_asks_for_its_frames` |
-| 2. The agent's reply after an answer was drawn and kept above the answer | Held. `Conversation::answer` ends the question's turn's reply before the answer; a message for a later turn leaves the running reply alone | `the_demo_streams_runs_tools_and_waits_for_the_person` (now: message, trace, reply, answer, reply) |
+| 1. A question asked with the keyboard elsewhere drew its card at nothing and asked for no next frame | Held. Each part asks for its next frame after its content is built: the card, the approval and the send button start as the part under the transcript is drawn, a tile as the list builds its row. Live execution's cards are these: a plan is an approval, a question of several options the question's card | `what_starts_to_move_as_it_is_drawn_asks_for_its_frames`, `a_plan_and_a_question_of_several_options_keep_their_controls_in_a_short_dock` |
+| 2. The agent's reply after an answer was drawn and kept above the answer | Held. `Conversation::answer` ends the question's turn's reply before the answer; a message for a later turn leaves the running reply alone. A live agent's answers go through it too, what was chosen read by `Question::chosen` | `the_demo_streams_runs_tools_and_waits_for_the_person` (now: message, trace, reply, answer, reply), `an_answer_of_several_options_ends_its_turns_reply` |
 | 3. A background save's failure, or its retry landing, never reached the cached Sessions panel | Held. The write thread signals when what failed changes; the store is notified on the main thread, once a change | `a_failed_save_and_its_retry_are_told_to_the_sessions_panel` |
 | 4. Only the saved copy was bounded; the open session held everything | Held in part: `f012d48e` had already ended the whole-conversation copy on every keep (`keeping_a_change_takes_the_changed_entries_alone`). The open session is now bounded by `live_session_bytes`, its earliest entries let go with their markdown and item places | `an_open_session_lets_its_earliest_entries_go_past_its_budget`, `letting_the_earliest_entries_go_keeps_the_running_turn_whole` |
-| 5. An approval's details held to 320 px and a question's card unbounded, out of a short dock | Held. Both are bounded by the view's measured height; details and options scroll, controls stay in view | `in_a_short_dock_an_interactions_controls_stay_in_view` |
+| 5. An approval's details held to 320 px and a question's card unbounded, out of a short dock | Held. Both are bounded by the view's measured height; details and options scroll, controls stay in view; a plan's document and a question of several options with them | `in_a_short_dock_an_interactions_controls_stay_in_view`, `a_plan_and_a_question_of_several_options_keep_their_controls_in_a_short_dock` |
 | 6. Two early answers were both waved through under the first's exception | Held. Each buffered line takes the next of Studio's places in turn, and only closing lines may come before it | `each_early_line_is_judged_in_its_own_place` |
 | 7. Showing a view whose question waited focused the composer under the card | Held. `keyboard_focus` is the question's while one is asked: the dock, a tab brought forward and a switch use it | `showing_a_view_whose_question_waits_gives_the_question_the_keyboard` |
-| 8. The demo's clock woke the main thread 60 times a second while idle | Held. It is moved only while a pause waits on it; the session's watchdog, which slept on it every second, sleeps on it only while a turn may stall or a Stop runs | `the_demos_clock_is_moved_only_while_the_demo_pauses`, `a_session_at_rest_takes_no_pause_on_its_clock` |
+| 8. The demo's clock woke the main thread 60 times a second while idle | Held. It is moved only while a pause waits on it; the session's watchdog, which slept on it every second, sleeps on it only while a turn may stall or a Stop runs, for a live agent too (on the system's clock), and a withdrawal of a program's authority wakes it as a Stop does | `the_demos_clock_is_moved_only_while_the_demo_pauses`, `a_session_at_rest_takes_no_pause_on_its_clock` |
 | 9. With no graph, the sidebar toggle hid an already hidden sidebar | Held. Toggles flip whether the dock is drawn, and opening a dock over a panel that cannot be drawn shows one that can | `the_sidebar_toggle_shows_a_usable_panel_with_no_graph_open` |
 | 10. With motion reduced, a turn's trace stayed drawn open after it folded | Held. Folds are drawn at their target with motion reduced | `with_motion_reduced_a_turn_that_ends_is_drawn_folded_at_once` |
 | 11. A row's Delete kept whether its session was open from the row's last draw | Held. The menu reads the store as it opens | `a_rows_menu_offers_delete_as_the_session_is_now` |
@@ -670,7 +674,8 @@ classes open. Each change below closes a class:
 - **One budget table** (`BUDGET`) bounds admission (a message over it stays in the composer),
   queues by count and by bytes, what a running session holds, each saved entry and draft (the cut
   said), and the history by the bytes written (each session's file since the history became a file
-  per session). Open sessions are never evicted; an oversized file is not read.
+  per session). Open sessions are never evicted, though one past `live_session_bytes` lets its
+  earliest entries go (Fourth review of #235); an oversized file is not read.
 - **One store lifecycle** merges work done while the history loads, keeps draft-only sessions,
   seeds only gaps, writes off the main thread, says when a save fails, and keeps at quit, with a
   notice on a turn quit cut off. Sessions can be deleted.
@@ -1016,7 +1021,8 @@ an order the write thread may not keep.
 A Codex review of an older head, before #232 was rebased onto the file per session and gained
 delivery by echo, Windows creation in its job, conversation locks and models from each program.
 Each finding was checked against the current code first; all nine held there, two of them in a
-changed form (3, 5). Each fix closes the class named, with a regression test that fails on the
+changed form (3, 5). #232 was then rebased onto #235 after #235's own fourth review (Fourth
+review, under Design), whose rules hold for what #232 adds. Each fix closes the class named, with a regression test that fails on the
 old behaviour.
 
 | # | Finding | Outcome |
@@ -1282,6 +1288,17 @@ blocking that is now shipped as a known gap, each still open:
   Windows test (a look and a launch of an installed `agent.cmd` with no `.exe`) runs in CI only.
   `agent_chat` 142 (three runs) and `agent_provider` 159 tests pass, `studio_actions` and
   `studio` pass; clippy for Linux (the four crates), and for macOS and Windows (`agent_provider`).
+- 2026-12-16: #232 rebased onto #235 at `d4a12350` (its fourth review). Conflicts resolved so
+  both hold: a live session's answer goes through `Conversation::answer`, which reads what was
+  chosen by `Question::chosen` (`an_answer_of_several_options_ends_its_turns_reply`); the demo's
+  clock moves only while a pause of the demo waits on it, and a live agent runs on the system's;
+  the watchdog wakes on a withdrawal as on a Stop; a plan and a question of several options ask
+  for their frames and keep their controls in a short dock
+  (`a_plan_and_a_question_of_several_options_keep_their_controls_in_a_short_dock`). Every
+  commit of the rebase builds. `agent_chat` 153 (three runs), `agent_provider` 161,
+  `studio_settings` 49, `studio_ui` 74, `studio` 74, `studio_actions` 10 and `studio_workspace`
+  111 tests pass, with the one of `studio_workspace` that fails only as root; clippy for Linux
+  (the seven crates), and for macOS and Windows (`agent_provider`).
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
