@@ -425,6 +425,17 @@ fn claude_code_parity_allow_then_deny() {
         .collect();
     assert!(statuses.contains(&ToolStatus::Done), "{statuses:?}");
     assert!(statuses.contains(&ToolStatus::Declined), "{statuses:?}");
+    // The gauge measures against the window the program reported in its result, a million
+    // tokens for the model it ran, not the provider's assumed row.
+    let usage = played
+        .conversation
+        .usage
+        .expect("the program reported usage");
+    assert_eq!(usage.window, 1_000_000);
+    assert_ne!(
+        usage.window,
+        agent_provider::ProviderId::ClaudeCode.info().context_window
+    );
 }
 
 /// Parity with signed-in Claude Code: a question answered with its first option, then a message

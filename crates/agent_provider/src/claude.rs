@@ -60,6 +60,15 @@ pub(crate) struct Claude {
     requests: u64,
     /// The folder its shell started in, which a command's approval shows.
     cwd: String,
+    /// The model it said it runs, whose entry of a `result`'s `modelUsage` is the session's.
+    model: Option<String>,
+    /// The context it said it used last, and the window its last `result` reported: the
+    /// gauge's window is the program's own report, [`ProviderInfo::context_window`] only until it
+    /// makes one.
+    ///
+    /// [`ProviderInfo::context_window`]: crate::ProviderInfo::context_window
+    used: Option<u64>,
+    window: Option<u64>,
 }
 
 /// What one turn asked of the person: its waiting requests, and the tool calls they refused.
@@ -81,7 +90,26 @@ impl Claude {
     }
 }
 
-const WINDOW: u64 = 200_000;
+/// The context window of `model` as a `result` reports it (`modelUsage.<model>.contextWindow`).
+/// A result that names other models only (a subagent's) gives the largest window among them:
+/// the session's own model is the one with the most room. `None` when it reports none.
+fn reported_window(result: &Value, model: Option<&str>) -> Option<u64> {
+    let usage = result.get("modelUsage")?.as_object()?;
+    let window = |entry: &Value| entry.get("contextWindow").and_then(Value::as_u64);
+    model
+        .and_then(|model| usage.get(model))
+        .and_then(window)
+        .or_else(|| usage.values().filter_map(window).max())
+        .filter(|window| *window > 0)
+}
+
+impl Claude {
+    /// The window the gauge measures against: the program's report, else the provider's row.
+    fn window(&self) -> u64 {
+        self.window
+            .unwrap_or(crate::ProviderId::ClaudeCode.info().context_window)
+    }
+}
 
 impl Protocol for Claude {
     fn start(&mut self, out: &Out) {
@@ -100,6 +128,7 @@ impl Protocol for Claude {
         match kind {
             "system" if text(&line, "subtype") == "init" => {
                 let model = line.get("model").and_then(Value::as_str).map(str::to_owned);
+                self.model.clone_from(&model);
                 out.emit(Delta::Ready { model });
                 let session = text(&line, "session_id");
                 if !self.named && !session.is_empty() {
@@ -114,6 +143,15 @@ impl Protocol for Claude {
             "assistant" => self.assistant(&line, out),
             "user" => self.tool_results(&line, out),
             "result" => {
+                // The window the program reports now measures what it used, from this result on.
+                if let Some(window) = reported_window(&line, self.model.as_deref())
+                    && self.window != Some(window)
+                {
+                    self.window = Some(window);
+                    if let Some(used) = self.used {
+                        out.emit(Delta::Usage(ContextUsage { used, window }));
+                    }
+                }
                 let end = if line.get("is_error").and_then(Value::as_bool) == Some(true) {
                     TurnEnd::Failed(text(&line, "result").to_owned())
                 } else if text(&line, "subtype") == "error_during_execution" {
@@ -342,9 +380,10 @@ impl Claude {
             .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
             .sum::<u64>();
             if used > 0 {
+                self.used = Some(used);
                 out.emit(Delta::Usage(ContextUsage {
                     used,
-                    window: WINDOW,
+                    window: self.window(),
                 }));
             }
         }
@@ -910,6 +949,51 @@ mod tests {
         assert_eq!(shape.presentation.detail.as_deref(), Some("omnigraph"));
         assert!(describe("ToolSearch", &json!({})).presentation.suppress);
         assert!(!describe("Bash", &json!({})).presentation.suppress);
+    }
+
+    /// The `result` lines of a signed-in capture, as the program wrote them.
+    fn captured_results() -> Vec<Value> {
+        include_str!("../fixtures/claude-real-approvals.ndjson")
+            .lines()
+            .filter_map(|record| serde_json::from_str::<Value>(record).ok())
+            .filter_map(|record| serde_json::from_str::<Value>(text(&record, "line")).ok())
+            .filter(|line| text(line, "type") == "result")
+            .collect()
+    }
+
+    /// The context gauge's window is the program's own report (`modelUsage.<model>.
+    /// contextWindow` of its `result`), not a number Studio assumed: the capture's model has a
+    /// window of a million tokens. Before a report, and from a result that makes none, the
+    /// provider's row stands.
+    #[test]
+    fn the_context_window_is_the_one_the_program_reports() {
+        let results = captured_results();
+        assert!(!results.is_empty(), "the capture has results");
+        for result in &results {
+            assert_eq!(
+                reported_window(result, Some("claude-sonnet-5-5")),
+                Some(1_000_000)
+            );
+            // A model the result does not name (it ran none of its own): the largest reported.
+            assert_eq!(reported_window(result, Some("another")), Some(1_000_000));
+        }
+        let subagent = json!({"modelUsage": {
+            "claude-opus-5-5": {"contextWindow": 500_000},
+            "claude-haiku-5": {"contextWindow": 200_000},
+        }});
+        assert_eq!(
+            reported_window(&subagent, Some("claude-haiku-5")),
+            Some(200_000)
+        );
+        assert_eq!(reported_window(&subagent, None), Some(500_000));
+        let silent = json!({"type": "result", "subtype": "success"});
+        assert_eq!(reported_window(&silent, Some("claude-opus-5-5")), None);
+        let claude = Claude::default();
+        assert_eq!(
+            claude.window(),
+            crate::ProviderId::ClaudeCode.info().context_window,
+            "the provider's row until the program reports one"
+        );
     }
 
     #[test]
