@@ -16,8 +16,7 @@
 /// One icon: Zed's path, the Nucleo drawing that replaces it, and that drawing's bytes.
 pub(crate) struct Icon {
     pub zed: &'static str,
-    /// Read by the licence test, which counts the drawings.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The drawing's name in the set, which [`stem`] looks icons up by.
     pub nucleo: &'static str,
     pub svg: &'static [u8],
 }
@@ -114,6 +113,24 @@ pub(crate) const NUCLEO: &[Icon] = nucleo![
     ("zed_assistant", "sparkle"),
 ];
 
+/// The icon a design-system name stands for, as the file stem Zed names it by: a Nucleo
+/// drawing's name (`magnifier`, `pencil`) or one of Studio's own (`terminal`, `bot`). A name is
+/// how data that outlives a build (an agent's item, a saved session) says which icon it means;
+/// none of the set is `None`, and the caller draws its own fallback.
+pub fn stem(name: &str) -> Option<&'static str> {
+    NUCLEO
+        .iter()
+        .find(|icon| icon.nucleo == name)
+        .map(|icon| icon.zed)
+        .or_else(|| {
+            STUDIO
+                .iter()
+                .find(|drawing| drawing.name == name)
+                .map(|drawing| drawing.zed)
+        })
+        .and_then(|path| path.strip_prefix("icons/")?.strip_suffix(".svg"))
+}
+
 /// The Nucleo drawing for one of Zed's icon paths, if Studio replaces it.
 pub(crate) fn nucleo(path: &str) -> Option<&'static [u8]> {
     NUCLEO
@@ -170,6 +187,15 @@ mod tests {
         }
     }
 
+    /// A design-system name finds the Zed icon it replaces, from either set.
+    #[test]
+    fn a_name_finds_its_icon() {
+        assert_eq!(stem("magnifier"), Some("magnifying_glass"));
+        assert_eq!(stem("terminal"), Some("terminal"));
+        assert_eq!(stem("bot"), Some("zed_agent"));
+        assert_eq!(stem("no-such-icon"), None);
+    }
+
     /// Studio's assets serve the Nucleo drawing for a replaced icon and Zed's for the rest.
     #[test]
     fn assets_serve_the_replacement() {
@@ -190,5 +216,84 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(served, zeds);
+    }
+}
+
+/// Studio's own drawings (`assets/icons/studio/`, with their notice there), for Zed icons Studio
+/// draws that the Nucleo set in this repository does not hold: drawn in its style (18 px, a
+/// 1.5 px round stroke over a 30 % fill) and served in place of Zed's as [`NUCLEO`] is. Licensed
+/// as Studio is, so they count against no licence's limit.
+pub(crate) struct Drawing {
+    pub zed: &'static str,
+    /// The drawing's name, which [`stem`] looks icons up by.
+    pub name: &'static str,
+    pub svg: &'static [u8],
+}
+
+macro_rules! studio {
+    ($(($zed:literal, $name:literal)),* $(,)?) => {
+        &[$(Drawing {
+            zed: concat!("icons/", $zed, ".svg"),
+            name: $name,
+            svg: include_bytes!(concat!("../../../assets/icons/studio/", $name, ".svg")),
+        }),*]
+    };
+}
+
+/// Zed's icon (by its file stem) → Studio's drawing for it.
+pub(crate) const STUDIO: &[Drawing] = studio![
+    ("chat", "chat"),
+    ("lock", "lock"),
+    ("lock_off", "lock-open"),
+    ("terminal", "terminal"),
+    ("zed_agent", "bot"),
+];
+
+/// Studio's drawing for a Zed icon path.
+pub(crate) fn studio(path: &str) -> Option<&'static [u8]> {
+    STUDIO
+        .iter()
+        .find(|drawing| drawing.zed == path)
+        .map(|drawing| drawing.svg)
+}
+
+#[cfg(test)]
+mod studio_tests {
+    use std::collections::BTreeSet;
+
+    use gpui::AssetSource as _;
+
+    use super::*;
+
+    /// Every drawing in the folder is a row, and each replaces a Zed icon Nucleo's set does
+    /// not, at Studio's 18 px.
+    #[test]
+    fn studios_drawings_replace_icons_nucleo_does_not() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/icons/studio");
+        let mut on_disk = BTreeSet::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            match name.strip_suffix(".svg") {
+                Some(stem) => {
+                    on_disk.insert(stem.to_owned());
+                }
+                None => assert_eq!(name, "NOTICE", "only drawings and the notice"),
+            }
+        }
+        let named: BTreeSet<String> = STUDIO.iter().map(|d| d.name.to_owned()).collect();
+        assert_eq!(on_disk, named);
+        for drawing in STUDIO {
+            assert!(
+                assets::Assets.load(drawing.zed).unwrap().is_some(),
+                "Zed has no {}",
+                drawing.zed
+            );
+            assert!(nucleo(drawing.zed).is_none(), "{} is Nucleo's", drawing.zed);
+            let svg = std::str::from_utf8(drawing.svg).unwrap();
+            assert!(svg.contains(r#"viewBox="0 0 18 18""#), "{}", drawing.name);
+            assert!(svg.contains(r#"stroke-width="1.5""#), "{}", drawing.name);
+            let served = crate::Assets.load(drawing.zed).unwrap().unwrap();
+            assert_eq!(served.as_ref(), drawing.svg);
+        }
     }
 }

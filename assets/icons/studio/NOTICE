@@ -1,0 +1,7 @@
+Studio's own drawings
+=====================
+
+Drawn for Omnigraph Studio, in the style of its Nucleo set (18 px, a 1.5 px
+round stroke over a 30 % fill), for the Zed icons Studio needs and Nucleo's
+set in this repository does not hold. Licensed as Studio is
+(GPL-3.0-or-later). See crates/studio_theme/src/icons.rs (`STUDIO`).

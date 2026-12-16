@@ -39,7 +39,8 @@ every surface and nothing drifts. This refuses, outside the design system and te
   `ds::inline_icon_button`), whose size gives the icon its size;
 - a border wider than a hairline written as a GPUI utility (`.border_l_2()`): views take
   `ds::size::ACCENT_LINE` or `DRAG_LINE`;
-- a turning icon (`.with_rotate_animation(..)`): work under way is `ds::spinner()`;
+- a turning icon (`.with_rotate_animation(..)`): a wait for a request is `ds::spinner()`, and
+  work under way (an agent, its tools, a session it runs) is `ds::working_mark()`;
 - a tooltip at the pointer (`ui::Tooltip`, `.tooltip(..)`): a control takes `.tip(ds::tooltip(..))`,
   `ds::tooltip_for_action` or `tooltip_for_action_in`, and one built from state `.tip_fn(..)` with
   their `*_view` forms, so it draws under the control (`crate::tooltip`);
@@ -66,6 +67,7 @@ SYSTEM = {
     "crates/studio_ui/src/ds/tooltip.rs",
     "crates/studio_ui/src/ds/modal.rs",
     "crates/studio_ui/src/ds/menu.rs",
+    "crates/studio_ui/src/ds/timeline.rs",
     "crates/studio_ui/src/window_buttons.rs",
 }
 # Crates that are not views: the theme itself, and those that draw nothing.
@@ -99,7 +101,7 @@ RULES = [
     ("button size outside a ds role", re.compile(r"\bButtonSize::[A-Z]|\.icon_size\(")),
     ("icon size outside ds::icon", re.compile(r"\bIconSize::[A-Z]")),
     ("border wider than a hairline", re.compile(r"\.border_([tblrxy]_)?([2-9]|[1-9][0-9])\(\)")),
-    ("spinner outside ds::spinner", re.compile(r"\.with_rotate_animation\(")),
+    ("spinner outside ds::spinner or ds::working_mark", re.compile(r"\.with_rotate_animation\(")),
     ("tooltip at the pointer", re.compile(
         r"\bTooltip::(text|simple|new|for_action|for_action_in|for_action_title|for_action_title_in|with_meta|element)\(|\.tooltip\(")),
     ("type size outside ds::text",

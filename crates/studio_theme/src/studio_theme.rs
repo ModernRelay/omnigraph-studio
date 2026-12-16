@@ -12,7 +12,10 @@ use std::collections::HashMap;
 
 use gpui::{App, AssetSource, Hsla, SharedString};
 
+pub mod agent;
 mod icons;
+
+pub use icons::stem as icon_stem;
 
 /// Themes Studio bundles beside Zed's, by asset path (`assets/themes/` in this repository, with
 /// their notices in `assets/themes/LICENSES`). Zed's theme loader lists `themes/` and loads each
@@ -46,7 +49,7 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        if let Some(svg) = icons::nucleo(path) {
+        if let Some(svg) = icons::nucleo(path).or_else(|| icons::studio(path)) {
             return Ok(Some(Cow::Borrowed(svg)));
         }
         match STUDIO_THEMES.iter().find(|(own, _)| *own == path) {

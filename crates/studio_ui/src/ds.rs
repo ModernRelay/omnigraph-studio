@@ -23,6 +23,8 @@ mod button;
 pub(crate) mod cell_text;
 pub mod menu;
 mod modal;
+/// A timeline of work: tiles, and the rail their steps hang from.
+pub mod timeline;
 mod tooltip;
 
 pub use button::{Button, IconButton, Shape, Variant};
@@ -337,6 +339,9 @@ pub mod size {
     pub const PROSE: f32 = 720.;
     /// A small gauge or spinner beside small text.
     pub const GAUGE: f32 = 14.;
+    /// The fade at the foot of a scrolling column, over the edge of a card floating on it (an
+    /// agent's composer).
+    pub const BOTTOM_FADE: f32 = 40.;
     /// A document's own navigation column (the settings' sections).
     pub const NAV: f32 = 200.;
     /// A stepper's value between its − and +: two controls wide.
@@ -1183,6 +1188,13 @@ pub fn wash() -> Div {
 pub mod icon {
     use super::*;
 
+    /// The icon a design-system name stands for (`studio_theme::icon_stem`): a Nucleo
+    /// drawing's name or one of Studio's own. `None` for a name the set does not hold, so data
+    /// from outside a build (an agent's item, a saved session) never draws a missing icon.
+    pub fn named(name: &str) -> Option<IconName> {
+        studio_theme::icon_stem(name)?.parse().ok()
+    }
+
     /// An icon that leads a toolbar's title, a section or a menu row: small and muted.
     pub fn lead(name: IconName) -> Icon {
         Icon::new(name).size(IconSize::Small).color(Color::Muted)
@@ -1192,6 +1204,20 @@ pub mod icon {
     /// extra small and muted.
     pub fn meta(name: IconName) -> Icon {
         Icon::new(name).size(IconSize::XSmall).color(Color::Muted)
+    }
+
+    /// A disclosure's chevron at the [`meta`] size, turned `open` of the way from pointing
+    /// right (closed) to pointing down (open), so a fold can turn it as it glides. Drawn as
+    /// Zed's `Icon` draws one, an SVG of its path: `Icon` keeps its turn to its own crate.
+    pub fn chevron(open: f32, color: Hsla) -> gpui::Svg {
+        gpui::svg()
+            .path(SharedString::from(IconName::ChevronRight.path()))
+            .size(IconSize::XSmall.rems())
+            .flex_none()
+            .text_color(color)
+            .with_transformation(Transformation::rotate(gpui::radians(
+                open.clamp(0., 1.) * std::f32::consts::FRAC_PI_2,
+            )))
     }
 
     /// An icon standing for a file a card's cover does not draw (spec 048), 32 px: muted.
@@ -1306,6 +1332,12 @@ pub mod text {
     /// editor's font): what [`body`], [`muted`] and [`error`] draw at.
     pub fn body_size(cx: &App) -> Rems {
         ui::TextSize::Small.rems(cx)
+    }
+
+    /// The heading size, for text that is not a `Label` (a heading in rendered markdown): what
+    /// [`heading`] draws at.
+    pub fn heading_size(cx: &App) -> Rems {
+        ui::TextSize::Large.rems(cx)
     }
 
     /// The metadata size, for text that is not a `Label`: what [`meta`] and [`code`] draw at.
@@ -1816,6 +1848,182 @@ impl RenderOnce for Spinner {
                 |svg, t| svg.with_transformation(Transformation::rotate(percentage(t))),
             )
     }
+}
+
+/// How long a working mark's wave takes to cross it.
+const WORKING_PERIOD: Duration = Duration::from_millis(1200);
+
+/// Something working on its own (an agent, its tool, a session it runs): a 3 × 3 grid of dots
+/// in slate, peach and pink that a wave crosses on the diagonal, each dot brighter and a touch
+/// larger as it passes. [`spinner`] is for waiting on a request; this is for work under way.
+/// Every working mark moves in step, redrawing its view at most [`motion::AMBIENT_FPS`] times a
+/// second, and stands still where the system asks for reduced motion.
+///
+/// Ported from hardbeat920/monocode `crates/monocode-gpui/src/session_mark.rs` @ 09d0443 (MIT): the
+/// grid, the wave and its colours.
+pub fn working_mark() -> impl IntoElement {
+    WorkingMark
+}
+
+/// See [`working_mark`].
+#[derive(IntoElement)]
+struct WorkingMark;
+
+/// The working mark's grid, `fraction` of the way through its wave.
+fn working_grid(fraction: f32) -> Div {
+    let rows = studio_theme::agent::working_wave();
+    let phase = fraction * std::f32::consts::TAU;
+    let cell = size::DISCLOSURE / 3.;
+    v_flex()
+        .size(px(size::DISCLOSURE))
+        .flex_none()
+        .children((0..3).map(move |row| {
+            h_flex().children((0..3).map(move |col| {
+                let wave = (0.5 - 0.5 * (phase - (col + row) as f32 * 0.9).cos()).powf(3.52);
+                let peak = 0.93 * (1. - 0.65 * (col as f32 - row as f32).abs() / 2.);
+                let mut color = rows[row];
+                color.a = 0.07 + peak * wave;
+                div()
+                    .size(px(cell))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(cell * 0.625 * (0.89 + 0.11 * peak * wave)))
+                            .rounded_full()
+                            .bg(color),
+                    )
+            }))
+        }))
+}
+
+impl RenderOnce for WorkingMark {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if !motion::enabled(cx) {
+            return working_grid(0.3).into_any_element();
+        }
+        div()
+            .flex_none()
+            .with_animation(
+                "working-mark",
+                Animation::new(WORKING_PERIOD)
+                    .repeat_synced()
+                    .with_max_fps(motion::AMBIENT_FPS),
+                |holder, t| holder.child(working_grid(t)),
+            )
+            .into_any_element()
+    }
+}
+
+/// How full something is, as a ring [`size::GAUGE`] across: a track at a quarter of `color`,
+/// and the share used clockwise from twelve with round ends (an agent's context).
+///
+/// Ported from hardbeat920/monocode `crates/monocode-gpui/src/context_meter.rs` `ring` @ 09d0443
+/// (MIT).
+pub fn gauge_ring(ratio: f32, color: Hsla) -> impl IntoElement {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let stroke = size::ACCENT_LINE;
+    let radius = size::GAUGE / 2. - stroke / 2. - size::HAIRLINE / 2.;
+    div().size(px(size::GAUGE)).flex_none().child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let center = bounds.center();
+                for (amount, share) in [(1., 0.25), (ratio.clamp(0., 1.), 1.)] {
+                    if amount <= 0. {
+                        continue;
+                    }
+                    let mut path = gpui::PathBuilder::stroke(px(stroke));
+                    let steps = ((amount * 100.).ceil() as usize).max(1);
+                    for step in 0..=steps {
+                        let angle = (step as f32 / steps as f32 * amount) * TAU - FRAC_PI_2;
+                        let at = center
+                            + gpui::point(px(radius * angle.cos()), px(radius * angle.sin()));
+                        if step == 0 {
+                            path.move_to(at);
+                        } else {
+                            path.line_to(at);
+                        }
+                    }
+                    if amount == 1. {
+                        path.close();
+                    }
+                    let mut ink = color;
+                    ink.a *= share;
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, ink);
+                    }
+                    if share == 1. && amount < 1. {
+                        let half = stroke / 2.;
+                        for angle in [-FRAC_PI_2, amount * TAU - FRAC_PI_2] {
+                            let at = center
+                                + gpui::point(
+                                    px(radius * angle.cos() - half),
+                                    px(radius * angle.sin() - half),
+                                );
+                            let cap = gpui::Bounds::new(at, gpui::size(px(stroke), px(stroke)));
+                            window.paint_quad(gpui::fill(cap, ink).corner_radii(px(half)));
+                        }
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+/// A card floating at the foot of a scrolling column (an agent's composer): the floating
+/// surface's fill, hairline and lift, its edge in the focus colour while what it holds has the
+/// keyboard. Put a [`bottom_fade`] over the column's foot behind it.
+pub fn floating_card(focused: bool, cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .rounded(px(radii(cx).modal))
+        .border_1()
+        .border_color(if focused {
+            surface::focus(cx)
+        } else {
+            surface::floating_border(cx)
+        })
+        .bg(surface::solid(cx))
+        .shadow(elevation::float(cx))
+}
+
+/// The foot of a scrolling column fading into the page ([`size::BOTTOM_FADE`] tall), so what
+/// scrolls under a [`floating_card`] goes soft before it reaches the card. Place it in the
+/// column's `relative` box.
+pub fn bottom_fade(cx: &App) -> Div {
+    let page = surface::document(cx);
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(size::BOTTOM_FADE))
+        .bg(gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(page.opacity(0.), 0.),
+            gpui::linear_color_stop(page, 1.),
+        ))
+}
+
+/// A request that waits on the person, inline beside what it concerns (an agent asking to run
+/// a command, or asking a question): a [`card`] led by a header of an icon in its tone, the
+/// request, and its answers on the right. Add the request's detail as children.
+pub fn request_card(
+    icon: IconName,
+    tone: Color,
+    title: impl Into<SharedString>,
+    actions: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    card(cx).child(
+        card_header(cx)
+            .child(icon::lead(icon).color(tone))
+            .child(div().flex_1().min_w_0().child(text::body(title)))
+            .children(actions),
+    )
 }
 
 /// [`button`] inside a [`float_bar`]: the same size, with the scale's corner (spec 002, "Round
@@ -4015,6 +4223,14 @@ pub fn card_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name from either of Studio's sets draws its icon; any other draws nothing.
+    #[test]
+    fn an_icon_is_found_by_its_design_system_name() {
+        assert_eq!(icon::named("pencil"), Some(IconName::Pencil));
+        assert_eq!(icon::named("terminal"), Some(IconName::Terminal));
+        assert_eq!(icon::named("Pencil"), None);
+    }
 
     fn click_of(count: usize, modifiers: gpui::Modifiers) -> gpui::ClickEvent {
         let (button, position) = (gpui::MouseButton::Left, gpui::Point::default());
