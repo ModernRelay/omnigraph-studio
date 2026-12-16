@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
+use crate::models;
 use crate::process::{self, Out, Protocol, text};
 use crate::questions::{Questions, Step};
 use crate::{
@@ -34,39 +35,121 @@ impl Provider for ClaudeCode {
     }
 }
 
-/// The arguments Claude Code starts with: its streaming mode, the model, and what it may do
-/// without asking ([`crate::Policy`]).
+/// The arguments Claude Code starts with: its streaming mode, the model and effort, and what it
+/// may do without asking ([`crate::Policy`]).
 fn args(config: &SessionConfig) -> Vec<String> {
-    {
-        let mut args: Vec<String> = [
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--permission-prompt-tool",
-            "stdio",
-            // It echoes each message it reads, marked `isReplay`: the moment it has it.
-            "--replay-user-messages",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        if let Some(model) = &config.model {
-            args.extend(["--model".to_owned(), model.clone()]);
-        }
-        // Its own session, continued, so it remembers the conversation so far.
-        if let Some(session) = &config.resume {
-            args.extend(["--resume".to_owned(), session.clone()]);
-        }
-        // What it may do without asking, told at launch (finding 2).
-        if let crate::Launch::Args(launch) =
-            ProviderId::ClaudeCode.info().policy(config.access).launch
+    let mut args = launch(config.access);
+    args.extend(
+        ProviderId::ClaudeCode
+            .info()
+            .models
+            .args(config.model.as_deref(), config.effort.as_deref()),
+    );
+    // Its own session, continued, so it remembers the conversation so far.
+    if let Some(session) = &config.resume {
+        args.extend(["--resume".to_owned(), session.clone()]);
+    }
+    args
+}
+
+/// The arguments every Claude Code start has, whatever it is asked: its streaming mode, and what
+/// it may do without asking with `access`, told at launch (finding 2).
+fn launch(access: crate::Access) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+        // It echoes each message it reads, marked `isReplay`: the moment it has it.
+        "--replay-user-messages",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if let crate::Launch::Args(launch) = ProviderId::ClaudeCode.info().policy(access).launch {
+        args.extend(launch.iter().map(|arg| (*arg).to_owned()));
+    }
+    args
+}
+
+/// How Claude Code is asked which models it has: started as a launch with `access` starts it
+/// (which settings it loads can change what it offers), asked `initialize` on its control
+/// stream, whose answer lists its models with their effort levels (2.1.328). No message is
+/// sent, so no turn runs.
+pub(crate) fn models_query(access: crate::Access) -> models::Query {
+    models::Query {
+        args: launch(access),
+        dialect: Box::new(Initialize),
+    }
+}
+
+/// The id of Studio's `initialize` when it asks for the models.
+const MODELS_REQUEST: &str = "studio-models";
+
+/// The model Claude Code runs when none is chosen, as its answer names it.
+const DEFAULT_MODEL: &str = "default";
+
+/// Claude Code's side of `initialize`.
+struct Initialize;
+
+impl models::Dialect for Initialize {
+    fn start(&mut self) -> Vec<Value> {
+        vec![json!({
+            "type": "control_request",
+            "request_id": MODELS_REQUEST,
+            "request": {"subtype": "initialize"},
+        })]
+    }
+
+    fn line(&mut self, line: &Value) -> models::Step {
+        let response = line.get("response").unwrap_or(&Value::Null);
+        if text(line, "type") != "control_response"
+            || text(response, "request_id") != MODELS_REQUEST
         {
-            args.extend(launch.iter().map(|arg| (*arg).to_owned()));
+            return models::Step::Wait;
         }
-        args
+        if text(response, "subtype") == "error" {
+            return models::Step::Done(Err(models::bounded(Some(text(response, "error")))
+                .unwrap_or_else(|| "It refused without saying why.".to_owned())));
+        }
+        let Some(listed) = response
+            .get("response")
+            .and_then(|answer| answer.get("models"))
+            .and_then(Value::as_array)
+        else {
+            return models::Step::Done(Err("It gave no models.".to_owned()));
+        };
+        let mut offered = models::Offered::default();
+        let listed = listed.iter().filter_map(|model| {
+            let field = |name: &str| model.get(name).and_then(Value::as_str);
+            let efforts = model
+                .get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| {
+                    Some(models::Effort {
+                        id: models::bounded(effort.as_str())?,
+                        about: None,
+                    })
+                });
+            models::model(
+                field("value"),
+                field("displayName"),
+                field("description"),
+                efforts,
+                None,
+            )
+        });
+        let (default, named): (Vec<_>, Vec<_>) =
+            listed.partition(|model| model.id == DEFAULT_MODEL);
+        offered.default = default.into_iter().next();
+        models::keep(&mut offered.models, named);
+        models::Step::Done(Ok(offered))
     }
 }
 
@@ -1115,6 +1198,7 @@ mod tests {
     fn claude_code_is_told_its_access_at_launch() {
         let config = |access| SessionConfig {
             model: None,
+            effort: None,
             cwd: std::env::temp_dir(),
             make_cwd: false,
             access,
@@ -1150,6 +1234,38 @@ mod tests {
         let at = resumed.iter().position(|arg| arg == "--resume").unwrap();
         assert_eq!(resumed[at + 1], "s_kept", "its own session, continued");
         assert!(!full.contains(&"manual".to_owned()));
+    }
+
+    /// A chosen model and effort reach Claude Code as its row says: as arguments it starts
+    /// with; none chosen, neither is passed and it runs its own defaults.
+    #[test]
+    fn claude_code_starts_with_the_chosen_model_and_effort() {
+        let config = SessionConfig {
+            model: Some("opus".to_owned()),
+            effort: Some("xhigh".to_owned()),
+            cwd: std::env::temp_dir(),
+            make_cwd: false,
+            access: crate::Access::Ask,
+            resume: None,
+            context: crate::PromptContext::default(),
+        };
+        let chosen = args(&config);
+        let after = |flag: &str| {
+            let at = chosen.iter().position(|arg| arg == flag).unwrap();
+            chosen[at + 1].clone()
+        };
+        assert_eq!(after("--model"), "opus");
+        assert_eq!(after("--effort"), "xhigh");
+        let default = args(&SessionConfig {
+            model: None,
+            effort: None,
+            ..config
+        });
+        assert!(
+            !default
+                .iter()
+                .any(|arg| arg == "--model" || arg == "--effort")
+        );
     }
 
     #[test]

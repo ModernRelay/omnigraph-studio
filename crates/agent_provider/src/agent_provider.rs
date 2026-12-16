@@ -29,6 +29,7 @@ mod detect;
 mod env;
 mod event;
 mod lines;
+mod models;
 mod path;
 mod process;
 mod questions;
@@ -49,6 +50,7 @@ pub use event::{
     ItemKind, ItemShape, Label, NotebookMode, Operation, Outcome, Presentation, Question,
     QuestionOption, RequestId, ToolKind, TurnEnd, TurnId, glyph,
 };
+pub use models::{Effort, FallbackModel, Model, Models, Offered, Pass, Stage, ask as ask_models};
 pub use record::{
     Direction, Entry, Flag, Origin, RECORD_DIR, Recording, RecordingState, RecordingStatus,
     describe, recording_dir, scan,
@@ -64,14 +66,6 @@ use std::path::PathBuf;
 pub enum ProviderId {
     ClaudeCode,
     Codex,
-}
-
-/// One model a provider offers: what the person reads, and what is passed to the program
-/// (`None`: the program's own default).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ModelChoice {
-    pub label: &'static str,
-    pub arg: Option<&'static str>,
 }
 
 /// What the agent may do without asking the person, as the panel offers it. A session starts
@@ -117,12 +111,14 @@ pub struct Policy {
     pub says: &'static str,
 }
 
-/// What a provider is, as data: its name, its program, and the models it offers.
+/// What a provider is, as data: its name, its program, and how it offers models.
 pub struct ProviderInfo {
     pub id: ProviderId,
     pub label: &'static str,
     pub program: &'static str,
-    pub models: &'static [ModelChoice],
+    /// How its program says which models it offers, how a choice is passed, and what Studio
+    /// offers when it does not say.
+    pub models: Models,
     /// The size of the model's context window when the agent does not report one.
     pub context_window: u64,
     /// The variables of Studio's environment its program may read besides the ones every
@@ -153,24 +149,26 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         id: ProviderId::ClaudeCode,
         label: "Claude Code",
         program: "claude",
-        models: &[
-            ModelChoice {
-                label: "Default",
-                arg: None,
-            },
-            ModelChoice {
-                label: "Opus",
-                arg: Some("opus"),
-            },
-            ModelChoice {
-                label: "Sonnet",
-                arg: Some("sonnet"),
-            },
-            ModelChoice {
-                label: "Haiku",
-                arg: Some("haiku"),
-            },
-        ],
+        models: Models {
+            // Its own aliases for the latest of each family (`claude --help`, 2.1.328).
+            fallback: &[
+                FallbackModel {
+                    id: "opus",
+                    label: "Opus",
+                },
+                FallbackModel {
+                    id: "sonnet",
+                    label: "Sonnet",
+                },
+                FallbackModel {
+                    id: "haiku",
+                    label: "Haiku",
+                },
+            ],
+            model: Pass::Arg("--model"),
+            effort: Pass::Arg("--effort"),
+            ask: Some(claude::models_query),
+        },
         context_window: 200_000,
         env: &[
             "CLAUDE_CONFIG_DIR",
@@ -221,10 +219,13 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         id: ProviderId::Codex,
         label: "Codex",
         program: "codex",
-        models: &[ModelChoice {
-            label: "Default",
-            arg: None,
-        }],
+        models: Models {
+            fallback: &[],
+            // `ThreadStartParams.model` and `TurnStartParams.effort` (codex-cli 0.170.0).
+            model: Pass::Field(Stage::Thread, "model"),
+            effort: Pass::Field(Stage::Turn, "effort"),
+            ask: Some(codex::models_query),
+        },
         context_window: 272_000,
         env: &["CODEX_HOME", "OPENAI_BASE_URL", "OPENAI_API_KEY"],
         credentials: &["OPENAI_API_KEY"],
@@ -293,7 +294,10 @@ pub struct PromptContext {}
 /// How a conversation starts.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
+    /// The model chosen, by the id its program gave; `None`: the program's own default.
     pub model: Option<String>,
+    /// The effort chosen, by the id its program gave; `None`: the model's own default.
+    pub effort: Option<String>,
     /// The folder the agent works in: the session's, the setting's or Studio's own, as the panel
     /// resolved it, never a guess.
     pub cwd: PathBuf,

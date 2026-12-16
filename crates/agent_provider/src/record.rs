@@ -938,6 +938,7 @@ mod tests {
         }
         .start(crate::SessionConfig {
             model: None,
+            effort: None,
             cwd: std::env::temp_dir(),
             make_cwd: false,
             access: crate::Access::Ask,

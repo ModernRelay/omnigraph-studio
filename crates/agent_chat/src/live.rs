@@ -90,8 +90,11 @@ pub struct LiveSession {
     pub(crate) title: String,
     created_ms: u64,
     pub(crate) provider: ProviderId,
-    /// The model chosen, by its place in the provider's list.
-    pub(crate) model: usize,
+    /// The model chosen, by the id its program gave (`None`: the program's own default), kept
+    /// with the session.
+    pub(crate) model: Option<String>,
+    /// The effort chosen for it, by the id its program gave (`None`: the model's own default).
+    pub(crate) effort: Option<String>,
     /// The recorded demo in place of the provider's program.
     pub(crate) demo: bool,
     /// What its agent may do without asking, which its program is told at launch.
@@ -252,11 +255,12 @@ pub(crate) fn live(
     Some(live)
 }
 
-/// A new session nothing was said in, with `provider` and its `model`.
+/// A new session nothing was said in, with `provider` and its `model` and `effort`.
 pub(crate) fn fresh(
     store: &Entity<SessionStore>,
     provider: ProviderId,
-    model: usize,
+    model: Option<String>,
+    effort: Option<String>,
     demo: bool,
     cx: &mut App,
 ) -> Entity<LiveSession> {
@@ -265,6 +269,7 @@ pub(crate) fn fresh(
         let mut live = LiveSession::new(store, new_id(), cx);
         live.provider = provider;
         live.model = model;
+        live.effort = effort;
         live.demo = demo;
         live
     });
@@ -385,7 +390,8 @@ impl LiveSession {
             title: NEW_TITLE.to_owned(),
             created_ms: now_ms(),
             provider: ProviderId::ClaudeCode,
-            model: 0,
+            model: None,
+            effort: None,
             demo: false,
             access: Access::Ask,
             provider_session: None,
@@ -498,7 +504,8 @@ impl LiveSession {
         self.title = saved.title.clone();
         self.created_ms = saved.created_ms;
         self.provider = saved.provider_id();
-        self.model = saved.model.min(self.provider.info().models.len() - 1);
+        self.model = saved.model();
+        self.effort = saved.effort.clone();
         self.demo = saved.demo;
         // One kept without its folder cannot be shown to have run where the next would.
         self.provider_session = saved
@@ -648,7 +655,8 @@ impl LiveSession {
             .map(|kept| kept.id.clone());
         Ok(LaunchConfig {
             provider: self.provider,
-            model: self.model,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
             demo: self.demo,
             folder,
             make_folder,
@@ -672,10 +680,19 @@ impl LiveSession {
     }
 
     /// The model the panel shows: the running generation's, else the next one's.
-    pub(crate) fn shown_model(&self) -> usize {
+    pub(crate) fn shown_model(&self) -> Option<&str> {
         self.launched
             .as_ref()
-            .map_or(self.model, |launched| launched.model)
+            .map_or(&self.model, |launched| &launched.model)
+            .as_deref()
+    }
+
+    /// The effort the panel shows: the running generation's, else the next one's.
+    pub(crate) fn shown_effort(&self) -> Option<&str> {
+        self.launched
+            .as_ref()
+            .map_or(&self.effort, |launched| &launched.effort)
+            .as_deref()
     }
 
     /// Reconciles the running generation with what would start now (second review of PR #232,
@@ -801,9 +818,8 @@ impl LiveSession {
             return false;
         }
         let config = SessionConfig {
-            model: next.provider.info().models[next.model]
-                .arg
-                .map(str::to_owned),
+            model: next.model.clone(),
+            effort: next.effort.clone(),
             cwd: next.folder.clone(),
             make_cwd: next.make_folder,
             access: next.access,
@@ -1157,7 +1173,8 @@ impl LiveSession {
         Head {
             title: self.title.clone(),
             provider: self.provider.info().program.to_owned(),
-            model: self.model,
+            model_id: self.model.clone(),
+            effort: self.effort.clone(),
             demo: self.demo,
             created_ms: self.created_ms,
             updated_ms: now_ms(),
@@ -1562,7 +1579,8 @@ impl LiveSession {
             // The demo is a recording of Claude Code.
             if demo {
                 self.provider = ProviderId::ClaudeCode;
-                self.model = 0;
+                self.model = None;
+                self.effort = None;
             }
             // Another program altogether: what the last was allowed is not carried over.
             self.access = Access::Ask;
@@ -1572,10 +1590,17 @@ impl LiveSession {
         }
     }
 
-    /// Talks to `provider`'s `model` from the next message on: for a conversation nothing was
-    /// said in, or another model of its own agent.
-    pub(crate) fn choose(&mut self, provider: ProviderId, model: usize, cx: &mut Context<Self>) {
-        if (provider, model) == (self.provider, self.model) || !self.may_switch() {
+    /// Talks to `provider`'s `model` (`None`: its program's default) from the next message on:
+    /// for a conversation nothing was said in, or another model of its own agent. The effort
+    /// chosen stays when the new model offers it too, as its program said; else it is the
+    /// model's default again.
+    pub(crate) fn choose(
+        &mut self,
+        provider: ProviderId,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if (provider, &model) == (self.provider, &self.model) || !self.may_switch() {
             return;
         }
         // An agent that is not usable here is not chosen: the conversation says why, now,
@@ -1591,8 +1616,28 @@ impl LiveSession {
             // Its conversation is the other agent's.
             self.provider_session = None;
         }
+        let offered = crate::models::shown(self, provider, cx).offered;
+        let kept = self.effort.take().filter(|effort| {
+            provider == self.provider
+                && offered
+                    .model(model.as_deref())
+                    .is_some_and(|model| model.efforts.iter().any(|e| &e.id == effort))
+        });
         self.provider = provider;
-        self.model = model.min(provider.info().models.len() - 1);
+        self.model = model;
+        self.effort = kept;
+        self.restart();
+        cx.emit(LiveEvent::Named);
+        cx.notify();
+    }
+
+    /// Runs its model with `effort` (`None`: the model's default) from the next message on: its
+    /// program starts again, told so. Not while a turn runs, as with the model.
+    pub(crate) fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+        if effort == self.effort || !self.may_switch() {
+            return;
+        }
+        self.effort = effort;
         self.restart();
         cx.emit(LiveEvent::Named);
         cx.notify();

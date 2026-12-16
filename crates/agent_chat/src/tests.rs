@@ -26,6 +26,7 @@ fn hermetic(cx: &mut gpui::App) {
     cx.set_global(crate::conversation_lock::ConversationLocks {
         data_dir: studio_settings::data_dir().join(format!("locks-{}", crate::live::new_id())),
     });
+    cx.set_global(crate::models::Asker(says_nothing));
 }
 
 /// Another Studio's locks on this test's conversations: the same folder, opened apart.
@@ -36,6 +37,15 @@ fn another_studio(cx: &mut VisualTestContext) -> crate::conversation_lock::Conve
             .data_dir
             .clone(),
     })
+}
+
+/// No agent says which models it has, as a stand-in for a program that cannot.
+fn says_nothing(
+    _: agent_provider::ProviderId,
+    _: Option<std::path::PathBuf>,
+    _: agent_provider::Access,
+) -> Result<agent_provider::Offered, String> {
+    Err("A stand-in says nothing.".to_owned())
 }
 
 /// Every agent found, as a test's stand-in programs are.
@@ -1048,7 +1058,14 @@ fn streaming_into_the_last_reply_makes_its_markdown_alone(cx: &mut TestAppContex
     let (_workspace, cx) = window(cx);
     let store = cx.update(|_, cx| store(cx).unwrap());
     let live = cx.update(|_, cx| {
-        crate::live::fresh(&store, agent_provider::ProviderId::ClaudeCode, 0, false, cx)
+        crate::live::fresh(
+            &store,
+            agent_provider::ProviderId::ClaudeCode,
+            None,
+            None,
+            false,
+            cx,
+        )
     });
     for turn in 1..=8 {
         reply_turn(
@@ -1446,7 +1463,9 @@ fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppConte
     first.put(sessions::SavedSession {
         title: "Kept before".into(),
         provider: "claude".into(),
-        model: 0,
+        legacy_model: 0,
+        model_id: None,
+        effort: None,
         demo: false,
         created_ms: 1,
         updated_ms: 1,
@@ -1766,7 +1785,14 @@ fn the_demo_conversation_is_never_resumed_by_a_live_agent(cx: &mut TestAppContex
     live_agents(folder.path(), cx);
     let store = cx.update(|_, cx| store(cx).unwrap());
     let live = cx.update(|_, cx| {
-        crate::live::fresh(&store, agent_provider::ProviderId::ClaudeCode, 0, true, cx)
+        crate::live::fresh(
+            &store,
+            agent_provider::ProviderId::ClaudeCode,
+            None,
+            None,
+            true,
+            cx,
+        )
     });
     live.update(cx, |live, cx| {
         live.attach();
@@ -1840,7 +1866,7 @@ fn a_refused_resume_sends_nothing_and_the_next_message_starts_fresh(cx: &mut Tes
         saved.id = crate::live::new_id();
         saved.demo = false;
         saved.provider = agent_provider::ProviderId::Codex.info().program.to_owned();
-        saved.model = 0;
+        saved.model_id = None;
         saved.provider_session = Some("th_kept".to_owned());
         saved.provider_session_folder = Some(canonical.clone());
         let id = saved.id.clone();
@@ -2002,7 +2028,7 @@ fn a_fresh_conversation_is_held_while_its_generation_runs(cx: &mut TestAppContex
     let claude = agent_provider::ProviderId::ClaudeCode;
     let store = cx.update(|_, cx| store(cx).unwrap());
     let start = |cx: &mut VisualTestContext| {
-        let live = cx.update(|_, cx| crate::live::fresh(&store, claude, 0, false, cx));
+        let live = cx.update(|_, cx| crate::live::fresh(&store, claude, None, None, false, cx));
         live.update(cx, |live, cx| {
             live.attach();
             live.say(agent_provider::DEMO_PROMPT.to_owned(), cx);
@@ -2047,19 +2073,30 @@ fn accepted_work_holds_its_session_from_the_same_update(cx: &mut TestAppContext)
     let (_workspace, cx) = window(cx);
     let store = cx.update(|_, cx| store(cx).unwrap());
     let live = cx.update(|_, cx| {
-        crate::live::fresh(&store, agent_provider::ProviderId::ClaudeCode, 0, true, cx)
+        crate::live::fresh(
+            &store,
+            agent_provider::ProviderId::ClaudeCode,
+            None,
+            None,
+            true,
+            cx,
+        )
     });
     let id = live.read_with(cx, |live, _| live.id.clone());
     live.update(cx, |live, cx| {
         live.attach();
         live.say("Hi".to_owned(), cx);
         // In the same update: another model, and the last view goes.
-        live.choose(agent_provider::ProviderId::ClaudeCode, 1, cx);
+        live.choose(
+            agent_provider::ProviderId::ClaudeCode,
+            Some("opus".to_owned()),
+            cx,
+        );
         live.detach(cx);
     });
     assert_eq!(
-        live.read_with(cx, |live, _| live.model),
-        0,
+        live.read_with(cx, |live, _| live.model.clone()),
+        None,
         "the model did not change under accepted work"
     );
     drop(live);

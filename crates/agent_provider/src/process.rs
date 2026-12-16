@@ -742,6 +742,7 @@ mod lifetimes {
             .replay(Duration::ZERO)
             .play(crate::SessionConfig {
                 model: None,
+                effort: None,
                 cwd: std::env::temp_dir(),
                 make_cwd: false,
                 access: crate::Access::Ask,
@@ -815,7 +816,12 @@ pub(crate) mod tests {
         id: crate::ProviderId::ClaudeCode,
         label: "sh",
         program: "sh",
-        models: &[],
+        models: crate::Models {
+            fallback: &[],
+            model: crate::Pass::Arg("--model"),
+            effort: crate::Pass::Arg("--effort"),
+            ask: None,
+        },
         context_window: 0,
         env: &[],
         credentials: &[],
