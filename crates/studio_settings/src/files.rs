@@ -13,7 +13,10 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// Who may read a written file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
-    /// Only the person (`0600`): Studio's own state.
+    /// Only the person: Studio's own state. On Unix the file is created `0600`; on Windows it
+    /// is created with a protected access list of one entry, the person's own account, so it
+    /// takes nothing from its folder's list (third review of PR #232, finding 14). Either way
+    /// it is private from the call that creates it, and a rename keeps it so.
     Private,
     /// As the file was, or as a new file is by default: a file the person chose.
     Keep,
@@ -197,7 +200,11 @@ fn replace(
         if access == Access::Private {
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         }
-        let mut file = options.open(&temp)?;
+        let mut file = match access {
+            #[cfg(windows)]
+            Access::Private => owner_only::create_new(&temp)?,
+            _ => options.open(&temp)?,
+        };
         if access == Access::Keep
             && let Some(existing) = &existing
         {
@@ -246,9 +253,209 @@ pub fn set_aside(path: &Path) -> Option<PathBuf> {
     Some(aside)
 }
 
+/// The person's own account alone, as a Windows security descriptor for a file Studio creates.
+#[cfg(windows)]
+mod owner_only {
+    use std::mem::size_of;
+
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::FromRawHandle as _;
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid,
+        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// A protected access list with one entry, full access for the account Studio runs as, and
+    /// the buffers it points into, which live as long as it does.
+    pub(super) struct OwnerOnly {
+        _user: Vec<u64>,
+        _acl: Vec<u64>,
+        descriptor: Box<SECURITY_DESCRIPTOR>,
+        attributes: Box<SECURITY_ATTRIBUTES>,
+    }
+
+    impl OwnerOnly {
+        pub fn new() -> std::io::Result<Self> {
+            let error = std::io::Error::last_os_error;
+            // SAFETY: each call is given buffers of the size it asks for, owned by the value
+            // returned, and the token handle is closed on every path.
+            unsafe {
+                let mut token: HANDLE = std::ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                    return Err(error());
+                }
+                let mut needed = 0u32;
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+                let mut user = vec![0u64; (needed as usize).div_ceil(8)];
+                let read = GetTokenInformation(
+                    token,
+                    TokenUser,
+                    user.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                );
+                let read = if read == 0 { Err(error()) } else { Ok(()) };
+                CloseHandle(token);
+                read?;
+                let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                let length = size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>()
+                    + GetLengthSid(sid) as usize;
+                let mut acl = vec![0u64; length.div_ceil(8)];
+                let list = acl.as_mut_ptr().cast::<ACL>();
+                if InitializeAcl(list, length as u32, ACL_REVISION) == 0
+                    || AddAccessAllowedAce(list, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0
+                {
+                    return Err(error());
+                }
+                let mut descriptor = Box::new(SECURITY_DESCRIPTOR::default());
+                let described = (&mut *descriptor as *mut SECURITY_DESCRIPTOR).cast();
+                // Protected: nothing is inherited from the folder's list.
+                if InitializeSecurityDescriptor(described, SECURITY_DESCRIPTOR_REVISION) == 0
+                    || SetSecurityDescriptorDacl(described, 1, list, 0) == 0
+                    || SetSecurityDescriptorControl(described, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+                        == 0
+                {
+                    return Err(error());
+                }
+                let attributes = Box::new(SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: described,
+                    bInheritHandle: 0,
+                });
+                Ok(Self {
+                    _user: user,
+                    _acl: acl,
+                    descriptor,
+                    attributes,
+                })
+            }
+        }
+
+        /// What `CreateFileW` takes, valid while `self` is.
+        fn attributes(&self) -> *const SECURITY_ATTRIBUTES {
+            debug_assert!(std::ptr::eq(
+                self.attributes.lpSecurityDescriptor.cast_const(),
+                (&*self.descriptor as *const SECURITY_DESCRIPTOR).cast()
+            ));
+            &*self.attributes
+        }
+    }
+
+    /// Creates `path`, which must not exist, for writing, with [`OwnerOnly`]'s access list
+    /// from the call that creates it: there is no moment another account may open it. It is
+    /// shared as `std::fs::File` shares, so it may be renamed while open.
+    pub(super) fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
+        let owner_only = OwnerOnly::new()?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the name is NUL-terminated and the attributes outlive the call; a valid
+        // handle returned is owned by the file made from it, and by nothing else.
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                owner_only.attributes(),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(std::fs::File::from_raw_handle(handle))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Third review of PR #232, finding 14: on Windows a private file took its folder's access
+    /// list. It is created with one entry, the person's own account, protected from the
+    /// folder's, and keeps it when renamed into place.
+    #[cfg(windows)]
+    #[test]
+    fn a_private_file_is_its_owners_alone_on_windows() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+            GetSecurityDescriptorControl, GetTokenInformation, PSECURITY_DESCRIPTOR,
+            SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let dir = scratch("owner-only");
+        let path = dir.join("agent-sessions.json");
+        write_atomic(&path, b"private", Access::Private).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the descriptor and token buffers are the system's or sized as it asks.
+        unsafe {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            assert_eq!(
+                GetNamedSecurityInfoW(
+                    wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut dacl,
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                ),
+                0
+            );
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision);
+            assert_ne!(control & SE_DACL_PROTECTED, 0, "nothing inherited");
+            let mut size = ACL_SIZE_INFORMATION::default();
+            GetAclInformation(
+                dacl,
+                (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            );
+            assert_eq!(size.AceCount, 1, "one entry");
+            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+            GetAce(dacl, 0, &mut ace);
+            let sid = (&(*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart as *const u32)
+                .cast_mut()
+                .cast();
+            let mut token = std::ptr::null_mut();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token);
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            let mut user = vec![0u64; (needed as usize).div_ceil(8)];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            );
+            let me = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            assert_ne!(EqualSid(sid, me), 0, "the person's own account");
+            LocalFree(descriptor);
+        }
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("studio-files-{name}-{}", std::process::id()));
