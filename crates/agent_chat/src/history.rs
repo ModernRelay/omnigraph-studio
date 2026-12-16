@@ -97,7 +97,9 @@ struct IndexFile {
 pub struct IndexRow {
     pub id: String,
     pub title: String,
-    /// Its agent's program, whose mark the list draws.
+    /// Its agent's program, whose mark the list draws. A row written before live execution
+    /// names none: the demo's.
+    #[serde(default = "crate::sessions::demo_provider")]
     pub provider: String,
     pub created_ms: u64,
     pub updated_ms: u64,

@@ -81,9 +81,14 @@ pub const CALL_LINES: usize = 200;
 pub struct SavedSession {
     pub id: String,
     pub title: String,
-    /// The agent's program: `claude` or `codex`.
+    /// The agent's program: `claude` or `codex`. A session written before live execution names
+    /// none, and is Claude Code's demo.
+    #[serde(default = "demo_provider")]
     pub provider: String,
+    #[serde(default)]
     pub model: usize,
+    /// Played by the demo. Every session written before live execution was.
+    #[serde(default = "written_by_the_demo")]
     pub demo: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
@@ -119,6 +124,17 @@ pub struct SavedSession {
     /// and its agent starts fresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_session_folder: Option<PathBuf>,
+}
+
+/// The program of a session written before live execution: the demo's, Claude Code.
+pub(crate) fn demo_provider() -> String {
+    ProviderId::ClaudeCode.info().program.to_owned()
+}
+
+/// Whether a session that does not say was played by the demo: it was, since only the demo ran
+/// before live execution.
+pub(crate) fn written_by_the_demo() -> bool {
+    true
 }
 
 impl SavedSession {
@@ -1563,6 +1579,45 @@ pub fn restore(session: &SavedSession, now: Instant) -> Conversation {
 mod tests {
     use super::*;
     use agent_provider::{Delta, ItemKind, ItemShape, Outcome, TurnEnd};
+
+    /// The history of the part before live execution (`agent-sessions/`) names no agent, model
+    /// or demo flag, in a session's file, its index row or its journal's records: its sessions
+    /// read as Claude Code's demo, so continuing one never starts a program.
+    #[test]
+    fn a_session_written_before_live_execution_reads_as_the_demo() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            session_path(dir.path(), "s1"),
+            format!(
+                r#"{{"version":{},"id":"s1","title":"Fix the flicker","created_ms":1,"updated_ms":2,"entries":[{{"kind":"user","text":"Hi"}}],"working":true,"journal":1}}"#,
+                history::VERSION
+            ),
+        )
+        .unwrap();
+        // A record of a turn it was in, as that part wrote it.
+        std::fs::write(
+            journal_path(dir.path(), "s1"),
+            r#"{"seq":2,"after":1,"head":{"title":"Fix the flicker","created_ms":1,"updated_ms":3,"working":true},"ops":[]}"#.to_owned()
+                + "\n",
+        )
+        .unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
+        assert_eq!(
+            store.row("s1").map(SessionRow::provider_id),
+            Some(ProviderId::ClaudeCode)
+        );
+        let session = full(&mut store, "s1").expect("read");
+        assert_eq!(session.journal, 2, "its record applied");
+        assert_eq!(session.provider, "claude");
+        assert_eq!(session.model, 0);
+        assert!(session.demo);
+        assert_eq!(session.provider_id(), ProviderId::ClaudeCode);
+        let row: history::IndexRow = serde_json::from_str(
+            r#"{"id":"s1","title":"Fix the flicker","created_ms":1,"updated_ms":2,"bytes":1,"modified":1}"#,
+        )
+        .unwrap();
+        assert_eq!(row.row().provider_id(), ProviderId::ClaudeCode);
+    }
 
     use crate::conversation::Feed;
     use crate::history::{INDEX, journal_path, session_path};
