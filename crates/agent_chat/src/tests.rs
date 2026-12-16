@@ -2190,3 +2190,62 @@ fn what_starts_to_move_as_it_is_drawn_asks_for_its_frames(cx: &mut TestAppContex
         "the tile's turn asks for its frames ({frames} asked)"
     );
 }
+
+/// Fourth review of #235, finding 10: a turn that ends folds its trace by itself, a glide set
+/// whatever the motion setting, and with motion reduced no frame follows it: the first draw
+/// after the turn found the trace still open and the cached transcript kept it so. With motion
+/// reduced a fold is drawn where it is going, at once.
+#[gpui::test]
+fn with_motion_reduced_a_turn_that_ends_is_drawn_folded_at_once(cx: &mut TestAppContext) {
+    use agent_provider::{AgentEvent, ItemId, ItemShape, Presentation, ToolKind, TurnId};
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, _, cx| {
+        workspace.activate_panel(crate::PANEL_ID, cx)
+    });
+    cx.run_until_parked();
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let (turn, tool) = (TurnId(1), ItemId(1));
+    live.update(cx, |live, cx| {
+        let now = studio_ui::motion::now(cx);
+        live.conversation.push_user("Run it".to_owned(), now);
+        for event in [
+            AgentEvent::TurnAccepted { turn },
+            AgentEvent::TurnStarted { turn },
+            AgentEvent::ItemStarted {
+                turn,
+                item: tool,
+                shape: ItemShape::tool(ToolKind::Command, Presentation::of(ToolKind::Command)),
+            },
+        ] {
+            live.conversation.apply(event, now);
+        }
+        live.after_change(cx);
+    });
+    cx.run_until_parked();
+    let built = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.built.get().1);
+    let running = built(cx);
+    assert!(running > 0, "a running trace is open and builds its steps");
+    let rows_running = panel.read_with(cx, |panel, _| panel.built.get().0);
+
+    live.update(cx, |live, cx| {
+        let now = studio_ui::motion::now(cx);
+        live.conversation.apply(
+            AgentEvent::TurnEnded {
+                turn,
+                end: agent_provider::TurnEnd::Done,
+            },
+            now,
+        );
+        live.after_change(cx);
+    });
+    cx.run_until_parked();
+    let rows = panel.read_with(cx, |panel, _| panel.built.get().0);
+    assert!(rows > rows_running, "the turn's end draws the trace's row");
+    assert_eq!(
+        built(cx),
+        running,
+        "the first draw after the turn's end draws the trace folded: none of its steps is built"
+    );
+}

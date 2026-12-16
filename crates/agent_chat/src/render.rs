@@ -516,7 +516,7 @@ impl AgentChatPanel {
     ) -> AnyElement {
         let animate = studio_motion::enabled(cx);
         let live = trace.is_live();
-        let open = trace.open.value(now);
+        let open = trace.open.shown(now, animate);
         let expandable = !live;
         let model = model_name(
             trace
@@ -686,7 +686,7 @@ impl AgentChatPanel {
             (summary.title, summary.tile, item_icon(&summary.icon))
         };
         let working = active && phase.is_running();
-        let open = phase.shown.value(now);
+        let open = phase.shown.shown(now, animate);
         let key = TileKey::Phase(entry, index);
         let morph = self.tile_morph(key, phase.shown.is_open() && !active, now, animate);
         let (face, mark) = if working {
@@ -746,9 +746,14 @@ impl AgentChatPanel {
                 .map(|(at, item)| {
                     self.built(1);
                     let content = match item {
-                        Item::Call(call) => {
-                            self.render_call(entry, index, at, &call.call, call.open.value(now), cx)
-                        }
+                        Item::Call(call) => self.render_call(
+                            entry,
+                            index,
+                            at,
+                            &call.call,
+                            call.open.shown(now, animate),
+                            cx,
+                        ),
                         Item::Thought(thinking) => {
                             let open = thinking.open.is_open();
                             let first = thinking

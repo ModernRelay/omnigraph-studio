@@ -58,6 +58,19 @@ impl Folding {
         self.0.is_running(now)
     }
 
+    /// How open it is drawn: as it glides, or, where motion is reduced (`animate` false), at
+    /// where it is going. A fold the conversation starts by itself (a turn folding its work as
+    /// it ends) is set gliding whatever the setting, and with motion reduced no frame follows
+    /// it, so it is drawn at its end at once rather than where its first frame found it
+    /// (fourth review of #235, finding 10).
+    pub fn shown(&self, now: Instant, animate: bool) -> f32 {
+        if animate {
+            self.value(now)
+        } else {
+            self.target().clamp(0., 1.)
+        }
+    }
+
     /// Opens (1) or closes (0) it from wherever it is; at once without `animate`.
     pub fn set(&mut self, to: f32, now: Instant, animate: bool) {
         if (self.target() - to).abs() < f32::EPSILON {
