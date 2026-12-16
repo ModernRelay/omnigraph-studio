@@ -418,6 +418,28 @@ impl AgentChatPanel {
         // What the agent can reach, in its provider's words for the access it would run with
         // (second review of PR #232): never more reassuring than its policy row.
         let live = self.live.read(cx);
+        // With no agent found on this computer, the panel says so and offers the demo.
+        if !live.demo && crate::found::none_usable(cx) {
+            return ds::empty_state(IconName::Warning, "No agent found")
+                .child(
+                    div()
+                        .max_w(px(size::FIELD_WIDE))
+                        .text_center()
+                        .child(text::muted(none_found())),
+                )
+                .child(
+                    ds::button("agent-look-again", "Look again")
+                        .variant(Variant::Outline)
+                        .start_icon(Icon::new(IconName::RotateCw))
+                        .on_click(|_, _, cx| crate::found::look(true, cx)),
+                )
+                .child(
+                    ds::button("agent-play-demo", "Play the demo conversation")
+                        .variant(Variant::Outline)
+                        .start_icon(Icon::new(IconName::PlayFilled))
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(PlayDemo), cx)),
+                );
+        }
         let note = crate::launch::reach(provider, live.shown_access(), live.demo);
         ds::empty_state(provider_icon(provider), info.label)
             .child(
@@ -1287,15 +1309,24 @@ impl AgentChatPanel {
             )
             .menu(move |window, cx| {
                 let entity = entity.clone();
+                // Which agents are here, looked for again when the last look is old.
+                crate::found::look(false, cx);
                 Some(ds::menu::ContextMenu::build(
                     window,
                     cx,
-                    move |mut menu, _, _| {
+                    move |mut menu, _, cx| {
                         for info in PROVIDERS
                             .iter()
                             .filter(|info| other_agents || info.id == current.0)
                         {
                             menu = menu.header(info.label);
+                            let (status, usable) = agent_status(info, cx);
+                            if let Some(status) = status {
+                                menu = menu.item(status);
+                            }
+                            if !usable {
+                                continue;
+                            }
                             for (index, model) in info.models.iter().enumerate() {
                                 let entity = entity.clone();
                                 let provider = info.id;
@@ -1313,6 +1344,13 @@ impl AgentChatPanel {
                                     },
                                 );
                             }
+                        }
+                        if crate::found::can_look(cx) {
+                            menu = menu.separator().item(
+                                ds::menu::ContextMenuEntry::new("Look for agents again")
+                                    .icon(IconName::RotateCw)
+                                    .handler(|_, cx| crate::found::look(true, cx)),
+                            );
                         }
                         menu
                     },
@@ -1765,6 +1803,70 @@ fn tokens_label(tokens: u64) -> String {
         1_000..=999_999 => format!("{}k", (tokens as f64 / 1000.).round()),
         _ => format!("{:.1}M", tokens as f64 / 1_000_000.),
     }
+}
+
+/// An agent's row in the agent menu, as the last look found its program, and whether its models
+/// may be picked: found (its version, and its path under the pointer), too old (with the oldest
+/// release Studio works with), not signed in (with the command that signs it in), or not
+/// installed (with where to get it, which the row opens). No row before a look has finished, or
+/// while local agents are off; its models may be picked then, and the launch says what is wrong.
+fn agent_status(
+    info: &'static agent_provider::ProviderInfo,
+    cx: &App,
+) -> (Option<ds::menu::ContextMenuEntry>, bool) {
+    use agent_provider::Found;
+    use ds::menu::ContextMenuEntry;
+    let Some(found) = crate::found::of(info.id, cx) else {
+        let looking = crate::found::looking(cx);
+        let row = looking.then(|| {
+            ContextMenuEntry::new("Looking for it on this computer")
+                .icon(IconName::Clock)
+                .disabled(true)
+        });
+        return (row, true);
+    };
+    let detect = &info.detect;
+    let row = match found {
+        Found::Ready { path, version } => ContextMenuEntry::new(match version {
+            Some(version) => format!("Found, version {version}"),
+            None => "Found".to_owned(),
+        })
+        .icon(IconName::Check)
+        .disabled(true)
+        .aside(format!("{}", path.display())),
+        Found::TooOld { path, version } => ContextMenuEntry::new(format!(
+            "Version {version} is too old: Studio needs {}",
+            detect.minimum
+        ))
+        .icon(IconName::Warning)
+        .disabled(true)
+        .aside(format!("{}", path.display())),
+        Found::SignedOut { path, .. } => {
+            ContextMenuEntry::new(format!("Not signed in: run {}", detect.sign_in))
+                .icon(IconName::Warning)
+                .disabled(true)
+                .aside(format!("{}", path.display()))
+        }
+        Found::Missing => {
+            let install = detect.install;
+            ContextMenuEntry::new(format!("Not installed: get {}", info.label))
+                .icon(IconName::ArrowUpRight)
+                .aside(install)
+                .handler(move |_, cx| cx.open_url(install))
+        }
+    };
+    (Some(row), found.usable())
+}
+
+/// What the empty panel says when Studio found none of the agents it runs on this computer:
+/// each provider row's, by name.
+fn none_found() -> String {
+    let agents: Vec<&str> = PROVIDERS.iter().map(|info| info.label).collect();
+    format!(
+        "Studio looked for {} on this computer and found none it can start. Install one, then \
+         look again, or play the demo: it needs nothing installed.",
+        agents.join(" and ")
+    )
 }
 
 #[cfg(test)]
