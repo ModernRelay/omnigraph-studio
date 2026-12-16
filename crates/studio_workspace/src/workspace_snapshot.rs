@@ -285,12 +285,42 @@ fn within_caps(snapshot: &mut WorkspaceSnapshot) {
         windows.truncate(MAX_WINDOWS);
         snapshot.truncated = true;
     }
-    within_bytes(snapshot);
+    within_bytes(snapshot, MAX_BYTES);
+}
+
+impl WorkspaceSnapshot {
+    /// The window `id` of it, as `omnigraph-studio view --window` gives it, with only the saved
+    /// views of the graphs that window has open (shown or behind), and within `max_bytes` as
+    /// [`MAX_BYTES`] bounds the whole: what Studio's agent panel tells its agent the person is
+    /// looking at (spec 056). `None` when it describes no such window.
+    pub fn of_window(&self, id: &str, max_bytes: usize) -> Option<WorkspaceSnapshot> {
+        let window = self.windows.iter().find(|window| window.id == id)?.clone();
+        let graphs: HashSet<&str> = window
+            .graph
+            .iter()
+            .map(String::as_str)
+            .chain(window.behind.iter().map(|behind| behind.graph.as_str()))
+            .collect();
+        let views = self
+            .views
+            .iter()
+            .filter(|(graph, _)| graphs.contains(graph.as_str()))
+            .map(|(graph, views)| (graph.clone(), views.clone()))
+            .collect();
+        let mut one = WorkspaceSnapshot {
+            revision: self.revision,
+            windows: vec![window],
+            views,
+            truncated: self.truncated,
+        };
+        within_bytes(&mut one, max_bytes);
+        Some(one)
+    }
 }
 
 /// Leaves saved views, then tabs, out from the end until the snapshot takes at most
-/// [`MAX_BYTES`], counting its revision at its widest.
-fn within_bytes(snapshot: &mut WorkspaceSnapshot) {
+/// `max_bytes`, counting its revision at its widest.
+fn within_bytes(snapshot: &mut WorkspaceSnapshot, max_bytes: usize) {
     let size = |snapshot: &WorkspaceSnapshot| {
         serde_json::to_vec(&WorkspaceSnapshot {
             revision: u64::MAX,
@@ -299,7 +329,7 @@ fn within_bytes(snapshot: &mut WorkspaceSnapshot) {
         })
         .map_or(0, |json| json.len())
     };
-    let mut over = size(snapshot).saturating_sub(MAX_BYTES);
+    let mut over = size(snapshot).saturating_sub(max_bytes);
     while over > 0 {
         let left_out = left_out_last(snapshot);
         let Some(bytes) = left_out else { break };
@@ -307,7 +337,7 @@ fn within_bytes(snapshot: &mut WorkspaceSnapshot) {
         over = over.saturating_sub(bytes);
         // What one element takes is its JSON and a comma; an exact count settles the rest.
         if over == 0 {
-            over = size(snapshot).saturating_sub(MAX_BYTES);
+            over = size(snapshot).saturating_sub(max_bytes);
         }
     }
 }
@@ -798,5 +828,56 @@ mod tests {
         let before = small.clone();
         within_caps(&mut small);
         assert_eq!(small, before, "nothing left out under the caps");
+    }
+
+    /// One window of the snapshot is that window as `view --window` describes it, with the saved
+    /// views of the graphs it has open and no others, within the bytes asked for.
+    #[test]
+    fn one_window_is_that_window_and_its_graphs_views() {
+        let view = |n: usize| ViewSnapshot {
+            id: format!("v{n}"),
+            name: format!("View {n}"),
+            type_name: Some("Person".into()),
+            query: None,
+            shape: ViewShape::Table,
+        };
+        let mut first = window(1, true, 2);
+        first.behind = vec![GraphSnapshot {
+            graph: "server:http://127.0.0.1:8787/notes".into(),
+            branch: "main".into(),
+        }];
+        let snapshot = WorkspaceSnapshot {
+            revision: 41,
+            windows: vec![first.clone(), window(2, false, 1)],
+            views: BTreeMap::from([
+                ("server:http://127.0.0.1:8787/dev".to_owned(), vec![view(1)]),
+                (
+                    "server:http://127.0.0.1:8787/notes".to_owned(),
+                    vec![view(2)],
+                ),
+                (
+                    "server:http://127.0.0.1:8787/other".to_owned(),
+                    vec![view(3)],
+                ),
+            ]),
+            truncated: false,
+        };
+        let one = snapshot.of_window("window:1", MAX_BYTES).unwrap();
+        assert_eq!(one.revision, 41);
+        assert_eq!(one.windows, vec![first]);
+        assert_eq!(
+            one.views.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "server:http://127.0.0.1:8787/dev",
+                "server:http://127.0.0.1:8787/notes"
+            ],
+            "only the graphs it has open"
+        );
+        assert!(!one.truncated);
+        assert_eq!(snapshot.of_window("window:9", MAX_BYTES), None);
+
+        let small = snapshot.of_window("window:1", 1024).unwrap();
+        assert!(serde_json::to_vec(&small).unwrap().len() <= 1024);
+        assert!(small.truncated, "it says it left something out");
     }
 }
