@@ -2762,25 +2762,24 @@ impl QueryEditor {
         self.run_stored_view(window, cx);
     }
 
+    /// The opening's run, decided once, the first time the catalog is known: it runs then, or
+    /// never. A view whose values do not fill its parameters waits for the person, who runs it
+    /// when they have filled them; a later reading of the catalog does not run it for them.
     fn run_stored_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).stored_queries.loaded().is_none() {
+            return;
+        }
+        let Some(stored) = &mut self.stored else {
+            return;
+        };
+        if !std::mem::take(&mut stored.run_view) {
+            return;
+        }
         let Some(stored) = &self.stored else {
             return;
         };
-        if !stored.run_view || self.session.read(cx).stored_queries.loaded().is_none() {
+        if stored.gone || stored.entry.mutation || self.prepare_stored(stored, false, cx).is_err() {
             return;
-        }
-        if stored.gone || stored.entry.mutation {
-            if let Some(stored) = &mut self.stored {
-                stored.run_view = false;
-            }
-            return;
-        }
-        // Its parameters not filled yet: it waits for them.
-        if self.prepare_stored(stored, false, cx).is_err() {
-            return;
-        }
-        if let Some(stored) = &mut self.stored {
-            stored.run_view = false;
         }
         self.run(&Run, window, cx);
     }
@@ -7690,6 +7689,79 @@ mod tests {
                 });
                 assert_eq!(posted, runs, "a query that writes: {mutation}");
             }
+        }
+
+        /// A view whose values do not fill its query's parameters does not run when opened,
+        /// and its run is not left waiting: once the person fills them, a later reading of the
+        /// catalog runs nothing for them; the person's own run does.
+        #[gpui::test]
+        async fn a_views_run_is_decided_once_when_it_opens(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = served(cx, Vec::new());
+            let entry = QueryCatalogEntry {
+                name: "people_titled".into(),
+                tool_name: None,
+                description: None,
+                instruction: None,
+                mutation: false,
+                params: vec![ParamDescriptor {
+                    name: "title".into(),
+                    ..param(ParamKind::String)
+                }],
+            };
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let query = studio_settings::ViewQuery {
+                stored: "people_titled".into(),
+                ..Default::default()
+            };
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_query_view(&graph, "No title", query);
+                });
+                id.expect("the view is saved")
+            });
+            let catalog = entry.clone();
+            session.update(cx, |session, _| {
+                session.stored_queries = graph_store::Loadable::Loaded(Arc::new(vec![catalog]));
+            });
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::new_stored(1, session, entry, Some(id), window, cx)
+            });
+            let posts = || {
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|asked| {
+                        asked.starts_with("POST") && asked.ends_with("/queries/people_titled")
+                    })
+                    .count()
+            };
+            editor.update_in(cx, |editor, window, cx| {
+                editor.run_view_when_ready(window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(posts(), 0, "a required parameter is empty");
+
+            let mut filled = Map::new();
+            filled.insert("title".into(), json!("Founder"));
+            editor.update_in(cx, |editor, window, cx| {
+                editor.fill_params(&filled, window, cx);
+                editor.catalog_changed(window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(posts(), 0, "the catalog read again runs nothing");
+
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| editor.catalog_changed(window, cx));
+            cx.run_until_parked();
+            assert_eq!(posts(), 1, "the person's run alone");
         }
 
         /// OpenStoredQuery opens a saved view only when it is one of that query's: an id no
