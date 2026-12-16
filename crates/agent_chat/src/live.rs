@@ -27,6 +27,7 @@ use studio_ui::motion as studio_motion;
 
 use crate::clock::DrivenClock;
 use crate::conversation::{Conversation, EntryKind, Fold};
+use crate::conversation_lock::{ConversationLock, ConversationLocks};
 use crate::history::{Appended, Landing, ReadOne};
 use crate::journal::{self, Head, Record};
 use crate::launch::{LaunchConfig, LocalAgents, ProviderSession};
@@ -105,6 +106,10 @@ pub struct LiveSession {
     /// The running generation was asked to resume the provider's conversation and has not yet
     /// said whether it did.
     resuming: bool,
+    /// The lock on the provider's conversation the generation runs ([`crate::conversation_lock`]),
+    /// so no other Studio runs it too: taken before a resumed conversation's program starts, or
+    /// when a fresh one's program names it, and let go once that generation's tree is reaped.
+    lock: Option<ConversationLock>,
     /// The running generation's launch configuration: what its program was started with,
     /// fixed until it ends. `None` while no program runs.
     launched: Option<LaunchConfig>,
@@ -297,11 +302,22 @@ pub(crate) fn end_all(
     sessions: &[Entity<LiveSession>],
     cx: &mut App,
 ) -> impl std::future::Future<Output = ()> + use<> {
-    // The sessions' own ends close their workers too.
-    for live in sessions {
-        live.update(cx, |live, _| drop(live.session.take()));
+    // The sessions' own ends close their workers too. Their conversations' locks are let go
+    // once every tree is reaped.
+    let locks: Vec<ConversationLock> = sessions
+        .iter()
+        .filter_map(|live| {
+            live.update(cx, |live, _| {
+                drop(live.session.take());
+                live.lock.take()
+            })
+        })
+        .collect();
+    let reaped = agent_provider::shutdown_all(QUIT_GRACE);
+    async move {
+        reaped.await;
+        drop(locks);
     }
-    agent_provider::shutdown_all(QUIT_GRACE)
 }
 
 /// What Studio's write thread says back, waited for without holding a thread. Under test it is
@@ -346,6 +362,20 @@ impl LiveSession {
             })
             .detach();
         }
+        // Its program's tree ends as its session drops; its conversation's lock is let go once
+        // the tree is reaped, not before.
+        cx.on_release(|this: &mut Self, cx| {
+            let lock = this.lock.take();
+            if let Some(session) = this.session.take() {
+                let reaped = session.end();
+                cx.background_spawn(async move {
+                    reaped.await;
+                    drop(lock);
+                })
+                .detach();
+            }
+        })
+        .detach();
         let draft = cx.new(|cx| {
             let buffer = cx.new(|cx| language::Buffer::local("", cx));
             MultiBuffer::singleton(buffer, cx)
@@ -361,6 +391,7 @@ impl LiveSession {
             provider_session: None,
             folder: None,
             resuming: false,
+            lock: None,
             launched: None,
             generation: None,
             ending: None,
@@ -758,6 +789,17 @@ impl LiveSession {
             self.end_generation(CHANGED.to_owned(), cx);
             return self.ensure_session(cx);
         }
+        // A conversation another Studio runs is not resumed here: the message is not sent, and
+        // the conversation is kept to resume once it is free.
+        if let Some(id) = &next.resume
+            && let Err(why) = self.hold(next.provider, id, cx)
+        {
+            let now = studio_motion::now(cx);
+            self.conversation
+                .apply(AgentEvent::Notice(format!("Not sent: {why}")), now);
+            self.after_change(cx);
+            return false;
+        }
         let config = SessionConfig {
             model: next.provider.info().models[next.model]
                 .arg
@@ -814,12 +856,31 @@ impl LiveSession {
                 true
             }
             Err(error) => {
+                // Nothing runs the conversation.
+                self.lock = None;
                 let now = studio_motion::now(cx);
                 self.conversation.apply(AgentEvent::Notice(error.0), now);
                 self.after_change(cx);
                 false
             }
         }
+    }
+
+    /// Holds the lock on `provider`'s conversation `id` for the running generation, unless it
+    /// already does: `Err` says why this Studio may not run it ([`ConversationLocks::hold`]).
+    fn hold(&mut self, provider: ProviderId, id: &str, cx: &App) -> Result<(), String> {
+        if self
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.holds(provider, id))
+        {
+            return Ok(());
+        }
+        let locks = cx.try_global::<ConversationLocks>().ok_or_else(|| {
+            "Studio could not check that no other Studio has this conversation open.".to_owned()
+        })?;
+        self.lock = Some(locks.hold(provider, id)?);
+        Ok(())
     }
 
     fn on_events(&mut self, events: Vec<AgentEvent>, cx: &mut Context<Self>) {
@@ -834,6 +895,13 @@ impl LiveSession {
                     .launched
                     .as_ref()
                     .and_then(|launched| ProviderSession::of(id.clone(), launched));
+                // The conversation it runs is held from the moment it is named; one another
+                // Studio runs ends this generation, said.
+                if let Some(kept) = self.provider_session.clone()
+                    && let Err(why) = self.hold(kept.provider, &kept.id, cx)
+                {
+                    self.end_generation(why, cx);
+                }
                 if std::mem::take(&mut self.resuming) && !resumed {
                     self.conversation
                         .apply(AgentEvent::Notice(FRESH.to_owned()), now);
@@ -1456,6 +1524,7 @@ impl LiveSession {
         debug_assert_eq!(self.accepted, 0, "a program replaced under accepted work");
         self.accepted = 0;
         self.session = None;
+        self.lock = None;
         self.launched = None;
         self.generation = None;
         self.ending = None;

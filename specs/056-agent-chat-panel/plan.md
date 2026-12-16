@@ -769,6 +769,31 @@ tested and failed at their edges. Each change below closes the class it names:
 
 ### From the evaluation of Diri (2026-12-16)
 
+- **One live program per provider conversation, across every Studio.** Two programs resuming
+  one Claude Code session or Codex thread append to one transcript and corrupt it; Studio's
+  registry of running sessions kept that from happening only inside one Studio. A generation now
+  holds an OS advisory lock (std's `File::try_lock`: `flock` on Unix, `LockFileEx` on Windows) on
+  `<data dir>/agent-locks/<provider>-<id>.lock` (`conversation_lock::lock_path`, the one place
+  the path is decided; the id escaped so any id is one plain file name and two ids never share
+  one, even where names ignore case). It is taken before a resumed conversation's program starts,
+  and as soon as a fresh one's program names its conversation (`AgentEvent::Conversation`); it
+  moves with the conversation the program names, and is let go once the generation's tree is
+  reaped (or Studio dies, when the OS lets go of it). A resume that finds it held does not start
+  the program: the message is not sent, the conversation says "This conversation is open in
+  another Studio. Close it there, or start a new session.", and the conversation is kept, to
+  resume once it is free (the refused-resume rule; never a silent fresh context). A fresh
+  conversation found held ends its generation, said. A lock that cannot be looked at refuses the
+  same way, saying why: Studio never runs a conversation it does not hold. Lock files are never
+  removed, since a file removed while another Studio opens it would let both hold "the same"
+  lock. Specific form: a check that another Studio's session file names the id. General form:
+  the OS lock, which also ends with its holder. Against: one file open on the main thread when a
+  generation starts or names its conversation; and a program Studio starts at the moment a lock
+  is let go holds a copy of its file from its fork until it execs (the file is close-on-exec), so
+  for that moment the lock is still held and a resume is refused, said, as any held one is. **What it cannot cover:** a program started
+  outside Studio takes no lock. `claude --resume <id>` or `codex resume <id>` in a terminal can
+  still run a conversation a Studio runs, and the two then corrupt its transcript as before;
+  Studio cannot see it, and nothing in this design stops it. That is a remaining risk, not a
+  fixed one.
 - **Windows creates the program inside its job.** Specific form: keep std's `Command`, created
   suspended, put in its job and resumed, checking the one thread. General form: Studio's own
   `CreateProcessW` (`agent_provider::create_process`) with a process-thread attribute list. The
@@ -951,14 +976,18 @@ blocking that is now shipped as a known gap, each still open:
 - Windows: a native run of the owner-only history file. (Creating the program inside its job,
   and passing it only its three handles, is done: From the evaluation of Diri, above.)
 - Windows recording is refused rather than private.
+- A provider conversation a Studio runs can still be resumed from a terminal (`claude --resume`,
+  `codex resume`), which takes no lock, and the two corrupt its transcript (From the evaluation
+  of Diri).
 - The per-change snapshot on the main thread (Deferred), and performance near the history limit
   measured on a release build, not only the debug build `docs/drawing.md` reports.
 - Keyboard and focus with two views of one session, beyond the unit tests.
 - From the evaluation of Diri (2026-12-16): a crash mid-turn (not a quit) restores the turn with
-  its tools stopped and no notice, and loses what was accepted after the last save; one provider
-  conversation may be resumed by two processes (a second Studio, or the same id in a terminal),
-  which corrupts its transcript. (That a Windows child inherited every inheritable handle is
-  fixed: From the evaluation of Diri, above.)
+  its tools stopped and no notice, and loses what was accepted after the last save; and one
+  provider conversation may be resumed by a terminal (`claude --resume`, `codex resume`) while
+  a Studio runs it, which corrupts its transcript. (Two Studios resuming one conversation, and a
+  Windows child inheriting every inheritable handle, are fixed: From the evaluation of Diri,
+  above.)
 
 ## Validation log
 
