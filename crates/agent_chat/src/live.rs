@@ -93,8 +93,11 @@ pub struct LiveSession {
     /// How many views show it.
     views: usize,
     _events: Option<Task<()>>,
-    /// Moves the demo's clock with GPUI's while a demo plays.
+    /// Moves the demo's clock with GPUI's while a pause of the demo waits on it.
     _clock: Option<Task<()>>,
+    /// The demo's clock, for the test that holds an idle demo to costing nothing.
+    #[cfg(test)]
+    pub(crate) clock: Option<Arc<DrivenClock>>,
     ticker: Option<Task<()>>,
     /// Messages the session accepted whose end the conversation has not applied yet: from the
     /// moment [`Session::say`] takes one until its `TurnEnded` is drawn. What keeps the session,
@@ -306,6 +309,8 @@ impl LiveSession {
             views: 0,
             _events: None,
             _clock: None,
+            #[cfg(test)]
+            clock: None,
             ticker: None,
             accepted: 0,
             outbox: VecDeque::new(),
@@ -461,13 +466,28 @@ impl LiveSession {
         }
         let clock = DrivenClock::new(studio_motion::now(cx));
         let driven = clock.clone();
+        // Moved only while a pause of the demo waits on it: a demo that waits on the person, or
+        // has played out, wakes the main thread no more (fourth review of #235, finding 8).
+        // Dropped with the session, which ends the loop.
         self._clock = Some(cx.spawn(async move |_, cx| {
             loop {
+                if !driven.waited_on() {
+                    if landed(Landing::Later(driven.pause_begun()), cx)
+                        .await
+                        .is_none()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 cx.background_executor().timer(time::STREAM_TICK / 2).await;
-                // Dropped with the session, which ends the loop.
                 driven.set(cx.update(|cx| studio_motion::now(cx)));
             }
         }));
+        #[cfg(test)]
+        {
+            self.clock = Some(clock.clone());
+        }
         let clock: Arc<dyn agent_provider::Clock> = clock;
         Box::new(DemoProvider { clock })
     }
