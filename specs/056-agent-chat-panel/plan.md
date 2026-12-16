@@ -522,6 +522,31 @@ no setup. What that changes, and what it does not:
   the way the system does (`PATHEXT`), which can differ when a folder outside the PATH comes first
   in the system's search.
 
+### Delivery, and what Claude Code asks (2026-12-16)
+
+- **A message is dispatched when the agent says it read it, never on writing it.** Claude Code
+  starts with `--replay-user-messages` and echoes each message it reads (`isReplay`), after its
+  `init` and `status` lines; a command it answers itself (`/cost`) is never echoed, and its
+  answer (`local_command_run`, `local_command`) says it read it (`claude.rs` `READ`). Codex says
+  it by answering `turn/start`. A turn moves `accepted → sent → dispatched → started → ended`;
+  only a message the agent read may start or end a turn, so a `result` before the echo is no
+  turn of Studio's. When the program ends, a message written and never read ends "Not
+  delivered, and not sent again", one still waiting "Not sent"; neither is ever written again.
+  A turn Claude Code stops when asked ends `error_during_execution` marked `is_error`, and is
+  interrupted, not failed.
+- **A question that takes several options is a card of its own shape**, not refused:
+  `AnswerShape::several`, answered with `Answer::Options` (every option picked, and words where
+  it takes them), and `Question::chosen` is the one rule for what any answer chose, for the
+  protocols and the panel alike. The card picks and unpicks by pointer or key (1–9) and answers
+  with Answer or Enter (`studio_agent_chat::AnswerQuestion`); nothing goes while none is picked.
+  Claude Code gets the picks comma-separated under the question's prompt (`"apple, cherry"`),
+  as its own dialog writes them.
+- **A plan is an approval** (`Operation::Plan`): `ExitPlanMode` goes through the same card,
+  interaction identity, decision and assembler rules as any request. The card draws the plan as
+  markdown; Approve plan allows it with the plan as asked, and Claude Code leaves plan mode and
+  carries it out (still asking for each tool); Keep planning denies it with words its model
+  reads, from a table of what the model reads when declined, by tool (`DECLINED_BY_TOOL`).
+
 ### Running an agent safely (first review)
 
 The review found that the prototype ran a real program with Studio's credentials, under rules
@@ -718,6 +743,27 @@ tested and failed at their edges. Each change below closes the class it names:
   a job object, entered while suspended. A platform without its contract refuses local agents.
   Disputed from the review: pidfds would add nothing over the unreaped-child check, since every
   process the reaper signals is its own child.
+- **Delivery is what the agent says, not what Studio wrote.** Specific form: Claude Code's echo
+  marks its turn dispatched. General form: `Delta::InputDispatched` is the agent's own word that
+  it read a message, each protocol saying where it comes from (Claude Code's echo or its answer
+  to a command it runs itself, Codex's `turn/start` answer), and the assembler attributes a
+  turn's start and end only to a message read. For: both providers have the signal today, and
+  a write the agent never read can be said plainly instead of shown as its failure. Against: a
+  state more (`sent`), and the strict fixtures captured without the flag were adapted (Validation
+  log). What it trades away: a turn begins one line later than the write.
+- **One answer model for every question.** Specific form: a multi-select branch in the card and
+  in `claude.rs`. General form: a question's shape says what it takes (`words`, `several`), an
+  answer is one of four kinds, and `Question::chosen` turns any answer into what it chose, or
+  refuses it; Claude Code joins it, Codex sends it as its list. For: three callers (both
+  protocols, the panel) read one rule, and Codex's answer was already a list. Against: one more
+  answer kind. What it trades away: a question card with a field for words, which neither shape
+  has in the panel yet.
+- **A plan is an operation.** Specific form: a plan card beside the approval card. General form:
+  `Operation::Plan` through the approval path, its card's document and button words as data of
+  its inspection (`Inspection::document`, `Verbs`), and what the model reads when declined as a
+  table by tool. For: consent, revocation, budgets and identity hold without new code. Against:
+  "Allow" and "Deny" mean approve and keep planning here. What it trades away: editing the plan
+  in the card.
 
 ## Deferred
 
@@ -733,7 +779,13 @@ tested and failed at their edges. Each change below closes the class it names:
 - Codex's model list (`model/list`).
 - A signed-in Codex capture and parity check (Codex is not signed in on the box that ran the
   matrix); Claude Code's are checked in (`claude-real-*.ndjson`).
-- Steering: a message sent while a turn runs waits for the next turn.
+- Steering: a message sent while a turn runs waits for the next turn. Steering stays deferred.
+  When built, take the shape of a per-provider steering column in PROVIDERS: how a running agent
+  accepts a message mid-turn (Claude Code a stream-json user message with priority; Codex
+  `turn/steer`; none until proven for a new provider), with one rule for every sender (an idea
+  from Diri, AGPL: no code taken).
+- A field for the person's own words in a question card (single or several); both shapes carry
+  `words`, and the protocols answer with them, but the card offers options only.
 - A session's tab is not remembered after a restart (no `Item::serialize`). Its tabs park with
   the graph shown when they opened, as every tab does; a tab opened with no graph open goes when
   a graph is shown.
@@ -1003,6 +1055,28 @@ blocking that is now shipped as a known gap, each still open:
   agent not found is not picked and says why (`an_agent_not_found_is_not_picked_and_says_why`).
   Offscreen with stand-in agents and a stand-in login shell: the first run's chip reads Omnigraph
   Studio where it read Local agents off, and the agent menu shows each state.
+- 2026-12-16: delivery, questions that take several, plans (Live execution). Checked against
+  Claude Code 2.1.328 signed in, from a scratch folder and config: with `--replay-user-messages`
+  it writes `init`, `status`, then the message as written with `session_id`, `uuid`,
+  `timestamp` and `isReplay: true`, every turn, before its reply; `/cost` is not echoed (its
+  answer carries `local_command_run` and `local_command`); signed out it echoes, then fails
+  ("Not logged in"); a Stop written right after a message is answered first, then the message
+  is echoed and its turn ends `error_during_execution` with `is_error: true`. A
+  `multiSelect` question answered `{"answers": {"<prompt>": "apple, banana"}}` came back to the
+  model as `"<prompt>"="apple, banana"`, and the tool's schema says multi-select answers are
+  comma-separated. In plan mode `ExitPlanMode` asked with `plan` and `planFilePath`: allowed
+  with its input, the model read "User has approved your plan" and carried it out, asking for
+  its Write; denied with a message, it read that message as the tool's error. The real captures
+  (`claude-real-*.ndjson`) were recorded without the flag: each message's echo was added after
+  the `init` and `status` lines that follow it, with the capture's session id, a uuid, a
+  timestamp on its clock and `isReplay`, and `seq` renumbered (each note says so); the authored
+  `claude-approval.ndjson` and the demo's recordings (`examples/demo_recording.rs`) were written
+  with it. Tests: adapter tests for echo then dispatch, a command answered without an echo, a
+  message never echoed when the program exits, a stop ended as interrupted, a multi-select
+  answer and a plan approved and rejected, each written exactly as Claude Code expects; GPUI
+  tests for the multi-select card's picks (pointer, key, unpick, nothing sent with none) and the
+  plan card's approve and reject, each against a strict replay. Offscreen with a stand-in
+  `claude`: the multi-select card with none and two picked, the plan card.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
