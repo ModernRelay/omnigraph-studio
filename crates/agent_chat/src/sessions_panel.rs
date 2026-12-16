@@ -302,11 +302,17 @@ impl Render for SessionsPanel {
                         })
                     }
                 };
-                // A session open in Studio is not deleted; the entry says so by being off.
-                let in_use = store.is_pinned(&session.id);
                 let menu = {
                     let (chat, workspace) = (self.chat.clone(), self.workspace.clone());
+                    let held = self.store.downgrade();
                     move |window: &mut Window, cx: &mut App| {
+                        // A session open in Studio is not deleted; the entry says so by being
+                        // off. Whether it is open is read as the menu opens, never kept from
+                        // the row's last draw: opening or closing a session draws no row
+                        // (fourth review of #235, finding 11).
+                        let in_use = held
+                            .upgrade()
+                            .is_some_and(|store| store.read(cx).is_pinned(&id));
                         let (chat, workspace, id) = (chat.clone(), workspace.clone(), id.clone());
                         ContextMenu::build(window, cx, move |menu, _, _| {
                             let (chat, panel_workspace, panel_id) =
