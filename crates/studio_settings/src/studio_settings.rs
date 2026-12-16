@@ -473,15 +473,23 @@ impl Default for ModelSettings {
 }
 
 /// What agents outside Studio may do with it (spec 055).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AgentSettings {
     /// Lets a program you run, such as a coding agent in a terminal, open and show things in
     /// Studio's windows and save views, through `omnigraph-studio do`. It cannot write a graph
-    /// or change a setting. Off, it can only ask what Studio offers. A tab an agent opened says
-    /// so until you focus it.
+    /// or change a setting. Off, it can only ask what Studio offers. On, the status bar says so,
+    /// and a tab an agent opened says so until you focus it.
     #[schemars(title = "Allow agents to control Studio")]
     pub control: bool,
+}
+
+/// On: the person's own programs may drive Studio, and the status bar says so while they may
+/// (spec 055, The gate).
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self { control: true }
+    }
 }
 
 /// Omnigraph Cloud's control plane, which Studio offers by default (spec 021).

@@ -540,6 +540,32 @@ mod tests {
         assert_eq!(call("help", json!(null), cx).unwrap()["control"], true);
     }
 
+    /// The gate is open by default (spec 055): with the settings as they come, the door answers;
+    /// turned off, it refuses everything but `help` again.
+    #[gpui::test]
+    fn the_gate_is_open_by_default(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            studio_settings::keep_changes_in_memory(cx);
+            let place = Place::of(dir.path());
+            open(
+                endpoint::listen(&place).unwrap(),
+                place,
+                Limits::default(),
+                cx,
+            );
+        });
+        let (_, cx) = cx.add_window_view(Workspace::new);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| control(cx)), "on as Studio comes");
+        assert!(call("view", json!({}), cx).is_ok());
+        cx.update(|_, cx| set_control(false, cx));
+        assert_eq!(code(call("view", json!({}), cx)), Code::Refused);
+        assert!(call("help", json!(null), cx).is_ok());
+    }
+
     /// `do` checks in the spec's order, each refusal with its code and nothing done: the gate,
     /// that agents may run the action, its arguments against the schema (naming the field), the
     /// window, and that the action is available there.

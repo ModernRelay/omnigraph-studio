@@ -29,7 +29,7 @@
     "key_stored": false
   },
   "agents": {
-    "control": false
+    "control": true
   },
   "graphs": {},
   "panels": {}
