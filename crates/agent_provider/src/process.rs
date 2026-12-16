@@ -965,12 +965,17 @@ pub(crate) mod tests {
         let seen = until(&session, |event| {
             matches!(event, crate::AgentEvent::Exited { .. })
         });
+        // Said on the message waiting, or, when the refusal came before it was taken, on the
+        // session's end.
         assert!(
-            seen.iter().any(|event| matches!(
-                event,
-                crate::AgentEvent::TurnEnded { end: crate::TurnEnd::Failed(why), .. }
-                    if why.contains("now leads to")
-            )),
+            seen.iter().any(|event| match event {
+                crate::AgentEvent::TurnEnded {
+                    end: crate::TurnEnd::Failed(why),
+                    ..
+                }
+                | crate::AgentEvent::Exited { error: Some(why) } => why.contains("now leads to"),
+                _ => false,
+            }),
             "the message is not sent, and says why: {seen:#?}"
         );
         assert!(!ran.exists(), "the program never ran");
