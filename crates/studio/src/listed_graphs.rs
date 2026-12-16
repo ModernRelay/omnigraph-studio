@@ -12,6 +12,7 @@ use graph_store::graph_list::Address;
 use studio_actions::workspace::{
     OpenListedGraph, RemoveListedGraph, ShowLink, ShowListedGraph, UpdateListedGraph,
 };
+use studio_workspace::graph_windows::GraphWindow;
 use studio_workspace::{ToastKind, Workspace};
 
 /// Registers the actions with every new workspace. Each reads every window's workspace, this
@@ -132,15 +133,15 @@ fn show_here(
         branch,
         action,
     } = shown;
-    match crate::graph_windows::graph_window(&connection, &graph, cx) {
-        crate::graph_windows::GraphWindow::Open(window, _) if window != here => {
+    match crate::graph_windows::where_open(&connection, &graph, cx) {
+        GraphWindow::Open(window, _) if window != here => {
             let message = format!(
                 "{graph} is open in {}. Act in that window.",
                 studio_workspace::workspace_snapshot::window_id(window)
             );
             return decline(&workspace, message, cx);
         }
-        crate::graph_windows::GraphWindow::Opening => {
+        GraphWindow::Opening => {
             let message = format!("{graph} is opening in another window. Act in that window.");
             return decline(&workspace, message, cx);
         }
@@ -208,15 +209,16 @@ fn open_listed(
     );
 }
 
-/// Why the graph at `address` cannot leave its address now: a window has it open, whose tabs
-/// would be written again (spec 053, Correction 16).
+/// Why the graph at `address` cannot leave its address now: a window has it open, or is
+/// opening with it, whose tabs would be written again under it (spec 053, Correction 16).
 fn open_in_a_window(address: &Address, cx: &App) -> Option<String> {
-    command_palette::open_in_a_window(address, cx)
+    studio_workspace::graph_windows::window_saving(address, cx)
+        .is_held()
         .then(|| format!("Close {} in its window first.", address.graph))
 }
 
 /// Takes the graph at `key` out of the list and deletes what Studio keeps of it here. A graph a
-/// window has open is closed first by the person.
+/// window has open, or is opening with, is closed first by the person.
 fn remove_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
     let Some(address) = listed(key, cx) else {
         return;
@@ -233,7 +235,8 @@ fn remove_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
 }
 
 /// Gives the graph at `key` the address its operator-file target has now; what Studio keeps of
-/// it moves with it. A graph a window has open is closed first by the person.
+/// it moves with it. A graph a window has open, or is opening with, is closed first by the
+/// person.
 fn update_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
     let Some(address) = listed(key, cx) else {
         return;
