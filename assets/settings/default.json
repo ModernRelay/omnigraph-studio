@@ -28,8 +28,8 @@
     "careful": "anthropic/claude-sonnet-5.5",
     "key_stored": false
   },
-  "agents": {
-    "control": true
+  "control": {
+    "enabled": true
   },
   "graphs": {},
   "panels": {}

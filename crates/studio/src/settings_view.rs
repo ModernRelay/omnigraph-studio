@@ -80,9 +80,9 @@ const NODE_NAMES: &str = "Node names";
 /// settings pages).
 pub(crate) const CLOUD: &str = "Omnigraph Cloud";
 
-/// The section of `agents.control` (spec 055), which the status bar's "Agents can control
+/// The section of `control.enabled` (spec 055), which the status bar's "Other programs can control
 /// Studio" opens.
-pub(crate) const AGENTS: &str = "Agents";
+pub(crate) const CONTROL: &str = "Control";
 
 /// A text setting's field. It writes when the person presses Enter or leaves it, not on every
 /// key, and when the tab closes or Studio quits with typing in it; it shows the setting's value
@@ -1280,10 +1280,10 @@ mod tests {
             .expect("the control plane's address is a text setting")
     }
 
-    /// The status bar's "Agents can control Studio" opens the Agents section, whose one setting
-    /// is for all graphs, even from a graph's scope, which does not list it.
+    /// The status bar's "Other programs can control Studio" opens the Control section, whose one
+    /// setting is for all graphs, even from a graph's scope, which does not list it.
     #[gpui::test]
-    fn the_agents_section_opens_from_a_graphs_scope(cx: &mut TestAppContext) {
+    fn the_control_section_opens_from_a_graphs_scope(cx: &mut TestAppContext) {
         cx.update(|cx| {
             studio_theme::init_test(cx);
             editor::init(cx);
@@ -1294,12 +1294,12 @@ mod tests {
         });
         view.update_in(cx, |view, window, cx| {
             view.set_scope(Scope::Graph("k".into()), window, cx);
-            view.show_section(AGENTS, window, cx);
+            view.show_section(CONTROL, window, cx);
         });
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert_eq!(view.scope, Scope::All);
-            assert_eq!(view.section, Some(AGENTS));
+            assert_eq!(view.section, Some(CONTROL));
         });
     }
 

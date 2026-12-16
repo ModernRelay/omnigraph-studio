@@ -1,13 +1,13 @@
-//! The door's transport (spec 055, The door): a thread accepts connections, at most
-//! [`Limits::connections`] at once, and each connection has a thread that reads its calls one
+//! The control socket's transport (spec 055, The control socket): a thread accepts connections, at
+//! most [`Limits::connections`] at once, and each connection has a thread that reads its calls one
 //! line at a time and writes their answers. A call is passed to Studio's main thread as a
 //! [`Pending`] and waits for its answer at most [`Limits::call_timeout`]. Nothing here runs on
-//! Studio's main thread, and Studio never waits on a connection: a caller that stops reading
-//! holds up only its own thread.
+//! Studio's main thread, and Studio never waits on a connection: a caller that stops reading holds
+//! up only its own thread.
 //!
 //! `help` is answered here, from what the [`Watch`] holds, so it answers even while Studio's main
-//! thread is busy. An `events` connection writes the revision each time it changes, from the
-//! same [`Watch`], until the caller leaves or the person stops letting agents control Studio.
+//! thread is busy. An `events` connection writes the revision each time it changes, from the same
+//! [`Watch`], until the caller leaves or the person stops letting other programs control Studio.
 
 use std::io::{BufRead as _, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 
 use crate::endpoint::{Connection, Listener};
 use crate::protocol::{
-    Answer, CALL_TIMEOUT, Call, Code, DoorError, MAX_CALL_BYTES, MAX_CONNECTIONS, MAX_ID_BYTES,
+    Answer, CALL_TIMEOUT, Call, CallError, Code, MAX_CALL_BYTES, MAX_CONNECTIONS, MAX_ID_BYTES,
     answer_line,
 };
 
-/// What the door holds to.
+/// What the control socket holds to.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub connections: usize,
@@ -71,8 +71,8 @@ impl Pending {
     }
 }
 
-/// What the door knows without asking Studio's main thread: whether the person lets agents
-/// control Studio, and the workspace snapshot's revision while anyone listens to `events`.
+/// What the control socket knows without asking Studio's main thread: whether the person lets other
+/// programs control Studio, and the workspace snapshot's revision while anyone listens to `events`.
 #[derive(Default)]
 pub struct Watch {
     state: Mutex<Watched>,
@@ -81,8 +81,8 @@ pub struct Watch {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Watched {
-    control: bool,
-    /// Rises each time the person stops letting agents control Studio: a stream that began
+    enabled: bool,
+    /// Rises each time the person stops letting other programs control Studio: a stream that began
     /// before ends, even when the gate opened again before it woke.
     closed: u64,
     revision: u64,
@@ -91,10 +91,10 @@ struct Watched {
 }
 
 impl Watch {
-    pub fn new(control: bool) -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self {
             state: Mutex::new(Watched {
-                control,
+                enabled,
                 ..Watched::default()
             }),
             changed: Condvar::new(),
@@ -113,12 +113,12 @@ impl Watch {
         }
     }
 
-    pub fn set_control(&self, control: bool) {
+    pub fn set_enabled(&self, enabled: bool) {
         self.update(|state| {
-            if state.control && !control {
+            if state.enabled && !enabled {
                 state.closed += 1;
             }
-            state.control = control;
+            state.enabled = enabled;
         });
     }
 
@@ -126,8 +126,8 @@ impl Watch {
         self.update(|state| state.revision = state.revision.max(revision));
     }
 
-    pub fn control(&self) -> bool {
-        self.read().control
+    pub fn enabled(&self) -> bool {
+        self.read().enabled
     }
 
     #[cfg(test)]
@@ -142,10 +142,9 @@ impl Watch {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Waits until the revision passes `last`, agents may no longer control Studio, or `gone`
-    /// is set; says which.
-    /// Waits at most `within` until the revision passes `last`, the gate closes after
-    /// `closed`, or `gone` is set; gives the state then.
+    /// Waits until the revision passes `last`, other programs may no longer control Studio, or
+    /// `gone` is set; says which. Waits at most `within` until the revision passes `last`, the gate
+    /// closes after `closed`, or `gone` is set; gives the state then.
     fn wait(&self, last: u64, closed: u64, gone: &AtomicBool, within: Duration) -> Watched {
         let state = self
             .state
@@ -154,7 +153,7 @@ impl Watch {
         let (state, _) = self
             .changed
             .wait_timeout_while(state, within, |state| {
-                state.control
+                state.enabled
                     && state.closed == closed
                     && state.revision <= last
                     && !gone.load(Ordering::SeqCst)
@@ -169,7 +168,7 @@ struct Shared {
     limits: Limits,
     calls: smol::channel::Sender<Pending>,
     watch: Arc<Watch>,
-    /// `help`'s answer, given whether agents may control Studio.
+    /// `help`'s answer, given whether other programs may control Studio.
     help: fn(bool) -> Value,
     open: AtomicUsize,
 }
@@ -191,13 +190,13 @@ pub fn serve(
         open: AtomicUsize::new(0),
     });
     std::thread::Builder::new()
-        .name("studio-door".into())
+        .name("studio-control".into())
         .spawn(move || {
             loop {
                 let connection = match listener.accept() {
                     Ok(connection) => connection,
                     Err(error) => {
-                        log::warn!("the door could not accept a connection: {error}");
+                        log::warn!("the control socket could not accept a connection: {error}");
                         // A listener that keeps failing must not spin.
                         std::thread::sleep(Duration::from_millis(100));
                         continue;
@@ -208,10 +207,10 @@ pub fn serve(
                 }
                 let Some(slot) = Slot::take(&shared) else {
                     let mut writer = connection.writer;
-                    let busy = DoorError::new(
+                    let busy = CallError::new(
                         Code::Busy,
                         format!(
-                            "Studio holds {} connections from agents already; try again when one closes.",
+                            "Studio holds {} connections from other programs already; try again when one closes.",
                             shared.limits.connections
                         ),
                     );
@@ -220,21 +219,21 @@ pub fn serve(
                 };
                 let shared = shared.clone();
                 let spawned = std::thread::Builder::new()
-                    .name("studio-door-connection".into())
+                    .name("studio-control-connection".into())
                     .spawn(move || {
                         let _slot = slot;
                         converse(connection, &shared);
                     });
                 if let Err(error) = spawned {
-                    log::warn!("the door could not start a connection's thread: {error}");
+                    log::warn!("the control socket could not start a connection's thread: {error}");
                 }
             }
         })
         .map(drop)
-        .unwrap_or_else(|error| log::warn!("the door could not start: {error}"));
+        .unwrap_or_else(|error| log::warn!("the control socket could not start: {error}"));
 }
 
-/// One of the door's connections, given back when its thread ends.
+/// One of the control socket's connections, given back when its thread ends.
 struct Slot(Arc<Shared>);
 
 impl Slot {
@@ -283,7 +282,7 @@ fn converse(connection: Connection, shared: &Shared) {
         let call: Call = match serde_json::from_str(text) {
             Ok(call) => call,
             Err(error) => {
-                let error = DoorError::new(
+                let error = CallError::new(
                     Code::BadRequest,
                     format!("A call is one line of JSON with a method: {error}."),
                 );
@@ -294,7 +293,7 @@ fn converse(connection: Connection, shared: &Shared) {
             }
         };
         if serde_json::to_string(&call.id).map_or(0, |id| id.len()) > MAX_ID_BYTES {
-            let error = DoorError::new(
+            let error = CallError::new(
                 Code::BadRequest,
                 format!("A call's id takes at most {MAX_ID_BYTES} bytes."),
             );
@@ -306,7 +305,7 @@ fn converse(connection: Connection, shared: &Shared) {
         let id = call.id.clone();
         match call.method.as_str() {
             "help" => {
-                let help = (shared.help)(shared.watch.control());
+                let help = (shared.help)(shared.watch.enabled());
                 if write_line(&mut writer, &id, &Ok(help)).is_err() {
                     return;
                 }
@@ -354,7 +353,7 @@ enum Frame {
     Closed,
     /// The call is too long, or did not arrive whole in time: said, then the connection closes,
     /// since the rest of it cannot be told from the next call.
-    Refused(DoorError),
+    Refused(CallError),
 }
 
 /// Reads one call: waits for it to start as long as the caller likes (an idle connection is
@@ -374,7 +373,7 @@ fn read_call(
     }
     let deadline = Instant::now() + within;
     let late = || {
-        Frame::Refused(DoorError::new(
+        Frame::Refused(CallError::new(
             Code::Timeout,
             format!(
                 "A call arrives whole within {} s of its first byte.",
@@ -408,7 +407,7 @@ fn read_call(
         line.extend_from_slice(&available[..taken]);
         reader.consume(taken);
         if line.len() > MAX_CALL_BYTES + usize::from(ended) {
-            return Frame::Refused(DoorError::new(
+            return Frame::Refused(CallError::new(
                 Code::TooLarge,
                 format!("A call takes at most {MAX_CALL_BYTES} bytes."),
             ));
@@ -437,7 +436,7 @@ fn ask(call: Call, shared: &Shared) -> Answer {
             None
         },
     ));
-    let timeout = DoorError::new(
+    let timeout = CallError::new(
         Code::Timeout,
         format!(
             "Studio did not answer in {} s. Read `view` and compare its revision before calling again: the call may have run.",
@@ -446,7 +445,7 @@ fn ask(call: Call, shared: &Shared) -> Answer {
     );
     match queued {
         Some(true) => {}
-        Some(false) => return Err(DoorError::new(Code::Failed, "Studio is closing.")),
+        Some(false) => return Err(CallError::new(Code::Failed, "Studio is closing.")),
         None => return Err(timeout),
     }
     match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -455,13 +454,13 @@ fn ask(call: Call, shared: &Shared) -> Answer {
         // Dropped without an answer: it expired before Studio took it up.
         Err(RecvTimeoutError::Disconnected) if Instant::now() >= deadline => Err(timeout),
         Err(RecvTimeoutError::Disconnected) => {
-            Err(DoorError::new(Code::Failed, "Studio dropped the call."))
+            Err(CallError::new(Code::Failed, "Studio dropped the call."))
         }
     }
 }
 
 /// Writes the revision each time it rises, under the `events` call's id, until the caller
-/// leaves or agents may no longer control Studio, which is said once, as `refused`.
+/// leaves or other programs may no longer control Studio, which is said once, as `refused`.
 /// One `events` stream: its call's id, the revision it began at, the gate's closings then,
 /// and how to ask whether its caller is still there.
 struct Stream<'a> {
@@ -492,7 +491,7 @@ fn stream_events(
         let gone = gone.clone();
         let watch = watch.clone();
         std::thread::Builder::new()
-            .name("studio-door-events".into())
+            .name("studio-control-events".into())
             .spawn(move || {
                 let mut buffer = [0; 512];
                 while matches!(reader.read(&mut buffer), Ok(read) if read > 0) {}
@@ -507,8 +506,8 @@ fn stream_events(
         if gone.load(Ordering::SeqCst) || !alive() {
             return;
         }
-        if !state.control || state.closed != closed {
-            write_line(&mut writer, id, &Err(DoorError::refused())).ok();
+        if !state.enabled || state.closed != closed {
+            write_line(&mut writer, id, &Err(CallError::refused())).ok();
             return;
         }
         if state.revision <= last {
@@ -536,14 +535,14 @@ mod tests {
     use crate::endpoint::{self, Place};
     use crate::protocol::{AnswerLine, MAX_ANSWER_BYTES};
 
-    struct Door {
+    struct Socket {
         place: Place,
         watch: Arc<Watch>,
         calls: smol::channel::Receiver<Pending>,
         _dir: tempfile::TempDir,
     }
 
-    fn door(limits: Limits) -> Door {
+    fn socket(limits: Limits) -> Socket {
         let dir = tempfile::tempdir().unwrap();
         let place = Place::of(dir.path());
         let listener = endpoint::listen(&place).unwrap();
@@ -554,9 +553,9 @@ mod tests {
             limits,
             sender,
             watch.clone(),
-            |control| json!({"control": control}),
+            |enabled| json!({"enabled": enabled}),
         );
-        Door {
+        Socket {
             place,
             watch,
             calls,
@@ -565,15 +564,15 @@ mod tests {
     }
 
     /// Studio's main thread, played by a thread that answers each call with what `answer`
-    /// says, for as long as the door is open.
-    fn studio(door: &Door, answer: fn(&Call) -> Option<Answer>) {
-        let calls = door.calls.clone();
+    /// says, for as long as the control socket is open.
+    fn studio(socket: &Socket, answer: fn(&Call) -> Option<Answer>) {
+        let calls = socket.calls.clone();
         std::thread::spawn(move || {
             while let Ok(pending) = calls.recv_blocking() {
                 if let Some(answer) = answer(&pending.call) {
                     pending.answer(answer);
                 } else {
-                    // Never answered: kept until the door is gone.
+                    // Never answered: kept until the control socket is gone.
                     std::mem::forget(pending);
                 }
             }
@@ -586,8 +585,8 @@ mod tests {
         timeouts: Box<dyn Fn(Option<Duration>) -> std::io::Result<()> + Send>,
     }
 
-    fn caller(door: &Door) -> Caller {
-        let connection = endpoint::connect(&door.place).unwrap();
+    fn caller(socket: &Socket) -> Caller {
+        let connection = endpoint::connect(&socket.place).unwrap();
         Caller {
             lines: BufReader::new(connection.reader),
             writer: connection.writer,
@@ -601,7 +600,7 @@ mod tests {
             (self.timeouts)(Some(timeout)).unwrap();
         }
 
-        /// Writes a line; a door that closed at once (`busy`) is heard by the read after.
+        /// Writes a line; a control socket that closed at once (`busy`) is heard by the read after.
         fn send(&mut self, line: &str) {
             let mut text = line.to_owned();
             text.push('\n');
@@ -628,16 +627,16 @@ mod tests {
     /// the connection takes the next one.
     #[test]
     fn calls_are_answered_by_line_under_their_id() {
-        let door = door(Limits::default());
-        studio(&door, |call| Some(Ok(json!({"method": call.method}))));
-        let mut caller = caller(&door);
+        let socket = socket(Limits::default());
+        studio(&socket, |call| Some(Ok(json!({"method": call.method}))));
+        let mut caller = caller(&socket);
 
         let help = caller.call(r#"{"id": 1, "method": "help"}"#);
         assert_eq!(help.id, json!(1));
         assert_eq!(
             help.result,
-            Some(json!({"control": true})),
-            "help is the door's own"
+            Some(json!({"enabled": true})),
+            "help is the control socket's own"
         );
 
         let view = caller.call(r#"{"id": "a", "method": "view", "params": {}}"#);
@@ -662,19 +661,19 @@ mod tests {
     /// by then is never run.
     #[test]
     fn a_call_studio_does_not_answer_times_out() {
-        let door = door(Limits {
+        let socket = socket(Limits {
             call_timeout: Duration::from_millis(200),
             ..Limits::default()
         });
-        let mut caller = caller(&door);
+        let mut caller = caller(&socket);
         let started = Instant::now();
         let late = caller.call(r#"{"id": 1, "method": "view"}"#);
         assert_eq!(code(&late), Some(Code::Timeout));
         assert!(started.elapsed() >= Duration::from_millis(200));
-        let pending = door.calls.try_recv().expect("the call is still queued");
+        let pending = socket.calls.try_recv().expect("the call is still queued");
         assert!(pending.expired(), "Studio sees it expired and drops it");
 
-        studio(&door, |_| None);
+        studio(&socket, |_| None);
         let unanswered = caller.call(r#"{"id": 2, "method": "view"}"#);
         assert_eq!(code(&unanswered), Some(Code::Timeout));
     }
@@ -684,12 +683,12 @@ mod tests {
     /// queued.
     #[test]
     fn the_deadline_holds_while_the_main_thread_is_stalled() {
-        let door = door(Limits {
+        let socket = socket(Limits {
             connections: 2,
             call_timeout: Duration::from_millis(200),
         });
-        // Studio's main thread takes up nothing: `door.calls` is never read.
-        let mut caller = caller(&door);
+        // Studio's main thread takes up nothing: `socket.calls` is never read.
+        let mut caller = caller(&socket);
         caller.set_read_timeout(Duration::from_secs(3));
         for n in 0..4 {
             let started = Instant::now();
@@ -709,19 +708,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_call_arrives_whole_within_its_deadline() {
-        let door = door(Limits {
+        let socket = socket(Limits {
             call_timeout: Duration::from_millis(200),
             ..Limits::default()
         });
-        studio(&door, |_| Some(Ok(json!({}))));
-        let mut idle = caller(&door);
+        studio(&socket, |_| Some(Ok(json!({}))));
+        let mut idle = caller(&socket);
         std::thread::sleep(Duration::from_millis(400));
         assert!(
             idle.call(r#"{"id": 1, "method": "view"}"#).result.is_some(),
             "an idle caller is kept"
         );
 
-        let mut slow = caller(&door);
+        let mut slow = caller(&socket);
         slow.set_read_timeout(Duration::from_secs(3));
         slow.writer.write_all(br#"{"id": 2, "meth"#).unwrap();
         let started = Instant::now();
@@ -731,20 +730,20 @@ mod tests {
         assert!(slow.read().is_none(), "then closed");
     }
 
-    /// The door holds a fixed number of connections; one more is told `busy`, and a slot comes
-    /// back when a caller leaves.
+    /// The control socket holds a fixed number of connections; one more is told `busy`, and a slot
+    /// comes back when a caller leaves.
     #[test]
-    fn the_door_holds_a_fixed_number_of_connections() {
-        let door = door(Limits {
+    fn the_control_socket_holds_a_fixed_number_of_connections() {
+        let socket = socket(Limits {
             connections: 2,
             ..Limits::default()
         });
-        studio(&door, |_| Some(Ok(json!({}))));
-        let mut first = caller(&door);
-        let mut second = caller(&door);
+        studio(&socket, |_| Some(Ok(json!({}))));
+        let mut first = caller(&socket);
+        let mut second = caller(&socket);
         first.call(r#"{"id": 1, "method": "view"}"#);
         second.call(r#"{"id": 1, "method": "view"}"#);
-        let mut third = caller(&door);
+        let mut third = caller(&socket);
         let busy = third.read().expect("told why");
         assert_eq!(code(&busy), Some(Code::Busy));
         assert!(third.read().is_none(), "then closed");
@@ -752,7 +751,7 @@ mod tests {
         drop(first);
         let mut fourth = None;
         for _ in 0..100 {
-            let mut next = caller(&door);
+            let mut next = caller(&socket);
             let answer = next.call(r#"{"id": 1, "method": "help"}"#);
             if code(&answer) != Some(Code::Busy) {
                 fourth = Some(answer);
@@ -767,12 +766,12 @@ mod tests {
     /// also closes the connection.
     #[test]
     fn answers_and_calls_are_capped() {
-        let door = door(Limits::default());
-        studio(&door, |call| {
+        let socket = socket(Limits::default());
+        studio(&socket, |call| {
             let bytes = call.params["bytes"].as_u64().unwrap_or(0) as usize;
             Some(Ok(json!("x".repeat(bytes))))
         });
-        let mut caller = caller(&door);
+        let mut caller = caller(&socket);
         let fits = caller.call(&format!(
             r#"{{"id": 1, "method": "view", "params": {{"bytes": {}}}}}"#,
             MAX_ANSWER_BYTES - 64
@@ -794,26 +793,26 @@ mod tests {
     }
 
     /// `events` answers with the revision now, then a line each time it rises, and ends with
-    /// `refused` when the person stops letting agents control Studio.
+    /// `refused` when the person stops letting other programs control Studio.
     #[test]
     fn events_stream_each_revision_until_the_gate_closes() {
-        let door = door(Limits::default());
-        studio(&door, |call| match call.method.as_str() {
+        let socket = socket(Limits::default());
+        studio(&socket, |call| match call.method.as_str() {
             "events" => Some(Ok(json!({"revision": 5}))),
             _ => None,
         });
-        let mut caller = caller(&door);
+        let mut caller = caller(&socket);
         let first = caller.call(r#"{"id": 9, "method": "events"}"#);
         assert_eq!(first.result, Some(json!({"revision": 5})));
-        door.watch.set_revision(6);
+        socket.watch.set_revision(6);
         let next = caller.read().unwrap();
         assert_eq!(
             (next.id, next.result),
             (json!(9), Some(json!({"revision": 6})))
         );
-        door.watch.set_revision(8);
+        socket.watch.set_revision(8);
         assert_eq!(caller.read().unwrap().result, Some(json!({"revision": 8})));
-        door.watch.set_control(false);
+        socket.watch.set_enabled(false);
         assert_eq!(code(&caller.read().unwrap()), Some(Code::Refused));
         assert!(caller.read().is_none());
     }
@@ -822,19 +821,19 @@ mod tests {
     /// again before the stream wakes: that stream's consent is spent.
     #[test]
     fn closing_the_gate_ends_every_stream_begun_before() {
-        let door = door(Limits::default());
-        studio(&door, |call| match call.method.as_str() {
+        let socket = socket(Limits::default());
+        studio(&socket, |call| match call.method.as_str() {
             "events" => Some(Ok(json!({"revision": 1}))),
             _ => None,
         });
-        let mut caller = caller(&door);
+        let mut caller = caller(&socket);
         caller.set_read_timeout(Duration::from_secs(3));
         assert_eq!(
             caller.call(r#"{"id": 1, "method": "events"}"#).result,
             Some(json!({"revision": 1}))
         );
-        door.watch.set_control(false);
-        door.watch.set_control(true);
+        socket.watch.set_enabled(false);
+        socket.watch.set_enabled(true);
         let ended = caller.read().expect("the stream says it ended");
         assert_eq!(code(&ended), Some(Code::Refused));
         assert!(caller.read().is_none(), "and closes");
@@ -844,17 +843,17 @@ mod tests {
     /// a revision.
     #[test]
     fn leaving_an_events_stream_frees_its_connection() {
-        let door = door(Limits {
+        let socket = socket(Limits {
             connections: 1,
             ..Limits::default()
         });
-        studio(&door, |_| Some(Ok(json!({"revision": 1}))));
-        let mut caller = caller(&door);
+        studio(&socket, |_| Some(Ok(json!({"revision": 1}))));
+        let mut caller = caller(&socket);
         caller.call(r#"{"id": 1, "method": "events"}"#);
         drop(caller);
         let mut freed = false;
         for _ in 0..300 {
-            let mut next = super::tests::caller(&door);
+            let mut next = super::tests::caller(&socket);
             if code(&next.call(r#"{"id": 1, "method": "help"}"#)) != Some(Code::Busy) {
                 freed = true;
                 break;

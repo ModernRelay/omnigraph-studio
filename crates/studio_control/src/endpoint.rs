@@ -1,13 +1,13 @@
-//! Where the door listens (spec 055, The door): on macOS and Linux a Unix socket,
-//! `<data dir>/door/studio.sock`, in a folder only its owner may enter; on Windows a named pipe
-//! whose name comes from the data directory and that only its owner may open. Both follow
-//! Studio's data directory (`OMNIGRAPH_STUDIO_DATA`, else the installed or the development one),
-//! so a development build never answers for the installed app, and the client finds the Studio
-//! that keeps its data where it does.
+//! Where the control socket listens (spec 055, The control socket): on macOS and Linux a Unix
+//! socket, `<data dir>/control/studio.sock`, in a folder only its owner may enter; on Windows a
+//! named pipe whose name comes from the data directory and that only its owner may open. Both
+//! follow Studio's data directory (`OMNIGRAPH_STUDIO_DATA`, else the installed or the development
+//! one), so a development build never answers for the installed app, and the client finds the
+//! Studio that keeps its data where it does.
 //!
-//! On Unix one Studio owns the door at a time: it holds a lock on `door/lock` for as long as it
-//! listens, so two Studios started at once cannot both put a socket in place. Under that lock
-//! it removes only a socket of its own user's that no one answers on, and leaves anything else
+//! On Unix one Studio owns the control socket at a time: it holds a lock on `control/lock` for as
+//! long as it listens, so two Studios started at once cannot both put a socket in place. Under that
+//! lock it removes only a socket of its own user's that no one answers on, and leaves anything else
 //! it finds at the socket's path. Both ends check that the other runs as the same user.
 
 use std::io::{self, Read, Write};
@@ -22,16 +22,16 @@ pub struct Connection {
     /// socket's may; a synchronous named pipe's wait for each other, so there a caller who
     /// leaves an `events` stream is heard at the next write.
     pub duplex: bool,
-    /// Sets how long a read may wait (`None`: as long as it takes). The door waits for a call to
-    /// start for as long as the caller likes, and for the rest of it only until its deadline.
-    /// A synchronous named pipe has no such limit, so on Windows this does nothing.
+    /// Sets how long a read may wait (`None`: as long as it takes). The control socket waits for a
+    /// call to start for as long as the caller likes, and for the rest of it only until its
+    /// deadline. A synchronous named pipe has no such limit, so on Windows this does nothing.
     pub read_timeout: Box<dyn Fn(Option<std::time::Duration>) -> io::Result<()> + Send>,
     /// Whether the other end is still there, asked without reading: where the connection is
     /// not `duplex`, an `events` stream asks it now and then, since it cannot wait to read.
     pub alive: Box<dyn Fn() -> bool + Send>,
 }
 
-/// Where the door of the Studio with the data directory `data_dir` listens.
+/// Where the control socket of the Studio with the data directory `data_dir` listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     /// The socket's path; on Windows, the data directory the pipe is named from.
@@ -49,13 +49,13 @@ impl Place {
             }
         } else {
             Self {
-                path: data_dir.join("door").join("studio.sock"),
+                path: data_dir.join("control").join("studio.sock"),
                 pipe: None,
             }
         }
     }
 
-    /// What the client says when it cannot reach the door.
+    /// What the client says when it cannot reach the control socket.
     pub fn describe(&self) -> String {
         match &self.pipe {
             Some(pipe) => format!(r"\\.\pipe\{pipe}"),
@@ -64,22 +64,22 @@ impl Place {
     }
 }
 
-/// `omnigraph-studio-<16 hex digits>`, from the data directory's path, which is the person's
-/// own (`%APPDATA%`), so the name is the person's and the data directory's.
+/// `omnigraph-studio-control-<16 hex digits>`, from the data directory's path, which is the
+/// person's own (`%APPDATA%`), so the name is the person's and the data directory's.
 fn pipe_name(data_dir: &Path) -> String {
     use sha2::Digest as _;
     let path = data_dir.to_string_lossy().to_lowercase();
     let digest = sha2::Sha256::digest(path.as_bytes());
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    format!("omnigraph-studio-{hex}")
+    format!("omnigraph-studio-control-{hex}")
 }
 
-/// Opens a connection to the door at `place`, as the client does.
+/// Opens a connection to the control socket at `place`, as the client does.
 pub fn connect(place: &Place) -> io::Result<Connection> {
     platform::connect(place)
 }
 
-/// The door's listener, which accepts one connection at a time.
+/// The control socket's listener, which accepts one connection at a time.
 pub struct Listener(platform::Listener);
 
 impl Listener {
@@ -117,7 +117,7 @@ mod platform {
         listener: UnixListener,
         /// The socket file's device and inode once it was in place, to tell it from another's.
         file: (u64, u64),
-        /// `door/lock`, locked for as long as this Studio listens.
+        /// `control/lock`, locked for as long as this Studio listens.
         _lock: File,
     }
 
@@ -132,8 +132,10 @@ mod platform {
                         stream.set_write_timeout(Some(crate::protocol::CALL_TIMEOUT))?;
                         return halves(stream);
                     }
-                    Ok(uid) => log::warn!("the door closed a connection from user {uid}"),
-                    Err(error) => log::warn!("the door could not tell who connected: {error}"),
+                    Ok(uid) => log::warn!("the control socket closed a connection from user {uid}"),
+                    Err(error) => {
+                        log::warn!("the control socket could not tell who connected: {error}")
+                    }
                 }
             }
         }
@@ -213,8 +215,8 @@ mod platform {
         Ok(uid)
     }
 
-    /// The door's folder: made owner-only if absent, and refused unless it is a real folder of
-    /// this user's that no one else may enter.
+    /// The control socket's folder: made owner-only if absent, and refused unless it is a real
+    /// folder of this user's that no one else may enter.
     fn private_folder(dir: &Path, make: bool) -> io::Result<()> {
         if make {
             if let Some(parent) = dir.parent() {
@@ -254,7 +256,7 @@ mod platform {
         if peer_uid(&stream)? != own_uid() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "the door is held by another user",
+                "the control socket is held by another user",
             ));
         }
         halves(stream)
@@ -280,7 +282,10 @@ mod platform {
             return Err(if error.kind() == io::ErrorKind::WouldBlock {
                 io::Error::new(
                     io::ErrorKind::AddrInUse,
-                    format!("another Studio holds the door at {}", path.display()),
+                    format!(
+                        "another Studio holds the control socket at {}",
+                        path.display()
+                    ),
                 )
             } else {
                 error
@@ -359,8 +364,12 @@ mod platform {
                 let stream = self.0.accept()?;
                 match same_user(&stream) {
                     Ok(true) => return Ok(halves(stream)),
-                    Ok(false) => log::warn!("the door closed a connection from another user"),
-                    Err(error) => log::warn!("the door could not tell who connected: {error}"),
+                    Ok(false) => {
+                        log::warn!("the control socket closed a connection from another user")
+                    }
+                    Err(error) => {
+                        log::warn!("the control socket could not tell who connected: {error}")
+                    }
                 }
             }
         }
@@ -510,9 +519,9 @@ mod platform {
         Ok(halves(stream))
     }
 
-    /// Listens on the pipe's first instance, which fails while any process holds the name: a
-    /// Studio of this user's, or another user's process, whose pipe the door never yields to
-    /// as its own.
+    /// Listens on the pipe's first instance, which fails while any process holds the name: a Studio
+    /// of this user's, or another user's process, whose pipe the control socket never yields to as
+    /// its own.
     pub fn listen(place: &Place) -> io::Result<Listener> {
         if let Ok(stream) = Stream::connect(name(place)?) {
             let whose = if same_user(&stream).unwrap_or(false) {
@@ -541,7 +550,7 @@ mod platform {
 mod tests {
     use super::*;
 
-    /// The place follows the data directory, so two data directories never share a door.
+    /// The place follows the data directory, so two data directories never share a control socket.
     #[test]
     fn the_place_follows_the_data_directory() {
         let one = Place::of(Path::new("/data/one"));
@@ -550,11 +559,11 @@ mod tests {
         if cfg!(windows) {
             let pipe = one.pipe.as_deref().unwrap();
             assert!(
-                pipe.starts_with("omnigraph-studio-") && pipe.len() == 33,
+                pipe.starts_with("omnigraph-studio-control-") && pipe.len() == 41,
                 "{pipe}"
             );
         } else {
-            assert_eq!(one.path, Path::new("/data/one/door/studio.sock"));
+            assert_eq!(one.path, Path::new("/data/one/control/studio.sock"));
         }
     }
 
@@ -574,7 +583,9 @@ mod tests {
             0o700,
             "the folder is private"
         );
-        let second = listen(&place).err().expect("a live door is left alone");
+        let second = listen(&place)
+            .err()
+            .expect("a live control socket is left alone");
         assert_eq!(second.kind(), io::ErrorKind::AddrInUse);
         assert!(connect(&place).is_ok());
 
@@ -586,11 +597,11 @@ mod tests {
         assert!(!place.path.exists(), "released on quit");
     }
 
-    /// Studios started at once on one data directory: exactly one holds the door, and the
+    /// Studios started at once on one data directory: exactly one holds the control socket, and the
     /// socket in place is the one it listens on.
     #[cfg(unix)]
     #[test]
-    fn two_studios_starting_at_once_leave_one_door() {
+    fn two_studios_starting_at_once_leave_one_control_socket() {
         use std::sync::{Arc, Barrier};
         for _ in 0..20 {
             let dir = tempfile::tempdir().unwrap();
@@ -610,7 +621,7 @@ mod tests {
                 .map(|start| start.join().unwrap())
                 .collect();
             let held: Vec<&Listener> = listeners.iter().filter_map(|l| l.as_ref().ok()).collect();
-            assert_eq!(held.len(), 1, "one Studio holds the door");
+            assert_eq!(held.len(), 1, "one Studio holds the control socket");
             for refused in listeners.iter().filter_map(|l| l.as_ref().err()) {
                 assert_eq!(refused.kind(), io::ErrorKind::AddrInUse, "{refused}");
             }
@@ -618,7 +629,7 @@ mod tests {
             let accepting = std::thread::scope(|scope| {
                 let accept = scope.spawn(|| held[0].accept().is_ok());
                 let caller = connect(&place);
-                assert!(caller.is_ok(), "the door answers");
+                assert!(caller.is_ok(), "the control socket answers");
                 accept.join().unwrap()
             });
             assert!(accepting);
@@ -626,7 +637,7 @@ mod tests {
     }
 
     /// Something that is not a socket of this user's at the socket's path is left as it is,
-    /// and the door does not open over it: a file, or a link to one.
+    /// and the control socket does not open over it: a file, or a link to one.
     #[cfg(unix)]
     #[test]
     fn what_is_not_a_stale_socket_is_never_removed() {
@@ -654,11 +665,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
     }
 
-    /// The door's folder must be this user's and private: the listener makes it so when it is
-    /// its own, and neither end uses one another user owns.
+    /// The control socket's folder must be this user's and private: the listener makes it so when
+    /// it is its own, and neither end uses one another user owns.
     #[cfg(unix)]
     #[test]
-    fn the_doors_folder_is_this_users_alone() {
+    fn the_control_folder_is_this_users_alone() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let place = Place::of(dir.path());

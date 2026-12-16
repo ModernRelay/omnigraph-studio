@@ -1,6 +1,7 @@
-//! The door's protocol (spec 055, The door): JSON lines. A call is `{"id", "method",
-//! "params"}`; its answer is `{"id", "result"}` or `{"id", "error": {"code", "message"}}`, on one
-//! line each. `events` answers its call again, with the same id, at every new revision.
+//! The control socket's protocol (spec 055, The control socket): JSON lines. A call is `{"id",
+//! "method", "params"}`; its answer is `{"id", "result"}` or `{"id", "error": {"code",
+//! "message"}}`, on one line each. `events` answers its call again, with the same id, at every new
+//! revision.
 
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use serde_json::Value;
 /// The methods, in the order `help` lists them.
 pub const METHODS: [&str; 4] = ["help", "view", "do", "events"];
 
-/// How many connections the door holds at once; one more is refused with [`Code::Busy`].
+/// How many connections the control socket holds at once; one more is refused with [`Code::Busy`].
 pub const MAX_CONNECTIONS: usize = 8;
 /// How long a call waits for Studio's answer before it answers [`Code::Timeout`]. A call Studio
 /// had not taken up by then is never run.
@@ -26,9 +27,8 @@ pub const MAX_ANSWER_BYTES: usize =
 /// since the rest of the line cannot be told from the next call.
 pub const MAX_CALL_BYTES: usize = 256 * 1024;
 
-/// The message of [`Code::Refused`] while the person has not let agents control Studio.
-pub const GATE_CLOSED: &str =
-    "Agents can't control Studio. Turn on Settings › Agents › Allow agents to control Studio.";
+/// The message of [`Code::Refused`] while the person has not let other programs control Studio.
+pub const GATE_CLOSED: &str = "Other programs can't control Studio. Turn on Settings › Control › Allow other programs, such as agents, to control Studio.";
 
 /// A call, as read from its line.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -45,7 +45,7 @@ pub struct Call {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
-    /// The person has not let agents control Studio ([`GATE_CLOSED`]).
+    /// The person has not let other programs control Studio ([`GATE_CLOSED`]).
     Refused,
     /// The action is not one agents may run, or no action has the name.
     NotOffered,
@@ -62,9 +62,9 @@ pub enum Code {
     Declined,
     /// Studio did not answer in [`CALL_TIMEOUT`].
     Timeout,
-    /// The call or its answer is longer than the door takes.
+    /// The call or its answer is longer than the control socket takes.
     TooLarge,
-    /// The door holds [`MAX_CONNECTIONS`] connections already.
+    /// The control socket holds [`MAX_CONNECTIONS`] connections already.
     Busy,
     /// The line is not a call.
     BadRequest,
@@ -95,7 +95,7 @@ impl Code {
 
 /// An error answer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DoorError {
+pub struct CallError {
     pub code: Code,
     pub message: String,
     /// For [`Code::BadArgs`]: the argument at fault, as `view.filters[0].op`; empty for the
@@ -107,7 +107,7 @@ pub struct DoorError {
     pub candidates: Vec<Value>,
 }
 
-impl DoorError {
+impl CallError {
     pub fn new(code: Code, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -123,7 +123,7 @@ impl DoorError {
 }
 
 /// What a call is answered with.
-pub type Answer = Result<Value, DoorError>;
+pub type Answer = Result<Value, CallError>;
 
 /// An answer's line, without its newline: at most [`MAX_ANSWER_BYTES`], or the line saying it
 /// was too large.
@@ -139,10 +139,10 @@ pub fn answer_line(id: &Value, answer: &Answer) -> String {
     if written.len() <= MAX_ANSWER_BYTES {
         return written;
     }
-    line(&Err(DoorError::new(
+    line(&Err(CallError::new(
         Code::TooLarge,
         format!(
-            "The answer took {} bytes, more than the door's {MAX_ANSWER_BYTES}.",
+            "The answer took {} bytes, more than the control socket's {MAX_ANSWER_BYTES}.",
             written.len()
         ),
     )))
@@ -156,7 +156,7 @@ pub struct AnswerLine {
     #[serde(default)]
     pub result: Option<Value>,
     #[serde(default)]
-    pub error: Option<DoorError>,
+    pub error: Option<CallError>,
 }
 
 impl AnswerLine {
@@ -165,11 +165,11 @@ impl AnswerLine {
         match (self.result, self.error) {
             (None, Some(error)) => Err(error),
             (Some(result), None) => Ok(result),
-            (Some(_), Some(_)) => Err(DoorError::new(
+            (Some(_), Some(_)) => Err(CallError::new(
                 Code::Failed,
                 "Studio answered with both a result and an error.",
             )),
-            (None, None) => Err(DoorError::new(
+            (None, None) => Err(CallError::new(
                 Code::Failed,
                 "Studio answered with neither a result nor an error.",
             )),

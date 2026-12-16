@@ -261,7 +261,7 @@ mod tests {
         (workspace, graph, cx)
     }
 
-    /// Runs an action by name, as the door will, and lets it land.
+    /// Runs an action by name, as the control socket will, and lets it land.
     fn run(name: &str, args: Value, cx: &mut VisualTestContext) {
         cx.update(|window, cx| registry::dispatch(name, Some(args), window, cx).unwrap());
         cx.run_until_parked();

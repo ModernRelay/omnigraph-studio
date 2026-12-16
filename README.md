@@ -44,14 +44,16 @@ the link reaches Studio once its desktop entry handles the scheme: copy `share/a
 `xdg-mime default omnigraph-studio.desktop x-scheme-handler/omnigraph-studio`. The Windows
 installer registers the scheme itself.
 
-An agent in a terminal, such as a coding agent, can drive Studio's windows with the actions you
-run yourself. It reads what the windows show with `omnigraph-studio view` and runs an action
-with `omnigraph-studio do`: it opens a type's nodes as a table or as cards, a node, a query or a
-branch's review, saves a view, or proposes text that you save. It cannot write a graph or change
-a setting. This is on as Studio comes, and the status bar says "Agents can control Studio" while
-it is; turn off Settings › Agents › Allow agents to control Studio and agents can only ask what
-Studio offers. `omnigraph-studio skill show` prints the guide to give an agent, and
-`omnigraph-studio actions` lists what it may run.
+A program you run, such as a coding agent in a terminal or a script, can drive Studio's windows
+with the actions you run yourself, through Studio's control socket: a local socket only your
+user account can open. It reads what the windows show with `omnigraph-studio view` and runs an
+action with `omnigraph-studio do`: it opens a type's nodes as a table or as cards, a node, a
+query or a branch's review, saves a view, or proposes text that you save. It cannot write a
+graph or change a setting. This is on as Studio comes, and the status bar says "Other programs
+can control Studio" while it is. Turn off Settings › Control › Allow other programs, such as
+agents, to control Studio, and a program can only ask what Studio offers.
+`omnigraph-studio skill show` prints the guide to give an agent, and `omnigraph-studio actions`
+lists what it may run.
 
 To put `omnigraph-studio` on your PATH, run "Studio: install command" from the command palette.
 On macOS it links it into `/usr/local/bin`, asking for your password when that folder needs it;

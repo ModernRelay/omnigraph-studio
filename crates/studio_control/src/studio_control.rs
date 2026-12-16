@@ -1,12 +1,12 @@
-//! The door for agents (spec 055): how a program outside Studio, such as a coding agent in a
-//! terminal, reads what Studio's windows show and runs the actions the registry offers agents,
+//! Studio's local control socket (spec 055): how a program outside Studio, such as a coding agent
+//! in a terminal, reads what Studio's windows show and runs the actions the registry offers agents,
 //! the same actions the person runs with keys and the palette.
 //!
 //! - [`endpoint`]: a socket in Studio's data directory that only its owner opens, or a named
 //!   pipe on Windows.
 //! - [`transport`]: JSON lines on it, a fixed number of connections, a timeout per call and a
 //!   cap on each answer, off Studio's main thread.
-//! - [`init`]: Studio's side. The gate (`agents.control`), the window a call names
+//! - [`init`]: Studio's side. The gate (`control.enabled`), the window a call names
 //!   ([`resolve`]), the arguments against their schema ([`check`]), the dispatch through
 //!   `registry::dispatch`, and what changed ([`changes`]).
 //! - [`client`]: the `omnigraph-studio` subcommands, and [`skill`]: the guide for agents.
@@ -23,7 +23,7 @@ pub mod transport;
 
 use std::sync::OnceLock;
 
-pub use app::{answer, control, init, open};
+pub use app::{answer, enabled, init, open};
 use serde_json::{Value, json};
 use studio_actions::registry;
 
@@ -47,19 +47,19 @@ pub fn registry_revision() -> &'static str {
     })
 }
 
-/// `help`'s answer, which the door gives whether or not agents may control Studio: Studio's
-/// version, the registry's revision, whether agents may control Studio (and how the person
-/// lets them when they may not), the methods and the actions offered.
-pub fn help(control: bool) -> Value {
+/// `help`'s answer, which the control socket gives whether or not other programs may control
+/// Studio: Studio's version, the registry's revision, whether other programs may control Studio
+/// (and how the person lets them when they may not), the methods and the actions offered.
+pub fn help(enabled: bool) -> Value {
     let actions: Vec<&str> = registry::offered().iter().map(|d| d.name).collect();
     let mut help = json!({
         "studio": VERSION,
         "registry": registry_revision(),
-        "control": control,
+        "enabled": enabled,
         "methods": protocol::METHODS,
         "actions": actions,
     });
-    if !control {
+    if !enabled {
         help["message"] = json!(protocol::GATE_CLOSED);
     }
     help

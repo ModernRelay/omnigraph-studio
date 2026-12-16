@@ -42,7 +42,7 @@ fn main() {
 /// An action offered to agents is handled where a window's dispatch reaches it, never by a
 /// handler the app registers for every window, which would act in whichever window it liked
 /// (spec 055). With no window open, GPUI says an action is available only when the app
-/// handles it; the door's check that an action reaches the window it names rests on this.
+/// handles it; the control socket's check that an action reaches the window it names rests on this.
 fn no_action_offered_to_agents_is_handled_app_wide(cx: &mut App) {
     assert!(cx.windows().is_empty(), "no window is open");
     for description in registry::offered() {

@@ -6,14 +6,14 @@
 use serde_json::{Value, json};
 use studio_workspace::workspace_snapshot::{WindowSnapshot, WorkspaceSnapshot};
 
-use crate::protocol::{Code, DoorError};
+use crate::protocol::{CallError, Code};
 
 /// The id of the window a call names, or of the one it acts in when it names none.
-pub fn resolve(snapshot: &WorkspaceSnapshot, named: Option<&str>) -> Result<String, DoorError> {
+pub fn resolve(snapshot: &WorkspaceSnapshot, named: Option<&str>) -> Result<String, CallError> {
     let windows = &snapshot.windows;
     let candidates = |fit: &[&WindowSnapshot]| fit.iter().map(|w| candidate(w)).collect();
     if named.is_some_and(|named| named.trim().is_empty()) {
-        return Err(DoorError::new(
+        return Err(CallError::new(
             Code::WindowNotFound,
             "A blank window names none. Leave the window out for the window in front.",
         ));
@@ -24,7 +24,7 @@ pub fn resolve(snapshot: &WorkspaceSnapshot, named: Option<&str>) -> Result<Stri
             .find(|window| window.id == id)
             .map(|window| window.id.clone())
             .ok_or_else(|| {
-                DoorError::new(
+                CallError::new(
                     Code::WindowNotFound,
                     format!("Studio has no window {id}. `view` lists its windows."),
                 )
@@ -49,11 +49,11 @@ pub fn resolve(snapshot: &WorkspaceSnapshot, named: Option<&str>) -> Result<Stri
                             "No window shows {graph}. `view` lists the graph each window shows."
                         ),
                     };
-                    Err(DoorError::new(Code::WindowNotFound, message))
+                    Err(CallError::new(Code::WindowNotFound, message))
                 }
-                _ => Err(DoorError {
+                _ => Err(CallError {
                     candidates: candidates(&shown),
-                    ..DoorError::new(
+                    ..CallError::new(
                         Code::Ambiguous,
                         format!("{} windows show {graph}; name one by its id.", shown.len()),
                     )
@@ -66,15 +66,15 @@ pub fn resolve(snapshot: &WorkspaceSnapshot, named: Option<&str>) -> Result<Stri
             }
             match &windows[..] {
                 [only] => Ok(only.id.clone()),
-                [] => Err(DoorError::new(
+                [] => Err(CallError::new(
                     Code::WindowNotFound,
                     "Studio has no window open.",
                 )),
                 _ => {
                     let all: Vec<&WindowSnapshot> = windows.iter().collect();
-                    Err(DoorError {
+                    Err(CallError {
                         candidates: candidates(&all),
-                        ..DoorError::new(
+                        ..CallError::new(
                             Code::Ambiguous,
                             format!(
                                 "No Studio window is in front and {} are open; name one by its id or its graph.",
@@ -121,7 +121,7 @@ mod tests {
     const DEV: &str = "server:http://127.0.0.1:8787/dev";
     const NOTES: &str = "server:http://127.0.0.1:8787/notes";
 
-    fn code(result: Result<String, DoorError>) -> Code {
+    fn code(result: Result<String, CallError>) -> Code {
         result.expect_err("refused").code
     }
 

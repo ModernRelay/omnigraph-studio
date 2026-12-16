@@ -69,7 +69,7 @@ impl From<AgentEffect> for Effect {
 pub enum Reach {
     /// The person alone: keys, menus, the palette and the views.
     Person(Effect),
-    /// Agents too, through the door (spec 055, step 3), as well as the person.
+    /// Agents too, through the control socket (spec 055, step 3), as well as the person.
     Agents(AgentEffect),
 }
 
@@ -359,9 +359,9 @@ pub fn args(name: &str) -> Option<serde_json::Value> {
     Some(schema)
 }
 
-/// What the registry says of one action: its self-description (spec 055), which the door's
-/// client prints (`actions --json`, `describe`), parses arguments by, and builds the skill's
-/// list from, so none of them is written apart from the binary.
+/// What the registry says of one action: its self-description (spec 055), which the control
+/// socket's client prints (`actions --json`, `describe`), parses arguments by, and builds the
+/// skill's list from, so none of them is written apart from the binary.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Description {
     pub name: &'static str,
@@ -565,7 +565,7 @@ pub fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
 }
 
 /// Why an action that ran declined in its window, for the one caller listening ([`listen`]):
-/// the door, which runs an action for an agent and answers with this reason (spec 055).
+/// the control socket, which runs an action for an agent and answers with this reason (spec 055).
 #[derive(Default)]
 struct Declined {
     listening: bool,

@@ -3,9 +3,9 @@
 
 mod about;
 mod activity;
-mod agents_status;
 mod cloud_settings;
 mod command_line;
+mod control_status;
 pub mod deep_link;
 #[cfg(debug_assertions)]
 mod design_gallery;
@@ -79,8 +79,8 @@ pub fn init(cx: &mut App) {
     query_editor::init(cx);
     review::init(cx);
     history::init(cx);
-    // Last: the door runs only the actions the crates above registered (spec 055).
-    studio_door::init(cx);
+    // Last: the control socket runs only the actions the crates above registered (spec 055).
+    studio_control::init(cx);
 
     #[cfg(debug_assertions)]
     studio_workspace::register_item_kind(cx, "design-system", |_, workspace, window, cx| {
@@ -241,10 +241,10 @@ pub fn init(cx: &mut App) {
                 )))
             },
         );
-        // While the person lets agents control Studio, the status bar says so (spec 055).
+        // While the person lets other programs control Studio, the status bar says so (spec 055).
         let this = cx.entity().downgrade();
-        let agents = cx.new(|_| agents_status::AgentsStatus::new(this));
-        workspace.add_status_item(agents.into(), studio_door::control, cx);
+        let status = cx.new(|_| control_status::ControlStatus::new(this));
+        workspace.add_status_item(status.into(), studio_control::enabled, cx);
         if let Some(updater) = Updater::global(cx) {
             let status = cx.new(|cx| update_status::UpdateStatus::new(updater.clone(), cx));
             workspace.add_status_item(
@@ -2579,35 +2579,36 @@ mod start_tests {
         })
     }
 
-    /// An agent's call through the door (spec 055): `do` with `args` in `window`, answered as
-    /// the door answers it.
-    fn door_do(
+    /// An agent's call through the control socket (spec 055): `do` with `args` in `window`,
+    /// answered as the control socket answers it.
+    fn socket_do(
         name: &str,
         args: serde_json::Value,
         window: &str,
         cx: &mut TestAppContext,
-    ) -> studio_door::protocol::Answer {
-        let call = studio_door::protocol::Call {
+    ) -> studio_control::protocol::Answer {
+        let call = studio_control::protocol::Call {
             id: serde_json::json!(1),
             method: "do".into(),
             params: serde_json::json!({"name": name, "args": args, "window": window}),
         };
-        let task = cx.update(|cx| cx.spawn(async move |cx| studio_door::answer(&call, cx).await));
+        let task =
+            cx.update(|cx| cx.spawn(async move |cx| studio_control::answer(&call, cx).await));
         cx.run_until_parked();
         cx.foreground_executor().block_test(task)
     }
 
-    /// Two windows, each with its door id.
+    /// Two windows, each with its id as the control socket names it.
     type Windows = [(WindowHandle<Workspace>, String); 2];
 
     /// Two windows of a Studio whose list holds `notes` and `people` on one server and
-    /// `tasks` on another, the door open to agents: the first shows `notes`, the second
-    /// `people`. Their door ids, and the list's addresses.
+    /// `tasks` on another, the control socket enabled: the first shows `notes`, the second
+    /// `people`. Their ids as the control socket names them, and the list's addresses.
     fn two_windows(cx: &mut TestAppContext) -> (Windows, [Address; 3], Entity<ConnectionRegistry>) {
         let (registry, servers, _asked) = studio_with_servers(cx);
         cx.update(|cx| {
             studio_settings::keep_changes_in_memory(cx);
-            studio_settings::update(cx, |settings| settings.agents.control = true);
+            studio_settings::update(cx, |settings| settings.control.enabled = true);
             listed_graphs::init(cx);
         });
         let notes = listed(&servers[0], "notes", cx);
@@ -2666,19 +2667,19 @@ mod start_tests {
         let second = windows[1].1.clone();
 
         // `notes` is the first window's: the second does not take it.
-        let taken = door_do(
+        let taken = socket_do(
             "studio::ShowListedGraph",
             serde_json::json!({"key": notes.key()}),
             &second,
             cx,
         )
         .expect_err("declined");
-        assert_eq!(taken.code, studio_door::protocol::Code::Declined);
+        assert_eq!(taken.code, studio_control::protocol::Code::Declined);
         assert!(taken.message.contains(&windows[0].1), "{}", taken.message);
         assert_eq!(shown(&windows, cx), ["notes", "people"], "nothing moved");
 
         // A graph no window has opens in the window named, which says so.
-        let opened = door_do(
+        let opened = socket_do(
             "studio::ShowListedGraph",
             serde_json::json!({"key": tasks.key()}),
             &second,
@@ -2692,7 +2693,7 @@ mod start_tests {
         let url = |graph: &str| {
             format!("omnigraph-studio://graph?server=https%3A%2F%2Fa.test&graph={graph}")
         };
-        let back = door_do(
+        let back = socket_do(
             "studio::ShowLink",
             serde_json::json!({"url": url("people")}),
             &second,
@@ -2706,14 +2707,14 @@ mod start_tests {
         // a graph on another server is not in the list.
         let unlisted_url =
             "omnigraph-studio://graph?server=https%3A%2F%2Felsewhere.test&graph=secrets";
-        let unlisted = door_do(
+        let unlisted = socket_do(
             "studio::ShowLink",
             serde_json::json!({"url": unlisted_url}),
             &second,
             cx,
         )
         .expect_err("declined");
-        assert_eq!(unlisted.code, studio_door::protocol::Code::Declined);
+        assert_eq!(unlisted.code, studio_control::protocol::Code::Declined);
         assert!(
             unlisted.message.contains("not in your graphs"),
             "{}",
@@ -2727,14 +2728,14 @@ mod start_tests {
                 .unwrap();
             assert!(!asking, "no window asks to add it");
         }
-        let elsewhere = door_do(
+        let elsewhere = socket_do(
             "studio::ShowLink",
             serde_json::json!({"url": url("notes")}),
             &second,
             cx,
         )
         .expect_err("declined");
-        assert_eq!(elsewhere.code, studio_door::protocol::Code::Declined);
+        assert_eq!(elsewhere.code, studio_control::protocol::Code::Declined);
         assert_eq!(shown(&windows, cx), ["notes", "people"]);
 
         // The person's own actions, which act in any window or add to the list.
@@ -2745,10 +2746,10 @@ mod start_tests {
                 serde_json::json!({"key": notes.key()}),
             ),
         ] {
-            let refused = door_do(name, args, &second, cx).expect_err(name);
+            let refused = socket_do(name, args, &second, cx).expect_err(name);
             assert_eq!(
                 refused.code,
-                studio_door::protocol::Code::NotOffered,
+                studio_control::protocol::Code::NotOffered,
                 "{name}"
             );
         }
@@ -2814,7 +2815,7 @@ mod start_tests {
     }
 
     /// An agent that shows a graph open behind the window's opens no tab: the tabs that come
-    /// into view were the person's all along, and none says it was opened by an agent.
+    /// into view were the person's all along, and none says it was opened by another program.
     #[gpui::test]
     fn showing_a_graph_open_behind_opens_no_tab(cx: &mut TestAppContext) {
         let (windows, [notes, people, _], _) = two_windows(cx);
@@ -2835,7 +2836,7 @@ mod start_tests {
         show_with_a_tab(first, &notes, cx);
         assert_eq!(shown(&windows, cx)[0], "notes");
 
-        let answer = door_do(
+        let answer = socket_do(
             "studio::ShowListedGraph",
             serde_json::json!({"key": people.key()}),
             &id,
@@ -2849,7 +2850,7 @@ mod start_tests {
         first
             .read_with(cx, |workspace, _| {
                 for tab in [notes_tab, people_tab] {
-                    assert!(!workspace.opened_by_agent(tab), "the person's tab");
+                    assert!(!workspace.opened_by_program(tab), "the person's tab");
                 }
             })
             .unwrap();

@@ -1,13 +1,13 @@
 [package]
-name = "studio_door"
+name = "studio_control"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The door for agents to Studio's actions (spec 055): a socket, its protocol, the gate and the client"
+description = "Studio's local control socket (spec 055): the socket, its protocol, the gate and the client"
 
 [lib]
-path = "src/studio_door.rs"
+path = "src/studio_control.rs"
 
 [dependencies]
 gpui = { workspace = true }
@@ -21,11 +21,11 @@ studio_actions = { workspace = true }
 studio_settings = { workspace = true }
 studio_workspace = { workspace = true }
 
-# Who is at the other end of the socket, and the lock one Studio holds on its door.
+# Who is at the other end of the socket, and the lock one Studio holds while it listens.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
-# A named pipe that only its owner opens (spec 055, The door). Unix sockets are std's.
+# A named pipe that only its owner opens (spec 055, The control socket). Unix sockets are std's.
 [target.'cfg(windows)'.dependencies]
 interprocess = { version = "2.4", default-features = false }
 widestring = "1"

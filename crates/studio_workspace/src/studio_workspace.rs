@@ -398,9 +398,10 @@ pub struct Workspace {
     drop_target: Option<(PaneId, Option<SplitDirection>)>,
     /// A press landed on a tab: its strip does not start a window move.
     press_on_tab: bool,
-    /// The tabs an agent opened through the door (spec 055), which say so in their tooltip
-    /// until the person gives one of them a key or a click ([`Workspace::mark_opened_by_agent`]).
-    opened_by_agent: HashSet<EntityId>,
+    /// The tabs another program opened through the control socket (spec 055), which say so in their
+    /// tooltip until the person gives one of them a key or a click
+    /// ([`Workspace::mark_opened_by_program`]).
+    opened_by_program: HashSet<EntityId>,
     /// The tabs reopened from a graph's saved state: the person's, though new items.
     restored_items: HashSet<EntityId>,
     modal: Option<ActiveModal>,
@@ -754,7 +755,7 @@ impl Workspace {
             tabs_scrolled_to: RefCell::default(),
             drop_target: None,
             press_on_tab: false,
-            opened_by_agent: HashSet::new(),
+            opened_by_program: HashSet::new(),
             restored_items: HashSet::new(),
             modal: None,
             dock_hosts: HashMap::new(),
@@ -1945,36 +1946,36 @@ impl Workspace {
         }
     }
 
-    /// Marks the tabs `ids` as opened by an agent: each says so in its tooltip until the person
-    /// gives it a key or a click.
-    pub fn mark_opened_by_agent(
+    /// Marks the tabs `ids` as opened by another program: each says so in its tooltip until the
+    /// person gives it a key or a click.
+    pub fn mark_opened_by_program(
         &mut self,
         ids: impl IntoIterator<Item = EntityId>,
         cx: &mut Context<Self>,
     ) {
-        let before = self.opened_by_agent.len();
+        let before = self.opened_by_program.len();
         let here: Vec<EntityId> = ids
             .into_iter()
             .filter(|id| self.find_item(*id).is_some())
             .collect();
-        self.opened_by_agent.extend(here);
-        if self.opened_by_agent.len() != before {
+        self.opened_by_program.extend(here);
+        if self.opened_by_program.len() != before {
             cx.notify();
         }
     }
 
-    /// Whether the tab `id` was opened by an agent and the person has not acted in it since.
-    pub fn opened_by_agent(&self, id: EntityId) -> bool {
-        self.opened_by_agent.contains(&id)
+    /// Whether the tab `id` was opened by another program and the person has not acted in it since.
+    pub fn opened_by_program(&self, id: EntityId) -> bool {
+        self.opened_by_program.contains(&id)
     }
 
-    /// A key or a click from the person: once it has landed, a tab an agent opened that has the
-    /// keyboard is the person's.
+    /// A key or a click from the person: once it has landed, a tab another program opened that has
+    /// the keyboard is the person's.
     fn person_acted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.defer_in(window, |this, window, cx| {
-            let before = this.opened_by_agent.len();
+            let before = this.opened_by_program.len();
             let panes = &this.panes;
-            this.opened_by_agent.retain(|id| {
+            this.opened_by_program.retain(|id| {
                 let focused = panes
                     .iter()
                     .flat_map(|pane| pane.items.iter())
@@ -1982,7 +1983,7 @@ impl Workspace {
                     .is_some_and(|item| item.focus_handle(cx).contains_focused(window, cx));
                 !focused
             });
-            if this.opened_by_agent.len() != before {
+            if this.opened_by_program.len() != before {
                 cx.notify();
             }
         });
@@ -4464,7 +4465,7 @@ impl Workspace {
                 let dirty = item.is_dirty(cx);
                 let stale = item.is_stale(cx);
                 let item_id = item.item_id();
-                let by_agent = self.opened_by_agent.contains(&item_id);
+                let by_program = self.opened_by_program.contains(&item_id);
                 // With a split, the active pane's tab reads at full strength and the others'
                 // active tabs are muted, so the focused document is clear.
                 let strong = selected && (!split || focused_pane);
@@ -4537,8 +4538,8 @@ impl Workspace {
                             )
                     })
                     .cursor_pointer()
-                    .when(by_agent, |tab| {
-                        tab.tip(studio_ui::ds::tooltip("Opened by an agent"))
+                    .when(by_program, |tab| {
+                        tab.tip(studio_ui::ds::tooltip("Opened by another program"))
                     })
                     .child(
                         h_flex()
@@ -5956,11 +5957,11 @@ impl Render for Workspace {
             });
         }
         self.keep_focus_drawn(window, cx);
-        // A tab an agent opened that has gone (closed, replaced as a preview, its graph closed)
-        // takes its mark with it, so the window stops listening for the person's keys.
-        if !self.opened_by_agent.is_empty() {
+        // A tab another program opened that has gone (closed, replaced as a preview, its graph
+        // closed) takes its mark with it, so the window stops listening for the person's keys.
+        if !self.opened_by_program.is_empty() {
             let held: HashSet<EntityId> = self.tab_ids().into_iter().collect();
-            self.opened_by_agent.retain(|id| held.contains(id));
+            self.opened_by_program.retain(|id| held.contains(id));
         }
         // As Zed's workspace does: the window's rem size is the UI font size, which every `ui`
         // size is relative to, and the root carries the UI font.
@@ -6005,8 +6006,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, action: &CloseTab, window, cx| {
                 this.close_tab(&action.tab, window, cx);
             }))
-            // The person's key or click on a tab an agent opened: the tab no longer says so.
-            .when(!self.opened_by_agent.is_empty(), |root| {
+            // The person's key or click on a tab another program opened: the tab no longer says so.
+            .when(!self.opened_by_program.is_empty(), |root| {
                 root.capture_any_mouse_down(
                     cx.listener(|this, _, window, cx| this.person_acted(window, cx)),
                 )

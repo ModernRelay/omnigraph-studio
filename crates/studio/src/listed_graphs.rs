@@ -4,7 +4,7 @@
 //!
 //! And their counterparts for agents (spec 055), `ShowLink` and `ShowListedGraph`, which act in
 //! their own window alone and never add to the list: a graph another window has open, or one
-//! not in the list, is declined, and the door answers with why.
+//! not in the list, is declined, and the control socket answers with why.
 
 use gpui::{AnyWindowHandle, App, Entity};
 use graph_store::ConnectionRegistry;
@@ -52,8 +52,8 @@ fn refuse(workspace: &Entity<Workspace>, message: String, cx: &mut App) {
     });
 }
 
-/// Declines the action running in `workspace`'s window: tells the person there, and the door,
-/// which ran it for an agent, why (spec 055).
+/// Declines the action running in `workspace`'s window: tells the person there, and the control
+/// socket, which ran it for an agent, why (spec 055).
 fn decline(workspace: &Entity<Workspace>, message: String, cx: &mut App) {
     studio_actions::registry::decline(message.clone(), cx);
     refuse(workspace, message, cx);

@@ -1,5 +1,5 @@
-//! The door's side in Studio (spec 055): the calls the transport passes to the main thread,
-//! answered one at a time, each as one update between two input events, as the palette's
+//! The control socket's side in Studio (spec 055): the calls the transport passes to the main
+//! thread, answered one at a time, each as one update between two input events, as the palette's
 //! dispatch runs.
 
 use std::sync::Arc;
@@ -16,12 +16,12 @@ use studio_workspace::workspace_snapshot::{
 use crate::changes::{self, Tabs, Views};
 use crate::check::check;
 use crate::endpoint::{self, Listener, Place};
-use crate::protocol::{Answer, Call, Code, DoorError};
+use crate::protocol::{Answer, Call, CallError, Code};
 use crate::resolve::resolve;
 use crate::transport::{self, Limits, Pending, Watch};
 
-/// The open door: what Studio keeps of it while it runs.
-struct Door {
+/// The open control socket: what Studio keeps of it while it runs.
+struct ControlSocket {
     listener: Arc<Listener>,
     place: Place,
     watch: Arc<Watch>,
@@ -31,38 +31,38 @@ struct Door {
     _quit: Subscription,
 }
 
-impl Global for Door {}
+impl Global for ControlSocket {}
 
-/// Opens the door in Studio's data directory, from launch. A door another Studio holds there
-/// is left to it, and this Studio has none.
+/// Opens the control socket in Studio's data directory, from launch. A control socket another
+/// Studio holds there is left to it, and this Studio has none.
 pub fn init(cx: &mut App) {
     let place = Place::of(&studio_settings::data_dir());
     match endpoint::listen(&place) {
         Ok(listener) => open(listener, place, Limits::default(), cx),
         Err(error) => log::warn!(
-            "agents cannot reach this Studio: its door at {} did not open: {error}",
+            "other programs cannot reach this Studio: its control socket at {} did not open: {error}",
             place.describe()
         ),
     }
 }
 
-/// Opens the door on `listener`, which listens at `place`.
+/// Opens the control socket on `listener`, which listens at `place`.
 pub fn open(listener: Listener, place: Place, limits: Limits, cx: &mut App) {
-    let watch = Arc::new(Watch::new(control(cx)));
+    let watch = Arc::new(Watch::new(enabled(cx)));
     let listener = Arc::new(listener);
     let (sender, calls) = smol::channel::bounded::<Pending>(limits.connections);
     transport::serve(listener.clone(), limits, sender, watch.clone(), crate::help);
     let _settings = cx.observe_global::<StudioSettings>({
         let watch = watch.clone();
-        move |cx| watch.set_control(control(cx))
+        move |cx| watch.set_enabled(enabled(cx))
     });
     let _quit = cx.on_app_quit(|cx| {
-        if let Some(door) = cx.try_global::<Door>() {
-            endpoint::release(&door.listener, &door.place);
+        if let Some(socket) = cx.try_global::<ControlSocket>() {
+            endpoint::release(&socket.listener, &socket.place);
         }
         async {}
     });
-    cx.set_global(Door {
+    cx.set_global(ControlSocket {
         listener,
         place,
         watch,
@@ -83,46 +83,46 @@ pub fn open(listener: Listener, place: Place, limits: Limits, cx: &mut App) {
     .detach();
 }
 
-/// Whether the person lets agents control Studio: the setting `agents.control`, which is not
-/// an action, so nothing the door runs can turn it on.
-pub fn control(cx: &App) -> bool {
+/// Whether the person lets other programs control Studio: the setting `control.enabled`, which is
+/// not an action, so nothing the control socket runs can turn it on.
+pub fn enabled(cx: &App) -> bool {
     cx.try_global::<StudioSettings>()
-        .is_some_and(|settings| settings.agents.control)
+        .is_some_and(|settings| settings.control.enabled)
 }
 
-fn gate(cx: &App) -> Result<(), DoorError> {
-    if control(cx) {
+fn gate(cx: &App) -> Result<(), CallError> {
+    if enabled(cx) {
         Ok(())
     } else {
-        Err(DoorError::refused())
+        Err(CallError::refused())
     }
 }
 
 /// Answers one call.
 pub async fn answer(call: &Call, cx: &mut AsyncApp) -> Answer {
     match call.method.as_str() {
-        "help" => Ok(crate::help(cx.update(|cx| control(cx)))),
+        "help" => Ok(crate::help(cx.update(|cx| enabled(cx)))),
         "view" => cx.update(|cx| view(&call.params, cx)),
         "do" => run(&call.params, cx).await,
         "events" => cx.update(events),
-        other => Err(DoorError::new(
+        other => Err(CallError::new(
             Code::UnknownMethod,
             format!(
-                "No method is named {other}; the door's are {}.",
+                "No method is named {other}; the control socket's are {}.",
                 crate::protocol::METHODS.join(", ")
             ),
         )),
     }
 }
 
-fn params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, DoorError> {
+fn params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, CallError> {
     let params = if params.is_null() {
         Value::Object(Default::default())
     } else {
         params.clone()
     };
     serde_json::from_value(params).map_err(|error| {
-        DoorError::new(
+        CallError::new(
             Code::BadRequest,
             format!("The call's params do not fit: {error}."),
         )
@@ -171,17 +171,19 @@ fn events(cx: &mut App) -> Answer {
     gate(cx)?;
     let revisions = SnapshotRevision::global(cx);
     let revision = snapshot(cx).revision;
-    let watch = cx.try_global::<Door>().map(|door| door.watch.clone());
+    let watch = cx
+        .try_global::<ControlSocket>()
+        .map(|socket| socket.watch.clone());
     if let Some(watch) = watch {
         watch.set_revision(revision);
         let feeding = cx
-            .try_global::<Door>()
-            .is_some_and(|door| door.feeding.is_some());
+            .try_global::<ControlSocket>()
+            .is_some_and(|socket| socket.feeding.is_some());
         if !feeding {
             let subscription = cx.subscribe(&revisions, move |_, event: &RevisionChanged, _| {
                 watch.set_revision(event.revision)
             });
-            cx.global_mut::<Door>().feeding = Some(subscription);
+            cx.global_mut::<ControlSocket>().feeding = Some(subscription);
         }
     }
     Ok(json!({"revision": revision}))
@@ -238,29 +240,29 @@ async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
     let ran = cx.update(|cx| check_and_dispatch(raw, cx))?;
     cx.update(|cx| {
         if let Some(reason) = registry::declined(cx) {
-            return Err(DoorError::new(Code::Declined, reason));
+            return Err(CallError::new(Code::Declined, reason));
         }
         let after = (snapshot(cx), views(cx), live_tabs(cx));
         let changed = changes::changed(moment(&ran.before), moment(&after), &ran.window);
-        mark_opened_by_agent(&changed.tabs_opened, cx);
+        mark_opened_by_program(&changed.tabs_opened, cx);
         Ok(json!({"window": ran.window, "revision": after.0.revision, "changed": changed}))
     })
 }
 
-fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, DoorError> {
+fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
     gate(cx)?;
     let DoParams { name, args, window } = params(raw)?;
     let offered = registry::entry(&name).map(|entry| entry.reach());
     match offered {
         Some(Reach::Agents(_)) => {}
         Some(Reach::Person(_)) => {
-            return Err(DoorError::new(
+            return Err(CallError::new(
                 Code::NotOffered,
                 format!("{name} is the person's alone; agents cannot run it."),
             ));
         }
         None => {
-            return Err(DoorError::new(
+            return Err(CallError::new(
                 Code::NotOffered,
                 format!(
                     "No action offered to agents is named {name}. `omnigraph-studio actions` lists them."
@@ -281,15 +283,15 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, DoorError> {
         .into_iter()
         .map(|(_, handle)| handle)
         .find(|handle| window_id(*handle) == window)
-        .ok_or_else(|| DoorError::new(Code::WindowNotFound, format!("{window} closed.")))?;
+        .ok_or_else(|| CallError::new(Code::WindowNotFound, format!("{window} closed.")))?;
     let action = cx
         .build_action(&name, Some(args.clone()))
         .map_err(|error| bad_args("", error.to_string()))?;
     if let Some(reason) = registry::unavailable(action.as_ref(), cx) {
-        return Err(DoorError::new(Code::NotAvailable, reason));
+        return Err(CallError::new(Code::NotAvailable, reason));
     }
     if !reaches(handle, action.as_ref(), cx) {
-        return Err(DoorError::new(
+        return Err(CallError::new(
             Code::NotAvailable,
             format!(
                 "Nothing in {window} handles {name} where its keyboard is now. Bring the tab that offers it to the front first."
@@ -303,25 +305,25 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, DoorError> {
     });
     let dispatched = dispatched.map_err(|_| {
         registry::declined(cx);
-        DoorError::new(Code::WindowNotFound, format!("{window} closed."))
+        CallError::new(Code::WindowNotFound, format!("{window} closed."))
     })?;
     if dispatched.is_err() {
         registry::declined(cx);
     }
     dispatched.map_err(|refused| match refused {
         registry::Refused::Unknown(name) => {
-            DoorError::new(Code::NotOffered, format!("No action is named {name}."))
+            CallError::new(Code::NotOffered, format!("No action is named {name}."))
         }
         registry::Refused::Arguments(message) => bad_args("", message),
-        registry::Refused::Unavailable(reason) => DoorError::new(Code::NotAvailable, reason),
+        registry::Refused::Unavailable(reason) => CallError::new(Code::NotAvailable, reason),
     })?;
     Ok(Ran { window, before })
 }
 
-fn bad_args(field: &str, message: impl Into<String>) -> DoorError {
-    DoorError {
+fn bad_args(field: &str, message: impl Into<String>) -> CallError {
+    CallError {
         field: Some(field.to_owned()),
-        ..DoorError::new(Code::BadArgs, message)
+        ..CallError::new(Code::BadArgs, message)
     }
 }
 
@@ -335,8 +337,8 @@ fn reaches(window: AnyWindowHandle, action: &dyn Action, cx: &mut App) -> bool {
         .unwrap_or(false)
 }
 
-/// Marks the tabs a call opened, wherever they are, as opened by an agent.
-fn mark_opened_by_agent(opened: &[String], cx: &mut App) {
+/// Marks the tabs a call opened, wherever they are, as opened by another program.
+fn mark_opened_by_program(opened: &[String], cx: &mut App) {
     if opened.is_empty() {
         return;
     }
@@ -348,7 +350,9 @@ fn mark_opened_by_agent(opened: &[String], cx: &mut App) {
             .filter(|id| opened.contains(&tab_id(*id)))
             .collect();
         if !ids.is_empty() {
-            workspace.update(cx, |workspace, cx| workspace.mark_opened_by_agent(ids, cx));
+            workspace.update(cx, |workspace, cx| {
+                workspace.mark_opened_by_program(ids, cx)
+            });
         }
     }
 }
@@ -433,10 +437,10 @@ mod tests {
         cx.new(|cx| GraphSession::new(connection, "dev".into(), "main".into(), cx))
     }
 
-    /// A Studio with one window showing a graph, its door open in a data directory of its own,
-    /// and agents let in or not.
+    /// A Studio with one window showing a graph, its control socket open in a data directory of its
+    /// own, and other programs let in or not.
     fn studio(
-        control: bool,
+        enabled: bool,
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, &mut VisualTestContext, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -444,7 +448,7 @@ mod tests {
             studio_theme::init_test(cx);
             studio_settings::init_test(cx);
             studio_settings::keep_changes_in_memory(cx);
-            set_control(control, cx);
+            set_enabled(enabled, cx);
             let place = Place::of(dir.path());
             let listener = endpoint::listen(&place).unwrap();
             open(listener, place, Limits::default(), cx);
@@ -459,8 +463,8 @@ mod tests {
         (workspace, cx, dir)
     }
 
-    fn set_control(control: bool, cx: &mut App) {
-        studio_settings::update(cx, |settings| settings.agents.control = control);
+    fn set_enabled(enabled: bool, cx: &mut App) {
+        studio_settings::update(cx, |settings| settings.control.enabled = enabled);
     }
 
     fn open_tab(workspace: &Entity<Workspace>, key: &str, cx: &mut VisualTestContext) -> String {
@@ -503,7 +507,7 @@ mod tests {
         answer.expect_err("refused").code
     }
 
-    /// While the person has not let agents in, everything but `help` is refused with the
+    /// While the person has not let other programs in, everything but `help` is refused with the
     /// spec's message; `help` says how to let them in.
     #[gpui::test]
     fn the_gate_refuses_all_but_help(cx: &mut TestAppContext) {
@@ -523,7 +527,7 @@ mod tests {
             assert_eq!(refused.message, GATE_CLOSED);
         }
         let help = call("help", json!(null), cx).unwrap();
-        assert_eq!(help["control"], false);
+        assert_eq!(help["enabled"], false);
         assert_eq!(help["message"], GATE_CLOSED);
         assert_eq!(help["registry"], crate::registry_revision());
         assert!(
@@ -535,13 +539,13 @@ mod tests {
         let still_open = workspace.read_with(cx, |workspace, _| workspace.all_items().count());
         assert_eq!(still_open, 1, "nothing was done");
 
-        cx.update(|_, cx| set_control(true, cx));
+        cx.update(|_, cx| set_enabled(true, cx));
         assert!(call("view", json!({}), cx).is_ok());
-        assert_eq!(call("help", json!(null), cx).unwrap()["control"], true);
+        assert_eq!(call("help", json!(null), cx).unwrap()["enabled"], true);
     }
 
-    /// The gate is open by default (spec 055): with the settings as they come, the door answers;
-    /// turned off, it refuses everything but `help` again.
+    /// The gate is open by default (spec 055): with the settings as they come, the control socket
+    /// answers; turned off, it refuses everything but `help` again.
     #[gpui::test]
     fn the_gate_is_open_by_default(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -559,9 +563,9 @@ mod tests {
         });
         let (_, cx) = cx.add_window_view(Workspace::new);
         cx.run_until_parked();
-        assert!(cx.update(|_, cx| control(cx)), "on as Studio comes");
+        assert!(cx.update(|_, cx| enabled(cx)), "on as Studio comes");
         assert!(call("view", json!({}), cx).is_ok());
-        cx.update(|_, cx| set_control(false, cx));
+        cx.update(|_, cx| set_enabled(false, cx));
         assert_eq!(code(call("view", json!({}), cx)), Code::Refused);
         assert!(call("help", json!(null), cx).is_ok());
     }
@@ -634,8 +638,8 @@ mod tests {
         );
     }
 
-    /// A call runs through the registry in its window and answers once its effects flush, with
-    /// the revision and what changed; a tab it opened says it was opened by an agent until the
+    /// A call runs through the registry in its window and answers once its effects flush, with the
+    /// revision and what changed; a tab it opened says it was opened by another program until the
     /// person acts in it.
     #[gpui::test]
     fn do_runs_the_action_and_says_what_changed(cx: &mut TestAppContext) {
@@ -661,8 +665,8 @@ mod tests {
         assert_eq!(closed["changed"]["tabs_closed"], json!([second]));
         assert_eq!(closed["changed"]["focus"]["tab"], json!(first));
 
-        // An action that opens a tab: a stand-in for `ShowLink`'s handler, to test the door
-        // alone. Studio's own handlers, in two windows, are `studio`'s test
+        // An action that opens a tab: a stand-in for `ShowLink`'s handler, to test the control
+        // socket alone. Studio's own handlers, in two windows, are `studio`'s test
         // `an_agents_call_acts_only_in_the_window_it_names`.
         workspace.update(cx, |workspace, cx| {
             // Drawn again, so its root carries the handler.
@@ -689,7 +693,7 @@ mod tests {
             workspace.read_with(cx, |workspace, _| {
                 workspace
                     .all_items()
-                    .filter(|item| workspace.opened_by_agent(item.item_id()))
+                    .filter(|item| workspace.opened_by_program(item.item_id()))
                     .map(|item| tab_id(item.item_id()))
                     .collect::<Vec<_>>()
             })
@@ -738,7 +742,7 @@ mod tests {
         )
         .unwrap();
         cx.run_until_parked();
-        let kept = workspace.read_with(cx, |workspace, _| workspace.opened_by_agent(id));
+        let kept = workspace.read_with(cx, |workspace, _| workspace.opened_by_program(id));
         assert!(!kept, "no mark is left for a tab that is gone");
     }
 
@@ -773,7 +777,7 @@ mod tests {
         assert_eq!(blank.code, Code::WindowNotFound);
     }
 
-    /// `events` answers with the revision now, and the door's watch follows every rise.
+    /// `events` answers with the revision now, and the control socket's watch follows every rise.
     #[gpui::test]
     fn events_follow_the_revision(cx: &mut TestAppContext) {
         let (workspace, cx, _dir) = studio(true, cx);
@@ -781,11 +785,11 @@ mod tests {
             .as_u64()
             .unwrap();
         open_tab(&workspace, "Person", cx);
-        let watch = cx.update(|_, cx| cx.global::<Door>().watch.clone());
+        let watch = cx.update(|_, cx| cx.global::<ControlSocket>().watch.clone());
         let now = cx.update(|_, cx| SnapshotRevision::global(cx).read(cx).revision());
         assert!(now > first);
         assert_eq!(watch.revision_for_test(), now);
-        cx.update(|_, cx| set_control(false, cx));
-        assert!(!watch.control());
+        cx.update(|_, cx| set_enabled(false, cx));
+        assert!(!watch.enabled());
     }
 }

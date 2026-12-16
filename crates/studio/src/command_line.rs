@@ -1,6 +1,6 @@
-//! Install the `omnigraph-studio` command (spec 055, The command): put Studio's own binary where
-//! a terminal finds it, so the person, and an agent they run, can use the door's client. As Zed's
-//! "cli: install" and VS Code's "Install 'code' command in PATH" do.
+//! Install the `omnigraph-studio` command (spec 055, The command): put Studio's own binary where a
+//! terminal finds it, so the person, and an agent they run, can use the control socket's client. As
+//! Zed's "cli: install" and VS Code's "Install 'code' command in PATH" do.
 //!
 //! What each platform gets is one row of [`Placement`]: on macOS a link in `/usr/local/bin`, on
 //! the default PATH, made with an administrator's password when the folder needs one; on Linux a

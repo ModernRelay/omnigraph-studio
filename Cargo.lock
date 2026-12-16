@@ -9973,7 +9973,7 @@ dependencies = [
  "settings",
  "smol",
  "studio_actions",
- "studio_door",
+ "studio_control",
  "studio_settings",
  "studio_theme",
  "studio_ui",
@@ -10022,7 +10022,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "studio_door"
+name = "studio_control"
 version = "0.4.17"
 dependencies = [
  "gpui",

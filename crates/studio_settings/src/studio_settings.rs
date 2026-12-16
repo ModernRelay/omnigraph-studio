@@ -472,23 +472,24 @@ impl Default for ModelSettings {
     }
 }
 
-/// What agents outside Studio may do with it (spec 055).
+/// Whether other programs may control Studio through its control socket (spec 055).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
-pub struct AgentSettings {
-    /// Lets a program you run, such as a coding agent in a terminal, open and show things in
-    /// Studio's windows and save views, through `omnigraph-studio do`. It cannot write a graph
-    /// or change a setting. Off, it can only ask what Studio offers. On, the status bar says so,
-    /// and a tab an agent opened says so until you focus it.
-    #[schemars(title = "Allow agents to control Studio")]
-    pub control: bool,
+pub struct ControlSettings {
+    /// Lets a program you run, such as a coding agent in a terminal or a script, read what
+    /// Studio's windows show, open and show things in them and save views, through
+    /// `omnigraph-studio do`. It cannot write a graph or change a setting. Off, a program can
+    /// only ask what Studio offers. On, the status bar says so, and a tab a program opened says
+    /// so until you focus it.
+    #[schemars(title = "Allow other programs, such as agents, to control Studio")]
+    pub enabled: bool,
 }
 
 /// On: the person's own programs may drive Studio, and the status bar says so while they may
 /// (spec 055, The gate).
-impl Default for AgentSettings {
+impl Default for ControlSettings {
     fn default() -> Self {
-        Self { control: true }
+        Self { enabled: true }
     }
 }
 
@@ -550,8 +551,8 @@ pub struct StudioSettings {
     pub default_control_plane: String,
     #[schemars(extend("x-section" = "Models"))]
     pub models: ModelSettings,
-    #[schemars(extend("x-section" = "Agents"))]
-    pub agents: AgentSettings,
+    #[schemars(extend("x-section" = "Control"))]
+    pub control: ControlSettings,
     /// Per-graph overrides, keyed by [`overrides_key`]; edited in the settings tab's graph
     /// scope.
     #[schemars(extend("x-hidden" = true))]
@@ -630,7 +631,7 @@ impl Default for StudioSettings {
             servers: BTreeMap::new(),
             default_control_plane: OMNIGRAPH_CLOUD.to_owned(),
             models: ModelSettings::default(),
-            agents: AgentSettings::default(),
+            control: ControlSettings::default(),
             graphs: BTreeMap::new(),
             panels: BTreeMap::new(),
         }

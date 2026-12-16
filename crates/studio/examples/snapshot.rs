@@ -5,54 +5,55 @@
 //!     cargo run -p studio --example snapshot -- out.png \
 //!       'studio_graph::OpenType={"type_name":"Person"}' 'studio::ToggleActivity'
 //!
-//! Each argument after the output path is an action, `name` or `name=<json>`, dispatched after
-//! the previous one settles. `type:<text>` types text into the focused editor (`\n` is a new
-//! line); it is `editor::HandleInput` with the text. `click:<x>,<y>` clicks at a point in
-//! window pixels (half the PNG's, which is drawn at 2x), with `,cmd` or `,shift` held when
-//! added, `,right` for the secondary button and `,double` for a double click; `hover:<x>,<y>` moves the pointer there and rests; `scroll:<dx>,<dy>[,at=<x>:<y>]` scrolls once by that many pixels at the window's centre (or at that point) and rests, to set a case up without measuring; `key:<keystroke>` presses keys as the keymap sees them (`key:tab`, `key:cmd-4`);
-//! `signed-in` draws every control plane Studio holds signed in to a sample organization;
-//! `cluster-graphs` then has its first cluster answer with two graphs.
-//! `serve:<path>` runs the app until a file appears at `path`, answering the door for agents
-//! (spec 055) meanwhile, so a live agent can drive the window and later steps draw the result.
-//! `drag:<x1>,<y1>,<x2>,<y2>` presses at
-//! the first point, moves to the second in steps, and releases (`,shift` or `,cmd` held); `wait:<ms>` lets that long pass
-//! (for a write from outside to land between steps); `shot:<path>` saves the window as it
-//! is to another PNG, so one run can record the frames of a sequence; `measure:<n>[,refresh]` draws n frames
-//! after notifying the workspace (or redrawing everything) and prints their times;
-//! `measure:<n>,scroll=<dy>` first scrolls at the window's centre each frame (a zoom on the
-//! canvas; `scroll=<dx>:<dy>` scrolls sideways too), and `measure:<n>,drag=<dx>:<dy>` drags from the centre by that much a frame (a pan),
-//! both back and forth every 30 frames (`,at=<x>:<y>` puts the pointer there instead, as on the
-//! inspector; `,live` lets reads and timers land before each frame, timed and counted with it); `measure:<n>,type` types a letter into the focused
-//! field and takes it back, alternately. Each also prints the main thread's CPU time per
-//! frame, which a busy machine does not inflate, and its allocations per frame, which are
-//! exact on any machine. `record:<dir>[,fps=60][,ms=<n>]` records the rest of the run as a
-//! film (`script/demo-video`): from then on the time each step lets pass is drawn and saved
-//! every 1/fps s, paced to real time with GPUI's clock moved forward by the same step, so
-//! timers and Studio's own animations play out as in the app (motion is not reduced while
-//! recording). `ms` is how long each step is given while recording, in place of
-//! `SNAPSHOT_WAIT_MS`, and `type:` types a character at a time. A frame the same as the one
-//! before is not saved again. `record:stop` ends it; the run's end does too.
-//! `block:<action>[=<json>]` dispatches an action and prints how long it and the work it starts
-//! hold the main thread: the dispatch, the longest stretch of main-thread work and the slowest
-//! frame over the step's wait, and when the last stretch over 2 ms ended. The headless app runs
-//! background tasks on its one thread, so a stretch counts them too: it bounds what the window
-//! waits for from above, and a trace in the view tells the main thread's own part.
-//! `<dir>/timeline.json` lists each 1/fps slot's file and each step with the slot it began at,
-//! and for a click, hover or drag its point in window coordinates. `mark:<text>` does nothing
-//! but appear there, for what draws the film (a zoom, a caption). `reads:<path>`, anywhere in
-//! the steps, measures the run's reads (spec 030, `script/measure-frames --reads`): the start,
-//! and then each action, `click:` and `head:` step lasts until the session has no read out and has
-//! answered none for a second, and prints the step's reads by answer from the session's ledger,
-//! with the time to its first answer and to its last; the steps' tallies are written to `path`
-//! as JSON. `run:<command>` runs a command and waits for it (another writer's commit);
-//! `head:<ms>` waits, at most that long, for the session's branch head to move. `SNAPSHOT_WAIT_MS` (default
-//! 1500) is how long to let each step's network work finish; `SNAPSHOT_SIZE` is
-//! `WIDTHxHEIGHT` (default 1440x900). `SNAPSHOT_WINDOW_BUTTONS` draws the window's own buttons
-//! as another platform's, which this one would leave to the system: `windows`, `linux` (all
-//! three at the right) or `linux-left` (close at the left, as some desktops lay them out).
-//! Remembered tabs are not restored unless `OMNIGRAPH_STUDIO_NO_RESTORE=0`. The run
-//! keeps its state in a fresh temporary directory unless `OMNIGRAPH_STUDIO_DATA` names one, so
-//! it neither reads nor writes the app's settings or tabs.
+//! Each argument after the output path is an action, `name` or `name=<json>`, dispatched after the
+//! previous one settles. `type:<text>` types text into the focused editor (`\n` is a new line); it
+//! is `editor::HandleInput` with the text. `click:<x>,<y>` clicks at a point in window pixels (half
+//! the PNG's, which is drawn at 2x), with `,cmd` or `,shift` held when added, `,right` for the
+//! secondary button and `,double` for a double click; `hover:<x>,<y>` moves the pointer there and
+//! rests; `scroll:<dx>,<dy>[,at=<x>:<y>]` scrolls once by that many pixels at the window's centre
+//! (or at that point) and rests, to set a case up without measuring; `key:<keystroke>` presses keys
+//! as the keymap sees them (`key:tab`, `key:cmd-4`); `signed-in` draws every control plane Studio
+//! holds signed in to a sample organization; `cluster-graphs` then has its first cluster answer
+//! with two graphs. `serve:<path>` runs the app until a file appears at `path`, answering on its
+//! control socket (spec 055) meanwhile, so a live agent can drive the window and later steps draw
+//! the result. `drag:<x1>,<y1>,<x2>,<y2>` presses at the first point, moves to the second in steps,
+//! and releases (`,shift` or `,cmd` held); `wait:<ms>` lets that long pass (for a write from
+//! outside to land between steps); `shot:<path>` saves the window as it is to another PNG, so one
+//! run can record the frames of a sequence; `measure:<n>[,refresh]` draws n frames after notifying
+//! the workspace (or redrawing everything) and prints their times; `measure:<n>,scroll=<dy>` first
+//! scrolls at the window's centre each frame (a zoom on the canvas; `scroll=<dx>:<dy>` scrolls
+//! sideways too), and `measure:<n>,drag=<dx>:<dy>` drags from the centre by that much a frame (a
+//! pan), both back and forth every 30 frames (`,at=<x>:<y>` puts the pointer there instead, as on
+//! the inspector; `,live` lets reads and timers land before each frame, timed and counted with it);
+//! `measure:<n>,type` types a letter into the focused field and takes it back, alternately. Each
+//! also prints the main thread's CPU time per frame, which a busy machine does not inflate, and its
+//! allocations per frame, which are exact on any machine. `record:<dir>[,fps=60][,ms=<n>]` records
+//! the rest of the run as a film (`script/demo-video`): from then on the time each step lets pass
+//! is drawn and saved every 1/fps s, paced to real time with GPUI's clock moved forward by the same
+//! step, so timers and Studio's own animations play out as in the app (motion is not reduced while
+//! recording). `ms` is how long each step is given while recording, in place of `SNAPSHOT_WAIT_MS`,
+//! and `type:` types a character at a time. A frame the same as the one before is not saved again.
+//! `record:stop` ends it; the run's end does too. `block:<action>[=<json>]` dispatches an action
+//! and prints how long it and the work it starts hold the main thread: the dispatch, the longest
+//! stretch of main-thread work and the slowest frame over the step's wait, and when the last
+//! stretch over 2 ms ended. The headless app runs background tasks on its one thread, so a stretch
+//! counts them too: it bounds what the window waits for from above, and a trace in the view tells
+//! the main thread's own part. `<dir>/timeline.json` lists each 1/fps slot's file and each step
+//! with the slot it began at, and for a click, hover or drag its point in window coordinates.
+//! `mark:<text>` does nothing but appear there, for what draws the film (a zoom, a caption).
+//! `reads:<path>`, anywhere in the steps, measures the run's reads (spec 030,
+//! `script/measure-frames --reads`): the start, and then each action, `click:` and `head:` step
+//! lasts until the session has no read out and has answered none for a second, and prints the
+//! step's reads by answer from the session's ledger, with the time to its first answer and to its
+//! last; the steps' tallies are written to `path` as JSON. `run:<command>` runs a command and waits
+//! for it (another writer's commit); `head:<ms>` waits, at most that long, for the session's branch
+//! head to move. `SNAPSHOT_WAIT_MS` (default 1500) is how long to let each step's network work
+//! finish; `SNAPSHOT_SIZE` is `WIDTHxHEIGHT` (default 1440x900). `SNAPSHOT_WINDOW_BUTTONS` draws
+//! the window's own buttons as another platform's, which this one would leave to the system:
+//! `windows`, `linux` (all three at the right) or `linux-left` (close at the left, as some desktops
+//! lay them out). Remembered tabs are not restored unless `OMNIGRAPH_STUDIO_NO_RESTORE=0`. The run
+//! keeps its state in a fresh temporary directory unless `OMNIGRAPH_STUDIO_DATA` names one, so it
+//! neither reads nor writes the app's settings or tabs.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -1328,13 +1329,13 @@ fn main() {
             rest(&mut cx, handle, &mut recorder, wait);
             continue;
         }
-        // `serve:<path>` runs the app until a file appears at `path`, answering the door for
-        // agents meanwhile (spec 055): a run's data directory with `agents.control` on lets a
+        // `serve:<path>` runs the app until a file appears at `path`, answering on its control
+        // socket meanwhile (spec 055): a run's data directory with `control.enabled` on lets a
         // live agent drive this window, and the steps after it draw what the agent left.
         if let Some(path) = spec.strip_prefix("serve:") {
             let stop = std::path::Path::new(path.trim());
             eprintln!(
-                "serving the door in {} until {} exists",
+                "serving the control socket in {} until {} exists",
                 studio_settings::data_dir().display(),
                 stop.display()
             );

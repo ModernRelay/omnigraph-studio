@@ -1,6 +1,6 @@
 //! The client (spec 055, The client): the `omnigraph-studio` subcommands that talk to a running
-//! Studio's door, or describe what it offers, without starting the app. What they offer and
-//! how they read arguments come from the registry's own description (`registry::offered`), the
+//! Studio's control socket, or describe what it offers, without starting the app. What they offer
+//! and how they read arguments come from the registry's own description (`registry::offered`), the
 //! same one the running Studio has, so the client cannot disagree with the binary.
 //!
 //! ```text
@@ -19,7 +19,7 @@ use studio_actions::registry::{self, Description};
 
 use crate::check::check;
 use crate::endpoint::{self, Place};
-use crate::protocol::{AnswerLine, Code, DoorError, MAX_ANSWER_BYTES};
+use crate::protocol::{AnswerLine, CallError, Code, MAX_ANSWER_BYTES};
 
 /// Done.
 pub const EXIT_DONE: i32 = 0;
@@ -29,7 +29,7 @@ pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 /// The window was not found or is ambiguous; nothing was done.
 pub const EXIT_WINDOW: i32 = 3;
-/// Studio is not running, or its door cannot be reached.
+/// Studio is not running, or its control socket cannot be reached.
 pub const EXIT_UNREACHABLE: i32 = 4;
 
 const SUBCOMMANDS: [&str; 8] = [
@@ -39,8 +39,9 @@ const SUBCOMMANDS: [&str; 8] = [
 pub const USAGE: &str = "\
 Usage: omnigraph-studio <command>
 
-Commands that talk to the running Studio, while Settings › Agents › Allow
-agents to control Studio is on (as it is unless turned off):
+Commands that talk to the running Studio through its control socket, while
+Settings › Control › Allow other programs, such as agents, to control Studio
+is on (as it is unless turned off):
   view [--window W] [--json]       What Studio's windows show, by identifiers
   do <name> [key=value …] [--args JSON] [--window W] [--json]
                                    Run an action offered to agents
@@ -56,7 +57,7 @@ Studio's palette command \"Studio: install command\" puts omnigraph-studio on PA
 
 Exit codes: 0 done, 1 refused or failed, 2 bad command line or arguments,
 3 window not found or ambiguous (nothing done), 4 Studio not running or its
-door unreachable.
+control socket unreachable.
 ";
 
 /// Whether `first`, the first argument after the program, is one of the client's subcommands.
@@ -487,18 +488,18 @@ fn takes_text(property: &Value, root: &Value) -> bool {
     }
 }
 
-/// A connection to the door, for one call.
-struct Door {
+/// A connection to the control socket, for one call.
+struct Socket {
     lines: BufReader<Box<dyn Read + Send>>,
     writer: Box<dyn Write + Send>,
     next: u64,
 }
 
-impl Door {
+impl Socket {
     fn open(place: &Place) -> Result<Self, String> {
         let connection = endpoint::connect(place).map_err(|_| {
             format!(
-                "Studio is not running for this data directory, or its door is closed: nothing answers at {}. Start Studio, or set OMNIGRAPH_STUDIO_DATA to the data directory of the Studio you mean.",
+                "Studio is not running for this data directory, or its control socket is closed: nothing answers at {}. Start Studio, or set OMNIGRAPH_STUDIO_DATA to the data directory of the Studio you mean.",
                 place.describe()
             )
         })?;
@@ -517,15 +518,15 @@ impl Door {
         self.writer
             .write_all(text.as_bytes())
             .and_then(|()| self.writer.flush())
-            .map_err(|error| format!("Studio closed the door: {error}"))
+            .map_err(|error| format!("Studio closed the control socket: {error}"))
     }
 
-    /// The next answer to the call `id`, or none when Studio closed the connection. A line
-    /// longer than the door's answers, one that answers another call, or one that is not
-    /// exactly one result or error, is a failure. A door that holds all its connections says
+    /// The next answer to the call `id`, or none when Studio closed the connection. A line longer
+    /// than the control socket's answers, one that answers another call, or one that is not exactly
+    /// one result or error, is a failure. A control socket that holds all its connections says
     /// `busy` under no id, and that answers any call.
-    fn read(&mut self, id: u64) -> Option<Result<Value, DoorError>> {
-        let failed = |message: String| Some(Err(DoorError::new(Code::Failed, message)));
+    fn read(&mut self, id: u64) -> Option<Result<Value, CallError>> {
+        let failed = |message: String| Some(Err(CallError::new(Code::Failed, message)));
         let mut line = Vec::new();
         let limit = MAX_ANSWER_BYTES as u64 + 2;
         match (&mut self.lines).take(limit).read_until(b'\n', &mut line) {
@@ -534,7 +535,7 @@ impl Door {
         }
         if !line.ends_with(b"\n") && line.len() as u64 >= limit {
             return failed(format!(
-                "Studio answered with more than the door's {MAX_ANSWER_BYTES} bytes."
+                "Studio answered with more than the control socket's {MAX_ANSWER_BYTES} bytes."
             ));
         }
         let answer: AnswerLine = match serde_json::from_slice(&line) {
@@ -559,23 +560,24 @@ impl Door {
         Some(answer.into_answer())
     }
 
-    /// Sends a call and reads its answer. A door that holds all its connections says `busy`
-    /// and closes at once, perhaps before the call is written, so the answer is read even then.
-    fn call(&mut self, method: &str, params: Value) -> Result<Result<Value, DoorError>, String> {
+    /// Sends a call and reads its answer. A control socket that holds all its connections says
+    /// `busy` and closes at once, perhaps before the call is written, so the answer is read even
+    /// then.
+    fn call(&mut self, method: &str, params: Value) -> Result<Result<Value, CallError>, String> {
         let id = self.next;
         let sent = self.send(method, params);
         match self.read(id) {
             Some(answer) => Ok(answer),
-            None => Err(sent
-                .err()
-                .unwrap_or_else(|| "Studio closed the door before it answered.".to_owned())),
+            None => Err(sent.err().unwrap_or_else(|| {
+                "Studio closed the control socket before it answered.".to_owned()
+            })),
         }
     }
 }
 
 /// Says a refusal: as JSON on `out` with `--json`, else its message on `err`; its exit code.
 fn refused(
-    error: &DoorError,
+    error: &CallError,
     json: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -613,12 +615,12 @@ fn view(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> std::io::Result<i32> {
-    let mut door = match Door::open(place) {
-        Ok(door) => door,
+    let mut socket = match Socket::open(place) {
+        Ok(socket) => socket,
         Err(message) => return unreachable(&message, err),
     };
     let params = json!({"window": parsed.window});
-    match door.call("view", params) {
+    match socket.call("view", params) {
         Ok(Ok(snapshot)) => {
             print_json(out, &snapshot)?;
             Ok(EXIT_DONE)
@@ -661,21 +663,21 @@ fn run_action(
         )?;
         return Ok(EXIT_USAGE);
     }
-    let mut door = match Door::open(place) {
-        Ok(door) => door,
+    let mut socket = match Socket::open(place) {
+        Ok(socket) => socket,
         Err(message) => return unreachable(&message, err),
     };
     // The running Studio's registry is checked against this binary's, which read the
-    // arguments: a door that does not answer `help` is not asked to run anything.
-    let help = match door.call("help", Value::Null) {
+    // arguments: a control socket that does not answer `help` is not asked to run anything.
+    let help = match socket.call("help", Value::Null) {
         Ok(Ok(help)) => help,
         Ok(Err(error)) => return refused(&error, parsed.json, out, err),
         Err(message) => return unreachable(&message, err),
     };
     let Some(theirs) = help.get("registry").and_then(Value::as_str) else {
-        let error = DoorError::new(
+        let error = CallError::new(
             Code::Failed,
-            "The door's help names no registry: it is not a Studio this client knows.",
+            "The control socket's help names no registry: it is not a Studio this client knows.",
         );
         return refused(&error, parsed.json, out, err);
     };
@@ -687,7 +689,7 @@ fn run_action(
         )?;
     }
     let params = json!({"name": name, "args": args, "window": parsed.window});
-    match door.call("do", params) {
+    match socket.call("do", params) {
         Ok(Ok(result)) => {
             if parsed.json {
                 print_json(out, &result)?;
@@ -757,22 +759,22 @@ fn events(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> std::io::Result<i32> {
-    let mut door = match Door::open(place) {
-        Ok(door) => door,
+    let mut socket = match Socket::open(place) {
+        Ok(socket) => socket,
         Err(message) => return unreachable(&message, err),
     };
-    let id = door.next;
-    if let Err(message) = door.send("events", Value::Null) {
+    let id = socket.next;
+    if let Err(message) = socket.send("events", Value::Null) {
         return unreachable(&message, err);
     }
     loop {
-        match door.read(id) {
+        match socket.read(id) {
             Some(Ok(event)) => {
                 writeln!(out, "{event}")?;
                 out.flush()?;
             }
             Some(Err(error)) => return refused(&error, false, out, err),
-            None => return unreachable("Studio closed the door.", err),
+            None => return unreachable("Studio closed the control socket.", err),
         }
     }
 }
@@ -880,12 +882,12 @@ mod tests {
         );
     }
 
-    /// Against a door that answers, each answer's code is the client's exit code: 0 done, 1
-    /// refused, 2 bad arguments, 3 no such window or an ambiguous one, 4 busy; `--json` prints
+    /// Against a control socket that answers, each answer's code is the client's exit code: 0 done,
+    /// 1 refused, 2 bad arguments, 3 no such window or an ambiguous one, 4 busy; `--json` prints
     /// the error with its code.
     #[cfg(unix)]
     #[test]
-    fn the_client_exits_with_the_doors_answer() {
+    fn the_client_exits_with_the_control_sockets_answer() {
         use std::sync::Arc;
 
         use crate::transport::{Limits, Watch, serve};
@@ -908,18 +910,18 @@ mod tests {
                     .unwrap_or("")
                     .to_owned();
                 let answer = match window.as_str() {
-                    "refuse" => Err(DoorError::refused()),
-                    "window:9" => Err(DoorError::new(
+                    "refuse" => Err(CallError::refused()),
+                    "window:9" => Err(CallError::new(
                         Code::WindowNotFound,
                         "Studio has no window window:9.",
                     )),
-                    "both" => Err(DoorError {
+                    "both" => Err(CallError {
                         candidates: vec![json!({"id": "window:1"}), json!({"id": "window:2"})],
-                        ..DoorError::new(Code::Ambiguous, "Two windows.")
+                        ..CallError::new(Code::Ambiguous, "Two windows.")
                     }),
-                    "args" => Err(DoorError {
+                    "args" => Err(CallError {
                         field: Some("tab".into()),
-                        ..DoorError::new(Code::BadArgs, "`tab` is required")
+                        ..CallError::new(Code::BadArgs, "`tab` is required")
                     }),
                     _ => Ok(
                         json!({"window": "window:1", "revision": 7, "changed": {"tabs_closed": ["tab:3"]}}),
@@ -969,16 +971,16 @@ mod tests {
         assert!(out.contains("\"refused\""));
     }
 
-    /// The client trusts only an answer it can tie to its call: one line within the door's
-    /// cap, under its id, with exactly one of a result and an error. A door whose `help`
-    /// fails is not asked to run anything.
+    /// The client trusts only an answer it can tie to its call: one line within the control
+    /// socket's cap, under its id, with exactly one of a result and an error. A control socket
+    /// whose `help` fails is not asked to run anything.
     #[cfg(unix)]
     #[test]
     fn the_client_refuses_answers_it_cannot_trust() {
         use std::io::{BufRead as _, BufReader};
         use std::sync::{Arc, Mutex};
 
-        /// A door that answers each call's line with what `answer` makes of it, and keeps
+        /// A control socket that answers each call's line with what `answer` makes of it, and keeps
         /// every method it was asked.
         fn scripted(
             answer: fn(&Value) -> String,
@@ -1036,7 +1038,7 @@ mod tests {
         });
         let (code, err) = run(&place, &view);
         assert_eq!(code, EXIT_FAILED);
-        assert!(err.contains("more than the door's"), "{err}");
+        assert!(err.contains("more than the control socket's"), "{err}");
 
         let (_dir, place, asked) = scripted(|call| {
             json!({"id": call["id"], "error": {"code": "failed", "message": "no help"}}).to_string()

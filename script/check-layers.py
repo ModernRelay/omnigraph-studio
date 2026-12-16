@@ -26,6 +26,7 @@ LAYERS = {
     "filter_words": 3,
     "studio_workspace": 4,
     "change_cards": 4,
+    "studio_control": 5,
     "command_palette": 5,
     "type_table": 5,
     "relationship_tree": 5,
@@ -33,7 +34,6 @@ LAYERS = {
     "query_editor": 5,
     "review": 5,
     "history": 5,
-    "studio_door": 5,
     "studio": 6,
     "studio_bench": 6,
 }
