@@ -493,6 +493,17 @@ impl Default for ControlSettings {
     }
 }
 
+impl StudioSettings {
+    /// These settings with every consent the person gives in them taken back: what applies where
+    /// the person's choice could not be read, as when the file does not read or a value under
+    /// `control` does not fit. A consent is the person's to give, so Studio never assumes it
+    /// from a default it could not check against their file (spec 055, The gate).
+    pub fn withholding_consent(mut self) -> Self {
+        self.control.enabled = false;
+        self
+    }
+}
+
 /// Omnigraph Cloud's control plane, which Studio offers by default (spec 021).
 pub const OMNIGRAPH_CLOUD: &str = "https://platform.omnigraph.dev";
 
@@ -1130,10 +1141,7 @@ impl StudioSettings {
 /// Loads the settings file and applies it. Call after `settings::init`.
 pub fn init(cx: &mut App) {
     let (reading, modified, error) = read_file();
-    let (settings, problems) = match reading {
-        Some(reading) => (reading.settings, reading.problems),
-        None => (StudioSettings::default(), Vec::new()),
-    };
+    let (settings, problems) = in_effect(reading, StudioSettings::default());
     cx.set_global(SettingsFileState {
         modified,
         error,
@@ -1223,12 +1231,25 @@ fn notify(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// The settings that apply after a reading of the file, and its problems: what it says, or,
+/// when it did not read, `before` (the defaults at a start, else the settings in effect) with
+/// every consent withheld, since the file may have withheld it.
+fn in_effect(reading: Option<Reading>, before: StudioSettings) -> (StudioSettings, Vec<String>) {
+    match reading {
+        Some(reading) => (reading.settings, reading.problems),
+        None => (before.withholding_consent(), Vec::new()),
+    }
+}
+
 /// What the settings file says, or `None` with the problem when its syntax is broken or it
 /// cannot be read. A missing file is the defaults.
 fn read_file() -> (Option<Reading>, Option<SystemTime>, Option<String>) {
-    let path = settings_path();
-    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let text = match std::fs::read_to_string(&path) {
+    read_file_at(&settings_path())
+}
+
+fn read_file_at(path: &std::path::Path) -> (Option<Reading>, Option<SystemTime>, Option<String>) {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let defaults = Reading {
@@ -1237,17 +1258,18 @@ fn read_file() -> (Option<Reading>, Option<SystemTime>, Option<String>) {
             };
             return (Some(defaults), modified, None);
         }
-        Err(error) => return (None, modified, Some(unreadable(&path, &error.to_string()))),
+        Err(error) => return (None, modified, Some(unreadable(path, &error.to_string()))),
     };
     match StudioSettings::read(&text) {
         Ok(reading) => (Some(reading), modified, None),
-        Err(error) => (None, modified, Some(unreadable(&path, &error))),
+        Err(error) => (None, modified, Some(unreadable(path, &error))),
     }
 }
 
 fn unreadable(path: &std::path::Path, error: &str) -> String {
     format!(
-        "{} could not be read: {error}. The settings in effect stay until it reads again.",
+        "{} could not be read: {error}. The settings in effect stay until it reads again, but \
+         other programs may not control Studio meanwhile.",
         path.display()
     )
 }
@@ -1518,18 +1540,12 @@ fn watch(cx: &mut App) {
                     }
                     state.modified = modified;
                     state.error = error;
-                    match reading {
-                        Some(reading) => {
-                            state.problems = reading.problems;
-                            apply(reading.settings, cx);
-                        }
-                        // Broken syntax keeps the settings in effect; the problem is shown
-                        // until the file reads again, without those of an earlier version.
-                        None => {
-                            state.problems.clear();
-                            notify(cx);
-                        }
-                    }
+                    // Broken syntax keeps the settings in effect but the consents in them; the
+                    // problem is shown until the file reads again, without those of an earlier
+                    // version.
+                    let (settings, problems) = in_effect(reading, StudioSettings::get(cx).clone());
+                    cx.global_mut::<SettingsFileState>().problems = problems;
+                    apply(settings, cx);
                 });
             }
         }
@@ -1540,6 +1556,39 @@ fn watch(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A settings file that does not read leaves other programs unable to control Studio, at a
+    /// start and while Studio runs: the file may have said so, and its default, consent, is the
+    /// person's to give (spec 055). A missing file is the defaults, the gate open.
+    #[test]
+    fn a_file_that_does_not_read_withholds_consent() {
+        let dir = std::env::temp_dir().join(format!("studio-consent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::remove_file(&path).ok();
+        let (reading, _, error) = read_file_at(&path);
+        assert_eq!(error, None);
+        assert!(
+            in_effect(reading, StudioSettings::default())
+                .0
+                .control
+                .enabled
+        );
+
+        std::fs::write(&path, "{ \"control\": { \"enabled\": false ").unwrap();
+        let (reading, _, error) = read_file_at(&path);
+        assert!(error.is_some());
+        let (at_start, _) = in_effect(reading.clone(), StudioSettings::default());
+        assert!(!at_start.control.enabled, "a start with a broken file");
+        let running = StudioSettings {
+            ui_font_size: 17.,
+            ..StudioSettings::default()
+        };
+        let (kept, _) = in_effect(reading, running);
+        assert!(!kept.control.enabled, "a reload of a broken file");
+        assert_eq!(kept.ui_font_size, 17., "the other settings in effect stay");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// The settings of `text`, read as Studio reads its file, which must have no problem.
     fn read_clean(text: &str) -> StudioSettings {
