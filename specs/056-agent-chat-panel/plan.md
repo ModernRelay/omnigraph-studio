@@ -1011,6 +1011,31 @@ The integration also found that one storage test took 23 s of a core and starved
 beside it. It now measures as it goes (6 s), and asserts what merged saves promise rather than
 an order the write thread may not keep.
 
+### Fourth review (Codex, #232 at `a87e6ea3`)
+
+A Codex review of an older head, before #232 was rebased onto the file per session and gained
+delivery by echo, Windows creation in its job, conversation locks and models from each program.
+Each finding was checked against the current code first; all nine held there, two of them in a
+changed form (3, 5). Each fix closes the class named, with a regression test that fails on the
+old behaviour.
+
+| # | Finding | Outcome |
+|---|---|---|
+| 1 | A Codex file approval kept the patch first announced: `item/fileChange/patchUpdated` was ignored | Fixed: an item's changes are set in one place, on `item/started` and on every revision; an approval that rests on them is withdrawn and asked again under a new instance, so a decision on the card that showed the old diff reaches nothing; a revision Studio cannot show whole is declined (`a_revised_patch_asks_again_about_what_it_now_changes`). The notification is in 0.170.0's protocol (`FileChangePatchUpdatedNotification`); a command's approval carries its command whole, so no other notification changes what a waiting approval allows |
+| 2 | A folder check was cached for good, and the supervisor entered whatever the path led to | Fixed: the supervisor checks, after making Studio's own folder and just before the program is found, that the folder is a folder whose canonical path is the launch's own, and refuses anything else, said; the panel looks at the folder again when a run ends (`a_folder_that_now_leads_elsewhere_starts_nothing`) |
+| 3 | A folder whose path is not UTF-8 made the session's file empty | Held in the file per session too: the save wrote no bytes over the session. Fixed: a session, a journal step or the index that cannot be written as JSON writes nothing and says so, the file kept whole; a picked folder whose path is not text is refused, said, and a working folder that leads to one is refused (`a_session_that_cannot_be_written_leaves_its_file_whole`, `a_folder_whose_path_is_not_text_is_refused`, `a_picked_folder_whose_path_is_not_text_is_not_taken`) |
+| 4 | Turning local agents off left a look, its sign-in checks and later agents running; the PATH search had no Stop | Fixed: every look and question of models lives as long as local agents stay on (`found::Probes`); turned off, the program under way is ended, the PATH search ends, no other starts, and nothing under way is taken in (`turning_local_agents_off_stops_every_probe`, `a_stopped_look_ends_its_probe_and_starts_no_other`, `a_stopped_question_ends_its_program`) |
+| 5 | Windows found `codex.cmd` by `PATHEXT` and launched the bare name | Held after Windows creation moved into Studio's `CreateProcessW`: it resolves as std does, adding only `.exe`. Fixed: `path::locate` is the one search on every platform, and a launch starts the file it found by its whole path, a batch file under `cmd.exe` (`the_program_a_look_finds_is_the_one_a_launch_starts`, run on Windows in CI) |
+| 6 | Stop during a Codex startup that never answered left the program starting for good | Fixed: Stop ends any program still starting, said, so the next message starts another (`stop_while_the_program_starts_ends_it`) |
+| 7 | The demo made an idle Codex conversation Claude Code's, and a restart handed Codex's thread to `claude --resume` | Held: the running session's conversation carried its agent, but the file kept only its id and folder. Fixed: kept as one value with its agent's program (`provider_conversation`); one of another agent, or of a program Studio does not run, is never resumed (`a_kept_conversation_stays_its_agents_across_the_demo`, `a_restored_conversation_resumes_or_says_it_starts_fresh`) |
+| 8 | The version and sign-in checks never read their error stream, and an unanswered check counted as ready | Fixed: both streams of every probe are read to their end (one function lets the error stream go, the question of models' too); a check that could not run or did not answer leaves the agent `Unanswered`, not usable, said (`a_probe_reads_all_a_program_writes_and_an_unanswered_check_is_unknown`) |
+| 9 | The working folder could be picked only with the pointer | Fixed: `PickWorkingFolder`, the person's, bound in the composer and the panel on every platform; the chip runs it and its tooltip names the key (`the_working_folder_is_picked_from_the_keyboard`) |
+
+Left open: Codex's `thread/settings/updated` says a thread's approval policy or sandbox changed;
+the server sends it only when a client asks for the change, and Studio asks for none, so it is
+not read. Between the supervisor's check of the folder and the program's start the folder can
+still be swapped; closing that needs the program to enter the folder by a handle Studio opened.
+
 ## Acceptance matrix (signed-in Claude Code)
 
 Run on 2026-12-15 against Claude Code 2.1.328 (Sonnet 5.5), signed in with the box's provisioned
@@ -1244,6 +1269,19 @@ blocking that is now shipped as a known gap, each still open:
   live agent and its conversation, resumable where it ran
   (`a_live_session_read_after_studio_was_killed_mid_turn_resumes_its_agent`). `agent_chat` 136
   (three runs) and `agent_provider` 152 tests pass; clippy for Linux, macOS and Windows.
+- 2026-12-16: the fourth review (Codex, #232 at `a87e6ea3`; Corrections). Checked: codex-cli
+  0.170.0's `codex app-server generate-ts` lists `item/fileChange/patchUpdated` with
+  `{threadId, turnId, itemId, changes}`, each change `{path, kind, diff}`, and no other server
+  notification that revises a request's content. Each regression test was run against the old
+  behaviour and failed: the revised patch was never asked again (the test waited 5 s for an
+  approval); the launch entered a folder replaced by a link; the save wrote an empty file over
+  the session; a stopped look still asked every agent and took in what it found; a Stop left a
+  starting program starting; a kept Codex thread was resumed by Claude Code after the demo; a
+  probe whose error stream was left unread waited its 10 s on a full pipe. Finding 9's action did
+  not exist before, so its test could not be built against the old code. The
+  Windows test (a look and a launch of an installed `agent.cmd` with no `.exe`) runs in CI only.
+  `agent_chat` 142 (three runs) and `agent_provider` 159 tests pass, `studio_actions` and
+  `studio` pass; clippy for Linux (the four crates), and for macOS and Windows (`agent_provider`).
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
