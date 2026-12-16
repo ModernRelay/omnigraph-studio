@@ -54,12 +54,11 @@ pub struct Head {
     /// Its agent was working when the record was made.
     #[serde(default)]
     pub working: bool,
-    /// The provider's own conversation and the folder it ran in
-    /// ([`SavedSession::provider_session`]), held from the first record after the agent names it.
+    /// The provider's own conversation, whose it is and where it ran
+    /// ([`SavedSession::provider_conversation`]), held from the first record after the agent
+    /// names it.
     #[serde(default)]
-    pub provider_session: Option<String>,
-    #[serde(default)]
-    pub provider_session_folder: Option<std::path::PathBuf>,
+    pub provider_conversation: Option<crate::sessions::KeptConversation>,
     /// The folder picked for the session ([`SavedSession::folder`]).
     #[serde(default)]
     pub folder: Option<std::path::PathBuf>,

@@ -507,16 +507,11 @@ impl LiveSession {
         self.model = saved.model();
         self.effort = saved.effort.clone();
         self.demo = saved.demo;
-        // One kept without its folder cannot be shown to have run where the next would.
+        // Kept with the agent that named it, never taken for the session's agent now.
         self.provider_session = saved
-            .provider_session
-            .clone()
-            .zip(saved.provider_session_folder.clone())
-            .map(|(id, folder)| ProviderSession {
-                id,
-                provider: self.provider,
-                folder,
-            });
+            .provider_conversation
+            .as_ref()
+            .and_then(ProviderSession::of_kept);
         self.folder = saved.folder.clone();
         if let Some(folder) = self.folder.clone() {
             crate::launch::check_folder(folder, false, cx);
@@ -1193,11 +1188,7 @@ impl LiveSession {
                 .usage
                 .map(|usage| (usage.used, usage.window)),
             working,
-            provider_session: self.provider_session.as_ref().map(|kept| kept.id.clone()),
-            provider_session_folder: self
-                .provider_session
-                .as_ref()
-                .map(|kept| kept.folder.clone()),
+            provider_conversation: self.provider_session.as_ref().map(ProviderSession::kept),
             folder: self.folder.clone(),
         }
     }
