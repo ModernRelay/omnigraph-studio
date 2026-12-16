@@ -25,6 +25,11 @@ pub struct Budget {
     /// The most one session keeps at rest, in its own file; its earliest entries go first,
     /// whole.
     pub session_bytes: usize,
+    /// The most a session holds of its conversation while it is open, weighed as its kept form
+    /// (the text it would keep): past it, its earliest entries are let go whole, with what was
+    /// made from them, down to three quarters of it, and a notice in their place says how many,
+    /// as a kept session's does. The turn the agent is on is never let go.
+    pub live_session_bytes: usize,
     /// The most sessions the history keeps; the least recently used go first.
     pub sessions: usize,
     /// The most bytes the history's sessions take together, each measured as written; the
@@ -66,6 +71,7 @@ pub const BUDGET: Budget = Budget {
     waiting_messages: 16,
     entry_bytes: 128 << 10,
     session_bytes: 1 << 20,
+    live_session_bytes: 4 << 20,
     sessions: 200,
     history_bytes: 32 << 20,
     file_read_bytes: 4 << 20,
@@ -108,6 +114,8 @@ mod tests {
         assert!(budget.draft_bytes <= budget.entry_bytes);
         assert!(budget.entry_bytes * 4 <= budget.session_bytes);
         assert!(budget.session_bytes * 8 <= budget.history_bytes);
+        // An open session shows at least what its file keeps.
+        assert!(budget.session_bytes * 2 <= budget.live_session_bytes);
         assert!(budget.session_bytes + 1024 <= budget.file_read_bytes);
         assert!(budget.entry_bytes + budget.meta_bytes * 8 <= budget.journal_step_bytes);
         assert!(budget.journal_step_bytes * 2 <= budget.journal_bytes);

@@ -425,6 +425,84 @@ impl Conversation {
         self.unsettled.borrow_mut().insert(index);
     }
 
+    /// The first entry a turn still writes into (its trace, its reply) or that still streams:
+    /// the entries before it may be let go.
+    pub fn first_held(&self) -> usize {
+        self.traces
+            .values()
+            .chain(self.replies.values())
+            .chain(self.streaming.first())
+            .copied()
+            .min()
+            .unwrap_or(self.entries.len())
+    }
+
+    /// Lets the first `count` entries go, whole, with `notice` in their place, to keep a
+    /// session within its budget while it is open (fourth review of #235, finding 4). What was
+    /// made from them goes with them: the places of their items and messages, and the marks of
+    /// what changed, streams or moves; every later entry moves up. Only entries before
+    /// [`Self::first_held`] go.
+    pub fn release_front(&mut self, count: usize, notice: EntryKind, now: Instant) {
+        let count = count.min(self.first_held());
+        if count == 0 {
+            return;
+        }
+        // Entry `index` after the release: `None` when it went.
+        let moved = |index: usize| index.checked_sub(count).map(|index| index + 1);
+        self.entries.splice(
+            ..count,
+            [Entry {
+                kind: notice,
+                appeared: now,
+            }],
+        );
+        for map in [&mut self.traces, &mut self.replies] {
+            map.retain(|_, index| match moved(*index) {
+                Some(now) => {
+                    *index = now;
+                    true
+                }
+                None => false,
+            });
+        }
+        let live = self.live.clone();
+        self.items.retain(|_, place| match place {
+            Place::Trace(entry, ..) => match moved(*entry) {
+                Some(now) => {
+                    *entry = now;
+                    true
+                }
+                None => false,
+            },
+            // A message of a turn that ended takes no more text.
+            Place::Message(turn) => live.contains(turn),
+            Place::Hidden => true,
+        });
+        self.written.retain(|_, written| {
+            let entry = match written {
+                Written::Reply(entry) | Written::Note(entry, _) => entry,
+            };
+            match moved(*entry) {
+                Some(now) => {
+                    *entry = now;
+                    true
+                }
+                None => false,
+            }
+        });
+        self.changed = self
+            .changed
+            .iter()
+            .filter_map(|&index| moved(index))
+            .collect();
+        self.changed.push(0);
+        for set in [&mut self.touched, &mut self.streaming] {
+            *set = set.iter().filter_map(|&index| moved(index)).collect();
+        }
+        let unsettled = self.unsettled.get_mut();
+        *unsettled = unsettled.iter().filter_map(|&index| moved(index)).collect();
+    }
+
     /// The person's message. What a turn writes after it starts below it; a turn that still
     /// writes keeps writing into its own reply.
     pub fn push_user(&mut self, text: String, now: Instant) {
@@ -1650,6 +1728,109 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    /// Fourth review of #235, finding 4: an open session lets its earliest entries go to stay
+    /// within its budget. The turn the agent is on stays whole, and what it writes next, into
+    /// its reply, its tools and its trace, lands where they now are.
+    #[test]
+    fn letting_the_earliest_entries_go_keeps_the_running_turn_whole() {
+        let now = Instant::now();
+        let mut conversation = Conversation::default();
+        let (one, two) = (TurnId(1), TurnId(2));
+        let message = |turn, item| AgentEvent::ItemStarted {
+            turn,
+            item: ItemId(item),
+            shape: ItemShape::text(ItemKind::Message),
+        };
+        let delta = |item, text: &str| AgentEvent::ItemDelta {
+            item: ItemId(item),
+            text: text.to_owned(),
+        };
+        conversation.push_user("one".to_owned(), now);
+        for event in [
+            AgentEvent::TurnAccepted { turn: one },
+            AgentEvent::TurnStarted { turn: one },
+            message(one, 1),
+            delta(1, "first"),
+            AgentEvent::TurnEnded {
+                turn: one,
+                end: TurnEnd::Done,
+            },
+        ] {
+            conversation.apply(event, now);
+        }
+        // Its reply shown whole: no longer streaming, it may go.
+        conversation.advance(Duration::from_secs(60), now, true);
+        conversation.push_user("two".to_owned(), now);
+        for event in [
+            AgentEvent::TurnAccepted { turn: two },
+            AgentEvent::TurnStarted { turn: two },
+            AgentEvent::ItemStarted {
+                turn: two,
+                item: ItemId(2),
+                shape: ItemShape::tool(ToolKind::Command, Presentation::of(ToolKind::Command)),
+            },
+            message(two, 3),
+            delta(3, "second"),
+        ] {
+            conversation.apply(event, now);
+        }
+        let held = conversation.first_held();
+        assert!(
+            matches!(conversation.entries[held].kind, EntryKind::Trace(_)),
+            "the running turn's trace is the first held"
+        );
+        conversation.take_changed();
+        conversation.release_front(
+            usize::MAX,
+            EntryKind::Notice {
+                text: "gone".to_owned(),
+                error: false,
+            },
+            now,
+        );
+        assert_eq!(
+            conversation.entries.len(),
+            3,
+            "the notice, the trace, the reply"
+        );
+        assert!(
+            conversation.items.len() <= 2,
+            "the places of what went went too"
+        );
+        assert_eq!(conversation.take_changed(), [0], "the notice is measured");
+
+        for event in [
+            delta(3, " and more"),
+            AgentEvent::ItemFinished {
+                item: ItemId(2),
+                outcome: Outcome::Done,
+                presentation: Presentation::of(ToolKind::Command),
+                summary: None,
+                content: None,
+            },
+            AgentEvent::TurnEnded {
+                turn: two,
+                end: TurnEnd::Done,
+            },
+        ] {
+            conversation.apply(event, now);
+        }
+        conversation.advance(Duration::from_secs(60), now, true);
+        let EntryKind::Reply(reply) = &conversation.entries[2].kind else {
+            panic!("the reply moved up")
+        };
+        assert_eq!(reply.shown, "second and more");
+        let EntryKind::Trace(trace) = &conversation.entries[1].kind else {
+            panic!("the trace moved up")
+        };
+        assert!(trace.ended.is_some(), "and the turn ended in it");
+        let done = trace.steps.iter().any(|step| {
+            matches!(step, Step::Phase(phase)
+                if phase.calls().iter().any(|call| call.status == ToolStatus::Done))
+        });
+        assert!(done, "its tool finished where it is");
     }
 
     /// Second review of PR #232, finding 13: a correction found its text by searching the
