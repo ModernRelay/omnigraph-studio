@@ -466,6 +466,16 @@ impl Assembler {
         vec![AgentEvent::TurnStalled { turn, waited }]
     }
 
+    /// Whether the watchdog has anything to watch: a turn that may stall, or a Stop whose
+    /// deadline runs. With neither, nothing is due, and the watchdog waits on no clock.
+    pub fn watching(&self) -> bool {
+        self.stalling().is_some()
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.cancelling.is_some())
+    }
+
     /// When [`Assembler::check`] next has something to say, if anything waits.
     pub fn deadline(&self) -> Option<Instant> {
         self.stalling().map(|(_, since)| since + self.stall_after)
