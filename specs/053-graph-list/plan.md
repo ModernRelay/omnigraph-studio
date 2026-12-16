@@ -407,6 +407,7 @@ disables the token field.
 | 2026-12-04 | The one-time move with an operator file the CLI wrote | Joint check 4 | Holds, the key that resolves to nothing left in place |
 | 2026-12-04 | Live Omnigraph Cloud sign-in, cluster graphs, a colleague's link, no access, a cluster made again | Manual, on a Mac | Not yet run: needs a browser and a keychain |
 | 2026-12-14 | A reopened window shows its graphs from the turn it exists (Correction 35) | `studio` `a_reopened_window_is_never_without_its_graph`: two saved windows reopened, every window checked after each turn of the executor | Pass. Before, a window had no graph after the third turn |
+| 2026-12-15 | Remove and Update wait for a window opening with the graph; one endpoint, one window (Correction 36) | `studio` `remove_waits_for_a_window_opening_with_the_graph`, `update_waits_for_a_window_opening_with_the_graph` (an operator-file target moved from port 8787 to 9797), `one_endpoint_gets_one_window_whichever_address_asks` | Pass; each failed with its fix taken out (spec 002, validation log, 2026-12-15) |
 
 ## Corrections
 
@@ -652,3 +653,14 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     (`studio::graph_windows::open_window_with`), so no window exists without its graphs; with
     none left, it opens one window asking for a graph. Links that come meanwhile still wait for
     the start.
+36. **A window being opened has its graph** (2026-12-15, from a second review of #221; Correction
+    16). Remove and Update asked only whether a built window had the graph open, so either could
+    delete or move what Studio keeps of a graph while GPUI was building a window with it, and the
+    window then saved its tabs under the old address. Whether a graph is in a window, open or
+    opening, is now one registry's (`studio_workspace::graph_windows`, spec 002, Links), which
+    Remove, Update and the palette's row ask by the address the window's session saves under:
+    Remove and Update are refused with "Close GRAPH in its window first", and the row says
+    "Opening in a new window". The registry keys a graph by the endpoint its session connects to,
+    so a managed cluster's graph and the same graph listed by hand at the cluster's data endpoint
+    are one graph there: asked for together, the second waits for the first's window and is
+    refused as open on another connection.

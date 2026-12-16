@@ -100,6 +100,11 @@ pub struct Dock<V = AnyView> {
     pub position: PanelPosition,
     pub panels: Vec<PanelEntry<V>>,
     pub active: usize,
+    /// The panel a graph's saved state chose for the dock while the dock does not hold it yet:
+    /// a window's graph is restored as the window is built, before the features add their
+    /// panels, so the choice is held here and applied when the panel is added
+    /// ([`Self::choose`]). Until then it is what the dock saves ([`Self::chosen_id`]).
+    chosen: Option<SharedString>,
     pub open: bool,
     /// Width of a side dock or height of the bottom dock, in pixels; dragged by its edge.
     pub size: f32,
@@ -146,6 +151,7 @@ impl<V> Dock<V> {
             position,
             panels: Vec::new(),
             active: 0,
+            chosen: None,
             open,
             size: position.default_size(),
         }
@@ -169,6 +175,27 @@ impl<V> Dock<V> {
         self.active_panel().map(|panel| panel.id.clone())
     }
 
+    /// The panel the dock shows, as its graph's state saves it: the one chosen for it while
+    /// that one has not been added ([`Self::choose`]), else the active one. A restore that ran
+    /// before the panels were added never saves the panel that happened to be first over the
+    /// one chosen.
+    pub fn chosen_id(&self) -> Option<SharedString> {
+        self.chosen.clone().or_else(|| self.active_id())
+    }
+
+    /// Makes `id` the active panel, leaving the dock open or closed: now when the dock holds
+    /// it, else when a panel with that id is added. `None` chooses nothing and lets go of a
+    /// choice held.
+    pub fn choose(&mut self, id: Option<&str>) {
+        self.chosen = None;
+        if let Some(id) = id {
+            match self.position_of(id) {
+                Some(index) => self.active = index,
+                None => self.chosen = Some(SharedString::from(id.to_owned())),
+            }
+        }
+    }
+
     /// Whether the dock is drawn: open and holding a panel.
     pub fn visible(&self) -> bool {
         self.open && !self.panels.is_empty()
@@ -179,8 +206,13 @@ impl<V> Dock<V> {
     }
 
     /// Adds a panel, or replaces the one with its id, keeping that one's header actions, focus
-    /// handle and attention when the new one brings none.
+    /// handle and attention when the new one brings none. A panel chosen for the dock before it
+    /// was added becomes the active one ([`Self::choose`]).
     pub fn insert(&mut self, mut panel: PanelEntry<V>) {
+        if self.chosen.as_ref() == Some(&panel.id) {
+            self.chosen = None;
+            self.active = self.position_of(&panel.id).unwrap_or(self.panels.len());
+        }
         match self.position_of(&panel.id) {
             Some(index) => {
                 if panel.actions.is_none() {
@@ -227,6 +259,7 @@ impl<V> Dock<V> {
         match self.position_of(id) {
             Some(index) => {
                 self.active = index;
+                self.chosen = None;
                 self.open = true;
                 true
             }
@@ -295,6 +328,57 @@ mod tests {
             "the document keeps its height"
         );
         assert_eq!(bottom_height(300., 100.), 0.);
+    }
+
+    /// A panel chosen before the dock holds it is what the dock saves until it is added, and
+    /// becomes the active one then, leaving the dock open or closed; panels added before it do
+    /// not take its place. The person's own choice lets it go.
+    #[test]
+    fn a_panel_chosen_before_it_is_added_is_applied_when_it_is() {
+        let mut dock = Dock::new(PanelPosition::Left, true);
+        dock.choose(Some("branches"));
+        assert_eq!(dock.chosen_id().as_deref(), Some("branches"));
+        dock.insert(panel("types"));
+        dock.insert(panel("queries"));
+        assert_eq!(
+            dock.active_id().as_deref(),
+            Some("types"),
+            "shown meanwhile"
+        );
+        assert_eq!(
+            dock.chosen_id().as_deref(),
+            Some("branches"),
+            "saved meanwhile"
+        );
+        dock.open = false;
+        dock.insert(panel("branches"));
+        assert_eq!(dock.active_id().as_deref(), Some("branches"));
+        assert_eq!(dock.chosen_id().as_deref(), Some("branches"));
+        assert!(!dock.open, "closed as it was");
+
+        let mut dock = Dock::new(PanelPosition::Left, true);
+        dock.choose(Some("branches"));
+        dock.insert(panel("types"));
+        assert!(dock.activate("types"));
+        dock.insert(panel("branches"));
+        assert_eq!(
+            dock.active_id().as_deref(),
+            Some("types"),
+            "the person chose"
+        );
+        dock.choose(Some("branches"));
+        assert_eq!(
+            dock.active_id().as_deref(),
+            Some("branches"),
+            "held: at once"
+        );
+        dock.choose(Some("gone"));
+        dock.choose(None);
+        assert_eq!(
+            dock.chosen_id().as_deref(),
+            Some("branches"),
+            "nothing held"
+        );
     }
 
     #[test]

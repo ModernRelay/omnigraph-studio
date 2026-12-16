@@ -5165,6 +5165,45 @@ impl GraphSession {
     }
 }
 
+/// The graph a session connects to: its server's endpoint, in canonical form, and the graph's
+/// id. Two addresses can name one such graph (a managed cluster, and the server at its data
+/// endpoint listed by hand), and a graph is open in one window at a time by this identity: two
+/// sessions on it would each keep drafts and writes of their own (spec 002, Links).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GraphEndpoint {
+    url: String,
+    graph: String,
+}
+
+impl GraphEndpoint {
+    /// The graph `graph` on the server at `url`, which is compared in canonical form
+    /// ([`crate::graph_list::canonical`]), or without a trailing slash when it has none.
+    pub fn new(url: &str, graph: &str) -> Self {
+        let url = crate::graph_list::canonical(url)
+            .unwrap_or_else(|| url.trim().trim_end_matches('/').to_owned());
+        Self {
+            url,
+            graph: graph.to_owned(),
+        }
+    }
+
+    /// `graph` on `connection`'s server.
+    pub fn of(connection: &Entity<Connection>, graph: &str, cx: &App) -> Self {
+        Self::new(&connection.read(cx).server.url, graph)
+    }
+
+    /// The graph `session` connects to.
+    pub fn of_session(session: &Entity<GraphSession>, cx: &App) -> Self {
+        let session = session.read(cx);
+        Self::of(&session.connection, &session.graph_id, cx)
+    }
+
+    /// The graph's id.
+    pub fn graph(&self) -> &str {
+        &self.graph
+    }
+}
+
 /// Opens a session on a graph a window shows.
 pub fn open_session(
     connection: Entity<Connection>,
