@@ -64,3 +64,66 @@ pub fn help(enabled: bool) -> Value {
     }
     help
 }
+
+#[cfg(test)]
+mod tests {
+    use studio_actions::registry;
+
+    /// Actions the control socket's text may name though agents cannot run them: those the
+    /// guide tells an agent to ask the person to run.
+    const THE_PERSONS_TO_RUN: &[&str] = &["studio::InstallCommand"];
+
+    /// Each Studio action `text` names (`studio::ShowLink`, `studio_node::EditText`).
+    fn named_actions(text: &str) -> Vec<&str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .filter(|word| {
+                word.split_once("::").is_some_and(|(namespace, name)| {
+                    namespace.starts_with("studio")
+                        && name.starts_with(|c: char| c.is_ascii_uppercase())
+                })
+            })
+            .collect()
+    }
+
+    /// Every action `text` names is one agents may run, or one an agent asks the person to.
+    pub(crate) fn names_only_what_it_offers(text: &str) {
+        let offered: Vec<&str> = registry::offered().iter().map(|d| d.name).collect();
+        for name in named_actions(text) {
+            if registry::describe(name).is_none() {
+                continue;
+            }
+            assert!(
+                offered.contains(&name) || THE_PERSONS_TO_RUN.contains(&name),
+                "{name} is named to a program that cannot run it: {text}"
+            );
+        }
+    }
+
+    /// What the control socket tells a program to run is something it may run: every action
+    /// its messages and its guide name is offered to agents, but those the guide says to ask
+    /// the person for. A message pointing at one of the person's actions sends an agent to
+    /// `not_offered` (spec 055).
+    #[test]
+    fn the_control_socket_names_only_actions_it_offers() {
+        let sources = [
+            include_str!("app.rs"),
+            include_str!("check.rs"),
+            include_str!("client.rs"),
+            include_str!("protocol.rs"),
+            include_str!("resolve.rs"),
+            include_str!("transport.rs"),
+            include_str!("studio_control.rs"),
+        ];
+        for source in sources {
+            let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+            names_only_what_it_offers(code);
+        }
+        names_only_what_it_offers(&crate::skill::skill());
+        assert_eq!(
+            named_actions(
+                "Show it with studio::ShowListedGraph, not studio_settings::StudioSettings."
+            ),
+            ["studio::ShowListedGraph", "studio_settings::StudioSettings"]
+        );
+    }
+}

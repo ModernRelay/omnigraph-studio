@@ -4,6 +4,7 @@
 //! `ambiguous`, with the candidates, and nothing is done.
 
 use serde_json::{Value, json};
+use studio_actions::workspace::ShowListedGraph;
 use studio_workspace::workspace_snapshot::{WindowSnapshot, WorkspaceSnapshot};
 
 use crate::protocol::{CallError, Code};
@@ -42,8 +43,9 @@ pub fn resolve(snapshot: &WorkspaceSnapshot, named: Option<&str>) -> Result<Stri
                         .find(|window| window.behind.iter().any(|open| open.graph == graph));
                     let message = match behind {
                         Some(window) => format!(
-                            "{graph} is open behind another graph in {}. Show it there first with studio::OpenListedGraph.",
-                            window.id
+                            "{graph} is open behind another graph in {window}. Show it there first: `omnigraph-studio do {show} key={graph} --window {window}`.",
+                            window = window.id,
+                            show = <ShowListedGraph as gpui::Action>::name_for_type(),
                         ),
                         None => format!(
                             "No window shows {graph}. `view` lists the graph each window shows."
@@ -158,6 +160,14 @@ mod tests {
                 .message
                 .contains("behind another graph in window:2")
         );
+        assert!(
+            open_behind.message.contains(
+                "`omnigraph-studio do studio::ShowListedGraph key=server:http://127.0.0.1:8787/other --window window:2`"
+            ),
+            "{}",
+            open_behind.message
+        );
+        crate::tests::names_only_what_it_offers(&open_behind.message);
     }
 
     /// With no window in front, Studio's only window is the one; with several, the call is
