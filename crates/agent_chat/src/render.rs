@@ -1397,13 +1397,22 @@ impl AgentChatPanel {
                         ds::tooltip("Attaching files is not available yet").clear_of(&self.foot),
                     ))
                     .child(
-                        h_flex()
+                        // The pills are lifted: a strip, so a narrow composer cuts what does
+                        // not fit without cutting their outlines (spec 002).
+                        ds::control_strip()
+                            .debug_selector(|| "agent-composer-controls".into())
                             .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
                             .gap(px(space::XS))
-                            .child(model_select)
-                            .child(access_select),
+                            .child(
+                                div()
+                                    .debug_selector(|| "agent-model-select".into())
+                                    .child(model_select),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "agent-access-select".into())
+                                    .child(access_select),
+                            ),
                     )
                     .child(send),
             )
