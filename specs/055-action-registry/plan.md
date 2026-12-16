@@ -610,7 +610,8 @@ Found while building step 2 (2026-12-14):
   Decisions says why they were not merged into one action each.
 - **`OpenText` existed** as `studio_graph::OpenTextEditor`, which a cell's and a field's ⤢
   dispatch with the text typed and the commit read at. It is renamed `studio_node::OpenText`
-  (the old name is an alias), and those two fields are out of its JSON and schema, so an agent
+  (its old name was kept as an alias until 2026-12-14, when Studio's last action aliases were
+  removed), and those two fields are out of its JSON and schema, so an agent
   proposes text only through `EditText`.
 - **The text editor's unsaved text is its buffer, not a session draft.** The draft said
   `EditText` changes "the same draft that typing changes". Typing in the editor changes its

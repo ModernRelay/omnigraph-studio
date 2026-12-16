@@ -8,6 +8,7 @@
 //! crates attach to it with `cx.observe_new::<Workspace>` and `Workspace::register_action`.
 
 mod confirm;
+pub mod graph_windows;
 mod item;
 pub mod link;
 pub mod models;
@@ -31,8 +32,8 @@ use gpui::{
     div, point,
 };
 use graph_store::{
-    AccessAction, AccessScope, ConnectionRegistry, ConnectionState, ControlPlane, GraphSession,
-    Loadable, OutcomeKind, SessionEvent,
+    AccessAction, AccessScope, ConnectionRegistry, ConnectionState, ControlPlane, GraphEndpoint,
+    GraphSession, Loadable, OutcomeKind, SessionEvent,
 };
 use studio_actions::graph::{
     OpenAsCanvas, OpenAsCards, OpenAsHistory, OpenAsMap, OpenAsPage, OpenAsReview, OpenAsSource,
@@ -961,9 +962,9 @@ impl Workspace {
             sidebar_open: self.left.open,
             inspector_open: self.right.open,
             activity_open: self.bottom.open,
-            left_panel: self.left.active_id().map(|id| id.to_string()),
-            right_panel: self.right.active_id().map(|id| id.to_string()),
-            bottom_panel: self.bottom.active_id().map(|id| id.to_string()),
+            left_panel: self.left.chosen_id().map(|id| id.to_string()),
+            right_panel: self.right.chosen_id().map(|id| id.to_string()),
+            bottom_panel: self.bottom.chosen_id().map(|id| id.to_string()),
             left_size: Some(self.left.size),
             right_size: Some(self.right.size),
             bottom_size: Some(self.bottom.size),
@@ -1040,16 +1041,14 @@ impl Workspace {
                 dock.resize(size, available);
             }
         }
+        // A panel the dock does not hold yet is held and shown once it is added: a window's
+        // graph is restored as the window is built, before the features add their panels.
         for (dock, id) in [
             (&mut self.left, &saved.left_panel),
             (&mut self.right, &saved.right_panel),
             (&mut self.bottom, &saved.bottom_panel),
         ] {
-            if let Some(id) = id {
-                let open = dock.open;
-                dock.activate(id);
-                dock.open = open;
-            }
+            dock.choose(id.as_deref());
         }
     }
 
@@ -1163,8 +1162,7 @@ impl Workspace {
         // A graph the window has open keeps its session, its tabs and its place among the
         // graphs: it is shown, on the branch the new session is for. A second session for it
         // would leave its tabs on the first, and a write in flight unseen.
-        let (url, graph) = address_of(&session, cx);
-        if let Some(open) = self.open_session_for(&url, &graph, cx) {
+        if let Some(open) = self.open_session_for(&GraphEndpoint::of_session(&session, cx), cx) {
             let branch = session.read(cx).branch.clone();
             open.update(cx, |open, cx| open.set_branch(branch, cx));
             self.show_graph(open.entity_id(), window, cx);
@@ -1203,8 +1201,10 @@ impl Workspace {
         saved: Option<SavedWorkspace>,
         cx: &mut Context<Self>,
     ) {
-        let (url, graph) = address_of(&session, cx);
-        if self.open_session_for(&url, &graph, cx).is_some() {
+        if self
+            .open_session_for(&GraphEndpoint::of_session(&session, cx), cx)
+            .is_some()
+        {
             return;
         }
         self.graph_order.push(session.entity_id());
@@ -1375,24 +1375,18 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The session this window has open for `graph` on the server at `url`. A graph open is
-    /// matched by its server's address. A caller selecting a credential checks the returned
-    /// session's connection before reusing it.
+    /// The session this window has open on the graph at `endpoint`, on whichever connection: a
+    /// graph is open by the graph its session connects to ([`GraphEndpoint`]). A caller
+    /// selecting a credential checks the returned session's connection before reusing it.
     pub fn open_session_for(
         &self,
-        url: &str,
-        graph: &str,
+        endpoint: &GraphEndpoint,
         cx: &App,
     ) -> Option<Entity<GraphSession>> {
         self.session
             .iter()
             .chain(self.parked.iter().map(|parked| &parked.session))
-            .find(|open| {
-                let open = open.read(cx);
-                open.graph_id == graph
-                    && open.connection.read(cx).server.url.trim_end_matches('/')
-                        == url.trim_end_matches('/')
-            })
+            .find(|open| GraphEndpoint::of_session(open, cx) == *endpoint)
             .cloned()
     }
 
@@ -1583,7 +1577,7 @@ impl Workspace {
     /// of writes it belongs to. A graph not shown names itself.
     fn toast_outcomes(&mut self, session: &Entity<GraphSession>, cx: &mut Context<Self>) {
         let id = session.entity_id();
-        let (server_url, _) = address_of(session, cx);
+        let server_url = session.read(cx).connection.read(cx).server.url.clone();
         let read = session.read(cx);
         let logged = read.outcomes_logged;
         let seen = self.outcomes_toasted.insert(id, logged).unwrap_or(logged);
@@ -1690,7 +1684,8 @@ impl Workspace {
         self.dismiss_toast(id, cx);
         let mut switched = false;
         if let Some(on) = on {
-            let Some(session) = self.open_session_for(&on.server_url, &on.graph, cx) else {
+            let endpoint = GraphEndpoint::new(&on.server_url, &on.graph);
+            let Some(session) = self.open_session_for(&endpoint, cx) else {
                 self.show_toast(
                     ToastKind::Error,
                     format!(
@@ -2689,6 +2684,15 @@ impl Workspace {
             .and_then(|focus| focus(cx));
         if let Some(focus) = focus {
             window.focus(&focus, cx);
+        }
+    }
+
+    /// The panel the dock at `position` shows when it is open.
+    pub fn active_panel(&self, position: PanelPosition) -> Option<SharedString> {
+        match position {
+            PanelPosition::Left => self.left.active_id(),
+            PanelPosition::Right => self.right.active_id(),
+            PanelPosition::Bottom => self.bottom.active_id(),
         }
     }
 
@@ -5803,15 +5807,6 @@ fn take_pane(
     true
 }
 
-/// The server address and graph id an open graph is found by in memory
-/// ([`Workspace::open_session_for`]): what a link, the Open dialog and a toast's follow-up name.
-/// Nothing is saved under it.
-fn address_of(session: &Entity<GraphSession>, cx: &App) -> (String, String) {
-    let session = session.read(cx);
-    let url = session.connection.read(cx).server.url.clone();
-    (url, session.graph_id.clone())
-}
-
 /// The key a graph's tabs and drafts are saved under: the graph's one key, its address's
 /// (`GraphSession::overrides_key`), as its settings and saved queries are filed (spec 053).
 fn saved_key_of(session: &Entity<GraphSession>, cx: &App) -> String {
@@ -6949,23 +6944,6 @@ pub fn workspaces(cx: &App) -> Vec<(Entity<Workspace>, AnyWindowHandle)> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The window that has the graph at `address` open, and its session there: a graph is open in
-/// one window at a time, since its tabs and drafts are saved by graph.
-pub fn window_with_graph(
-    address: &graph_store::graph_list::Address,
-    cx: &App,
-) -> Option<(AnyWindowHandle, Entity<GraphSession>)> {
-    workspaces(cx).into_iter().find_map(|(workspace, window)| {
-        let session = workspace
-            .read(cx)
-            .open_graphs()
-            .into_iter()
-            .map(|(session, _)| session)
-            .find(|session| session.read(cx).address == *address)?;
-        Some((window, session))
-    })
 }
 
 /// The workspace that owns a window, if any.
@@ -9342,7 +9320,8 @@ mod tests {
             assert_eq!(workspace.open_graphs().len(), 2);
             // The graph under the server's other name is the one open: found by its address,
             // and not opened a second time.
-            let found = workspace.open_session_for("https://studio.test", "crm", cx);
+            let found =
+                workspace.open_session_for(&GraphEndpoint::new("https://studio.test", "crm"), cx);
             assert_eq!(found.map(|s| s.entity_id()), Some(behind.entity_id()));
             workspace.add_behind(behind_again.clone(), None, cx);
             assert_eq!(workspace.open_graphs().len(), 2);

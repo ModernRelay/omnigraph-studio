@@ -18,11 +18,10 @@
 
 pub mod first_run;
 mod graphs;
-pub mod organizations;
-pub mod waitlist;
-pub use graphs::open_in_a_window;
 mod matching;
+pub mod organizations;
 mod recent;
+pub mod waitlist;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

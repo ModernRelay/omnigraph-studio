@@ -1746,6 +1746,203 @@ mod start_tests {
         assert_eq!(cx.read(|cx| cx.windows().len()), 2);
     }
 
+    /// A window in front with the focus on its workspace, where the person asks; the list's
+    /// actions registered.
+    fn window_to_ask_in(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, &mut gpui::VisualTestContext) {
+        cx.update(listed_graphs::init);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        (workspace, cx)
+    }
+
+    /// The list's Open of `address`, in a new window with `new_window`.
+    fn open_listed(address: &Address, new_window: bool) -> Box<dyn gpui::Action> {
+        Box::new(studio_actions::workspace::OpenListedGraph {
+            key: address.key(),
+            new_window,
+        })
+    }
+
+    /// The list's Remove, asked in the turn its graph's window is asked for, before GPUI has
+    /// built that window: the window is opening with the graph, and its session will save its
+    /// tabs under the graph's address, so Remove is refused as for an open window and neither the
+    /// entry nor what Studio saved of it goes (spec 053, Correction 16).
+    #[gpui::test]
+    fn remove_waits_for_a_window_opening_with_the_graph(cx: &mut TestAppContext) {
+        let (registry, _) = two_graphs(cx);
+        let knowledge = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
+        let (workspace, cx) = window_to_ask_in(cx);
+        cx.update(|window, cx| {
+            window.dispatch_action(open_listed(&knowledge, true), cx);
+            window.dispatch_action(
+                Box::new(studio_actions::workspace::RemoveListedGraph {
+                    key: knowledge.key(),
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            registry.read_with(cx, |registry, _| registry.lists(&knowledge)),
+            "still listed"
+        );
+        assert_eq!(
+            last_toast(&workspace, cx),
+            "Close knowledge in its window first."
+        );
+        assert_eq!(windows_graphs(cx), [vec!["knowledge".to_owned()]]);
+    }
+
+    /// The list's Update, asked in the turn its graph's window is asked for: refused, as Remove
+    /// is, so the window opening at the old address does not save under an address the list no
+    /// longer holds.
+    #[gpui::test]
+    fn update_waits_for_a_window_opening_with_the_graph(cx: &mut TestAppContext) {
+        let operator = |port: u16| {
+            format!(
+                "version: 1\ntargets:\n  local:\n    kind: server\n    endpoint: \
+                 http://127.0.0.1:{port}\n    auth: {{provider: anonymous}}\n"
+            )
+        };
+        let path = tempfile::tempdir().unwrap().keep().join("config.yaml");
+        std::fs::write(&path, operator(8787)).unwrap();
+        let before = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
+        let mut list = GraphList::new();
+        list.add(Entry::new(
+            before.clone(),
+            Origin::Config {
+                key: "local".into(),
+                file: path.clone(),
+            },
+        ));
+        let registry = studio_with_list_at(list, path.clone(), &operator(8787), cx);
+        registry.update(cx, |registry, cx| {
+            registry.set_operator_for_tests(OperatorFile::parse(path, &operator(9797)), cx)
+        });
+        let (workspace, cx) = window_to_ask_in(cx);
+        cx.update(|window, cx| {
+            window.dispatch_action(open_listed(&before, true), cx);
+            window.dispatch_action(
+                Box::new(studio_actions::workspace::UpdateListedGraph { key: before.key() }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            registry.read_with(cx, |registry, _| registry.lists(&before)),
+            "still at the address its window saves under"
+        );
+        assert_eq!(
+            last_toast(&workspace, cx),
+            "Close knowledge in its window first."
+        );
+        assert_eq!(windows_graphs(cx), [vec!["knowledge".to_owned()]]);
+    }
+
+    /// A managed cluster's graph and the same graph listed by hand at the cluster's data
+    /// endpoint are one graph to the server. Both asked for in new windows in one turn, before
+    /// GPUI has built the first: the second waits for the window opening at that endpoint, and
+    /// is then refused, since the graph is open there on another connection. One window and one
+    /// session; two would each keep drafts and writes of their own.
+    #[gpui::test]
+    fn one_endpoint_gets_one_window_whichever_address_asks(cx: &mut TestAppContext) {
+        let endpoint = "https://acme.graphs.test";
+        let managed = Address::new(At::Cluster(cluster_identity("01I")), "notes");
+        let by_hand = Address::server(endpoint, "notes").unwrap();
+        let mut list = GraphList::new();
+        let mut entry = Entry::new(managed.clone(), Origin::ControlPlane);
+        entry.endpoint = Some(endpoint.into());
+        entry.label = Some("acme".into());
+        list.add(entry);
+        list.add(Entry::new(by_hand.clone(), Origin::Manual));
+        studio_with_list(list, "version: 1\n", cx);
+        let (workspace, cx) = window_to_ask_in(cx);
+        cx.update(|window, cx| {
+            window.dispatch_action(open_listed(&managed, true), cx);
+            window.dispatch_action(open_listed(&by_hand, true), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(windows_graphs(cx), [vec!["notes".to_owned()]]);
+        let sessions: Vec<Address> = cx.read(|cx| {
+            studio_workspace::workspaces(cx)
+                .into_iter()
+                .flat_map(|(workspace, _)| workspace.read(cx).open_graphs())
+                .map(|(session, _)| session.read(cx).address.clone())
+                .collect()
+        });
+        assert_eq!(sessions, [managed], "one session, the first asked for");
+        assert!(
+            last_toast(&workspace, cx).starts_with("notes is open on another connection (acme)"),
+            "{}",
+            last_toast(&workspace, cx)
+        );
+    }
+
+    /// A window reopened with a graph whose saved state shows Branches in the sidebar shows
+    /// Branches: its graph is restored as GPUI builds the window, before the features add their
+    /// panels, so the choice waits for its panel. Nothing saves the panel that was first over it
+    /// meanwhile.
+    #[gpui::test]
+    fn a_reopened_window_keeps_its_saved_panel(cx: &mut TestAppContext) {
+        let address = Address::server("http://127.0.0.1:8788", "docks").unwrap();
+        let mut list = GraphList::new();
+        list.add(Entry::new(address.clone(), Origin::Manual));
+        studio_with_list(list, "version: 1\n", cx);
+        cx.update(|cx| {
+            type_table::init(cx);
+            query_editor::init(cx);
+            review::init(cx);
+        });
+        let file = studio_workspace::workspace_file(&studio_settings::data_dir(), &address.key());
+        let saved_panel = |file: &std::path::Path| -> Option<String> {
+            studio_settings::writes_done();
+            let text = std::fs::read_to_string(file).ok()?;
+            serde_json::from_str::<studio_workspace::SavedWorkspace>(&text)
+                .ok()?
+                .left_panel
+        };
+        let saved = studio_workspace::SavedWorkspace {
+            sidebar_open: true,
+            left_panel: Some("branches".into()),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+        let window: SavedWindow = serde_json::from_value(serde_json::json!({
+            "graphs": [{"address": address, "branch": "main"}],
+            "shown": 0,
+        }))
+        .unwrap();
+        cx.update(|cx| {
+            begin_opening(cx);
+            reopen_saved(vec![window], cx)
+        });
+        cx.run_until_parked();
+        // Past the delay a change is saved after.
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let (workspace, _) = cx.read(studio_workspace::workspaces).remove(0);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace
+                    .active_panel(studio_workspace::PanelPosition::Left)
+                    .as_deref(),
+                Some("branches")
+            );
+        });
+        assert_eq!(saved_panel(&file).as_deref(), Some("branches"));
+        // The person's own choice is saved.
+        workspace.update(cx, |workspace, cx| workspace.activate_panel("types", cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(saved_panel(&file).as_deref(), Some("types"));
+    }
+
     /// A start's windows show their graphs from the turn they exist: each is given its graphs
     /// as it is built, so none shows "No graph open" first (spec 053, Correction 14).
     #[gpui::test]
@@ -1959,10 +2156,12 @@ mod start_tests {
         workspace.read_with(cx, |workspace, cx| {
             assert_eq!(workspace.session().unwrap().read(cx).graph_id, "crm");
         });
-        let (window, _) = cx
+        let window = cx
             .cx
-            .read(|cx| studio_workspace::window_with_graph(&added, cx))
-            .expect("opened");
+            .read(|cx| studio_workspace::graph_windows::window_saving(&added, cx));
+        let studio_workspace::graph_windows::GraphWindow::Open(window, _) = window else {
+            panic!("opened");
+        };
         assert_ne!(window, gpui::VisualContext::window_handle(cx));
     }
 

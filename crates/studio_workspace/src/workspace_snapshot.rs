@@ -704,8 +704,14 @@ mod tests {
         });
         rises(&mut last, "a tab closed", cx);
 
-        // Opened at once: `App::open_window` opens on a later turn since Zed v1.33.
-        let other = cx.add_window(Workspace::new);
+        // GPUI opens a window on a later turn (spec 001, Upgrade drills).
+        let opening = cx.update(|_, cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Workspace::new(window, cx))
+            })
+        });
+        cx.run_until_parked();
+        let other = gpui::block_on(opening).unwrap();
         rises(&mut last, "a window opened", cx);
         other
             .update(cx, |_, window, _| window.activate_window())
