@@ -4090,9 +4090,16 @@ async fn read_review_since_merge(
                     })
                     .await
                     .map_err(|e| change_read_failure(&e))?;
+                // The page is the session's, shared with the branch's tables: copy it off the
+                // main thread.
+                let shared = page.changes;
+                let changes = cx
+                    .background_executor()
+                    .spawn(async move { Arc::unwrap_or_clone(shared) })
+                    .await;
                 let block = ChangeBlockOutput {
                     cause: cause.clone(),
-                    changes: page.changes,
+                    changes,
                 };
                 Ok((block, page.next_page_token))
             },
@@ -4528,6 +4535,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use graph_store::test_server::snapshot;
 
     fn change(id: &str, after: Value) -> FoldedChange {
         FoldedChange {
@@ -7479,14 +7487,12 @@ pub(crate) mod tests {
             assert!(matches!(view.preview, Preview::Unread));
         });
         cx.run_until_parked();
+        let asked_now = snapshot(&asked);
         assert!(
-            !asked
-                .lock()
-                .unwrap()
+            !asked_now
                 .iter()
                 .any(|request| request.contains("\"dry_run\":true")),
-            "{:?}",
-            asked.lock().unwrap()
+            "{asked_now:?}"
         );
     }
 

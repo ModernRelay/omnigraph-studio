@@ -523,13 +523,15 @@ pub(crate) async fn read_branch_diff_at(
             })
             .await
             .map_err(|error| error.to_string())?;
-        let block = graph_client::api::ChangeBlockOutput {
-            cause: cause.clone(),
-            changes: page.changes,
-        };
+        let (cause, changes) = (cause.clone(), page.changes);
         let (folded, complete) = cx
             .background_executor()
             .spawn(async move {
+                // The page is the session's, shared with every tab on the branch: fold a copy.
+                let block = graph_client::api::ChangeBlockOutput {
+                    cause,
+                    changes: Arc::unwrap_or_clone(changes),
+                };
                 let complete = fold.add_block_capped(block, DIFF_CHANGE_CAP);
                 (fold, complete)
             })
@@ -10958,6 +10960,7 @@ fn sideways_scroll(
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
+    use graph_store::test_server::snapshot;
 
     use crate::model::filter_parts;
     use crate::test_support::{PEOPLE, changed, session, session_followed};
@@ -11062,15 +11065,18 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(row_names(&following, cx), ["read with b"]);
         assert_eq!(row_names(&held, cx), ["read with b"]);
-        let again: Vec<_> = served.sent("studio_page")[before..]
+        // The two reads are sent in one turn, so the order the server takes them in is the
+        // scheduler's, not the tables'.
+        let mut again: Vec<_> = served.sent("studio_page")[before..]
             .iter()
-            .map(|read| (read["token"].clone(), read["at"].clone()))
+            .map(|read| (read["token"].to_string(), read["at"].to_string()))
             .collect();
+        again.sort();
         assert_eq!(
             again,
             [
-                (serde_json::json!("b"), serde_json::json!("c1")),
-                (serde_json::json!("b"), serde_json::json!("c0")),
+                (r#""b""#.to_owned(), r#""c0""#.to_owned()),
+                (r#""b""#.to_owned(), r#""c1""#.to_owned()),
             ],
             "each read again under the new token, at its own commit"
         );
@@ -13164,7 +13170,8 @@ mod tests {
         draft("name", "Ada".into(), "Ada King", cx);
         // Typed over a list the row no longer holds: a conflict, not a write.
         draft("tags", serde_json::json!(["math"]), "math, art", cx);
-        assert_eq!(sent.lock().unwrap().len(), 2, "{:?}", sent.lock().unwrap());
+        let sent_now = snapshot(&sent);
+        assert_eq!(sent_now.len(), 2, "{sent_now:?}");
         assert_eq!(sent.lock().unwrap()[0]["if_graph_commit"], "c1");
         assert!(sent.lock().unwrap()[1].get("if_graph_commit").is_none());
         table.read_with(cx, |table, _| {

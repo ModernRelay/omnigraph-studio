@@ -35,7 +35,7 @@ use crate::degrees::{DEGREE_BATCH, DegreeBatchKey, DegreeBatches, page_counts};
 use crate::ledger::{
     Answered, Asker, Origin, ReadEvent, ReadLedger, ReadView, Sending, Status, Target,
 };
-use crate::memo::{Held, Memo};
+use crate::memo::{Held, Memo, Release, Weighed};
 use crate::node_search::{
     INDEX_MAX_NODES, Loaded, NodeIndex, NodeIndexes, SERVER_MIN_CHARS, SERVER_ROWS,
     TEXT_SEARCHES_HELD, TEXT_SEARCHES_SERVER, TypeHits, merge_full_text, message,
@@ -333,6 +333,13 @@ const HEAD_COMMITS: usize = 64;
 /// Pages of commits' changes kept, and what they may weigh together.
 const COMMIT_CHANGE_PAGES: usize = 256;
 const COMMIT_CHANGE_BYTES: usize = 32 * 1024 * 1024;
+/// Pages of diffs between two commits kept, and what they may weigh together: a branch's diff
+/// against its merge base, read by every type and Cards tab on the branch and by a review,
+/// runs to the review's cap of 50,000 changes, about seven pages. Decoded, a change of a few
+/// properties on each side weighs 1 to 1.5 KB, so the weight holds one whole capped diff; a
+/// larger one is read again for each tab, as every diff was before it was kept.
+const DIFF_PAGES: usize = 64;
+const DIFF_PAGE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Ids per read of [`GraphSession::node_names`], and the most nodes one call names: a review
 /// of 20,000 changes asks a bounded number of small reads, and an end past the limit keeps its
@@ -627,14 +634,25 @@ fn read_bytes(output: &ReadOutput) -> usize {
 
 /// About what a page of a commit's changes takes: each change's id and its images' values.
 fn commit_changes_bytes(page: &CommitChanges) -> usize {
+    changes_bytes(&page.changes)
+}
+
+/// What a page of a diff between two commits weighs in the session's memo. Measured as the page
+/// is decoded, off the main thread ([`Weighed`]): a page of 8,192 changes took about 11 ms in a
+/// review's release build.
+fn diff_bytes(page: &DiffOutput) -> usize {
+    page.from_commit_id.capacity() + page.to_commit_id.capacity() + changes_bytes(&page.changes)
+}
+
+/// What one page's changes weigh: the changes and the values their images hold.
+fn changes_bytes(changes: &Vec<graph_client::api::EntityChangeOutput>) -> usize {
     let image = |image: &Option<graph_client::api::ChangeImageOutput>| {
         image.as_ref().map_or(0, |image| {
             object_heap(&image.properties) + image.endpoints.as_ref().map_or(0, value_bytes)
         })
     };
-    256 + page.changes.capacity() * std::mem::size_of::<graph_client::api::EntityChangeOutput>()
-        + page
-            .changes
+    256 + changes.capacity() * std::mem::size_of::<graph_client::api::EntityChangeOutput>()
+        + changes
             .iter()
             .map(|change| {
                 change.id.capacity()
@@ -871,7 +889,11 @@ pub struct GraphSession {
     branch_details: HashMap<String, BranchDetailOutput>,
     /// Pages of commits' changes, by commit, page token and size: a commit never changes, so
     /// the views that show one (History's panel and tab, its detail) read each page once.
-    commit_change_pages: ReadMemo<(String, Option<String>, u32), CommitChanges>,
+    commit_change_pages: ReadMemo<(String, Option<String>, u32), Weighed<CommitChanges>>,
+    /// Pages of diffs between two commits, by the commits, page token and size: neither
+    /// commit changes, so every type and Cards tab on a branch, and its review, read the
+    /// branch's diff against its merge base once.
+    diff_pages: ReadMemo<(String, String, Option<String>, u32), Weighed<DiffOutput>>,
     /// For a commit's page (by its token) that came back whole, the limit it was asked with:
     /// a page holding all the changes answers a larger ask as well, so a History row's count
     /// answers the commit view beside it, and a one-commit review. Kept to the pages held.
@@ -879,6 +901,14 @@ pub struct GraphSession {
     /// The branch list has been read once; reading it again forgets the head commits of the
     /// branches that came or went.
     branches_read: bool,
+    /// Where the memos, and the session for what else it forgets at once, let go of what they
+    /// held: the background executor. Freeing six pages of an 8,192-change diff takes a frame
+    /// or more on the main thread, 10 to 17 ms in a review's measurement and 50 to 59 ms in a
+    /// debug build (spec 015's validation log; constitution IX).
+    release: Release,
+    /// Lets go of every answer the session holds off the main thread when it is released, as a
+    /// window closing its graph releases it ([`Self::forget_reads`]).
+    _on_release: Option<Subscription>,
     /// How many times the session has moved to another branch: a branch list asked for before
     /// the last move may not hold a branch made since, so only a later one shows it is gone.
     branch_moves: u64,
@@ -1034,6 +1064,7 @@ impl GraphSession {
         cx: &mut Context<Self>,
     ) -> Self {
         let address = crate::graph_list::Address::new(connection.read(cx).server.at(), &graph_id);
+        let release = Release::new(cx.background_executor().clone());
         let mut session = Self {
             connection,
             graph_id,
@@ -1058,28 +1089,47 @@ impl GraphSession {
             writes_in_flight: 0,
             unavailable: None,
             recheck_after: RECHECK_FIRST,
-            pinned_reads: Memo::weighed(PINNED_READS, PINNED_READ_BYTES, read_bytes),
-            seeded_reads: Memo::weighed(SEEDED_READS, SEEDED_READ_BYTES, read_bytes),
+            pinned_reads: Memo::weighed(
+                PINNED_READS,
+                PINNED_READ_BYTES,
+                read_bytes,
+                release.clone(),
+            ),
+            seeded_reads: Memo::weighed(
+                SEEDED_READS,
+                SEEDED_READ_BYTES,
+                read_bytes,
+                release.clone(),
+            ),
             next_ticket: 0,
-            pinned_blobs: Memo::new(PINNED_BLOBS),
-            degree_counts: Memo::new(DEGREE_COUNTS),
+            pinned_blobs: Memo::new(PINNED_BLOBS, release.clone()),
+            degree_counts: Memo::new(DEGREE_COUNTS, release.clone()),
             pinned_commits: HashMap::new(),
             seeded_commits: HashMap::new(),
             degree_commits: HashMap::new(),
             schema_epoch: 0,
             node_indexes: Default::default(),
             schema_text: None,
-            head_commits: Memo::new(HEAD_COMMITS),
+            head_commits: Memo::new(HEAD_COMMITS, release.clone()),
             details_read: None,
             details_answered: false,
             branch_details: HashMap::new(),
             commit_change_pages: Memo::weighed(
                 COMMIT_CHANGE_PAGES,
                 COMMIT_CHANGE_BYTES,
-                commit_changes_bytes,
+                Weighed::weight,
+                release.clone(),
+            ),
+            diff_pages: Memo::weighed(
+                DIFF_PAGES,
+                DIFF_PAGE_BYTES,
+                Weighed::weight,
+                release.clone(),
             ),
             whole_commit_pages: HashMap::new(),
             branches_read: false,
+            release,
+            _on_release: None,
             branch_moves: 0,
             degrees: DegreeBatches::default(),
             heads: HashMap::new(),
@@ -1132,6 +1182,7 @@ impl GraphSession {
             access_owed: false,
             _connection_watch: None,
         };
+        session._on_release = Some(cx.on_release(|this, _| this.forget_reads()));
         session.credential = session.client(cx).credential_changes();
         session.connection_ready = session.connection.read(cx).state == ConnectionState::Ready;
         session._connection_events = Some(cx.subscribe(
@@ -1285,18 +1336,32 @@ impl GraphSession {
     /// schema seen at a head, reads it again); and the heads it watches with each branch's
     /// change log, which describe commits, never the rows a view shows: a commit never changes,
     /// and a log only carries an answer forward, from those read since with the new token.
+    ///
+    /// The session's release lets go of the same, so closing a graph frees its pages off the
+    /// main thread too.
     fn forget_reads(&mut self) {
+        self.forget_answers();
+        self.head_commits.clear();
+    }
+
+    /// Forgets every answer read at a commit and what indexes them, at once, and frees them on
+    /// the background executor ([`Release`]): answers, seeds, Blob cells, relationship counts,
+    /// node-search indexes, commits' changes and diffs between two commits. A new credential
+    /// and a new schema both let all of it go.
+    fn forget_answers(&mut self) {
         self.pinned_reads.clear();
-        self.node_indexes.reset();
         self.seeded_reads.clear();
         self.pinned_blobs.clear();
         self.degree_counts.clear();
-        self.pinned_commits.clear();
-        self.seeded_commits.clear();
-        self.degree_commits.clear();
-        self.head_commits.clear();
         self.commit_change_pages.clear();
-        self.whole_commit_pages.clear();
+        self.diff_pages.clear();
+        self.release.later((
+            self.node_indexes.drain(),
+            std::mem::take(&mut self.whole_commit_pages),
+            std::mem::take(&mut self.pinned_commits),
+            std::mem::take(&mut self.seeded_commits),
+            std::mem::take(&mut self.degree_commits),
+        ));
     }
 
     /// Reads again, under a new token (or the token held, once the connection is ready again
@@ -1784,17 +1849,9 @@ impl GraphSession {
         }
         self.schema_epoch += 1;
         self.schema_text = Some(model.source.clone());
-        self.pinned_reads.clear();
-        self.node_indexes.reset();
-        self.seeded_reads.clear();
-        self.pinned_blobs.clear();
-        // A change names its type as the schema does now.
-        self.commit_change_pages.clear();
-        self.whole_commit_pages.clear();
-        self.degree_counts.clear();
-        self.pinned_commits.clear();
-        self.seeded_commits.clear();
-        self.degree_commits.clear();
+        // Every answer goes, commits' changes and diffs too: a change names its type as the
+        // schema does now.
+        self.forget_answers();
         // Each log starts again at its branch's head, so the next move is read; the schema was
         // just read, so no move before it is left to compare.
         self.change_logs = self
@@ -3535,6 +3592,7 @@ impl GraphSession {
                 session.seeding(seeds, read, cx)
             },
             Self::kept_at,
+            std::convert::identity,
             cx,
         )
     }
@@ -3690,21 +3748,24 @@ impl GraphSession {
     /// What `memo` keeps for `key`: its answer, the read under way that someone still waits
     /// for, or a new read `start` begins, given the ticket the memo files it under. Every
     /// asker's task files the answer under the read it shared, and `answered` runs when one is
-    /// kept. Dropping every asker's task stops the read.
-    fn share<K, V>(
+    /// kept. Every asker gets the answer, kept or not, as `answer` gives it from what the memo
+    /// holds (a page, from the page and its weight). Dropping every asker's task stops the read.
+    fn share<K, V, A>(
         &mut self,
         memo: fn(&mut Self) -> &mut ReadMemo<K, V>,
         key: K,
         start: impl FnOnce(&mut Self, u64, &mut Context<Self>) -> Task<Result<V, ReadError>>,
         answered: fn(&mut Self, &K),
+        answer: fn(V) -> A,
         cx: &mut Context<Self>,
-    ) -> Task<Result<V, ReadError>>
+    ) -> Task<Result<A, ReadError>>
     where
-        K: std::hash::Hash + Eq + Clone + 'static,
-        V: Clone + 'static,
+        K: std::hash::Hash + Eq + Clone + Send + 'static,
+        V: Clone + Send + Sync + 'static,
+        A: 'static,
     {
         let shared = match memo(self).get(&key) {
-            Some(Held::Done(value)) => return Task::ready(Ok(value)),
+            Some(Held::Done(value)) => return Task::ready(Ok(answer(value))),
             Some(Held::Pending(pending)) => {
                 pending.read.upgrade().map(|read| (read, pending.ticket))
             }
@@ -3726,12 +3787,12 @@ impl GraphSession {
             let result = read.await;
             this.update(cx, |this, _| {
                 let kept = memo(this).finish(&key, &result, |pending| pending.ticket == ticket);
-                if kept && result.is_ok() {
+                if kept {
                     answered(this, &key);
                 }
             })
             .ok();
-            result
+            result.map(answer)
         })
     }
 
@@ -3976,6 +4037,7 @@ impl GraphSession {
                 key,
                 move |session, _, cx| session.blob_meta_unpinned(cell, snapshot, cx),
                 |_, _| {},
+                std::convert::identity,
                 cx,
             );
         }
@@ -4142,6 +4204,7 @@ impl GraphSession {
                 session.head_alone(branch, cx)
             },
             |_, _| {},
+            std::convert::identity,
             cx,
         )
     }
@@ -4179,7 +4242,7 @@ impl GraphSession {
                 .commit_change_pages
                 .get(&(page.0.clone(), page.1.clone(), whole))
             {
-                Some(Held::Done(held)) => return Task::ready(Ok(held)),
+                Some(Held::Done(held)) => return Task::ready(Ok(held.into_value())),
                 Some(Held::Pending(_)) => {}
                 None => {
                     self.whole_commit_pages.remove(&page);
@@ -4193,12 +4256,14 @@ impl GraphSession {
             key,
             move |session, _, cx| {
                 let (client, graph) = (session.client(cx), session.graph_id.clone());
+                // Weighed with decoding, off the main thread.
                 session.counted_read(
                     "commit_changes",
                     async move {
                         client
                             .commit_changes(&graph, &commit, page_token.as_deref(), limit)
                             .await
+                            .map(|page| Weighed::measure(page, commit_changes_bytes))
                     },
                     cx,
                 )
@@ -4207,7 +4272,7 @@ impl GraphSession {
                 let whole = session
                     .commit_change_pages
                     .peek(&(commit.clone(), token.clone(), *limit))
-                    .is_some_and(|page| page.next_page_token.is_none());
+                    .is_some_and(|page| page.value().next_page_token.is_none());
                 if !whole {
                     return;
                 }
@@ -4224,6 +4289,7 @@ impl GraphSession {
                     .and_modify(|held| *held = (*held).min(*limit))
                     .or_insert(*limit);
             },
+            Weighed::into_value,
             cx,
         )
     }
@@ -4286,7 +4352,11 @@ impl GraphSession {
         )
     }
 
-    /// One page of the net changes from commit `from` to commit `to`.
+    /// One page of the net changes from commit `from` to commit `to`. Neither commit changes,
+    /// so a page is read once for every view that asks for it: each type and Cards tab on a
+    /// branch reads the same diff from the branch's merge base, and a later page's token is
+    /// the one the shared page before it answered. A page heavier than the memo's whole
+    /// budget goes to the views that asked while it was read, and is read again after.
     pub fn diff(
         &mut self,
         from: &str,
@@ -4295,15 +4365,27 @@ impl GraphSession {
         limit: u32,
         cx: &mut Context<Self>,
     ) -> Task<Result<DiffOutput, ReadError>> {
-        let (client, graph) = (self.client(cx), self.graph_id.clone());
-        let (from, to) = (from.to_owned(), to.to_owned());
-        self.counted_read(
-            "diff",
-            async move {
-                client
-                    .diff(&graph, &from, &to, page_token.as_deref(), limit)
-                    .await
+        let key = (from.to_owned(), to.to_owned(), page_token.clone(), limit);
+        let (from, to, token) = (from.to_owned(), to.to_owned(), page_token);
+        self.share(
+            |session| &mut session.diff_pages,
+            key,
+            move |session, _, cx| {
+                let (client, graph) = (session.client(cx), session.graph_id.clone());
+                // Weighed with decoding, off the main thread.
+                session.counted_read(
+                    "diff",
+                    async move {
+                        client
+                            .diff(&graph, &from, &to, token.as_deref(), limit)
+                            .await
+                            .map(|page| Weighed::measure(page, diff_bytes))
+                    },
+                    cx,
+                )
             },
+            |_, _| {},
+            Weighed::into_value,
             cx,
         )
     }
@@ -5550,6 +5632,7 @@ mod tests {
 
     use super::*;
     use crate::connection::{ConnectionState, ServerEntry, ServerSource};
+    use crate::test_server::snapshot;
     use crate::token::{NoToken, Token, TokenSource};
 
     /// The branches besides `main` are counted from the ordered list's length and its first
@@ -7413,13 +7496,15 @@ mod tests {
             session.watch_head("feature", cx)
         });
         cx.run_until_parked();
-        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "{asked_now:?}");
         assert!(!connection.read_with(cx, |connection, _| connection.watched()));
 
         // A view wants the catalog while the graph is parked: it is read with the first reads.
         session.update(cx, |session, cx| session.want_stored_queries(cx));
         cx.run_until_parked();
-        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "{asked_now:?}");
 
         session.update(cx, |session, cx| session.set_shown(true, cx));
         cx.run_until_parked();
@@ -7481,11 +7566,8 @@ mod tests {
         asked.lock().unwrap().clear();
         cx.executor().advance_clock(RECHECK_FIRST);
         cx.run_until_parked();
-        assert!(
-            asked.lock().unwrap().is_empty(),
-            "parked: {:?}",
-            asked.lock()
-        );
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "parked: {asked_now:?}");
 
         session.update(cx, |session, cx| session.set_shown(true, cx));
         cx.run_until_parked();
@@ -7504,10 +7586,10 @@ mod tests {
             session.set_shown(true, cx);
         });
         cx.run_until_parked();
+        let asked_now = snapshot(&asked);
         assert!(
-            asked.lock().unwrap().is_empty(),
-            "shown again within the wait: {:?}",
-            asked.lock()
+            asked_now.is_empty(),
+            "shown again within the wait: {asked_now:?}"
         );
 
         // Its connection back while it waits (the server was gone, each recheck then making the
@@ -8665,6 +8747,211 @@ mod tests {
         }
     }
 
+    /// A session on a server whose every diff answers one page of one change, and the log of
+    /// the `/diff` queries it was asked.
+    fn diff_session(
+        cx: &mut TestAppContext,
+    ) -> (Entity<GraphSession>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let logged = asked.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let logged = logged.clone();
+            async move {
+                let body = if request.uri().path().ends_with("/diff") {
+                    logged
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().query().unwrap_or_default().to_owned());
+                    r#"{"from_commit_id":"c0","to_commit_id":"c1","changes":[{"kind":"node","type":{"id":"t1","name":"Person"},"id":"p1","op":"update","before":{"properties":{"name":"Ada"}},"after":{"properties":{"name":"Grace"}}}],"next_page_token":"t2"}"#
+                } else {
+                    r#"{"branches":["main"]}"#
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        let server = ServerEntry {
+            name: "dev".into(),
+            url: "http://127.0.0.1:8787".into(),
+            source: ServerSource::Environment,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
+        let session =
+            cx.new(|cx| GraphSession::new(connection, "knowledge".into(), "main".into(), cx));
+        cx.run_until_parked();
+        (session, asked)
+    }
+
+    /// A page of the diff between two commits is read once, for every view that asks: the
+    /// type and Cards tabs on a branch, and its review, all read the branch's diff from its
+    /// merge base. Each is handed the one page read, not a copy of its changes; another
+    /// commit, page or size is another read.
+    #[gpui::test]
+    async fn a_diff_between_two_commits_is_read_once_and_shared(cx: &mut TestAppContext) {
+        let (session, asked) = diff_session(cx);
+        // Two tabs opened together, and a third later.
+        let (person, cards) = session.update(cx, |session, cx| {
+            (
+                session.diff("c0", "c1", None, 8_192, cx),
+                session.diff("c0", "c1", None, 8_192, cx),
+            )
+        });
+        let (person, cards) = (person.await.unwrap(), cards.await.unwrap());
+        let later = session.update(cx, |session, cx| session.diff("c0", "c1", None, 8_192, cx));
+        let later = later.await.unwrap();
+        let asked_now = snapshot(&asked);
+        assert_eq!(asked_now.len(), 1, "{asked_now:?}");
+        assert_eq!(person.changes.len(), 1);
+        assert_eq!(person.next_page_token.as_deref(), Some("t2"));
+        for (tab, page) in [("cards", &cards), ("later", &later)] {
+            assert!(
+                Arc::ptr_eq(&person.changes, &page.changes),
+                "{tab} holds a copy"
+            );
+        }
+        // The next page, another head and another size are reads of their own, each once.
+        for _ in 0..2 {
+            let reads = session.update(cx, |session, cx| {
+                [
+                    session.diff("c0", "c1", Some("t2".into()), 8_192, cx),
+                    session.diff("c0", "c2", None, 8_192, cx),
+                    session.diff("c0", "c1", None, 100, cx),
+                ]
+            });
+            for read in reads {
+                read.await.unwrap();
+            }
+        }
+        let asked_now = snapshot(&asked);
+        assert_eq!(asked_now.len(), 4, "{asked_now:?}");
+    }
+
+    /// Both invalidations, a new credential and a new schema, empty the memo at once: the
+    /// next ask reads again. What it held is freed on the background executor, never in the
+    /// update that forgot it, since freeing a large diff's pages takes a frame (constitution
+    /// IX). The page a view held outlives the update and is gone once the executor has run.
+    #[gpui::test]
+    async fn an_invalidation_empties_the_memo_at_once_and_frees_it_off_the_main_thread(
+        cx: &mut TestAppContext,
+    ) {
+        let (session, asked) = diff_session(cx);
+        let Loadable::Loaded(schema) = parse_schema("node Person {\n  slug: String @key\n}\n")
+        else {
+            panic!("the schema parses");
+        };
+        for (read, what) in ["a new credential", "a new schema"].into_iter().enumerate() {
+            let page = session.update(cx, |session, cx| session.diff("c0", "c1", None, 8_192, cx));
+            let page = page.await.unwrap();
+            assert_eq!(snapshot(&asked).len(), read + 1, "{what}: read once more");
+            let freed = Arc::downgrade(&page.changes);
+            drop(page);
+            session.update(cx, |session, _| {
+                assert_eq!(session.diff_pages.len(), 1, "{what}: kept");
+                if read == 0 {
+                    session.forget_reads();
+                } else {
+                    session.start_schema_epoch(&schema);
+                }
+                assert_eq!(session.diff_pages.len(), 0, "{what}: empty at once");
+                assert!(freed.upgrade().is_some(), "{what}: not freed in the update");
+            });
+            cx.run_until_parked();
+            assert!(freed.upgrade().is_none(), "{what}: freed in the background");
+        }
+    }
+
+    /// A diff page heavier than the memo's whole budget goes to every view that asked while it
+    /// was read, from the one read, and is not kept: a view asking after reads it again, as
+    /// every diff was read before the memo. Kept, it would hold the budget's worth several
+    /// times over (581 MiB against 128 MiB in the second review's measurement).
+    #[gpui::test]
+    async fn a_diff_page_heavier_than_the_budget_is_shared_but_never_kept(cx: &mut TestAppContext) {
+        let (session, asked) = diff_session(cx);
+        session.update(cx, |session, _| {
+            // A budget below one page of one change.
+            session.diff_pages =
+                Memo::weighed(DIFF_PAGES, 64, Weighed::weight, session.release.clone());
+        });
+        let (person, cards) = session.update(cx, |session, cx| {
+            (
+                session.diff("c0", "c1", None, 8_192, cx),
+                session.diff("c0", "c1", None, 8_192, cx),
+            )
+        });
+        let (person, cards) = (person.await.unwrap(), cards.await.unwrap());
+        assert!(
+            Arc::ptr_eq(&person.changes, &cards.changes),
+            "one read for both"
+        );
+        assert_eq!(snapshot(&asked).len(), 1);
+        session.update(cx, |session, _| {
+            assert_eq!(
+                (session.diff_pages.len(), session.diff_pages.bytes()),
+                (0, 0)
+            );
+        });
+        let later = session.update(cx, |session, cx| session.diff("c0", "c1", None, 8_192, cx));
+        later.await.unwrap();
+        assert_eq!(snapshot(&asked).len(), 2, "read again, not kept");
+    }
+
+    /// A diff page is weighed as it is decoded, off the main thread, and the memo keeps that
+    /// weight. A page the memo evicts to keep within its bounds is freed on the background
+    /// executor, not in the update whose read pushed it out.
+    #[gpui::test]
+    async fn an_evicted_diff_page_is_freed_off_the_main_thread(cx: &mut TestAppContext) {
+        let (session, _) = diff_session(cx);
+        session.update(cx, |session, _| {
+            // One page at most.
+            session.diff_pages =
+                Memo::weighed(1, DIFF_PAGE_BYTES, Weighed::weight, session.release.clone());
+        });
+        let page = session.update(cx, |session, cx| session.diff("c0", "c1", None, 8_192, cx));
+        let page = page.await.unwrap();
+        session.update(cx, |session, _| {
+            assert_eq!(
+                session.diff_pages.bytes(),
+                diff_bytes(&page),
+                "weighed as decoded"
+            );
+        });
+        let freed = Arc::downgrade(&page.changes);
+        drop(page);
+        let next = session.update(cx, |session, cx| {
+            let next = session.diff("c0", "c2", None, 8_192, cx);
+            assert!(freed.upgrade().is_some(), "not freed in the update");
+            next
+        });
+        next.await.unwrap();
+        cx.run_until_parked();
+        assert!(freed.upgrade().is_none(), "freed in the background");
+    }
+
+    /// Closing a graph releases its session, and the pages it holds go with it: a hook on the
+    /// session's release empties every memo through the background executor, so the release
+    /// GPUI runs on the main thread frees none of them in place.
+    #[gpui::test]
+    async fn closing_a_graph_frees_its_pages_off_the_main_thread(cx: &mut TestAppContext) {
+        let (session, _) = diff_session(cx);
+        let page = session.update(cx, |session, cx| session.diff("c0", "c1", None, 8_192, cx));
+        let page = page.await.unwrap();
+        let freed = Arc::downgrade(&page.changes);
+        drop(page);
+        let released = session.downgrade();
+        drop(session);
+        // The release runs as the app next flushes its effects.
+        cx.update(|_| {});
+        assert!(released.upgrade().is_none(), "the session was released");
+        assert!(freed.upgrade().is_some(), "not freed in the release");
+        cx.run_until_parked();
+        assert!(freed.upgrade().is_none(), "freed in the background");
+    }
+
     /// A branch Studio deleted takes its unsaved values with it, and so does one deleted
     /// elsewhere (the CLI, an agent), once the branch list no longer holds it; a branch still
     /// listed keeps them.
@@ -9064,11 +9351,8 @@ mod tests {
             connection.set_token(Some("rw".into()), cx)
         });
         cx.run_until_parked();
-        assert!(
-            shown.lock().unwrap().is_empty(),
-            "a parked graph read {:?}",
-            shown.lock().unwrap()
-        );
+        let shown_now = snapshot(&shown);
+        assert!(shown_now.is_empty(), "a parked graph read {shown_now:?}");
         assert_eq!(accesses.load(Ordering::SeqCst), 0, "nor what it may do");
         assert!(
             heard.take().is_empty(),
@@ -9611,10 +9895,10 @@ mod tests {
         let session =
             cx.update(|cx| open_session(connection.clone(), "knowledge".into(), "main".into(), cx));
         cx.run_until_parked();
+        let asked_now = snapshot(&asked);
         assert!(
-            asked.lock().unwrap().is_empty(),
-            "nothing sent without the token: {:?}",
-            asked.lock()
+            asked_now.is_empty(),
+            "nothing sent without the token: {asked_now:?}"
         );
         assert!(matches!(
             session.read_with(cx, |session, _| session.schema.clone()),
@@ -9698,7 +9982,8 @@ mod tests {
         connection.update(cx, |connection, cx| connection.cancel(cx));
         cx.run_until_parked();
         assert_eq!(state(&connection, cx), ConnectionState::Idle);
-        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "{asked_now:?}");
         give.send("good")
             .expect("the ask the window waits on goes on");
         cx.run_until_parked();
@@ -9718,10 +10003,10 @@ mod tests {
         assert_eq!(state(&connection, cx), ConnectionState::Connecting);
         session.update(cx, |session, cx| session.refresh(cx));
         cx.run_until_parked();
+        let asked_now = snapshot(&asked);
         assert!(
-            asked.lock().unwrap().is_empty(),
-            "nothing sent without the token: {:?}",
-            asked.lock()
+            asked_now.is_empty(),
+            "nothing sent without the token: {asked_now:?}"
         );
         connection.update(cx, |connection, cx| connection.cancel(cx));
         session.update(cx, |session, cx| session.refresh(cx));
@@ -9913,11 +10198,8 @@ mod tests {
         );
         // Views never heard of a move back to m: one pinned at n would find m unrelated and
         // offer newer data that never clears.
-        assert!(
-            moves.lock().unwrap().is_empty(),
-            "{:?}",
-            moves.lock().unwrap()
-        );
+        let moves_now = snapshot(&moves);
+        assert!(moves_now.is_empty(), "{moves_now:?}");
     }
 
     /// One of Studio's own commits whose answer names no parent is placed by a head

@@ -3414,6 +3414,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_server::snapshot;
 
     const SCHEMA: &str = "node Person {\n  slug: String @key\n  name: String\n}\n\
         node Company {\n  slug: String @key\n  name: String\n}\n\
@@ -5080,15 +5081,16 @@ mod tests {
         session.update(cx, |session, cx| session.take_labels(by_title, cx));
         cx.run_until_parked();
         assert_eq!(heard(), 0);
-        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "{asked_now:?}");
 
         session.update(cx, |session, cx| session.set_shown(true, cx));
         cx.run_until_parked();
         assert_eq!(heard(), 1);
+        let asked_now = snapshot(&asked);
         assert!(
-            asked.lock().unwrap().is_empty(),
-            "nothing read until the tree is drawn: {:?}",
-            asked.lock()
+            asked_now.is_empty(),
+            "nothing read until the tree is drawn: {asked_now:?}"
         );
         exploration.update(cx, |exploration, cx| exploration.read_owed(cx));
         cx.run_until_parked();
@@ -5587,10 +5589,10 @@ mod tests {
             vec!["studio_node_labels".to_owned()],
             "one read names them all"
         );
+        let heard_now = snapshot(&heard);
         assert!(
-            heard.lock().unwrap().iter().all(|heard| *heard == before),
-            "no change showed fewer rows or a loading one: {:?}",
-            heard.lock()
+            heard_now.iter().all(|heard| *heard == before),
+            "no change showed fewer rows or a loading one: {heard_now:?}"
         );
 
         asked.lock().unwrap().clear();
@@ -5604,7 +5606,8 @@ mod tests {
                 "named by their key"
             );
         });
-        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock());
+        let asked_now = snapshot(&asked);
+        assert!(asked_now.is_empty(), "{asked_now:?}");
     }
 
     /// A list read under the old name while the choice changes is sent again under the new

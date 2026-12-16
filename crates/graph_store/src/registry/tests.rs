@@ -6,6 +6,7 @@ use http_client::{AsyncBody, FakeHttpClient, Response};
 use super::*;
 use crate::connection::ConnectionState;
 use crate::sign_in::MemoryKeychain;
+use crate::test_server::snapshot;
 use graph_client::Unauthorized;
 
 const SERVER: &str = "https://graphs.test";
@@ -155,12 +156,10 @@ async fn a_server_that_offers_no_sign_in_asks_for_a_token_and_keeps_it(cx: &mut 
     connection.update(cx, |connection, cx| connection.connect(cx));
     cx.run_until_parked();
     assert_eq!(state(&connection, cx), ConnectionState::Ready);
+    let sent_now = snapshot(&sent);
     assert!(
-        sent.lock()
-            .unwrap()
-            .contains(&Some(format!("Bearer {RIGHT}"))),
-        "{:?}",
-        sent.lock().unwrap()
+        sent_now.contains(&Some(format!("Bearer {RIGHT}"))),
+        "{sent_now:?}"
     );
 }
 

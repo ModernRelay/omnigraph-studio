@@ -477,6 +477,14 @@ pub(crate) fn message(error: impl std::fmt::Display) -> SharedString {
 
 pub(crate) type Loading = Shared<Task<Result<(Option<String>, Loaded), SharedString>>>;
 
+/// What the indexes held when they were drained ([`NodeIndexes::drain`]). Dropping it frees
+/// them.
+pub(crate) struct DrainedIndexes {
+    _held: HashMap<(String, String), (Loaded, u64)>,
+    _loading: HashMap<(String, Option<String>), Loading>,
+    _at_head: HashMap<String, (String, std::time::Instant)>,
+}
+
 /// The name indexes a session holds, by type and commit, within [`INDEX_BUDGET_BYTES`].
 pub(crate) struct NodeIndexes {
     held: HashMap<(String, String), (Loaded, u64)>,
@@ -519,12 +527,18 @@ impl NodeIndexes {
             })
     }
 
-    /// Forgets every index, and every read still out: their answers land nowhere.
-    pub(crate) fn reset(&mut self) {
-        self.held.clear();
-        self.loading.clear();
-        self.at_head.clear();
+    /// Forgets every index, and every read still out, at once: their answers land nowhere.
+    /// What was held is handed back undropped: the indexes hold up to [`INDEX_BUDGET_BYTES`],
+    /// which the session frees on the background executor, as a memo frees what it clears
+    /// ([`crate::memo::Memo::clear`]).
+    #[must_use = "what the indexes held is let go of where dropping it costs no frame"]
+    pub(crate) fn drain(&mut self) -> DrainedIndexes {
         self.generation += 1;
+        DrainedIndexes {
+            _held: std::mem::take(&mut self.held),
+            _loading: std::mem::take(&mut self.loading),
+            _at_head: std::mem::take(&mut self.at_head),
+        }
     }
 
     pub(crate) fn get(&mut self, type_name: &str, commit: &str, node: &NodeType) -> Option<Loaded> {
