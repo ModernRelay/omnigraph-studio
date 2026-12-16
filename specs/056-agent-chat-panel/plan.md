@@ -823,12 +823,21 @@ tested and failed at their edges. Each change below closes the class it names:
   table by tool. For: consent, revocation, budgets and identity hold without new code. Against:
   "Allow" and "Deny" mean approve and keep planning here. What it trades away: editing the plan
   in the card.
-- **Open decision (for the owner): local agents and the control socket, both on by default.** Live
-  agents are on by default here (2026-12-16), and so is `control.enabled`, the gate of the control
-  socket (#231, spec 055). Together they let an agent in this panel act on Studio's windows with no
-  opt-in of its own, once it can run `omnigraph-studio` (the command the palette installs; putting
-  it on the agent's PATH is a proposed follow-up, and an agent whose login-shell PATH already holds
-  it can run it today). What the combination allows and does not, as #231 builds it:
+- **Decided (by the owner, 2026-12-16): one gate for the control socket, for the panel's agent
+  as for any program.** `control.enabled` ("Allow other programs, such as agents, to control
+  Studio"; #231, spec 055) is the only gate. The panel's own agent goes through it as any other
+  program of the person's does, and has no opt-in of its own: no second setting, and nothing
+  kept off its PATH for it. Specific form: a setting for panel agents beside `control.enabled`.
+  General form: one permission, one switch. For: two switches for one permission could disagree,
+  and the socket cannot tell the panel's agent from an agent in a terminal (it is owner-only and
+  checks only that the peer runs as the same user), so a second switch would gate nothing it
+  could enforce. Against: with live agents on by default (2026-12-16) and `control.enabled` on
+  by default, an agent in this panel can act on Studio's windows with no opt-in of its own, once
+  it can run `omnigraph-studio` (the command the palette installs; putting it on the agent's
+  PATH is a proposed follow-up, and an agent whose login-shell PATH already holds it can run it
+  today). What keeps that visible is the status bar and the tab mark ("Opened by another
+  program"). What it trades away: a way to let terminal agents control Studio while the panel's
+  may not. What the gate allows and does not, as #231 builds it:
   - **Allows:** only actions declared `Reach::Agents`, whose effect is `AgentEffect::Window` (what a
     window shows: its tabs, panes, docks, focus, selection, unsaved drafts) or `AgentEffect::Views`
     (creating and changing saved views). `view` reads windows as identifiers (graph, branch,
@@ -836,17 +845,12 @@ tested and failed at their edges. Each change below closes the class it names:
   - **Never:** a graph write (a commit, a branch, a merge): `AgentEffect` has no such case, so no
     such action can be declared for agents. Nor Studio's settings, files or graph list, the
     clipboard, another app, quit or update (`Effect::Outside`, person only), nor `control.enabled`
-    itself, which is not an action.
-  - **The panel's own agent goes through the same gate as any program of the person's.** The
-    socket is owner-only and checks only that the peer runs as the same user, so it cannot tell
-    the panel's agent from another program; `control.enabled` and `Reach::Agents` are the whole
-    gate. Studio gives the agent no Studio variable (its environment is built from lists), and
-    running `omnigraph-studio` is a command, so Ask first asks before it runs (Claude Code and
-    Codex both ask for a command they do not know to be read-only); Full access does not ask.
-  - **Not decided here.** Whether a panel agent should need an opt-in of its own (a setting, or
-    keeping `omnigraph-studio` off its PATH), or whether the person's one gate is enough, is the
-    owner's call. Until it is made, the two defaults stand as they are, stated here rather than
-    left to meet by accident.
+    itself, which is not an action. Graph writes and settings stay the person's under
+    `Reach::Agents`.
+  - **How the panel's agent reaches it.** Studio gives the agent no Studio variable (its
+    environment is built from lists), and running `omnigraph-studio` is a command, so Ask first
+    asks before it runs (Claude Code and Codex both ask for a command they do not know to be
+    read-only); Full access does not ask.
 
 ### From the evaluation of Diri (2026-12-16)
 
