@@ -1946,6 +1946,60 @@ pub mod update {
     );
 }
 
+/// The agent chat panel (prototype): a conversation with a scripted demo agent.
+///
+/// Each entry is the person's alone. Only showing the panel and opening a session in a tab change
+/// no more than the window; the rest keep a session in Studio's sessions file (a message, a stop,
+/// a decision, an answer, a new or deleted session), so they reach outside it.
+pub mod agent_chat {
+    use crate::registry::prelude::*;
+    use gpui::Action;
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    actions!(
+        studio_agent_chat,
+        [
+            /// Show the agent chat panel and put the keyboard in its composer.
+            OpenAgentChat: person(Window),
+            /// Send the message in the agent composer.
+            Send: person(Outside),
+            /// Stop the agent's current turn.
+            Stop: person(Outside),
+            /// Start a new conversation.
+            NewConversation: person(Outside),
+            /// Play the demo conversation: a scripted agent that needs nothing installed.
+            PlayDemo: person(Outside),
+            /// Allow what the agent is waiting on, once.
+            Allow: person(Outside),
+            /// Deny what the agent is waiting on.
+            Deny: person(Outside),
+            /// Skip the agent's question.
+            SkipQuestion: person(Outside),
+            /// Open the agent panel's session in a tab of its own, or bring its tab to the
+            /// front.
+            OpenSessionInTab: person(Window),
+        ]
+    );
+
+    /// Answer the agent's question with one of its options, counted from zero.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_agent_chat)]
+    pub struct ChooseOption {
+        pub index: usize,
+    }
+    entry!(ChooseOption: person(Outside));
+
+    /// Delete a kept agent session, by its id: its conversation and its unsent text leave
+    /// Studio's sessions file. Asked first. A session open in Studio (shown, or its agent working) is not deleted.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_agent_chat)]
+    pub struct DeleteSession {
+        pub id: String,
+    }
+    entry!(DeleteSession: person(Outside).unbound());
+}
+
 #[cfg(test)]
 mod tests {
     use super::graph::{PageList, ResultNode};

@@ -1,5 +1,10 @@
 [
   {
+    "bindings": {
+      "cmd-shift-a": "studio_agent_chat::OpenAgentChat"
+    }
+  },
+  {
     "context": "AboutWindow",
     "bindings": {
       "escape": "menu::Cancel",
@@ -573,6 +578,52 @@
       "tab": "studio_palette::NextScope",
       "shift-tab": "studio_palette::PreviousScope",
       "cmd-enter": "menu::SecondaryConfirm"
+    }
+  },
+  {
+    "context": "AgentComposer > Editor",
+    "bindings": {
+      "enter": "studio_agent_chat::Send",
+      "shift-enter": "editor::Newline",
+      "cmd-n": "studio_agent_chat::NewConversation",
+      "cmd-shift-.": "studio_agent_chat::Stop",
+      "cmd-alt-d": "studio_agent_chat::PlayDemo",
+      "cmd-y": "studio_agent_chat::Allow",
+      "cmd-alt-n": "studio_agent_chat::Deny",
+      "cmd-alt-backspace": "studio_agent_chat::SkipQuestion",
+      "cmd-alt-e": "studio_agent_chat::OpenSessionInTab",
+      "alt-1": ["studio_agent_chat::ChooseOption", { "index": 0 }],
+      "alt-2": ["studio_agent_chat::ChooseOption", { "index": 1 }],
+      "alt-3": ["studio_agent_chat::ChooseOption", { "index": 2 }]
+    }
+  },
+  {
+    "context": "QuestionCard",
+    "bindings": {
+      "1": ["studio_agent_chat::ChooseOption", { "index": 0 }],
+      "2": ["studio_agent_chat::ChooseOption", { "index": 1 }],
+      "3": ["studio_agent_chat::ChooseOption", { "index": 2 }],
+      "4": ["studio_agent_chat::ChooseOption", { "index": 3 }],
+      "5": ["studio_agent_chat::ChooseOption", { "index": 4 }],
+      "6": ["studio_agent_chat::ChooseOption", { "index": 5 }],
+      "7": ["studio_agent_chat::ChooseOption", { "index": 6 }],
+      "8": ["studio_agent_chat::ChooseOption", { "index": 7 }],
+      "9": ["studio_agent_chat::ChooseOption", { "index": 8 }]
+    }
+  },
+  {
+    "context": "AgentChat",
+    "bindings": {
+      "cmd-n": "studio_agent_chat::NewConversation",
+      "cmd-shift-.": "studio_agent_chat::Stop",
+      "cmd-alt-d": "studio_agent_chat::PlayDemo",
+      "cmd-y": "studio_agent_chat::Allow",
+      "cmd-alt-n": "studio_agent_chat::Deny",
+      "cmd-alt-backspace": "studio_agent_chat::SkipQuestion",
+      "cmd-alt-e": "studio_agent_chat::OpenSessionInTab",
+      "alt-1": ["studio_agent_chat::ChooseOption", { "index": 0 }],
+      "alt-2": ["studio_agent_chat::ChooseOption", { "index": 1 }],
+      "alt-3": ["studio_agent_chat::ChooseOption", { "index": 2 }]
     }
   }
 ]
