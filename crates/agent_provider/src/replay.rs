@@ -125,10 +125,13 @@ impl Dialect {
 /// What a strict replay compares as [`VARIES`] in the lines Studio writes, on both sides: the
 /// fields that differ by run and not by what Studio does, by dialect, method and JSON pointer.
 /// Codex's `initialize` carries Studio's version, and its `thread/start` the folder the test
-/// ran in; the rest of `thread/start` (the approval policy and sandbox) is compared exactly.
+/// ran in and Studio's instructions, which say what that run's Studio let the agent do (spec
+/// 056; the adapters' tests hold their words); the rest of `thread/start` (the approval policy
+/// and sandbox) is compared exactly.
 pub const NORMALIZED: &[(&str, &str, &str)] = &[
     ("codex", "initialize", "/params/clientInfo/version"),
     ("codex", "thread/start", "/params/cwd"),
+    ("codex", "thread/start", "/params/developerInstructions"),
 ];
 
 /// What a program's answer says back of a [`NORMALIZED`] field Studio wrote, by dialect, the

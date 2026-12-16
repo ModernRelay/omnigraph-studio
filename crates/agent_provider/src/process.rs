@@ -17,8 +17,8 @@ use crate::record::{self, Direction};
 use crate::session::{Input, Pipeline};
 use crate::supervise::{self, Exit, Invocation, Supervised, Tree, supervise};
 use crate::{
-    Assembler, Clock, Command, Delta, ProviderInfo, RequestId, Session, StartError, SystemClock,
-    path,
+    Assembler, Clock, Command, Delta, Message, PromptContext, ProviderInfo, RequestId, Session,
+    StartError, SystemClock, path,
 };
 
 /// Writes one line to the program; false once it has closed its input.
@@ -69,7 +69,7 @@ pub(crate) trait Protocol: Send + 'static {
     fn line(&mut self, line: Value, out: &Out);
     /// A message of the person's, accepted as `request`; the protocol says when the program
     /// says it has read it ([`Delta::InputDispatched`]), never on writing it.
-    fn say(&mut self, request: RequestId, text: String, out: &Out);
+    fn say(&mut self, request: RequestId, message: Message, out: &Out);
     fn command(&mut self, command: Command, out: &Out);
 }
 
@@ -156,7 +156,7 @@ pub(crate) fn serve(
         while let Ok(input) = input_rx.recv_blocking() {
             if let Ok(mut protocol) = protocol.lock() {
                 match input {
-                    Input::Say { request, text } => protocol.say(request, text, &out),
+                    Input::Say { request, message } => protocol.say(request, message, &out),
                     Input::Command(command) => protocol.command(command, &out),
                 }
             }
@@ -268,10 +268,12 @@ fn too_long(bytes: usize) -> String {
 }
 
 /// What starts `program` for `provider` in `cwd`: with the environment built for it from
-/// `parent` ([`crate::env::built`]) and the PATH `search`, nothing else of Studio's. The program
-/// started is the one [`path::locate`] finds on `search`, as a look for agents finds it, by its
-/// whole path on every platform: Windows starts that file, a batch file under `cmd.exe`, never
-/// a name it would look for again with other rules. `Err` says the program is not on `search`.
+/// `parent` ([`crate::env::built`]) and what Studio tells it (`context`: the variables it gives,
+/// and the folder of its own command first on the PATH), and the PATH `search`, nothing else of
+/// Studio's. The program started is the one [`path::locate`] finds on `search`, as a look for
+/// agents finds it, by its whole path on every platform: Windows starts that file, a batch file
+/// under `cmd.exe`, never a name it would look for again with other rules. `Err` says the
+/// program is not on `search`.
 pub(crate) fn command(
     provider: &ProviderInfo,
     program: &str,
@@ -279,10 +281,11 @@ pub(crate) fn command(
     cwd: &Path,
     parent: impl IntoIterator<Item = (OsString, OsString)>,
     search: &OsStr,
+    context: &PromptContext,
 ) -> Result<Invocation, StartError> {
     // RECORD_DIR is on no list: the program never records itself.
-    let mut env = crate::env::built(provider.env, parent);
-    env.insert(OsString::from("PATH"), search.to_owned());
+    let mut env = crate::env::built(provider.env, parent, &context.given());
+    env.insert(OsString::from("PATH"), agent_path(search, context));
     let program =
         path::locate(program, search).ok_or_else(|| StartError(path::missing_message(program)))?;
     Ok(Invocation {
@@ -291,6 +294,18 @@ pub(crate) fn command(
         cwd: Some(cwd.to_owned()),
         env,
     })
+}
+
+/// The PATH the agent runs with: `search`, after the folder of Studio's own command when it is
+/// given one ([`PromptContext::path_first`]), so `omnigraph-studio` is this Studio's whatever
+/// else the PATH holds. The agent's program itself is found on `search` alone.
+fn agent_path(search: &OsStr, context: &PromptContext) -> OsString {
+    let Some(first) = context.path_first() else {
+        return search.to_owned();
+    };
+    let folders = std::iter::once(first.to_owned()).chain(std::env::split_paths(search));
+    // A folder whose name holds the separator cannot be on a PATH: the agent gets none.
+    std::env::join_paths(folders).unwrap_or_else(|_| search.to_owned())
 }
 
 /// Checks, on the supervisor, just before the program is found and started, that `cwd` is still
@@ -341,9 +356,10 @@ pub(crate) fn run(
     args: &[String],
     cwd: &Path,
     make_cwd: bool,
+    context: &PromptContext,
     protocol: impl Protocol,
 ) -> Result<Session, StartError> {
-    let (args, cwd) = (args.to_vec(), cwd.to_owned());
+    let (args, cwd, context) = (args.to_vec(), cwd.to_owned(), context.clone());
     let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let (to_program, lines_rx) = mpsc::channel::<Unread>();
     let Supervised {
@@ -356,8 +372,16 @@ pub(crate) fn run(
             enter(&cwd, make_cwd)?;
             let search = path::agent_path(stopped)
                 .ok_or_else(|| supervise::STOPPED_BEFORE_START.to_owned())?;
-            command(provider, provider.program, &args, &cwd, parent, &search)
-                .map_err(|error| error.0)
+            command(
+                provider,
+                provider.program,
+                &args,
+                &cwd,
+                parent,
+                &search,
+                &context,
+            )
+            .map_err(|error| error.0)
         },
         lines_rx,
     )?;
@@ -795,6 +819,7 @@ mod lifetimes {
                 &["-c".to_owned(), "cat".to_owned()],
                 &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
                 false,
+                &PromptContext::default(),
                 crate::claude::Claude::default(),
             )
             .unwrap();
@@ -839,6 +864,7 @@ pub(crate) mod tests {
             &cwd,
             studio,
             OsStr::new("/usr/bin:/bin"),
+            &PromptContext::default(),
         )
         .unwrap()
         .command()
@@ -850,6 +876,76 @@ pub(crate) mod tests {
         assert!(given.lines().any(|line| line == "HOME=/home/a"), "{given}");
         assert!(given.contains("ANTHROPIC_API_KEY=allowed-anthropic"));
         assert!(given.lines().any(|line| line.starts_with("PATH=")));
+    }
+
+    /// Spec 056, "The agent knows it's in Studio", end to end: while the agent may control
+    /// Studio, its PATH starts with the folder of Studio's own command and it is given the
+    /// window and Studio's data directory; while it may not, neither. Studio's token never
+    /// reaches it, and its program is still the one found on the PATH searched.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_may_control_studio_is_given_its_command_and_window() {
+        let studio = [
+            ("HOME", "/home/a"),
+            ("OMNIGRAPH_STUDIO_TOKEN", "sentinel-studio"),
+            ("OMNIGRAPH_STUDIO_WINDOW", "sentinel-window"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let claude = crate::ProviderId::ClaudeCode.info();
+        let cwd = std::env::temp_dir();
+        let command_folder = tempfile::tempdir().unwrap();
+        let on = PromptContext {
+            control: Some(crate::StudioControl {
+                window: Some("window:3".to_owned()),
+                data_dir: std::path::PathBuf::from("/data/studio"),
+                command: Some(command_folder.path().to_owned()),
+            }),
+        };
+        let given = |context: &PromptContext| {
+            let invocation = command(
+                claude,
+                "env",
+                &[],
+                &cwd,
+                studio.clone(),
+                OsStr::new("/usr/bin:/bin"),
+                context,
+            )
+            .unwrap();
+            assert_eq!(
+                Path::new(&invocation.program).parent(),
+                Some(Path::new("/usr/bin")),
+                "the program is found on the PATH searched, not in Studio's folder"
+            );
+            let output = invocation.command().output().unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let path_first = |said: &str| {
+            let path = said
+                .lines()
+                .find_map(|line| line.strip_prefix("PATH="))
+                .unwrap()
+                .to_owned();
+            std::env::split_paths(&path).next().unwrap()
+        };
+
+        let said = given(&on);
+        assert_eq!(path_first(&said), command_folder.path());
+        assert!(
+            said.lines()
+                .any(|line| line == "OMNIGRAPH_STUDIO_WINDOW=window:3"),
+            "{said}"
+        );
+        assert!(
+            said.lines()
+                .any(|line| line == "OMNIGRAPH_STUDIO_DATA=/data/studio"),
+            "{said}"
+        );
+        assert!(!said.contains("sentinel"), "{said}");
+
+        let said = given(&PromptContext::default());
+        assert_eq!(path_first(&said), Path::new("/usr/bin"));
+        assert!(!said.contains("OMNIGRAPH"), "{said}");
     }
 
     pub(crate) static SH: ProviderInfo = ProviderInfo {
@@ -873,6 +969,7 @@ pub(crate) mod tests {
             sign_in: "",
             install: "",
         },
+        instructions: crate::Pass::Arg("--append-system-prompt"),
     };
 
     /// A session's shutdown, which Studio's quit awaits, resolves once the program and what it
@@ -887,6 +984,7 @@ pub(crate) mod tests {
             &["-c".to_owned(), script],
             &std::fs::canonicalize(dir.path()).unwrap(),
             false,
+            &PromptContext::default(),
             crate::claude::Claude::default(),
         )
         .unwrap();
@@ -958,6 +1056,7 @@ pub(crate) mod tests {
             &["-c".to_owned(), script],
             &checked,
             false,
+            &PromptContext::default(),
             crate::claude::Claude::default(),
         )
         .unwrap();
@@ -999,6 +1098,7 @@ pub(crate) mod tests {
             &["-c".to_owned(), "exec 0<&-; sleep 300".to_owned()],
             &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
             false,
+            &PromptContext::default(),
             crate::claude::Claude::default(),
         )
         .unwrap();
@@ -1047,6 +1147,7 @@ pub(crate) mod tests {
             ],
             &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
             false,
+            &PromptContext::default(),
             crate::claude::Claude::default(),
         )
         .unwrap();
@@ -1084,6 +1185,7 @@ pub(crate) mod tests {
             &[],
             &std::fs::canonicalize(std::env::temp_dir()).unwrap(),
             false,
+            &PromptContext::default(),
             crate::claude::Claude::default(),
         )
         .unwrap();
@@ -1133,6 +1235,7 @@ mod found_is_started {
             sign_in: "",
             install: "",
         },
+        instructions: crate::Pass::Arg("--append-system-prompt"),
     };
 
     /// A folder holding `agent` as its platform's installers leave one: a script on Unix, a
@@ -1176,6 +1279,7 @@ mod found_is_started {
             &std::env::temp_dir(),
             std::env::vars_os(),
             &search,
+            &PromptContext::default(),
         )
         .unwrap();
         assert_eq!(

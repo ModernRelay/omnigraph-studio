@@ -30,21 +30,22 @@ impl Provider for ClaudeCode {
             &args(&config),
             &config.cwd,
             config.make_cwd,
+            &config.context,
             Claude::new(&config),
         )
     }
 }
 
-/// The arguments Claude Code starts with: its streaming mode, the model and effort, and what it
-/// may do without asking ([`crate::Policy`]).
+/// The arguments Claude Code starts with: its streaming mode, the model and effort, what it
+/// may do without asking ([`crate::Policy`]), and Studio's instructions, where its row says.
 fn args(config: &SessionConfig) -> Vec<String> {
+    let info = ProviderId::ClaudeCode.info();
     let mut args = launch(config.access);
     args.extend(
-        ProviderId::ClaudeCode
-            .info()
-            .models
+        info.models
             .args(config.model.as_deref(), config.effort.as_deref()),
     );
+    args.extend(info.instructions.args(Some(&config.context.instructions())));
     // Its own session, continued, so it remembers the conversation so far.
     if let Some(session) = &config.resume {
         args.extend(["--resume".to_owned(), session.clone()]);
@@ -398,10 +399,17 @@ impl Protocol for Claude {
         }
     }
 
-    fn say(&mut self, request: RequestId, message: String, out: &Out) {
+    fn say(&mut self, request: RequestId, message: crate::Message, out: &Out) {
+        // Studio's context is a content block of its own, before the person's words.
+        let content: Vec<Value> = message
+            .context
+            .iter()
+            .chain([&message.text])
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect();
         out.write(&json!({
             "type": "user",
-            "message": {"role": "user", "content": [{"type": "text", "text": message}]},
+            "message": {"role": "user", "content": content},
         }));
         // Written, not yet read: it is dispatched when it echoes it.
         self.given = Some(Given::Written(request));
@@ -1261,6 +1269,37 @@ mod tests {
         let at = resumed.iter().position(|arg| arg == "--resume").unwrap();
         assert_eq!(resumed[at + 1], "s_kept", "its own session, continued");
         assert!(!full.contains(&"manual".to_owned()));
+    }
+
+    /// Studio's instructions reach Claude Code as its row says, added to its system prompt
+    /// (`--append-system-prompt`), whether or not it may control Studio, each time in the words
+    /// for that.
+    #[test]
+    fn claude_code_is_told_it_runs_in_studio() {
+        let off = crate::PromptContext::default();
+        let on = crate::PromptContext {
+            control: Some(crate::StudioControl {
+                window: Some("window:3".to_owned()),
+                data_dir: std::path::PathBuf::from("/data"),
+                command: Some(std::path::PathBuf::from("/studio/bin")),
+            }),
+        };
+        for context in [off, on] {
+            let started = args(&SessionConfig {
+                model: None,
+                effort: None,
+                cwd: std::env::temp_dir(),
+                make_cwd: false,
+                access: crate::Access::Ask,
+                resume: None,
+                context: context.clone(),
+            });
+            let at = started
+                .iter()
+                .position(|arg| arg == "--append-system-prompt")
+                .unwrap();
+            assert_eq!(started[at + 1], context.instructions());
+        }
     }
 
     /// A chosen model and effort reach Claude Code as its row says: as arguments it starts

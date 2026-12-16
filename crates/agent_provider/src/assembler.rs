@@ -116,7 +116,7 @@ pub enum Program {
 pub enum Action {
     Dispatch {
         request: RequestId,
-        text: String,
+        message: crate::Message,
     },
     Interrupt,
     /// End the program: it did not stop when asked (round 2 of the PR #232 review, finding 8).
@@ -175,7 +175,7 @@ impl Violation {
 struct Waiting {
     id: TurnId,
     request: RequestId,
-    text: String,
+    message: crate::Message,
     accepted: Instant,
     stalled: bool,
 }
@@ -306,7 +306,12 @@ impl Assembler {
     /// The session takes a message of the person's: a turn is accepted for it, and waits until
     /// the program is free ([`Assembler::next`]). A program that has ended takes nothing: the
     /// turn ends at once.
-    pub fn accept(&mut self, text: String, now: Instant) -> (RequestId, Vec<AgentEvent>) {
+    pub fn accept(
+        &mut self,
+        message: impl Into<crate::Message>,
+        now: Instant,
+    ) -> (RequestId, Vec<AgentEvent>) {
+        let message = message.into();
         let request = RequestId(mint(&NEXT_REQUEST));
         let turn = TurnId(mint(&NEXT_TURN));
         let mut out = vec![AgentEvent::TurnAccepted { turn }];
@@ -335,7 +340,7 @@ impl Assembler {
             self.waiting.push_back(Waiting {
                 id: turn,
                 request,
-                text,
+                message,
                 accepted: now,
                 stalled: false,
             });
@@ -375,7 +380,7 @@ impl Assembler {
         (
             Some(Action::Dispatch {
                 request: waiting.request,
-                text: waiting.text,
+                message: waiting.message,
             }),
             Vec::new(),
         )
@@ -1115,7 +1120,7 @@ mod tests {
             (
                 Some(Action::Dispatch {
                     request,
-                    text: "Hi".to_owned()
+                    message: "Hi".to_owned().into()
                 }),
                 Vec::new()
             ),
@@ -1247,7 +1252,7 @@ mod tests {
             assembler.next(now).0,
             Some(Action::Dispatch {
                 request: second_request,
-                text: "And then?".to_owned()
+                message: "And then?".to_owned().into()
             })
         );
     }

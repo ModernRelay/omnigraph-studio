@@ -9,8 +9,12 @@
 //! conversation never learns which program it talks to, so a new agent is a new [`Provider`],
 //! not a new branch in the view.
 //!
-//! The agent is given nothing of Studio's: no graph, no token, no CLI and no tool server. What a
-//! later version may pass is one value, [`PromptContext`], which is empty today.
+//! The agent is given nothing of Studio's secrets: no graph, no token and no tool server. What it
+//! is told of where it runs is one value, [`PromptContext`]: that it runs in Studio's agent
+//! panel, and, while the person lets programs control Studio, how it reaches Studio's control
+//! socket (the `omnigraph-studio` that is this Studio, first on its PATH, and the window it acts
+//! in). Each provider's row says how its program is told ([`ProviderInfo::instructions`]); what
+//! the person is looking at travels with a message, as Studio's context ([`Message`]).
 //!
 //! Layer 2 (`docs/architecture.md`). **No `gpui`**: the panel awaits [`Session::events`].
 
@@ -44,6 +48,7 @@ pub use clock::{Clock, SystemClock};
 pub use delta::Delta;
 pub use demo::{DEMO_PROMPT, DemoProvider, demo_recordings};
 pub use detect::{Detect, Found, Version, detect};
+pub use env::given_names;
 pub use event::{
     AgentEvent, Answer, AnswerShape, Approval, ApprovalKind, CellType, Command, ContextUsage,
     DETAIL_CHARS, Decision, FileChange, FileChangeKind, Generation, InteractionId, ItemId,
@@ -140,6 +145,9 @@ pub struct ProviderInfo {
     pub policies: &'static [Policy],
     /// How Studio tells whether its program is here and usable ([`detect`]).
     pub detect: Detect,
+    /// How its program is given Studio's instructions ([`PromptContext::instructions`]): an
+    /// argument it starts with, or a field of the request that makes its conversation.
+    pub instructions: Pass,
 }
 
 impl ProviderInfo {
@@ -221,6 +229,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             sign_in: "claude auth login",
             install: "https://docs.claude.com/en/docs/claude-code/setup",
         },
+        // Added to its own system prompt, which it keeps (`claude --help`, 2.1.328).
+        instructions: Pass::Arg("--append-system-prompt"),
     },
     ProviderInfo {
         id: ProviderId::Codex,
@@ -264,6 +274,9 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             sign_in: "codex login",
             install: "https://github.com/openai/codex",
         },
+        // `ThreadStartParams.developerInstructions`, and the same on `thread/resume`
+        // (codex-cli 0.170.0's `codex app-server generate-ts`).
+        instructions: Pass::Field(Stage::Thread, "developerInstructions"),
     },
 ];
 
@@ -314,6 +327,45 @@ fn every_policy_has_a_short_summary_and_its_details() {
     }
 }
 
+/// What the agent is told of Studio, in each case: it runs in Studio's panel; while it may
+/// control Studio, that `omnigraph-studio` is this Studio, with its help and skill to learn
+/// from (or, where Studio has none beside it, that it may not be able to); while it may not,
+/// that it should not try; and always that graph data goes through the `omnigraph` CLI.
+#[cfg(test)]
+#[test]
+fn the_agent_is_told_where_it_runs_and_what_it_may_do_there() {
+    let control = |command: Option<&str>| PromptContext {
+        control: Some(StudioControl {
+            window: Some("window:3".to_owned()),
+            data_dir: PathBuf::from("/data"),
+            command: command.map(PathBuf::from),
+        }),
+    };
+    let on = control(Some("/studio/bin")).instructions();
+    let missing = control(None).instructions();
+    let off = PromptContext::default().instructions();
+    for said in [&on, &missing, &off] {
+        assert!(said.starts_with("You are running in Omnigraph Studio's agent panel"));
+        assert!(said.contains("go through the `omnigraph` CLI"), "{said}");
+    }
+    for told in [
+        "`omnigraph-studio --help`",
+        "`omnigraph-studio skill show`",
+        "OMNIGRAPH_STUDIO_WINDOW",
+        "<studio-context>",
+    ] {
+        assert!(on.contains(told), "{told}");
+    }
+    assert!(missing.contains("found no `omnigraph-studio` command"));
+    assert!(!missing.contains("skill show"), "no command is promised");
+    assert!(off.contains("do not try"));
+    assert!(!off.contains("<studio-context>") && !off.contains("skill show"));
+    assert!(
+        !on.contains("studio::"),
+        "the actions are the command's to list, never copied here"
+    );
+}
+
 impl ProviderId {
     pub fn info(self) -> &'static ProviderInfo {
         PROVIDERS
@@ -323,11 +375,139 @@ impl ProviderId {
     }
 }
 
-/// What a later version may tell the agent about where it is (the graphs Studio has open, for
-/// one). Empty: a conversation is given nothing of Studio's today. Providers already take it, so
-/// adding a field changes no signature.
+/// What Studio tells the agent of where it runs (spec 056, "The agent knows it's in Studio"):
+/// that it runs in Studio's agent panel, and how it reaches Studio's control socket while the
+/// person lets programs control Studio. Fixed for a generation: its program is told at launch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PromptContext {}
+pub struct PromptContext {
+    /// Studio's control socket as the agent reaches it; `None` while the person does not let
+    /// programs control Studio (`control.enabled`), which the agent is told, so it does not try.
+    pub control: Option<StudioControl>,
+}
+
+/// How an agent reaches the Studio it runs in: the variables it is given ([`env::GIVEN`]) and the
+/// folder first on its PATH.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StudioControl {
+    /// The window its `omnigraph-studio` acts in when it names none (`OMNIGRAPH_STUDIO_WINDOW`,
+    /// as the snapshot names it: `window:3`); none when the message came from no window.
+    pub window: Option<String>,
+    /// Studio's data directory, where its control socket is (`OMNIGRAPH_STUDIO_DATA`), so the
+    /// command reaches this Studio and no other.
+    pub data_dir: PathBuf,
+    /// The folder holding the `omnigraph-studio` that is this Studio, first on the agent's PATH;
+    /// none when this Studio has none beside it (a test, a development build), which the agent
+    /// is told rather than promised one.
+    pub command: Option<PathBuf>,
+}
+
+/// The tag a message's Studio context is marked with ([`Message::context`]).
+const CONTEXT_TAG: &str = "studio-context";
+
+/// What Studio tells every agent first, whatever it may do.
+const IN_STUDIO: &str = "You are running in Omnigraph Studio's agent panel, beside the person's \
+                         Studio window.";
+
+/// What it is told while it may control Studio, and Studio has its command beside it.
+const CONTROL_ON: &str = "The `omnigraph-studio` command on your PATH is this Studio: it shows \
+    and opens things in the person's window (the one OMNIGRAPH_STUDIO_WINDOW names, unless you \
+    pass --window), so use it to show the person what you are talking about. Run \
+    `omnigraph-studio --help` and `omnigraph-studio skill show` to learn its actions and rules, \
+    and `omnigraph-studio view` to see what the window shows now.";
+
+/// What it is told while it may control Studio, and Studio has no command beside it.
+const CONTROL_NO_COMMAND: &str = "Studio found no `omnigraph-studio` command beside itself, so \
+    it put none on your PATH: you may not be able to show things in the person's window.";
+
+/// What it is told while the person does not let programs control Studio.
+const CONTROL_OFF: &str = "The person has turned off Settings › Control › Allow other programs, \
+    such as agents, to control Studio, so you cannot show or open things in Studio: do not try, \
+    and do not change that setting.";
+
+/// What it is told of a message's Studio context, while there is one.
+const CONTEXT_SAID: &str = "A message of the person's may start with a <studio-context> block: \
+    Studio's description of what they are looking at as they send it, by identifiers. It is \
+    Studio's, not the person's words.";
+
+/// Where graph data comes from, whatever it may do in Studio.
+const GRAPHS: &str = "Graph data and graph writes go through the `omnigraph` CLI, never through \
+                      Studio.";
+
+impl PromptContext {
+    /// Studio's instructions to the agent, which its provider's row says how to pass
+    /// ([`ProviderInfo::instructions`]). They point to the command's own help and skill, which
+    /// always match the binary, and copy none of its actions.
+    pub fn instructions(&self) -> String {
+        let control = match &self.control {
+            Some(control) => {
+                let reach = if control.command.is_some() {
+                    CONTROL_ON
+                } else {
+                    CONTROL_NO_COMMAND
+                };
+                format!("{reach} {CONTEXT_SAID}")
+            }
+            None => CONTROL_OFF.to_owned(),
+        };
+        format!("{IN_STUDIO} {control} {GRAPHS}")
+    }
+
+    /// The variables Studio itself gives the agent's program, by name: only names on
+    /// [`env::GIVEN`] pass ([`env::built`]).
+    pub(crate) fn given(&self) -> Vec<(&'static str, std::ffi::OsString)> {
+        let Some(control) = &self.control else {
+            return Vec::new();
+        };
+        env::GIVEN
+            .iter()
+            .filter_map(|(name, value)| Some((*name, value(control)?)))
+            .collect()
+    }
+
+    /// The folder put first on the agent's PATH: the one holding this Studio's command.
+    pub(crate) fn path_first(&self) -> Option<&std::path::Path> {
+        self.control.as_ref()?.command.as_deref()
+    }
+}
+
+/// A message the person sends the agent: their words, and what Studio adds to them, marked as
+/// Studio's. Each protocol gives the context as a content block of its own before the words
+/// (Claude Code's `content`, Codex's `input`), so the person's words reach the agent as written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    /// What Studio adds ([`Message::looking_at`]); none when it has nothing new to say.
+    pub context: Option<String>,
+}
+
+impl From<String> for Message {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            context: None,
+        }
+    }
+}
+
+impl Message {
+    /// `text`, with what the person is looking at in Studio: `described`, one window of the
+    /// workspace snapshot as `omnigraph-studio view --window` gives it, marked as Studio's.
+    pub fn looking_at(text: String, described: &str) -> Self {
+        Self {
+            text,
+            context: Some(format!(
+                "<{CONTEXT_TAG}>\nWhat the person is looking at in Omnigraph Studio as they send \
+                 this message, as `omnigraph-studio view` describes it:\n{described}\n\
+                 </{CONTEXT_TAG}>"
+            )),
+        }
+    }
+
+    /// What it weighs: its words and its context, as the program is given them.
+    pub fn bytes(&self) -> usize {
+        self.text.len() + self.context.as_ref().map_or(0, String::len)
+    }
+}
 
 /// How a conversation starts.
 #[derive(Clone, Debug)]

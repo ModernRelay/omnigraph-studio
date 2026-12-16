@@ -60,7 +60,7 @@ pub(crate) fn agent_path(stopped: &dyn Fn() -> bool) -> Option<OsString> {
         match login_shell() {
             Some(shell) => match shell_path(
                 &shell,
-                &crate::env::built(&[], std::env::vars_os()),
+                &crate::env::built(&[], std::env::vars_os(), &[]),
                 SHELL_WITHIN,
                 stopped,
             ) {
@@ -432,7 +432,7 @@ mod tests {
             ("ANTHROPIC_API_KEY", "sentinel-anthropic"),
         ]
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
-        let env = crate::env::built(&[], studio);
+        let env = crate::env::built(&[], studio, &[]);
         let Read::Path(given) = shell_path(&shell, &env, SHELL_WITHIN, &|| false) else {
             panic!("no PATH read");
         };

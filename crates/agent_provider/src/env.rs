@@ -11,6 +11,11 @@
 //! secrets. What a list may hold is checked ([`refused`]): no `OMNIGRAPH` variable, and no
 //! name that reads as a secret unless it is the provider's own credential, by a test over the
 //! table. Windows compares names without case, as its environment does.
+//!
+//! Studio's own variables are never inherited. The few Studio itself gives an agent, to reach
+//! the Studio it runs in (spec 056, "The agent knows it's in Studio"), are another list,
+//! [`GIVEN`]: each named there with where its value comes from, never from Studio's
+//! environment, and none a secret's (the same test). `OMNIGRAPH_STUDIO_TOKEN` is on no list.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -84,6 +89,25 @@ pub(crate) const BASE: &[&str] = &[
     "OS",
 ];
 
+/// The variables Studio itself gives an agent that may control it, and what each is
+/// ([`crate::PromptContext::given`]): its value is Studio's, set for the agent, and never read
+/// from Studio's own environment, which passes no `OMNIGRAPH` variable. None names a secret (a
+/// test checks): the window the agent's command acts in, and where Studio's control socket is.
+#[allow(clippy::type_complexity)]
+pub(crate) const GIVEN: &[(&str, fn(&crate::StudioControl) -> Option<OsString>)] = &[
+    ("OMNIGRAPH_STUDIO_WINDOW", |control| {
+        control.window.clone().map(OsString::from)
+    }),
+    ("OMNIGRAPH_STUDIO_DATA", |control| {
+        Some(control.data_dir.clone().into_os_string())
+    }),
+];
+
+/// The names Studio gives an agent ([`GIVEN`]), for the crates that read them to check against.
+pub fn given_names() -> impl Iterator<Item = &'static str> {
+    GIVEN.iter().map(|(name, _)| *name)
+}
+
 /// Words that mark a name as a secret's. A list may name such a variable only as a provider's
 /// own credential.
 const SECRET_WORDS: &[&str] = &[
@@ -136,16 +160,24 @@ fn passes(name: &str, own: &[&str]) -> bool {
 }
 
 /// The environment a program whose provider names `own` starts with, from `parent` (Studio's
-/// own): only the variables listed, with their values as they are. PATH is not among them: the
-/// caller sets the PATH it found ([`crate::process::command`]).
+/// own): only the variables listed, with their values as they are; and `given`, what Studio
+/// itself gives it, each only when [`GIVEN`] names it and it names no secret. PATH is not among
+/// them: the caller sets the PATH it found ([`crate::process::command`]).
 pub(crate) fn built(
     own: &[&str],
     parent: impl IntoIterator<Item = (OsString, OsString)>,
+    given: &[(&str, OsString)],
 ) -> BTreeMap<OsString, OsString> {
-    parent
+    let mut env: BTreeMap<OsString, OsString> = parent
         .into_iter()
         .filter(|(name, _)| name.to_str().is_some_and(|name| passes(name, own)))
-        .collect()
+        .collect();
+    for (name, value) in given {
+        if !secret_like(name) && given_names().any(|listed| same(listed, name)) {
+            env.insert(OsString::from(name), value.clone());
+        }
+    }
+    env
 }
 
 #[cfg(test)]
@@ -183,6 +215,17 @@ mod tests {
                     "{name} is named but not passed"
                 );
             }
+            for (name, _) in GIVEN {
+                assert!(!secret_like(name), "{name} given to every agent");
+                assert!(
+                    name.starts_with("OMNIGRAPH_STUDIO_"),
+                    "{name}: only Studio's own variables are given"
+                );
+                assert!(
+                    !provider.env.contains(name),
+                    "{name} would be inherited too"
+                );
+            }
             for other in PROVIDERS.iter().filter(|other| other.id != provider.id) {
                 for name in other.credentials {
                     assert!(
@@ -218,7 +261,7 @@ mod tests {
             ("SOMETHING_ELSE", "x"),
         ]);
         let claude = crate::ProviderId::ClaudeCode.info().env;
-        let given = built(claude, studio.clone());
+        let given = built(claude, studio.clone(), &[]);
         let names: Vec<&str> = given.keys().filter_map(|name| name.to_str()).collect();
         assert_eq!(
             names,
@@ -227,7 +270,7 @@ mod tests {
         );
 
         let codex = crate::ProviderId::Codex.info().env;
-        let given = built(codex, studio.clone());
+        let given = built(codex, studio.clone(), &[]);
         let names: Vec<&str> = given.keys().filter_map(|name| name.to_str()).collect();
         assert_eq!(names, ["HOME", "LANG", "LC_TIME", "OPENAI_API_KEY"]);
 
@@ -240,6 +283,54 @@ mod tests {
     }
 
     fn built_for_shell(parent: Vec<(OsString, OsString)>) -> BTreeMap<OsString, OsString> {
-        built(&[], parent)
+        built(&[], parent, &[])
+    }
+
+    /// What Studio gives an agent that may control it passes, with Studio's values, not the
+    /// ones in Studio's own environment; a name not on [`GIVEN`], or a secret's, does not, even
+    /// when offered as given: `OMNIGRAPH_STUDIO_TOKEN` never reaches an agent.
+    #[test]
+    fn studio_gives_only_what_it_lists_and_never_its_token() {
+        let studio = parent(&[
+            ("HOME", "/home/a"),
+            ("OMNIGRAPH_STUDIO_TOKEN", "sentinel-studio"),
+            ("OMNIGRAPH_STUDIO_WINDOW", "window:inherited"),
+            ("OMNIGRAPH_STUDIO_DATA", "/inherited"),
+        ]);
+        let claude = crate::ProviderId::ClaudeCode.info().env;
+        fn given<'a>(pairs: &[(&'a str, &str)]) -> Vec<(&'a str, OsString)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (*name, OsString::from(value)))
+                .collect()
+        }
+        let built = built(
+            claude,
+            studio.clone(),
+            &given(&[
+                ("OMNIGRAPH_STUDIO_WINDOW", "window:3"),
+                ("OMNIGRAPH_STUDIO_DATA", "/data"),
+                ("OMNIGRAPH_STUDIO_TOKEN", "sentinel-given"),
+                ("OMNIGRAPH_STUDIO_OTHER", "x"),
+            ]),
+        );
+        let pairs: Vec<(&str, &str)> = built
+            .iter()
+            .map(|(name, value)| (name.to_str().unwrap(), value.to_str().unwrap()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("HOME", "/home/a"),
+                ("OMNIGRAPH_STUDIO_DATA", "/data"),
+                ("OMNIGRAPH_STUDIO_WINDOW", "window:3"),
+            ]
+        );
+        let none = super::built(claude, studio, &[]);
+        assert!(
+            none.keys()
+                .all(|name| !name.to_str().unwrap().starts_with("OMNIGRAPH")),
+            "nothing of Studio's is inherited"
+        );
     }
 }

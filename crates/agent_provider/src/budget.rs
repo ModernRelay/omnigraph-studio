@@ -69,6 +69,9 @@ pub struct Budget {
     /// The most one name or label keeps at rest (a title, a model's name, a tool's headline,
     /// detail or summary); past it, its start is kept.
     pub meta_bytes: usize,
+    /// The most Studio adds to a message of the person's as its context (what they are looking
+    /// at, spec 056): the window's description is cut to fit, and says so (`truncated`).
+    pub context_bytes: usize,
 }
 
 /// Studio's budget.
@@ -93,6 +96,7 @@ pub const BUDGET: Budget = Budget {
     recording_waiting_bytes: 16 << 20,
     program_waiting_bytes: 16 << 20,
     meta_bytes: 4 << 10,
+    context_bytes: 32 << 10,
 };
 
 impl Budget {
@@ -135,6 +139,11 @@ mod tests {
         assert!(budget.entry_bytes <= budget.live_text_bytes);
         assert!(budget.live_text_bytes <= budget.waiting_event_bytes);
         assert!(budget.waiting_messages >= 1 && budget.sessions >= 1);
+        // A message with its context is one line the program may leave unread.
+        assert!(
+            (budget.message_bytes + budget.context_bytes) * budget.waiting_messages
+                <= budget.program_waiting_bytes
+        );
         assert!(budget.meta_bytes * 16 <= budget.entry_bytes);
         // The longest line there is can wait for a recording, and stretch the events' bytes.
         assert!(crate::lines::MAX_LINE <= budget.recording_waiting_bytes);
