@@ -377,6 +377,11 @@ pub mod workspace {
             ShowKeyBindings: person(Window),
             /// Show Studio's log file in the file manager.
             RevealLog: person(Outside).unbound(),
+            /// Install the `omnigraph-studio` command, so a terminal, and an agent it runs, can
+            /// reach Studio: a link in /usr/local/bin on macOS (asking for your password when
+            /// the folder needs it), a link in ~/.local/bin on Linux, and Studio's folder on
+            /// your PATH on Windows. A file already there that is not a link is left alone.
+            InstallCommand: person(Outside).unbound(),
             /// Step GPUI's frame-time overlay through its views and off again, in a build
             /// with the `perf` feature.
             ToggleFrameOverlay: person(Window),

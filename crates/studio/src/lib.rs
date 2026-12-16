@@ -5,6 +5,7 @@ mod about;
 mod activity;
 mod agents_status;
 mod cloud_settings;
+mod command_line;
 pub mod deep_link;
 #[cfg(debug_assertions)]
 mod design_gallery;
@@ -36,8 +37,8 @@ use graph_store::graph_list::{At, Entry, Origin};
 use studio_actions::registry;
 use studio_actions::update::{CheckForUpdates, DownloadUpdate, RestartToUpdate, ViewReleaseNotes};
 use studio_actions::workspace::{
-    About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenLink, OpenSettings, Quit,
-    ResetFontSize, RevealLog,
+    About, DecreaseFontSize, IncreaseFontSize, InstallCommand, NewWindow, OpenLink, OpenSettings,
+    Quit, ResetFontSize, RevealLog,
 };
 use studio_update::{UpdateState, Updater};
 use studio_workspace::{SavedGraph, SavedWindow, ToastKind, Workspace};
@@ -201,6 +202,30 @@ pub fn init(cx: &mut App) {
         );
         workspace.register_action(|workspace, _: &OpenSettings, window, cx| {
             open_settings(workspace, window, cx);
+        });
+        // In the window it was asked in, which says what happened; off the main thread, since
+        // macOS may ask for a password (spec 055, The command).
+        workspace.register_action(|_, _: &InstallCommand, _, cx| {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let home = std::env::home_dir().unwrap_or_default();
+            let placement = command_line::Placement::here(&exe, &home);
+            cx.spawn(async move |this, cx| {
+                let at = placement.clone();
+                let outcome = cx
+                    .background_spawn(async move { command_line::install(&exe, &at) })
+                    .await;
+                let kind = if outcome.is_ok() {
+                    ToastKind::Info
+                } else {
+                    ToastKind::Error
+                };
+                let message = command_line::said(&outcome, &placement);
+                this.update(cx, |workspace, cx| workspace.show_toast(kind, message, cx))
+                    .ok();
+            })
+            .detach();
         });
         workspace.register_action_when(
             |workspace, _| workspace.session().is_some(),

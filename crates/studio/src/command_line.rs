@@ -1,0 +1,378 @@
+//! Install the `omnigraph-studio` command (spec 055, The command): put Studio's own binary where
+//! a terminal finds it, so the person, and an agent they run, can use the door's client. As Zed's
+//! "cli: install" and VS Code's "Install 'code' command in PATH" do.
+//!
+//! What each platform gets is one row of [`Placement`]: on macOS a link in `/usr/local/bin`, on
+//! the default PATH, made with an administrator's password when the folder needs one; on Linux a
+//! link in `~/.local/bin`, where systemd and most shells' profiles look; on Windows, where a link
+//! needs developer mode, Studio's own folder added to the user's PATH. A file already at the
+//! link's place that is not a link is someone else's program, and is left as it is.
+
+use std::path::{Path, PathBuf};
+
+/// The command's name, and the binary's.
+pub(crate) const COMMAND: &str = "omnigraph-studio";
+
+/// Where this platform puts the command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// A link to the binary at `dir/omnigraph-studio`; `admin` when making it may need an
+    /// administrator's password (the folder is the system's).
+    Link { dir: PathBuf, admin: bool },
+    /// `dir`, the binary's own folder, added to the user's PATH.
+    UserPath { dir: PathBuf },
+}
+
+impl Placement {
+    /// This platform's, for the binary at `exe` and a home folder `home`.
+    pub(crate) fn here(exe: &Path, home: &Path) -> Self {
+        if cfg!(windows) {
+            Placement::UserPath {
+                dir: exe.parent().unwrap_or(exe).to_path_buf(),
+            }
+        } else if cfg!(target_os = "macos") {
+            Placement::Link {
+                dir: PathBuf::from("/usr/local/bin"),
+                admin: true,
+            }
+        } else {
+            Placement::Link {
+                dir: home.join(".local").join("bin"),
+                admin: false,
+            }
+        }
+    }
+}
+
+/// What installing did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Installed {
+    /// The command is at `path` now.
+    Made { path: PathBuf },
+    /// It was there already, to this binary.
+    Already { path: PathBuf },
+}
+
+/// Why it did not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NotInstalled {
+    /// Another program is at `path`, which is not a link: it is left as it is. Only a link has a
+    /// place another program can hold.
+    #[cfg_attr(windows, allow(dead_code))]
+    Taken { path: PathBuf },
+    /// The folder is not this user's to write: an administrator's password is needed. Only a
+    /// link is made in a folder of the system's.
+    #[cfg_attr(windows, allow(dead_code))]
+    NeedsAdmin,
+    /// Anything else, said.
+    Failed(String),
+}
+
+/// Links `dir/omnigraph-studio` to `exe`, making `dir` when it is missing. An existing link is
+/// pointed at `exe`; anything else there is left. The link is made beside its place and moved
+/// over it, so the command is never missing while it changes.
+#[cfg(unix)]
+pub(crate) fn link(exe: &Path, dir: &Path) -> Result<Installed, NotInstalled> {
+    use std::io::ErrorKind;
+    let path = dir.join(COMMAND);
+    let failed = |error: std::io::Error| match error.kind() {
+        ErrorKind::PermissionDenied => NotInstalled::NeedsAdmin,
+        _ => NotInstalled::Failed(format!("{}: {error}", path.display())),
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::read_link(&path).is_ok_and(|to| to == exe) {
+                return Ok(Installed::Already { path });
+            }
+        }
+        Ok(_) => return Err(NotInstalled::Taken { path }),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(error)),
+    }
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    let beside = dir.join(format!(".{COMMAND}.{}", std::process::id()));
+    std::fs::remove_file(&beside).ok();
+    std::os::unix::fs::symlink(exe, &beside).map_err(failed)?;
+    std::fs::rename(&beside, &path).map_err(|error| {
+        std::fs::remove_file(&beside).ok();
+        failed(error)
+    })?;
+    Ok(Installed::Made { path })
+}
+
+/// Makes the link as an administrator, asking for the password as macOS asks for it: what
+/// Zed and VS Code do for their commands. `link` checked first that the place holds no other
+/// program, so `ln -sfn` replaces at most an old link.
+#[cfg(target_os = "macos")]
+pub(crate) fn link_as_admin(exe: &Path, dir: &Path) -> Result<Installed, NotInstalled> {
+    let path = dir.join(COMMAND);
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
+    let script = format!(
+        "do shell script \"mkdir -p {} && ln -sfn {} {}\" with administrator privileges",
+        quote(dir).replace('"', "\\\""),
+        quote(exe).replace('"', "\\\""),
+        quote(&path).replace('"', "\\\""),
+    );
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|error| NotInstalled::Failed(error.to_string()))?;
+    if output.status.success() {
+        Ok(Installed::Made { path })
+    } else {
+        let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(NotInstalled::Failed(if said.is_empty() {
+            "the password was not given".to_owned()
+        } else {
+            said
+        }))
+    }
+}
+
+/// The user's PATH with `dir` added at its end, or none when it holds `dir` already, compared
+/// as Windows compares folders: without case, and with or without a trailing `\`.
+#[cfg(any(windows, test))]
+pub(crate) fn with_dir(path: &str, dir: &str) -> Option<String> {
+    let same = |entry: &str| {
+        entry.trim_end_matches(['\\', '/']).to_lowercase()
+            == dir.trim_end_matches(['\\', '/']).to_lowercase()
+    };
+    if path.split(';').any(same) {
+        return None;
+    }
+    let path = path.trim_end_matches(';');
+    Some(if path.is_empty() {
+        dir.to_owned()
+    } else {
+        format!("{path};{dir}")
+    })
+}
+
+/// Adds `dir` to the user's PATH, through PowerShell, which also tells Windows the environment
+/// changed, so a terminal opened next has it.
+#[cfg(windows)]
+pub(crate) fn add_to_user_path(dir: &Path, exe: &Path) -> Result<Installed, NotInstalled> {
+    let read = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Environment]::GetEnvironmentVariable('Path', 'User')",
+        ])
+        .output()
+        .map_err(|error| NotInstalled::Failed(error.to_string()))?;
+    let path = String::from_utf8_lossy(&read.stdout).trim().to_owned();
+    let dir_text = dir.display().to_string();
+    let Some(new) = with_dir(&path, &dir_text) else {
+        return Ok(Installed::Already {
+            path: exe.to_path_buf(),
+        });
+    };
+    let write = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Environment]::SetEnvironmentVariable('Path', $env:OMNIGRAPH_STUDIO_PATH, 'User')",
+        ])
+        .env("OMNIGRAPH_STUDIO_PATH", new)
+        .output()
+        .map_err(|error| NotInstalled::Failed(error.to_string()))?;
+    if write.status.success() {
+        Ok(Installed::Made {
+            path: exe.to_path_buf(),
+        })
+    } else {
+        Err(NotInstalled::Failed(
+            String::from_utf8_lossy(&write.stderr).trim().to_owned(),
+        ))
+    }
+}
+
+/// Installs the command for the binary at `exe` as `placement` says.
+pub(crate) fn install(exe: &Path, placement: &Placement) -> Result<Installed, NotInstalled> {
+    match placement {
+        #[cfg(unix)]
+        Placement::Link { dir, admin } => match link(exe, dir) {
+            #[cfg(target_os = "macos")]
+            Err(NotInstalled::NeedsAdmin) if *admin => link_as_admin(exe, dir),
+            done => {
+                let _ = admin;
+                done
+            }
+        },
+        #[cfg(windows)]
+        Placement::UserPath { dir } => add_to_user_path(dir, exe),
+        #[allow(unreachable_patterns)]
+        _ => Err(NotInstalled::Failed(
+            "this platform puts the command elsewhere".into(),
+        )),
+    }
+}
+
+/// Whether `dir` is one of the folders in `path` (the PATH variable).
+pub(crate) fn on_path(dir: &Path, path: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path).any(|entry| entry == dir)
+}
+
+/// What the person is told: the outcome, and where the command is.
+pub(crate) fn said(outcome: &Result<Installed, NotInstalled>, placement: &Placement) -> String {
+    let path_now = std::env::var_os("PATH").unwrap_or_default();
+    let missing_from_path = |dir: &Path| {
+        if on_path(dir, &path_now) {
+            String::new()
+        } else {
+            format!(
+                " {} is not on your PATH yet: add it in your shell's profile.",
+                dir.display()
+            )
+        }
+    };
+    match (outcome, placement) {
+        (Ok(Installed::Made { .. } | Installed::Already { .. }), Placement::UserPath { dir }) => {
+            format!(
+                "{} is on your PATH: a terminal opened from now on runs {COMMAND}.",
+                dir.display()
+            )
+        }
+        (Ok(Installed::Made { path }), Placement::Link { dir, .. }) => format!(
+            "{COMMAND} is installed at {}: a terminal, and an agent it runs, can reach Studio.{}",
+            path.display(),
+            missing_from_path(dir)
+        ),
+        (Ok(Installed::Already { path }), Placement::Link { dir, .. }) => format!(
+            "{COMMAND} is already installed at {}.{}",
+            path.display(),
+            missing_from_path(dir)
+        ),
+        (Err(NotInstalled::Taken { path }), _) => format!(
+            "{} is another program, which Studio leaves as it is. Remove it, then install the \
+             command again.",
+            path.display()
+        ),
+        (Err(NotInstalled::NeedsAdmin), Placement::Link { dir, .. }) => format!(
+            "{COMMAND} was not installed: {} needs an administrator.",
+            dir.display()
+        ),
+        (Err(NotInstalled::NeedsAdmin), Placement::UserPath { .. }) => {
+            format!("{COMMAND} was not installed: it needs an administrator.")
+        }
+        (Err(NotInstalled::Failed(why)), _) => format!("{COMMAND} was not installed: {why}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each platform's place for the command: a link in a folder on PATH, or Studio's folder on
+    /// the user's PATH.
+    #[test]
+    fn each_platform_has_one_place_for_the_command() {
+        let placement = Placement::here(
+            Path::new("/apps/Studio/omnigraph-studio"),
+            Path::new("/home/ada"),
+        );
+        let expected = if cfg!(windows) {
+            Placement::UserPath {
+                dir: PathBuf::from("/apps/Studio"),
+            }
+        } else if cfg!(target_os = "macos") {
+            Placement::Link {
+                dir: PathBuf::from("/usr/local/bin"),
+                admin: true,
+            }
+        } else {
+            Placement::Link {
+                dir: PathBuf::from("/home/ada/.local/bin"),
+                admin: false,
+            }
+        };
+        assert_eq!(placement, expected);
+    }
+
+    /// The link is made, its folder too when missing; made again it is already there; an old
+    /// link is pointed at this binary; another program at its place is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn the_command_is_linked_and_never_over_another_program() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("Studio").join(COMMAND);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "studio").unwrap();
+        let dir = root.path().join("home").join(".local").join("bin");
+        let path = dir.join(COMMAND);
+
+        assert_eq!(link(&exe, &dir), Ok(Installed::Made { path: path.clone() }));
+        assert_eq!(std::fs::read_link(&path).unwrap(), exe);
+        assert_eq!(
+            link(&exe, &dir),
+            Ok(Installed::Already { path: path.clone() })
+        );
+
+        let old = root.path().join("Old").join(COMMAND);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&old, &path).unwrap();
+        assert_eq!(link(&exe, &dir), Ok(Installed::Made { path: path.clone() }));
+        assert_eq!(
+            std::fs::read_link(&path).unwrap(),
+            exe,
+            "an old link is pointed here"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "someone else's program").unwrap();
+        assert_eq!(
+            link(&exe, &dir),
+            Err(NotInstalled::Taken { path: path.clone() })
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "someone else's program"
+        );
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [COMMAND], "nothing else is left in the folder");
+    }
+
+    /// The user's PATH gains Studio's folder once, compared as Windows compares folders.
+    #[test]
+    fn studios_folder_joins_the_users_path_once() {
+        let dir = r"C:\Users\ada\AppData\Local\Programs\Omnigraph Studio";
+        assert_eq!(
+            with_dir(r"C:\Windows;C:\Tools;", dir).as_deref(),
+            Some(r"C:\Windows;C:\Tools;C:\Users\ada\AppData\Local\Programs\Omnigraph Studio")
+        );
+        assert_eq!(with_dir("", dir).as_deref(), Some(dir));
+        let upper = r"C:\Windows;C:\USERS\ADA\APPDATA\LOCAL\PROGRAMS\OMNIGRAPH STUDIO\";
+        assert_eq!(with_dir(upper, dir), None, "already there");
+    }
+
+    /// The person is told where the command is, and when its folder is not on PATH.
+    #[test]
+    fn the_outcome_says_where_the_command_is() {
+        let placement = Placement::Link {
+            dir: PathBuf::from("/nowhere/on/path"),
+            admin: false,
+        };
+        let made = Ok(Installed::Made {
+            path: PathBuf::from("/nowhere/on/path/omnigraph-studio"),
+        });
+        let text = said(&made, &placement);
+        assert!(
+            text.contains("installed at /nowhere/on/path/omnigraph-studio"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/nowhere/on/path is not on your PATH yet"),
+            "{text}"
+        );
+        let taken = Err(NotInstalled::Taken {
+            path: PathBuf::from("/usr/local/bin/omnigraph-studio"),
+        });
+        assert!(said(&taken, &placement).contains("another program"));
+        assert!(
+            on_path(Path::new("/usr/bin"), std::ffi::OsStr::new("/bin:/usr/bin")) || cfg!(windows)
+        );
+    }
+}
