@@ -468,10 +468,10 @@ What this adds to the conversation and its demo: Claude Code and Codex run on th
 (`agent_provider::local`, `process::run` and one `Protocol` per agent). Settings, Agents
 (experimental), Run local agents is on by default and is the off switch. Each session runs as a
 generation with an immutable launch configuration (`launch.rs`); the composer chooses the agent,
-its model and its access, the footer shows the folder and whether the session is recorded, and
-the agent menu shows which agents Studio found. A session written before live execution (the
-conversation and its demo's `agent-sessions/`) reads as a demo session (`SavedSession`'s
-defaults).
+its model, its effort and its access, the footer shows the folder and whether the session is
+recorded, and the agent menu shows which agents Studio found. A session written before live
+execution (the conversation and its demo's `agent-sessions/`) reads as a demo session
+(`SavedSession`'s defaults).
 
 ### On by default, with no setup (2026-12-16)
 
@@ -485,7 +485,8 @@ no setup. What that changes, and what it does not:
 - **What runs before the first message.** To show which agents are here, Studio looks for them
   (below): it reads the login shell's PATH, and runs each agent's program found there twice,
   briefly and read-only (its version command, and its sign-in check), each under a supervisor of
-  its own and ended after 10 s, with the environment a launch would give it. It looks when a
+  its own and ended after 10 s, with the environment a launch would give it; each one found
+  usable is then asked, as briefly and as contained, which models it has (below). It looks when a
   panel view is made, when the agent menu opens and the last look is older than 30 s, and when
   the person asks. Nothing is looked at while local agents are off.
 - **What on by default trades away.** The containment gap of round 3 now ships on by default,
@@ -546,6 +547,48 @@ no setup. What that changes, and what it does not:
   markdown; Approve plan allows it with the plan as asked, and Claude Code leaves plan mode and
   carries it out (still asking for each tool); Keep planning denies it with words its model
   reads, from a table of what the model reads when declined, by tool (`DECLINED_BY_TOOL`).
+
+### Models and effort, as each program says them (item 9)
+
+Codex's row offered only its default, and Claude Code's was a fixed list that went stale with
+each release. Each program now says what it offers:
+
+- **Where the list comes from.** Codex's app server answers `model/list` (`ModelListParams`,
+  `ModelListResponse` in codex-cli 0.170.0's `codex app-server generate-ts`): each model's id,
+  name, description, whether it is hidden, whether it is the default, its reasoning efforts with
+  what each means, and its default effort; paged by `nextCursor`. It answers without a sign-in.
+  Claude Code answers `initialize` on its control stream (`control_request`, stream-json) with
+  its models (`value`, `displayName`, `description`, `supportedEffortLevels`), the program's
+  default among them as `default` (2.1.328). Studio reads both, bounded (at most 200 models, 16
+  efforts each, 8 pages, 200 characters a name), leaves hidden ones out, and keeps each model by
+  the id the program gave. The provider row's list (`Models::fallback`) is only what Studio
+  offers for a program that cannot say: Claude Code's aliases, and none for Codex.
+- **How a choice is passed is data in the row.** `Models { model, effort }` are each a `Pass`:
+  an argument the program starts with (Claude Code's `--model`, `--effort`) or a field of a
+  request at a stage (Codex's `model` in `thread/start` or `thread/resume`, its `effort` in each
+  `turn/start`). `Models::ask` says how the program is asked, as a launch with the same access
+  would start it, and its dialect. Nothing outside the table names a provider.
+- **When it asks.** A look that finds an agent usable asks it, for each live session's scope;
+  opening the agent menu asks any scope not yet asked. A **scope** is what a launch starts with
+  that can change what it offers: the agent, its working folder (canonical) and its access
+  (Claude Code loads no settings file under Ask first). Each ask is a brief conversation run as
+  a look's probes are: off the main thread, on the PATH and with the environment a launch
+  builds, under a supervisor of its own, ended once it has answered or after 10 s; no message is
+  sent, so no turn runs. Answers are kept per scope (at most 64) until Look for agents again,
+  which forgets them all. Nothing is asked while local agents are off, for the demo, or for an
+  agent the look did not find usable.
+- **The menu.** Under each agent, the program's default first (what it runs, under the pointer),
+  then each model it said. A list it did not give is marked by a muted row: "Asking Codex which
+  models it has" while it is asked, else "Studio's list: Claude Code did not say which models it
+  has", with why under the pointer. An open menu is built again as a look or an answer lands,
+  so it never goes on saying "Asking". Beside the model pill, an effort pill (the reasoning icon
+  and the effort, "Default" for the model's own) offers the chosen
+  model's efforts as its program said them (the default first, naming the model's own), shown
+  only when the model offers any or one is chosen. An effort the next model offers too is kept
+  when the model changes; one it does not is the default again.
+- **Kept with the session.** `SavedSession` writes `model_id` and `effort`; a file written
+  before reads its `model`, the place in Claude Code's old list, as that list's alias. Both are
+  in the launch configuration, so a change of either is a new scope, as a model change was.
 
 ### Running an agent safely (first review)
 
@@ -740,6 +783,14 @@ tested and failed at their edges. Each change below closes the class it names:
   reviewer and compares the answer's folder, approval policy, reviewer and sandbox before any
   prompt. A mismatch ends the session, said. This depends on fields of the pinned protocol
   (0.170.0); a release that drops them fails closed.
+- **The model list is the program's, the row's list only its fallback.** Specific form: add
+  Codex's models to its row by hand, as Claude Code's were. General form: each row says how its
+  program is asked and how a choice is passed (`Models`), and the panel reads the answer by
+  scope. For: both programs say what they offer today, with the efforts each model takes, and a
+  hand-kept list goes stale with each release (Claude Code's lacked Fable). Against: two more
+  brief probes before the first message, and a menu that can change when the program is
+  updated. What it trades away: a menu that is the same on every computer; a saved model the
+  program no longer lists is still passed, by its id, and the program says whether it runs it.
 - **Containment is a contract per platform, and Studio fails closed without it.** Linux: the
   reaper's own unreaped children, checked at run time. macOS: the agent's process group. Windows:
   a job object the program is created in. A platform without its contract refuses local agents.
@@ -825,7 +876,6 @@ tested and failed at their edges. Each change below closes the class it names:
 - A message written into a session still being read from its file waits for the read; quitting
   in those milliseconds does not keep it.
 - Per-word fade of streamed text; the reference's tail-following spring.
-- Codex's model list (`model/list`).
 - A signed-in Codex capture and parity check (Codex is not signed in on the box that ran the
   matrix); Claude Code's are checked in (`claude-real-*.ndjson`).
 - Steering: a message sent while a turn runs waits for the next turn. Steering stays deferred.
@@ -1130,6 +1180,26 @@ blocking that is now shipped as a known gap, each still open:
   tests for the multi-select card's picks (pointer, key, unpick, nothing sent with none) and the
   plan card's approve and reject, each against a strict replay. Offscreen with a stand-in
   `claude`: the multi-select card with none and two picked, the plan card.
+- 2026-12-16: models and effort as each program says them (item 9, above). Checked on the box:
+  `codex app-server` (0.170.0, not signed in) answered `initialize` and `model/list` with 11
+  models, GPT-6.2-Sol the default, each with 4 to 6 efforts and a default effort; Claude Code
+  2.1.328 answered `initialize` with 5 models (`default`, `sonnet`, `fable`, `opus`, `haiku`),
+  each with low to max, and `claude --help` lists `--effort <level>`. Fixtures are trimmed copies
+  of those answers. Tests: each answer parsed into models and efforts, paged, and the default
+  found (`codex_says_its_models_and_their_efforts`, `codex_is_asked_for_every_page`,
+  `claude_code_says_its_models_and_their_efforts`); a program that refuses, answers without
+  models, is silent or missing gives no list (`a_program_that_does_not_say_gives_no_list`); a
+  choice is passed as each row says (`a_choice_is_passed_as_the_row_says`,
+  `claude_code_starts_with_the_chosen_model_and_effort`,
+  `the_chosen_model_goes_with_the_thread_and_the_effort_with_each_turn`); the menu offers what
+  each said, marks Studio's list with why, asks each scope once and again after Look for agents
+  again (`the_menu_offers_what_each_agent_said_and_marks_studios_list`); a chosen model and
+  effort are launched, are another scope, survive a restore, and an old file's model reads as
+  its alias (`a_chosen_model_and_effort_are_launched_and_kept`). Offscreen with stand-in
+  programs: both agents' models as their programs said them, each one's effort menu, and Claude
+  Code's row marked as Studio's list when its stand-in does not answer. At the panel's default
+  width, the access pill's chevron is cut when the effort pill is shown (the strip cuts what
+  does not fit).
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
