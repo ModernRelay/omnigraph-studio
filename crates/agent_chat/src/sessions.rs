@@ -281,6 +281,10 @@ fn provider_id(program: &str) -> ProviderId {
 pub enum SavedEntry {
     User {
         text: String,
+        /// What Studio shared of what the person was looking at as they sent it, as its chip
+        /// said it (spec 056); none when it shared nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared: Option<String>,
     },
     Reply {
         text: String,
@@ -1032,7 +1036,7 @@ pub(crate) fn weight(entry: &SavedEntry) -> usize {
     const PART: usize = 64;
     let text = |text: &str| text.len() + PART;
     match entry {
-        SavedEntry::User { text: said } | SavedEntry::Reply { text: said } => text(said),
+        SavedEntry::User { text: said, .. } | SavedEntry::Reply { text: said } => text(said),
         SavedEntry::Notice { text: said, .. } => text(said),
         SavedEntry::Trace { model, steps, .. } => {
             model.as_deref().map_or(PART, text)
@@ -1088,7 +1092,7 @@ pub(crate) fn bound_entry(entry: &mut SavedEntry) {
     // Names and labels are bounded too, so no field is unbounded (third review, finding 8).
     let meta = BUDGET.meta_bytes;
     match entry {
-        SavedEntry::User { text }
+        SavedEntry::User { text, .. }
         | SavedEntry::Reply { text }
         | SavedEntry::Notice { text, .. } => bound_start(text, BUDGET.entry_bytes),
         SavedEntry::Trace { steps, model, .. } => {
@@ -1137,7 +1141,7 @@ fn within_bounds(entry: &SavedEntry) -> bool {
     let (meta, most) = (BUDGET.meta_bytes, BUDGET.entry_bytes);
     let short = |text: &str| text.len() <= meta;
     match entry {
-        SavedEntry::User { text }
+        SavedEntry::User { text, .. }
         | SavedEntry::Reply { text }
         | SavedEntry::Notice { text, .. } => text.len() <= most,
         SavedEntry::Trace { steps, model, .. } => {
@@ -1453,7 +1457,10 @@ pub fn snapshot_entry(entry: &Entry, now: Instant) -> SavedEntry {
     #[cfg(test)]
     SNAPSHOTTED.with(|snapshotted| snapshotted.set(snapshotted.get() + 1));
     let mut saved = match &entry.kind {
-        EntryKind::User(text) => SavedEntry::User { text: text.clone() },
+        EntryKind::User { text, shared } => SavedEntry::User {
+            text: text.clone(),
+            shared: shared.clone(),
+        },
         EntryKind::Reply(reply) => {
             let mut text = reply.shown.clone();
             text.push_str(reply.pacer.peek());
@@ -1542,7 +1549,10 @@ pub fn restore(session: &SavedSession, now: Instant) -> Conversation {
     }
     for entry in &session.entries {
         let kind = match &**entry {
-            SavedEntry::User { text } => EntryKind::User(text.clone()),
+            SavedEntry::User { text, shared } => EntryKind::User {
+                text: text.clone(),
+                shared: shared.clone(),
+            },
             SavedEntry::Reply { text } => {
                 let mut reply = Reply {
                     shown: text.clone(),
@@ -1713,6 +1723,7 @@ mod tests {
         let mut kept = session(id, updated_ms);
         kept.entries.push(Arc::new(SavedEntry::User {
             text: format!("hello from {id}"),
+            shared: None,
         }));
         kept
     }
@@ -1985,12 +1996,13 @@ mod tests {
         let mut big = session("big", noon() + 2);
         big.entries = vec![Arc::new(SavedEntry::User {
             text: "x".repeat(20 << 20),
+            shared: None,
         })];
         big.draft = "y".repeat(20 << 20);
         store.put(big);
         assert!(store.get("a").is_some() && store.get("b").is_some());
         let big = store.get("big").unwrap();
-        let SavedEntry::User { text } = &*big.entries[0] else {
+        let SavedEntry::User { text, .. } = &*big.entries[0] else {
             panic!()
         };
         assert!(text.len() <= BUDGET.entry_bytes);
@@ -2447,6 +2459,7 @@ mod tests {
         for n in 0..12 {
             long.entries.push(Arc::new(SavedEntry::User {
                 text: format!("message {n}"),
+                shared: None,
             }));
             long.entries.push(Arc::new(SavedEntry::Reply {
                 text: reply.clone(),
@@ -2544,7 +2557,8 @@ mod tests {
             texts,
             [
                 &SavedEntry::User {
-                    text: "hello from a".to_owned()
+                    text: "hello from a".to_owned(),
+                    shared: None,
                 },
                 &reply("Looking at it now."),
                 &SavedEntry::Notice {

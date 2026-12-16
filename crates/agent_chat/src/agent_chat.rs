@@ -1,7 +1,9 @@
 //! The agent chat panel (prototype, spec 056): a conversation with Claude Code or Codex on this
 //! computer, in a dock, with a scripted demo that needs neither. The panel is a thin client of
 //! `agent_provider`: it draws the provider's events and sends the person's messages and
-//! decisions back. It gives the agent nothing of Studio's: no graph, token, CLI or tool server.
+//! decisions back. It gives the agent none of Studio's secrets: no graph, token or tool server.
+//! It tells the agent it runs in Studio, and, while the person lets programs control Studio
+//! (`control.enabled`), how to reach it and what the person is looking at ([`looking`]).
 //!
 //! Two panels per window: the conversation in the right dock ([`PANEL_ID`]), its title the
 //! session's and its Demo and New buttons in the dock's title line; and every session Studio
@@ -19,6 +21,7 @@ mod inspect;
 mod journal;
 mod launch;
 mod live;
+mod looking;
 mod models;
 mod motion;
 mod pacer;
@@ -92,6 +95,20 @@ pub(crate) fn init_with_history(path: std::path::PathBuf, cx: &mut App) {
             });
         })
         .detach();
+    }
+}
+
+/// Where this Studio's own `omnigraph-studio` command is: the folder put first on the PATH of
+/// an agent that may control Studio; `None` when this Studio has none beside it, which such an
+/// agent is told. `studio` finds it once, off the main thread, as it starts.
+pub fn set_studio_command(folder: Option<std::path::PathBuf>, cx: &mut App) {
+    let Some(state) = cx.try_global::<launch::LocalAgents>() else {
+        return;
+    };
+    let mut state = state.clone();
+    if state.command != folder {
+        state.command = folder;
+        launch::changed(state, cx);
     }
 }
 
