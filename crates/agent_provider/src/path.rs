@@ -290,17 +290,16 @@ fn shell_path(
     within: Duration,
     stopped: &dyn Fn() -> bool,
 ) -> Read {
+    use crate::supervise::{Exit, Invocation, Supervised, supervise};
     use std::io::Read as _;
-    use std::process::Command;
-
-    use crate::supervise::{Exit, Supervised, supervise};
 
     let script = format!("printf '%s' {MARK}; printenv PATH; printf '%s' {MARK}");
-    let mut command = Command::new(shell);
-    command
-        .args(["-l", "-i", "-c", &script])
-        .env_clear()
-        .envs(env);
+    let invocation = Invocation {
+        program: shell.as_os_str().to_owned(),
+        args: ["-l", "-i", "-c", &script].map(OsString::from).to_vec(),
+        cwd: None,
+        env: env.clone(),
+    };
     // No line is ever written to it: its input closes as soon as it starts.
     let (_, no_lines) = std::sync::mpsc::channel::<String>();
     let Ok(Supervised {
@@ -308,7 +307,7 @@ fn shell_path(
         started,
         exit,
         ..
-    }) = supervise(move |_| Ok(command), no_lines)
+    }) = supervise(move |_| Ok(invocation), no_lines)
     else {
         return Read::Nothing;
     };
