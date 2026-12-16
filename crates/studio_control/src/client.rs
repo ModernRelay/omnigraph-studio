@@ -13,13 +13,15 @@
 //! ```
 
 use std::io::{BufRead as _, BufReader, Read, Write};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use studio_actions::registry::{self, Description};
 
 use crate::check::check;
 use crate::endpoint::{self, Place};
-use crate::protocol::{AnswerLine, CallError, Code, MAX_ANSWER_BYTES};
+use crate::protocol::{AnswerLine, CALL_TIMEOUT, CallError, Code, MAX_ANSWER_BYTES};
 
 /// Done.
 pub const EXIT_DONE: i32 = 0;
@@ -108,8 +110,26 @@ pub fn run(args: &[String], launches_app: impl Fn(&str) -> bool) -> Option<i32> 
     }
 }
 
+/// How long the client waits for Studio to answer a call: the call's own deadline in Studio,
+/// after which Studio answers `timeout`, and a margin for the answer to travel. A Studio that
+/// was stopped after it took the connection answers nothing, and the client does not wait on
+/// it for ever.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() + 5);
+
 /// One subcommand, writing to `out` and `err`; its exit code.
 pub fn command(args: &[String], place: &Place, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    command_within(args, place, ANSWER_WAIT, out, err)
+}
+
+/// [`command`], waiting at most `wait` for each answer, but for the events after a stream's
+/// first.
+pub fn command_within(
+    args: &[String],
+    place: &Place,
+    wait: Duration,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let parsed = match Parsed::from(args) {
         Ok(parsed) => parsed,
         Err(message) => return usage(err, &message),
@@ -124,9 +144,9 @@ pub fn command(args: &[String], place: &Place, out: &mut dyn Write, err: &mut dy
             }
             _ => return usage(err, "`skill` takes `show`."),
         },
-        "view" => view(&parsed, place, out, err),
-        "do" => run_action(&parsed, place, out, err),
-        "events" => events(&parsed, place, out, err),
+        "view" => view(&parsed, place, wait, out, err),
+        "do" => run_action(&parsed, place, wait, out, err),
+        "events" => events(&parsed, place, wait, out, err),
         _ => return usage(err, "Unknown command."),
     };
     result.unwrap_or(EXIT_FAILED)
@@ -490,23 +510,46 @@ fn takes_text(property: &Value, root: &Value) -> bool {
 
 /// A connection to the control socket, for one call.
 struct Socket {
-    lines: BufReader<Box<dyn Read + Send>>,
+    /// The lines Studio writes, each read whole by a thread of their own, so that waiting for
+    /// one can end ([`Socket::read`]) whatever the platform's connection allows; `None` once
+    /// Studio closed it.
+    lines: mpsc::Receiver<Option<Vec<u8>>>,
     writer: Box<dyn Write + Send>,
     next: u64,
+    /// How long an answer may take ([`ANSWER_WAIT`]).
+    wait: Duration,
 }
 
 impl Socket {
-    fn open(place: &Place) -> Result<Self, String> {
+    fn open(place: &Place, wait: Duration) -> Result<Self, String> {
         let connection = endpoint::connect(place).map_err(|_| {
             format!(
                 "Studio is not running for this data directory, or its control socket is closed: nothing answers at {}. Start Studio, or set OMNIGRAPH_STUDIO_DATA to the data directory of the Studio you mean.",
                 place.describe()
             )
         })?;
+        let (sender, lines) = mpsc::channel();
+        let mut reader = BufReader::new(connection.reader);
+        // Left behind when the client is done: the process ends with it.
+        std::thread::spawn(move || {
+            let limit = MAX_ANSWER_BYTES as u64 + 2;
+            loop {
+                let mut line = Vec::new();
+                let read = match (&mut reader).take(limit).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Some(line),
+                };
+                let closed = read.is_none();
+                if sender.send(read).is_err() || closed {
+                    return;
+                }
+            }
+        });
         Ok(Self {
-            lines: BufReader::new(connection.reader),
+            lines,
             writer: connection.writer,
             next: 1,
+            wait,
         })
     }
 
@@ -525,14 +568,30 @@ impl Socket {
     /// than the control socket's answers, one that answers another call, or one that is not exactly
     /// one result or error, is a failure. A control socket that holds all its connections says
     /// `busy` under no id, and that answers any call.
-    fn read(&mut self, id: u64) -> Option<Result<Value, CallError>> {
+    ///
+    /// It waits [`Socket::wait`], or as long as it takes when `waits` is false (the events of a
+    /// stream after its first answer); an answer that does not come in time is `timeout`.
+    fn read(&mut self, id: u64, waits: bool) -> Option<Result<Value, CallError>> {
         let failed = |message: String| Some(Err(CallError::new(Code::Failed, message)));
-        let mut line = Vec::new();
         let limit = MAX_ANSWER_BYTES as u64 + 2;
-        match (&mut self.lines).take(limit).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return None,
-            Ok(_) => {}
-        }
+        let line = if waits {
+            match self.lines.recv_timeout(self.wait) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Some(Err(CallError::new(
+                        Code::Timeout,
+                        format!(
+                            "Studio did not answer within {} s: it may be stopped or busy. Read `view` before calling again: the call may have run.",
+                            self.wait.as_secs_f32()
+                        ),
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            self.lines.recv().ok().flatten()
+        };
+        let line = line?;
         if !line.ends_with(b"\n") && line.len() as u64 >= limit {
             return failed(format!(
                 "Studio answered with more than the control socket's {MAX_ANSWER_BYTES} bytes."
@@ -566,7 +625,7 @@ impl Socket {
     fn call(&mut self, method: &str, params: Value) -> Result<Result<Value, CallError>, String> {
         let id = self.next;
         let sent = self.send(method, params);
-        match self.read(id) {
+        match self.read(id, true) {
             Some(answer) => Ok(answer),
             None => Err(sent.err().unwrap_or_else(|| {
                 "Studio closed the control socket before it answered.".to_owned()
@@ -612,10 +671,11 @@ fn unreachable(message: &str, err: &mut dyn Write) -> std::io::Result<i32> {
 fn view(
     parsed: &Parsed,
     place: &Place,
+    wait: Duration,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> std::io::Result<i32> {
-    let mut socket = match Socket::open(place) {
+    let mut socket = match Socket::open(place, wait) {
         Ok(socket) => socket,
         Err(message) => return unreachable(&message, err),
     };
@@ -633,6 +693,7 @@ fn view(
 fn run_action(
     parsed: &Parsed,
     place: &Place,
+    wait: Duration,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> std::io::Result<i32> {
@@ -663,7 +724,7 @@ fn run_action(
         )?;
         return Ok(EXIT_USAGE);
     }
-    let mut socket = match Socket::open(place) {
+    let mut socket = match Socket::open(place, wait) {
         Ok(socket) => socket,
         Err(message) => return unreachable(&message, err),
     };
@@ -756,10 +817,11 @@ fn summary(name: &str, result: &Value) -> String {
 fn events(
     _: &Parsed,
     place: &Place,
+    wait: Duration,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> std::io::Result<i32> {
-    let mut socket = match Socket::open(place) {
+    let mut socket = match Socket::open(place, wait) {
         Ok(socket) => socket,
         Err(message) => return unreachable(&message, err),
     };
@@ -767,8 +829,9 @@ fn events(
     if let Err(message) = socket.send("events", Value::Null) {
         return unreachable(&message, err);
     }
+    let mut first = true;
     loop {
-        match socket.read(id) {
+        match socket.read(id, std::mem::take(&mut first)) {
             Some(Ok(event)) => {
                 writeln!(out, "{event}")?;
                 out.flush()?;
@@ -969,6 +1032,44 @@ mod tests {
         let (code, out, _) = run(&["view", "--window", "refuse", "--json"]);
         assert_eq!(code, EXIT_FAILED);
         assert!(out.contains("\"refused\""));
+    }
+
+    /// The client waits a bounded time for each answer: a Studio that took the connection and
+    /// then answers nothing (stopped, or no longer serving it) gives `timeout` at the deadline,
+    /// for a call, the `help` before a `do`, and an `events` stream's first answer, rather than a
+    /// client that never returns.
+    #[cfg(unix)]
+    #[test]
+    fn the_client_waits_for_an_answer_only_so_long() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place::of(dir.path());
+        let listener = endpoint::listen(&place).unwrap();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let holding = held.clone();
+        std::thread::spawn(move || {
+            while let Ok(connection) = listener.accept() {
+                holding.lock().unwrap().push(connection);
+            }
+        });
+        for args in [&["view"][..], &["do", "studio::GoBack"], &["events"]] {
+            let (sender, done) = mpsc::channel();
+            let (place, called) = (place.clone(), line(args));
+            std::thread::spawn(move || {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let wait = Duration::from_millis(300);
+                let code = command_within(&called, &place, wait, &mut out, &mut err);
+                sender.send((code, String::from_utf8(err).unwrap())).ok();
+            });
+            let (code, err) = done
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("the client did not return: {args:?}"));
+            assert_eq!(code, EXIT_FAILED, "{args:?}");
+            assert!(err.contains("did not answer within 0.3 s"), "{err}");
+            assert!(err.contains("(timeout)"), "{err}");
+        }
+        drop(held);
     }
 
     /// The client trusts only an answer it can tie to its call: one line within the control
