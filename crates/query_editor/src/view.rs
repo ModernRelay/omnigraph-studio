@@ -7692,6 +7692,97 @@ mod tests {
             }
         }
 
+        /// OpenStoredQuery opens a saved view only when it is one of that query's: an id no
+        /// view of the graph has, or a view of another query, is refused with why, and nothing
+        /// opens or runs; the view's own query opens it (spec 055, Agent task 5).
+        #[gpui::test]
+        async fn a_stored_query_opens_only_its_own_views(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+                crate::init(cx);
+            });
+            let (session, asked) = served(cx, Vec::new());
+            let entry = |name: &str, params: Vec<ParamDescriptor>| QueryCatalogEntry {
+                name: name.into(),
+                tool_name: None,
+                description: None,
+                instruction: None,
+                mutation: false,
+                params,
+            };
+            let titled = vec![ParamDescriptor {
+                name: "title".into(),
+                ..param(ParamKind::String)
+            }];
+            let catalog = vec![
+                entry("everyone", Vec::new()),
+                entry("people_titled", titled),
+            ];
+            session.update(cx, |session, _| {
+                session.stored_queries = graph_store::Loadable::Loaded(Arc::new(catalog));
+            });
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let mut params = Map::new();
+            params.insert("title".into(), json!("Founder"));
+            let query = studio_settings::ViewQuery {
+                stored: "people_titled".into(),
+                params,
+                ..Default::default()
+            };
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_query_view(&graph, "Founders", query);
+                });
+                id.expect("the view is saved")
+            });
+            let (workspace, cx) = cx.add_window_view(studio_workspace::Workspace::new);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.start_with_no_saved_tabs();
+                workspace.set_session(session, window, cx);
+            });
+            cx.run_until_parked();
+            let open = |args: Value, cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| {
+                    studio_actions::registry::listen(cx);
+                    studio_actions::registry::dispatch(
+                        "studio_graph::OpenStoredQuery",
+                        Some(args),
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                });
+                cx.run_until_parked();
+                cx.update(|_, cx| studio_actions::registry::declined(cx))
+            };
+            assert_eq!(
+                open(json!({"name": "everyone", "view": "nope"}), cx).as_deref(),
+                Some("everyone has no saved view nope in this graph.")
+            );
+            assert_eq!(
+                open(json!({"name": "everyone", "view": id}), cx).as_deref(),
+                Some("“Founders” is not a view of the stored query everyone.")
+            );
+            let posted = || {
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|asked| asked.starts_with("POST") && asked.contains("/queries/"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert!(posted().is_empty(), "nothing ran: {:?}", posted());
+            let tabs = workspace.read_with(cx, |workspace, _| workspace.tab_ids().len());
+            assert_eq!(tabs, 0, "nothing opened");
+
+            assert_eq!(open(json!({"name": "people_titled", "view": id}), cx), None);
+            assert_eq!(posted().len(), 1, "the view of its own query runs");
+        }
+
         /// A saved view of a stored query (spec 024): its tab is named and keyed by the view,
         /// other values mark it changed, Save puts them into the view, and Revert brings the
         /// view's back.

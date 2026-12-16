@@ -166,6 +166,32 @@ pub(crate) fn open_stored(
     Some(editor)
 }
 
+/// The values the saved view `id` keeps for the stored query `name`, or why it is not one of
+/// that query's views: no view of the graph has the id, or it runs another query or none.
+/// `None` with no graph open, which [`open_stored`] says.
+fn stored_view_values(
+    workspace: &Workspace,
+    name: &str,
+    id: &str,
+    cx: &App,
+) -> Result<Option<Map<String, Value>>, String> {
+    let Some(session) = workspace.session() else {
+        return Ok(None);
+    };
+    let graph = session.read(cx).overrides_key();
+    let view = cx
+        .try_global::<studio_settings::StudioSettings>()
+        .and_then(|settings| settings.view(&graph, id))
+        .ok_or_else(|| format!("{name} has no saved view {id} in this graph."))?;
+    match &view.query {
+        Some(query) if query.stored == name => Ok(Some(query.params.clone())),
+        _ => Err(format!(
+            "“{}” is not a view of the stored query {name}.",
+            view.name
+        )),
+    }
+}
+
 /// The result columns' dragged widths a remembered tab had.
 fn saved_widths(data: &Value) -> BTreeMap<String, f32> {
     data.get("widths")
@@ -400,15 +426,18 @@ pub fn init(cx: &mut App) {
             });
         });
         workspace.register_action(|workspace, action: &OpenStoredQuery, window, cx| {
-            // A saved view of the stored query opens with the values it keeps (spec 024).
-            let values = action.view.as_ref().and_then(|id| {
-                let graph = workspace.session()?.read(cx).overrides_key();
-                cx.try_global::<studio_settings::StudioSettings>()?
-                    .view(&graph, id)?
-                    .query
-                    .clone()
-                    .map(|query| query.params)
-            });
+            // A saved view of the stored query opens with the values it keeps (spec 024); a
+            // view that is not one of this query's is refused, and nothing opens or runs.
+            let values = match &action.view {
+                None => None,
+                Some(id) => match stored_view_values(workspace, &action.name, id, cx) {
+                    Ok(values) => values,
+                    Err(reason) => {
+                        workspace.show_toast(ToastKind::Error, reason, cx);
+                        return;
+                    }
+                },
+            };
             open_stored(
                 workspace,
                 action.name.clone(),
