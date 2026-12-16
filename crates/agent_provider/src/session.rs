@@ -511,7 +511,10 @@ mod weight_tests {
                     detail: None,
                 })
                 .collect(),
-            shape: AnswerShape { words: false },
+            shape: AnswerShape {
+                words: false,
+                several: false,
+            },
             place: None,
         });
         let failed = AgentEvent::TurnEnded {

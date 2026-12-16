@@ -79,6 +79,8 @@ struct Pending {
     input: Value,
     /// The questions it asks, for `AskUserQuestion`, answered one at a time.
     questions: Option<Questions>,
+    /// What its model reads if the person declines it ([`declined`]).
+    declined: &'static str,
 }
 
 /// The message Claude Code was given and has not finished: written to it, then read, which it
@@ -341,7 +343,12 @@ impl Protocol for Claude {
                 if !allow && let Some(tool_id) = pending.tool_id {
                     self.asks.declined.insert(tool_id);
                 }
-                self.respond(out, &pending.request_id, allow, pending.input);
+                let response = if allow {
+                    Allowed(pending.input)
+                } else {
+                    Declined(pending.declined)
+                };
+                self.respond(out, &pending.request_id, response);
             }
             Command::Answer { question, answer } => {
                 let Some(pending) = self.asks.pending.get_mut(&question.request) else {
@@ -362,17 +369,21 @@ impl Protocol for Claude {
                     return;
                 };
                 let questions = pending.questions.as_ref().map(Questions::answers);
+                // Each answered question by its prompt; several options picked are written as
+                // Claude Code's own dialog writes them, comma-separated ("a, b"), which its tool
+                // reads back to the model (2.1.328's schema and a signed-in run).
                 let answers: serde_json::Map<String, Value> = questions
                     .into_iter()
                     .flatten()
-                    .filter_map(|(_, prompt, chosen)| Some((prompt.to_owned(), json!(chosen?))))
+                    .filter(|(_, _, chosen)| !chosen.is_empty())
+                    .map(|(_, prompt, chosen)| (prompt.to_owned(), json!(chosen.join(", "))))
                     .collect();
                 let mut input = pending.input;
                 if answers.is_empty() {
-                    self.respond(out, &pending.request_id, false, input);
+                    self.respond(out, &pending.request_id, Declined(pending.declined));
                 } else {
                     input["answers"] = Value::Object(answers);
-                    self.respond(out, &pending.request_id, true, input);
+                    self.respond(out, &pending.request_id, Allowed(input));
                 }
             }
             Command::Interrupt => {
@@ -650,6 +661,7 @@ impl Claude {
                             tool_id,
                             input,
                             questions: Some(questions),
+                            declined: declined(&tool),
                         },
                     );
                 }
@@ -682,6 +694,7 @@ impl Claude {
                 tool_id,
                 input,
                 questions: None,
+                declined: declined(&tool),
             },
         );
     }
@@ -699,23 +712,49 @@ impl Claude {
         if let Some(tool_id) = tool_id {
             self.asks.declined.insert(tool_id.to_owned());
         }
-        self.respond(out, request_id, false, Value::Null);
+        self.respond(out, request_id, Declined(DECLINED));
         out.emit(Delta::Notice(format!(
             "Studio declined {tool} without asking you: {why}."
         )));
     }
 
-    fn respond(&self, out: &Out, request_id: &str, allow: bool, input: Value) {
-        let response = if allow {
-            json!({"behavior": "allow", "updatedInput": input})
-        } else {
-            json!({"behavior": "deny", "message": "The person declined this in Studio."})
+    fn respond(&self, out: &Out, request_id: &str, response: Response) {
+        let response = match response {
+            Allowed(input) => json!({"behavior": "allow", "updatedInput": input}),
+            Declined(message) => json!({"behavior": "deny", "message": message}),
         };
         out.write(&json!({
             "type": "control_response",
             "response": {"subtype": "success", "request_id": request_id, "response": response},
         }));
     }
+}
+
+/// How Studio answers a permission prompt: allowed with the input the person saw (and the
+/// answers they gave), or declined with what the model reads.
+enum Response {
+    Allowed(Value),
+    Declined(&'static str),
+}
+
+use Response::{Allowed, Declined};
+
+/// What the model reads when the person declines a tool.
+const DECLINED: &str = "The person declined this in Studio.";
+
+/// What the model reads when the person declines a tool, by tool, where it is not [`DECLINED`]:
+/// a plan rejected is one to keep working on, which Claude Code's own dialog says too.
+const DECLINED_BY_TOOL: &[(&str, &str)] = &[(
+    "ExitPlanMode",
+    "The person rejected this plan in Studio. Stay in plan mode: ask them what to change, then \
+     revise the plan.",
+)];
+
+fn declined(tool: &str) -> &'static str {
+    DECLINED_BY_TOOL
+        .iter()
+        .find(|(of, _)| *of == tool)
+        .map_or(DECLINED, |(_, message)| message)
 }
 
 /// How a line of Claude Code's says it read the message it was given.
@@ -987,6 +1026,19 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
                 },
             ))
         }
+        // The plan it would carry out once allowed, in markdown.
+        "ExitPlanMode" => {
+            let plan = required(input, "plan")?;
+            if plan.trim().is_empty() {
+                return Err("its plan is empty".to_owned());
+            }
+            Ok((
+                "Approve this plan?".to_owned(),
+                Operation::Plan {
+                    plan: plan.to_owned(),
+                },
+            ))
+        }
         "" => Err("it named no tool".to_owned()),
         other => {
             let presentation = describe(other, input).presentation;
@@ -1004,8 +1056,7 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
 
 /// Every question `AskUserQuestion` asks, each keyed by its prompt, which its answer names.
 /// `Err` says why the panel cannot ask them faithfully: a question with no options (only the
-/// person's own words, which the panel does not take yet) or one taking several options at
-/// once (round 2, finding 14).
+/// person's own words, which the panel does not take yet; round 2, finding 14).
 fn questions(id: &str, input: &Value) -> Result<Questions, String> {
     let asked = input
         .get("questions")
@@ -1014,11 +1065,6 @@ fn questions(id: &str, input: &Value) -> Result<Questions, String> {
         .iter()
         .map(|asked| {
             let prompt = required(asked, "question")?.to_owned();
-            if asked.get("multiSelect").and_then(Value::as_bool) == Some(true) {
-                return Err(format!(
-                    "\"{prompt}\" takes several options at once, which the panel cannot offer yet"
-                ));
-            }
             let options: Vec<QuestionOption> = asked
                 .get("options")
                 .and_then(Value::as_array)
@@ -1045,8 +1091,12 @@ fn questions(id: &str, input: &Value) -> Result<Questions, String> {
                     .map(str::to_owned),
                 prompt: prompt.clone(),
                 options,
-                // Claude Code takes the person's own words besides its options ("Other").
-                shape: AnswerShape { words: true },
+                // Claude Code takes the person's own words besides its options ("Other"), and
+                // any number of them where it asks for several (`multiSelect`).
+                shape: AnswerShape {
+                    words: true,
+                    several: asked.get("multiSelect").and_then(Value::as_bool) == Some(true),
+                },
                 place: None,
             };
             Ok((prompt, question))
@@ -1352,20 +1402,47 @@ mod tests {
         assert_eq!(question.options[0].detail.as_deref(), Some("the default"));
     }
 
-    /// Round 2, finding 14: a question the panel cannot ask faithfully is refused, with why,
-    /// rather than coerced into one it can.
+    /// Round 2, finding 14: a question the panel cannot ask faithfully (one asking only for
+    /// words) is refused, with why, rather than coerced into one it can. One that takes several
+    /// options is asked as one that takes several.
     #[test]
     fn a_question_the_panel_cannot_ask_faithfully_is_refused() {
+        let words = json!({"questions": [{"question": "Why?", "options": []}]});
+        assert!(questions("r1", &words).err().unwrap().contains("in words"));
         let several = json!({"questions": [{
             "question": "Which?", "options": [{"label": "a"}, {"label": "b"}], "multiSelect": true
         }]});
-        assert!(
-            questions("r1", &several)
-                .err()
-                .unwrap()
-                .contains("several options")
+        let questions = questions("r1", &several).unwrap();
+        let shape = questions.current().unwrap().shape;
+        assert!(shape.several && shape.words, "{shape:?}");
+    }
+
+    /// `ExitPlanMode` asks to carry out its plan: an approval of the plan, whole, as
+    /// 2.1.328 sends it (with the file it saved it in, which is not shown); one with no plan
+    /// cannot be shown and is refused.
+    #[test]
+    fn a_plan_asks_to_be_approved_whole() {
+        let plan = "## Context\nAdd `hello.txt`.\n\n## Steps\n1. Write it.\n";
+        let (title, asked) = operation(
+            "ExitPlanMode",
+            &json!({"plan": plan, "planFilePath": "/home/user/.claude/plans/p.md"}),
+            "/work",
+        )
+        .unwrap();
+        assert_eq!(title, "Approve this plan?");
+        assert_eq!(
+            asked,
+            Operation::Plan {
+                plan: plan.to_owned()
+            }
         );
-        let words = json!({"questions": [{"question": "Why?", "options": []}]});
-        assert!(questions("r1", &words).err().unwrap().contains("in words"));
+        for input in [json!({}), json!({"plan": " "})] {
+            assert!(
+                operation("ExitPlanMode", &input, "/work").is_err(),
+                "{input}"
+            );
+        }
+        assert_ne!(declined("ExitPlanMode"), DECLINED);
+        assert_eq!(declined("Bash"), DECLINED);
     }
 }

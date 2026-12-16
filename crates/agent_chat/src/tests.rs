@@ -3457,6 +3457,253 @@ fn an_agent_not_found_is_not_picked_and_says_why(cx: &mut TestAppContext) {
     );
 }
 
+/// A strict recording of Claude Code's dialect, made of `(direction, line)` pairs.
+fn claude_recording(note: &str, lines: &[(&str, serde_json::Value)]) -> &'static str {
+    let mut text = serde_json::json!({"recording": 1, "program": "claude",
+        "origin": "authored", "note": note})
+    .to_string();
+    for (seq, (dir, line)) in lines.iter().enumerate() {
+        text.push('\n');
+        text.push_str(
+            &serde_json::json!({"seq": seq + 1, "ms": 0, "dir": dir, "line": line.to_string()})
+                .to_string(),
+        );
+    }
+    text.push('\n');
+    Box::leak(text.into_boxed_str())
+}
+
+/// The person's message, as Studio writes it, and Claude Code's echo of it.
+fn said_and_read(text: &str) -> [(&'static str, serde_json::Value); 2] {
+    let message = serde_json::json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    [
+        (
+            "in",
+            serde_json::json!({"type": "user", "message": message}),
+        ),
+        (
+            "out",
+            serde_json::json!({"type": "user", "message": message, "isReplay": true}),
+        ),
+    ]
+}
+
+/// Once `live`'s turn has ended, turns local agents off, which ends its program, so a strict
+/// replay's verdict is final.
+fn end_program(live: &Entity<crate::live::LiveSession>, cx: &mut VisualTestContext) {
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| !live.conversation.is_running())
+    });
+    cx.update(|_, cx| studio_settings::update(cx, |s| s.agents.live = false));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.launched().is_none())
+    });
+}
+
+/// Draws the window as it is after the cards' motion has settled.
+fn settled(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+/// A question that takes several options is a card where the person picks any number of
+/// them, by pointer or by key, and unpicks one by choosing it again; Answer (or Enter) sends
+/// every one picked, in Claude Code's own words for it ("apple, cherry"), and nothing is sent
+/// while none is. The strict replay holds Studio to exactly that answer.
+#[gpui::test]
+fn a_question_that_takes_several_is_answered_with_every_option_picked(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let input = json!({"questions": [{"question": "Which fruits do you like?",
+        "header": "Fruits", "multiSelect": true,
+        "options": [{"label": "apple"}, {"label": "banana"}, {"label": "cherry"}]}]});
+    let mut answered = input.clone();
+    answered["answers"] = json!({"Which fruits do you like?": "apple, cherry"});
+    let [said, read] = said_and_read("Ask me");
+    let verdicts = programs_play(
+        claude_recording(
+            "a question that takes several options, answered with two",
+            &[
+                said,
+                read,
+                (
+                    "out",
+                    json!({"type": "control_request", "request_id": "q1", "request": {
+                    "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input,
+                    "tool_use_id": "t1"}}),
+                ),
+                (
+                    "in",
+                    json!({"type": "control_response", "response": {"subtype": "success",
+                    "request_id": "q1",
+                    "response": {"behavior": "allow", "updatedInput": answered}}}),
+                ),
+                (
+                    "out",
+                    json!({"type": "result", "subtype": "success", "is_error": false,
+                    "result": "Apple and cherry."}),
+                ),
+            ],
+        ),
+        cx,
+    );
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    let focus = panel.read_with(cx, |panel, cx| panel.composer_focus(cx));
+    cx.update(|window, cx| window.focus(&focus, cx));
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Ask me".to_owned(), cx));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.conversation.question.is_some())
+    });
+    settled(cx);
+    let id = live.read_with(cx, |live, _| {
+        live.conversation.question.as_ref().unwrap().0.id.clone()
+    });
+    let picked =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.picked(&id).to_vec());
+    // The question card's keys, as the default keymaps bind them.
+    cx.update(|_, cx| {
+        use studio_actions::agent_chat::{AnswerQuestion, ChooseOption};
+        cx.bind_keys([
+            gpui::KeyBinding::new("enter", AnswerQuestion, Some("QuestionCard")),
+            gpui::KeyBinding::new("3", ChooseOption { index: 2 }, Some("QuestionCard")),
+        ])
+    });
+    let card = panel.read_with(cx, |panel, _| panel.question_focus.clone());
+    assert!(
+        cx.update(|window, _| card.is_focused(window)),
+        "the question took the keyboard"
+    );
+    cx.simulate_keystrokes("enter");
+    assert!(
+        live.read_with(cx, |live, _| live.conversation.question.is_some()),
+        "nothing is sent while nothing is picked"
+    );
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        settled(cx);
+    };
+    click("agent-option-0", cx);
+    click("agent-option-1", cx);
+    cx.simulate_keystrokes("3");
+    settled(cx);
+    assert_eq!(picked(cx), [0, 1, 2]);
+    click("agent-option-1", cx);
+    assert_eq!(picked(cx), [0, 2], "chosen again, it is unpicked");
+    assert!(
+        live.read_with(cx, |live, _| live.conversation.question.is_some()),
+        "picking answers nothing yet"
+    );
+    assert!(
+        cx.update(|window, _| card.is_focused(window)),
+        "picking with the pointer leaves the keyboard on the card"
+    );
+    cx.simulate_keystrokes("enter");
+    end_program(&live, cx);
+    let verdict = verdicts.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        verdict.finished(std::time::Duration::from_secs(5)),
+        Ok(()),
+        "Studio answered with both options, comma-separated"
+    );
+    assert_eq!(
+        picked(cx),
+        Vec::<usize>::new(),
+        "the picks went with the card"
+    );
+}
+
+/// `ExitPlanMode` is an approval card like any other, its plan drawn whole as a document: the
+/// person approves it, and Claude Code is allowed to carry it out with the plan as asked, or
+/// keeps it planning, told so in words its model reads. The strict replay holds Studio to each
+/// answer.
+#[gpui::test]
+fn a_plan_is_approved_or_kept_planning_from_its_card(cx: &mut TestAppContext) {
+    use serde_json::json;
+    for approve in [true, false] {
+        let folder = tempfile::tempdir().unwrap();
+        let (workspace, cx) = window(cx);
+        live_agents(folder.path(), cx);
+        let input = json!({"plan": "## Steps\n1. Write `hello.txt` with `hi`.\n2. Read it back.\n",
+            "planFilePath": "/home/user/.claude/plans/hello.md"});
+        let response = if approve {
+            json!({"behavior": "allow", "updatedInput": input})
+        } else {
+            json!({"behavior": "deny", "message": "The person rejected this plan in Studio. \
+                Stay in plan mode: ask them what to change, then revise the plan."})
+        };
+        let [said, read] = said_and_read("Plan it");
+        let verdicts = programs_play(
+            claude_recording(
+                "a plan asked to be approved",
+                &[
+                    said,
+                    read,
+                    (
+                        "out",
+                        json!({"type": "control_request", "request_id": "p1", "request": {
+                        "subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": input,
+                        "tool_use_id": "t1"}}),
+                    ),
+                    (
+                        "in",
+                        json!({"type": "control_response", "response": {
+                        "subtype": "success", "request_id": "p1", "response": response}}),
+                    ),
+                    (
+                        "out",
+                        json!({"type": "result", "subtype": "success", "is_error": false,
+                        "result": "Done."}),
+                    ),
+                ],
+            ),
+            cx,
+        );
+        let panel = panel(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_panel(crate::PANEL_ID, window, cx)
+        });
+        let live = cx.update(|_, cx| panel.read(cx).session().clone());
+        live.update(cx, |live, cx| live.say("Plan it".to_owned(), cx));
+        until(cx, |cx| {
+            live.read_with(cx, |live, _| !live.conversation.approvals.is_empty())
+        });
+        settled(cx);
+        assert!(
+            matches!(
+                live.read_with(cx, |live, _| live.conversation.approvals[0]
+                    .0
+                    .operation
+                    .clone()),
+                agent_provider::Operation::Plan { .. }
+            ),
+            "the plan is an approval"
+        );
+        assert!(
+            cx.debug_bounds("agent-approval-document").is_some(),
+            "the card draws the plan"
+        );
+        let button = if approve { "agent-allow" } else { "agent-deny" };
+        let bounds = cx.debug_bounds(button).expect(button);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        end_program(&live, cx);
+        let verdict = verdicts.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            verdict.finished(std::time::Duration::from_secs(5)),
+            Ok(()),
+            "approved: {approve}"
+        );
+    }
+}
+
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open
 /// in tab, New, zoom, close) off the panel's edge, since the title would not give way. The
 /// title takes what the buttons leave and ends in an ellipsis; every button stays in the dock.

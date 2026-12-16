@@ -1087,38 +1087,26 @@ impl Conversation {
     }
 
     /// The person answers question `id` with `answer`, if it is the one in front and the answer
-    /// is one it takes: the question goes, and what they chose is said as their message. An
-    /// answer is said within its question's turn, so that turn's reply so far stays above it
-    /// and what the turn writes next starts a reply of its own below it (fourth review of
-    /// #235, finding 2); a message sent for a later turn leaves the running reply as it is
-    /// ([`Self::push_user`]). The question, or `None` when refused.
+    /// is one it takes: the question goes, and what they chose is said as their message, several
+    /// options comma-separated. An answer is said within its question's turn, so that turn's
+    /// reply so far stays above it and what the turn writes next starts a reply of its own below
+    /// it (fourth review of #235, finding 2); a message sent for a later turn leaves the running
+    /// reply as it is ([`Self::push_user`]). The question, or `None` when refused.
     pub fn answer(
         &mut self,
         id: &InteractionId,
         answer: &Answer,
         now: Instant,
     ) -> Option<Question> {
-        let takes = self.question.as_ref().is_some_and(|(question, _)| {
-            question.id == *id
-                && match answer {
-                    Answer::Option(index) => *index < question.options.len(),
-                    Answer::Text(_) => question.shape.words,
-                    Answer::Skip => true,
-                }
-        });
-        if !takes {
-            return None;
-        }
+        // What it chose, as the question takes answers ([`agent_provider::Question::chosen`]).
+        let chosen = self
+            .question
+            .as_ref()
+            .filter(|(question, _)| question.id == *id)
+            .and_then(|(question, _)| question.chosen(answer))?;
         let question = self.take_question(id)?;
-        let said = match answer {
-            Answer::Option(index) => question
-                .options
-                .get(*index)
-                .map(|option| option.label.clone()),
-            Answer::Text(text) => Some(text.clone()),
-            Answer::Skip => None,
-        };
-        if let Some(said) = said {
+        if !chosen.is_empty() {
+            let said = chosen.join(", ");
             if let Some(turn) = question.id.turn
                 && let Some(index) = self.replies.remove(&turn)
             {
@@ -1308,7 +1296,10 @@ pub(crate) fn asked(request: &str, options: &[&str]) -> Question {
                 detail: None,
             })
             .collect(),
-        shape: agent_provider::AnswerShape { words: false },
+        shape: agent_provider::AnswerShape {
+            words: false,
+            several: false,
+        },
         place: None,
     }
 }
@@ -2038,7 +2029,10 @@ mod tests {
             header: None,
             prompt: format!("{id}?"),
             options: Vec::new(),
-            shape: agent_provider::AnswerShape { words: false },
+            shape: agent_provider::AnswerShape {
+                words: false,
+                several: false,
+            },
             place: None,
         }
     }

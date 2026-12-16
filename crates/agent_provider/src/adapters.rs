@@ -1446,6 +1446,93 @@ mod claude {
         ));
     }
 
+    /// A question that takes several options is answered with all the person picked, in
+    /// Claude Code's own words for it: the prompt names a comma-separated list ("apple,
+    /// cherry"), as its dialog writes one and its tool reads it back (2.1.328, a signed-in run).
+    #[test]
+    fn a_question_that_takes_several_is_answered_as_claude_code_expects() {
+        let program = fake(claude());
+        program.session.say("Ask".to_owned());
+        user(&program);
+        let input = json!({"questions": [{"question": "Which fruits do you like?",
+            "header": "Fruits", "multiSelect": true, "options": [
+                {"label": "apple"}, {"label": "banana"}, {"label": "cherry"}]}]});
+        program.says(
+            json!({"type": "control_request", "request_id": "q", "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input,
+            "tool_use_id": "t1"}}),
+        );
+        let question = match program
+            .until(|e| matches!(e, AgentEvent::QuestionAsked(_)))
+            .pop()
+        {
+            Some(AgentEvent::QuestionAsked(question)) => question,
+            other => panic!("{other:?}"),
+        };
+        assert!(question.shape.several);
+        program.session.send(Command::Answer {
+            question: question.id,
+            answer: Answer::Options {
+                picked: vec![2, 0],
+                words: None,
+            },
+        });
+        let mut answered = input.clone();
+        answered["answers"] = json!({"Which fruits do you like?": "apple, cherry"});
+        assert_eq!(
+            program.reads(),
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": "q", "response": {"behavior": "allow", "updatedInput": answered}}})
+        );
+    }
+
+    /// `ExitPlanMode` is approved or rejected as any request is: approving allows it with the
+    /// plan as asked, so Claude Code leaves plan mode and carries it out; rejecting denies it
+    /// with words its model reads, to keep planning (2.1.328, signed-in runs of both).
+    #[test]
+    fn a_plan_is_approved_or_rejected_as_any_request() {
+        let input = json!({"plan": "## Steps\n1. Write `hello.txt`.\n",
+            "planFilePath": "/home/user/.claude/plans/p.md"});
+        for decision in [crate::Decision::Allow, crate::Decision::Deny] {
+            let program = fake(claude());
+            program.session.say("Plan it".to_owned());
+            user(&program);
+            program.says(
+                json!({"type": "control_request", "request_id": "p", "request": {
+                "subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": input,
+                "tool_use_id": "t1"}}),
+            );
+            let approval = approval_of(&program);
+            assert_eq!(
+                approval.operation,
+                Operation::Plan {
+                    plan: "## Steps\n1. Write `hello.txt`.\n".to_owned()
+                }
+            );
+            assert!(program.session.send(Command::Decide {
+                approval: approval.id,
+                decision,
+            }));
+            let response = program.reads()["response"]["response"].clone();
+            match decision {
+                crate::Decision::Allow => assert_eq!(
+                    response,
+                    json!({"behavior": "allow", "updatedInput": input})
+                ),
+                crate::Decision::Deny => {
+                    assert_eq!(response["behavior"], "deny");
+                    assert!(
+                        response["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("rejected this plan"),
+                        "{response}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Spec 056, "Restored history": Claude Code says which session it runs, and whether it is
     /// the one it was started to resume.
     #[test]

@@ -345,6 +345,9 @@ pub enum Operation {
         environment: Option<String>,
         offered: Vec<String>,
     },
+    /// A plan the agent made, in markdown, to carry out once the person approves it; it keeps
+    /// planning when they reject it.
+    Plan { plan: String },
     /// Any other tool, named, with its whole input.
     Tool { name: String, input: String },
 }
@@ -355,7 +358,7 @@ impl Operation {
         match self {
             Operation::Command { .. } | Operation::Network { .. } => ApprovalKind::Command,
             Operation::Files { .. } | Operation::Notebook { .. } => ApprovalKind::Edit,
-            Operation::Tool { .. } => ApprovalKind::Other,
+            Operation::Plan { .. } | Operation::Tool { .. } => ApprovalKind::Other,
         }
     }
 }
@@ -385,13 +388,15 @@ pub struct QuestionOption {
     pub detail: Option<String>,
 }
 
-/// How a question is answered: one of its options, or the person's own words where it takes
-/// them. A question asking for several options at once, or for a secret, is refused by its
-/// protocol with why: the panel cannot show that faithfully yet.
+/// How a question is answered: one of its options, or any number of them when it takes
+/// several, and the person's own words where it takes them. A question asking for a secret is
+/// refused by its protocol with why: the panel cannot show that faithfully yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnswerShape {
     /// It takes the person's own words, besides any option.
     pub words: bool,
+    /// It takes any number of its options at once ([`Answer::Options`]), not one.
+    pub several: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,6 +408,36 @@ pub struct Question {
     pub shape: AnswerShape,
     /// Its place among the questions of one request ("2 of 3"), when there are several.
     pub place: Option<(usize, usize)>,
+}
+
+impl Question {
+    /// What `answer` chose of this question, in the order of its options, then the person's
+    /// words: empty when it was skipped, `None` when this question does not take that answer
+    /// (an option it lacks, words it does not take, one option of a question that takes
+    /// several or several of one that takes one, an option twice, or nothing picked).
+    pub fn chosen(&self, answer: &Answer) -> Option<Vec<String>> {
+        let label = |index: &usize| self.options.get(*index).map(|option| option.label.clone());
+        match answer {
+            Answer::Option(index) if !self.shape.several => Some(vec![label(index)?]),
+            Answer::Text(words) if self.shape.words && !self.shape.several => {
+                Some(vec![words.clone()])
+            }
+            Answer::Options { picked, words } if self.shape.several => {
+                let mut sorted = picked.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                let words = words.as_ref().filter(|words| !words.trim().is_empty());
+                if sorted.len() != picked.len() || (words.is_some() && !self.shape.words) {
+                    return None;
+                }
+                let mut chosen = sorted.iter().map(label).collect::<Option<Vec<_>>>()?;
+                chosen.extend(words.cloned());
+                (!chosen.is_empty()).then_some(chosen)
+            }
+            Answer::Skip => Some(Vec::new()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -507,8 +542,16 @@ pub enum Decision {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
+    /// One option, of a question that takes one.
     Option(usize),
+    /// The person's own words instead, of a question that takes one and words.
     Text(String),
+    /// Every option picked, and the person's own words where it takes them, of a question that
+    /// takes several ([`AnswerShape::several`]).
+    Options {
+        picked: Vec<usize>,
+        words: Option<String>,
+    },
     Skip,
 }
 
