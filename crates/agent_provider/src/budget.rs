@@ -2,7 +2,8 @@
 //! Every limit on what a conversation takes in, holds while it runs and keeps at rest is a row
 //! here, so admission, the queues, what accumulates and what is written to disk are bounded by
 //! one set of numbers that agree with each other: a message the person may send fits in an
-//! entry, an entry fits in a session, a session fits in the file.
+//! entry, an entry fits in a session and in a step of its journal, a session fits in the
+//! history, and every file of the history fits in what Studio reads.
 //!
 //! Nothing is cut silently. What would go over a limit is refused where the person is (a message
 //! too long to send stays in the composer, said), or let go whole and said where it was (the
@@ -21,14 +22,25 @@ pub struct Budget {
     /// The most text one entry keeps at rest (a reply, a note, a thought, a tool's output); the
     /// earliest of a longer one goes, and a line in its place says how much.
     pub entry_bytes: usize,
-    /// The most one session keeps at rest; its earliest entries go first, whole.
+    /// The most one session keeps at rest, in its own file; its earliest entries go first,
+    /// whole.
     pub session_bytes: usize,
-    /// The most sessions the history keeps.
+    /// The most sessions the history keeps; the least recently used go first.
     pub sessions: usize,
-    /// The most bytes the history file holds: the bytes written, measured as written.
-    pub file_bytes: usize,
-    /// The most bytes of a history file Studio reads; a larger one is left as it is, unread.
+    /// The most bytes the history's sessions take together, each measured as written; the
+    /// least recently used go first. Sessions open in Studio are never let go, and may pass it.
+    pub history_bytes: usize,
+    /// The most bytes of one of the history's files (a session, its journal, the index) Studio
+    /// reads; a larger one is left as it is, unread.
     pub file_read_bytes: usize,
+    /// How often a running turn's progress is appended to its session's journal, at most.
+    pub journal_every: std::time::Duration,
+    /// The most one step of a journal holds; a larger step is not appended, and the session
+    /// is written whole instead.
+    pub journal_step_bytes: usize,
+    /// The most a session's journal holds before the session is written whole, which folds the
+    /// journal in.
+    pub journal_bytes: usize,
     /// The most text one item holds while a session runs (a reply's message, a thought, what
     /// an item has streamed): past it, its end is kept, and a line says how much went.
     pub live_text_bytes: usize,
@@ -55,8 +67,11 @@ pub const BUDGET: Budget = Budget {
     entry_bytes: 128 << 10,
     session_bytes: 1 << 20,
     sessions: 200,
-    file_bytes: 32 << 20,
-    file_read_bytes: 64 << 20,
+    history_bytes: 32 << 20,
+    file_read_bytes: 4 << 20,
+    journal_every: std::time::Duration::from_millis(500),
+    journal_step_bytes: 512 << 10,
+    journal_bytes: 2 << 20,
     live_text_bytes: 1 << 20,
     waiting_events: 1024,
     waiting_event_bytes: 16 << 20,
@@ -84,15 +99,22 @@ mod tests {
     use super::*;
 
     /// The rows agree: a message fits an entry, many entries fit a session, many sessions fit
-    /// the file, and the file read is at least the file written.
+    /// the history; a step of a journal holds a message or a changed entry with its session's
+    /// head; and Studio reads every file it writes: a session, its journal, the index.
     #[test]
     fn the_limits_nest() {
         let budget = BUDGET;
         assert!(budget.message_bytes <= budget.entry_bytes);
         assert!(budget.draft_bytes <= budget.entry_bytes);
         assert!(budget.entry_bytes * 4 <= budget.session_bytes);
-        assert!(budget.session_bytes * 8 <= budget.file_bytes);
-        assert!(budget.file_bytes <= budget.file_read_bytes);
+        assert!(budget.session_bytes * 8 <= budget.history_bytes);
+        assert!(budget.session_bytes + 1024 <= budget.file_read_bytes);
+        assert!(budget.entry_bytes + budget.meta_bytes * 8 <= budget.journal_step_bytes);
+        assert!(budget.journal_step_bytes * 2 <= budget.journal_bytes);
+        assert!(budget.journal_bytes <= budget.file_read_bytes);
+        // The index: a row per session, each a title and a few numbers.
+        assert!(budget.sessions * (budget.meta_bytes + 256) <= budget.file_read_bytes);
+        assert!(!budget.journal_every.is_zero());
         assert!(budget.entry_bytes <= budget.live_text_bytes);
         assert!(budget.live_text_bytes <= budget.waiting_event_bytes);
         assert!(budget.waiting_messages >= 1 && budget.sessions >= 1);

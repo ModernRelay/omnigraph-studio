@@ -116,7 +116,7 @@ fn play(seed: &Seed, now: Instant, now_ms: u64) -> SavedSession {
         model_name: Some(seed.model.to_owned()),
         usage: Some((seed.used, window)),
         entries: snapshot(&conversation, at),
-        draft: String::new(),
+        ..SavedSession::empty(seed.id)
     }
 }
 

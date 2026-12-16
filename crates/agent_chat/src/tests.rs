@@ -484,7 +484,12 @@ fn a_command_click_or_the_docks_button_opens_a_tab_once(cx: &mut TestAppContext)
 fn shown_by(
     chat: &Entity<AgentChatPanel>,
     cx: &mut VisualTestContext,
-) -> (String, Vec<sessions::SavedEntry>, Vec<String>, usize) {
+) -> (
+    String,
+    Vec<std::sync::Arc<sessions::SavedEntry>>,
+    Vec<String>,
+    usize,
+) {
     cx.update(|_, cx| {
         let chat = chat.read(cx);
         let conversation = chat.conversation(cx);
@@ -628,7 +633,7 @@ fn quitting_keeps_each_session_as_it_stands_with_its_draft(cx: &mut TestAppConte
     let saved = kept(cx);
     assert_eq!(saved.draft, "Half a thought");
     assert!(matches!(
-        saved.entries.last(),
+        saved.entries.last().map(|entry| &**entry),
         Some(sessions::SavedEntry::User { text }) if text == "And the tests?"
     ));
 }
@@ -664,7 +669,7 @@ fn a_turn_cut_off_by_quitting_says_so_when_restored(cx: &mut TestAppContext) {
         .update(|cx| store(cx).unwrap().read(cx).get("demo-coding").cloned())
         .unwrap();
     assert!(matches!(
-        saved.entries.last(),
+        saved.entries.last().map(|entry| &**entry),
         Some(sessions::SavedEntry::Notice { text, .. }) if text == crate::live::QUIT_NOTICE
     ));
 }
@@ -1308,21 +1313,17 @@ fn a_draft_alone_keeps_its_session(cx: &mut TestAppContext) {
 #[gpui::test]
 fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(sessions::FILE);
+    let path = dir.path().to_owned();
     let mut first = SessionStore::load(path.clone());
     first.put(sessions::SavedSession {
-        id: "kept-before".into(),
         title: "Kept before".into(),
         created_ms: 1,
         updated_ms: 1,
-        model_name: None,
-        usage: None,
-        entries: vec![sessions::SavedEntry::User {
+        entries: vec![std::sync::Arc::new(sessions::SavedEntry::User {
             text: "earlier".into(),
-        }],
-        draft: String::new(),
+        })],
+        ..sessions::SavedSession::empty("kept-before")
     });
-    first.save();
     studio_settings::writes_done();
 
     cx.update(|cx| {
@@ -1342,13 +1343,22 @@ fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppConte
     cx.cx.update(|cx| cx.shutdown());
     studio_settings::writes_done();
 
-    let again = SessionStore::load(path);
-    assert!(again.get("kept-before").is_some(), "the file's session");
-    let new = again.get(&id).expect("the one written while loading");
+    let mut again = SessionStore::load(path);
+    assert!(again.row("kept-before").is_some(), "the history's session");
+    let new = read_now(&mut again, &id).expect("the one written while loading");
     assert!(matches!(
-        &new.entries[0],
+        &*new.entries[0],
         sessions::SavedEntry::User { text } if text == "Written while loading"
     ));
+}
+
+/// Session `id` in full, read from the disk as opening it reads it.
+fn read_now(store: &mut SessionStore, id: &str) -> Option<sessions::SavedSession> {
+    let read = match store.open(id) {
+        crate::history::Landing::Now(read) => read,
+        crate::history::Landing::Later(landed) => landed.recv_blocking().unwrap(),
+    };
+    store.opened(id, read).ok()
 }
 
 /// Round 2, finding 6: a message accepted by the session made the conversation "running" only
@@ -1389,7 +1399,9 @@ fn keeps_in_a_row_put_the_newest_once(cx: &mut TestAppContext) {
     let composer = cx.update(|_, cx| panel.read(cx).composer.clone());
     for draft in ["one", " two", " three"] {
         composer.update_in(cx, |editor, window, cx| editor.insert(draft, window, cx));
-        live.update(cx, |live, cx| live.persist(cx));
+        live.update(cx, |live, cx| {
+            live.persist(cx);
+        });
     }
     cx.run_until_parked();
     assert_eq!(puts(cx) - before, 1, "three keeps in a row are put once");
@@ -1641,7 +1653,7 @@ fn a_turn_that_fails_before_its_first_event_is_still_shown_after_a_switch(cx: &m
             store(cx).unwrap().read(cx).get(&id).is_some_and(|kept| {
                 kept.entries.iter().any(|entry| {
                     matches!(
-                        entry,
+                        &**entry,
                         sessions::SavedEntry::Notice { text, .. } if text.contains("Not logged in")
                     )
                 })
@@ -1769,10 +1781,129 @@ fn a_kept_running_session_is_told_once_at_quit(cx: &mut TestAppContext) {
         .iter()
         .filter(|entry| {
             matches!(
-                entry,
+                &***entry,
                 sessions::SavedEntry::Notice { text, .. } if text == crate::live::QUIT_NOTICE
             )
         })
         .count();
     assert_eq!(told, 1);
+}
+
+/// Spec 056, the journal, through a running session on disk: the message the person sends is
+/// in its session's file before the agent is given it; while the agent works, what it does is
+/// appended to the session's journal in steps; and when Studio is killed mid-turn (no quit,
+/// only what is on disk), the session read again holds the message and the work, says the
+/// turn did not finish, and is no longer working.
+#[gpui::test]
+fn a_session_read_after_studio_was_killed_mid_turn_keeps_its_work_and_says_so(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::load(path.clone()), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.play_demo(&studio_actions::agent_chat::PlayDemo, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    // Written ahead: until its save lands the agent has nothing, and the session is busy.
+    live.read_with(cx, |live, _| {
+        assert!(live.busy(), "the message holds the session");
+        assert!(
+            live.conversation.turn.is_none(),
+            "no agent was given it yet"
+        );
+    });
+    until(cx, |cx| {
+        cx.update(|_, cx| !live.read(cx).conversation.approvals.is_empty())
+    });
+    // The agent waits on the person, mid-turn. Its work so far is in the journal.
+    let journal = crate::history::journal_path(&path, &id);
+    until(cx, |_| {
+        std::fs::read(&journal).is_ok_and(|bytes| {
+            crate::journal::records(&bytes)
+                .iter()
+                .any(|record| record.head.working && !record.ops.is_empty())
+        })
+    });
+    let shown = live.read_with(cx, |live, _| live.conversation.entries.len());
+    studio_settings::writes_done();
+
+    // Killed: nothing more is written. A Studio started again reads what is on disk.
+    let mut again = SessionStore::load(path.clone());
+    let read = read_now(&mut again, &id).expect("the session is kept");
+    assert!(matches!(
+        &*read.entries[0],
+        sessions::SavedEntry::User { text } if text == agent_provider::DEMO_PROMPT
+    ));
+    assert!(
+        read.entries
+            .iter()
+            .any(|entry| matches!(&**entry, sessions::SavedEntry::Trace { steps, .. } if !steps.is_empty())),
+        "the work the agent did is kept"
+    );
+    assert_eq!(
+        read.entries.len(),
+        shown + 1,
+        "every entry shown, and the notice"
+    );
+    assert!(matches!(
+        read.entries.last().map(|entry| &**entry),
+        Some(sessions::SavedEntry::Notice { text, error: false })
+            if text == crate::journal::CRASH_NOTICE
+    ));
+    assert!(!read.working);
+    // Written back with its journal folded in: read once more, it says so once.
+    studio_settings::writes_done();
+    let mut third = SessionStore::load(path);
+    let read = read_now(&mut third, &id).unwrap();
+    let told = read
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(&***entry, sessions::SavedEntry::Notice { text, .. } if text == crate::journal::CRASH_NOTICE)
+        })
+        .count();
+    assert_eq!(told, 1);
+}
+
+/// The open item of round 3: each change to a running session built a snapshot of the whole
+/// conversation, and compared it, on the main thread. A change now takes the kept form of the
+/// entries it changed alone, and shares the rest with the store.
+#[gpui::test]
+fn keeping_a_change_takes_the_changed_entries_alone(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| {
+        let now = studio_ui::motion::now(cx);
+        for n in 0..300 {
+            live.conversation.push_user(format!("message {n}"), now);
+        }
+        live.after_change(cx);
+        live.persist(cx);
+    });
+    cx.run_until_parked();
+    let snapshotted = || sessions::SNAPSHOTTED.with(std::cell::Cell::get);
+    let before = snapshotted();
+    live.update(cx, |live, cx| {
+        let now = studio_ui::motion::now(cx);
+        live.conversation.push_user("one more".to_owned(), now);
+        live.after_change(cx);
+        assert!(live.persist(cx).is_some(), "kept");
+        // Looked at again, with nothing changed: nothing is taken, and nothing kept.
+        assert!(live.persist(cx).is_none());
+    });
+    assert_eq!(snapshotted() - before, 1, "the one entry that changed");
+    cx.run_until_parked();
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    let kept = cx.update(|_, cx| store(cx).unwrap().read(cx).get(&id).cloned().unwrap());
+    assert_eq!(kept.entries.len(), 301);
 }

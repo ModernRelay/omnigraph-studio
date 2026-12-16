@@ -14,7 +14,9 @@
 mod activity;
 mod clock;
 mod conversation;
+mod history;
 mod inspect;
+mod journal;
 mod live;
 mod motion;
 mod pacer;
@@ -69,8 +71,10 @@ pub fn panel_of(workspace: &Entity<Workspace>, cx: &App) -> Option<Entity<AgentC
 }
 
 pub fn init(cx: &mut App) {
-    let path = studio_settings::data_dir().join(sessions::FILE);
-    // The file is read off the main thread; until it is, the store writes nothing.
+    // The history (its index, and the sessions it cannot stand for) is read off the main
+    // thread; until it is, the store writes nothing. There is no earlier single file to read:
+    // the history was a file of its own only before any release (spec 056).
+    let path = studio_settings::data_dir().join(history::DIR);
     init_with_store(SessionStore::unread(path.clone()), cx);
     if let Some(store) = store(cx) {
         let read = cx.background_spawn(async move { sessions::read(&path) });
@@ -180,7 +184,7 @@ pub fn init_with_store(kept: SessionStore, cx: &mut App) {
             let id = action.id.clone();
             let Some(title) = store
                 .read(cx)
-                .get(&id)
+                .row(&id)
                 .filter(|_| !store.read(cx).is_pinned(&id))
                 .map(|session| session.title.clone())
             else {
