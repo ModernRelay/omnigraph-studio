@@ -696,6 +696,12 @@ than styling one-off elements.
   regions, an inset panel drawn row by row, a banner's severity, a focused, selected or
   invalid edge, the canvas's marquee, a sheet's rim. A Blob tab's image carries a 1 px
   outline on its edge at 10 % black, white in a dark theme (`surface::image_outline`).
+  A lifted surface draws its ring `elevation::RING` outside the box it reports, so a clip at
+  that box cuts its outline. A row of lifted controls that clips what does not fit it is
+  `ds::control_strip`, whose clip lies a ring outside its controls on every side: its height
+  is theirs with their outlines, from the ring they are drawn with (since 2026-12-16, when the
+  agent composer's model and access pills lost their top and bottom edges to a clipping row
+  sized to them; `a_control_strip_never_cuts_its_controls_outlines`).
 - **Ink on glass** (since 2026-10-20). What glass lays over a sheet (the rule, a well, the
   selected and hovered rows, an inactive tab) is black in a light theme and white in a dark
   one, at the same strengths (`surface::ink`): a dark theme's sheet is its own dark surface
