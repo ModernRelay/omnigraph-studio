@@ -41,6 +41,9 @@ pub(crate) fn weight(event: &AgentEvent) -> usize {
 /// it decides.
 pub(crate) struct Pipeline {
     assembler: Mutex<Assembler>,
+    /// Told when the assembler may have something new to watch: the watchdog waits on it, not
+    /// on the session's clock, while nothing is due.
+    due: std::sync::Condvar,
     events: smol::channel::Sender<AgentEvent>,
     input: smol::channel::Sender<Input>,
     clock: Arc<dyn Clock>,
@@ -64,6 +67,7 @@ impl Pipeline {
         let (events, events_rx) = smol::channel::unbounded();
         let pipeline = Arc::new(Self {
             assembler: Mutex::new(assembler),
+            due: std::sync::Condvar::new(),
             events,
             input,
             clock,
@@ -109,6 +113,7 @@ impl Pipeline {
         let events = assembler.apply(delta, now);
         self.send(events);
         self.pump(&mut assembler, now);
+        self.due.notify_all();
     }
 
     fn send(&self, events: Vec<AgentEvent>) {
@@ -170,6 +175,7 @@ impl Pipeline {
         let (request, events) = assembler.accept(text, now);
         self.send(events);
         self.pump(&mut assembler, now);
+        self.due.notify_all();
         Some(request)
     }
 
@@ -191,6 +197,7 @@ impl Pipeline {
         if let Some(action) = action {
             self.act(action);
         }
+        self.due.notify_all();
     }
 
     /// Withdraws the program's authority, for good ([`Assembler::revoke`]).
@@ -220,14 +227,39 @@ impl Pipeline {
         }
     }
 
+    /// Waits, in the system's time and at most `within`, until the assembler has something to
+    /// watch; whether it has.
+    fn await_watching(&self, within: Duration) -> bool {
+        let Ok(assembler) = self.assembler.lock() else {
+            return false;
+        };
+        if assembler.watching() {
+            return true;
+        }
+        self.due
+            .wait_timeout(assembler, within)
+            .is_ok_and(|(assembler, _)| assembler.watching())
+    }
+
     /// The watchdog: ends when the session's events are no longer read, or its input is
-    /// closed (the session has ended).
+    /// closed (the session has ended). It sleeps on the session's clock only while something
+    /// is due (a turn that may stall, a Stop's deadline): a session at rest asks nothing of
+    /// its clock, which for the demo is moved by the main thread (fourth review of #235,
+    /// finding 8).
     fn watch(pipeline: Weak<Self>, workers: &Workers) -> Result<(), StartError> {
         workers.spawn("agent-watchdog", move || {
             loop {
-                let Some(clock) = pipeline.upgrade().map(|p| p.clock.clone()) else {
+                let Some(held) = pipeline.upgrade() else {
                     return;
                 };
+                if held.is_closed() || held.input.is_closed() {
+                    return;
+                }
+                if !held.await_watching(WATCH_EVERY) {
+                    continue;
+                }
+                let clock = held.clock.clone();
+                drop(held);
                 clock.sleep(WATCH_EVERY);
                 match pipeline.upgrade() {
                     Some(pipeline) if !pipeline.is_closed() && !pipeline.input.is_closed() => {
@@ -440,5 +472,76 @@ mod weight_tests {
             assert!(weight(&event) >= big.len(), "{} bytes", weight(&event));
         }
         assert!(weight(&AgentEvent::TurnStarted { turn: TurnId(1) }) < 64);
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::{AgentEvent, Clock, DemoProvider, Provider, SessionConfig, SystemClock};
+
+    /// The system's clock, counting the pauses taken on it.
+    #[derive(Default)]
+    struct Counted(AtomicUsize);
+
+    impl Clock for Counted {
+        fn now(&self) -> Instant {
+            SystemClock.now()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            SystemClock.sleep(duration);
+        }
+    }
+
+    /// Fourth review of #235, finding 8: the watchdog slept on the session's clock every second
+    /// for as long as the session lived, and the demo's clock is moved by the main thread for
+    /// as long as anything sleeps on it. A session at rest (nothing said, or its turn over)
+    /// takes no pause on its clock; a message said is watched until its turn starts.
+    #[test]
+    fn a_session_at_rest_takes_no_pause_on_its_clock() {
+        let clock = Arc::new(Counted::default());
+        let session = DemoProvider {
+            clock: clock.clone(),
+        }
+        .replay(Duration::ZERO)
+        .start(SessionConfig {
+            cwd: std::env::temp_dir(),
+            context: Default::default(),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            clock.0.load(Ordering::SeqCst),
+            0,
+            "nothing said, nothing due"
+        );
+
+        assert!(session.say(crate::DEMO_PROMPT.to_owned()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match session.events.try_recv() {
+                Ok(AgentEvent::ApprovalRequested(_)) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    assert!(Instant::now() < deadline, "the demo asked for approval");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        // Started, the turn may stall no more: the watchdog's last pause ends, and no other
+        // is taken while the demo waits on the person.
+        std::thread::sleep(Duration::from_millis(1200));
+        let resting = clock.0.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            clock.0.load(Ordering::SeqCst),
+            resting,
+            "waiting on the person, nothing sleeps on the clock"
+        );
     }
 }
