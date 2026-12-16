@@ -879,7 +879,118 @@ impl Render for DesignGallery {
                         .description("Errors are the one place for a sentence."),
                 ),
             ))
+            .child(section("Agent work", agent_work(cx)))
     }
+}
+
+/// An agent's work as the design system draws it (spec 056): the working mark beside the
+/// spinner, a timeline's tiles and rail, the context gauge, a request card, and the floating
+/// card with the fade behind it.
+fn agent_work(cx: &App) -> impl IntoElement {
+    use studio_theme::agent::Tile;
+    use studio_ui::ds::timeline;
+    let mark = |icon: IconName, tile: Tile| {
+        timeline::tile(
+            tile,
+            ds::icon::meta(icon).color(Color::Custom(timeline::tile_ink(tile, cx))),
+            cx,
+        )
+    };
+    let heading = |tile: gpui::Div, title: &'static str| {
+        h_flex()
+            .relative()
+            .gap(px(space::MD))
+            .py(px(space::XS))
+            .child(tile)
+            .child(text::muted(title))
+    };
+    let trace = v_flex()
+        .w(px(size::FIELD_WIDE))
+        .child(
+            heading(
+                mark(IconName::AiClaude, Tile::Claude),
+                "Opus 5.5 worked for 24s",
+            )
+            .child(timeline::rail_from_heading(cx)),
+        )
+        .child(timeline::step(
+            false,
+            true,
+            heading(mark(IconName::Terminal, Tile::Command), "Ran 3 commands"),
+            cx,
+        ))
+        .child(timeline::step(
+            false,
+            false,
+            div()
+                .py(px(space::XS))
+                .child(text::muted("The schema already supports this.")),
+            cx,
+        ))
+        .child(timeline::step(
+            true,
+            true,
+            heading(
+                timeline::tile(Tile::Neutral, ds::working_mark(), cx),
+                "Editing cards.rs",
+            ),
+            cx,
+        ));
+    let marks = h_flex()
+        .gap(px(space::LG))
+        .child(
+            h_flex()
+                .gap(px(space::SM))
+                .child(ds::working_mark())
+                .child(text::muted("Working")),
+        )
+        .child(
+            h_flex()
+                .gap(px(space::SM))
+                .child(ds::spinner())
+                .child(text::muted("Waiting")),
+        )
+        .child(
+            h_flex()
+                .gap(px(space::SM))
+                .child(ds::gauge_ring(0.38, Color::Muted.color(cx)))
+                .child(text::muted("38 % of the context")),
+        )
+        .child(mark(IconName::ToolPencil, Tile::Edit))
+        .child(mark(IconName::MagnifyingGlass, Tile::Search))
+        .child(mark(IconName::ZedAgent, Tile::Delegate));
+    let request = ds::request_card(
+        IconName::Lock,
+        Color::Warning,
+        "Edit cards.rs",
+        Some(
+            h_flex()
+                .gap(px(space::XS))
+                .child(ds::button("g-deny", "Deny").variant(ds::Variant::Ghost))
+                .child(ds::button("g-allow", "Allow").variant(ds::Variant::Primary))
+                .into_any_element(),
+        ),
+        cx,
+    )
+    .w(px(size::MODAL_WIDTH));
+    let composer = div()
+        .relative()
+        .w(px(size::MODAL_WIDTH))
+        .h(px(size::PREVIEW_MAX_HEIGHT / 2.))
+        .child(ds::bottom_fade(cx))
+        .child(
+            div().absolute().left_0().right_0().bottom_0().child(
+                ds::floating_card(false, cx)
+                    .p(px(space::LG))
+                    .child(text::state("Ask, build, or describe a change…")),
+            ),
+        );
+    v_flex()
+        .gap(px(space::LG))
+        .child(marks)
+        .child(trace)
+        .child(request)
+        .child(composer)
 }
 
 /// The tints of the gallery's sample graph: Company and Person drawn apart, as one graph draws
