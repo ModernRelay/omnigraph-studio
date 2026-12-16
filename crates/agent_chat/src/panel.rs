@@ -473,7 +473,9 @@ impl AgentChatPanel {
 
     /// Keeps the session shown in the store, as it is now.
     pub(crate) fn persist(&mut self, cx: &mut Context<Self>) {
-        self.live.update(cx, |live, cx| live.persist(cx));
+        self.live.update(cx, |live, cx| {
+            live.persist(cx);
+        });
     }
 
     pub(crate) fn stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {

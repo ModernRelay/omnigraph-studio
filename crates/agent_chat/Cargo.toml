@@ -16,10 +16,14 @@ editor = { workspace = true }
 gpui = { workspace = true }
 # The composer's draft, a buffer every view of a session edits; `editor` already builds it.
 language = { workspace = true }
+log = { workspace = true }
 # Zed's markdown renderer for the agent's replies; `editor` already builds it.
 markdown = { workspace = true }
-serde = { workspace = true }
+# `rc`: a session's entries are shared with the store, and written as they are.
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
+# What Studio's write thread says back about a session's files, waited for without a thread.
+smol = { workspace = true }
 studio_actions = { workspace = true }
 # Studio's data directory and its atomic writes, for the sessions file.
 studio_settings = { workspace = true }

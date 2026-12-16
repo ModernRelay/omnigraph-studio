@@ -1,52 +1,53 @@
-//! The agent's sessions, kept for all of Studio: one list on this computer, in Studio's data
-//! directory (`agent-sessions.json`), whatever graph, branch or tab is shown. A session is a
-//! conversation as it was last seen (the person's messages, the agent's traces and replies), the
-//! model it names, and when it was made and last used. The list is ordered by last use and
-//! grouped by how recent that was, as a chat app's sidebar is.
+//! The agent's sessions, kept for all of Studio: one history on this computer, in Studio's data
+//! directory, whatever graph, branch or tab is shown. A session is a conversation as it was last
+//! seen (the person's messages, the agent's traces and replies), the model it names, and when it
+//! was made and last used. The list is ordered by last use and grouped by how recent that was,
+//! as a chat app's sidebar is.
 //!
-//! No `gpui` in the store itself; the panel holds it in an entity every window shares.
+//! Each session is a file of its own, with an index of what the list draws beside them, and a
+//! journal while a turn runs ([`crate::history`], [`crate::journal`]). No `gpui` in the store
+//! itself; the panel holds it in an entity every window shares.
 //!
-//! The file is the person's history, so the store never loses it by accident:
+//! The history is the person's, so the store never loses it by accident:
 //!
 //! - **One lifecycle** (round 2 of PR #232's review, finding 10). The store is unread, then
-//!   owned or refused. Until the file is read ([`SessionStore::loaded`], off the main thread)
-//!   nothing is written, so a save at launch cannot replace it; what is put meanwhile is kept and
-//!   merged over the file's, and the demo's seeds are only ever added where the file has no
-//!   session of their id. Quitting before the read is done reads it then, merges, and saves
-//!   ([`SessionStore::finish`]), so nothing sent or typed while Studio started is lost. A save
-//!   hands Studio's write thread the sessions as they stand, shared, not copied; the thread
-//!   writes the file, whole and in one step, from the newest save only (saves made meanwhile
-//!   are one write), and a write that fails is said in the Sessions list.
-//! - **Never replaced unread.** A file that is not this version's JSON is set aside beside it
-//!   (`agent-sessions.damaged-<ms>.json`) before a new one is started; one a later Studio wrote,
-//!   or one that cannot be read, is left as it is and not written over. Either way the Sessions
-//!   list says so ([`SessionStore::problem`]).
+//!   owned or refused. Until the history is read ([`SessionStore::loaded`], off the main
+//!   thread) nothing is written, so a save at launch cannot replace a session; what is put
+//!   meanwhile is kept and merged over the history's, and the demo's seeds are only ever added
+//!   where the history has no session of their id. Quitting before the read is done reads it
+//!   then, merges, and saves ([`SessionStore::finish`]), so nothing sent or typed while Studio
+//!   started is lost.
+//! - **One session, one file.** A change writes its session's file alone, whole and in one
+//!   step, on Studio's write thread, from the newest save of it only (saves made meanwhile are
+//!   one write). The list is drawn from the index; a session is read in full when it is opened
+//!   ([`SessionStore::open`]), so starting Studio reads no session it does not need.
+//! - **Never replaced unread.** A session whose file is not this version's JSON is set aside
+//!   beside it before anything else is kept under its id; one a later Studio wrote, or one that
+//!   cannot be read, is left as it is and never written over. One damaged session fails alone:
+//!   the others load, and the Sessions list says what happened ([`SessionStore::problem`]).
 //! - **Bounded, visibly, by one budget** ([`agent_provider::BUDGET`], round 2 of PR #232's
 //!   review, finding 9). An entry keeps at most `entry_bytes` (a reply, a note, a thought, its
 //!   start; a tool's output, its end), and a line says how much went; a call keeps its last
 //!   [`CALL_LINES`] lines. A session keeps at most `session_bytes`: its earliest entries go
-//!   first, whole, and a notice in their place says how many; when one trace is left and still
-//!   too large, its earliest steps and then its earliest calls go, and a note at its start says
-//!   how many. Names and labels (a title, a model, a tool's headline and summary) keep at most
-//!   `meta_bytes`. So every session fits its budget, whatever it holds, and one session can
-//!   never push the others out. The history keeps at most `sessions` sessions and
-//!   `file_bytes`, measured on the bytes written: the least recently used go first and the
-//!   list says how many went; a session that is open ([`SessionStore::pin`]) is never let go.
-//!   Open sessions can together pass `file_bytes`; then nothing is written, the last file
-//!   stays as it was, and the list says so (third review of PR #232, finding 8): Studio never
-//!   writes a file it would refuse to read. A file larger than `file_read_bytes` is not read
-//!   into memory at all, and is left as it is.
+//!   first, whole, counted ([`SavedSession::earlier`]) and said in their place when it is shown;
+//!   when one trace is left and still too large, its earliest steps and then its earliest items
+//!   go, counted and said the same way. Names and labels keep at most `meta_bytes`. So every
+//!   session's file fits its budget, whatever it holds, and Studio never writes a file it
+//!   would refuse to read. The history keeps at most `sessions` sessions and `history_bytes`
+//!   together: the least recently used go first, their files removed, and the list says how
+//!   many went; a session that is open ([`SessionStore::pin`]) is never let go.
 //! - **The store owns every change.** A change to a session takes a revision when it is made
-//!   ([`SessionStore::submit`]); its bytes are prepared off the main thread and only the
+//!   ([`SessionStore::submit`]); it is bounded and measured off the main thread and only the
 //!   newest revision is taken in ([`SessionStore::apply`]). A deletion is a revision too, and
-//!   final: nothing prepared before it brings the session back. Quitting takes in every change
-//!   still being prepared.
-//! - **Private.** The file is created `0600` on Unix, and on Windows with an access list of
-//!   one entry, the person's own account, that takes nothing from its folder's
-//!   ([`studio_settings::Access::Private`], third review of PR #232, finding 14).
-//! - **Kept until removed.** A session stays until the history's bounds let it go or the person
-//!   deletes it from the Sessions list; what it keeps is what was shown (messages, replies,
-//!   thoughts, tools' commands and output, notices), so it holds what the agent read.
+//!   final: nothing prepared before it brings the session back, and its files are removed after
+//!   every write of it asked for before. Quitting takes in every change still being prepared.
+//! - **Written ahead.** A message the person sends is in its session's file before any agent
+//!   is given it ([`SessionStore::landing`]); a running turn's progress is appended to the
+//!   session's journal in bounded steps ([`SessionStore::append`]). A session read after Studio
+//!   stopped mid-turn without quitting says so ([`crate::journal::CRASH_NOTICE`]).
+//! - **Private.** Every file is created owner-only on Unix, and on Windows with an access list
+//!   of one entry, the person's own account ([`studio_settings::Access::Private`], third review
+//!   of PR #232, finding 14), in a folder only the person may open on Unix.
 //! - **Drafts and the last reply kept.** A session keeps its composer's unsent text, and every
 //!   session is kept as it stands when Studio quits.
 
@@ -54,7 +55,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::Read as _;
 use std::sync::Arc;
 
 use agent_provider::{BUDGET, ContextUsage, Label, Presentation, ToolKind};
@@ -64,17 +64,15 @@ use crate::conversation::{
     Call, Conversation, Entry, EntryKind, Item, Phase, Reply, Step, Thinking, ToolCall, ToolStatus,
     Trace, Turn,
 };
+use crate::history::{self, Appended, Landing, ReadOne, Writes};
+use crate::journal::{Head, Record};
 use crate::motion::Folding;
 
-/// The file's name in Studio's data directory.
-pub const FILE: &str = "agent-sessions.json";
-/// The file's version. A file of another version is never written over.
-pub const VERSION: u32 = 1;
 /// The most sessions kept; the least recently used go first.
 pub const KEEP: usize = BUDGET.sessions;
-/// The most the file holds, in the bytes written; the least recently used sessions go first.
-pub const FILE_BYTES: usize = BUDGET.file_bytes;
-/// The most one session keeps, in the bytes it takes in the file; its earliest entries go first.
+/// The most the sessions' files take together; the least recently used go first.
+pub const HISTORY_BYTES: usize = BUDGET.history_bytes;
+/// The most one session keeps, in the bytes its file takes; its earliest entries go first.
 pub const SESSION_BYTES: usize = BUDGET.session_bytes;
 /// The most lines of output one call keeps at rest; its earliest lines go first.
 pub const CALL_LINES: usize = 200;
@@ -90,11 +88,56 @@ pub struct SavedSession {
     pub model_name: Option<String>,
     #[serde(default)]
     pub usage: Option<(u64, u64)>,
+    /// How many of its earliest entries were let go to keep it within its budget: its entries
+    /// are the conversation's from this one on, and a record of its journal names an entry by
+    /// its place counted from the first ever.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub earlier: u64,
+    /// Shared, so a session as it runs hands the store its entries without copying them.
     #[serde(default)]
-    pub entries: Vec<SavedEntry>,
+    pub entries: Vec<Arc<SavedEntry>>,
     /// What the composer held, unsent.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
+    /// Its agent was working when it was kept: read again with nothing after, the turn was cut
+    /// off by Studio stopping without quitting, and says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub working: bool,
+    /// The state of its journal it holds ([`crate::journal`]): the records after it are applied
+    /// over it when it is read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub journal: u64,
+}
+
+impl SavedSession {
+    /// A session with nothing in it.
+    pub fn empty(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: String::new(),
+            created_ms: 0,
+            updated_ms: 0,
+            model_name: None,
+            usage: None,
+            earlier: 0,
+            entries: Vec::new(),
+            draft: String::new(),
+            working: false,
+            journal: 0,
+        }
+    }
+
+    /// Its head, as a journal's record carries it.
+    pub fn head(&self) -> Head {
+        Head {
+            title: self.title.clone(),
+            created_ms: self.created_ms,
+            updated_ms: self.updated_ms,
+            model_name: self.model_name.clone(),
+            usage: self.usage,
+            working: self.working,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +153,9 @@ pub enum SavedEntry {
         seconds: u64,
         model: Option<String>,
         steps: Vec<SavedStep>,
+        /// How many of its earliest steps were let go to keep the session within its budget.
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        earlier: usize,
     },
     Notice {
         text: String,
@@ -120,8 +166,16 @@ pub enum SavedEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedStep {
-    Note { text: String },
-    Phase { items: Vec<SavedItem>, hidden: bool },
+    Note {
+        text: String,
+    },
+    Phase {
+        items: Vec<SavedItem>,
+        hidden: bool,
+        /// How many of its earliest items were let go to keep the session within its budget.
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        earlier: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,141 +201,54 @@ pub struct SavedCall {
     pub icon: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct File {
-    version: u32,
-    sessions: Vec<SavedSession>,
-    /// How many sessions were let go to keep within [`KEEP`] and [`FILE_BYTES`].
-    #[serde(default, skip_serializing_if = "is_zero")]
-    dropped: u64,
-}
-
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// Whether the store may write its file.
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+/// A session as the list draws it, without its conversation: what the index holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRow {
+    pub id: String,
+    pub title: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    /// The bytes its file takes, for the history's bounds.
+    pub bytes: usize,
+}
+
+impl SessionRow {
+    /// `session`'s row, its bytes measured as its file takes them.
+    pub fn of(session: &SavedSession) -> Self {
+        Self {
+            id: session.id.clone(),
+            title: session.title.clone(),
+            created_ms: session.created_ms,
+            updated_ms: session.updated_ms,
+            bytes: size(session),
+        }
+    }
+}
+
+/// Whether the store may write the history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kept {
     /// Not read yet: nothing is written until it is.
     Unread,
-    /// Read, or there was none: a save replaces it.
+    /// Read, or there was none: saves replace sessions' files.
     Owned,
-    /// Left as it is and never written over: it could not be read, or a later Studio wrote it.
+    /// Left as it is and never written over: its folder could not be read.
     Refused,
 }
 
-/// A file as read, off the main thread.
-#[derive(Debug)]
-pub struct Loaded {
-    /// Bounded and measured where the file was read, off the main thread (third review of PR
-    /// #232, finding 15): the main thread only takes them in.
-    sessions: Vec<Held>,
-    dropped: u64,
-    kept: Kept,
-    problem: Option<String>,
-}
+pub use history::Loaded;
 
-/// Reads the file at `path`. A file that is not this version's JSON is set aside beside it, so
-/// a new one can be started without losing it; one a later Studio wrote, or one that cannot be
-/// read, is left alone and the store refuses to write over it.
-pub fn read(path: &Path) -> Loaded {
-    let empty = |kept, problem: Option<String>| Loaded {
-        sessions: Vec::new(),
-        dropped: 0,
-        kept,
-        problem,
-    };
-    let bytes = match read_within(path, BUDGET.file_read_bytes) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return empty(
-                Kept::Refused,
-                Some(format!(
-                    "Your sessions file is larger than the {} MB Studio reads. It is left as it \
-                     is, and new sessions are not saved until it is moved away.",
-                    BUDGET.file_read_bytes >> 20
-                )),
-            );
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return empty(Kept::Owned, None);
-        }
-        Err(error) => {
-            return empty(
-                Kept::Refused,
-                Some(format!(
-                    "Studio could not read your sessions ({error}). They are left as they are, \
-                     and new ones are not saved until Studio is restarted and can read them."
-                )),
-            );
-        }
-    };
-    let version = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|value| value.get("version")?.as_u64());
-    if let Some(version) = version.filter(|version| *version != u64::from(VERSION)) {
-        return empty(
-            Kept::Refused,
-            Some(format!(
-                "Your sessions were saved by another release of Studio (format {version}). This \
-                 one leaves them as they are and saves no new ones."
-            )),
-        );
-    }
-    match serde_json::from_slice::<File>(&bytes) {
-        Ok(file) => Loaded {
-            sessions: file
-                .sessions
-                .into_iter()
-                .map(|mut session| {
-                    bound(&mut session);
-                    Held::new(session)
-                })
-                .collect(),
-            dropped: file.dropped,
-            kept: Kept::Owned,
-            problem: None,
-        },
-        Err(_) => {
-            let aside = path.with_file_name(format!(
-                "{}.damaged-{}.json",
-                path.file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or("agent-sessions"),
-                now_ms()
-            ));
-            match std::fs::rename(path, &aside) {
-                Ok(()) => empty(
-                    Kept::Owned,
-                    Some(format!(
-                        "Studio could not read your sessions, so it set the file aside as {} and \
-                         started a new list.",
-                        aside.display()
-                    )),
-                ),
-                Err(error) => empty(
-                    Kept::Refused,
-                    Some(format!(
-                        "Studio could not read your sessions, nor set the file aside ({error}). \
-                         It is left as it is, and new sessions are not saved."
-                    )),
-                ),
-            }
-        }
-    }
-}
-
-/// The file at `path` read whole, or `None` when it holds more than `most` bytes: its size is
-/// looked at before anything is read, and the read stops past `most` all the same.
-fn read_within(path: &Path, most: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() > most as u64 {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    file.take(most as u64 + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() <= most).then_some(bytes))
+/// Reads the history in folder `dir` ([`history::read`]).
+pub fn read(dir: &Path) -> Loaded {
+    history::read(dir)
 }
 
 /// How recently a session was used, as the list groups it.
@@ -304,28 +271,17 @@ impl Recency {
     }
 }
 
-/// A session as the store holds it: shared, so a save hands the writer the sessions without
-/// copying them, with the bytes it takes in the file, measured once when it is put.
+/// A session the store holds in full, and the revision it was taken at (0 for one read).
 #[derive(Debug, Clone)]
 struct Held {
     session: Arc<SavedSession>,
-    bytes: usize,
-}
-
-impl Held {
-    fn new(session: SavedSession) -> Self {
-        let bytes = size(&session);
-        Self {
-            session: Arc::new(session),
-            bytes,
-        }
-    }
+    revision: Revision,
 }
 
 /// One change of a session the store has taken, newest last: the store's own count, so the
 /// order of changes holds across every view and every entity of a session, whichever of them
 /// made the change (third review of PR #232, finding 9).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Revision(u64);
 
 /// A change the store has taken and not yet applied: a session to keep, still being made ready
@@ -339,10 +295,14 @@ enum Change {
 }
 
 /// Every session Studio keeps, newest first.
-#[derive(Debug)]
 pub struct SessionStore {
-    path: Option<PathBuf>,
-    sessions: Vec<Held>,
+    /// The history's folder; `None` for a store that is never written.
+    dir: Option<PathBuf>,
+    /// Every session kept, newest first: what the list draws.
+    rows: Vec<SessionRow>,
+    /// The sessions held in full: read or put while Studio runs. The others are read when they
+    /// are opened.
+    held: HashMap<String, Held>,
     /// The store's count of changes taken, for the next [`Revision`].
     revisions: u64,
     /// Each session's newest change, and what it is when it is not applied yet. A change is
@@ -351,43 +311,49 @@ pub struct SessionStore {
     newest: HashMap<String, (Revision, Option<Change>)>,
     /// Sessions deleted: no older change can bring one back.
     deleted: BTreeSet<String>,
+    /// Sessions whose files this Studio leaves as they are: never written.
+    refused: BTreeSet<String>,
     /// Sessions open in Studio (a view shows them, or their agent works): never let go to keep
     /// the history within its bounds, so the way back to one is never lost.
     pinned: BTreeSet<String>,
     kept: Kept,
-    /// What the Sessions list tells the person about the file.
-    problem: Option<String>,
+    /// What the Sessions list tells the person about the history.
+    problems: Vec<String>,
     /// How many sessions were let go, ever, to stay within the bounds.
     dropped: u64,
-    /// The demo's sessions, waiting for the file to be read: each is added only if the file has
-    /// no session of its id.
+    /// The demo's sessions, waiting for the history to be read: each is added only if the
+    /// history has no session of its id.
     seeds: Vec<SavedSession>,
-    /// The saves handed to the write thread, and what the last write said.
+    /// What this store asked of the write thread, and what it said back.
     writes: Arc<Writes>,
     /// How many sessions were put, for the test that holds keeps coalesced.
     #[cfg(test)]
     pub(crate) puts: usize,
 }
 
-/// The saves of one store on Studio's write thread: the newest asked for, which alone is
-/// written, and why the last write failed, if it did.
-#[derive(Debug, Default)]
-struct Writes {
-    newest: std::sync::atomic::AtomicU64,
-    failed: std::sync::Mutex<Option<String>>,
+impl std::fmt::Debug for SessionStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionStore")
+            .field("dir", &self.dir)
+            .field("rows", &self.rows.len())
+            .field("kept", &self.kept)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SessionStore {
     fn default() -> Self {
         Self {
-            path: None,
-            sessions: Vec::new(),
+            dir: None,
+            rows: Vec::new(),
+            held: HashMap::new(),
             revisions: 0,
             newest: HashMap::new(),
             deleted: BTreeSet::new(),
+            refused: BTreeSet::new(),
             pinned: BTreeSet::new(),
             kept: Kept::Owned,
-            problem: None,
+            problems: Vec::new(),
             dropped: 0,
             seeds: Vec::new(),
             writes: Arc::default(),
@@ -405,74 +371,105 @@ pub fn now_ms() -> u64 {
 }
 
 impl SessionStore {
-    /// The sessions saved at `path`, read now ([`read`]): for tests, and tools.
-    pub fn load(path: PathBuf) -> Self {
-        let loaded = read(&path);
-        let mut store = Self::unread(path);
+    /// The history in folder `dir`, read now ([`read`]): for tests, and tools.
+    pub fn load(dir: PathBuf) -> Self {
+        let loaded = read(&dir);
+        let mut store = Self::unread(dir);
         store.loaded(loaded);
         store
     }
 
-    /// A store of the file at `path`, not read yet: it writes nothing until [`Self::loaded`].
-    pub fn unread(path: PathBuf) -> Self {
+    /// A store of the history in folder `dir`, not read yet: it writes nothing until
+    /// [`Self::loaded`].
+    pub fn unread(dir: PathBuf) -> Self {
         Self {
-            path: Some(path),
+            dir: Some(dir),
             kept: Kept::Unread,
             ..Self::default()
         }
     }
 
-    /// Takes in the file as read. A session put meanwhile is kept over the file's of its id,
-    /// and then saved.
+    /// A store that is never written (tests that do not look at the disk).
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    /// Takes in the history as read. A session put meanwhile is kept over the history's of its
+    /// id, and then saved; a session read differently from its files (a journal folded in, a
+    /// turn a crash cut off) is written back; one deleted meanwhile is removed.
     pub fn loaded(&mut self, loaded: Loaded) {
-        let meanwhile = std::mem::take(&mut self.sessions);
-        self.sessions = loaded.sessions;
+        let meanwhile: Vec<Held> = std::mem::take(&mut self.held).into_values().collect();
+        self.rows = loaded.rows;
+        self.held = loaded
+            .sessions
+            .into_iter()
+            .map(|session| {
+                (
+                    session.id.clone(),
+                    Held {
+                        session: Arc::new(session),
+                        revision: Revision::default(),
+                    },
+                )
+            })
+            .collect();
         self.dropped = loaded.dropped;
         self.kept = loaded.kept;
-        self.problem = loaded.problem;
-        let mut changed = !meanwhile.is_empty();
+        self.problems.extend(loaded.problems);
+        self.refused = loaded.refused;
+        self.writes.adopt(loaded.index, loaded.dropped);
+        if self.kept != Kept::Owned {
+            return;
+        }
+        for id in loaded.repaired {
+            self.save(&id);
+        }
+        for id in self.deleted.clone() {
+            self.forget(&id);
+        }
         for held in meanwhile {
+            if self.refused.contains(&held.session.id) {
+                continue;
+            }
+            let id = held.session.id.clone();
             self.put_held(held);
+            self.save(&id);
         }
         for seed in std::mem::take(&mut self.seeds) {
-            if self.get(&seed.id).is_none() {
+            if !self.has(&seed.id) {
                 self.put(seed);
-                changed = true;
             }
         }
         self.order();
-        if changed {
-            self.save();
+        if loaded.index_stale
+            && let Some(dir) = &self.dir
+        {
+            self.writes.want_index(dir);
         }
     }
 
     /// Adds the demo's sessions where the history has none of their id; never over one it has.
-    /// Before the file is read they wait for it.
+    /// Before the history is read they wait for it.
     pub fn seed(&mut self, seeds: Vec<SavedSession>) {
         if self.kept == Kept::Unread {
             self.seeds.extend(seeds);
             return;
         }
-        let mut added = false;
         for seed in seeds {
-            if self.get(&seed.id).is_none() {
+            if !self.has(&seed.id) {
                 self.put(seed);
-                added = true;
             }
-        }
-        if added {
-            self.save();
         }
     }
 
-    /// At quit: reads the file now if it has not been read (merging what was put meanwhile),
-    /// takes in every change still being made ready, here and now, then saves. The caller waits
-    /// for the write thread after.
+    /// At quit: reads the history now if it has not been read (merging what was put
+    /// meanwhile), and takes in every change still being made ready, here and now; each is
+    /// saved. The caller waits for the write thread after.
     pub fn finish(&mut self) {
         if self.kept == Kept::Unread
-            && let Some(path) = self.path.clone()
+            && let Some(dir) = self.dir.clone()
         {
-            self.loaded(read(&path));
+            self.loaded(read(&dir));
         }
         let pending: Vec<(String, Revision, Change)> = self
             .newest
@@ -491,24 +488,23 @@ impl SessionStore {
                 }
             }
         }
-        self.save();
     }
 
-    /// Whether the store writes its file.
+    /// Whether the store writes the history.
     pub fn kept(&self) -> &Kept {
         &self.kept
     }
 
-    /// What the person should know of the file: that it was set aside, is left unwritten, or
+    /// What the person should know of the history: sessions set aside, left unwritten, or that
     /// could not be written.
     pub fn problem(&self) -> Option<String> {
-        let failed = self
-            .writes
-            .failed
-            .lock()
-            .ok()
-            .and_then(|failed| failed.clone());
-        self.problem.clone().or(failed)
+        let mut said: Vec<String> = self.problems.clone();
+        said.extend(self.writes.failed());
+        match said.len() {
+            0 => None,
+            1 | 2 => Some(said.join("\n")),
+            n => Some(format!("{}\n{}\n… and {} more.", said[0], said[1], n - 2)),
+        }
     }
 
     /// How many sessions were let go to stay within the bounds.
@@ -516,41 +512,109 @@ impl SessionStore {
         self.dropped
     }
 
-    /// A store that is never written (tests that do not look at the file).
-    pub fn in_memory() -> Self {
-        Self::default()
+    /// The history's folder.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    /// Every session kept, newest first, as the list draws it.
+    pub fn sessions(&self) -> &[SessionRow] {
+        &self.rows
     }
 
-    pub fn sessions(&self) -> Vec<&SavedSession> {
-        self.sessions.iter().map(|held| &*held.session).collect()
+    /// Session `id`'s row.
+    pub fn row(&self, id: &str) -> Option<&SessionRow> {
+        self.rows.iter().find(|row| row.id == id)
     }
 
-    /// Session `id` as the store has it now: its newest change taken, still being made ready,
-    /// before the one kept, so reopening a session sees what was last written in it.
+    /// Whether the history has session `id`: kept, or a change of it taken.
+    pub fn has(&self, id: &str) -> bool {
+        match self.newest.get(id) {
+            Some((_, Some(Change::Keep(_)))) => true,
+            Some((_, Some(Change::Gone))) => false,
+            _ => self.row(id).is_some() || self.held.contains_key(id),
+        }
+    }
+
+    /// Session `id` in full, as the store has it now: its newest change taken, still being made
+    /// ready, before the one kept, so reopening a session sees what was last written in it.
+    /// `None` for a session not held in full: [`Self::open`] reads it.
     pub fn get(&self, id: &str) -> Option<&SavedSession> {
         match self.newest.get(id) {
             Some((_, Some(Change::Keep(session)))) => return Some(session),
             Some((_, Some(Change::Gone))) => return None,
             _ => {}
         }
-        self.sessions
-            .iter()
-            .find(|held| held.session.id == id)
-            .map(|held| &*held.session)
+        self.held.get(id).map(|held| &*held.session)
+    }
+
+    /// Reads session `id` in full, on the write thread, after every write of it asked for
+    /// before: one the list draws from the index and that was not read yet. What was read is
+    /// taken in with [`Self::opened`].
+    pub fn open(&self, id: &str) -> Landing<ReadOne> {
+        if let Some(session) = self.get(id) {
+            return Landing::Now(ReadOne::Session {
+                session: session.clone(),
+                repaired: false,
+            });
+        }
+        match &self.dir {
+            Some(dir) if history::is_id(id) => self.writes.read(dir, id),
+            _ => Landing::Now(ReadOne::Missing),
+        }
+    }
+
+    /// Takes in session `id` as [`Self::open`] read it: held from now on, and written back if
+    /// it was read differently from its files. A damaged one leaves the list, said.
+    pub fn opened(&mut self, id: &str, read: ReadOne) -> Result<SavedSession, String> {
+        if let Some(session) = self.get(id) {
+            // Taken meanwhile (put again, or read by another view first): the store's wins.
+            return Ok(session.clone());
+        }
+        match read {
+            ReadOne::Session { session, repaired } => {
+                if !self.has(id) {
+                    return Err("This session was removed.".to_owned());
+                }
+                let shared = Arc::new(session);
+                self.put_held(Held {
+                    session: shared.clone(),
+                    revision: Revision::default(),
+                });
+                if repaired {
+                    self.save(id);
+                }
+                Ok(Arc::unwrap_or_clone(shared))
+            }
+            ReadOne::Missing => {
+                self.rows.retain(|row| row.id != id);
+                Err("Studio could not find this session's file.".to_owned())
+            }
+            ReadOne::Damaged(problem) => {
+                self.rows.retain(|row| row.id != id);
+                self.problems.push(problem.clone());
+                Err(problem)
+            }
+            ReadOne::Refused(problem) => {
+                self.refused.insert(id.to_owned());
+                self.problems.push(problem.clone());
+                Err(problem)
+            }
+        }
     }
 
     /// Takes a change of session `session.id`, at once: it is the session's newest, and what
     /// [`Self::get`] gives, from now. It is kept when [`Self::apply`] is given it made ready
     /// ([`prepare`], off the main thread), unless a newer change was taken meanwhile. `None` for
-    /// a session deleted: nothing brings one back. The store shares the session it is handed,
-    /// so taking a change copies nothing on the caller's thread.
+    /// a session deleted, or one this Studio leaves as it is: nothing brings one back. The
+    /// store shares the session it is handed, so taking a change copies nothing on the
+    /// caller's thread.
     pub fn submit(&mut self, session: impl Into<Arc<SavedSession>>) -> Option<Revision> {
         let session = session.into();
-        if self.deleted.contains(&session.id) {
+        if self.deleted.contains(&session.id)
+            || self.refused.contains(&session.id)
+            || !history::is_id(&session.id)
+        {
             return None;
         }
         let revision = self.next_revision();
@@ -574,9 +638,50 @@ impl SessionStore {
         {
             self.puts += 1;
         }
-        self.put_held(prepared.0);
-        self.save();
+        let Prepared(session, bytes) = prepared;
+        self.put_held(Held {
+            session: Arc::new(session),
+            revision,
+        });
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.bytes = bytes;
+        }
+        self.order();
+        self.save(id);
         true
+    }
+
+    /// Waits for session `id`'s save of change `revision`, or a later one, to land on disk: at
+    /// once for a store that is never written. A session that cannot be saved says why.
+    pub fn landing(&self, id: &str, revision: Revision) -> Landing<Result<(), String>> {
+        if self.dir.is_none() {
+            return Landing::Now(Ok(()));
+        }
+        if self.kept == Kept::Refused || self.refused.contains(id) {
+            return Landing::Now(Err(self.problem().unwrap_or_else(|| {
+                "Studio is not saving sessions while it cannot read them.".to_owned()
+            })));
+        }
+        if self.deleted.contains(id) {
+            return Landing::Now(Err("The session was removed.".to_owned()));
+        }
+        self.writes.wait(id, revision.0)
+    }
+
+    /// Appends `record` to session `id`'s journal, on the write thread. A store that is never
+    /// written keeps it at once; one that does not write yet, or a step too large, asks for the
+    /// session to be written whole instead.
+    pub fn append(&self, id: &str, record: Record) -> Landing<Result<Appended, String>> {
+        let Some(dir) = &self.dir else {
+            return Landing::Now(Ok(Appended::Kept));
+        };
+        if self.deleted.contains(id) || self.refused.contains(id) || !history::is_id(id) {
+            return Landing::Now(Ok(Appended::Kept));
+        }
+        if self.kept != Kept::Owned {
+            return Landing::Now(Ok(Appended::Full));
+        }
+        self.writes.append(dir, id, record)
     }
 
     /// Session `id` holds nothing any more (its conversation is empty and its draft was
@@ -586,11 +691,7 @@ impl SessionStore {
         let revision = self.next_revision();
         self.newest
             .insert(id.to_owned(), (revision, Some(Change::Gone)));
-        let before = self.sessions.len();
-        self.sessions.retain(|held| held.session.id != id);
-        if self.sessions.len() != before {
-            self.save();
-        }
+        self.forget(id);
     }
 
     fn next_revision(&mut self) -> Revision {
@@ -608,10 +709,10 @@ impl SessionStore {
         self.pinned.remove(id);
     }
 
-    /// Deletes session `id` from the history and saves; false, and nothing changes, for a
-    /// session open in Studio or one the history does not hold.
+    /// Deletes session `id` from the history and its files from the disk; false, and nothing
+    /// changes, for a session open in Studio or one the history does not hold.
     pub fn remove(&mut self, id: &str) -> bool {
-        if self.pinned.contains(id) || self.get(id).is_none() {
+        if self.pinned.contains(id) || !self.has(id) {
             return false;
         }
         // A deletion is a change like any other, and the last: no change of it still being
@@ -620,9 +721,21 @@ impl SessionStore {
         self.newest
             .insert(id.to_owned(), (revision, Some(Change::Gone)));
         self.deleted.insert(id.to_owned());
-        self.sessions.retain(|held| held.session.id != id);
-        self.save();
+        self.forget(id);
         true
+    }
+
+    /// Session `id` leaves the list, the store and, once read, the disk.
+    fn forget(&mut self, id: &str) {
+        self.rows.retain(|row| row.id != id);
+        self.held.remove(id);
+        if self.kept == Kept::Owned
+            && let Some(dir) = &self.dir
+            && history::is_id(id)
+            && !self.refused.contains(id)
+        {
+            self.writes.delete(dir, id);
+        }
     }
 
     /// Whether session `id` is open in Studio, and so may not be deleted.
@@ -640,197 +753,133 @@ impl SessionStore {
     }
 
     fn put_held(&mut self, held: Held) {
-        match self
-            .sessions
-            .iter_mut()
-            .find(|kept| kept.session.id == held.session.id)
-        {
-            Some(kept) => *kept = held,
-            None => self.sessions.push(held),
+        let row = SessionRow {
+            bytes: self
+                .row(&held.session.id)
+                .map_or_else(|| size(&held.session), |row| row.bytes),
+            ..SessionRow {
+                id: held.session.id.clone(),
+                title: held.session.title.clone(),
+                created_ms: held.session.created_ms,
+                updated_ms: held.session.updated_ms,
+                bytes: 0,
+            }
+        };
+        match self.rows.iter_mut().find(|kept| kept.id == row.id) {
+            Some(kept) => *kept = row,
+            None => self.rows.push(row),
         }
+        self.held.insert(held.session.id.clone(), held);
         self.order();
     }
 
-    /// Newest first, within [`KEEP`] sessions and [`FILE_BYTES`] of the file as written: the
-    /// least recently used go, and are counted; a pinned session never goes. Every session is
-    /// within the session's budget, so the newest always fits, and one session cannot push the
-    /// others out.
+    /// Writes session `id` as the store holds it, on the write thread; nothing while the
+    /// history is unread or refused, or for a session this Studio leaves as it is.
+    fn save(&self, id: &str) {
+        if self.kept != Kept::Owned || self.refused.contains(id) {
+            return;
+        }
+        let (Some(dir), Some(held)) = (&self.dir, self.held.get(id)) else {
+            return;
+        };
+        self.writes.save(dir, held.session.clone(), held.revision.0);
+    }
+
+    /// Newest first, within [`KEEP`] sessions and [`HISTORY_BYTES`] of files: the least
+    /// recently used go, their files removed, and are counted; a pinned session never goes.
+    /// Every session is within the session's budget, so one session cannot push the others
+    /// out. Nothing goes before the history is read.
     fn order(&mut self) {
-        self.sessions.sort_by(|a, b| {
-            b.session
-                .updated_ms
-                .cmp(&a.session.updated_ms)
-                .then(a.session.id.cmp(&b.session.id))
-        });
-        let pinned = |held: &Held| self.pinned.contains(&held.session.id);
-        // What the pinned sessions take is set aside first.
-        let mut bytes = FILE_OVERHEAD
-            + self
-                .sessions
-                .iter()
-                .filter(|held| pinned(held))
-                .map(|held| held.bytes + 1)
-                .sum::<usize>();
-        let mut count = self.sessions.iter().filter(|held| pinned(held)).count();
-        let keep: Vec<bool> = self
-            .sessions
-            .iter()
-            .map(|held| {
-                if pinned(held) {
-                    return true;
-                }
-                let fits = count < KEEP && bytes + held.bytes < FILE_BYTES;
-                if fits {
-                    count += 1;
-                    bytes += held.bytes + 1;
-                }
-                fits
-            })
-            .collect();
-        let before = self.sessions.len();
-        let mut keep = keep.into_iter();
-        self.sessions.retain(|_| keep.next().unwrap_or(true));
-        self.dropped += (before - self.sessions.len()) as u64;
-    }
-
-    /// The file's contents: the bytes written, whose length the bounds measure.
-    pub fn to_json(&self) -> Vec<u8> {
-        file_bytes(
-            self.dropped,
-            self.sessions.iter().map(|held| &*held.session),
-        )
-    }
-
-    /// Writes the store on Studio's write thread, whole and in one step; nothing while the file
-    /// is unread or refused. The sessions are handed over shared, and turned into the file's
-    /// bytes there, off the main thread; of the saves waiting, only the newest is written.
-    pub fn save(&self) {
-        use std::sync::atomic::Ordering;
+        self.rows
+            .sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
         if self.kept != Kept::Owned {
             return;
         }
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        let save = self.writes.newest.fetch_add(1, Ordering::SeqCst) + 1;
-        let writes = self.writes.clone();
-        let dropped = self.dropped;
-        let sessions: Vec<Arc<SavedSession>> = self
-            .sessions
+        let pinned = |row: &SessionRow| self.pinned.contains(&row.id);
+        // What the pinned sessions take is set aside first.
+        let mut bytes: usize = self
+            .rows
             .iter()
-            .map(|held| held.session.clone())
-            .collect();
-        studio_settings::run_in_turn(move || {
-            if writes.newest.load(Ordering::SeqCst) != save {
-                return;
+            .filter(|row| pinned(row))
+            .map(|row| row.bytes)
+            .sum();
+        let mut count = self.rows.iter().filter(|row| pinned(row)).count();
+        let mut gone = Vec::new();
+        for row in &self.rows {
+            if pinned(row) {
+                continue;
             }
-            let bytes = file_bytes(dropped, sessions.iter().map(|session| &**session));
-            // The bytes as written are checked against the file's budget, which the reader
-            // reads at least: a file Studio would refuse to read is never written. The last
-            // file written stays as it was, and the person is told (third review, finding 8).
-            let failure = if bytes.len() > FILE_BYTES {
-                Some(format!(
-                    "Studio did not save your sessions: the sessions open now take {} MB, more \
-                     than the {} MB the history file holds. The last saved history is kept as it \
-                     was; close some sessions and it is saved again with your next change.",
-                    bytes.len().div_ceil(1 << 20),
-                    FILE_BYTES >> 20
-                ))
+            if count < KEEP && bytes + row.bytes <= HISTORY_BYTES {
+                count += 1;
+                bytes += row.bytes;
             } else {
-                studio_settings::write_atomic(&path, &bytes, studio_settings::Access::Private)
-                    .err()
-                    .map(|error| {
-                        format!(
-                            "Studio could not save your sessions ({error}). What you see is kept \
-                             while Studio runs, and saved again with your next change."
-                        )
-                    })
-            };
-            if let Ok(mut failed) = writes.failed.lock() {
-                *failed = failure;
+                gone.push(row.id.clone());
             }
-        });
+        }
+        if gone.is_empty() {
+            return;
+        }
+        self.dropped += gone.len() as u64;
+        for id in &gone {
+            self.forget(id);
+        }
+        if let Some(dir) = &self.dir {
+            self.writes.set_dropped(dir, self.dropped);
+        }
     }
 
     /// The sessions grouped by recency at `now`, newest first in each group.
-    pub fn groups(&self, now: u64) -> Vec<(Recency, Vec<&SavedSession>)> {
-        let mut groups: Vec<(Recency, Vec<&SavedSession>)> = Vec::new();
-        for held in &self.sessions {
-            let session = &*held.session;
-            let recency = recency(session.updated_ms, now);
+    pub fn groups(&self, now: u64) -> Vec<(Recency, Vec<&SessionRow>)> {
+        let mut groups: Vec<(Recency, Vec<&SessionRow>)> = Vec::new();
+        for row in &self.rows {
+            let recency = recency(row.updated_ms, now);
             match groups.last_mut() {
-                Some((held, list)) if *held == recency => list.push(session),
-                _ => groups.push((recency, vec![session])),
+                Some((held, list)) if *held == recency => list.push(row),
+                _ => groups.push((recency, vec![row])),
             }
         }
         groups
     }
 }
 
-/// A session made ready to keep: within its budget, its bytes as written measured. Both serialize
-/// the session, so a live session prepares it on the background executor and only puts it on
-/// the main thread (second review of PR #232, finding 16).
-pub struct Prepared(Held);
+/// A session made ready to keep: within its budget, and the bytes its file takes. Both
+/// serialize the session, so a live session prepares it on the background executor and only
+/// puts it on the main thread (second review of PR #232, finding 16).
+pub struct Prepared(SavedSession, usize);
 
 /// Bounds `session` and measures it, anywhere but the main thread.
 pub fn prepare(session: impl Into<Arc<SavedSession>>) -> Prepared {
     // A session the store still shares as its newest change is copied here, where this runs:
-    // off the main thread in Studio (third review of PR #232, finding 15).
+    // off the main thread in Studio (third review of PR #232, finding 15). Its entries stay
+    // shared; only those a bound changes are copied.
     let mut session = Arc::unwrap_or_clone(session.into());
     bound(&mut session);
-    Prepared(Held::new(session))
+    let bytes = size(&session);
+    Prepared(session, bytes)
 }
 
-/// The bytes `session` takes in the file: its JSON as written.
+/// The bytes `session` takes in its file, as written.
 fn size(session: &SavedSession) -> usize {
     #[cfg(test)]
     MEASURED.with(|measured| measured.set(measured.get() + 1));
-    serde_json::to_vec(session).map_or(0, |bytes| bytes.len())
+    history::session_bytes(session).len()
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many sessions this thread serialized to measure them.
     static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// What the file holds besides its sessions (its version and count of sessions let go, and the
-/// list's brackets), at most.
-const FILE_OVERHEAD: usize = 64;
-
-/// The file's bytes: the sessions' JSON as [`size`] measures it, one after another, so what the
-/// bounds count is what is written.
-fn file_bytes<'a>(dropped: u64, sessions: impl Iterator<Item = &'a SavedSession>) -> Vec<u8> {
-    let mut bytes =
-        format!("{{\"version\":{VERSION},\"dropped\":{dropped},\"sessions\":[").into_bytes();
-    for (at, session) in sessions.enumerate() {
-        if at > 0 {
-            bytes.push(b',');
-        }
-        if serde_json::to_writer(&mut bytes, session).is_err() {
-            return Vec::new();
-        }
-    }
-    bytes.extend_from_slice(b"]}");
-    bytes
+    /// How many entries this thread made the kept form of.
+    pub(crate) static SNAPSHOTTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The notice that stands for a session's earliest entries, let go.
-fn earlier_entries(n: usize) -> String {
+fn earlier_entries(n: u64) -> String {
     if n == 1 {
         "1 earlier entry of this session was not kept.".to_owned()
     } else {
         format!("{n} earlier entries of this session were not kept.")
     }
-}
-
-/// How many entries a notice of [`earlier_entries`] stands for.
-fn earlier_entries_of(entry: &SavedEntry) -> Option<usize> {
-    let SavedEntry::Notice { text, error: false } = entry else {
-        return None;
-    };
-    let n = text.split(' ').next()?.parse().ok()?;
-    (*text == earlier_entries(n)).then_some(n)
 }
 
 /// The line that stands for a call's earliest lines of output, let go.
@@ -844,52 +893,45 @@ fn earlier_lines_of(line: &str) -> Option<usize> {
     (line == earlier_lines(n)).then_some(n)
 }
 
-/// Keeps `session` within its bounds, whole entries and whole lines at a time, and says what
-/// went: each call's output to its last [`CALL_LINES`] lines, then the session to
-/// [`SESSION_BYTES`], its earliest entries first. The latest entry is always kept.
-fn bound(session: &mut SavedSession) {
-    bound_start(&mut session.draft, BUDGET.draft_bytes);
+/// Keeps one entry within its bounds, whole lines at a time, and says what went: its texts to
+/// `entry_bytes`, each call's output to its last [`CALL_LINES`] lines, names and labels to
+/// `meta_bytes`. What a session keeps of an entry is always within these.
+pub(crate) fn bound_entry(entry: &mut SavedEntry) {
     // Names and labels are bounded too, so no field is unbounded (third review, finding 8).
     let meta = BUDGET.meta_bytes;
-    bound_start(&mut session.title, meta);
-    if let Some(model) = &mut session.model_name {
-        bound_start(model, meta);
-    }
-    for entry in &mut session.entries {
-        match entry {
-            SavedEntry::User { text }
-            | SavedEntry::Reply { text }
-            | SavedEntry::Notice { text, .. } => bound_start(text, BUDGET.entry_bytes),
-            SavedEntry::Trace { steps, model, .. } => {
-                if let Some(model) = model {
-                    bound_start(model, meta);
-                }
-                for step in steps {
-                    match step {
-                        SavedStep::Note { text } => bound_start(text, BUDGET.entry_bytes),
-                        SavedStep::Phase { items, .. } => {
-                            for item in items {
-                                match item {
-                                    SavedItem::Thought { text, .. } => {
-                                        bound_start(text, BUDGET.entry_bytes)
+    match entry {
+        SavedEntry::User { text }
+        | SavedEntry::Reply { text }
+        | SavedEntry::Notice { text, .. } => bound_start(text, BUDGET.entry_bytes),
+        SavedEntry::Trace { steps, model, .. } => {
+            if let Some(model) = model {
+                bound_start(model, meta);
+            }
+            for step in steps {
+                match step {
+                    SavedStep::Note { text } => bound_start(text, BUDGET.entry_bytes),
+                    SavedStep::Phase { items, .. } => {
+                        for item in items {
+                            match item {
+                                SavedItem::Thought { text, .. } => {
+                                    bound_start(text, BUDGET.entry_bytes)
+                                }
+                                SavedItem::Call(call) => {
+                                    bound_output(&mut call.output);
+                                    bound_end(&mut call.output, BUDGET.entry_bytes);
+                                    bound_start(&mut call.title, meta);
+                                    bound_start(&mut call.tool, meta);
+                                    bound_start(&mut call.status, meta);
+                                    for text in
+                                        [&mut call.detail, &mut call.summary, &mut call.icon]
+                                            .into_iter()
+                                            .flatten()
+                                    {
+                                        bound_start(text, meta);
                                     }
-                                    SavedItem::Call(call) => {
-                                        bound_output(&mut call.output);
-                                        bound_end(&mut call.output, BUDGET.entry_bytes);
-                                        bound_start(&mut call.title, meta);
-                                        bound_start(&mut call.tool, meta);
-                                        bound_start(&mut call.status, meta);
-                                        for text in
-                                            [&mut call.detail, &mut call.summary, &mut call.icon]
-                                                .into_iter()
-                                                .flatten()
-                                        {
-                                            bound_start(text, meta);
-                                        }
-                                        if let Some((pending, completed)) = &mut call.label {
-                                            bound_start(pending, meta);
-                                            bound_start(completed, meta);
-                                        }
+                                    if let Some((pending, completed)) = &mut call.label {
+                                        bound_start(pending, meta);
+                                        bound_start(completed, meta);
                                     }
                                 }
                             }
@@ -899,39 +941,88 @@ fn bound(session: &mut SavedSession) {
             }
         }
     }
-    if size(session) <= SESSION_BYTES {
+}
+
+/// Whether `entry` is already within its bounds ([`bound_entry`] would change nothing), looked
+/// at without copying it.
+fn within_bounds(entry: &SavedEntry) -> bool {
+    let (meta, most) = (BUDGET.meta_bytes, BUDGET.entry_bytes);
+    let short = |text: &str| text.len() <= meta;
+    match entry {
+        SavedEntry::User { text }
+        | SavedEntry::Reply { text }
+        | SavedEntry::Notice { text, .. } => text.len() <= most,
+        SavedEntry::Trace { steps, model, .. } => {
+            model.as_deref().is_none_or(short)
+                && steps.iter().all(|step| match step {
+                    SavedStep::Note { text } => text.len() <= most,
+                    SavedStep::Phase { items, .. } => items.iter().all(|item| match item {
+                        SavedItem::Thought { text, .. } => text.len() <= most,
+                        SavedItem::Call(call) => {
+                            let said = call
+                                .output
+                                .lines()
+                                .next()
+                                .is_some_and(|line| earlier_lines_of(line).is_some());
+                            call.output.len() <= most
+                                && call.output.lines().count() - usize::from(said) <= CALL_LINES
+                                && [&call.title, &call.tool, &call.status]
+                                    .into_iter()
+                                    .all(|text| short(text))
+                                && [&call.detail, &call.summary, &call.icon]
+                                    .into_iter()
+                                    .flatten()
+                                    .all(|text| short(text))
+                                && call
+                                    .label
+                                    .as_ref()
+                                    .is_none_or(|(pending, done)| short(pending) && short(done))
+                        }
+                    }),
+                })
+        }
+    }
+}
+
+/// Keeps `session` within its bounds, whole entries and whole lines at a time, and counts what
+/// went: each entry within its own ([`bound_entry`]), then the session to [`SESSION_BYTES`],
+/// its earliest entries first, counted in [`SavedSession::earlier`]. The latest entry is always
+/// kept.
+pub(crate) fn bound(session: &mut SavedSession) {
+    bound_start(&mut session.draft, BUDGET.draft_bytes);
+    let meta = BUDGET.meta_bytes;
+    bound_start(&mut session.title, meta);
+    if let Some(model) = &mut session.model_name {
+        bound_start(model, meta);
+    }
+    for entry in &mut session.entries {
+        // Only an entry past its bounds is copied out of what it shares.
+        if !within_bounds(entry) {
+            bound_entry(Arc::make_mut(entry));
+        }
+    }
+    let mut bytes = size(session);
+    if bytes <= SESSION_BYTES {
         return;
     }
-    let mut gone = match session.entries.first().and_then(earlier_entries_of) {
-        Some(n) => {
-            session.entries.remove(0);
-            n
-        }
-        None => 0,
-    };
-    let mut bytes = size(session);
-    while bytes > SESSION_BYTES && session.entries.len() > 1 {
-        let entry = session.entries.remove(0);
-        bytes = bytes.saturating_sub(serde_json::to_vec(&entry).map_or(0, |entry| entry.len()));
+    let mut gone = 0;
+    while bytes > SESSION_BYTES && session.entries.len() - gone > 1 {
+        bytes = bytes.saturating_sub(
+            serde_json::to_vec(&*session.entries[gone]).map_or(0, |entry| entry.len()) + 1,
+        );
         gone += 1;
     }
-    if gone > 0 {
-        session.entries.insert(
-            0,
-            SavedEntry::Notice {
-                text: earlier_entries(gone),
-                error: false,
-            },
-        );
-    }
+    session.entries.drain(..gone);
+    session.earlier += gone as u64;
     // One entry left, still past the budget: a trace of many steps, each within its own
-    // bounds. It keeps its latest steps, and then its latest items, whole, and says what went
-    // (third review of PR #232, finding 8): a session always fits its budget.
+    // bounds. It keeps its latest steps, and then its latest items, whole, and counts what
+    // went (third review of PR #232, finding 8): a session always fits its budget.
     let mut bytes = size(session);
     while bytes > SESSION_BYTES
-        && let Some(SavedEntry::Trace { steps, .. }) = session.entries.last_mut()
+        && let Some(last) = session.entries.last_mut()
+        && let SavedEntry::Trace { steps, earlier, .. } = Arc::make_mut(last)
     {
-        if !shed_earliest(steps) {
+        if !shed_earliest(steps, earlier) {
             break;
         }
         bytes = size(session);
@@ -947,46 +1038,22 @@ fn earlier_work(n: usize) -> String {
     }
 }
 
-/// How many steps a note of [`earlier_work`] stands for.
-fn earlier_work_of(step: &SavedStep) -> Option<usize> {
-    let SavedStep::Note { text } = step else {
-        return None;
-    };
-    let n = text.split(' ').next()?.parse().ok()?;
-    (*text == earlier_work(n)).then_some(n)
-}
-
-/// Lets a trace's earliest step go (or, with one step left, a phase's earliest item), and says
-/// so in a note at its start; false when there is nothing more to let go.
-fn shed_earliest(steps: &mut Vec<SavedStep>) -> bool {
-    let (mut gone, at) = match steps.first().and_then(earlier_work_of) {
-        Some(n) => (n, 1),
-        None => (0, 0),
-    };
-    if steps.len() > at + 1 {
-        steps.remove(at);
-    } else {
-        match steps.get_mut(at) {
-            Some(SavedStep::Phase { items, .. }) if items.len() > 1 => {
-                items.remove(0);
-            }
-            _ => return false,
+/// Lets a trace's earliest step go (or, with one step left, its phase's earliest item), and
+/// counts it; false when there is nothing more to let go.
+fn shed_earliest(steps: &mut Vec<SavedStep>, earlier: &mut usize) -> bool {
+    if steps.len() > 1 {
+        steps.remove(0);
+        *earlier += 1;
+        return true;
+    }
+    match steps.first_mut() {
+        Some(SavedStep::Phase { items, earlier, .. }) if items.len() > 1 => {
+            items.remove(0);
+            *earlier += 1;
+            true
         }
+        _ => false,
     }
-    gone += 1;
-    if at == 1 {
-        steps[0] = SavedStep::Note {
-            text: earlier_work(gone),
-        };
-    } else {
-        steps.insert(
-            0,
-            SavedStep::Note {
-                text: earlier_work(gone),
-            },
-        );
-    }
-    true
 }
 
 /// What stands after a text's start, kept, for the rest of it, let go.
@@ -1182,75 +1249,83 @@ fn status(name: &str) -> ToolStatus {
     }
 }
 
-/// What of a conversation a session keeps: everything shown, at rest. A tool still running
-/// when the session is left is kept as stopped.
-pub fn snapshot(conversation: &Conversation, now: Instant) -> Vec<SavedEntry> {
+/// The kept form of one entry: everything it shows, at rest, within its bounds. A tool still
+/// running when the session is left is kept as stopped; a reply with no words yet is kept as
+/// one, so a session's entries are its conversation's, one for one.
+pub fn snapshot_entry(entry: &Entry, now: Instant) -> SavedEntry {
+    #[cfg(test)]
+    SNAPSHOTTED.with(|snapshotted| snapshotted.set(snapshotted.get() + 1));
+    let mut saved = match &entry.kind {
+        EntryKind::User(text) => SavedEntry::User { text: text.clone() },
+        EntryKind::Reply(reply) => {
+            let mut text = reply.shown.clone();
+            text.push_str(reply.pacer.peek());
+            SavedEntry::Reply { text }
+        }
+        EntryKind::Notice { text, error } => SavedEntry::Notice {
+            text: text.clone(),
+            error: *error,
+        },
+        EntryKind::Trace(trace) => SavedEntry::Trace {
+            seconds: trace.seconds(now),
+            model: trace.model.clone(),
+            earlier: 0,
+            steps: trace
+                .steps
+                .iter()
+                .map(|step| match step {
+                    Step::Note { text, .. } => SavedStep::Note { text: text.clone() },
+                    Step::Phase(phase) => SavedStep::Phase {
+                        hidden: phase.hidden,
+                        earlier: 0,
+                        items: phase
+                            .items
+                            .iter()
+                            .map(|item| match item {
+                                Item::Thought(thinking) => SavedItem::Thought {
+                                    text: thinking.text.clone(),
+                                    seconds: thinking
+                                        .ended
+                                        .unwrap_or(now)
+                                        .saturating_duration_since(thinking.started)
+                                        .as_secs(),
+                                },
+                                Item::Call(call) => SavedItem::Call(SavedCall {
+                                    tool: tool_name(call.call.kind).to_owned(),
+                                    title: call.call.presentation.title.clone().unwrap_or_default(),
+                                    detail: call.call.presentation.detail.clone(),
+                                    label: Some((
+                                        call.call.presentation.label.pending.clone(),
+                                        call.call.presentation.label.completed.clone(),
+                                    )),
+                                    icon: Some(call.call.presentation.icon.clone()),
+                                    output: call.call.output.clone(),
+                                    status: status_name(call.call.status).to_owned(),
+                                    summary: call.call.summary.clone(),
+                                }),
+                            })
+                            .collect(),
+                    },
+                })
+                .collect(),
+        },
+    };
+    bound_entry(&mut saved);
+    saved
+}
+
+/// What of a conversation a session keeps: each entry's kept form ([`snapshot_entry`]).
+pub fn snapshot(conversation: &Conversation, now: Instant) -> Vec<Arc<SavedEntry>> {
     conversation
         .entries
         .iter()
-        .filter_map(|entry| match &entry.kind {
-            EntryKind::User(text) => Some(SavedEntry::User { text: text.clone() }),
-            EntryKind::Reply(reply) => {
-                let mut text = reply.shown.clone();
-                text.push_str(reply.pacer.peek());
-                (!text.trim().is_empty()).then_some(SavedEntry::Reply { text })
-            }
-            EntryKind::Notice { text, error } => Some(SavedEntry::Notice {
-                text: text.clone(),
-                error: *error,
-            }),
-            EntryKind::Trace(trace) => Some(SavedEntry::Trace {
-                seconds: trace.seconds(now),
-                model: trace.model.clone(),
-                steps: trace
-                    .steps
-                    .iter()
-                    .map(|step| match step {
-                        Step::Note { text, .. } => SavedStep::Note { text: text.clone() },
-                        Step::Phase(phase) => SavedStep::Phase {
-                            hidden: phase.hidden,
-                            items: phase
-                                .items
-                                .iter()
-                                .map(|item| match item {
-                                    Item::Thought(thinking) => SavedItem::Thought {
-                                        text: thinking.text.clone(),
-                                        seconds: thinking
-                                            .ended
-                                            .unwrap_or(now)
-                                            .saturating_duration_since(thinking.started)
-                                            .as_secs(),
-                                    },
-                                    Item::Call(call) => SavedItem::Call(SavedCall {
-                                        tool: tool_name(call.call.kind).to_owned(),
-                                        title: call
-                                            .call
-                                            .presentation
-                                            .title
-                                            .clone()
-                                            .unwrap_or_default(),
-                                        detail: call.call.presentation.detail.clone(),
-                                        label: Some((
-                                            call.call.presentation.label.pending.clone(),
-                                            call.call.presentation.label.completed.clone(),
-                                        )),
-                                        icon: Some(call.call.presentation.icon.clone()),
-                                        output: call.call.output.clone(),
-                                        status: status_name(call.call.status).to_owned(),
-                                        summary: call.call.summary.clone(),
-                                    }),
-                                })
-                                .collect(),
-                        },
-                    })
-                    .collect(),
-            }),
-        })
+        .map(|entry| Arc::new(snapshot_entry(entry, now)))
         .collect()
 }
 
 /// A kept session's conversation, at rest: shown as it was, with nothing arriving, every trace
-/// closed to its one line.
+/// closed to its one line. What its bounds let go is said where it was: a notice before its
+/// entries, a note at a trace's start.
 pub fn restore(session: &SavedSession, now: Instant) -> Conversation {
     let long_ago = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
     let mut conversation = Conversation::default();
@@ -1259,8 +1334,17 @@ pub fn restore(session: &SavedSession, now: Instant) -> Conversation {
         .usage
         .map(|(used, window)| ContextUsage { used, window });
     conversation.turn = Some(Turn::Idle);
+    if session.earlier > 0 {
+        conversation.entries.push(Entry {
+            kind: EntryKind::Notice {
+                text: earlier_entries(session.earlier),
+                error: false,
+            },
+            appeared: long_ago,
+        });
+    }
     for entry in &session.entries {
-        let kind = match entry {
+        let kind = match &**entry {
             SavedEntry::User { text } => EntryKind::User(text.clone()),
             SavedEntry::Reply { text } => {
                 let mut reply = Reply {
@@ -1279,57 +1363,73 @@ pub fn restore(session: &SavedSession, now: Instant) -> Conversation {
                 seconds,
                 model,
                 steps,
+                earlier,
             } => {
                 let started = long_ago
                     .checked_sub(Duration::from_secs(*seconds))
                     .unwrap_or(long_ago);
+                let let_go = earlier
+                    + steps
+                        .iter()
+                        .map(|step| match step {
+                            SavedStep::Phase { earlier, .. } => *earlier,
+                            SavedStep::Note { .. } => 0,
+                        })
+                        .sum::<usize>();
+                let said = (let_go > 0).then(|| Step::Note {
+                    text: earlier_work(let_go),
+                    appeared: long_ago,
+                    parts: Vec::new(),
+                });
                 EntryKind::Trace(Trace {
                     started,
                     ended: Some(long_ago),
                     model: model.clone(),
                     open: Folding::at(0., long_ago),
-                    steps: steps
-                        .iter()
-                        .map(|step| match step {
-                            SavedStep::Note { text } => Step::Note {
-                                text: text.clone(),
-                                appeared: long_ago,
-                                parts: Vec::new(),
-                            },
-                            SavedStep::Phase { items, hidden } => Step::Phase(Phase {
-                                hidden: *hidden,
-                                toggled: None,
-                                shown: Folding::at(0., long_ago),
-                                appeared: long_ago,
-                                items: items
-                                    .iter()
-                                    .map(|item| match item {
-                                        SavedItem::Thought { text, seconds } => {
-                                            Item::Thought(Thinking {
-                                                text: text.clone(),
-                                                started: long_ago
-                                                    .checked_sub(Duration::from_secs(*seconds))
-                                                    .unwrap_or(long_ago),
-                                                ended: Some(long_ago),
+                    steps: said
+                        .into_iter()
+                        .chain(steps.iter().map(|step| {
+                            match step {
+                                SavedStep::Note { text } => Step::Note {
+                                    text: text.clone(),
+                                    appeared: long_ago,
+                                    parts: Vec::new(),
+                                },
+                                SavedStep::Phase { items, hidden, .. } => Step::Phase(Phase {
+                                    hidden: *hidden,
+                                    toggled: None,
+                                    shown: Folding::at(0., long_ago),
+                                    appeared: long_ago,
+                                    items: items
+                                        .iter()
+                                        .map(|item| match item {
+                                            SavedItem::Thought { text, seconds } => {
+                                                Item::Thought(Thinking {
+                                                    text: text.clone(),
+                                                    started: long_ago
+                                                        .checked_sub(Duration::from_secs(*seconds))
+                                                        .unwrap_or(long_ago),
+                                                    ended: Some(long_ago),
+                                                    open: Folding::at(0., long_ago),
+                                                })
+                                            }
+                                            SavedItem::Call(call) => Item::Call(Call {
+                                                call: ToolCall {
+                                                    kind: tool_kind(&call.tool),
+                                                    presentation: saved_presentation(call),
+                                                    output: call.output.clone(),
+                                                    status: status(&call.status),
+                                                    summary: call.summary.clone(),
+                                                    finished: Some(long_ago),
+                                                },
                                                 open: Folding::at(0., long_ago),
-                                            })
-                                        }
-                                        SavedItem::Call(call) => Item::Call(Call {
-                                            call: ToolCall {
-                                                kind: tool_kind(&call.tool),
-                                                presentation: saved_presentation(call),
-                                                output: call.output.clone(),
-                                                status: status(&call.status),
-                                                summary: call.summary.clone(),
-                                                finished: Some(long_ago),
-                                            },
-                                            open: Folding::at(0., long_ago),
-                                            appeared: long_ago,
-                                        }),
-                                    })
-                                    .collect(),
-                            }),
-                        })
+                                                appeared: long_ago,
+                                            }),
+                                        })
+                                        .collect(),
+                                }),
+                            }
+                        }))
                         .collect(),
                 })
             }
@@ -1348,20 +1448,18 @@ mod tests {
     use agent_provider::{Delta, ItemKind, ItemShape, Outcome, TurnEnd};
 
     use crate::conversation::Feed;
+    use crate::history::{INDEX, journal_path, session_path};
+    use crate::journal::{CRASH_NOTICE, Op};
 
     const HOUR: u64 = 3_600_000;
     const DAY: u64 = 24 * HOUR;
 
     fn session(id: &str, updated_ms: u64) -> SavedSession {
         SavedSession {
-            id: id.to_owned(),
             title: format!("Session {id}"),
             created_ms: updated_ms,
             updated_ms,
-            model_name: None,
-            usage: None,
-            entries: Vec::new(),
-            draft: String::new(),
+            ..SavedSession::empty(id)
         }
     }
 
@@ -1375,10 +1473,46 @@ mod tests {
             .timestamp_millis() as u64
     }
 
+    fn said(id: &str, updated_ms: u64) -> SavedSession {
+        let mut kept = session(id, updated_ms);
+        kept.entries.push(Arc::new(SavedEntry::User {
+            text: format!("hello from {id}"),
+        }));
+        kept
+    }
+
+    /// The history on disk, read back as a restarted Studio would, once every write landed.
+    fn restart(dir: &Path) -> SessionStore {
+        studio_settings::writes_done();
+        SessionStore::load(dir.to_owned())
+    }
+
+    /// Session `id` in full, opened as a view opens it.
+    fn full(store: &mut SessionStore, id: &str) -> Option<SavedSession> {
+        let read = match store.open(id) {
+            Landing::Now(read) => read,
+            Landing::Later(landed) => landed.recv_blocking().unwrap(),
+        };
+        store.opened(id, read).ok()
+    }
+
+    /// Session `id` as a restarted Studio reads it.
+    fn kept(dir: &Path, id: &str) -> Option<SavedSession> {
+        full(&mut restart(dir), id)
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn the_store_round_trips_through_its_file() {
+    fn the_store_round_trips_through_its_files() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
         let now = Instant::now();
         let mut feed = Feed::new(now);
         feed.say("Fix the flicker", true);
@@ -1409,15 +1543,81 @@ mod tests {
 
         let mut saved = session("a", noon());
         saved.entries = snapshot(&conversation, now);
-        let mut store = SessionStore::load(path.clone());
+        let mut store = SessionStore::load(dir.path().to_owned());
         store.put(saved.clone());
-        std::fs::write(&path, store.to_json()).unwrap();
 
-        let again = SessionStore::load(path);
-        assert_eq!(again.sessions(), [&saved]);
-        let restored = restore(again.get("a").unwrap(), now);
+        assert_eq!(kept(dir.path(), "a").unwrap(), saved);
+        let restored = restore(&saved, now);
         assert_eq!(snapshot(&restored, now), saved.entries);
         assert!(!restored.is_running());
+        // One file per session, its index beside them, each the person's alone.
+        assert_eq!(files(dir.path()), ["a.json", INDEX]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&session_path(dir.path(), "a")), 0o600);
+            assert_eq!(mode(&dir.path().join(INDEX)), 0o600);
+        }
+    }
+
+    /// The list is drawn from the index: starting Studio reads no session in full, and a
+    /// session is read when it is opened.
+    #[test]
+    fn the_list_is_drawn_from_the_index_and_a_session_read_when_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
+        for n in 0..20 {
+            store.put(said(&format!("s{n}"), noon() + n));
+        }
+        let mut again = restart(dir.path());
+        assert_eq!(again.sessions().len(), 20);
+        assert_eq!(again.sessions()[0].title, "Session s19");
+        assert!(again.held.is_empty(), "no session read in full");
+        assert!(again.get("s3").is_none());
+        let opened = full(&mut again, "s3").unwrap();
+        assert_eq!(opened, said("s3", noon() + 3));
+        assert!(again.get("s3").is_some(), "held once read");
+    }
+
+    /// The index is derived: missing, damaged, or behind a file changed since it was written,
+    /// it is made again from the files, and a row whose file is gone goes.
+    #[test]
+    fn the_index_is_made_again_from_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
+        store.put(said("a", noon()));
+        store.put(said("b", noon() + 1));
+        studio_settings::writes_done();
+        let titles = |store: &SessionStore| -> Vec<String> {
+            store
+                .sessions()
+                .iter()
+                .map(|row| row.title.clone())
+                .collect()
+        };
+
+        std::fs::remove_file(dir.path().join(INDEX)).unwrap();
+        assert_eq!(titles(&restart(dir.path())), ["Session b", "Session a"]);
+        studio_settings::writes_done();
+        assert!(dir.path().join(INDEX).exists(), "written again");
+
+        std::fs::write(dir.path().join(INDEX), b"{ not an index").unwrap();
+        assert_eq!(restart(dir.path()).sessions().len(), 2);
+
+        // A file changed behind the index: its row is read from the file.
+        let mut renamed = said("a", noon() + 5);
+        renamed.title = "Renamed elsewhere".to_owned();
+        std::fs::write(
+            session_path(dir.path(), "a"),
+            history::session_bytes(&renamed),
+        )
+        .unwrap();
+        std::fs::remove_file(session_path(dir.path(), "b")).unwrap();
+        assert_eq!(titles(&restart(dir.path())), ["Renamed elsewhere"]);
+        studio_settings::writes_done();
+        let index = std::fs::read_to_string(dir.path().join(INDEX)).unwrap();
+        assert!(index.contains("Renamed elsewhere") && !index.contains("Session b"));
     }
 
     /// A call kept before calls carried their presentation draws with its kind's.
@@ -1456,94 +1656,88 @@ mod tests {
         assert_eq!(status("a later release's word"), ToolStatus::Stopped);
     }
 
-    /// Finding 14 of PR #232's review: a file that could not be read started an empty list,
-    /// which the next save wrote over, losing every session. It is set aside, whole, and the
-    /// Sessions list says where.
+    /// Finding 14 of PR #232's review, per session: a session that could not be read is set
+    /// aside whole, its journal with it, and said; the others load, and a session kept later
+    /// under its id does not touch what was set aside.
     #[test]
-    fn a_damaged_file_is_set_aside_not_written_over() {
+    fn a_damaged_session_is_set_aside_and_the_others_load() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        std::fs::write(&path, b"{ not json").unwrap();
-        let mut store = SessionStore::load(path.clone());
-        assert!(store.sessions().is_empty());
-        assert!(store.problem().unwrap().contains("set the file aside"));
-        let aside: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|found| *found != path)
+        let mut store = SessionStore::load(dir.path().to_owned());
+        store.put(said("a", noon()));
+        store.put(said("b", noon() + 1));
+        studio_settings::writes_done();
+        std::fs::write(session_path(dir.path(), "a"), b"{ not json").unwrap();
+        std::fs::write(journal_path(dir.path(), "a"), b"a journal").unwrap();
+
+        let mut store = restart(dir.path());
+        assert_eq!(store.sessions().len(), 1);
+        assert!(store.row("b").is_some(), "the others load");
+        assert!(store.problem().unwrap().contains("set its file aside"));
+        let aside: Vec<String> = files(dir.path())
+            .into_iter()
+            .filter(|name| name.starts_with("a.damaged-"))
             .collect();
-        assert_eq!(aside.len(), 1, "{aside:?}");
-        assert_eq!(std::fs::read(&aside[0]).unwrap(), b"{ not json");
-        store.put(session("a", noon()));
-        std::fs::write(&path, store.to_json()).unwrap();
-        assert_eq!(SessionStore::load(path).sessions().len(), 1);
-    }
-
-    /// A file another release wrote is left as it is: the store neither reads it as its own
-    /// nor writes over it.
-    #[test]
-    fn a_file_of_another_version_is_left_as_it_is() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let later = br#"{"version": 2, "sessions": [], "threads": ["kept"]}"#;
-        std::fs::write(&path, later).unwrap();
-        let mut store = SessionStore::load(path.clone());
-        assert_eq!(store.kept(), &Kept::Refused);
-        assert!(store.problem().unwrap().contains("format 2"));
-        store.put(session("a", noon()));
-        store.save();
-        studio_settings::writes_done();
-        assert_eq!(std::fs::read(&path).unwrap(), later);
-    }
-
-    /// Until the file is read, nothing is written; a session put meanwhile joins what it held.
-    #[test]
-    fn nothing_is_written_before_the_file_is_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut kept = SessionStore::load(path.clone());
-        kept.put(session("old", noon() - DAY));
-        std::fs::write(&path, kept.to_json()).unwrap();
-
-        let mut store = SessionStore::unread(path.clone());
-        store.put(session("new", noon()));
-        store.save();
-        studio_settings::writes_done();
+        assert_eq!(aside.len(), 2, "{aside:?}");
         assert_eq!(
-            SessionStore::load(path.clone()).sessions().len(),
-            1,
-            "not yet written"
+            std::fs::read(dir.path().join(&aside[1])).unwrap(),
+            b"{ not json"
         );
-        store.loaded(read(&path));
+        store.put(said("a", noon() + 2));
+        assert_eq!(kept(dir.path(), "a").unwrap().entries.len(), 1);
+        assert_eq!(
+            std::fs::read(dir.path().join(&aside[1])).unwrap(),
+            b"{ not json"
+        );
+    }
+
+    /// A session another release wrote is left as it is: the store neither reads it as its own
+    /// nor writes over it, and the others are kept as before.
+    #[test]
+    fn a_session_of_another_version_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let later = br#"{"version": 2, "id": "a", "threads": ["kept"]}"#;
+        std::fs::write(session_path(dir.path(), "a"), later).unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
+        assert_eq!(store.kept(), &Kept::Owned);
+        assert!(store.problem().unwrap().contains("format 2"));
+        assert!(store.row("a").is_none());
+        store.put(said("a", noon()));
+        store.put(said("b", noon()));
+        studio_settings::writes_done();
+        assert_eq!(std::fs::read(session_path(dir.path(), "a")).unwrap(), later);
+        assert!(kept(dir.path(), "b").is_some());
+    }
+
+    /// Until the history is read, nothing is written; a session put meanwhile joins what it held.
+    #[test]
+    fn nothing_is_written_before_the_history_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = SessionStore::load(dir.path().to_owned());
+        first.put(session("old", noon() - DAY));
+        studio_settings::writes_done();
+
+        let mut store = SessionStore::unread(dir.path().to_owned());
+        store.put(session("new", noon()));
+        studio_settings::writes_done();
+        assert_eq!(restart(dir.path()).sessions().len(), 1, "not yet written");
+        store.loaded(read(dir.path()));
         let ids: Vec<&str> = store.sessions().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["new", "old"]);
-        studio_settings::writes_done();
-        assert_eq!(
-            SessionStore::load(path).sessions().len(),
-            2,
-            "saved once read"
-        );
+        assert_eq!(restart(dir.path()).sessions().len(), 2, "saved once read");
     }
 
     /// A session keeps its composer's unsent text.
     #[test]
     fn a_draft_is_kept_with_its_session() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut store = SessionStore::load(path.clone());
+        let mut store = SessionStore::load(dir.path().to_owned());
         let mut drafted = session("a", noon());
         drafted.draft = "Half a thought".to_owned();
         store.put(drafted);
-        std::fs::write(&path, store.to_json()).unwrap();
-        assert_eq!(
-            SessionStore::load(path).get("a").unwrap().draft,
-            "Half a thought"
-        );
+        assert_eq!(kept(dir.path(), "a").unwrap().draft, "Half a thought");
     }
 
-    /// Finding 9 of PR #232's review, at rest: the store dropped sessions past its cap without
-    /// a word, and kept every session and call output whole however large. Each bound lets the
-    /// earliest go, whole, and says how much went.
     /// Round 2 of PR #232's review, finding 9: one 20 MiB message made the newest session larger
     /// than the file, and the store kept it alone, letting every other session go. Now an entry
     /// keeps its start within the budget, said, so a session fits and the others stay.
@@ -1553,14 +1747,14 @@ mod tests {
         store.put(session("a", noon()));
         store.put(session("b", noon() + 1));
         let mut big = session("big", noon() + 2);
-        big.entries = vec![SavedEntry::User {
+        big.entries = vec![Arc::new(SavedEntry::User {
             text: "x".repeat(20 << 20),
-        }];
+        })];
         big.draft = "y".repeat(20 << 20);
         store.put(big);
         assert!(store.get("a").is_some() && store.get("b").is_some());
         let big = store.get("big").unwrap();
-        let SavedEntry::User { text } = &big.entries[0] else {
+        let SavedEntry::User { text } = &*big.entries[0] else {
             panic!()
         };
         assert!(text.len() <= BUDGET.entry_bytes);
@@ -1573,77 +1767,84 @@ mod tests {
         assert_eq!(store.dropped(), 0);
     }
 
-    /// The file's bounds count the bytes written, and an open session is never let go.
+    /// The history's bounds count the bytes of the files as written; the least recently used
+    /// go, their files removed, counted; an open session is never let go, and every file stays
+    /// within the session's budget, so Studio reads every one it writes.
     #[test]
-    fn the_bounds_count_the_bytes_written_and_keep_open_sessions() {
-        let mut store = SessionStore::in_memory();
+    fn the_bounds_count_the_files_and_keep_open_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
         store.pin("s0");
         let reply = "word ".repeat(40_000);
         for n in 0..KEEP + 20 {
             let mut held = session(&format!("s{n}"), noon() + n as u64);
-            held.entries.push(SavedEntry::Reply {
+            held.entries.push(Arc::new(SavedEntry::Reply {
                 text: reply.clone(),
-            });
+            }));
             store.put(held);
         }
-        let written = store.to_json();
-        assert!(written.len() <= FILE_BYTES, "{} bytes", written.len());
+        studio_settings::writes_done();
+        let written: Vec<u64> = files(dir.path())
+            .iter()
+            .filter(|name| name.ends_with(".json") && *name != INDEX)
+            .map(|name| std::fs::metadata(dir.path().join(name)).unwrap().len())
+            .collect();
+        assert_eq!(
+            written.len(),
+            store.sessions().len(),
+            "a file per session kept"
+        );
+        assert!(written.iter().sum::<u64>() as usize <= HISTORY_BYTES);
+        assert!(
+            written
+                .iter()
+                .all(|bytes| *bytes as usize <= BUDGET.file_read_bytes)
+        );
         assert!(store.get("s0").is_some(), "the oldest, open, is kept");
         assert!(store.dropped() > 0, "others went, counted");
-        let file: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(
-            file["sessions"].as_array().unwrap().len(),
-            store.sessions().len()
+            restart(dir.path()).dropped(),
+            store.dropped(),
+            "the count is kept"
         );
         store.unpin("s0");
         store.put(session("newest", noon() + 10_000));
         assert!(store.get("s0").is_none(), "closed, it goes as the oldest");
+        studio_settings::writes_done();
+        assert!(!session_path(dir.path(), "s0").exists(), "and its file");
     }
 
-    /// A file larger than Studio reads is not read into memory, and is left as it is.
+    /// A session's file larger than Studio reads is not read into memory, and is left as it is.
     #[test]
-    fn a_file_too_large_to_read_is_left_unread() {
+    fn a_session_too_large_to_read_is_left_unread() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
+        let path = session_path(dir.path(), "big");
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(BUDGET.file_read_bytes as u64 + 1).unwrap();
-        let store = SessionStore::load(path.clone());
-        assert_eq!(store.kept(), &Kept::Refused);
+        let mut store = SessionStore::load(dir.path().to_owned());
         assert!(store.problem().unwrap().contains("larger than"));
+        store.put(said("big", noon()));
+        studio_settings::writes_done();
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
             BUDGET.file_read_bytes as u64 + 1
         );
     }
 
-    fn said(id: &str, updated_ms: u64) -> SavedSession {
-        let mut kept = session(id, updated_ms);
-        kept.entries.push(SavedEntry::User {
-            text: format!("hello from {id}"),
-        });
-        kept
-    }
-
-    /// The file as written on disk, read back as a restarted Studio would.
-    fn restart(path: &Path) -> SessionStore {
-        studio_settings::writes_done();
-        SessionStore::load(path.to_owned())
-    }
-
-    /// A kept session is deleted from the file; one open in Studio is not.
+    /// A kept session is deleted, its file with it; one open in Studio is not.
     #[test]
     fn a_kept_session_is_deleted_and_an_open_one_is_not() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut store = SessionStore::load(path.clone());
+        let mut store = SessionStore::load(dir.path().to_owned());
         store.put(said("a", noon()));
         store.put(said("b", noon() + 1));
         store.pin("b");
         assert!(store.remove("a"));
         assert!(!store.remove("b"), "open");
         assert!(!store.remove("nobody"));
-        let again = restart(&path);
-        assert!(again.get("a").is_none() && again.get("b").is_some());
+        let again = restart(dir.path());
+        assert!(again.row("a").is_none() && again.row("b").is_some());
+        assert_eq!(files(dir.path()), ["b.json", INDEX]);
     }
 
     /// Third review of PR #232, finding 15: a history read is bounded and measured where it is
@@ -1651,15 +1852,15 @@ mod tests {
     #[test]
     fn taking_a_read_history_in_measures_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut store = SessionStore::load(path.clone());
+        let mut store = SessionStore::load(dir.path().to_owned());
         for n in 0..50 {
             store.put(said(&format!("s{n}"), noon() + n));
         }
         studio_settings::writes_done();
-        let loaded = read(&path);
+        std::fs::remove_file(dir.path().join(INDEX)).unwrap();
+        let loaded = read(dir.path());
         MEASURED.with(|measured| measured.set(0));
-        let mut again = SessionStore::unread(path);
+        let mut again = SessionStore::unread(dir.path().to_owned());
         again.loaded(loaded);
         assert_eq!(again.sessions().len(), 50);
         assert_eq!(MEASURED.with(std::cell::Cell::get), 0);
@@ -1679,19 +1880,21 @@ mod tests {
             before,
             "nothing measured"
         );
-        assert!(store.apply("a", revision, prepare(session)));
-        assert_eq!(store.get("a").unwrap().entries.len(), 1);
+        assert!(store.apply("a", revision, prepare(session.clone())));
+        assert!(
+            Arc::ptr_eq(&store.get("a").unwrap().entries[0], &session.entries[0]),
+            "its entries still shared"
+        );
     }
 
     /// Third review of PR #232, finding 9: the store orders every change of a session, from
     /// any view or entity, by its own count. A change taken later wins over an older one still
     /// being made ready; reopening sees the newest taken; quitting writes it even if it was
-    /// never made ready; and all of it is read back from the file on disk.
+    /// never made ready; and all of it is read back from the disk.
     #[test]
     fn the_newest_change_taken_is_the_one_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut store = SessionStore::load(path.clone());
+        let mut store = SessionStore::load(dir.path().to_owned());
         let mut older = said("a", noon());
         older.draft = "older".into();
         let mut newer = said("a", noon() + 1);
@@ -1709,23 +1912,22 @@ mod tests {
             !store.apply("a", first, prepare(older)),
             "an older change made ready late changes nothing"
         );
-        assert_eq!(restart(&path).get("a").unwrap().draft, "newer");
+        assert_eq!(kept(dir.path(), "a").unwrap().draft, "newer");
 
         // Quit with a change taken and not made ready yet: it is written all the same.
         let mut latest = said("a", noon() + 2);
         latest.draft = "at quit".into();
         store.submit(latest).unwrap();
         store.finish();
-        assert_eq!(restart(&path).get("a").unwrap().draft, "at quit");
+        assert_eq!(kept(dir.path(), "a").unwrap().draft, "at quit");
     }
 
     /// Finding 9: a session deleted while a change of it was being made ready never comes back,
-    /// in the store or in the file.
+    /// in the store or on the disk, nor does a late journal record bring its file back.
     #[test]
     fn a_deleted_session_never_comes_back() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut store = SessionStore::load(path.clone());
+        let mut store = SessionStore::load(dir.path().to_owned());
         store.put(said("a", noon()));
         let pending = store.submit(said("a", noon() + 1)).unwrap();
         assert!(store.remove("a"));
@@ -1735,9 +1937,17 @@ mod tests {
             "nothing brings it back"
         );
         store.put(said("a", noon() + 3));
+        let late = Record {
+            seq: 9,
+            after: 8,
+            head: said("a", noon()).head(),
+            ops: Vec::new(),
+        };
+        assert!(matches!(store.append("a", late), Landing::Now(Ok(_))));
         store.finish();
         assert!(store.get("a").is_none());
-        assert!(restart(&path).get("a").is_none());
+        assert!(restart(dir.path()).row("a").is_none());
+        assert_eq!(files(dir.path()), [INDEX]);
     }
 
     /// Finding 9: a session that held only a draft, whose draft was cleared, leaves the history;
@@ -1745,8 +1955,7 @@ mod tests {
     #[test]
     fn a_cleared_draft_leaves_the_history() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut store = SessionStore::load(path.clone());
+        let mut store = SessionStore::load(dir.path().to_owned());
         let mut draft_only = session("a", noon());
         draft_only.draft = "half a thought".into();
         store.put(draft_only.clone());
@@ -1754,33 +1963,30 @@ mod tests {
         store.clear("a");
         assert!(store.get("a").is_none());
         assert!(!store.apply("a", pending, prepare(draft_only)));
-        assert!(restart(&path).get("a").is_none());
+        assert!(restart(dir.path()).row("a").is_none());
         // Written in again, it is kept again.
         let mut again = session("a", noon() + 1);
         again.draft = "a new thought".into();
         store.put(again);
-        assert_eq!(restart(&path).get("a").unwrap().draft, "a new thought");
+        assert_eq!(kept(dir.path(), "a").unwrap().draft, "a new thought");
     }
 
     /// Round 2 of PR #232's review, finding 10: a message sent while the history was still
     /// being read, and Studio quit before the read was done, was lost: the store wrote nothing
-    /// until it had read the file. At quit it now reads it, merges, and saves.
+    /// until it had read the history. At quit it now reads it, merges, and saves.
     #[test]
     fn quitting_before_the_history_is_read_loses_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut first = SessionStore::load(path.clone());
+        let mut first = SessionStore::load(dir.path().to_owned());
         first.put(said("x", noon()));
-        first.save();
-        let first_file = restart(&path);
-        assert!(first_file.get("x").is_some());
+        assert!(kept(dir.path(), "x").is_some());
 
-        let mut store = SessionStore::unread(path.clone());
+        let mut store = SessionStore::unread(dir.path().to_owned());
         store.put(said("y", noon() + 1));
         store.finish();
-        let again = restart(&path);
-        assert!(again.get("x").is_some(), "the file's session is kept");
-        assert!(again.get("y").is_some(), "the one sent meanwhile is kept");
+        let again = restart(dir.path());
+        assert!(again.row("x").is_some(), "the history's session is kept");
+        assert!(again.row("y").is_some(), "the one sent meanwhile is kept");
     }
 
     /// Finding 10: the demo's seeds, put while the history was read, replaced a session of the
@@ -1788,60 +1994,61 @@ mod tests {
     #[test]
     fn seeds_never_replace_a_kept_session() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
         let mut mine = said("demo-coding", noon() + 5);
         mine.title = "mine".to_owned();
         mine.draft = "my unsent words".to_owned();
-        let mut first = SessionStore::load(path.clone());
+        let mut first = SessionStore::load(dir.path().to_owned());
         first.put(mine);
-        first.save();
         studio_settings::writes_done();
 
-        let mut store = SessionStore::unread(path.clone());
+        let mut store = SessionStore::unread(dir.path().to_owned());
         let mut seed = said("demo-coding", noon());
         seed.title = "seed".to_owned();
         store.seed(vec![seed.clone(), said("demo-other", noon())]);
         assert!(store.get("demo-coding").is_none(), "waits for the read");
-        store.loaded(read(&path));
-        let kept = store.get("demo-coding").unwrap();
+        store.loaded(read(dir.path()));
+        assert_eq!(store.row("demo-coding").unwrap().title, "mine");
+        assert!(store.get("demo-other").is_some(), "a missing one is added");
+        store.seed(vec![seed]);
+        assert_eq!(store.row("demo-coding").unwrap().title, "mine", "nor after");
+        let kept = kept(dir.path(), "demo-coding").unwrap();
         assert_eq!(
             (kept.title.as_str(), kept.draft.as_str()),
             ("mine", "my unsent words")
         );
-        assert!(store.get("demo-other").is_some(), "a missing one is added");
-        store.seed(vec![seed]);
-        assert_eq!(store.get("demo-coding").unwrap().title, "mine", "nor after");
-        let again = restart(&path);
-        assert_eq!(again.get("demo-coding").unwrap().title, "mine");
     }
 
-    /// A save that cannot be written is said in the Sessions list, and the next that can be
-    /// clears it.
+    /// A save that cannot be written is said in the Sessions list, and tells whoever waits for
+    /// it; the next that can be written clears it.
     #[test]
     fn a_failed_save_is_said() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("data");
-        std::fs::create_dir(&folder).unwrap();
-        let path = folder.join(FILE);
-        let mut store = SessionStore::load(path.clone());
-        std::fs::remove_dir(&folder).unwrap();
-        std::fs::write(&folder, b"not a folder").unwrap();
-        store.put(said("a", noon()));
-        store.save();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions");
+        let mut store = SessionStore::load(dir.clone());
+        std::fs::write(&dir, b"not a folder").unwrap();
+        let revision = store.submit(said("a", noon())).unwrap();
+        let landing = store.landing("a", revision);
+        store.apply("a", revision, prepare(said("a", noon())));
         studio_settings::writes_done();
         let problem = store.problem().expect("said");
         assert!(problem.contains("could not save"), "{problem}");
-        std::fs::remove_file(&folder).unwrap();
-        std::fs::create_dir(&folder).unwrap();
-        store.put(said("b", noon() + 1));
-        store.save();
+        let Landing::Later(landed) = landing else {
+            panic!("a disk-backed save lands later")
+        };
+        assert!(
+            landed.recv_blocking().unwrap().is_err(),
+            "the waiter is told"
+        );
+        std::fs::remove_file(&dir).unwrap();
+        store.put(said("a", noon() + 1));
         studio_settings::writes_done();
         assert_eq!(store.problem(), None);
-        assert!(restart(&path).get("b").is_some());
+        assert!(kept(&dir, "a").is_some());
     }
 
     /// Third review of PR #232, finding 8: a trace of many calls, each within its own bounds,
-    /// is still one session within the session's budget; its earliest work goes, said.
+    /// is still one session within the session's budget; its earliest work goes, counted and
+    /// said where it was when the session is shown.
     #[test]
     fn a_long_trace_keeps_its_latest_work_within_the_budget() {
         let mut store = SessionStore::in_memory();
@@ -1858,13 +2065,15 @@ mod tests {
                 icon: None,
             })
         };
-        long.entries = vec![SavedEntry::Trace {
+        long.entries = vec![Arc::new(SavedEntry::Trace {
             seconds: 1,
             model: Some("m".repeat(64 << 10)),
+            earlier: 0,
             steps: vec![
                 SavedStep::Phase {
                     items: (0..17).map(call).collect(),
                     hidden: false,
+                    earlier: 0,
                 },
                 SavedStep::Note {
                     text: "between".to_owned(),
@@ -1872,20 +2081,31 @@ mod tests {
                 SavedStep::Phase {
                     items: (17..34).map(call).collect(),
                     hidden: false,
+                    earlier: 0,
                 },
             ],
-        }];
+        })];
         long.title = "x".repeat(1 << 20);
         store.put(long);
         let kept = store.get("long").unwrap();
         assert!(size(kept) <= SESSION_BYTES, "{} bytes", size(kept));
         assert!(kept.title.len() <= BUDGET.meta_bytes);
-        let SavedEntry::Trace { steps, model, .. } = &kept.entries[0] else {
+        let SavedEntry::Trace {
+            steps,
+            model,
+            earlier,
+            ..
+        } = &*kept.entries[0]
+        else {
             panic!("the trace is kept")
         };
         assert!(model.as_ref().unwrap().len() <= BUDGET.meta_bytes);
-        let gone = earlier_work_of(&steps[0]).expect("what went is said first");
-        let SavedStep::Phase { items, .. } = steps.last().unwrap() else {
+        let SavedStep::Phase {
+            items,
+            earlier: items_gone,
+            ..
+        } = steps.last().unwrap()
+        else {
             panic!("the latest phase is kept")
         };
         let SavedItem::Call(last) = items.last().unwrap() else {
@@ -1895,98 +2115,33 @@ mod tests {
             last.title.starts_with("call 33 "),
             "the latest call is kept"
         );
+        let gone = earlier + items_gone;
         assert!(gone >= 3, "the earliest steps and calls went: {gone}");
-    }
-
-    /// The length of the file the store would write, from the sizes it measured as it took each
-    /// session: serializing the whole store after every change would make a test of a full
-    /// file quadratic, and starve the tests running beside it.
-    fn written_len(store: &SessionStore) -> usize {
-        let sessions = store.sessions.len();
-        file_bytes(store.dropped, std::iter::empty()).len()
-            + store.sessions.iter().map(|held| held.bytes).sum::<usize>()
-            + sessions.saturating_sub(1)
-    }
-
-    /// Third review of PR #232, finding 8: open sessions are never let go, so together they can
-    /// pass the file's budget. Then nothing is written, the last file stays readable as it was,
-    /// and the person is told; the file is written again once it fits.
-    #[test]
-    fn a_history_too_large_to_read_is_never_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut store = SessionStore::load(path.clone());
-        store.put(said("small", noon()));
-        studio_settings::writes_done();
-        let open = FILE_BYTES / SESSION_BYTES + 8;
-        let text = "w".repeat(BUDGET.entry_bytes - 1024);
-        let mut last_fitting = None;
-        for n in 0..open {
-            let id = format!("open{n}");
-            store.pin(&id);
-            let mut held = session(&id, noon() + 1 + n as u64);
-            held.entries = (0..SESSION_BYTES / BUDGET.entry_bytes)
-                .map(|_| SavedEntry::Reply { text: text.clone() })
-                .collect();
-            store.put(held);
-            if written_len(&store) <= FILE_BYTES {
-                last_fitting = Some(n);
-            }
-        }
-        assert_eq!(
-            written_len(&store),
-            store.to_json().len(),
-            "measured as written"
-        );
-        let last_fitting = last_fitting.expect("some fit");
-        assert!(last_fitting + 1 < open, "the case is real");
-        studio_settings::writes_done();
-        let problem = store.problem().expect("said");
-        assert!(problem.contains("did not save"), "{problem}");
-        let written = std::fs::metadata(&path).unwrap().len() as usize;
-        assert!(written <= FILE_BYTES, "{written} bytes written");
-        let kept = restart(&path);
-        assert_eq!(kept.kept(), &Kept::Owned, "the last file is still read");
-        assert!(kept.get("small").is_some());
-        // Saves waiting are merged, the newest written: which state that fit was written last
-        // depends on how far the write thread kept up. Whichever it was, it is one the store
-        // held, and none past the last that fit.
+        let restored = restore(kept, Instant::now());
+        let EntryKind::Trace(trace) = &restored.entries[0].kind else {
+            panic!()
+        };
         assert!(
-            (last_fitting + 1..open).all(|n| kept.get(&format!("open{n}")).is_none()),
-            "no file past the budget was written"
+            matches!(&trace.steps[0], Step::Note { text, .. } if *text == earlier_work(gone)),
+            "what went is said first"
         );
-        let held = (0..=last_fitting)
-            .take_while(|n| kept.get(&format!("open{n}")).is_some())
-            .count();
-        assert!(
-            (held..=last_fitting).all(|n| kept.get(&format!("open{n}")).is_none()),
-            "the file is a state the store held: the first {held} sessions opened"
-        );
-        for n in 0..open {
-            store.unpin(&format!("open{n}"));
-        }
-        store.put(said("after", noon() + 10_000));
-        studio_settings::writes_done();
-        assert_eq!(store.problem(), None);
-        let again = restart(&path);
-        assert!(again.get("after").is_some());
-        assert!(std::fs::metadata(&path).unwrap().len() as usize <= FILE_BYTES);
     }
 
-    /// Saves made one after another are written as one, the newest: the file ends as the store
+    /// Saves made one after another are written as one, the newest: the files end as the store
     /// stands.
     #[test]
     fn saves_in_a_row_land_as_the_newest() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
-        let mut store = SessionStore::load(path.clone());
+        let mut store = SessionStore::load(dir.path().to_owned());
         for n in 0..50 {
+            let mut changed = said("a", noon() + n);
+            changed.draft = format!("draft {n}");
+            store.put(changed);
             store.put(said(&format!("s{n}"), noon() + n));
-            store.save();
         }
-        let again = restart(&path);
-        assert_eq!(again.sessions().len(), 50);
+        let again = restart(dir.path());
         assert_eq!(again.sessions(), store.sessions());
+        assert_eq!(kept(dir.path(), "a").unwrap().draft, "draft 49");
     }
 
     #[test]
@@ -2016,40 +2171,125 @@ mod tests {
             Some("… 51 earlier lines were not kept")
         );
 
-        // A session: its earliest entries go whole, a notice in their place.
+        // A session: its earliest entries go whole, counted, and said when it is shown.
         let mut long = session("long", noon());
         let reply = "word ".repeat(20_000);
         for n in 0..12 {
-            long.entries.push(SavedEntry::User {
+            long.entries.push(Arc::new(SavedEntry::User {
                 text: format!("message {n}"),
-            });
-            long.entries.push(SavedEntry::Reply {
+            }));
+            long.entries.push(Arc::new(SavedEntry::Reply {
                 text: reply.clone(),
-            });
+            }));
         }
         let mut store = SessionStore::in_memory();
-        store.put(long);
-        let kept = &store.get("long").unwrap().entries;
-        assert!(size(store.get("long").unwrap()) <= SESSION_BYTES + 1_000);
-        let Some(gone) = earlier_entries_of(&kept[0]) else {
-            panic!("{:?}", kept[0])
-        };
-        assert_eq!(gone + kept.len() - 1, 24, "every entry kept or counted");
-        assert!(
-            kept[1..]
-                .iter()
-                .all(|entry| earlier_entries_of(entry).is_none()),
-            "one notice"
+        store.put(long.clone());
+        let kept = store.get("long").unwrap();
+        assert!(size(kept) <= SESSION_BYTES);
+        assert_eq!(
+            kept.earlier as usize + kept.entries.len(),
+            24,
+            "kept or counted"
         );
-        assert!(matches!(kept.last(), Some(SavedEntry::Reply { text }) if *text == reply));
-        // Kept again with more, the notice counts all that went.
-        let mut again = store.get("long").unwrap().clone();
-        again.entries.push(SavedEntry::Reply {
+        assert!(
+            matches!(&*kept.entries[kept.entries.len() - 1], SavedEntry::Reply { text } if *text == reply)
+        );
+        let restored = restore(kept, Instant::now());
+        assert!(matches!(
+            &restored.entries[0].kind,
+            EntryKind::Notice { text, .. } if *text == earlier_entries(kept.earlier)
+        ));
+        // Kept again with more, from where it began, the count is of all that went.
+        long.entries.push(Arc::new(SavedEntry::Reply {
             text: reply.clone(),
-        });
-        store.put(again);
-        let kept = &store.get("long").unwrap().entries;
-        assert_eq!(earlier_entries_of(&kept[0]).unwrap() + kept.len() - 1, 25);
+        }));
+        store.put(long);
+        let kept = store.get("long").unwrap();
+        assert_eq!(kept.earlier as usize + kept.entries.len(), 25);
+    }
+
+    /// A turn's progress is kept in its journal, beside its file, and a session read after
+    /// Studio stopped without quitting (no quit path, only the records on disk) holds the
+    /// message it sent and what the agent did after, says the turn was cut off, and is written
+    /// back with its journal folded in.
+    #[test]
+    fn a_crash_mid_turn_loses_nothing_kept_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
+        let mut running = said("a", noon());
+        running.working = true;
+        running.journal = 1;
+        let revision = store.submit(running.clone()).unwrap();
+        let Landing::Later(landed) = store.landing("a", revision) else {
+            panic!()
+        };
+        store.apply("a", revision, prepare(running.clone()));
+        assert_eq!(
+            landed.recv_blocking().unwrap(),
+            Ok(()),
+            "the message is on disk"
+        );
+        let reply = |text: &str| SavedEntry::Reply {
+            text: text.to_owned(),
+        };
+        let mut head = running.head();
+        let step = |seq: u64, ops: Vec<Op>, head: &Head| Record {
+            seq,
+            after: seq - 1,
+            head: head.clone(),
+            ops,
+        };
+        let mut ops = Vec::new();
+        crate::journal::diff(1, None, &reply("Looking"), &mut ops);
+        head.model_name = Some("claude".to_owned());
+        let landed = [
+            store.append("a", step(2, ops, &head)),
+            store.append(
+                "a",
+                step(
+                    3,
+                    vec![Op::Text {
+                        at: 1,
+                        from: 7,
+                        text: " at it now.".to_owned(),
+                    }],
+                    &head,
+                ),
+            ),
+        ];
+        for landing in landed {
+            let Landing::Later(landed) = landing else {
+                panic!()
+            };
+            assert_eq!(landed.recv_blocking().unwrap(), Ok(Appended::Kept));
+        }
+        assert!(journal_path(dir.path(), "a").exists());
+        // Studio is killed here: no quit, nothing more written.
+        drop(store);
+
+        let mut again = restart(dir.path());
+        let restored = full(&mut again, "a").unwrap();
+        let texts: Vec<&SavedEntry> = restored.entries.iter().map(|entry| &**entry).collect();
+        assert_eq!(
+            texts,
+            [
+                &SavedEntry::User {
+                    text: "hello from a".to_owned()
+                },
+                &reply("Looking at it now."),
+                &SavedEntry::Notice {
+                    text: CRASH_NOTICE.to_owned(),
+                    error: false
+                },
+            ]
+        );
+        assert_eq!(restored.model_name.as_deref(), Some("claude"));
+        assert!(!restored.working);
+        // Written back, folded: read again, it says so once, and the journal is gone.
+        studio_settings::writes_done();
+        assert!(!journal_path(dir.path(), "a").exists());
+        let again = kept(dir.path(), "a").unwrap();
+        assert_eq!(again.entries.len(), 3);
     }
 
     #[test]

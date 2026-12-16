@@ -370,6 +370,9 @@ pub struct Conversation {
     written: HashMap<ItemId, Written>,
     /// Entries whose height may have changed since the panel last measured them.
     changed: Vec<usize>,
+    /// Entries whose kept form may have changed since the session last took it
+    /// ([`Self::take_touched`]): a change to keep or to journal is made of these alone.
+    touched: std::collections::BTreeSet<usize>,
     /// Replies whose words still wait to be shown: a tick visits these, not the history
     /// (second review, finding 16).
     streaming: std::collections::BTreeSet<usize>,
@@ -394,10 +397,22 @@ impl Conversation {
         changed
     }
 
+    /// Entry `index` changed: it is measured again, and its kept form taken again.
+    fn touch(&mut self, index: usize) {
+        self.changed.push(index);
+        self.touched.insert(index);
+    }
+
+    /// The entries whose kept form may have changed since the last call.
+    pub fn take_touched(&mut self) -> std::collections::BTreeSet<usize> {
+        std::mem::take(&mut self.touched)
+    }
+
     pub(crate) fn push(&mut self, kind: EntryKind, appeared: Instant) -> usize {
         let streaming = matches!(&kind, EntryKind::Reply(reply) if !reply.pacer.is_done());
         self.entries.push(Entry { kind, appeared });
         let index = self.entries.len() - 1;
+        self.touched.insert(index);
         if streaming {
             self.streaming.insert(index);
         }
@@ -475,7 +490,7 @@ impl Conversation {
         text.push_str(&reply.pacer.flush());
         let parts = std::mem::take(&mut reply.parts);
         *reply = Reply::default();
-        self.changed.push(reply_index);
+        self.touch(reply_index);
         let text = text.trim().to_owned();
         if text.is_empty() {
             return;
@@ -489,7 +504,7 @@ impl Conversation {
             }
         }
         self.unsettle(trace);
-        self.changed.push(trace);
+        self.touch(trace);
     }
 
     /// Text into message `item` of `turn`: into its own part of its turn's reply (bounded).
@@ -507,7 +522,7 @@ impl Conversation {
                     part.push_str(text);
                     bounded_end(part, BUDGET.live_text_bytes);
                     *shown = joined(parts).trim().to_owned();
-                    self.changed.push(entry);
+                    self.touch(entry);
                 }
                 return;
             }
@@ -559,6 +574,8 @@ impl Conversation {
             reply.follow_parts(now);
         }
         self.streaming.insert(index);
+        // The words wait in the pacer, which the kept form holds.
+        self.touched.insert(index);
     }
 
     /// Message `item`'s whole text, as the agent gives it at its end: it replaces exactly that
@@ -581,7 +598,7 @@ impl Conversation {
                 *part = whole;
                 reply.follow_parts(now);
                 self.streaming.insert(index);
-                self.changed.push(index);
+                self.touch(index);
             }
             Some(Written::Note(entry, step)) => {
                 if let EntryKind::Trace(trace) = &mut self.entries[entry].kind
@@ -590,7 +607,7 @@ impl Conversation {
                 {
                     *part = whole;
                     *text = joined(parts).trim().to_owned();
-                    self.changed.push(entry);
+                    self.touch(entry);
                 }
             }
             None => {}
@@ -672,7 +689,7 @@ impl Conversation {
                             }
                             Item::Call(call) => push_output(&mut call.call.output, &text),
                         }
-                        self.changed.push(entry);
+                        self.touch(entry);
                     }
                 }
                 Some(Place::Hidden) | None => {}
@@ -722,7 +739,7 @@ impl Conversation {
                                     call.finished = Some(now);
                                 }
                             }
-                            self.changed.push(entry);
+                            self.touch(entry);
                         }
                     }
                     Some(Place::Hidden) | None => {}
@@ -735,7 +752,7 @@ impl Conversation {
                     && let Some((entry, call)) = self.call_mut(item)
                 {
                     call.status = ToolStatus::Waiting;
-                    self.changed.push(entry);
+                    self.touch(entry);
                 }
                 self.approvals.push_back((approval, now));
             }
@@ -835,7 +852,7 @@ impl Conversation {
             }),
         });
         let at = phase.items.len() - 1;
-        self.changed.push(entry);
+        self.touch(entry);
         self.items.insert(item, Place::Trace(entry, step, at));
     }
 
@@ -861,7 +878,7 @@ impl Conversation {
                 phase.follow(false, now);
             }
             trace.open.set(0., now, true);
-            self.changed.push(index);
+            self.touch(index);
             self.unsettle(index);
         }
         self.traces.remove(&turn);
@@ -897,7 +914,7 @@ impl Conversation {
             && call.status == ToolStatus::Waiting
         {
             call.status = ToolStatus::Running;
-            self.changed.push(entry);
+            self.touch(entry);
         }
         Some(approval)
     }
@@ -923,6 +940,7 @@ impl Conversation {
             };
             if let Some(more) = more {
                 reply.shown.push_str(&more);
+                // What is shown moved; what is kept (shown and waiting) did not.
                 self.changed.push(index);
                 moved = true;
             }
@@ -986,6 +1004,7 @@ impl Conversation {
             phase.toggled = Some(open);
         }
         self.unsettle(fold.entry());
+        // A fold is how it is drawn, not what is kept.
         self.changed.push(fold.entry());
     }
 

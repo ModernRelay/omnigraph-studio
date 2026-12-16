@@ -15,7 +15,7 @@
 //! ([`DemoProvider`]): nothing runs and nothing is sent. Running an agent on this computer is
 //! the next step (spec 056).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,10 @@ use studio_ui::motion as studio_motion;
 
 use crate::clock::DrivenClock;
 use crate::conversation::{Conversation, EntryKind, Fold};
+use crate::history::{Appended, Landing, ReadOne};
+use crate::journal::{self, Head, Record};
 use crate::motion::time;
-use crate::sessions::{self, SavedSession, SessionStore, now_ms};
+use crate::sessions::{self, SavedEntry, SavedSession, SessionRow, SessionStore, now_ms};
 
 /// What a reply shows while it is written, after its last word.
 const CARET: &str = " \u{258D}";
@@ -98,7 +100,47 @@ pub struct LiveSession {
     /// moment [`Session::say`] takes one until its `TurnEnded` is drawn. What keeps the session,
     /// its agent and its events while work is under way (third review of PR #232, finding 7).
     accepted: usize,
+    /// Messages the person sent that wait for their session's file to hold them before the
+    /// agent is given them, in the order sent.
+    outbox: VecDeque<Outgoing>,
+    tickets: u64,
+    /// While a session the list showed from its index is read in full: the messages written
+    /// meanwhile, sent once it is.
+    opening: Option<Vec<String>>,
+    /// The kept form of each of its entries from `lead` on, as last taken: what the store is
+    /// given, shared, and what its journal's records are made from.
+    kept: Vec<Arc<SavedEntry>>,
+    /// Entries shown before the kept ones that are not the session's own: the notice that
+    /// stands for those its bounds let go.
+    lead: usize,
+    /// The ordinal of its first kept entry: how many of its entries were let go before it.
+    origin: u64,
+    /// Whether an entry's kept form changed since the store was last given the session.
+    unkept: bool,
+    /// The head and draft the store was last given.
+    submitted: Option<(Head, String)>,
+    /// Its journal's chain as this session has made it.
+    journal: Chain,
+    journal_flush: Option<Task<()>>,
     last_tick: Option<Instant>,
+}
+
+/// A message the person sent, waiting for the save that holds it to land.
+struct Outgoing {
+    text: String,
+    ticket: u64,
+    landed: Option<Result<(), String>>,
+}
+
+/// The state of a session's journal ([`crate::journal`]): the one its last record made (or its
+/// file holds), and each kept entry as that state has it.
+#[derive(Default)]
+struct Chain {
+    seq: u64,
+    entries: Vec<Arc<SavedEntry>>,
+    head: Option<Head>,
+    /// Kept entries changed since the last record, by their place among the kept.
+    unjournaled: BTreeSet<usize>,
 }
 
 impl EventEmitter<LiveEvent> for LiveSession {}
@@ -138,7 +180,8 @@ pub(crate) fn all(cx: &App) -> Vec<Entity<LiveSession>> {
 }
 
 /// The session `id` as it runs: the one already running, or the kept one made live (its agent
-/// starts when the person next writes). `None` for an id neither runs nor is kept.
+/// starts when the person next writes). One the list showed from its index is read in full,
+/// off the main thread, and shown once it is. `None` for an id neither runs nor is kept.
 pub(crate) fn live(
     id: &str,
     store: &Entity<SessionStore>,
@@ -147,9 +190,14 @@ pub(crate) fn live(
     if let Some(running) = running(id, cx) {
         return Some(running);
     }
-    let saved = store.read(cx).get(id).cloned()?;
+    let held = store.read(cx).get(id).cloned();
+    let row = store.read(cx).row(id).cloned();
     let store = store.clone();
-    let live = cx.new(|cx| LiveSession::restored(store, &saved, cx));
+    let live = match (held, row) {
+        (Some(saved), _) => cx.new(|cx| LiveSession::restored(store, &saved, cx)),
+        (None, Some(row)) => cx.new(|cx| LiveSession::opening(store, &row, cx)),
+        (None, None) => return None,
+    };
     register(&live, cx);
     Some(live)
 }
@@ -197,6 +245,29 @@ pub(crate) fn end_all(
     }
 }
 
+/// What Studio's write thread says back, waited for without holding a thread. Under test it is
+/// looked at on the executor's clock, as the agent's events are ([`TEST_POLL`]): the write
+/// thread's send would wake the task from a thread GPUI's test scheduler does not own. `None`
+/// when the write thread said nothing (it stopped).
+async fn landed<T>(landing: Landing<T>, cx: &mut gpui::AsyncApp) -> Option<T> {
+    let landed = match landing {
+        Landing::Now(value) => return Some(value),
+        Landing::Later(landed) => landed,
+    };
+    if !cx.background_executor().is_test() {
+        return landed.recv().await.ok();
+    }
+    loop {
+        match landed.try_recv() {
+            Ok(value) => return Some(value),
+            Err(smol::channel::TryRecvError::Closed) => return None,
+            Err(smol::channel::TryRecvError::Empty) => {
+                cx.background_executor().timer(TEST_POLL).await;
+            }
+        }
+    }
+}
+
 fn register(live: &Entity<LiveSession>, cx: &mut App) {
     let id = live.read(cx).id.clone();
     let sessions = cx.default_global::<LiveSessions>();
@@ -237,6 +308,16 @@ impl LiveSession {
             _clock: None,
             ticker: None,
             accepted: 0,
+            outbox: VecDeque::new(),
+            tickets: 0,
+            opening: None,
+            kept: Vec::new(),
+            lead: 0,
+            origin: 0,
+            unkept: false,
+            submitted: None,
+            journal: Chain::default(),
+            journal_flush: None,
             last_tick: None,
         }
     }
@@ -244,19 +325,96 @@ impl LiveSession {
     /// A kept session, shown as it was; its agent starts when the person next writes.
     fn restored(store: Entity<SessionStore>, saved: &SavedSession, cx: &mut Context<Self>) -> Self {
         let mut live = Self::new(store, saved.id.clone(), cx);
+        live.take_saved(saved, cx);
+        live
+    }
+
+    /// A session the list shows from its index, read in full off the main thread: shown empty
+    /// under its title until it is, and nothing of it kept meanwhile, so what it holds is
+    /// never written over.
+    fn opening(store: Entity<SessionStore>, row: &SessionRow, cx: &mut Context<Self>) -> Self {
+        let mut live = Self::new(store.clone(), row.id.clone(), cx);
+        live.title = row.title.clone();
+        live.created_ms = row.created_ms;
+        live.opening = Some(Vec::new());
+        let id = row.id.clone();
+        let read = store.read(cx).open(&id);
+        cx.spawn(async move |this, cx| {
+            let read = landed(read, cx).await.unwrap_or(ReadOne::Missing);
+            let opened = store.update(cx, |store, cx| {
+                let opened = store.opened(&id, read);
+                cx.notify();
+                opened
+            });
+            this.update(cx, |this, cx| this.open(opened, cx)).ok();
+        })
+        .detach();
+        live
+    }
+
+    /// The session read in full: shown as it was, and what was written while it was read is
+    /// sent now.
+    fn open(&mut self, opened: Result<SavedSession, String>, cx: &mut Context<Self>) {
+        // Opened once: a second read's answer would replace what was shown and said since.
+        let Some(waiting) = self.opening.take() else {
+            return;
+        };
+        match opened {
+            Ok(saved) => {
+                self.take_saved(&saved, cx);
+                cx.emit(LiveEvent::Named);
+            }
+            Err(why) => {
+                let now = studio_motion::now(cx);
+                self.conversation.push(
+                    EntryKind::Notice {
+                        text: format!("Studio could not open this session. {why}"),
+                        error: true,
+                    },
+                    now,
+                );
+            }
+        }
+        let rows = self.conversation.entries.len();
+        cx.emit(LiveEvent::Changed {
+            changed: (0..rows).collect(),
+            rows,
+        });
+        self.after_change(cx);
+        for text in waiting {
+            self.say(text, cx);
+        }
+        self.release_if_idle(cx);
+    }
+
+    /// Takes in a kept session: its conversation restored, its kept form and its journal's
+    /// state as the store has them, so nothing is taken again until it changes.
+    fn take_saved(&mut self, saved: &SavedSession, cx: &mut Context<Self>) {
         let now = studio_motion::now(cx);
-        live.title = saved.title.clone();
-        live.created_ms = saved.created_ms;
-        live.conversation = sessions::restore(saved, now);
+        self.title = saved.title.clone();
+        self.created_ms = saved.created_ms;
+        self.conversation = sessions::restore(saved, now);
+        self.lead = self.conversation.entries.len() - saved.entries.len();
+        self.origin = saved.earlier;
+        self.kept = saved.entries.clone();
+        self.unkept = false;
+        self.submitted = Some((saved.head(), saved.draft.clone()));
+        self.journal = Chain {
+            seq: saved.journal,
+            entries: saved.entries.clone(),
+            head: Some(saved.head()),
+            unjournaled: BTreeSet::new(),
+        };
         if !saved.draft.is_empty()
-            && let Some(buffer) = live.draft.read(cx).as_singleton()
+            && let Some(buffer) = self.draft.read(cx).as_singleton()
+            && buffer.read(cx).is_empty()
         {
             buffer.update(cx, |buffer, cx| buffer.set_text(saved.draft.as_str(), cx));
         }
-        let every: Vec<usize> = (0..live.conversation.entries.len()).collect();
-        live.refresh_markdown(&every, cx);
-        live.conversation.take_changed();
-        live
+        let every: Vec<usize> = (0..self.conversation.entries.len()).collect();
+        self.refresh_markdown(&every, cx);
+        self.conversation.take_changed();
+        self.conversation.take_touched();
     }
 
     /// A view shows it.
@@ -526,7 +684,127 @@ impl LiveSession {
             changed,
             rows: self.conversation.entries.len(),
         });
+        // While its agent works, what it does is appended to the journal at most every
+        // `journal_every`, in one step of what changed meanwhile.
+        if self.busy() && self.journal_flush.is_none() && self.opening.is_none() {
+            self.journal_flush = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(agent_provider::BUDGET.journal_every)
+                    .await;
+                this.update(cx, |this, cx| this.flush_journal(cx)).ok();
+            }));
+        }
         cx.notify();
+    }
+
+    /// Takes the kept form of the entries that changed since it was last taken: the work of
+    /// what changed, never of the whole conversation.
+    fn take_kept(&mut self, now: Instant) {
+        for index in self.conversation.take_touched() {
+            let Some(at) = index.checked_sub(self.lead) else {
+                continue;
+            };
+            // Entries only ever come at the end, so one is never missed; were one, it is taken.
+            while self.kept.len() < at {
+                let missed = self.kept.len() + self.lead;
+                if let Some(entry) = self.conversation.entries.get(missed) {
+                    self.kept
+                        .push(Arc::new(sessions::snapshot_entry(entry, now)));
+                    self.journal.unjournaled.insert(missed - self.lead);
+                }
+            }
+            let Some(entry) = self.conversation.entries.get(index) else {
+                continue;
+            };
+            let saved = sessions::snapshot_entry(entry, now);
+            match self.kept.get_mut(at) {
+                Some(kept) if **kept == saved => continue,
+                Some(kept) => *kept = Arc::new(saved),
+                None => self.kept.push(Arc::new(saved)),
+            }
+            self.unkept = true;
+            self.journal.unjournaled.insert(at);
+        }
+    }
+
+    /// The session's head as it stands now.
+    fn head(&self, working: bool) -> Head {
+        Head {
+            title: self.title.clone(),
+            created_ms: self.created_ms,
+            updated_ms: now_ms(),
+            model_name: self.conversation.model.clone(),
+            usage: self
+                .conversation
+                .usage
+                .map(|usage| (usage.used, usage.window)),
+            working,
+        }
+    }
+
+    /// Appends what changed since the journal's last step, as one record: the changed entries'
+    /// differences only. A step too large, or a journal full, has the session written whole
+    /// instead.
+    fn flush_journal(&mut self, cx: &mut Context<Self>) {
+        self.journal_flush = None;
+        if self.opening.is_some() {
+            return;
+        }
+        // Nothing of this session is on disk yet for a record to follow: it is written whole.
+        if self.submitted.is_none() {
+            self.persist(cx);
+            return;
+        }
+        let now = studio_motion::now(cx);
+        self.take_kept(now);
+        let head = self.head(self.busy());
+        let mut ops = Vec::new();
+        for at in std::mem::take(&mut self.journal.unjournaled) {
+            let Some(new) = self.kept.get(at) else {
+                continue;
+            };
+            let old = self.journal.entries.get(at);
+            if old.is_some_and(|old| Arc::ptr_eq(old, new)) {
+                continue;
+            }
+            journal::diff(
+                self.origin + at as u64,
+                old.map(|old| &**old),
+                new,
+                &mut ops,
+            );
+            match self.journal.entries.get_mut(at) {
+                Some(old) => *old = new.clone(),
+                None => self.journal.entries.push(new.clone()),
+            }
+        }
+        if ops.is_empty()
+            && self
+                .journal
+                .head
+                .as_ref()
+                .is_some_and(|kept| kept.same_as(&head))
+        {
+            return;
+        }
+        let record = Record {
+            seq: self.journal.seq + 1,
+            after: self.journal.seq,
+            head: head.clone(),
+            ops,
+        };
+        self.journal.seq += 1;
+        self.journal.head = Some(head);
+        let appended = self.store.read(cx).append(&self.id, record);
+        cx.spawn(async move |this, cx| {
+            if landed(appended, cx).await != Some(Ok(Appended::Kept)) {
+                // Not appended: the session is written whole, which holds this step and folds
+                // the journal in. A record after it follows a state the journal does not
+                // hold, so nothing after it is read over an older file.
+                this.update(cx, |this, cx| this.persist(cx)).ok();
+            }
+        })
+        .detach();
     }
 
     fn send_command(&self, command: Command) {
@@ -535,8 +813,14 @@ impl LiveSession {
         }
     }
 
-    /// The person writes `text` to the agent, starting it if it is not running.
+    /// The person writes `text` to the agent, starting it if it is not running. The message is
+    /// written ahead: the agent is given it once the session's file holds it.
     pub(crate) fn say(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(waiting) = &mut self.opening {
+            waiting.push(text);
+            cx.notify();
+            return;
+        }
         let now = studio_motion::now(cx);
         // A message over the budget is refused here, where the person is, and not sent; the
         // composer keeps it (round 2 of PR #232's review, finding 9).
@@ -549,14 +833,79 @@ impl LiveSession {
             self.rename(sessions::title_from(&text), cx);
         }
         self.conversation.push_user(text.clone(), now);
+        self.tickets += 1;
+        let ticket = self.tickets;
+        self.outbox.push_back(Outgoing {
+            text,
+            ticket,
+            landed: None,
+        });
         self.after_change(cx);
-        if self.ensure_session(cx)
-            && let Some(session) = &self.session
-            && session.say(text)
-        {
-            self.accepted += 1;
+        let landing = match self.persist(cx) {
+            Some(revision) => self.store.read(cx).landing(&self.id, revision),
+            None => Landing::Now(Err("This session is not kept.".to_owned())),
+        };
+        match landing {
+            Landing::Now(result) => self.landed(ticket, result, cx),
+            later => {
+                // Detached: the message holds the session ([`Self::busy`]) until it is sent.
+                cx.spawn(async move |this, cx| {
+                    let result = landed(later, cx)
+                        .await
+                        .unwrap_or_else(|| Err("Studio's writes stopped.".to_owned()));
+                    this.update(cx, |this, cx| this.landed(ticket, result, cx))
+                        .ok();
+                })
+                .detach();
+            }
         }
-        self.persist(cx);
+    }
+
+    /// Message `ticket`'s save landed, or failed: the messages at the front of the outbox
+    /// whose saves landed are given to the agent, in the order sent; one that could not be
+    /// kept is not sent, and the conversation says so.
+    fn landed(&mut self, ticket: u64, result: Result<(), String>, cx: &mut Context<Self>) {
+        let Some(waiting) = self.outbox.iter_mut().find(|out| out.ticket == ticket) else {
+            // Withdrawn by Stop.
+            return;
+        };
+        waiting.landed = Some(result);
+        while let Some(out) = self.outbox.front()
+            && out.landed.is_some()
+        {
+            let Some(out) = self.outbox.pop_front() else {
+                break;
+            };
+            match out.landed {
+                Some(Ok(())) => {
+                    if self.ensure_session(cx)
+                        && let Some(session) = &self.session
+                        && session.say(out.text)
+                    {
+                        self.accepted += 1;
+                    }
+                }
+                Some(Err(why)) => {
+                    let now = studio_motion::now(cx);
+                    self.conversation.push(
+                        EntryKind::Notice {
+                            text: format!(
+                                "This message was not sent: Studio could not keep it on disk \
+                                 first. {why}"
+                            ),
+                            error: true,
+                        },
+                        now,
+                    );
+                }
+                None => {}
+            }
+        }
+        self.after_change(cx);
+        if !self.busy() {
+            self.persist(cx);
+            self.release_if_idle(cx);
+        }
     }
 
     pub(crate) fn rename(&mut self, title: impl Into<String>, cx: &mut Context<Self>) {
@@ -568,19 +917,20 @@ impl LiveSession {
         }
     }
 
-    /// Keeps the session in the store, as it is now. A session with nothing said in it and
-    /// nothing written in its composer is not kept; one with only a draft is (round 2 of PR
-    /// #232's review, finding 10). The session is bounded and measured on the background
-    /// executor, and only put on the main thread; a newer keep replaces one still being made
-    /// ready, so a burst of changes is kept once, as it ends (finding 16).
-    pub(crate) fn persist(&mut self, cx: &mut Context<Self>) {
+    /// Keeps the session in the store, as it is now; the change's revision, if one was taken.
+    /// A session with nothing said in it and nothing written in its composer is not kept; one
+    /// with only a draft is (round 2 of PR #232's review, finding 10). Taking the change takes
+    /// the kept form of the entries that changed alone, and shares the rest with the store; the
+    /// session is bounded and measured on the background executor, and only put on the main
+    /// thread; a newer keep replaces one still being made ready, so a burst of changes is kept
+    /// once, as it ends (finding 16).
+    pub(crate) fn persist(&mut self, cx: &mut Context<Self>) -> Option<sessions::Revision> {
         // The change is taken by the store now, on this thread, before anything is made ready:
         // reopening the session, quitting or deleting it sees it from here on, and an older
         // change still being made ready never lands over it (third review of PR #232, finding
         // 9). Making it ready (bounded and measured) is done off the main thread.
-        let Some((id, revision, session)) = self.submit(cx) else {
-            return;
-        };
+        let working = self.busy();
+        let (id, revision, session) = self.submit(working, cx)?;
         let store = self.store.clone();
         let prepared = cx
             .background_executor()
@@ -595,11 +945,13 @@ impl LiveSession {
             });
         })
         .detach();
+        Some(revision)
     }
 
-    /// [`Self::persist`] at once, on this thread: at quit, when nothing may wait.
+    /// [`Self::persist`] at once, on this thread: at quit, when nothing may wait. The turn quit
+    /// cut off has been said in the conversation, so the session is kept as no longer working.
     pub(crate) fn persist_now(&mut self, cx: &mut Context<Self>) {
-        let Some((id, revision, session)) = self.submit(cx) else {
+        let Some((id, revision, session)) = self.submit(false, cx) else {
             return;
         };
         self.store.update(cx, |store, cx| {
@@ -610,24 +962,47 @@ impl LiveSession {
 
     /// Gives the store the session's change, if it has one: the session as it is now, taken as
     /// its newest; or, when it holds nothing any more, its removal. The change's id, revision
-    /// and the session to make ready.
+    /// and the session to make ready. The session's file will hold a new state of its journal's
+    /// chain, which its next record follows.
     fn submit(
         &mut self,
+        working: bool,
         cx: &mut Context<Self>,
     ) -> Option<(String, sessions::Revision, Arc<SavedSession>)> {
-        match self.to_keep(cx) {
-            Keep::Session(session) => {
+        match self.change(working, cx) {
+            Keep::Session(head, draft) => {
+                let seq = self.journal.seq + 1;
                 // Shared with the store, not copied: the copy that bounds it is made off the
-                // main thread ([`sessions::prepare`]).
-                let session = Arc::new(*session);
-                let id = session.id.clone();
+                // main thread ([`sessions::prepare`]), of what a bound changes alone.
+                let session = Arc::new(SavedSession {
+                    id: self.id.clone(),
+                    title: head.title.clone(),
+                    created_ms: head.created_ms,
+                    updated_ms: head.updated_ms,
+                    model_name: head.model_name.clone(),
+                    usage: head.usage,
+                    earlier: self.origin,
+                    entries: self.kept.clone(),
+                    draft: draft.clone(),
+                    working,
+                    journal: seq,
+                });
                 let revision = self
                     .store
                     .update(cx, |store, _| store.submit(session.clone()))?;
-                Some((id, revision, session))
+                self.unkept = false;
+                self.submitted = Some((head.clone(), draft));
+                self.journal = Chain {
+                    seq,
+                    entries: self.kept.clone(),
+                    head: Some(head),
+                    unjournaled: BTreeSet::new(),
+                };
+                Some((self.id.clone(), revision, session))
             }
             Keep::Clear => {
                 let id = self.id.clone();
+                self.submitted = None;
                 self.store.update(cx, |store, cx| {
                     store.clear(&id);
                     cx.notify();
@@ -638,46 +1013,54 @@ impl LiveSession {
         }
     }
 
-    /// The session as it is now, to keep, or that it no longer holds anything the history had.
-    fn to_keep(&self, cx: &App) -> Keep {
+    /// The session's head and draft, to keep, if they or an entry changed since the store was
+    /// last given it; or that it no longer holds anything the history had. Nothing is kept
+    /// while it is being read.
+    fn change(&mut self, working: bool, cx: &mut Context<Self>) -> Keep {
+        if self.opening.is_some() {
+            return Keep::Nothing;
+        }
         let draft = self.draft.read(cx).snapshot(cx).text();
-        if self.conversation.entries.is_empty() && draft.trim().is_empty() {
+        let now = studio_motion::now(cx);
+        self.take_kept(now);
+        if self.kept.is_empty() && draft.trim().is_empty() {
             // A draft-only session whose draft was cleared leaves the history; one never kept
             // has nothing to clear.
-            return if self.store.read(cx).get(&self.id).is_some() {
+            return if self.store.read(cx).has(&self.id) {
                 Keep::Clear
             } else {
                 Keep::Nothing
             };
         }
-        let now = studio_motion::now(cx);
-        let mut session = SavedSession {
-            id: self.id.clone(),
-            title: self.title.clone(),
-            created_ms: self.created_ms,
-            updated_ms: now_ms(),
-            model_name: self.conversation.model.clone(),
-            usage: self
-                .conversation
-                .usage
-                .map(|usage| (usage.used, usage.window)),
-            entries: sessions::snapshot(&self.conversation, now),
-            draft,
-        };
+        let head = self.head(working);
         // A session is as recent as its last change: one only looked at keeps its time and
         // its place in the list.
-        if let Some(kept) = self.store.read(cx).get(&session.id) {
-            let updated = session.updated_ms;
-            session.updated_ms = kept.updated_ms;
-            if *kept == session {
-                return Keep::Nothing;
-            }
-            session.updated_ms = updated;
+        if !self.unkept
+            && self
+                .submitted
+                .as_ref()
+                .is_some_and(|(kept, kept_draft)| kept.same_as(&head) && *kept_draft == draft)
+        {
+            return Keep::Nothing;
         }
-        Keep::Session(Box::new(session))
+        Keep::Session(head, draft)
     }
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        // A message still being written ahead is not given to the agent now.
+        if !self.outbox.is_empty() {
+            self.outbox.clear();
+            let now = studio_motion::now(cx);
+            self.conversation.push(
+                EntryKind::Notice {
+                    text: "Stopped".to_owned(),
+                    error: false,
+                },
+                now,
+            );
+            self.after_change(cx);
+            self.persist(cx);
+        }
         self.send_command(Command::Interrupt);
         cx.notify();
     }
@@ -693,13 +1076,20 @@ impl LiveSession {
         self._clock = None;
     }
 
-    /// Whether its agent has work: a message the session accepted whose end the conversation
-    /// has not applied, or a turn the conversation shows running. One lifetime from acceptance
-    /// to the end drawn, which retention and quit both read (third review of PR #232, finding
-    /// 7): a turn that fails before its first event is taken keeps the session until its
-    /// failure is shown.
+    /// Whether its agent has work: a message sent and not given to it yet (being written
+    /// ahead, or waiting for the session to be read), one the session accepted whose end the
+    /// conversation has not applied, or a turn the conversation shows running. One lifetime
+    /// from sending to the end drawn, which retention, the journal and quit all read (third
+    /// review of PR #232, finding 7): a turn that fails before its first event is taken keeps
+    /// the session until its failure is shown.
     pub(crate) fn busy(&self) -> bool {
-        self.accepted > 0 || self.conversation.is_running()
+        self.accepted > 0
+            || !self.outbox.is_empty()
+            || self
+                .opening
+                .as_ref()
+                .is_some_and(|waiting| !waiting.is_empty())
+            || self.conversation.is_running()
     }
 
     /// Decides approval `id`, the card the person decided on, and no other: one that is no
@@ -779,7 +1169,8 @@ impl LiveSession {
 
 /// What a session gives the store when it is kept.
 enum Keep {
-    Session(Box<SavedSession>),
+    /// Its head and draft as they stand; its entries are those it keeps.
+    Session(Head, String),
     /// It holds nothing the history should keep any more.
     Clear,
     Nothing,
