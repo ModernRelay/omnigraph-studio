@@ -949,6 +949,15 @@ impl LiveSession {
         if exited {
             // Its program takes nothing more: its run is over once its tree is reaped.
             self.reap(cx);
+            // What its folder is now is looked at again for the next run: a folder that led
+            // elsewhere when this one started (and so refused it) is found as it is, never
+            // taken from the check that came before (fourth review of PR #232, finding 2).
+            if !self.demo {
+                let agents = cx.try_global::<LocalAgents>().cloned().unwrap_or_default();
+                if let Some(asked) = agents.asked(self.folder.as_deref()) {
+                    crate::launch::check_folder(asked, true, cx);
+                }
+            }
         }
         if self.conversation.is_streaming() {
             self.start_ticker(cx);

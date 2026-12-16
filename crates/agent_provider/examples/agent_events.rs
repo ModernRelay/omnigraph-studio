@@ -30,7 +30,8 @@ fn main() {
         resume: None,
         model: None,
         effort: None,
-        cwd: std::env::temp_dir(),
+        // Canonical, as the panel resolves it: an agent starts only where its folder leads.
+        cwd: std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir()),
         make_cwd: false,
         context: Default::default(),
     }) {
