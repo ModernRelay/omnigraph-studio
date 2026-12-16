@@ -9,6 +9,7 @@
 use std::time::Instant;
 
 use agent_provider::{Answer, Approval, Decision, ProviderId, ToolKind};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::inspect::{Inspection, inspect};
@@ -19,8 +20,8 @@ fn item_icon(name: &str) -> IconName {
     ds::icon::named(name).unwrap_or(IconName::Dash)
 }
 use gpui::{
-    AnyElement, App, Context, IntoElement, ParentElement, Render, SharedString, Styled, TextRun,
-    Window, canvas, div, list, prelude::*, px, relative,
+    AnyElement, App, Context, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
+    TextRun, Window, canvas, div, list, prelude::*, px, relative,
 };
 use markdown::{MarkdownElement, MarkdownFont, MarkdownStyle};
 use studio_actions::agent_chat::{Allow, Deny, PlayDemo, Send, SkipQuestion, Stop};
@@ -158,6 +159,9 @@ struct Front {
     reason: Option<String>,
 }
 
+/// A length set as an element is laid out, read by what is drawn after it or next frame.
+type Measured = Rc<Cell<Option<Pixels>>>;
+
 /// How many lines of what an approval authorizes show before the rest is folded, and how
 /// tall the opened whole may grow before it scrolls.
 const SHELF_LINES: usize = 12;
@@ -195,7 +199,23 @@ impl Render for AgentChatPanel {
                 .child(self.under.clone())
                 .into_any_element(),
         };
+        // The view's height bounds the part under the transcript, which is drawn again when it
+        // changes: a cached part keeps its own height whatever its surroundings.
+        let (room, part) = (self.room.clone(), self.under.clone());
+        let measure = canvas(
+            move |bounds, window, _| {
+                if room.get() != Some(bounds.size.height) {
+                    room.set(Some(bounds.size.height));
+                    window.on_next_frame(move |_, cx| part.update(cx, |_, cx| cx.notify()));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         v_flex()
+            .debug_selector(|| "agent-chat-view".into())
+            .relative()
             .key_context("AgentChat")
             .track_focus(&self.focus)
             // The view's keys act on its own session, the dock's or a tab's, before the
@@ -210,6 +230,7 @@ impl Render for AgentChatPanel {
             .bg(surface::document(cx))
             .child(div().flex_1().min_h_0().child(transcript))
             .child(under)
+            .child(measure)
     }
 }
 
@@ -343,7 +364,9 @@ impl AgentChatPanel {
             self.question_seen = asked;
         }
         let height = self.under_height.clone();
-        let content = self.render_bottom(now, window, cx);
+        let (composer_foot, below) = (Rc::new(Cell::new(None)), self.below_composer.clone());
+        let (details, beside) = (Rc::new(Cell::new(None)), self.beside_details.clone());
+        let content = self.render_bottom(now, (&composer_foot, &details), window, cx);
         v_flex()
             .size_full()
             .justify_end()
@@ -352,6 +375,20 @@ impl AgentChatPanel {
                     canvas(
                         move |bounds, window, _| {
                             let measured = bounds.size.height;
+                            // What bounds the interactions by the view's height (fourth review
+                            // of #235, finding 5), next frame when it changed: how far under the
+                            // composer's foot the part ends, and how tall it is beside an
+                            // approval's details.
+                            let under_composer = composer_foot
+                                .get()
+                                .map(|foot: Pixels| bounds.bottom() - foot);
+                            let rest = details.get().map(|details: Pixels| measured - details);
+                            for (held, now) in [(&below, under_composer), (&beside, rest)] {
+                                if now.is_some() && held.get() != now {
+                                    held.set(now);
+                                    window.request_animation_frame();
+                                }
+                            }
                             if height.get() != Some(measured) {
                                 height.set(Some(measured));
                                 // The shell lays the part out at its new height next frame.
@@ -959,15 +996,25 @@ impl AgentChatPanel {
             )
     }
 
+    /// Set as they are laid out: where the composer's foot is drawn, and how tall an
+    /// approval's details are.
     fn render_bottom(
         &mut self,
         now: Instant,
+        (composer_foot, details): (&Measured, &Measured),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let shelf = self.render_shelf(now, cx);
+        let shelf = self.render_shelf(now, details.clone(), cx);
+        let composer_foot = composer_foot.clone();
         let composer = self.render_composer(window, cx).into_any_element();
-        let card = self.render_question(cx);
+        // A question's card stands on the composer's foot and may rise to the view's top.
+        let card_room = self
+            .room
+            .get()
+            .zip(self.below_composer.get())
+            .map(|(room, below)| room - below);
+        let card = self.render_question(card_room, cx);
         let covered = card.is_some();
         let fade = self.card_progress(covered, now, studio_motion::enabled(cx));
         let composer = div()
@@ -984,6 +1031,14 @@ impl AgentChatPanel {
             .relative()
             .w_full()
             .child(composer)
+            .child(
+                canvas(
+                    move |bounds, _, _| composer_foot.set(Some(bounds.bottom())),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .children(card.map(|card| {
                 div()
                     .absolute()
@@ -1007,7 +1062,13 @@ impl AgentChatPanel {
     /// The approval in front, as a request card over the composer. Its buttons decide the card
     /// they were drawn on, by its identity, never "whatever is in front" when the click lands
     /// (round 2, finding 2).
-    fn render_shelf(&mut self, now: Instant, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// `measured`: how tall its details are drawn, set as they are laid out.
+    fn render_shelf(
+        &mut self,
+        now: Instant,
+        measured: Measured,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         // What the card shows of the approval in front, taken without copying what it would do:
         // that is inspected once per approval and kept (second review of PR #232, finding 16).
         let live = self.live.clone();
@@ -1114,6 +1175,13 @@ impl AgentChatPanel {
                     )
                 })
         });
+        // Its title line and its controls keep their height; its details take what the view's
+        // height leaves beside everything else under the transcript, between three lines and
+        // a bound, and scroll (fourth review of #235, finding 5).
+        let details_height = match (self.room.get(), self.beside_details.get()) {
+            (Some(room), Some(beside)) => (room - beside).clamp(px(LINE * 3.), px(SHELF_HEIGHT)),
+            _ => px(SHELF_HEIGHT),
+        };
         let card = ds::request_card(
             IconName::Lock,
             Color::Warning,
@@ -1124,18 +1192,31 @@ impl AgentChatPanel {
         .child(
             // Everything it authorizes, rows and lines alike, within one bound that scrolls:
             // no part of it can push the card past the window (third review, finding 11).
-            v_flex()
-                .id("agent-approval-body")
-                .max_h(px(SHELF_HEIGHT))
-                .overflow_y_scroll()
-                .children(approval.reason.clone().map(|reason| {
-                    div()
-                        .px(px(space::LG))
-                        .pt(px(space::SM))
-                        .child(text::meta(reason))
-                }))
-                .children(rows)
-                .children(detail),
+            div()
+                .relative()
+                .child(
+                    v_flex()
+                        .id("agent-approval-body")
+                        .debug_selector(|| "agent-approval-body".into())
+                        .max_h(details_height)
+                        .overflow_y_scroll()
+                        .children(approval.reason.clone().map(|reason| {
+                            div()
+                                .px(px(space::LG))
+                                .pt(px(space::SM))
+                                .child(text::meta(reason))
+                        }))
+                        .children(rows)
+                        .children(detail),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _, _| measured.set(Some(bounds.size.height)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                ),
         );
         let shown = self.shelf_progress(&approval.id, now, studio_motion::enabled(cx));
         Some(
@@ -1385,7 +1466,10 @@ impl AgentChatPanel {
     }
 
     /// The question the agent asks, as a card laid over the composer.
-    fn render_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// `room`: how tall the card may be, from the composer's foot to the view's top, once
+    /// measured; its question and options scroll between its title line and its footer
+    /// (fourth review of #235, finding 5).
+    fn render_question(&self, room: Option<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (question, _) = self.conversation(cx).question.clone()?;
         let corner = radii(cx).sm;
         let options = question.options.iter().enumerate().map(|(index, option)| {
@@ -1422,6 +1506,8 @@ impl AgentChatPanel {
                 // Every control of the card (options, Skip, close) is named by this question's
                 // instance (third review of PR #232, finding 2).
                 .id(interaction_element("agent-question", &question.id))
+                .debug_selector(|| "agent-question-card".into())
+                .when_some(room, |card, room| card.max_h(room))
                 .key_context("QuestionCard")
                 .track_focus(&self.question_focus)
                 .shadow(ds::elevation::float(cx))
@@ -1452,12 +1538,21 @@ impl AgentChatPanel {
                 )
                 .child(
                     v_flex()
-                        .px(px(space::LG))
-                        .pt(px(space::MD))
-                        .pb(px(space::XS))
-                        .child(text::body(question.prompt.clone()).weight(text::weight::HEADING)),
+                        .id("agent-question-body")
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .px(px(space::LG))
+                                .pt(px(space::MD))
+                                .pb(px(space::XS))
+                                .child(
+                                    text::body(question.prompt.clone())
+                                        .weight(text::weight::HEADING),
+                                ),
+                        )
+                        .child(v_flex().p(px(space::XS)).children(options)),
                 )
-                .child(v_flex().p(px(space::XS)).children(options))
                 .child(
                     ds::card_footer(cx)
                         .child(div().flex_1().child(text::meta(if count > 1 {
@@ -1466,15 +1561,17 @@ impl AgentChatPanel {
                             "Choose an option".to_owned()
                         })))
                         .child(
-                            ds::button("agent-skip", "Skip")
-                                .variant(Variant::Outline)
-                                .on_click({
-                                    // The card it was drawn on (round 2, finding 2).
-                                    let id = question.id.clone();
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.answer(&id, Answer::Skip, window, cx)
-                                    })
-                                }),
+                            div().debug_selector(|| "agent-skip".into()).child(
+                                ds::button("agent-skip", "Skip")
+                                    .variant(Variant::Outline)
+                                    .on_click({
+                                        // The card it was drawn on (round 2, finding 2).
+                                        let id = question.id.clone();
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.answer(&id, Answer::Skip, window, cx)
+                                        })
+                                    }),
+                            ),
                         ),
                 )
                 .into_any_element(),

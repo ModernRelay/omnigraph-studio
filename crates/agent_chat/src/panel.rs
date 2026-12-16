@@ -201,6 +201,16 @@ pub struct AgentChatPanel {
     /// The height the part under the transcript measured itself at, which the shell caches it
     /// at; `None` until it has drawn once.
     pub(crate) under_height: Rc<Cell<Option<Pixels>>>,
+    /// How tall the view is, as last laid out: the most the part under the transcript may take
+    /// (fourth review of #235, finding 5).
+    pub(crate) room: Rc<Cell<Option<Pixels>>>,
+    /// How far below the composer's foot the part under the transcript ends (the footer and
+    /// its gap), as last laid out: what a question's card, which stands on that foot, may not
+    /// take of the room.
+    pub(crate) below_composer: Rc<Cell<Option<Pixels>>>,
+    /// How tall the part under the transcript is beside an approval's details, as last laid
+    /// out: what those details may not take of the room.
+    pub(crate) beside_details: Rc<Cell<Option<Pixels>>>,
     /// What that part showed of the session when last told to draw.
     under_shows: Option<Under>,
     _live: [Subscription; 2],
@@ -304,6 +314,9 @@ impl AgentChatPanel {
             transcript,
             under,
             under_height: Rc::new(Cell::new(None)),
+            room: Rc::new(Cell::new(None)),
+            below_composer: Rc::new(Cell::new(None)),
+            beside_details: Rc::new(Cell::new(None)),
             under_shows: None,
         }
     }
