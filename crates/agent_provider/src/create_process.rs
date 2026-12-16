@@ -641,7 +641,8 @@ mod tests {
     }
 
     /// The block holds one entry per name as Windows compares names, the first spelling with
-    /// the last value, sorted ignoring case: as std's `Command` built it.
+    /// the last value, sorted by name ignoring case, as `CreateProcessW` requires and std's
+    /// `Command` builds it: `A`, `b`, `PATH`, not the byte order `A`, `PATH`, `b`.
     #[test]
     fn the_environment_block_is_as_std_builds_it() {
         let env: BTreeMap<OsString, OsString> = [
@@ -655,7 +656,7 @@ mod tests {
         .collect();
         assert_eq!(
             text(&environment_block(&env).unwrap()),
-            "A=y\0PATH=second\0b=x\0\0"
+            "A=y\0b=x\0PATH=second\0\0"
         );
         assert_eq!(text(&environment_block(&BTreeMap::new()).unwrap()), "\0\0");
     }
