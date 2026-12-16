@@ -2120,3 +2120,73 @@ fn showing_a_view_whose_question_waits_gives_the_question_the_keyboard(cx: &mut 
         "the dock moved to a session that asks gives its question the keyboard"
     );
 }
+
+/// One frame as the app draws it while something moves: a frame's time passes, the frames
+/// asked for are delivered, and the window draws what they marked. How many were asked for.
+fn frame(cx: &mut VisualTestContext) -> usize {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(16));
+    let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    asked
+}
+
+/// Frames until none is asked for; how many it took.
+fn frames_until_rest(cx: &mut VisualTestContext) -> usize {
+    let mut frames = 0;
+    while frame(cx) > 0 {
+        frames += 1;
+        assert!(frames < 600, "the panel never comes to rest");
+    }
+    frames
+}
+
+/// Fourth review of #235, finding 1: a part asked whether anything in it moved before drawing
+/// what starts to move. A question asked while the keyboard is elsewhere starts its card's
+/// fade as the card is drawn: its first frame drew it at nothing, asked for no next, and the
+/// cached part stayed so, the demo waiting behind a card no one could see. The same for a tile
+/// that starts to turn as its row is built. Each asks for frames until it has come to rest.
+#[gpui::test]
+fn what_starts_to_move_as_it_is_drawn_asks_for_its_frames(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    seed(cx);
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session("demo-review", window, cx)
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_panel(crate::PANEL_ID, cx);
+        window.focus(&workspace.focus_handle(cx), cx);
+    });
+    cx.run_until_parked();
+    frames_until_rest(cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+
+    ask(&live, "fade", cx);
+    let frames = frames_until_rest(cx);
+    assert!(
+        frames >= 5,
+        "the card's fade asks for its frames ({frames} asked)"
+    );
+    let now = cx.update(|_, cx| studio_ui::motion::now(cx));
+    panel.read_with(cx, |panel, _| {
+        assert!(!panel.card_moving(now), "and comes to rest");
+    });
+
+    let trace = live.read_with(cx, |live, _| {
+        live.conversation
+            .entries
+            .iter()
+            .position(|entry| matches!(entry.kind, crate::conversation::EntryKind::Trace(_)))
+            .expect("the session has a trace")
+    });
+    panel.update(cx, |panel, cx| {
+        panel.hover_tile(crate::panel::TileKey::Trace(trace), true, cx)
+    });
+    cx.run_until_parked();
+    let frames = frames_until_rest(cx);
+    assert!(
+        frames >= 5,
+        "the tile's turn asks for its frames ({frames} asked)"
+    );
+}
