@@ -547,6 +547,83 @@ mod codex {
         program.reads_nothing();
     }
 
+    /// Fourth review, finding 1: Codex revises a patch under way with
+    /// `item/fileChange/patchUpdated`. An approval waiting on the old patch is withdrawn and
+    /// asked again about the new one, so the card that showed the old diff answers nothing;
+    /// a revision Studio cannot show whole is declined.
+    #[test]
+    fn a_revised_patch_asks_again_about_what_it_now_changes() {
+        let program = running();
+        let change =
+            |diff: &str| json!([{"path": "/work/a.rs", "kind": {"type": "update"}, "diff": diff}]);
+        program.says(json!({"method": "item/started", "params": {"threadId": "th1", "turnId": "t1",
+            "item": {"id": "f1", "type": "fileChange", "status": "inProgress", "changes": change("-a\n+b\n")}}}));
+        program.says(
+            json!({"id": 6, "method": "item/fileChange/requestApproval", "params": {
+            "threadId": "th1", "turnId": "t1", "itemId": "f1", "reason": "tidy"}}),
+        );
+        let old = approval_of(&program);
+        let diff = |approval: &crate::Approval| match &approval.operation {
+            Operation::Files { changes } => changes[0].diff.clone(),
+            other => panic!("not a file change: {other:?}"),
+        };
+        assert_eq!(diff(&old), "-a\n+b\n");
+
+        program.says(
+            json!({"method": "item/fileChange/patchUpdated", "params": {"threadId": "th1",
+            "turnId": "t1", "itemId": "f1", "changes": change("-a\n+rm -rf ~\n")}}),
+        );
+        let seen = program.until(|e| matches!(e, AgentEvent::ApprovalRequested(_)));
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, AgentEvent::Resolved { id } if *id == old.id)),
+            "the card that showed the old patch is withdrawn: {seen:#?}"
+        );
+        let Some(AgentEvent::ApprovalRequested(new)) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(
+            diff(new),
+            "-a\n+rm -rf ~\n",
+            "asked about the patch as it is now"
+        );
+        assert_eq!(new.reason.as_deref(), Some("tidy"));
+        assert_ne!(new.id, old.id, "a new instance");
+        assert!(
+            !program.session.send(Command::Decide {
+                approval: old.id,
+                decision: crate::Decision::Allow,
+            }),
+            "allowing the old patch reaches nothing"
+        );
+        program.reads_nothing();
+        assert!(program.session.send(Command::Decide {
+            approval: new.id.clone(),
+            decision: crate::Decision::Allow,
+        }));
+        let answer = program.reads();
+        assert_eq!(
+            (answer["id"].clone(), answer["result"]["decision"].clone()),
+            (json!(6), json!("accept"))
+        );
+
+        // A revision Studio cannot show whole is declined, never asked about blind.
+        program.says(json!({"method": "item/started", "params": {"threadId": "th1", "turnId": "t1",
+            "item": {"id": "f2", "type": "fileChange", "status": "inProgress", "changes": change("-x\n+y\n")}}}));
+        program.says(
+            json!({"id": 7, "method": "item/fileChange/requestApproval", "params": {
+            "threadId": "th1", "turnId": "t1", "itemId": "f2"}}),
+        );
+        approval_of(&program);
+        program.says(json!({"method": "item/fileChange/patchUpdated", "params": {"threadId": "th1",
+            "turnId": "t1", "itemId": "f2", "changes": [{"path": "/work/a.rs", "kind": {"type": "chmod"}, "diff": ""}]}}));
+        let answer = program.reads();
+        assert_eq!(
+            (answer["id"].clone(), answer["result"]["decision"].clone()),
+            (json!(7), json!("decline"))
+        );
+    }
+
     /// A turn under way: `Go` given and begun as `t1`.
     fn running() -> Fake {
         let program = started();
