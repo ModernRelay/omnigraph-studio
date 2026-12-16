@@ -96,9 +96,11 @@ pub(crate) fn forget_agent_path() {
     *found = None;
 }
 
-/// `program` on `path` as a launch would find it: on Unix the first absolute folder holding it
-/// as an executable; on Windows the first holding it with one of `PATHEXT`'s endings, as the
-/// system's own search does.
+/// `program` on `path`: on Unix the first absolute folder holding it as an executable; on
+/// Windows the first holding it with one of `PATHEXT`'s endings, as the system's own search
+/// does (an npm install's `codex.cmd`). The one search for a program: what a look reports found
+/// is what a launch starts, by this path ([`crate::process::command`]; fourth review of PR #232,
+/// finding 5).
 pub(crate) fn locate(program: &str, path: &OsStr) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
     #[cfg(not(windows))]
@@ -115,38 +117,6 @@ pub(crate) fn locate(program: &str, path: &OsStr) -> Option<PathBuf> {
                 .map(|ending| dir.join(format!("{program}{}", ending.to_ascii_lowercase())))
                 .find(|candidate| candidate.is_file())
         })
-    }
-}
-
-/// Why a program was not resolved.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Unresolved {
-    /// It is on no folder of the PATH: the program as named. Windows finds the program itself.
-    #[cfg_attr(windows, allow(dead_code))]
-    Missing(String),
-    /// The agent was stopped while the PATH was searched.
-    Stopped,
-}
-
-/// Gives the agent's environment the PATH found ([`agent_path`]), and returns the program to
-/// start: on Unix the one found on that PATH, else the program as named.
-pub(crate) fn resolve(
-    program: &str,
-    env: &mut BTreeMap<OsString, OsString>,
-    stopped: &dyn Fn() -> bool,
-) -> Result<String, Unresolved> {
-    let path = agent_path(stopped).ok_or(Unresolved::Stopped)?;
-    env.insert(OsString::from("PATH"), path.clone());
-    #[cfg(windows)]
-    {
-        // Windows finds the program on the PATH itself when the process starts.
-        Ok(program.to_owned())
-    }
-    #[cfg(not(windows))]
-    {
-        locate(program, &path)
-            .map(|found| found.to_string_lossy().into_owned())
-            .ok_or_else(|| Unresolved::Missing(program.to_owned()))
     }
 }
 
