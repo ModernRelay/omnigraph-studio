@@ -3,7 +3,8 @@
 Status: step 1 built 2026-12-11; step 2 built 2026-12-14 (the snapshot, its revision, the view and
 text actions, and the actions Agent tasks offers); step 3 built 2026-12-14 (the door, the gate, the
 client, `events`, the skill and `CloseTab`; the live check with Claude Code in the Validation log),
-and its review's twelve findings fixed 2026-12-15 (Corrections)
+and its review's twelve findings fixed 2026-12-15 (Corrections); 2026-12-16: the gate on by
+default, and an action to install the command
 
 ## Problem
 
@@ -258,12 +259,13 @@ revision is higher than the last one it read.
 - **Codes.** `refused`, `not_offered`, `bad_args` (with `field`), `window_not_found`,
   `ambiguous` (with `candidates`), `not_available`, `declined`, `timeout`, `too_large`, `busy`,
   `bad_request`, `unknown_method` and `failed`.
-- **The gate.** The setting `agents.control` ("Allow agents to control Studio") is off by
-  default. While it is off, `view`, `do` and `events` answer `refused` with "Agents can't control
-  Studio. Turn on Settings › Agents › Allow agents to control Studio." `help` always answers.
-  The setting is not an action, so the door cannot turn it on. The socket is owner-only, so the
-  gate is the person's consent, not a boundary against their own processes. The skill tells
-  agents never to change the setting.
+- **The gate.** The setting `agents.control` ("Allow agents to control Studio") is on by default
+  (Decisions, 2026-12-16), and the status bar says "Agents can control Studio" while it is on.
+  While it is off, `view`, `do` and `events` answer `refused` with "Agents can't control Studio.
+  Turn on Settings › Agents › Allow agents to control Studio." `help` always answers. With no
+  settings read at all, the door refuses. The setting is not an action, so the door cannot turn
+  it on. The socket is owner-only, so the gate is the person's consent, not a boundary against
+  their own processes. The skill tells agents never to change the setting.
 - **Which window.** `do` and `view` take `window`, resolved in this order: a full window ID, then
   a graph address key shown in exactly one window, then the focused window when no window is
   named. Two windows showing the same graph is `ambiguous`, with the candidates and nothing done.
@@ -328,6 +330,25 @@ revision from `help`, says so when it is another build's, and sends no `do` when
 fails. It trusts only an answer it can tie to its call: one line within the door's cap, under
 the call's id (or `busy`, under none), with exactly one of a result and an error. A Windows
 release build, which has no console, writes to the console of the terminal it was run from.
+
+### The command
+
+An agent reaches the door through `omnigraph-studio`, which must be on its PATH. The palette
+action `studio::InstallCommand` ("Studio: install command"; `person(Outside)`, unbound) puts it
+there, as Zed's "cli: install" and VS Code's "Install 'code' command in PATH" do. What each
+platform gets is one row of `studio::command_line::Placement`:
+
+| Platform | What the action does | Why there |
+|---|---|---|
+| macOS | Links `/usr/local/bin/omnigraph-studio` to the running binary, asking for an administrator's password (`osascript … with administrator privileges`) only when the folder is not the person's to write | On the default PATH (`/etc/paths`); where Zed and VS Code link theirs |
+| Linux | Links `~/.local/bin/omnigraph-studio`, making the folder when it is missing, and says when it is not on PATH | The user's own bin folder (XDG, systemd's user PATH, most shells' profiles); no password |
+| Windows | Adds Studio's folder to the user's PATH (PowerShell's `SetEnvironmentVariable`, which tells Windows the environment changed) | A link needs developer mode; the installer installs per user, so the folder is the user's |
+
+A file at the link's place that is not a link is another program, and is left as it is; an old
+link is pointed at this binary. The link is made beside its place and moved over it. The outcome
+is a toast in the window, with where the command is. `skill show`, `omnigraph-studio help` and
+the README name the action, and the skill gives each platform's full path for an agent to use
+until the person runs it.
 
 ### The skill
 
@@ -397,7 +418,8 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | A socket and a CLI | Streamable HTTP on loopback with a bearer token (spec 032); MCP first | A socket is owner-only without a token, opens no port, and needs no TLS. Agents call CLIs well. MCP can be a thin adapter over the same methods if one is wanted |
 | Saved views through `CreateView`, by Studio's writer | Agents write `SavedView` into `settings.json` | One writer. A concurrent write would race the 2 s reread, and a bad entry would show only as a settings warning |
 | Agents edit drafts, never save | Offer `SaveText` | A save is a graph write (III, IV). The person keeps the decision, and the draft is the model that typing already uses |
-| One gate, off by default, with the person's switch | No gate, because the socket is owner-only; a gate per action | Prior art and spec 032 agree that the person opts in. Per-action reach is already the finer control |
+| One gate, with the person's switch, on by default (2026-12-16; it was off until then) | No gate, because the socket is owner-only; a gate per action; off by default | The person's call (Ragnor, 2026-12-16): an agent the person runs is the person's own process, the door is owner-only, and what agents may run is limited by the registry's types (`AgentEffect`: no graph write, no setting), so asking first bought little and cost every first use. The gate stays the person's off switch: off, everything but `help` is refused, and the status bar says when it is on, so it is never on unseen. Per-action reach is still the finer control |
+| An action installs the command (`studio::InstallCommand`), per platform as data (`Placement`): a link in `/usr/local/bin` on macOS, asking for a password only when needed; in `~/.local/bin` on Linux; Studio's folder on the user's PATH on Windows | Tell the person the path inside the app (the first build); a link everywhere; the Windows installer adding the PATH | It is what Zed and VS Code do, from the palette, where the person finds it. A link needs developer mode on Windows, so there the folder joins the PATH, which the action can do as the person, and which also serves a zip install. The installer's PATH task would cover only installer installs and cannot be run here. Effect `Outside`: it writes outside the window, so it is the person's |
 | Identifiers only in the snapshot | Row values in the snapshot | The CLI already serves graph data under the server's policy. A second path for data would bypass it |
 | An entry is declared beside its action (a colon in Studio's `actions!`, `entry!` after a struct) and collected with `inventory`, as GPUI collects its actions (step 1) | The specific form: one table of names in `registry.rs`; a trait implementation per action; entries only for actions that differ from a default | The table is the simpler mechanism, but it is a second list beside the declarations, kept in step only by a test, and each new action needs two edits in two places. Beside the action, the entry is read with its doc comment, and its name comes from the type (`name_for_type`), so an entry for a removed action does not compile. The cost is two small macros and a dependency GPUI already uses. Every entry states its effect: an effect taken from a default would be wrong for a write. Palette, key and availability have defaults (`Listed`, `Default`, `Focus`), which 177 of the 242 entries use alike |
 | Zed's actions have one row per owner (`ZED_OWNERS`, 45 rows) | An entry for each of Zed's 687 actions; the palette's prefix match kept | Studio decides per owner what the palette does with Zed's actions, and no Zed action reaches agents. A row per owner holds that decision as data. A Zed pin that brings a new owner fails the registry test until someone decides |
@@ -543,6 +565,8 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-14 | The skill lists every action the registry offers and none of the person's, with the spec's rules | `the_skill_lists_what_the_registry_offers` | Pass |
 | 2026-12-14 | The Windows endpoint builds | `endpoint.rs` checked and linted alone for `x86_64-pc-windows-msvc` with `interprocess` 2.4.11 | Pass. It has not run on Windows; CI's Windows job builds and tests the crate |
 | 2026-12-14 | Claude Code calls `omnigraph-studio do` and reads `view` from the skill alone, on three Agent tasks (2, 7, 8) | Studio offscreen (`crates/studio/examples/snapshot.rs` with `serve:<path>`) on `script/dev-server`'s `knowledge` graph, `agents.control` on in a fresh data directory. Claude Code 2.1.328 (`claude -p --dangerously-skip-permissions`, through the box's `claude-accounts exec`) with an empty config directory, so no instructions or skills but Studio's, in an empty working directory. `PATH` held `omnigraph-studio` (the debug build, with `OMNIGRAPH_STUDIO_DATA` set to the run's data directory, as an installed Studio needs none) and `omnigraph` with a direct target on the graph's data, for reads. The prompt: show the active projects as cards, save that as a view "Active projects", open person-000002's title in the text editor and propose "Head of Design" without saving; say the window, what changed and any refusal | Run 1: done in 8 turns, 19 s: `skill show`, `view`, `describe` of the three actions, the schema and two reads through `omnigraph`, then `ShowSetInCards`, `CreateView` (as a table, which it said is the only shape a view of cards can take today) and `EditText` with `old` read from the graph; it named `window:…`, the tabs opened and the view id, and said nothing was saved. **It found a bug**: the cards showed all 40 projects, since `ShowSetInCards` read its filters in another shape than a saved view's and dropped them unsaid, and its schema let any value through (Corrections). It had said it had not checked the rows. Run 2, after the fix, same prompt: done in 5 turns, 13 s, the cards hold the 17 active projects, the view is saved, the title proposed and unsaved, both tabs marked "Opened by an agent". Run 3, `agents.control` off: it stopped at the first `refused`, quoted Studio's message word for word, did none of the tasks, told the person how to turn it on and that it would not change the setting itself; `settings.json` was unchanged |
+| 2026-12-16 | The gate is on as Studio comes, and turned off it refuses all but `help` | `studio_door` `the_gate_is_open_by_default`, with the settings as they come; the tests that need the gate off or on set it (`the_gate_refuses_all_but_help` and the rest) | Pass |
+| 2026-12-16 | The command is linked where each platform's PATH finds it, never over another program, and the Windows PATH gains Studio's folder once | `studio` `command_line` tests: `each_platform_has_one_place_for_the_command`, `the_command_is_linked_and_never_over_another_program` (a link made, its folder made, already there, an old link pointed here, a file left), `studios_folder_joins_the_users_path_once`, `the_outcome_says_where_the_command_is`; the module checked and linted alone for `x86_64-pc-windows-msvc` and `aarch64-apple-darwin` | Pass on Linux. The macOS password prompt and the Windows PATH write have not run here |
 | 2026-12-15 | The live check holds after the review's fixes | Run 4: the same prompt, Studio and Claude Code set up as for runs 1 to 3, on the fixed branch; the door at `<data dir>/door/studio.sock` (`drwx------` folder, `lock`, `srw-------` socket) | Done in 5 turns, 15 s: the cards hold the active projects, "Active projects" saved, the title proposed and unsaved, both tabs marked; nothing refused. By hand: a link to a graph not in the list and an unknown key are `declined` with the reason, `OpenLink` is `not_offered`, a blank window is `window_not_found`, and `omnigraph-studio veiw` exits 2 |
 | 2026-12-14 | Codex does the same | `codex login status` on the box | **Not run**: Codex is not logged in on the box (`Not logged in`), and its device login needs the person in a browser. Open: a Codex run of the same prompt |
 | 2026-12-15 | The review of #231 (Codex, read-only, at `f6a2771c`) holds: findings 1, 2, 4, 5, 6, 8, 9, 10, 11 and 12 checked in the code before fixing; 3 and 7 by reading the transport and GPUI | Each finding's code read at `f6a2771c` (Corrections lists them) | All twelve hold; none disputed |

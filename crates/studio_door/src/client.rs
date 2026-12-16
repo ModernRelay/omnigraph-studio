@@ -39,8 +39,8 @@ const SUBCOMMANDS: [&str; 8] = [
 pub const USAGE: &str = "\
 Usage: omnigraph-studio <command>
 
-Commands that talk to the running Studio, once the person has turned on
-Settings › Agents › Allow agents to control Studio:
+Commands that talk to the running Studio, while Settings › Agents › Allow
+agents to control Studio is on (as it is unless turned off):
   view [--window W] [--json]       What Studio's windows show, by identifiers
   do <name> [key=value …] [--args JSON] [--window W] [--json]
                                    Run an action offered to agents
@@ -51,6 +51,8 @@ Commands that need no running Studio:
   actions [--json]                 The actions offered to agents
   describe <name> [--json]         One action: what it does, its arguments
   skill show                       The guide for agents
+
+Studio's palette command \"Studio: install command\" puts omnigraph-studio on PATH.
 
 Exit codes: 0 done, 1 refused or failed, 2 bad command line or arguments,
 3 window not found or ambiguous (nothing done), 4 Studio not running or its
