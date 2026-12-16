@@ -1042,6 +1042,36 @@ mod claude {
         json!({"type": "result", "subtype": "success", "is_error": false, "result": ""})
     }
 
+    /// A turn Claude Code stops when asked ends interrupted, though 2.1.328 marks that result
+    /// `is_error` (a signed-in run, 2026-12-16); the same result unasked is its failure.
+    #[test]
+    fn a_turn_stopped_when_asked_ends_interrupted() {
+        let stopped = json!({"type": "result", "subtype": "error_during_execution",
+            "is_error": true, "num_turns": 1});
+        for (asked, wanted) in [
+            (true, TurnEnd::Interrupted),
+            (false, TurnEnd::Failed(String::new())),
+        ] {
+            let program = fake(claude());
+            program.session.say("Write a poem".to_owned());
+            user(&program);
+            if asked {
+                program.session.send(Command::Interrupt);
+                assert_eq!(program.reads()["request"]["subtype"], "interrupt");
+            }
+            program.says(
+                json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "[Request interrupted by user]"}]}}),
+            );
+            program.says(stopped.clone());
+            let seen = program.until(ended);
+            assert!(
+                matches!(seen.last(), Some(AgentEvent::TurnEnded { end, .. }) if *end == wanted),
+                "{seen:#?}"
+            );
+        }
+    }
+
     fn bash(id: &str, command: &str) -> Value {
         json!({"type": "control_request", "request_id": id, "request": {
             "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": command}}})
