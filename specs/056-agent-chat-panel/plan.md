@@ -1,10 +1,10 @@
 # 056 Agent chat panel (prototype)
 
 **Status**: prototype, 2026-12-11; revised after three reviews of PR #232 (2026-12-15), split
-on 2026-12-16, and revised after a fourth review, of #235 (2026-12-16). This plan describes the conversation and its demo: the agent panel, sessions and
-their tabs, the store, and a recorded Claude Code conversation played through Claude Code's own
-protocol. Nothing runs on this computer. Running Claude Code or Codex here is the next step
-(Live execution, below), in PR #232.
+on 2026-12-16 into the conversation and its demo (#235) and live execution, which this
+plan's "Live execution" adds: Claude Code and Codex run on this computer behind an
+experimental setting, off by default, in a working folder the person sets. Revised after a
+fourth review, of #235 (2026-12-16).
 
 ## Problem
 
@@ -29,7 +29,10 @@ only for changes the person should follow, none where the system reduces motion)
 - GPUI's `ListState` with `FollowMode::Tail` keeps a list at its end while it grows.
 - Claude Code's streaming JSON dialect (`claude -p --input-format stream-json --output-format
   stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`, Claude Code
-  2.1.328), which the demo's recordings and two captures of a signed-in run are in.
+  2.1.328), which the demo's recordings and two captures of a signed-in run are in, and `codex
+  app-server` (codex-cli 0.170.0; protocol from `codex app-server generate-ts`).
+- The removed panel's PATH resolution (`git show 4797874^:crates/agent_panel/src/program.rs`)
+  is reused as `agent_provider::path`; nothing else of it.
 
 ## Design
 
@@ -49,9 +52,9 @@ Two crates:
   and only while a pause of the demo waits on it, so a demo waiting on the person or played out
   wakes nothing.
 
-Every session plays the demo: a message is answered by the recordings, which part where the
-person allows or declines an edit and answers a question, and say, once they run out, that this
-is a demo. The panel shows "Demo" where a running agent would show its folder.
+The demo answers a message with its recordings, which part where the person allows or declines
+an edit and answers a question, and say, once they run out, that this is a demo. With local
+agents on, a session runs Claude Code or Codex instead (Live execution).
 
 Motion is Studio's (`studio_ui::motion`): rows and cards arrive over `ENTER` (150 ms), folds
 and the send button's width glide over `GLIDE` (220 ms) and retarget mid-flight; the chat's
@@ -393,11 +396,10 @@ title names the agent); attaching files is not built.
 ## Decisions
 
 - **A provider trait over events, not a panel per agent.** The panel never learns which program
-  it talks to; the demo and, next, each agent are rows of the same vocabulary.
+  it talks to; Claude Code, Codex and the demo are rows of the same vocabulary.
 - **The demo is a provider**, so the panel's code path is the one a real agent takes; since v4
-  it is a replay, so the protocol's is too. That is why Claude Code's protocol is part of this
-  step though nothing starts Claude Code: the demo's recordings are read by it, and two captures
-  of a signed-in run are played strictly against it.
+  it is a replay, so the protocol's is too: the demo's recordings are read by Claude Code's
+  protocol, and two captures of a signed-in run are played strictly against it.
 - **Order is the assembler's, drawing is the item's.** No view guesses which text or tool a
   piece belongs to, or keeps a table of an agent's tool names (bb's "the bridge knows the
   dialect, the runtime knows the timeline").
@@ -456,20 +458,216 @@ title names the agent); attaching files is not built.
   Against it: a component with a builder where a function was. What it trades away: a part
   cannot show one row of its own outside the disclosure; the title is where that goes.
 - **No migration from `agent-sessions.json`.** #235 never shipped, so no person has that file.
-- **Live execution is a step of its own.** This part ships no way to run a program: no
-  supervisor, no environment, no launcher, no setting. Three reviews found that the conversation
-  had converged while running agents kept finding new classes of defect, so the two are
-  reviewed and merged apart.
+- **Live execution is a step of its own**, reviewed and merged after the conversation and its
+  demo: three reviews found that the conversation had converged while running agents kept
+  finding new classes of defect.
 
-## Live execution (next step)
+## Live execution
 
-PR #232 adds, on top of this: Claude Code and Codex run on this computer, behind an experimental
-setting (off by default) and in a working folder the person sets; one supervisor per process
-tree with platform containment (a Linux subreaper, a macOS process group, a Windows job); an
-environment built from lists; the Codex app-server protocol; launch generations that withdraw
-authority when settings change; resume of the provider's own conversation where it ran;
-private recordings of a running program; and the native test suites. What it still has open is
-listed there. This part's history (`agent-sessions/`) is read by it as a set of demo sessions.
+What this adds to the conversation and its demo: Claude Code and Codex run on this computer
+(`agent_provider::local`, `process::run` and one `Protocol` per agent), behind Settings, Agents
+(experimental), Run local agents, off by default, and only in the working folder set there. Each
+session runs as a generation with an immutable launch configuration (`launch.rs`); the composer
+chooses the agent, its model and its access, and the footer shows the folder and whether the
+session is recorded. A session written before live execution (the conversation and its demo's
+`agent-sessions/`) reads as a demo session (`SavedSession`'s defaults).
+
+### Running an agent safely (first review)
+
+The review found that the prototype ran a real program with Studio's credentials, under rules
+it did not set, with execution state spread over the adapters. Each fix removes the class:
+
+- **Environment, built.** A child's environment is `env::BASE` (who and where the person is,
+  their locale, proxy and certificates) plus what its provider's row names (`ProviderInfo::env`:
+  its configuration folder and its own credential). Nothing else of Studio's reaches it; a test
+  over the table refuses any `OMNIGRAPH` name and any secret's name that is not the provider's
+  own. The login shell asked for the PATH gets `BASE` alone.
+- **One supervisor per process tree** (`supervise.rs`): a thread that finds and starts the
+  program, off the main thread, and alone owns it. The program leads its own process group
+  (Unix) or job object (Windows); the tree is ended (TERM, then KILL after a grace) when the
+  session is dropped or shut down, when its output ends, when it exits by itself, at Studio's
+  quit, and on Linux at Studio's death (`PR_SET_PDEATHSIG`). The leader is reaped last, looked
+  at with `WNOWAIT` so its group id cannot be reused first.
+- **Bounds everywhere**: an 8 MB line, 2 KB error lines, 1 MB of login-shell output, 1024 events
+  waiting before the program's output is read no further (backpressure), 256 events an update,
+  64 KB of a tool's output, and the kept history (sessions, bytes, entries); what is not kept is
+  said where it was.
+- **One owner of execution state** (the assembler, Decisions).
+- **Execution policy, configured** (`ProviderInfo::policies`, Decisions). The working folder is a
+  setting; the panel says, in the row's words, what the program was told.
+- **Approvals carry all they authorize**: the command whole, every line of a change, every place
+  it acts (`Approval::scope`); a request Studio cannot show is refused. There is no lasting
+  grant: allow once, or deny.
+- **Data at rest**: recordings owner-only (0700 folder, 0600 file from creation), said in the log
+  and the panel, and fixtures only once sanitized (`examples/fixture.rs`); the sessions file is
+  never written over unread, a damaged one is set aside, drafts are kept, and every running
+  session is kept at quit.
+- **Drawing**: the transcript and the part under it are cached views; a change makes only the
+  changed replies' markdown; nothing blocking runs on the main thread (`docs/drawing.md`).
+
+### The second review (live execution)
+
+The second review found that the first round had fixed many reported instances and left their
+classes open. Each change below closes a class:
+
+- **A process generation is an immutable launch.** Each run of a session's program starts from a
+  `LaunchConfig` validated once: agent, model, demo or live, canonical working folder, access,
+  recording, and the provider conversation it resumes. The footer, menus, approval scope and empty
+  state show the running generation, else the next one, and say which. A settings change
+  reconciles every live session: a generation the settings no longer allow ends at once when
+  idle, or has its turn stopped, its messages refused and ends within 5 s when working. Another
+  agent, the demo, a new folder or turning local agents on or off returns Full access to Ask
+  first. Nothing runs while local agents are off, the login shell included: the PATH is read only
+  for an allowed launch, on its supervisor, and a shell that hangs is ended with its group.
+- **Every interaction has a typed identity** (`InteractionId`: the program's run, the turn, the
+  provider's request, a question's index). Buttons capture the card they drew; keys act only on
+  the card the focused view shows; the panel, the session and the adapter each refuse a decision
+  for an interaction that no longer waits. Adapter state is scoped to its turn.
+- **Approvals decode into typed operations** (`Operation`: Command with its folder, Files with each
+  change's kind, move destination and diff, Notebook with cell and mode, Network with host and
+  protocol, Tool with its whole input). A request missing a field its kind needs, a Codex
+  `grantRoot` (a session-long write grant), or a change Studio never saw is declined without
+  asking, and the conversation says why.
+- **Lifetimes are owned.** A session closes its own input channel, so no worker waits on a sender
+  it holds. Every supervisor stays registered until its tree is reaped, retired generations
+  included; quit awaits `shutdown_all` within GPUI's 200 ms. A stop asked before the program
+  starts means it never starts. Containment: on Unix a reaper forked before exec starts the agent
+  in its own group and outlives Studio, ending the tree when Studio's pipe closes (Linux: a child
+  subreaper, so `setsid` descendants end too; macOS: the contract is the agent's process group,
+  and a descendant that makes its own group is outside it); on Windows the child is created
+  suspended, put in a checked job object, then resumed. `live_supported()` refuses local agents on
+  any other system.
+- **Accepted work is an obligation from the same update** (`Session::has_work`), which retention,
+  switching and model or access changes read. Only Codex's answer to `turn/start` names its turn;
+  notices that come first wait for it, and missing ids end the session. Stop has a 10 s deadline,
+  then ends the generation; a closed input or an unreadable frame ends the session, said so.
+  Nothing is sent again.
+- **One budget table** (`BUDGET`) bounds admission (a message over it stays in the composer),
+  queues by count and by bytes, what a running session holds, each saved entry and draft (the cut
+  said), and the history file by the bytes written. Open sessions are never evicted; an oversized
+  file is not read.
+- **One store lifecycle** merges work done while the history loads, keeps draft-only sessions,
+  seeds only gaps, writes off the main thread, says when a save fails, and keeps at quit, with a
+  notice on a turn quit cut off. Sessions can be deleted.
+- **Private recording**: refused off Unix; each session shows its own recorder state; a recording is
+  made on its own thread.
+- **Replies are their messages by identity**, kept per turn, so a correction mends exactly its own
+  message and a queued prompt never splits a running reply. Claude Code's result mends a reply
+  whose whole message never came.
+- **Strict replay** refuses wildcards, holds Studio to every line in order (a premature or late
+  write is a fault) and gives an awaited verdict.
+- **Drawing**: no render path touches the filesystem; a folded trace builds nothing it hides; a
+  tick visits only what streams or moves; tests count work built.
+- **Keys**: the panel's keys are bound in the composer's context too, and the panel's blocks come
+  last, so Zed's editor keymap (`ctrl-y` Redo) or a key bound with no context never wins while the
+  person types.
+
+### The third review (live execution)
+
+The third review (head `7f4a2c8e`) found that several round-2 mechanisms held in the cases
+tested and failed at their edges. Each change below closes the class it names:
+
+- **Containment never names a stranger.** The Linux reaper reads its children list whole,
+  keeping a token cut by a read until the next, and signals an id only once the kernel says it
+  is the reaper's own unreaped child (`waitid` with `WNOWAIT`). An unreaped child's id cannot be
+  reused, so this gives what a pidfd gives for the processes the reaper may end, which are all
+  its children (the agent, and every orphan it adopts as a subreaper). The agent's group is named
+  by the agent's unreaped id until the group is ended. The reaper's own bound (5 s) is inside
+  the supervisor's (7 s), so the owner of the cleanup is never ended during it. Linux checks at
+  run time that it has child subreapers and `/proc` children lists, and refuses local agents
+  without them. The macOS reaper closes every descriptor it inherited. On Windows the program
+  must have one thread, suspended once, before it runs, and every failed step kills it with a
+  bounded wait.
+- **A program is given nothing until it is up.** A protocol's `start` runs only once the program
+  has started, and a message asked for before then waits in the assembler. A Stop before then
+  means the program is never given it. The search for the PATH runs under the same supervisor,
+  ends with the Stop and is contained like the agent. A line of output that is not JSON, a
+  closed input and an input writer that cannot start each end the session, said.
+- **Authority is execution state.** Withdrawing a program's authority is one irreversible step in
+  the assembler (`Assembler::revoke`). It declines what waits, refuses every later decision,
+  answer and message, settles open items through the assembler rather than a made-up `Exited`,
+  and ends the program. The generation ends when its tree is reaped. Codex is asked for the
+  person as its approvals reviewer (`approvalsReviewer: "user"`). Its answer to `thread/start` or
+  `thread/resume` must name the folder, approval policy, reviewer and sandbox Studio asked for,
+  or no prompt is sent.
+- **An interaction's identity reaches the pixels and the wire.** Every control of an approval or
+  question card has a GPUI id that includes the interaction's instance, so a press begun on one
+  card cannot complete on the card that replaces it. Real pointer tests with two views cover
+  this, with and without motion. Each adapter refuses a request with no id or the id of one still
+  waiting, and the assembler refuses such an interaction before it is shown.
+- **Accepted work holds its session until its end is drawn.** A live session counts each message
+  from the moment `Session::say` takes it until its `TurnEnded` is applied to the conversation
+  (`busy()`). Retention, switching, reconciliation and quit all read that count. Quit takes one
+  deduplicated snapshot of every session, keeps them, then ends their programs.
+- **Codex messages are placed by their shape.** A table of the pinned protocol's shapes says
+  where each message names its thread and turn (`turn/diff/updated` and `turn/plan/updated` use
+  `params.turnId`). What a turn holds (its requests, file changes, and the notices that came
+  before its name) belongs to that turn. The answer to `turn/start` names a turn once. The legacy
+  approval methods are declined. A request resolved before its turn is named is never shown.
+- **A saved conversation resumes only where it ran.** Its provider session carries its provider,
+  that it was live, and its canonical folder. The demo never resumes, and a different agent or
+  folder starts fresh. If the provider refuses a resume, the message is not sent: the
+  conversation says so, and the person's next message starts a fresh context. Codex no longer
+  falls back on its own.
+- **Budgets hold for everything held.** A session down to one oversized trace drops its earliest
+  steps and calls, said. Names and labels have their own bound (`meta_bytes`). The history's
+  bytes are checked as written: when open sessions together pass the file's budget, nothing is
+  written, the last good file stays, and the list says why. Every waiting event is weighed on all
+  it carries. Three queues are bounded by bytes: the lines waiting for a recording's file, the
+  lines waiting for the program to read (`program_waiting_bytes`), and what Codex says before
+  naming its turn.
+- **The store owns every change.** `submit` gives a change a revision on the main thread and
+  `apply` keeps only the newest. Clearing a draft and deleting a session are revisions too, a
+  deleted session never returns, and quit writes every change still being prepared. Tests read
+  real files back.
+- **Recording failure is final**, told once in its own session's events. Windows history files
+  are created with an access list naming only the person's account, inherited from nothing.
+- **Replies come from their parts in order.** The pacer is rebuilt from the item's parts unless
+  the change is to the last part. Claude Code's result mends the last message it is owed,
+  message by message.
+- **A strict replay's verdict is final**, given only once the recording has played to its end and
+  Studio's side has closed. Each program line waits until Studio has finished with the one
+  before. A recording is one order of two sides writing at once: a line Studio writes before the
+  program's lines that ask nothing (`CLOSING`) is judged in its place, and any other early line
+  is a fault.
+
+### Decisions (live execution)
+
+- **What an agent may do is set at launch, from one table per provider.** Specific form: pass
+  Claude Code `--permission-mode manual` and Codex a sandbox in their constructors. General
+  form: `Access` (Ask first, Full access) × provider is a table of rows (`Policy`: the launch
+  arguments or thread settings, and the words that say what is left to the person); a session
+  starts at Ask first, changes start the program again, and the panel shows the row's words. For
+  the general form: the cases exist today (two accesses, two providers), the menu and the launch
+  read one source, and a test holds every provider to a row per access. Against it: a table for
+  four cells. What it trades away: Studio no longer answers for the person (no auto-allow), and
+  Claude Code's own settings files are not loaded under Ask first.
+- **A restored conversation resumes the provider's own** (Claude Code `--resume`, Codex
+  `thread/resume`), with the provider's conversation id kept in the session. Where it cannot (no
+  id kept, the provider refuses, another agent or folder), the conversation shows plainly: "Fresh
+  context: the agent does not remember the earlier conversation." Claude Code keeps its
+  sessions per folder, so a new working folder starts fresh. Verified against signed-in Claude
+  Code (Acceptance matrix).
+- **The empty state says exactly what the agent can reach**, built from the provider's policy row:
+  its own sign-in, the working folder set in Settings, what it does with and without asking, and
+  that Studio gives it nothing of its own.
+- **Recording is refused on Windows** rather than written with unchecked access rights. The
+  history file there is private from its creation (an owner-only access list); recordings could
+  use the same writer, but are still refused until a native run checks them.
+- **A refused resume sends nothing.** Specific form: fall back to a fresh thread and send the
+  message, with a notice. General form: a resume is a boundary the person sees before any work
+  that assumed the earlier context. The message stays unsent and the next one starts fresh.
+  For: the agent never acts on a prompt that refers to a conversation it lacks. Against: one more
+  Send. What it trades away: the automatic fallback.
+- **Codex's effective configuration is checked, not assumed.** Studio requests the person as the
+  reviewer and compares the answer's folder, approval policy, reviewer and sandbox before any
+  prompt. A mismatch ends the session, said. This depends on fields of the pinned protocol
+  (0.170.0); a release that drops them fails closed.
+- **Containment is a contract per platform, and Studio fails closed without it.** Linux: the
+  reaper's own unreaped children, checked at run time. macOS: the agent's process group. Windows:
+  a job object, entered while suspended. A platform without its contract refuses local agents.
+  Disputed from the review: pidfds would add nothing over the unreaped-child check, since every
+  process the reaper signals is its own child.
 
 ## Deferred
 
@@ -482,10 +680,158 @@ listed there. This part's history (`agent-sessions/`) is read by it as a set of 
 - A message written into a session still being read from its file waits for the read; quitting
   in those milliseconds does not keep it.
 - Per-word fade of streamed text; the reference's tail-following spring.
+- Codex's model list (`model/list`).
+- A signed-in Codex capture and parity check (Codex is not signed in on the box that ran the
+  matrix); Claude Code's are checked in (`claude-real-*.ndjson`).
 - Steering: a message sent while a turn runs waits for the next turn.
 - A session's tab is not remembered after a restart (no `Item::serialize`). Its tabs park with
   the graph shown when they opened, as every tab does; a tab opened with no graph open goes when
   a graph is shown.
+
+## Corrections
+
+The review of PR #232 (2026-12-15, head `4a768657`) listed 18 findings. Each was checked in the
+code first; each has a regression test, run against the old code where the old code could run
+it (outputs kept with the PR's evidence).
+
+| # | Finding | Outcome |
+|---|---|---|
+| 1 | Studio's environment, tokens included, reached both agents | Fixed: environment built from lists |
+| 2 | "Ask first" set no policy; full access carried over | Fixed: policy table, explicit folder, sessions start at Ask first, live agents behind a setting |
+| 3 | Approvals hid parts of what they authorize | Fixed: whole detail and scope; unshowable requests refused |
+| 4 | A session grant allowed every later use of the tool | Fixed: the grant is removed |
+| 5 | Process cleanup could deadlock and leave descendants | Fixed: one supervisor per process tree |
+| 6 | Adapters gave a second message while a turn ran | Fixed: the assembler owns dispatch |
+| 7 | Stop before a turn id, and a failed thread, were lost | Fixed: latched interrupt, `SessionFailed` |
+| 8 | A model change mid-turn killed the turn unsettled | Fixed: refused while a turn runs; ids unique in Studio |
+| 9 | No resource bounds | Fixed: bounds and backpressure above |
+| 10 | Recordings could expose prompts and credentials | Fixed: owner-only, disclosed, sanitized fixtures |
+| 11 | Final messages could lose content | Fixed: whole text and output win over the stream |
+| 12 | Questions and approvals outlived their requests | Fixed: settled with their turn or the program's word; all questions asked; focus on arrival only |
+| 13 | A denied operation was drawn as completed | Fixed: `Declined` and `Stopped` are outcomes of their own |
+| 14 | Persistence could lose data | Fixed, in part disputed: writes were already atomic (`write_atomic_in_turn`); the rest (unread file written over, drafts, quit) fixed |
+| 15 | Streaming broke the drawing rules | Fixed: cached parts, changed-only markdown, draw-count tests |
+| 16 | Attention and dock placement incomplete | Fixed: attention from every live session; one rule offers panels in every dock (the right and bottom docks' bodies still show their panel with no graph, as before) |
+| 17 | Replay accepted what a protocol test should not | Fixed: strict replay for tests, branching for the demo only; line numbers under the write lock |
+| 18 | An unexpected model name could panic | Fixed: capitalized by character, the name itself as fallback |
+
+Provenance: the conversation's look was ported from MonoCode but the branch never named it; it
+is named now, with notices (above).
+
+### Second review (head `ac3fc53a`)
+
+Every finding was checked in the code first and held; none is disputed. Where the old code
+could run a regression test it was run and failed (outputs kept with the PR's evidence).
+
+| # | Finding | Outcome |
+|---|---|---|
+| 1 | Consent survived a change of scope; a running program ignored new settings | Fixed: immutable launch per generation, reconciled on every change; access resets |
+| 2 | Allow could decide a card the person never saw | Fixed: typed interaction identity, refused three times; keys act on the focused view's card |
+| 3 | Approvals lost scope (notebook cell, per-edit replace-all, command folder, move destination, network) | Fixed: typed operations; incomplete or session-long requests declined with a reason |
+| 4 | Every session leaked its input worker | Fixed: the session closes its own channel; workers counted |
+| 5 | No containment on Studio's death; start not cancellable; quit missed retired programs | Fixed: reaper (Unix), suspended start in a checked job (Windows), registry until reaped, quit within 200 ms; other systems refused |
+| 6 | Accepted work did not hold its session until its first event | Fixed: `Session::has_work` from the same update |
+| 7 | A stale Codex completion could end the next turn | Fixed: only `turn/start`'s answer names a turn; early notices wait; missing ids end the session |
+| 8 | Stop could stay ineffective forever | Fixed: 10 s deadline then the generation ends; broken input or unreadable frame ends the session |
+| 9 | Limits incomplete; one oversized session could replace history | Fixed: one budget table across admission, queues, holding and persistence |
+| 10 | Drafts, writes during loading and seeds could lose data | Fixed: one store lifecycle |
+| 11 | Recording privacy depended on the platform; the footer guessed | Fixed: refused off Unix; each session's own recorder state; failures said; deletion |
+| 12 | A login shell ran while local agents were off | Fixed: nothing runs until an allowed launch; locale variables by name |
+| 13 | Reply repair guessed by substring | Fixed: replies by message identity, per turn; Claude's result mends a cut reply |
+| 14 | Interaction state outlived its turn; `#`-joined ids; coerced answers | Fixed: turn-scoped state, typed ids, unshowable answer shapes refused |
+| 15 | Strict replay accepted wildcards, early writes and an early verdict | Fixed |
+| 16 | Drawing rules: filesystem in render, recorder and history on the main thread, scans per tick, folded contents built | Fixed, except that a streamed word rebuilds every row on screen (Deferred) |
+
+The signed-in run found four more, all fixed: the panel's keys were lost while the composer had
+the keyboard (Zed's `ctrl-y` Redo; a context-free `ctrl-n`); New conversation left the keyboard
+in the replaced composer; a turn quit cut off came back without saying so; and the access
+select's tooltip hid its own menu.
+
+### Third review (head `7f4a2c8e`)
+
+Every finding was checked in the code first and held. Where the old code could run a regression
+test, it ran and failed (outputs kept with the PR's evidence). Two proposed fixes are disputed
+(Decisions): pidfds, and caching each row.
+
+| # | Finding | Outcome |
+|---|---|---|
+| 1 | The Linux reaper could signal a PID cut by a partial read | Fixed: the list read whole, only the kernel's own unreaped children signalled, the leader named until its group ends, refused where the kernel lacks what it needs |
+| 2 | A held mouse press could approve the replacement card; duplicate request ids | Fixed: control ids carry the interaction's instance (real two-view pointer tests); missing or duplicate ids refused before shown |
+| 3 | Revocation left decisions valid; a synthetic `Exited`; Codex's effective policy unchecked | Fixed: one irreversible revocation through the assembler, ended when reaped; reviewer requested, effective configuration checked |
+| 4 | Valid Codex plan and diff notices ended the session; turn state outside the turn | Fixed: placement by shape table, per-turn state, start answered once, legacy methods declined, early resolution kept |
+| 5 | Stop during startup could still send the prompt | Fixed: nothing is given until the program is up; the PATH search ends with Stop and is contained |
+| 6 | Platform containment holes; malformed output and writer failure unsettled | Fixed in part: Linux deadlines nested and capability checked, macOS closes every inherited descriptor, Windows checks the suspended thread and bounds every wait, and malformed output or a failed writer ends the session. Open: Studio dying between creating a Windows program and placing it in its job leaves it suspended, never run; a macOS descendant that makes its own group or session leaves the contract |
+| 7 | A fast terminal event could lose an accepted turn; quit counted sessions twice | Fixed: accepted work held until its end is applied, read by retention, switching, reconciliation and quit; one deduplicated quit snapshot |
+| 8 | Budgets allowed unreadable files, destructive eviction and unbounded queues | Fixed: structural trace bound, `meta_bytes`, bytes checked as written (nothing written past the file's budget, said), every event weighed whole, and the recording queue, program input and Codex's early notices bounded by bytes. The per-line check may pass the event bytes by one line (8 MB), stated in the table |
+| 9 | Background saves could lose drafts and bring back deleted sessions | Fixed: the store owns revisions; clear and delete are revisions; disk-backed tests |
+| 10 | Resume crossed agents, the demo and folders; Codex fell back silently | Fixed: resume identity with provider, live and folder; a refused resume sends nothing |
+| 11 | Consent missed a cell's type, each edit's reach, a command's kind and environment; the inspector could grow | Fixed: each in the operation and shown beside its edit; other Codex command kinds declined; the whole card body in one bounded scroll |
+| 12 | Interleaved replies could read out of order | Fixed: the pacer follows the parts; Claude's fallback per message |
+| 13 | Strict replay could pass before a late write | Fixed: acknowledged progression and a sealed verdict. Integration found the opposite fault (a correct quick answer failed, about 1 run in 8): fixed with `CLOSING` |
+| 14 | Recording went on after saying it stopped; Windows history access unchecked | Fixed: failure is final and told in its own session; owner-only history on Windows (run in CI only) |
+| 15 | History loading and saving serialized on the main thread | Fixed in part: loading bounded and measured off the main thread, a change handed over without a copy. Open: the per-change snapshot (Deferred) |
+| 16 | The disabled-agent test changed the process's environment | Fixed: the check runs in a child process with its own environment |
+
+The integration also found that one storage test took 23 s of a core and starved the tests
+beside it. It now measures as it goes (6 s), and asserts what merged saves promise rather than
+an order the write thread may not keep.
+
+## Acceptance matrix (signed-in Claude Code)
+
+Run on 2026-12-15 against Claude Code 2.1.328 (Sonnet 5.5), signed in with the box's provisioned
+account, through Studio's real app offscreen (`crates/studio/examples/snapshot.rs`), each run in
+a disposable working, data and Claude configuration folder, with sentinel credentials
+(`OMNIGRAPH_STUDIO_TOKEN`, `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, and the box's own
+`OP_CONNECT_TOKEN`) in Studio's environment. Keys were pressed as a person would, with the
+composer focused. Codex is not signed in on the box (`codex login status`: not logged in), so its
+matrix is open.
+
+| Row | Result |
+|---|---|
+| Startup and sign-in | Pass: the agent started in the set folder, with its model shown, Ask first told at launch (Claude reports `permissionMode: default` for `manual`). Signed out, its own "Not logged in · Please run /login" is shown as the turn's failure |
+| Streaming | Pass: thinking, text and tools streamed; the whole messages reconciled |
+| Approval allowed | Pass: the card named the file's full path and its content; Allow by key wrote it, and the next write asked again |
+| Approval denied | Pass: Deny by key; no file was written; the row reads Declined |
+| Questions | Pass: the card showed both options; key 1 answered, and Claude Code received "Red" and replied with it |
+| Stop | Pass before the turn began, while streaming, while an approval waited (nothing written), and while a command ran (its process ended); the next message ran normally |
+| Queued message | Pass: sent while a story streamed, it reached the program only after the story's result |
+| Zero views | Pass: the dock moved to a new session while a command ran; the command finished and its file was written |
+| Quit with a turn running | Pass: the command's process was gone after Studio exited; restarted, the session was kept, nothing was sent again, and the cut-off turn says so |
+| Restart and resume | Pass: the same provider session id before and after; asked what it had been asked to run, Claude answered with the exact command |
+| Policy changes | Pass: choosing Codex reset Full access to Ask first; a new folder took the next turn there, asked first, and said the context was fresh; turning local agents off ended the running command and refused the next message. Open: Full access itself, since Claude Code refuses `--dangerously-skip-permissions` as root (the box runs as root); Studio showed that refusal |
+| Privacy | Pass: the agent's process held one credential, its own sign-in token, and none of the sentinels or `OP_CONNECT_TOKEN`; recordings were `drwx------` and `-rw-------`. The containment reaper, a fork of Studio, holds Studio's environment as Studio does; a process of the same account could read either |
+
+Re-run on the round-3 build (`aaf0b413`): quit with a command running, then restore and resume.
+It passes as above. The command's process was gone once Studio exited, reopening started
+nothing, the cut-off turn is noted once, and the next message resumed the same Claude session,
+which named the exact command.
+
+Two captures are strict parity fixtures (`claude-real-approvals.ndjson`,
+`claude-real-question-queue.ndjson`), sanitized, read line by line, and played on every change.
+
+## What blocks merging behind the experimental setting
+
+Nothing found in the code, after round 3, once CI is green. Two containment gaps remain and are
+stated where they apply: a Windows program left suspended, never run, if Studio dies at its
+creation, and a macOS descendant that makes its own group. Neither runs anything the person did
+not allow. The reviewer may still choose to refuse macOS until it has a stronger contract.
+
+## What still blocks live agents on by default
+
+- Codex's signed-in matrix and parity captures.
+- Full access exercised by an account that is not root.
+- Native lifecycle runs on macOS and Windows (containment, quit and Studio's death), which this
+  Linux box cannot do. CI runs the native test suites on macOS and Windows too (corrected by the
+  third review: the Unix supervisor tests run on macOS as well as Linux), but the Windows
+  supervisor has no native lifecycle test, and no test kills a whole Studio abruptly.
+- macOS containment is the agent's process group: a descendant that makes its own group escapes.
+  Refuse macOS by default, or contain it some other way.
+- Windows: creating the program inside its job at once (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), which
+  needs Studio's own `CreateProcessW`; and a native run of the owner-only history file.
+- Windows recording is refused rather than private.
+- The per-change snapshot on the main thread (Deferred), and performance near the history limit
+  measured on a release build, not only the debug build `docs/drawing.md` reports.
+- Keyboard and focus with two views of one session, beyond the unit tests.
 
 ## Validation log
 
@@ -530,6 +876,57 @@ listed there. This part's history (`agent-sessions/`) is read by it as a set of 
   approval, and the session read again from disk holding the message, every entry shown and
   `CRASH_NOTICE`. A change of one entry in a session of 300 takes one entry's kept form
   (`docs/drawing.md`). Offscreen shots of a restored crashed session are in the PR.
+- 2026-12-11: `claude` and `codex` started from `examples/agent_events.rs` on a machine signed in
+  to neither: Claude answered `init` with its model and a failed result ("Not logged in");
+  Codex answered `initialize`, `thread/start` and `turn/start`, then failed the turn with a 401.
+  The streaming, tool and approval paths of both are untested against a signed-in agent.
+- 2026-12-15: the review of PR #232 (Corrections). Run on the old code, the regression tests
+  showed: a child read `OMNIGRAPH_STUDIO_TOKEN`; a process the agent started outlived its session;
+  one tool's output held 10 MB; Claude Code was given a second message while it ran the first,
+  a Codex Stop sent before the turn was named was never sent, a reply Codex gave only whole was
+  lost, and a second question was never asked; allowing `ls` for the session allowed `rm -rf ~`;
+  a two-line Codex command showed as its first line; a declined edit was titled "Edited"; files
+  and folders of recordings were 0644 and 0755 and 1374 of 8000 lines left file order; a replay
+  answered a wrong line as recorded; a damaged sessions file was overwritten; the bottom dock
+  offered no button with no graph open; a session the dock had left lit no attention; 25 typed
+  keys drew the transcript 25 times. All pass now. New coverage: each adapter driven as its
+  program would drive it (`agent_provider` `adapters.rs`), an approval exchanged through each
+  adapter against a strictly replayed authored recording, a real running turn that outlives every
+  view, and the agent panel moved by its dock menu and placed again by a settings reload. Claude
+  Code 2.1.328 accepts `--permission-mode manual --setting-sources ""` (checked); Codex's
+  `thread/start` approval policy and sandbox are from `codex app-server generate-ts` (0.170.0). The
+  approval paths are still untested against a signed-in agent.
+- 2026-12-15: the second review of PR #232 (Corrections, second review). On `ac3fc53a`: choosing
+  Codex kept Full access, a running program took messages after local agents were turned off, a
+  fake shell ran at init with agents off, a click captured for A allowed B, a deleted notebook
+  cell and a command's folder were not shown, an answer after its turn reached Claude Code, 20
+  input workers outlived 20 sessions, a turn was not ended 12 s after two Stops, a stale Codex
+  completion let a third message through, a model change went through under accepted work, a
+  20 MiB message left one session in the history, a message sent while the history loaded was
+  lost at quit, a seed replaced a kept session, a strict replay matched a wildcard and returned
+  its verdict before playing, a correction landed in the wrong one of two identical messages,
+  and 200 events of 256 KB were read with none taken. All are regression tests and pass.
+- 2026-12-15: the signed-in acceptance matrix above; it found four defects, now fixed and tested
+  (keys shadowed while typing, focus after New conversation, the quit notice, the tooltip over
+  its menu).
+- 2026-12-15: the third review of PR #232 (Corrections, third review). Run on `bc2fe4ce` (round
+  2's code), the regression tests showed: a press held on Allow completed on the card that
+  replaced it; a request id used twice was shown twice; a fast failure lost its accepted turn,
+  and quit noted a running turn twice; Allow reached a program whose authority had been
+  withdrawn; valid Codex plan and diff notices, a request settled early, a second start answer
+  and the legacy approval method each misled the Codex adapter; a thread that ran otherwise than
+  asked was sent the prompt; a deleted session came back from a background save; an interleaved
+  reply read `A1\n\nB1A2`; and a strict verdict passed with Studio's side still open. Confirmed by
+  reading the old code rather than running it: a children list cut mid-number gave the reaper a
+  PID it would signal; a recording that failed went on writing; a notebook insert did not say
+  whether the cell was code; and a demo conversation's id was kept for a live `--resume`. All are
+  regression tests now, and they pass. Studio writes no history file larger than its budget (40
+  open sessions of about 1 MB each). A streamed word builds the 40 rows on screen whether the
+  conversation has 303 or 603 entries. Redrawing every view takes 3.5 ms with the demo and 3.8 ms
+  after 100 more turns (debug build, `docs/drawing.md`). Merging the work found that both Claude
+  Code parity tests failed about one run in eight under load: the strict replay judged a correct,
+  quick answer premature (`CLOSING` above). After the fix, 24 runs of the suite, two at a time,
+  all passed.
 - 2026-12-16: the fourth review (Codex, #235 at `be2adca4`), eleven findings, each checked
   against the code after `40c391ee` and each held (the fourth in part): the table above. Each
   regression test was run against the code before its fix and failed there. `agent_chat` 115
