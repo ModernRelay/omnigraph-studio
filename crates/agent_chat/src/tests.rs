@@ -17,10 +17,25 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext
 }
 
 /// Studio's settings for a test, local agents off until it turns them on
-/// (`studio_settings::init_test`), and no look for the real agents: each is a stand-in, found.
+/// (`studio_settings::init_test`), no look for the real agents: each is a stand-in, found, and
+/// conversation locks of its own, as another Studio's would be: tests run at once, and their
+/// stand-ins name the same conversation.
 fn hermetic(cx: &mut gpui::App) {
     studio_settings::init_test(cx);
     cx.set_global(crate::found::Detector(found_everywhere));
+    cx.set_global(crate::conversation_lock::ConversationLocks {
+        data_dir: studio_settings::data_dir().join(format!("locks-{}", crate::live::new_id())),
+    });
+}
+
+/// Another Studio's locks on this test's conversations: the same folder, opened apart.
+fn another_studio(cx: &mut VisualTestContext) -> crate::conversation_lock::ConversationLocks {
+    cx.update(|_, cx| crate::conversation_lock::ConversationLocks {
+        data_dir: cx
+            .global::<crate::conversation_lock::ConversationLocks>()
+            .data_dir
+            .clone(),
+    })
 }
 
 /// Every agent found, as a test's stand-in programs are.
@@ -1892,6 +1907,135 @@ fn a_refused_resume_sends_nothing_and_the_next_message_starts_fresh(cx: &mut Tes
         ));
         assert_eq!(live.launched().unwrap().resume, None);
     });
+}
+
+/// Whether `live`'s conversation says `text`.
+fn says(live: &Entity<crate::live::LiveSession>, text: &str, cx: &mut VisualTestContext) -> bool {
+    live.read_with(cx, |live, _| {
+        live.conversation.entries.iter().any(|entry| {
+            matches!(
+                &entry.kind,
+                crate::conversation::EntryKind::Notice { text: said, .. } if said == text
+            )
+        })
+    })
+}
+
+/// The evaluation of Diri (2026-12-16): two programs resuming one provider conversation append
+/// to one transcript and corrupt it, and Studio's own registry keeps that from happening only
+/// within one Studio. A conversation another Studio runs is not resumed: the message is not
+/// sent, the conversation says why and is kept, and it resumes once the other lets it go. The
+/// lock then moves with the conversation the program names.
+#[gpui::test]
+fn a_conversation_open_in_another_studio_is_not_resumed(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let canonical = folder.path().canonicalize().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let id = cx.update(|_, cx| {
+        let now = studio_ui::motion::now(cx);
+        let mut saved = crate::seeds::demo_sessions(now, sessions::now_ms())
+            .into_iter()
+            .next()
+            .unwrap();
+        saved.id = crate::live::new_id();
+        saved.demo = false;
+        saved.provider_session = Some("s_shared".to_owned());
+        saved.provider_session_folder = Some(canonical.clone());
+        let id = saved.id.clone();
+        store(cx).unwrap().update(cx, |store, cx| {
+            store.put(saved);
+            cx.notify();
+        });
+        id
+    });
+    let other = another_studio(cx);
+    let claude = agent_provider::ProviderId::ClaudeCode;
+    let held = other.hold(claude, "s_shared").unwrap();
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session(&id, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    let refused = format!("Not sent: {}", crate::conversation_lock::HELD_ELSEWHERE);
+    assert!(says(&live, &refused, cx));
+    assert!(!says(&live, crate::live::FRESH, cx), "no fresh context");
+    live.read_with(cx, |live, _| {
+        assert!(live.launched().is_none(), "no program was started");
+        assert_eq!(
+            live.provider_session.as_ref().map(|kept| kept.id.as_str()),
+            Some("s_shared"),
+            "kept, to resume once it is free"
+        );
+    });
+
+    // The other Studio lets it go: the next message resumes it.
+    drop(held);
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    assert_eq!(
+        live.read_with(cx, |live, _| live.launched().unwrap().resume.clone()),
+        Some("s_shared".to_owned())
+    );
+    assert_eq!(
+        other.hold(claude, "s_shared").unwrap_err(),
+        crate::conversation_lock::HELD_ELSEWHERE,
+        "held while it runs"
+    );
+    // The stand-in names another conversation: that is the one held now.
+    until(cx, |cx| says(&live, crate::live::FRESH, cx));
+    assert_eq!(
+        other.hold(claude, "demo-session").unwrap_err(),
+        crate::conversation_lock::HELD_ELSEWHERE
+    );
+    other.hold(claude, "s_shared").unwrap();
+}
+
+/// A fresh conversation is held from the moment its program names it, and let go when its
+/// generation ends; one another Studio runs ends the generation, said.
+#[gpui::test]
+fn a_fresh_conversation_is_held_while_its_generation_runs(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (_workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let other = another_studio(cx);
+    let claude = agent_provider::ProviderId::ClaudeCode;
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    let start = |cx: &mut VisualTestContext| {
+        let live = cx.update(|_, cx| crate::live::fresh(&store, claude, 0, false, cx));
+        live.update(cx, |live, cx| {
+            live.attach();
+            live.say(agent_provider::DEMO_PROMPT.to_owned(), cx);
+        });
+        live
+    };
+    let named = |live: &Entity<crate::live::LiveSession>, cx: &mut VisualTestContext| {
+        live.read_with(cx, |live, _| live.provider_session.is_some())
+    };
+
+    let live = start(cx);
+    until(cx, |cx| named(&live, cx));
+    assert_eq!(
+        other.hold(claude, "demo-session").unwrap_err(),
+        crate::conversation_lock::HELD_ELSEWHERE
+    );
+    // Its generation ends (local agents turned off): the lock is let go once it is reaped.
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = false));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.launched().is_none())
+    });
+    let held = other.hold(claude, "demo-session").unwrap();
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = true));
+
+    // Another Studio runs the conversation the program names: the generation ends, said.
+    let second = start(cx);
+    until(cx, |cx| {
+        says(&second, crate::conversation_lock::HELD_ELSEWHERE, cx)
+    });
+    until(cx, |cx| {
+        second.read_with(cx, |live, _| live.launched().is_none())
+    });
+    drop((held, live));
 }
 
 /// Round 2, finding 6: a message accepted by the session made the conversation "running" only

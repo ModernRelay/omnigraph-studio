@@ -12,6 +12,7 @@
 mod activity;
 mod clock;
 mod conversation;
+mod conversation_lock;
 mod found;
 mod history;
 mod inspect;
@@ -97,6 +98,12 @@ pub(crate) fn init_with_history(path: std::path::PathBuf, cx: &mut App) {
 pub fn init_with_store(kept: SessionStore, cx: &mut App) {
     let failures = kept.failures_changed();
     launch::init(cx);
+    // The conversations' locks in Studio's data directory, unless a test gave its own.
+    if !cx.has_global::<conversation_lock::ConversationLocks>() {
+        cx.set_global(conversation_lock::ConversationLocks {
+            data_dir: studio_settings::data_dir(),
+        });
+    }
     let held = cx.new(|_| kept);
     // A write's outcome reaches the main thread: what could not be written, or now has been,
     // is drawn where the store is shown (fourth review of #235, finding 3).
