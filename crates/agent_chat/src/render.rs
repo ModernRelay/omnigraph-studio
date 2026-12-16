@@ -25,7 +25,8 @@ use gpui::{
 };
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use studio_actions::agent_chat::{
-    Allow, AnswerQuestion, Deny, PlayDemo, Send, SkipQuestion, Stop, ToggleApprovalDetails,
+    Allow, AnswerQuestion, Deny, PickWorkingFolder, PlayDemo, Send, SkipQuestion, Stop,
+    ToggleApprovalDetails,
 };
 use studio_theme::agent::{Ink, Tile, code_font, ink};
 use studio_ui::ds::{self, Tipped as _, Variant, radii, size, space, surface, text, timeline};
@@ -236,6 +237,7 @@ impl Render for AgentChatPanel {
             .on_action(cx.listener(Self::choose_option))
             .on_action(cx.listener(Self::answer_question))
             .on_action(cx.listener(Self::skip_question))
+            .on_action(cx.listener(Self::pick_working_folder))
             .size_full()
             .bg(surface::document(cx))
             .child(div().flex_1().min_h_0().child(transcript))
@@ -1791,13 +1793,22 @@ impl AgentChatPanel {
                         },
                         chip.label,
                     ))
-                    .tip(ds::tooltip(chip.about).clear_of(&self.foot))
                     // The folder under the composer is where the session's agent works: clicking
-                    // it picks another, with the system's own folder picker.
-                    .when(chip.picks, |chip| {
-                        chip.cursor_pointer().on_click(
-                            cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
-                        )
+                    // it picks another, with the system's own folder picker, as its key does
+                    // (constitution VIII): one action, which the tooltip names.
+                    .when(chip.picks, |element| {
+                        element
+                            .tip(
+                                ds::tooltip_for_action(chip.about.clone(), &PickWorkingFolder)
+                                    .clear_of(&self.foot),
+                            )
+                            .cursor_pointer()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(PickWorkingFolder), cx)
+                            })
+                    })
+                    .when(!chip.picks, |element| {
+                        element.tip(ds::tooltip(chip.about).clear_of(&self.foot))
                     })
             })
             // Recording keeps every line a session's program and Studio exchange, so the panel

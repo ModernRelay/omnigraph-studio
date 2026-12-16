@@ -4323,6 +4323,64 @@ fn a_kept_conversation_stays_its_agents_across_the_demo(cx: &mut TestAppContext)
     );
 }
 
+/// Fourth review of PR #232, finding 9: the working folder could be picked only by clicking its
+/// chip. It is an action with a key now: pressed in the composer, it opens the system's folder
+/// picker, directories only, and the folder picked is the session's; the chip runs the same.
+#[gpui::test]
+fn the_working_folder_is_picked_from_the_keyboard(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let picked = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    workspace.update(cx, |workspace, cx| {
+        workspace.activate_panel(crate::PANEL_ID, cx)
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    // The composer's key, as the default keymaps bind it.
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-alt-f",
+            studio_actions::agent_chat::PickWorkingFolder,
+            Some("AgentComposer > Editor"),
+        )])
+    });
+    let focus = panel.read_with(cx, |panel, cx| panel.composer_focus(cx));
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_paths());
+    cx.simulate_keystrokes("ctrl-alt-f");
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths(), "the folder picker opened");
+    let chosen = picked.path().to_owned();
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![chosen])
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        live.read_with(cx, |live, _| live.folder.clone()),
+        Some(picked.path().to_owned())
+    );
+
+    // Each default keymap binds it in the composer and the panel.
+    for keymap in [
+        include_str!("../../../assets/keymaps/default-linux.json"),
+        include_str!("../../../assets/keymaps/default-windows.json"),
+        include_str!("../../../assets/keymaps/default-macos.json"),
+    ] {
+        assert_eq!(
+            keymap
+                .matches("\"studio_agent_chat::PickWorkingFolder\"")
+                .count(),
+            2,
+            "AgentComposer > Editor and AgentChat"
+        );
+    }
+}
+
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open
 /// in tab, New, zoom, close) off the panel's edge, since the title would not give way. The
 /// title takes what the buttons leave and ends in an ellipsis; every button stays in the dock.
