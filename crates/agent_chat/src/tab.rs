@@ -64,9 +64,10 @@ impl SessionTab {
 impl EventEmitter<ItemEvent> for SessionTab {}
 
 impl Focusable for SessionTab {
-    /// The composer: a tab brought to the front is ready to be written in.
+    /// The question asked, else the composer: a tab brought to the front is ready for the
+    /// person's keys.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.chat.read(cx).composer_focus(cx)
+        self.chat.read(cx).keyboard_focus(cx)
     }
 }
 

@@ -390,14 +390,15 @@ impl AgentChatPanel {
         // New conversation by its key left the keyboard in the composer it replaced, and
         // what was typed next went nowhere (found by the signed-in acceptance run).
         let had_keyboard = self.focus.contains_focused(window, cx)
-            || self.composer.focus_handle(cx).is_focused(window);
+            || self.composer.focus_handle(cx).is_focused(window)
+            || self.question_focus.is_focused(window);
         live.update(cx, |live, _| live.attach());
         let old = std::mem::replace(&mut self.live, live.clone());
         old.update(cx, |old, cx| old.detach(cx));
         self._live = Self::follow(&live, cx);
         self.composer = Self::composer_for(&live, window, cx);
         if had_keyboard {
-            window.focus(&self.composer.focus_handle(cx), cx);
+            window.focus(&self.keyboard_focus(cx), cx);
         }
         self.rows = live.read(cx).conversation.entries.len();
         self.list.reset(self.rows);
@@ -432,6 +433,17 @@ impl AgentChatPanel {
 
     pub fn composer_focus(&self, cx: &App) -> FocusHandle {
         self.composer.focus_handle(cx)
+    }
+
+    /// What takes the keyboard when the view is shown (its dock opened, its tab brought to the
+    /// front, the dock moved to its session): the question asked, which covers the composer
+    /// and answers to its keys, else the composer (fourth review of #235, finding 7).
+    pub fn keyboard_focus(&self, cx: &App) -> FocusHandle {
+        if self.conversation(cx).question.is_some() {
+            self.question_focus.clone()
+        } else {
+            self.composer_focus(cx)
+        }
     }
 
     /// The session shown, by id.

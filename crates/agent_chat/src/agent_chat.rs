@@ -146,7 +146,7 @@ pub fn init_with_store(kept: SessionStore, cx: &mut App) {
                 move |cx| {
                     focus
                         .upgrade()
-                        .map(|panel| panel.read(cx).composer_focus(cx))
+                        .map(|panel| panel.read(cx).keyboard_focus(cx))
                 },
                 cx,
             );

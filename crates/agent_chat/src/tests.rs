@@ -2045,3 +2045,78 @@ fn a_failed_save_and_its_retry_are_told_to_the_sessions_panel(cx: &mut TestAppCo
     assert_eq!(told.get(), 2, "the retry that landed is told");
     assert!(cx.debug_bounds("agent-sessions-problem").is_none());
 }
+
+/// Puts question `request` before `live`'s person, as its agent would ask it.
+fn ask(live: &Entity<crate::live::LiveSession>, request: &str, cx: &mut VisualTestContext) {
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        live.conversation.apply(
+            agent_provider::AgentEvent::QuestionAsked(crate::conversation::asked(
+                request,
+                &["Yes", "No"],
+            )),
+            now,
+        );
+        live.after_change(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Fourth review of #235, finding 7: a question drawn while the keyboard was elsewhere does not
+/// take it, and showing the view then gave the keyboard to the composer the question covers,
+/// so its number keys typed into a hidden composer. Showing the dock, bringing a tab forward
+/// and moving the dock to a session that asks all give the keyboard to the question.
+#[gpui::test]
+fn showing_a_view_whose_question_waits_gives_the_question_the_keyboard(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    seed(cx);
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, _, cx| {
+        workspace.activate_panel(crate::PANEL_ID, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    // The keyboard is in the window, not in the panel, as the question is drawn.
+    workspace.update_in(cx, |workspace, window, cx| {
+        window.focus(&workspace.focus_handle(cx), cx)
+    });
+    ask(&live, "first", cx);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let question = panel.read_with(cx, |panel, _| panel.question_focus.clone());
+    assert!(!cx.update(|window, _| question.is_focused(window)));
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, _| question.is_focused(window)),
+        "the dock shown gives its question the keyboard"
+    );
+
+    // A tab of a session whose question waits, brought to the front.
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    let tab = open_tab(&workspace, &id, cx);
+    let in_tab = tab.read_with(cx, |tab, cx| tab.chat().read(cx).question_focus.clone());
+    assert!(
+        cx.update(|window, _| in_tab.is_focused(window)),
+        "the tab brought forward gives its question the keyboard"
+    );
+    drop(tab);
+
+    // The dock, with the keyboard in its composer, moved to a running session that asks.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session("demo-review", window, cx)
+    });
+    let focus = panel.read_with(cx, |panel, cx| panel.composer_focus(cx));
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.run_until_parked();
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session(&id, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, _| question.is_focused(window)),
+        "the dock moved to a session that asks gives its question the keyboard"
+    );
+}
