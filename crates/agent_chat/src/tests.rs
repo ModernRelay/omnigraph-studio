@@ -3143,14 +3143,15 @@ fn settle(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-/// Fourth review of #235, finding 5: an approval's details were held to a fixed height and a
-/// question's card had no bound, so in a short bottom dock the card's controls, or its
-/// details, fell outside the dock. The part under the transcript takes its bound from the
-/// panel's height: the approval's controls stay in the panel and its details scroll in what
-/// is left; a question's card stays in the panel, its options scrolling between its title and
-/// its Skip.
-#[gpui::test]
-fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext) {
+/// The agent panel in a short bottom dock, drawn and at rest: its window, its session, and
+/// where the panel is drawn.
+fn short_dock(
+    cx: &mut TestAppContext,
+) -> (
+    &mut VisualTestContext,
+    Entity<crate::live::LiveSession>,
+    gpui::Bounds<gpui::Pixels>,
+) {
     cx.update(|cx| {
         studio_theme::init_test(cx);
         studio_settings::init_test(cx);
@@ -3176,6 +3177,18 @@ fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext
         .debug_bounds("agent-chat-view")
         .expect("the panel is drawn");
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    (cx, live, view)
+}
+
+/// Fourth review of #235, finding 5: an approval's details were held to a fixed height and a
+/// question's card had no bound, so in a short bottom dock the card's controls, or its
+/// details, fell outside the dock. The part under the transcript takes its bound from the
+/// panel's height: the approval's controls stay in the panel and its details scroll in what
+/// is left; a question's card stays in the panel, its options scrolling between its title and
+/// its Skip.
+#[gpui::test]
+fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext) {
+    let (cx, live, view) = short_dock(cx);
 
     asks_long(&live, 60, cx);
     settle(cx);
@@ -4379,6 +4392,94 @@ fn the_working_folder_is_picked_from_the_keyboard(cx: &mut TestAppContext) {
             "AgentComposer > Editor and AgentChat"
         );
     }
+}
+
+/// The rules of the fourth review of #235 (findings 1 and 5) hold for the cards live agents
+/// add: a plan to approve is an approval whose details are its plan, and a question that takes
+/// several options is answered from its footer. Each asks for its frames as it comes in, and in
+/// a short dock its controls stay in the panel while what it says scrolls.
+#[gpui::test]
+fn a_plan_and_a_question_of_several_options_keep_their_controls_in_a_short_dock(
+    cx: &mut TestAppContext,
+) {
+    let (cx, live, view) = short_dock(cx);
+    let in_view = |bounds: gpui::Bounds<gpui::Pixels>| {
+        view.contains(&bounds.origin) && view.contains(&bounds.bottom_right())
+    };
+
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        let mut approval = crate::conversation::approval("plan");
+        approval.operation = agent_provider::Operation::Plan {
+            plan: (1..=60)
+                .map(|n| format!("{n}. Step {n} of the plan."))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        live.conversation
+            .apply(agent_provider::AgentEvent::ApprovalRequested(approval), now);
+        live.after_change(cx);
+    });
+    cx.run_until_parked();
+    let frames = frames_until_rest(cx);
+    assert!(
+        frames >= 5,
+        "the plan's card asks for its frames ({frames} asked)"
+    );
+    settle(cx);
+    let allow = cx.debug_bounds("agent-allow").expect("Approve is drawn");
+    let body = cx
+        .debug_bounds("agent-approval-body")
+        .expect("the plan is drawn");
+    assert!(
+        cx.debug_bounds("agent-approval-document").is_some(),
+        "as a document"
+    );
+    assert!(
+        in_view(allow),
+        "Approve is in the panel: {allow:?} in {view:?}"
+    );
+    assert!(
+        body.size.height > gpui::px(0.) && in_view(body),
+        "the plan, scrolling, is in the panel: {body:?} in {view:?}"
+    );
+
+    let plan = live.read_with(cx, |live, _| live.conversation.approvals[0].0.id.clone());
+    live.update(cx, |live, cx| {
+        live.decide(&plan, agent_provider::Decision::Allow, cx)
+    });
+    settle(cx);
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        let options: Vec<String> = (0..12).map(|n| format!("Option {n}")).collect();
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        let mut question = crate::conversation::asked("several", &options);
+        question.shape.several = true;
+        live.conversation
+            .apply(agent_provider::AgentEvent::QuestionAsked(question), now);
+        live.after_change(cx);
+    });
+    cx.run_until_parked();
+    let frames = frames_until_rest(cx);
+    assert!(
+        frames >= 5,
+        "the question's card asks for its frames ({frames} asked)"
+    );
+    settle(cx);
+    let card = cx
+        .debug_bounds("agent-question-card")
+        .expect("the question is drawn");
+    let answer = cx.debug_bounds("agent-answer").expect("Answer is drawn");
+    let skip = cx.debug_bounds("agent-skip").expect("Skip is drawn");
+    assert!(
+        in_view(card),
+        "the card is in the panel: {card:?} in {view:?}"
+    );
+    assert!(
+        in_view(answer),
+        "Answer is in the panel: {answer:?} in {view:?}"
+    );
+    assert!(in_view(skip), "Skip is in the panel: {skip:?} in {view:?}");
 }
 
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open

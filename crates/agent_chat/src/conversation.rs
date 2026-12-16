@@ -1721,6 +1721,81 @@ mod tests {
         }
     }
 
+    /// Fourth review of #235, finding 2, for a question that takes several options: what is
+    /// picked is said once, comma-separated in the options' order, below the reply that asked,
+    /// and what the turn writes next is a reply of its own below it. An answer of one option,
+    /// or of a pick twice, is refused and the question stays.
+    #[test]
+    fn an_answer_of_several_options_ends_its_turns_reply() {
+        let now = Instant::now();
+        let mut conversation = Conversation::default();
+        let turn = TurnId(1);
+        let message = |item| AgentEvent::ItemStarted {
+            turn,
+            item: ItemId(item),
+            shape: ItemShape::text(ItemKind::Message),
+        };
+        let delta = |item, text: &str| AgentEvent::ItemDelta {
+            item: ItemId(item),
+            text: text.to_owned(),
+        };
+        let mut question = asked("several", &["Red", "Green", "Blue"]);
+        question.shape.several = true;
+        question.id.turn = Some(turn);
+        let id = question.id.clone();
+        conversation.push_user("Pick".to_owned(), now);
+        for event in [
+            AgentEvent::TurnAccepted { turn },
+            AgentEvent::TurnStarted { turn },
+            message(1),
+            delta(1, "Which?"),
+            AgentEvent::QuestionAsked(question),
+        ] {
+            conversation.apply(event, now);
+        }
+        for refused in [
+            Answer::Option(0),
+            Answer::Options {
+                picked: vec![2, 2],
+                words: None,
+            },
+        ] {
+            assert!(conversation.answer(&id, &refused, now).is_none());
+            assert!(
+                conversation.question.is_some(),
+                "{refused:?} leaves it asked"
+            );
+        }
+        let picked = Answer::Options {
+            picked: vec![2, 0],
+            words: None,
+        };
+        assert!(conversation.answer(&id, &picked, now).is_some());
+        conversation.apply(message(2), now);
+        conversation.apply(delta(2, "Red and blue."), now);
+        conversation.advance(Duration::from_secs(60), now, true);
+        let shown: Vec<String> = conversation
+            .entries
+            .iter()
+            .map(|entry| match &entry.kind {
+                EntryKind::User(said) => format!("user {said}"),
+                EntryKind::Reply(reply) => format!("reply {}", reply.shown),
+                EntryKind::Trace(_) => "trace".to_owned(),
+                EntryKind::Notice { text, .. } => format!("notice {text}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "user Pick",
+                "trace",
+                "reply Which?",
+                "user Red, Blue",
+                "reply Red and blue.",
+            ]
+        );
+    }
+
     /// Fourth review of #235, finding 4: an open session lets its earliest entries go to stay
     /// within its budget. The turn the agent is on stays whole, and what it writes next, into
     /// its reply, its tools and its trace, lands where they now are.
