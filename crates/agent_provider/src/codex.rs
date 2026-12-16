@@ -28,6 +28,7 @@ impl Provider for Codex {
             ProviderId::Codex.info(),
             &["app-server".to_owned()],
             &config.cwd,
+            config.make_cwd,
             protocol,
         )
     }

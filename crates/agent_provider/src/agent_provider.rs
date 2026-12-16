@@ -272,8 +272,12 @@ pub struct PromptContext {}
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     pub model: Option<String>,
-    /// The folder the agent works in: the one the person set, never a guess.
+    /// The folder the agent works in: the session's, the setting's or Studio's own, as the panel
+    /// resolved it, never a guess.
     pub cwd: PathBuf,
+    /// Whether `cwd` is Studio's own folder, not made yet: the launch that first needs it makes
+    /// it, on the supervisor's thread, so a person who never runs an agent never gets one.
+    pub make_cwd: bool,
     /// What it may do without asking, which its program is told at launch.
     pub access: Access,
     /// The provider's own conversation to continue (Claude Code's session, Codex's thread), so

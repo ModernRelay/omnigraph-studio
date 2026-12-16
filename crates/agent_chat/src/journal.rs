@@ -57,6 +57,9 @@ pub struct Head {
     pub provider_session: Option<String>,
     #[serde(default)]
     pub provider_session_folder: Option<std::path::PathBuf>,
+    /// The folder picked for the session ([`SavedSession::folder`]).
+    #[serde(default)]
+    pub folder: Option<std::path::PathBuf>,
 }
 
 impl Head {

@@ -1584,11 +1584,25 @@ impl AgentChatPanel {
             .px(px(space::LG))
             .gap(px(space::LG))
             .child({
-                let (folder, about) = crate::launch::folder_label(self.live.read(cx), cx);
+                let chip = crate::launch::folder_chip(self.live.read(cx), cx);
                 div()
                     .id("agent-folder")
-                    .child(ds::meta(IconName::Folder, folder))
-                    .tip(ds::tooltip(about).clear_of(&self.foot))
+                    .child(ds::meta(
+                        if chip.refused {
+                            IconName::Warning
+                        } else {
+                            IconName::Folder
+                        },
+                        chip.label,
+                    ))
+                    .tip(ds::tooltip(chip.about).clear_of(&self.foot))
+                    // The folder under the composer is where the session's agent works: clicking
+                    // it picks another, with the system's own folder picker.
+                    .when(chip.picks, |chip| {
+                        chip.cursor_pointer().on_click(
+                            cx.listener(|this, _, window, cx| this.pick_folder(window, cx)),
+                        )
+                    })
             })
             // Recording keeps every line a session's program and Studio exchange, so the panel
             // says so wherever the conversation is shown: from the session's own recorder, as it

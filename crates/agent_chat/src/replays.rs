@@ -22,6 +22,7 @@ fn config() -> SessionConfig {
         resume: None,
         model: None,
         cwd: std::env::temp_dir(),
+        make_cwd: false,
         context: Default::default(),
     }
 }

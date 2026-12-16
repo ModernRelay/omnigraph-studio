@@ -29,7 +29,7 @@
     "key_stored": false
   },
   "agents": {
-    "live": false
+    "live": true
   },
   "control": {
     "enabled": true

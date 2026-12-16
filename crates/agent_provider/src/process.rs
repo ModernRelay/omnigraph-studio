@@ -299,6 +299,7 @@ pub(crate) fn run(
     provider: &'static ProviderInfo,
     args: &[String],
     cwd: &Path,
+    make_cwd: bool,
     protocol: impl Protocol,
 ) -> Result<Session, StartError> {
     let (args, cwd) = (args.to_vec(), cwd.to_owned());
@@ -311,6 +312,14 @@ pub(crate) fn run(
         ..
     } = supervise(
         move |stopped| {
+            if make_cwd {
+                std::fs::create_dir_all(&cwd).map_err(|error| {
+                    format!(
+                        "Studio could not make the folder {}: {error}",
+                        cwd.display()
+                    )
+                })?;
+            }
             command(provider, provider.program, &args, &cwd, parent, stopped)
                 .map_err(|error| error.0)
         },
@@ -731,6 +740,7 @@ mod lifetimes {
             .play(crate::SessionConfig {
                 model: None,
                 cwd: std::env::temp_dir(),
+                make_cwd: false,
                 access: crate::Access::Ask,
                 resume: None,
                 context: Default::default(),
@@ -747,6 +757,7 @@ mod lifetimes {
                 &tests::SH,
                 &["-c".to_owned(), "cat".to_owned()],
                 &std::env::temp_dir(),
+                false,
                 crate::claude::Claude::default(),
             )
             .unwrap();
@@ -818,6 +829,7 @@ pub(crate) mod tests {
             &SH,
             &["-c".to_owned(), script],
             dir.path(),
+            false,
             crate::claude::Claude::default(),
         )
         .unwrap();
@@ -875,6 +887,7 @@ pub(crate) mod tests {
             &SH,
             &["-c".to_owned(), "exec 0<&-; sleep 300".to_owned()],
             &std::env::temp_dir(),
+            false,
             crate::claude::Claude::default(),
         )
         .unwrap();
@@ -917,6 +930,7 @@ pub(crate) mod tests {
             &SH,
             &["-c".to_owned(), "cat".to_owned()],
             &std::env::temp_dir(),
+            false,
             crate::claude::Claude::default(),
         )
         .unwrap();
@@ -953,6 +967,7 @@ pub(crate) mod tests {
             &MISSING,
             &[],
             &std::env::temp_dir(),
+            false,
             crate::claude::Claude::default(),
         )
         .unwrap();

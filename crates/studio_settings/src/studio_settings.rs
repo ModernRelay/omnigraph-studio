@@ -462,22 +462,34 @@ pub struct ModelSettings {
     pub key_stored: bool,
 }
 
-/// The local coding agents of the agent panel (spec 056, a prototype). Off, the panel plays
-/// its demo and starts no program; on, it starts Claude Code or Codex on this computer, in the
-/// folder named here and nowhere else, given nothing of Studio's environment but what each
-/// needs (finding 1 of PR #232's review).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// The local coding agents of the agent panel (spec 056, a prototype). On by default: the panel
+/// starts Claude Code or Codex on this computer when you send a message, in the session's
+/// working folder and nowhere else, given nothing of Studio's environment but what each needs
+/// (finding 1 of PR #232's review), and it asks you before anything its access does not allow.
+/// Off, it plays its demo and starts no program.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AgentSettings {
-    /// Lets the agent panel start Claude Code or Codex on this computer. They read files and,
-    /// when you allow it, run commands and change files in the working folder below. Off, the
-    /// panel only plays its demo.
+    /// Lets the agent panel start Claude Code or Codex on this computer when you send a message.
+    /// They read files and, when you allow it, run commands and change files in the session's
+    /// working folder. Off, the panel only plays its demo.
     #[schemars(title = "Run local agents")]
     pub live: bool,
-    /// The folder an agent works in. An agent does not start until one is set.
+    /// The folder a new session's agent works in, until you pick another for the session under
+    /// its composer. Unset, Studio's own folder: Omnigraph Studio in your Documents, made when an
+    /// agent first starts there.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Working folder")]
     pub folder: Option<std::path::PathBuf>,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            live: true,
+            folder: None,
+        }
+    }
 }
 
 impl Default for ModelSettings {
@@ -1192,7 +1204,11 @@ pub fn init_test(cx: &mut App) {
         edits: 0,
         writing: 0,
     });
-    cx.set_global(StudioSettings::default());
+    // Local agents are on by default; in a test they are off until it turns them on, so no
+    // test starts the login shell or an agent's program it did not mean to.
+    let mut settings = StudioSettings::default();
+    settings.agents.live = false;
+    cx.set_global(settings);
 }
 
 /// Lets a test's settings ([`init_test`]) take changes, held in memory and never written.
@@ -1661,6 +1677,7 @@ mod tests {
     fn an_older_changes_reading_does_not_apply(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             init_test(cx);
+            let before = StudioSettings::get(cx).clone();
             cx.global_mut::<SettingsFileState>().edits = 2;
             let older = StudioSettings {
                 ui_font_size: 20.,
@@ -1676,7 +1693,7 @@ mod tests {
                 error: None,
             };
             saved(1, written, cx);
-            assert_eq!(*StudioSettings::get(cx), StudioSettings::default());
+            assert_eq!(*StudioSettings::get(cx), before);
             let state = cx.global::<SettingsFileState>();
             assert!(state.problems.is_empty());
             assert_eq!(state.modified, modified);

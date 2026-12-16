@@ -12,6 +12,7 @@
 //! still streaming.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -98,6 +99,9 @@ pub struct LiveSession {
     /// ran, which the next generation resumes when it runs there too, so the agent remembers
     /// what was said; kept with the session.
     pub(crate) provider_session: Option<ProviderSession>,
+    /// The folder picked for this session under its composer, kept with it: where its agent
+    /// works in place of the setting's or Studio's own ([`LocalAgents::asked`]).
+    pub(crate) folder: Option<PathBuf>,
     /// The running generation was asked to resume the provider's conversation and has not yet
     /// said whether it did.
     resuming: bool,
@@ -355,6 +359,7 @@ impl LiveSession {
             demo: false,
             access: Access::Ask,
             provider_session: None,
+            folder: None,
             resuming: false,
             launched: None,
             generation: None,
@@ -474,6 +479,10 @@ impl LiveSession {
                 provider: self.provider,
                 folder,
             });
+        self.folder = saved.folder.clone();
+        if let Some(folder) = self.folder.clone() {
+            crate::launch::check_folder(folder, false, cx);
+        }
         self.conversation = sessions::restore(saved, now);
         self.lead = self.conversation.entries.len() - saved.entries.len();
         self.origin = saved.earlier;
@@ -587,11 +596,11 @@ impl LiveSession {
     /// model and access chosen, and, for a live agent, local agents turned on and a working
     /// folder Studio has found. `Err` says why none may start.
     pub(crate) fn next_launch(&self, cx: &App) -> Result<LaunchConfig, String> {
-        let folder = if self.demo {
-            std::env::temp_dir()
+        let (folder, make_folder) = if self.demo {
+            (std::env::temp_dir(), false)
         } else {
             let agents = cx.try_global::<LocalAgents>().cloned().unwrap_or_default();
-            agents.folder()?.to_owned()
+            agents.folder(self.folder.as_deref())?
         };
         // The provider's own conversation, continued, so the agent remembers it: only by the
         // live agent that had it, in the folder it ran in.
@@ -605,6 +614,7 @@ impl LiveSession {
             model: self.model,
             demo: self.demo,
             folder,
+            make_folder,
             access: self.access,
             // The demo is a replay, which records nothing.
             recording: !self.demo && agent_provider::recording_dir().is_some(),
@@ -707,6 +717,16 @@ impl LiveSession {
             self.after_change(cx);
             return false;
         }
+        if !self.demo {
+            // The folder it would start in is checked, and one found missing is looked at again:
+            // the person may have made it since.
+            let agents = cx.try_global::<LocalAgents>().cloned().unwrap_or_default();
+            if let Some(asked) = agents.asked(self.folder.as_deref()) {
+                let again =
+                    agents.found(self.folder.as_deref()) == Some(&crate::launch::Folder::Missing);
+                crate::launch::check_folder(asked, again, cx);
+            }
+        }
         let next = match self.next_launch(cx) {
             Ok(next) => next,
             Err(why) => {
@@ -737,6 +757,7 @@ impl LiveSession {
                 .arg
                 .map(str::to_owned),
             cwd: next.folder.clone(),
+            make_cwd: next.make_folder,
             access: next.access,
             resume: next.resume.clone(),
             // The seam for what a later version tells the agent (the graphs open, for one).
@@ -1077,6 +1098,7 @@ impl LiveSession {
                 .provider_session
                 .as_ref()
                 .map(|kept| kept.folder.clone()),
+            folder: self.folder.clone(),
         }
     }
 
@@ -1493,6 +1515,23 @@ impl LiveSession {
         self.restart();
         cx.emit(LiveEvent::Named);
         cx.notify();
+    }
+
+    /// Works in `folder` from the next start on, for this session alone, kept with it. Another
+    /// folder is another scope: an elevated access returns to Ask first, a generation running in
+    /// the old one ends when idle, and the provider's conversation, which ran elsewhere, is not
+    /// resumed there ([`ProviderSession::resumable`]).
+    pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.folder.as_ref() == Some(&folder) || !self.may_switch() {
+            return;
+        }
+        crate::launch::check_folder(folder.clone(), true, cx);
+        self.folder = Some(folder);
+        if self.access == Access::Full {
+            self.access = Access::Ask;
+        }
+        self.reconcile(cx);
+        self.persist(cx);
     }
 
     /// What its agent may do without asking, from the next message on: its program starts

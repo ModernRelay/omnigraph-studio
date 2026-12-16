@@ -27,6 +27,7 @@ impl Provider for ClaudeCode {
             ProviderId::ClaudeCode.info(),
             &args(&config),
             &config.cwd,
+            config.make_cwd,
             Claude::new(&config),
         )
     }
@@ -983,6 +984,7 @@ mod tests {
         let config = |access| SessionConfig {
             model: None,
             cwd: std::env::temp_dir(),
+            make_cwd: false,
             access,
             resume: None,
             context: crate::PromptContext::default(),

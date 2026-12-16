@@ -742,6 +742,28 @@ impl AgentChatPanel {
         });
     }
 
+    /// Opens the system's folder picker for this session's working folder, directories only; the
+    /// folder picked is the session's from its next start on ([`LiveSession::set_folder`]).
+    pub(crate) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Work here".into()),
+        });
+        let live = self.live.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            live.update(cx, |live, cx| live.set_folder(folder, cx)).ok();
+        })
+        .detach();
+    }
+
     /// Decides approval `id`, the card the person acted on: a button captures the card it was
     /// drawn on, and a key acts on the card this view last drew (round 2, finding 2).
     pub(crate) fn decide(

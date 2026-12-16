@@ -99,6 +99,7 @@ mod codex {
             resume: None,
             model: None,
             cwd: std::env::temp_dir(),
+            make_cwd: false,
             context: crate::PromptContext::default(),
         };
         let program = fake(AppServer::new(&config));
@@ -301,6 +302,7 @@ mod codex {
             resume: None,
             model: None,
             cwd: std::env::temp_dir(),
+            make_cwd: false,
             context: crate::PromptContext::default(),
         };
         let program = fake(AppServer::new(&config));
@@ -729,6 +731,7 @@ mod codex {
             resume: None,
             model: None,
             cwd: std::env::temp_dir(),
+            make_cwd: false,
             context: crate::PromptContext::default(),
         };
         let other = std::env::temp_dir().join("elsewhere");
@@ -806,6 +809,7 @@ mod codex {
         let config = crate::SessionConfig {
             model: None,
             cwd: std::env::temp_dir(),
+            make_cwd: false,
             access: crate::Access::Ask,
             resume: Some("th_kept".to_owned()),
             context: crate::PromptContext::default(),
@@ -871,6 +875,7 @@ mod claude {
             access: crate::Access::Ask,
             model: None,
             cwd: std::path::PathBuf::from("/work"),
+            make_cwd: false,
             resume: None,
             context: crate::PromptContext::default(),
         })
@@ -1272,6 +1277,7 @@ mod claude {
             let program = fake(Claude::new(&crate::SessionConfig {
                 model: None,
                 cwd: std::env::temp_dir(),
+                make_cwd: false,
                 access: crate::Access::Ask,
                 resume: resume.map(str::to_owned),
                 context: crate::PromptContext::default(),
