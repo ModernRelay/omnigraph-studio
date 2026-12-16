@@ -508,9 +508,10 @@ impl Player {
         });
     }
 
-    /// Whether a line Studio writes now may be ahead of the recording: every program's line
-    /// still to come before the recording's next line of Studio's only closes ([`CLOSING`]).
-    /// With no line of Studio's ahead, nothing it writes can be in its place.
+    /// Whether a line Studio writes now may be ahead of the recording: it is judged in its own
+    /// place, the line of Studio's after those already waiting (`pending`), and every
+    /// program's line still to come before that place only closes ([`CLOSING`]). With no such
+    /// line of Studio's ahead, nothing it writes can be in its place.
     fn only_closing_ahead(&self) -> bool {
         let Some(first) = self.live.first() else {
             return false;
@@ -519,15 +520,20 @@ impl Player {
             return false;
         };
         let ahead = entries.get(self.at..).unwrap_or_default();
-        let Some(next_in) = ahead
+        // Each line already waiting takes the next of Studio's places in turn, so this one's is
+        // the one after theirs (fourth review of #235, finding 6).
+        let Some(place) = ahead
             .iter()
-            .position(|entry| entry.direction == Direction::In)
+            .enumerate()
+            .filter(|(_, entry)| entry.direction == Direction::In)
+            .map(|(at, _)| at)
+            .nth(self.pending.len())
         else {
             return false;
         };
-        ahead[..next_in]
+        ahead[..place]
             .iter()
-            .all(|entry| self.dialect.closing(&entry.line))
+            .all(|entry| entry.direction == Direction::In || self.dialect.closing(&entry.line))
     }
 
     /// Sends the program's next line to Studio's reader.
@@ -989,6 +995,60 @@ mod tests {
             answered_at_once(r#"{"type":"system","subtype":"status"}"#)
                 .unwrap_err()
                 .contains("before the program's line it would answer, at the recording's entry 3")
+        );
+    }
+
+    /// Fourth review of #235, finding 6: each line Studio writes early is judged against its own
+    /// place. With a closing line, answer A, another question, then answer B, Studio writing A
+    /// and B at once wrote B before the question it answers; both were waved through under A's
+    /// exception, and B passed. B's place lies past a line that asks, so it is a fault.
+    #[test]
+    fn each_early_line_is_judged_in_its_own_place() {
+        let entry = |direction, line: &str| crate::Entry {
+            ms: 0,
+            direction,
+            line: line.to_owned(),
+            any: false,
+        };
+        let recording = Recording {
+            program: "claude".to_owned(),
+            origin: crate::Origin::Authored,
+            note: None,
+            entries: vec![
+                entry(Direction::In, r#"{"n":1}"#),
+                entry(Direction::Out, r#"{"type":"control_request"}"#),
+                entry(
+                    Direction::Out,
+                    r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+                ),
+                entry(Direction::In, r#"{"answer":"a"}"#),
+                entry(Direction::Out, r#"{"type":"control_request","n":2}"#),
+                entry(Direction::In, r#"{"answer":"b"}"#),
+            ],
+        };
+        let (studio, verdict, mut program) = strict(recording);
+        write(&studio, r#"{"n":1}"#);
+        program.lines.recv_timeout(WITHIN).expect("the question");
+        // Both answers before Studio's reader has finished with the first question.
+        write(&studio, r#"{"answer":"a"}"#);
+        write(&studio, r#"{"answer":"b"}"#);
+        program.handed += 1;
+        program.progress.finished(program.handed);
+        while program
+            .lines
+            .recv_timeout(Duration::from_millis(300))
+            .is_ok()
+        {
+            program.handed += 1;
+            program.progress.finished(program.handed);
+        }
+        drop(studio);
+        assert!(
+            verdict
+                .finished(WITHIN)
+                .unwrap_err()
+                .contains("before the program's line it would answer, at the recording's entry 3"),
+            "B was written before the question it answers"
         );
     }
 
