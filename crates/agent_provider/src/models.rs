@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::detect::PROBE_WITHIN;
+use crate::detect::{PROBE_WITHIN, Unwaited, wait_for};
 use crate::lines::{Line, lines};
 use crate::{Access, ProviderId, ProviderInfo, path, supervise};
 
@@ -188,20 +188,32 @@ const NO_QUESTION: &str = "Studio has no way to ask it.";
 const NO_ANSWER: &str = "It did not answer in time.";
 const ENDED: &str = "It ended without answering.";
 
+/// What Studio says of a question it stopped asking: local agents were turned off.
+pub(crate) const STOPPED: &str = "Studio stopped asking: local agents were turned off.";
+
 /// Asks `id`'s program, now and blocking, which models it offers, as it would run in `folder`
 /// (its working folder when that is made already; else a temporary one) with `access`. Run it
-/// off the main thread.
-pub fn ask(id: ProviderId, folder: Option<&Path>, access: Access) -> Result<Offered, String> {
+/// off the main thread. Once `stopped` says so, the program is ended and nothing more is
+/// started (fourth review of PR #232, finding 4).
+pub fn ask(
+    id: ProviderId,
+    folder: Option<&Path>,
+    access: Access,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Offered, String> {
     let provider = id.info();
     let query = provider.models.ask.ok_or(NO_QUESTION)?(access);
-    let search = path::agent_path(&|| false).ok_or(UNREAD_PATH)?;
+    if stopped() {
+        return Err(STOPPED.to_owned());
+    }
+    let search = path::agent_path(stopped).ok_or(if stopped() { STOPPED } else { UNREAD_PATH })?;
     let program = path::locate(provider.program, &search).ok_or(NOT_FOUND)?;
     let mut env = crate::env::built(provider.env, std::env::vars_os());
     env.insert(OsString::from("PATH"), search);
     let cwd = folder
         .filter(|folder| folder.is_dir())
         .map_or_else(std::env::temp_dir, Path::to_owned);
-    converse(&program, query, &env, &cwd, PROBE_WITHIN)
+    converse(&program, query, &env, &cwd, PROBE_WITHIN, stopped)
 }
 
 /// Runs `program` as `query` says, with `env` in `cwd`, and has its dialect's conversation with
@@ -212,9 +224,14 @@ pub(crate) fn converse(
     env: &BTreeMap<OsString, OsString>,
     cwd: &Path,
     within: Duration,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Offered, String> {
     let deadline = Instant::now() + within;
-    let left = || deadline.saturating_duration_since(Instant::now());
+    let unwaited = |why: Unwaited| match why {
+        Unwaited::Late => NO_ANSWER.to_owned(),
+        Unwaited::Stopped => STOPPED.to_owned(),
+        Unwaited::Gone => ENDED.to_owned(),
+    };
     let Query { args, mut dialect } = query;
     let (program, env, cwd): (PathBuf, _, PathBuf) =
         (program.to_owned(), env.clone(), cwd.to_owned());
@@ -233,10 +250,10 @@ pub(crate) fn converse(
     .map_err(|error| error.0)?;
     let stop = supervised.tree.stop.clone();
     let answer = (|| {
-        let started = supervised.started.recv_timeout(left()).map_err(|_| {
+        let started = wait_for(&supervised.started, deadline, stopped).map_err(|why| {
             match supervised.exit.try_recv() {
-                Ok(supervise::Exit::NotStarted(why)) => why,
-                _ => NO_ANSWER.to_owned(),
+                Ok(supervise::Exit::NotStarted(not)) if why != Unwaited::Stopped => not,
+                _ => unwaited(why),
             }
         })?;
         // What it says on its error stream is read and let go, so it never waits to write it.
@@ -264,15 +281,14 @@ pub(crate) fn converse(
         };
         write(dialect.start());
         loop {
-            let line = match read.recv_timeout(left()) {
+            let line = match wait_for(&read, deadline, stopped) {
                 Ok(Line::Text(line)) => line,
                 Ok(Line::TooLong(bytes)) => {
                     return Err(format!(
                         "It wrote a line of {bytes} bytes, too long to read."
                     ));
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => return Err(NO_ANSWER.to_owned()),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(ENDED.to_owned()),
+                Err(why) => return Err(unwaited(why)),
             };
             // A line that is not JSON (a banner, a warning) says nothing of the answer.
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -365,7 +381,14 @@ mod tests {
         let (_dir, program) = stand_in(replies);
         let query = (id.info().models.ask.unwrap())(Access::Ask);
         let env = BTreeMap::from([(OsString::from("PATH"), OsString::from("/bin:/usr/bin"))]);
-        converse(&program, query, &env, &std::env::temp_dir(), within)
+        converse(
+            &program,
+            query,
+            &env,
+            &std::env::temp_dir(),
+            within,
+            &|| false,
+        )
     }
 
     /// Codex's answer to `model/list`, as codex-cli 0.170.0's app server gave it (two of its
@@ -488,8 +511,36 @@ mod tests {
             &BTreeMap::new(),
             &std::env::temp_dir(),
             Duration::from_secs(5),
+            &|| false,
         );
         assert!(missing.is_err(), "{missing:?}");
+    }
+
+    /// Fourth review of PR #232, finding 4: a program asked which models it has is ended as
+    /// soon as local agents are turned off, not when its time is up.
+    #[test]
+    fn a_stopped_question_ends_its_program() {
+        let (_dir, program) = stand_in(&[]);
+        let began = Instant::now();
+        let asked = converse(
+            &program,
+            (ProviderId::Codex.info().models.ask.unwrap())(Access::Ask),
+            &BTreeMap::from([(OsString::from("PATH"), OsString::from("/bin:/usr/bin"))]),
+            &std::env::temp_dir(),
+            Duration::from_secs(30),
+            &move || began.elapsed() > Duration::from_millis(300),
+        );
+        assert_eq!(asked, Err(STOPPED.to_owned()));
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(
+            ask(ProviderId::Codex, None, Access::Ask, &|| true),
+            Err(STOPPED.to_owned()),
+            "nothing starts"
+        );
     }
 
     /// A chosen model and effort reach each program as its row says: Claude Code's as arguments,

@@ -321,6 +321,10 @@ fn changed(state: LocalAgents, cx: &mut App) {
     // An elevated access was granted for what would run then; when local agents or the
     // setting's folder change, it is not what would run now.
     let scope_changed = was.enabled != state.enabled || was.setting != state.setting;
+    // Turned off: no probe of local agents goes on (fourth review of PR #232, finding 4).
+    if was.enabled && !state.enabled {
+        crate::found::stop_probes(cx);
+    }
     cx.set_global(state);
     for session in live::all(cx) {
         session.update(cx, |session, cx| {

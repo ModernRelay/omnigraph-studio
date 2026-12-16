@@ -33,7 +33,7 @@ const SHELL_OUTPUT: u64 = 1024 * 1024;
 const MARK: &str = "_omnigraph_studio_path_";
 
 /// How often a search waiting for another, or for the login shell, looks whether it was stopped.
-const LOOK: Duration = Duration::from_millis(20);
+pub(crate) const LOOK: Duration = Duration::from_millis(20);
 
 /// The PATH an agent runs with when its settings set none. Blocks while the login shell is read,
 /// at most [`SHELL_WITHIN`], until it is found once. It is asked only as part of starting an
