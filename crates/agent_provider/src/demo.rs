@@ -85,6 +85,9 @@ mod tests {
         }
         .replay(Duration::ZERO)
         .start(SessionConfig {
+            access: crate::Access::Ask,
+            resume: None,
+            model: None,
             cwd: std::env::temp_dir(),
             context: Default::default(),
         })

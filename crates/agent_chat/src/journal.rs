@@ -9,8 +9,8 @@
 //! over, and after a gap (a step that was written whole into the file instead, whose write did
 //! not land) nothing later is applied, so what is read is always a state the session was in.
 //!
-//! A record holds the session's head (its title, times, model, usage and whether its agent was
-//! working) and what changed in its entries since the state it follows, as operations on the
+//! A record holds the session's head (its title, its agent, model and the agent's own
+//! conversation, times, usage and whether its agent was working) and what changed in its entries since the state it follows, as operations on the
 //! entries' kept form ([`Op`]): an entry whole, text added at a text's end, a trace's time, a
 //! step or an item of a trace. Entries, steps and items are addressed by ordinal, their place
 //! counted from the session's first entry ever, so bounds that let the earliest go
@@ -34,6 +34,10 @@ pub const CRASH_NOTICE: &str = "Studio stopped before this turn finished. Nothin
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub title: String,
+    /// The agent's program, model and whether the demo plays it ([`SavedSession::provider`]).
+    pub provider: String,
+    pub model: usize,
+    pub demo: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
     #[serde(default)]
@@ -43,6 +47,12 @@ pub struct Head {
     /// Its agent was working when the record was made.
     #[serde(default)]
     pub working: bool,
+    /// The provider's own conversation and the folder it ran in
+    /// ([`SavedSession::provider_session`]), held from the first record after the agent names it.
+    #[serde(default)]
+    pub provider_session: Option<String>,
+    #[serde(default)]
+    pub provider_session_folder: Option<std::path::PathBuf>,
 }
 
 impl Head {
@@ -245,13 +255,7 @@ pub fn replay(session: &mut SavedSession, records: impl IntoIterator<Item = Reco
             replayed.stopped += 1;
             continue;
         }
-        let head = record.head;
-        next.title = head.title;
-        next.created_ms = head.created_ms;
-        next.updated_ms = head.updated_ms;
-        next.model_name = head.model_name;
-        next.usage = head.usage;
-        next.working = head.working;
+        next.set_head(record.head);
         next.journal = record.seq;
         *session = next;
         replayed.applied += 1;
@@ -404,9 +408,8 @@ mod tests {
             title: title.to_owned(),
             created_ms: 1,
             updated_ms: 2,
-            model_name: None,
-            usage: None,
             working,
+            ..SavedSession::empty("s").head()
         }
     }
 

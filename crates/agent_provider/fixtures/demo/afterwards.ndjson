@@ -13,10 +13,11 @@
 {"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"This is a \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1140,"seq":12}
 {"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"**demo** conversation, played \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1210,"seq":13}
 {"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"from a recording. \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1280,"seq":14}
-{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"Running an agent \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1350,"seq":15}
-{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"on this computer \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1420,"seq":16}
-{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"comes in a \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1490,"seq":17}
-{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"later version of \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1560,"seq":18}
-{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"Studio.\",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1630,"seq":19}
-{"dir":"out","line":"{\"event\":{\"index\":1,\"type\":\"content_block_stop\"},\"type\":\"stream_event\"}","ms":1630,"seq":20}
-{"dir":"out","line":"{\"is_error\":false,\"num_turns\":1,\"result\":\"\",\"session_id\":\"demo-session\",\"subtype\":\"success\",\"type\":\"result\"}","ms":1830,"seq":21}
+{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"Pick Claude Code \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1350,"seq":15}
+{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"or Codex in \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1420,"seq":16}
+{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"the header to \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1490,"seq":17}
+{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"talk to an \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1560,"seq":18}
+{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"agent on this \",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1630,"seq":19}
+{"dir":"out","line":"{\"event\":{\"delta\":{\"text\":\"computer.\",\"type\":\"text_delta\"},\"index\":1,\"type\":\"content_block_delta\"},\"type\":\"stream_event\"}","ms":1700,"seq":20}
+{"dir":"out","line":"{\"event\":{\"index\":1,\"type\":\"content_block_stop\"},\"type\":\"stream_event\"}","ms":1700,"seq":21}
+{"dir":"out","line":"{\"is_error\":false,\"num_turns\":1,\"result\":\"\",\"session_id\":\"demo-session\",\"subtype\":\"success\",\"type\":\"result\"}","ms":1900,"seq":22}

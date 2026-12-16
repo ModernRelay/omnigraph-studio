@@ -13,7 +13,9 @@
 //!   program ends with an error. [`Verdict::finished`] waits for the replay to play to its end
 //!   and for Studio's writes to settle, and fails while a line the recording expects has not
 //!   been written. A test that passes has driven the program exactly as recorded. A strict recording holds every line Studio writes in full: one with a line
-//!   that matches anything (`"any": true`) does not start, and every line is compared exactly.
+//!   that matches anything (`"any": true`) does not start. What differs by run and not by what
+//!   Studio does is named, per dialect, in [`NORMALIZED`], and compared as [`VARIES`] on both
+//!   sides; everything else, a launch policy included, is compared exactly.
 //! - **Branching**, for the demo alone: several recordings of one conversation that part where
 //!   the person chose differently (allowed an edit or declined it, picked one answer or another)
 //!   play as one, and what Studio writes at each parting picks the recordings that go on. A
@@ -34,9 +36,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::lines::Line;
 use crate::process::{self, WriteLine};
 use crate::record::{Direction, Entry, Recording};
-use crate::{Clock, Provider, ProviderId, Session, SessionConfig, StartError, claude};
+use crate::{Clock, Provider, ProviderId, Session, SessionConfig, StartError, claude, codex};
 
 /// How often a waiting replay looks whether its session has gone.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
@@ -48,22 +51,44 @@ const SLICE: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dialect {
     Claude,
+    Codex,
 }
 
 impl Dialect {
     fn of(program: &str) -> Option<Self> {
-        [ProviderId::ClaudeCode]
+        [ProviderId::ClaudeCode, ProviderId::Codex]
             .into_iter()
             .find(|id| id.info().program == program)
             .map(|id| match id {
                 ProviderId::ClaudeCode => Dialect::Claude,
+                ProviderId::Codex => Dialect::Codex,
             })
     }
 
     fn provider(self) -> ProviderId {
         match self {
             Dialect::Claude => ProviderId::ClaudeCode,
+            Dialect::Codex => ProviderId::Codex,
         }
+    }
+
+    /// `line` with its [`NORMALIZED`] fields set to [`VARIES`].
+    fn normalized(self, mut line: Value) -> Value {
+        let program = self.provider().info().program;
+        let method = line
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        for (dialect, of, pointer) in NORMALIZED {
+            if *dialect == program
+                && *of == method
+                && let Some(field) = line.pointer_mut(pointer)
+            {
+                *field = Value::String(VARIES.to_owned());
+            }
+        }
+        line
     }
 
     /// Whether the program's `line` only closes what an earlier line of its said, asking
@@ -82,9 +107,27 @@ impl Dialect {
     fn interrupted(self, written: &Value) -> Option<Vec<Value>> {
         match self {
             Dialect::Claude => claude::interrupted(written),
+            Dialect::Codex => codex::interrupted(written),
         }
     }
 }
+
+/// What a strict replay compares as [`VARIES`] in the lines Studio writes, on both sides: the
+/// fields that differ by run and not by what Studio does, by dialect, method and JSON pointer.
+/// Codex's `initialize` carries Studio's version, and its `thread/start` the folder the test
+/// ran in; the rest of `thread/start` (the approval policy and sandbox) is compared exactly.
+pub const NORMALIZED: &[(&str, &str, &str)] = &[
+    ("codex", "initialize", "/params/clientInfo/version"),
+    ("codex", "thread/start", "/params/cwd"),
+];
+
+/// What a program's answer says back of a [`NORMALIZED`] field Studio wrote, by dialect, the
+/// request's method, the field Studio wrote and where the answer says it. Where a recording's
+/// answer reads [`VARIES`] there, the replay plays what Studio wrote, as the program would have
+/// answered in this run: Codex's `thread/start` answer names the folder its thread runs in,
+/// which Studio checks against the one it asked for.
+pub const ECHOED: &[(&str, &str, &str, &str)] =
+    &[("codex", "thread/start", "/params/cwd", "/result/cwd")];
 
 /// The program's lines that close what it said before and ask nothing, by dialect, JSON pointer
 /// and value: Studio has nothing in them to answer, so a line Studio writes may come before
@@ -98,6 +141,9 @@ pub const CLOSING: &[(&str, &str, &str)] = &[
     ("claude", "/event/type", "message_delta"),
     ("claude", "/event/type", "message_stop"),
 ];
+
+/// What a [`NORMALIZED`] field reads as, in a recording and in what Studio writes.
+pub const VARIES: &str = "<varies>";
 
 /// How a replay meets what Studio writes (see the module's docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +305,7 @@ impl ReplayProvider {
             at: 0,
             last_ms: 0,
             pending: VecDeque::new(),
+            echoes: Vec::new(),
             written,
             out: Some(to_studio),
             gone: gone.clone(),
@@ -294,6 +341,16 @@ impl ReplayProvider {
                 read,
                 ended,
                 keep,
+                None,
+                clock,
+            ),
+            Dialect::Codex => process::serve(
+                codex::AppServer::new(&config),
+                write,
+                read,
+                ended,
+                keep,
+                None,
                 clock,
             ),
         }?;
@@ -365,13 +422,13 @@ struct Acked {
 }
 
 impl Iterator for Acked {
-    type Item = String;
+    type Item = Line;
 
-    fn next(&mut self) -> Option<String> {
+    fn next(&mut self) -> Option<Line> {
         self.progress.finished(self.handed);
         let line = self.lines.recv().ok()?;
         self.handed += 1;
-        Some(line)
+        Some(Line::Text(line))
     }
 }
 
@@ -423,6 +480,9 @@ struct Player {
     last_ms: u64,
     /// Lines Studio wrote before the replay reached the place that waits for them.
     pending: VecDeque<String>,
+    /// What Studio wrote that the program's answer says back ([`ECHOED`]): the request's id,
+    /// where the answer says it, and what Studio wrote.
+    echoes: Vec<(Value, &'static str, Value)>,
     written: mpsc::Receiver<String>,
     /// The program's output; dropped when the session goes, which ends Studio's reader and so
     /// closes Studio's side.
@@ -564,16 +624,18 @@ impl Player {
                 }
                 self.last_ms = entry.ms;
                 self.at += 1;
-                self.send(entry.line)
+                let line = self.echoed(entry.line);
+                self.send(line)
             }
             Direction::In if self.matching == Matching::Strict => {
                 let line = self.next_written()?;
-                if !matches(&entry, &line) {
+                if !matches(self.dialect, &entry, &line) {
                     return Err(Stop::Fault(format!(
                         "Studio wrote a line the recording does not expect at its entry {}",
                         self.at + 1
                     )));
                 }
+                self.remember(&line);
                 self.verdict.update(|found| found.written += 1);
                 self.at += 1;
                 self.last_ms = entry.ms;
@@ -590,9 +652,10 @@ impl Player {
                         self.playing[index]
                             .entries
                             .get(at)
-                            .is_some_and(|expected| matches(expected, &line))
+                            .is_some_and(|expected| matches(self.dialect, expected, &line))
                     })
                     .collect();
+                self.remember(&line);
                 if agree.is_empty() {
                     if let Ok(value) = serde_json::from_str::<Value>(&line)
                         && self.dialect.interrupted(&value).is_some()
@@ -608,6 +671,55 @@ impl Player {
                 Ok(())
             }
         }
+    }
+
+    /// Keeps what `written` holds that the program's answer to it says back ([`ECHOED`]).
+    fn remember(&mut self, written: &str) {
+        let Ok(written) = serde_json::from_str::<Value>(written) else {
+            return;
+        };
+        let program = self.dialect.provider().info().program;
+        let method = written.get("method").and_then(Value::as_str);
+        for (dialect, of, field, answer) in ECHOED {
+            if *dialect == program
+                && method == Some(*of)
+                && let (Some(id), Some(value)) = (written.get("id"), written.pointer(field))
+            {
+                self.echoes.push((id.clone(), answer, value.clone()));
+            }
+        }
+    }
+
+    /// `line`, an answer the program recorded, with what it says back of Studio's request in
+    /// this run where the recording reads [`VARIES`].
+    fn echoed(&mut self, line: String) -> String {
+        if self.echoes.is_empty() {
+            return line;
+        }
+        let Ok(mut answer) = serde_json::from_str::<Value>(&line) else {
+            return line;
+        };
+        let Some(id) = answer
+            .get("id")
+            .filter(|_| answer.get("method").is_none())
+            .cloned()
+        else {
+            return line;
+        };
+        let mut said = false;
+        self.echoes.retain(|(asked, at, value)| {
+            if *asked != id {
+                return true;
+            }
+            if let Some(field) = answer.pointer_mut(at)
+                && *field == VARIES
+            {
+                *field = value.clone();
+                said = true;
+            }
+            false
+        });
+        if said { answer.to_string() } else { line }
     }
 
     /// Every recording has run out: the next thing Studio writes starts `afterwards`, or, with
@@ -693,9 +805,9 @@ impl Player {
     }
 }
 
-/// Whether Studio wrote what a recording's `in` line expects: the same JSON, or anything (a
-/// branching replay's wildcard).
-fn matches(expected: &Entry, written: &str) -> bool {
+/// Whether Studio wrote what a recording's `in` line expects: the same JSON once the
+/// dialect's [`NORMALIZED`] fields are set aside, or anything (a branching replay's wildcard).
+fn matches(dialect: Dialect, expected: &Entry, written: &str) -> bool {
     if expected.direction != Direction::In {
         return false;
     }
@@ -706,7 +818,7 @@ fn matches(expected: &Entry, written: &str) -> bool {
         serde_json::from_str::<Value>(&expected.line),
         serde_json::from_str::<Value>(written),
     ) {
-        (Ok(expected), Ok(written)) => expected == written,
+        (Ok(expected), Ok(written)) => dialect.normalized(expected) == dialect.normalized(written),
         _ => false,
     }
 }
@@ -714,13 +826,65 @@ fn matches(expected: &Entry, written: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SystemClock;
+    use crate::{AgentEvent, Command, Outcome, SystemClock, TurnEnd};
+
+    const CODEX: &str = include_str!("../fixtures/codex-interleaved-interrupt.ndjson");
 
     fn config() -> SessionConfig {
         SessionConfig {
+            access: crate::Access::Ask,
+            resume: None,
+            model: None,
             cwd: std::env::temp_dir(),
             context: Default::default(),
         }
+    }
+
+    /// Studio's own writes are matched to the recording's (the interrupt here is recorded), so
+    /// the program's answers play where it gave them.
+    #[test]
+    fn a_recorded_interrupt_plays_as_recorded() {
+        let session = ReplayProvider {
+            recordings: vec![Recording::fixture(CODEX).unwrap()],
+            afterwards: None,
+            clock: Arc::new(crate::SystemClock),
+            max_pause: Duration::ZERO,
+            matching: Matching::Strict,
+        }
+        .play(config())
+        .unwrap();
+        let (session, verdict) = session;
+        assert!(session.say("Why is the build slow?".to_owned()));
+        let mut seen = Vec::new();
+        while let Ok(event) = session.events.recv_blocking() {
+            let output =
+                matches!(&event, AgentEvent::ItemDelta { text, .. } if text.contains("studio"));
+            let ended = matches!(event, AgentEvent::TurnEnded { .. });
+            seen.push(event);
+            if output {
+                session.send(Command::Interrupt);
+            }
+            if ended {
+                break;
+            }
+        }
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ItemFinished {
+                outcome: Outcome::Stopped,
+                ..
+            }
+        )));
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::TurnEnded {
+                end: TurnEnd::Interrupted,
+                ..
+            })
+        ));
+        assert_eq!(session.violations(), []);
+        drop(session);
+        assert_eq!(verdict.finished(WITHIN), Ok(()));
     }
 
     /// A recording of Studio's first line, the program's answer, then Studio's second line.
@@ -790,6 +954,7 @@ mod tests {
             at: 0,
             last_ms: 0,
             pending: VecDeque::new(),
+            echoes: Vec::new(),
             written,
             out: Some(out),
             gone: Arc::new(AtomicBool::new(false)),
@@ -1107,9 +1272,11 @@ mod tests {
     }
 
     /// Finding 15 of PR #232's second review: a strict recording's wildcard matched whatever
-    /// Studio wrote. A strict replay with one does not start.
+    /// Studio wrote, so Codex's launch policy, in `thread/start`, was never checked. A strict
+    /// replay with one does not start; the fields that vary by run are named and compared as
+    /// [`VARIES`], and the rest exactly.
     #[test]
-    fn a_strict_replay_has_no_wildcard() {
+    fn a_strict_replay_holds_every_line_and_sets_aside_only_named_fields() {
         let mut wildcard = exchange();
         wildcard.entries[2].any = true;
         let replay = ReplayProvider {
@@ -1124,6 +1291,40 @@ mod tests {
             Some(StartError(
                 "A strict replay has no line that matches anything; its entry 3 does.".to_owned()
             ))
+        );
+
+        let expected = Entry {
+            ms: 0,
+            direction: Direction::In,
+            line: r#"{"id":2,"method":"thread/start","params":{"cwd":"<varies>","approvalPolicy":"untrusted","sandbox":"read-only"}}"#.to_owned(),
+            any: false,
+        };
+        let written = |cwd: &str, sandbox: &str| {
+            format!(
+                r#"{{"id":2,"method":"thread/start","params":{{"cwd":"{cwd}","approvalPolicy":"untrusted","sandbox":"{sandbox}"}}}}"#
+            )
+        };
+        assert!(matches(
+            Dialect::Codex,
+            &expected,
+            &written("/tmp/a", "read-only")
+        ));
+        assert!(matches(
+            Dialect::Codex,
+            &expected,
+            &written("/home/b", "read-only")
+        ));
+        assert!(
+            !matches(
+                Dialect::Codex,
+                &expected,
+                &written("/tmp/a", "danger-full-access")
+            ),
+            "the launch policy is compared exactly"
+        );
+        assert!(
+            !matches(Dialect::Claude, &expected, &written("/tmp/a", "read-only")),
+            "only the named dialect's fields vary"
         );
     }
 

@@ -1,7 +1,7 @@
-//! Recorded conversations replayed through the whole path a session's agent takes: the program's
+//! Recorded conversations replayed through the whole path a live agent takes: the program's
 //! lines through its protocol, the deltas through the assembler, the events into a
-//! `Conversation`. The recordings are the demo's and others of Claude Code's
-//! (`agent_provider/fixtures/`).
+//! `Conversation`. The recordings are the demo's (Claude Code) and one of Codex's that streams a
+//! thought and a reply at once and is stopped mid-command (`agent_provider/fixtures/`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,10 +11,16 @@ use agent_provider::{
     Provider, Recording, ReplayProvider, Session, SessionConfig, SystemClock, ToolKind,
 };
 
-use crate::conversation::{Conversation, EntryKind, Step, ToolCall, ToolStatus, Trace};
+use crate::conversation::{Conversation, EntryKind, Item, Step, ToolCall, ToolStatus, Trace};
+
+const CODEX: &str =
+    include_str!("../../agent_provider/fixtures/codex-interleaved-interrupt.ndjson");
 
 fn config() -> SessionConfig {
     SessionConfig {
+        access: agent_provider::Access::Ask,
+        resume: None,
+        model: None,
         cwd: std::env::temp_dir(),
         context: Default::default(),
     }
@@ -340,6 +346,66 @@ fn the_demo_stopped_mid_turn_cancels_what_it_left_open() {
     assert!(reply.contains("**demo** conversation"));
 }
 
+/// Codex streams its thought and its reply at once, piece by piece; each goes to its own
+/// place. Then it runs a build whose output streams, and the person stops it: the recorded
+/// interrupt ends the turn, and the build is cancelled.
+#[test]
+fn codex_interleaves_its_streams_and_stops_when_interrupted() {
+    let recording = Recording::fixture(CODEX).unwrap();
+    let (session, verdict) = ReplayProvider {
+        recordings: vec![recording],
+        afterwards: None,
+        clock: Arc::new(SystemClock),
+        max_pause: Duration::ZERO,
+        matching: Matching::Strict,
+    }
+    .play(config())
+    .unwrap();
+    let mut played = Played::new(session);
+    played.say("Why is the build slow?");
+    played.until(|event| {
+        matches!(event, AgentEvent::ItemDelta { text, .. } if text.contains("Compiling studio"))
+    });
+    played.session().send(Command::Interrupt);
+    played.turn_ended();
+
+    assert_eq!(
+        played.shape(1),
+        [
+            "hidden",
+            "note: The build spends most of its time linking.",
+            // Interrupted mid-build: it did not run (finding 13).
+            "Stopped a command",
+        ]
+    );
+    let Step::Phase(phase) = &played.trace(1).steps[0] else {
+        panic!()
+    };
+    let Item::Thought(thought) = &phase.items[0] else {
+        panic!()
+    };
+    assert_eq!(thought.text, "Checking the timings.");
+    let build = played.calls(1)[0];
+    assert_eq!(build.status, ToolStatus::Stopped);
+    assert_eq!(build.verb(), "Stopped");
+    assert_eq!(build.output.lines().count(), 2);
+    assert_eq!(
+        build.presentation.detail.as_deref(),
+        Some("cargo build --timings")
+    );
+    assert_eq!(played.last_notice(), Some("Stopped"));
+    assert_eq!(
+        played.conversation.usage,
+        Some(ContextUsage {
+            used: 18_200,
+            window: 272_000
+        })
+    );
+    assert!(!played.conversation.is_running());
+    // Studio wrote exactly what the recording holds, in its order (strict replay).
+    assert_eq!(played.verdict(&verdict), Ok(()));
+}
+
 /// Plays `fixture` strictly, as a protocol test must: Studio has to write exactly the lines the
 /// recording holds, in order.
 fn strict(fixture: &str) -> (Played, agent_provider::Verdict) {
@@ -355,13 +421,18 @@ fn strict(fixture: &str) -> (Played, agent_provider::Verdict) {
     (Played::new(session), verdict)
 }
 
-/// An approval exchanged through the adapter against its program's recorded protocol (review
+/// An approval exchanged through each adapter against its program's recorded protocol (review
 /// of PR #232, "test coverage"): the program asks, the card carries the whole command and
 /// where it runs, the person allows it once, and the adapter answers in the program's own
 /// words, which the strict replay checks line for line; then the command runs, its output and
 /// the reply arrive whole, and the turn ends.
-fn approval_exchange(fixture: &str, said: &str, operation: agent_provider::Operation, reply: &str) {
+fn approval_exchange(fixture: &str, operation: agent_provider::Operation, reply: &str) {
     let (mut played, verdict) = strict(fixture);
+    let said = if fixture.contains("\"program\": \"claude\"") {
+        "Clear the incremental build files"
+    } else {
+        "Clean the studio package"
+    };
     played.say(said);
     let AgentEvent::ApprovalRequested(approval) =
         played.until(|event| matches!(event, AgentEvent::ApprovalRequested(_)))
@@ -391,7 +462,6 @@ fn approval_exchange(fixture: &str, said: &str, operation: agent_provider::Opera
 fn claude_code_asks_and_is_answered_as_recorded() {
     approval_exchange(
         include_str!("../../agent_provider/fixtures/claude-approval.ndjson"),
-        "Clear the incremental build files",
         agent_provider::Operation::Command {
             command: "rm -rf target/debug/incremental".to_owned(),
             // The folder its shell started in, the session's (round 2, finding 3).
@@ -400,6 +470,20 @@ fn claude_code_asks_and_is_answered_as_recorded() {
             environment: None,
         },
         "Cleared target/debug/incremental.",
+    );
+}
+
+#[test]
+fn codex_asks_and_is_answered_as_recorded() {
+    approval_exchange(
+        include_str!("../../agent_provider/fixtures/codex-approval.ndjson"),
+        agent_provider::Operation::Command {
+            command: "cargo clean -p studio".to_owned(),
+            cwd: "/work/studio".to_owned(),
+            may_move: false,
+            environment: None,
+        },
+        "Cleaned the studio package: 312 files, 1.2 GiB.",
     );
 }
 

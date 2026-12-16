@@ -66,6 +66,8 @@ pub fn code_font(cx: &App) -> gpui::SharedString {
 pub enum Tile {
     /// Claude Code: its terracotta.
     Claude,
+    /// Codex: the blue of its mark.
+    Codex,
     /// Commands run in a shell: charcoal.
     Command,
     /// Files read and patterns searched: blue.
@@ -115,6 +117,7 @@ pub fn tile(tile: Tile, cx: &App) -> TileFace {
 pub fn face(tile: Tile, light: bool, text: Hsla) -> TileFace {
     let fill = match tile {
         Tile::Claude => Some((0xE3876A, 0xD06A49)),
+        Tile::Codex => Some((0x7A8CFF, 0x4048FF)),
         Tile::Command => Some((0x3A3A3C, 0x1C1C1E)),
         Tile::Search => Some((0x6AAEFF, 0x2F6FE4)),
         Tile::Edit => Some((0xF6B44B, 0xE08A12)),
@@ -195,6 +198,7 @@ mod tests {
         let text = gpui::hsla(0., 0., 0.1, 1.);
         for tile in [
             Tile::Claude,
+            Tile::Codex,
             Tile::Command,
             Tile::Search,
             Tile::Edit,

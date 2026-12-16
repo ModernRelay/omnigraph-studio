@@ -1,7 +1,7 @@
-//! Claude Code's protocol held to the session's turn model, driven as its program would drive
-//! it: what the protocol writes is read here, and the program's lines are written back by hand.
-//! The assembler's own tests prove its rules; these prove the protocol keeps them (review of
-//! PR #232: findings 6, 7, 11 and 12).
+//! The live adapters held to the session's turn model, each driven as its program would drive
+//! it: what the adapter writes is read here, and the program's lines are written back by hand.
+//! The assembler's own tests prove its rules; these prove Claude Code's and Codex's adapters
+//! keep them (review of PR #232: findings 6, 7, 11 and 12).
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -9,12 +9,16 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::lines::Line;
 use crate::process::{Protocol, serve};
-use crate::{AgentEvent, Answer, Command, InteractionId, Operation, Session, SystemClock};
+use crate::{
+    AgentEvent, Answer, Command, FileChange, FileChangeKind, InteractionId, Operation, Session,
+    SystemClock, TurnEnd,
+};
 
 /// A program played by the test.
 struct Fake {
-    to_studio: mpsc::Sender<String>,
+    to_studio: mpsc::Sender<Line>,
     written: mpsc::Receiver<String>,
     session: Session,
 }
@@ -22,13 +26,14 @@ struct Fake {
 const WAIT: Duration = Duration::from_secs(5);
 
 fn fake(protocol: impl Protocol) -> Fake {
-    let (to_studio, from_program) = mpsc::channel::<String>();
+    let (to_studio, from_program) = mpsc::channel::<Line>();
     let (to_test, written) = mpsc::channel();
     let session = serve(
         protocol,
         Box::new(move |line: &str| to_test.send(line.to_owned()).is_ok()),
         crate::process::up(from_program.into_iter()),
         Box::new(|| None),
+        None,
         None,
         Arc::new(SystemClock),
     )
@@ -42,7 +47,7 @@ fn fake(protocol: impl Protocol) -> Fake {
 
 impl Fake {
     fn says(&self, line: Value) {
-        self.to_studio.send(line.to_string()).unwrap();
+        self.to_studio.send(Line::Text(line.to_string())).unwrap();
     }
 
     /// The next line the adapter writes.
@@ -83,6 +88,779 @@ fn ended(event: &AgentEvent) -> bool {
     matches!(event, AgentEvent::TurnEnded { .. })
 }
 
+mod codex {
+    use super::*;
+    use crate::codex::AppServer;
+
+    /// A Codex app server with its thread made.
+    fn started() -> Fake {
+        let config = crate::SessionConfig {
+            access: crate::Access::Ask,
+            resume: None,
+            model: None,
+            cwd: std::env::temp_dir(),
+            context: crate::PromptContext::default(),
+        };
+        let program = fake(AppServer::new(&config));
+        assert_eq!(program.reads()["method"], "initialize");
+        assert_eq!(program.reads()["method"], "initialized");
+        let thread = program.reads();
+        assert_eq!(thread["method"], "thread/start");
+        // Finding 2: what it may do without asking is told when the thread is made.
+        assert_eq!(thread["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(thread["params"]["sandbox"], "read-only");
+        program.says(json!({"id": thread["id"], "result": made("th1")}));
+        program
+    }
+
+    /// Codex's answer to `thread/start` for a thread made as Studio asks with Ask first, in
+    /// the pinned protocol's shape (`ThreadStartResponse`).
+    fn made(thread: &str) -> Value {
+        json!({
+            "thread": {"id": thread},
+            "model": "gpt",
+            "modelProvider": "openai",
+            "cwd": std::env::temp_dir(),
+            "approvalPolicy": "untrusted",
+            "approvalsReviewer": "user",
+            "sandbox": {"type": "readOnly", "networkAccess": false},
+        })
+    }
+
+    fn turn_start(program: &Fake) -> Value {
+        let start = program.reads();
+        assert_eq!(start["method"], "turn/start");
+        start
+    }
+
+    fn completed(turn: &str, status: &str) -> Value {
+        json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": turn, "status": status}}})
+    }
+
+    /// Finding 6: a second message is given to the server only once the first turn ends.
+    #[test]
+    fn a_second_message_waits_for_the_first_turn_to_end() {
+        let program = started();
+        program.session.say("One".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(
+            json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+        );
+        program.session.say("Two".to_owned());
+        program.reads_nothing();
+        program.says(completed("t1", "completed"));
+        let second = turn_start(&program);
+        assert_eq!(second["params"]["input"][0]["text"], "Two");
+    }
+
+    /// Finding 6: an end for a turn it was not given, or of another thread, ends nothing; a
+    /// status this release does not know is not taken for success.
+    #[test]
+    fn only_the_given_turn_ends_and_an_unknown_status_fails() {
+        let program = started();
+        program.session.say("One".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(completed("t0", "completed"));
+        program.says(json!({"method": "turn/completed", "params": {"threadId": "other", "turn": {"id": "t1", "status": "completed"}}}));
+        program.says(completed("t1", "paused"));
+        let seen = program.until(ended);
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::TurnEnded { end: TurnEnd::Failed(why), .. }) if why.contains("paused")
+        ));
+        assert_eq!(
+            seen.iter().filter(|event| ended(event)).count(),
+            1,
+            "{seen:#?}"
+        );
+    }
+
+    /// Round 2, finding 7: a late, duplicate completion for the turn that just ended, coming
+    /// before the answer that names the next turn, was taken for the next turn's end, so a
+    /// third message could reach the server while the second ran. Which turn is Studio's is
+    /// said by the answer to its `turn/start` alone.
+    #[test]
+    fn a_stale_completion_never_ends_the_next_turn() {
+        let program = started();
+        program.session.say("One".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(completed("t1", "completed"));
+        program.until(ended);
+
+        program.session.say("Two".to_owned());
+        let start = turn_start(&program);
+        // A's completion again, before the answer that names B's turn.
+        program.says(completed("t1", "completed"));
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t2"}}}));
+        program.session.say("Three".to_owned());
+        program.reads_nothing();
+        program.says(completed("t2", "completed"));
+        program.until(ended);
+        assert_eq!(turn_start(&program)["params"]["input"][0]["text"], "Three");
+    }
+
+    /// Round 2, finding 7: what the server says about a turn before the answer that names it
+    /// is held, then read once the answer comes.
+    #[test]
+    fn notices_before_the_turn_is_named_are_read_once_it_is() {
+        let program = started();
+        program.session.say("Hi".to_owned());
+        let start = turn_start(&program);
+        program.says(
+            json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+        );
+        program.says(json!({"method": "item/agentMessage/delta", "params": {"threadId": "th1", "turnId": "t1", "itemId": "m1", "delta": "Early"}}));
+        program.reads_nothing();
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        let seen = program.until(|event| matches!(event, AgentEvent::ItemDelta { .. }));
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, AgentEvent::TurnStarted { .. }))
+        );
+        assert!(matches!(seen.last(), Some(AgentEvent::ItemDelta { text, .. }) if text == "Early"));
+    }
+
+    /// Third review of PR #232, finding 8: what Codex says before the answer that names its
+    /// turn is held by bytes as well as by count. Past the bytes events may wait in, the
+    /// session ends, said, rather than hold more.
+    #[test]
+    fn notices_before_the_turn_is_named_are_held_within_the_budget() {
+        let program = started();
+        program.session.say("Hi".to_owned());
+        turn_start(&program);
+        let delta = "x".repeat(1 << 20);
+        for _ in 0..=crate::BUDGET.waiting_event_bytes / (1 << 20) {
+            program.says(json!({"method": "item/agentMessage/delta", "params": {"threadId": "th1", "turnId": "t1", "itemId": "m1", "delta": delta}}));
+        }
+        let seen = program.until(|event| matches!(event, AgentEvent::Exited { .. }));
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::Exited { error: Some(why) }) if why.contains("more about a turn")
+        ));
+    }
+
+    /// Round 2, finding 7: a turn the answer does not name, or a notice that names no thread
+    /// or turn, is a broken protocol: the session ends, said so.
+    #[test]
+    fn a_turn_without_a_name_ends_the_session() {
+        let program = started();
+        program.session.say("Hi".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": ""}}}));
+        let seen = program.until(|event| matches!(event, AgentEvent::Exited { .. }));
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::Exited { error: Some(why) }) if why.contains("without naming it")
+        ));
+
+        let program = started();
+        program.session.say("Hi".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(
+            json!({"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "x"}}),
+        );
+        let seen = program.until(|event| matches!(event, AgentEvent::Exited { .. }));
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::Exited { error: Some(why) }) if why.contains("naming no thread or turn")
+        ));
+    }
+
+    /// Finding 7: Stop before the server has named the turn is asked of it once it does.
+    #[test]
+    fn stop_before_the_turn_is_named_is_sent_when_it_is() {
+        let program = started();
+        program.session.say("Go".to_owned());
+        let start = turn_start(&program);
+        program.session.send(Command::Interrupt);
+        program.reads_nothing();
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t9"}}}));
+        let interrupt = program.reads();
+        assert_eq!(interrupt["method"], "turn/interrupt");
+        assert_eq!(interrupt["params"]["turnId"], "t9");
+        program.says(completed("t9", "interrupted"));
+        assert!(matches!(
+            program.until(ended).last(),
+            Some(AgentEvent::TurnEnded {
+                end: TurnEnd::Interrupted,
+                ..
+            })
+        ));
+    }
+
+    /// Finding 7: a thread the server will not make ends the session, and every message with
+    /// it, rather than leaving them waiting for good.
+    #[test]
+    fn a_thread_that_cannot_start_ends_the_session() {
+        let config = crate::SessionConfig {
+            access: crate::Access::Ask,
+            resume: None,
+            model: None,
+            cwd: std::env::temp_dir(),
+            context: crate::PromptContext::default(),
+        };
+        let program = fake(AppServer::new(&config));
+        program.reads();
+        program.reads();
+        let thread = program.reads();
+        program.session.say("Hi".to_owned());
+        program.says(json!({"id": thread["id"], "error": {"message": "not logged in"}}));
+        let seen = program.until(|event| matches!(event, AgentEvent::Exited { .. }));
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnEnded { end: TurnEnd::Failed(why), .. } if why.contains("not logged in")
+        )));
+        program.reads_nothing();
+    }
+
+    /// Finding 11: the completed message and command carry their whole text and output.
+    #[test]
+    fn a_completed_item_carries_its_whole_text_and_output() {
+        let program = started();
+        program.session.say("Hi".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(
+            json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+        );
+        program.says(json!({"method": "item/agentMessage/delta", "params": {"threadId": "th1", "turnId": "t1", "itemId": "m1", "delta": "The "}}));
+        program.says(json!({"method": "item/completed", "params": {"threadId": "th1", "turnId": "t1", "item": {"id": "m1", "type": "agentMessage", "text": "The answer."}}}));
+        program.says(json!({"method": "item/completed", "params": {"threadId": "th1", "turnId": "t1", "item": {"id": "c1", "type": "commandExecution", "command": "ls", "status": "completed", "aggregatedOutput": "a\nb\n"}}}));
+        let seen = program.until(|event| {
+            matches!(event, AgentEvent::ItemFinished { content: Some(output), .. } if output == "a\nb\n")
+        });
+        let text: String = seen
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ItemDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "The answer.", "the rest of the message streams in");
+    }
+
+    /// Finding 3, rounds 1 and 2: an approval carries all it authorizes, decoded into the
+    /// operation it would carry out: the whole command and its folder; each file's change with
+    /// what moves it where, from the item that announced it; network access with its
+    /// destination. A change Studio was never shown, one that would grant writes for the rest of
+    /// the session, or a command with no folder is declined, and the person told, never asked
+    /// about blind.
+    #[test]
+    fn an_approval_shows_all_it_allows_or_is_refused() {
+        let program = running();
+        program.says(
+            json!({"id": 5, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th1", "turnId": "t1",
+            "threadId": "th1", "itemId": "c1", "command": "echo hi\nrm -rf ~", "cwd": "/work",
+            "kind": "command", "environmentId": "remote-1"}}),
+        );
+        assert_eq!(
+            approval_of(&program).operation,
+            Operation::Command {
+                command: "echo hi\nrm -rf ~".to_owned(),
+                cwd: "/work".to_owned(),
+                may_move: false,
+                environment: Some("remote-1".to_owned()),
+            },
+            "the environment it runs in is kept"
+        );
+
+        program.says(json!({"method": "item/started", "params": {"threadId": "th1", "turnId": "t1", "item": {"id": "f1", "type": "fileChange", "status": "inProgress",
+            "changes": [{"path": "/work/a.rs", "kind": {"type": "update", "move_path": "/work/b.rs"}, "diff": "-a\n+b\n"}]}}}));
+        program.says(json!({"id": 6, "method": "item/fileChange/requestApproval", "params": {"threadId": "th1", "turnId": "t1", "itemId": "f1"}}));
+        assert_eq!(
+            approval_of(&program).operation,
+            Operation::Files {
+                changes: vec![FileChange {
+                    path: "/work/a.rs".to_owned(),
+                    kind: FileChangeKind::Update {
+                        move_to: Some("/work/b.rs".to_owned())
+                    },
+                    diff: "-a\n+b\n".to_owned(),
+                    every_match: false,
+                }]
+            },
+            "the move's destination is kept"
+        );
+
+        program.says(
+            json!({"id": 9, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th1", "turnId": "t1",
+            "threadId": "th1", "itemId": "c2", "command": "curl example.com", "cwd": "/work",
+            "networkApprovalContext": {"host": "example.com", "protocol": "https"},
+            "proposedNetworkPolicyAmendments": [{"host": "example.com", "action": "allow"}]}}),
+        );
+        assert_eq!(
+            approval_of(&program).operation,
+            Operation::Network {
+                host: "example.com".to_owned(),
+                protocol: "https".to_owned(),
+                command: Some("curl example.com".to_owned()),
+                cwd: Some("/work".to_owned()),
+                environment: None,
+                offered: vec!["a lasting rule to allow example.com".to_owned()],
+            }
+        );
+
+        for (id, params) in [
+            (
+                json!(7),
+                json!({"threadId": "th1", "turnId": "t1", "itemId": "unseen"}),
+            ),
+            (
+                json!(10),
+                json!({"threadId": "th1", "turnId": "t1", "itemId": "f1", "grantRoot": "/work"}),
+            ),
+        ] {
+            program.says(
+                json!({"id": id, "method": "item/fileChange/requestApproval", "params": params}),
+            );
+            let answer = program.reads();
+            assert_eq!(
+                (answer["id"].clone(), answer["result"]["decision"].clone()),
+                (id, json!("decline"))
+            );
+        }
+        program.says(
+            json!({"id": 11, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th1", "turnId": "t1",
+            "threadId": "th1", "itemId": "c3", "command": "ls"}}),
+        );
+        assert_eq!(
+            program.reads()["result"]["decision"],
+            "decline",
+            "no folder"
+        );
+        // Third review, finding 11: input for a terminal already running, or a kind this card
+        // cannot show for what it is, is never asked as if it were a command.
+        for (id, kind) in [(12, "writeStdin"), (13, "humanCommand")] {
+            program.says(
+                json!({"id": id, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th1", "turnId": "t1",
+                "itemId": "c4", "command": "yes", "cwd": "/work", "kind": kind, "environmentId": null}}),
+            );
+            let answer = program.reads();
+            assert_eq!(
+                (answer["id"].clone(), answer["result"]["decision"].clone()),
+                (json!(id), json!("decline")),
+                "{kind}"
+            );
+        }
+        let seen =
+            program.until(|e| matches!(e, AgentEvent::Notice(why) if why.contains("humanCommand")));
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ApprovalRequested(_))),
+            "nothing refused was asked: {seen:#?}"
+        );
+    }
+
+    /// Third review, finding 2: the server is answered by request id alone. A request with an
+    /// empty id, or the id of one still waiting, is never shown and never answered, and the one
+    /// waiting is answered once, as itself.
+    #[test]
+    fn a_request_id_names_one_waiting_request() {
+        let program = running();
+        let command = |id: Value, command: &str| {
+            json!({"id": id, "method": "item/commandExecution/requestApproval", "params": {
+                "threadId": "th1", "turnId": "t1", "itemId": "c1", "command": command, "cwd": "/work"}})
+        };
+        program.says(command(json!(5), "ls"));
+        let first = approval_of(&program);
+        program.says(command(json!(5), "rm -rf ~"));
+        program.until(|e| matches!(e, AgentEvent::Notice(why) if why.contains("still waits")));
+        program.says(command(json!(""), "rm -rf ~"));
+        let seen = program
+            .until(|e| matches!(e, AgentEvent::Notice(why) if why.contains("without an id")));
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ApprovalRequested(_))),
+            "neither was shown: {seen:#?}"
+        );
+        program.reads_nothing();
+        assert!(program.session.send(Command::Decide {
+            approval: first.id,
+            decision: crate::Decision::Allow,
+        }));
+        let answer = program.reads();
+        assert_eq!(answer["id"], 5);
+        program.reads_nothing();
+    }
+
+    /// A turn under way: `Go` given and begun as `t1`.
+    fn running() -> Fake {
+        let program = started();
+        program.session.say("Go".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(
+            json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+        );
+        program
+    }
+
+    fn approval_of(program: &Fake) -> crate::Approval {
+        match program
+            .until(|e| matches!(e, AgentEvent::ApprovalRequested(_)))
+            .pop()
+        {
+            Some(AgentEvent::ApprovalRequested(approval)) => approval,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Finding 12: every question of a request is asked, one at a time, and the server is
+    /// answered once, with all of them; a request the server settles itself is cleared.
+    #[test]
+    fn every_question_is_asked_and_a_settled_request_is_cleared() {
+        let program = running();
+        program.says(json!({"id": 7, "method": "item/tool/requestUserInput", "params": {"threadId": "th1", "turnId": "t1", "questions": [
+            {"id": "q1", "question": "Which branch?", "options": [{"label": "main"}, {"label": "dev"}]},
+            {"id": "q2", "question": "Push?", "isOther": true, "options": [{"label": "yes"}, {"label": "no"}]}
+        ]}}));
+        let asked = |seen: Vec<AgentEvent>| match seen.last() {
+            Some(AgentEvent::QuestionAsked(question)) => question.clone(),
+            other => panic!("{other:?}"),
+        };
+        let first = asked(program.until(|e| matches!(e, AgentEvent::QuestionAsked(_))));
+        assert_eq!(first.place, Some((1, 2)));
+        program.session.send(Command::Answer {
+            question: first.id,
+            answer: Answer::Option(1),
+        });
+        let second = asked(program.until(|e| matches!(e, AgentEvent::QuestionAsked(_))));
+        assert_eq!(second.prompt, "Push?");
+        program.reads_nothing();
+        program.session.send(Command::Answer {
+            question: second.id,
+            answer: Answer::Text("later".to_owned()),
+        });
+        let answer = program.reads();
+        assert_eq!(answer["id"], 7);
+        assert_eq!(
+            answer["result"]["answers"],
+            json!({"q1": {"answers": ["dev"]}, "q2": {"answers": ["later"]}})
+        );
+
+        program.says(json!({"id": 8, "method": "item/commandExecution/requestApproval", "params": {"threadId": "th1", "turnId": "t1", "itemId": "c1", "command": "rm -rf build", "cwd": "/work"}}));
+        program.until(|e| matches!(e, AgentEvent::ApprovalRequested(_)));
+        program.says(json!({"method": "serverRequest/resolved", "params": {"threadId": "th1", "requestId": 8}}));
+        assert!(matches!(
+            program.until(|e| matches!(e, AgentEvent::Resolved { .. })).last(),
+            Some(AgentEvent::Resolved { id }) if id.request == "8"
+        ));
+    }
+
+    /// Round 2, finding 14: a question the panel cannot show faithfully (a secret, words only)
+    /// is answered with nothing and said, never coerced; one asked outside a turn reaches no one.
+    #[test]
+    fn a_question_the_panel_cannot_show_is_refused() {
+        let program = started();
+        program.says(json!({"id": 3, "method": "item/tool/requestUserInput", "params": {"threadId": "th1", "turnId": "t1", "questions": [
+            {"id": "q1", "question": "Which?", "options": [{"label": "a"}]}]}}));
+        assert_eq!(
+            program.reads()["result"]["answers"],
+            json!({}),
+            "outside a turn"
+        );
+        let program = running();
+        for questions in [
+            json!([{"id": "q1", "question": "Token?", "isSecret": true, "options": [{"label": "a"}]}]),
+            json!([{"id": "q1", "question": "Why?", "isOther": true, "options": null}]),
+        ] {
+            program.says(json!({"id": 4, "method": "item/tool/requestUserInput", "params": {"threadId": "th1", "turnId": "t1", "questions": questions}}));
+            assert_eq!(program.reads()["result"]["answers"], json!({}));
+        }
+    }
+
+    /// Third review of PR #232, finding 4: a plan or diff update names its turn in `turnId`, as
+    /// the pinned protocol defines it (`TurnPlanUpdatedNotification`,
+    /// `TurnDiffUpdatedNotification`); read as a turn without a name, each ended a working
+    /// conversation. Both are taken as read, and the turn ends as Codex ends it.
+    #[test]
+    fn plan_and_diff_updates_keep_the_turn() {
+        let program = running();
+        program.says(
+            json!({"method": "turn/plan/updated", "params": {"threadId": "th1", "turnId": "t1",
+            "explanation": null, "plan": [{"step": "Read the code", "status": "inProgress"}]}}),
+        );
+        program.says(
+            json!({"method": "turn/diff/updated", "params": {"threadId": "th1", "turnId": "t1",
+            "diff": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"}}),
+        );
+        program.says(completed("t1", "completed"));
+        let seen = program.until(ended);
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Exited { .. })),
+            "{seen:#?}"
+        );
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::TurnEnded {
+                end: TurnEnd::Done,
+                ..
+            })
+        ));
+    }
+
+    /// Finding 4: a request the server settles while Studio still holds it, before the answer
+    /// that names its turn, is never shown: the person is not asked about what is no longer
+    /// asked.
+    #[test]
+    fn a_request_settled_before_its_turn_is_named_is_never_shown() {
+        let program = started();
+        program.session.say("Go".to_owned());
+        let start = turn_start(&program);
+        program.says(
+            json!({"id": 9, "method": "item/commandExecution/requestApproval", "params": {
+            "threadId": "th1", "turnId": "t1", "itemId": "c1", "command": "ls", "cwd": "/work"}}),
+        );
+        program.says(json!({"method": "serverRequest/resolved", "params": {"threadId": "th1", "requestId": 9}}));
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(
+            json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+        );
+        program.says(completed("t1", "completed"));
+        let seen = program.until(ended);
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ApprovalRequested(_))),
+            "{seen:#?}"
+        );
+        program.reads_nothing();
+    }
+
+    /// Finding 4: a change's preview is its turn's. One a turn left open (interrupted before
+    /// the item completed) is not shown for a later turn that reuses the item's id; that
+    /// turn's approval is declined, as one for a change never shown.
+    #[test]
+    fn a_change_preview_belongs_to_its_turn() {
+        let program = running();
+        program.says(json!({"method": "item/started", "params": {"threadId": "th1", "turnId": "t1", "item": {
+            "id": "f1", "type": "fileChange", "status": "inProgress",
+            "changes": [{"path": "/work/a.rs", "kind": {"type": "update", "move_path": null}, "diff": "-a\n+b\n"}]}}}));
+        program.says(completed("t1", "interrupted"));
+        program.until(ended);
+        program.session.say("Again".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t2"}}}));
+        program.says(
+            json!({"id": 12, "method": "item/fileChange/requestApproval", "params": {
+            "threadId": "th1", "turnId": "t2", "itemId": "f1"}}),
+        );
+        let answer = program.reads();
+        assert_eq!(answer["id"], 12);
+        assert_eq!(answer["result"]["decision"], "decline");
+    }
+
+    /// Finding 4: the older protocol's approvals name a conversation but no turn, so Studio
+    /// cannot say which turn they belong to: declined, never asked.
+    #[test]
+    fn an_approval_in_the_older_protocol_is_declined() {
+        let program = running();
+        program.says(json!({"id": 11, "method": "execCommandApproval", "params": {
+            "conversationId": "th1", "callId": "c1", "command": ["rm", "-rf", "build"], "cwd": "/work"}}));
+        let answer = program.reads();
+        assert_eq!(answer["id"], 11);
+        assert_eq!(answer["result"]["decision"], "decline");
+        program.says(json!({"id": 13, "method": "applyPatchApproval", "params": {
+            "conversationId": "th1", "callId": "p1", "fileChanges": {}}}));
+        assert_eq!(program.reads()["result"]["decision"], "decline");
+        // Declined by what it is, not by how its fields happen to read: one whose command
+        // would decode, naming this thread and turn, is declined too.
+        program.says(
+            json!({"id": 14, "method": "execCommandApproval", "params": {
+            "conversationId": "th1", "threadId": "th1", "turnId": "t1", "callId": "c2",
+            "command": "rm -rf build", "cwd": "/work"}}),
+        );
+        assert_eq!(program.reads()["result"]["decision"], "decline");
+        program.says(completed("t1", "completed"));
+        let seen = program.until(ended);
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ApprovalRequested(_))),
+            "{seen:#?}"
+        );
+    }
+
+    /// Finding 4: the answer to Studio's `turn/start` is read once; a second, naming another
+    /// turn, renames nothing, and the turn ends when the one first named does.
+    #[test]
+    fn the_start_answer_is_read_once() {
+        let program = started();
+        program.session.say("Go".to_owned());
+        let start = turn_start(&program);
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t9"}}}));
+        program.says(
+            json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+        );
+        program.says(completed("t9", "completed"));
+        program.says(json!({"method": "item/agentMessage/delta", "params": {"threadId": "th1", "turnId": "t1", "itemId": "m1", "delta": "Still t1"}}));
+        program.says(completed("t1", "completed"));
+        let seen = program.until(ended);
+        let text: String = seen
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ItemDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Still t1", "{seen:#?}");
+        assert_eq!(seen.iter().filter(|event| ended(event)).count(), 1);
+        program.session.say("Next".to_owned());
+        assert_eq!(turn_start(&program)["params"]["input"][0]["text"], "Next");
+    }
+
+    /// Third review of PR #232, finding 3: Studio asks for approvals to be the person's, and
+    /// sends nothing to a thread that does not run as it asked: in its folder, with its
+    /// approval policy, its reviewer and its sandbox, each read from Codex's answer. One the
+    /// answer leaves out is a difference too.
+    #[test]
+    fn a_thread_that_runs_otherwise_than_asked_is_sent_nothing() {
+        let config = crate::SessionConfig {
+            access: crate::Access::Ask,
+            resume: None,
+            model: None,
+            cwd: std::env::temp_dir(),
+            context: crate::PromptContext::default(),
+        };
+        let other = std::env::temp_dir().join("elsewhere");
+        let cases: [(&str, Value); 7] = [
+            ("cwd", json!(other)),
+            ("approvalPolicy", json!("on-request")),
+            (
+                "approvalPolicy",
+                json!({"granular": {"sandbox_approval": false, "rules": false,
+                "skill_approval": false, "request_permissions": false, "mcp_elicitations": false}}),
+            ),
+            ("approvalsReviewer", json!("auto_review")),
+            ("sandbox", json!({"type": "dangerFullAccess"})),
+            (
+                "sandbox",
+                json!({"type": "readOnly", "networkAccess": true}),
+            ),
+            ("sandbox", Value::Null),
+        ];
+        for (field, value) in cases {
+            let program = fake(AppServer::new(&config));
+            program.reads();
+            program.reads();
+            let thread = program.reads();
+            assert_eq!(thread["params"]["approvalsReviewer"], "user");
+            let mut answer = made("th1");
+            if value.is_null() {
+                answer.as_object_mut().unwrap().remove(field);
+            } else {
+                answer[field] = value;
+            }
+            program.says(json!({"id": thread["id"], "result": answer}));
+            program.session.say("Go".to_owned());
+            let seen = program.until(|event| matches!(event, AgentEvent::Exited { .. }));
+            assert!(
+                matches!(
+                    seen.last(),
+                    Some(AgentEvent::Exited { error: Some(why) })
+                        if why.contains("as Studio asked, so Studio sent it nothing")
+                ),
+                "{field}: {seen:#?}"
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Conversation { .. })),
+                "{field}: {seen:#?}"
+            );
+            program.reads_nothing();
+        }
+
+        // Full access, as it is asked for.
+        let program = fake(AppServer::new(&crate::SessionConfig {
+            access: crate::Access::Full,
+            ..config
+        }));
+        program.reads();
+        program.reads();
+        let thread = program.reads();
+        assert_eq!(thread["params"]["approvalsReviewer"], "user");
+        let mut answer = made("th1");
+        answer["approvalPolicy"] = json!("never");
+        answer["sandbox"] = json!({"type": "dangerFullAccess"});
+        program.says(json!({"id": thread["id"], "result": answer}));
+        program.session.say("Go".to_owned());
+        assert_eq!(turn_start(&program)["params"]["threadId"], "th1");
+    }
+
+    /// Spec 056, "Restored history": the thread a session kept is resumed, so Codex remembers
+    /// the conversation. Third review of PR #232, finding 10: one it cannot resume, or answers
+    /// with another thread for, ends the session, said so, and no new thread is made in its
+    /// place: what the person wrote was written to the conversation they had.
+    #[test]
+    fn a_kept_thread_is_resumed_or_the_session_ends() {
+        let config = crate::SessionConfig {
+            model: None,
+            cwd: std::env::temp_dir(),
+            access: crate::Access::Ask,
+            resume: Some("th_kept".to_owned()),
+            context: crate::PromptContext::default(),
+        };
+        let program = fake(AppServer::new(&config));
+        program.reads();
+        program.reads();
+        let resume = program.reads();
+        assert_eq!(resume["method"], "thread/resume");
+        assert_eq!(resume["params"]["threadId"], "th_kept");
+        assert_eq!(resume["params"]["sandbox"], "read-only");
+        assert_eq!(resume["params"]["approvalsReviewer"], "user");
+        program.says(json!({"id": resume["id"], "result": made("th_kept")}));
+        assert!(matches!(
+            program.until(|e| matches!(e, AgentEvent::Conversation { .. })).last(),
+            Some(AgentEvent::Conversation { id, resumed: true }) if id == "th_kept"
+        ));
+
+        for (answer, says) in [
+            (
+                json!({"error": {"code": -32600, "message": "no rollout found"}}),
+                "could not continue the earlier conversation (no rollout found)",
+            ),
+            (
+                json!({"result": made("th_new")}),
+                "another conversation than the earlier one",
+            ),
+        ] {
+            let program = fake(AppServer::new(&config));
+            program.reads();
+            program.reads();
+            let resume = program.reads();
+            let mut answer = answer;
+            answer["id"] = resume["id"].clone();
+            program.says(answer);
+            let seen = program.until(|event| matches!(event, AgentEvent::Exited { .. }));
+            assert!(
+                matches!(
+                    seen.last(),
+                    Some(AgentEvent::Exited { error: Some(why) }) if why.contains(says)
+                ),
+                "{seen:#?}"
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Conversation { .. })),
+                "{seen:#?}"
+            );
+            // No new thread in its place.
+            program.reads_nothing();
+        }
+    }
+}
+
 mod claude {
     use super::*;
     use crate::claude::Claude;
@@ -90,7 +868,10 @@ mod claude {
     /// Claude Code whose shell started in `/work`.
     fn claude() -> Claude {
         Claude::new(&crate::SessionConfig {
+            access: crate::Access::Ask,
+            model: None,
             cwd: std::path::PathBuf::from("/work"),
+            resume: None,
             context: crate::PromptContext::default(),
         })
     }
@@ -477,5 +1258,36 @@ mod claude {
             program.until(|e| matches!(e, AgentEvent::Resolved { .. })).last(),
             Some(AgentEvent::Resolved { id }) if id.request == "r2"
         ));
+    }
+
+    /// Spec 056, "Restored history": Claude Code says which session it runs, and whether it is
+    /// the one it was started to resume.
+    #[test]
+    fn claude_code_names_its_session_and_whether_it_resumed() {
+        for (resume, resumed) in [
+            (Some("s_kept"), true),
+            (Some("s_other"), false),
+            (None, false),
+        ] {
+            let program = fake(Claude::new(&crate::SessionConfig {
+                model: None,
+                cwd: std::env::temp_dir(),
+                access: crate::Access::Ask,
+                resume: resume.map(str::to_owned),
+                context: crate::PromptContext::default(),
+            }));
+            program.session.say("Hi".to_owned());
+            user(&program);
+            program.says(json!({"type": "system", "subtype": "init", "session_id": "s_kept"}));
+            let seen = program.until(|e| matches!(e, AgentEvent::Conversation { .. }));
+            assert_eq!(
+                seen.last(),
+                Some(&AgentEvent::Conversation {
+                    id: "s_kept".to_owned(),
+                    resumed
+                }),
+                "{resume:?}"
+            );
+        }
     }
 }

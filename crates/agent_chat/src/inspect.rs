@@ -56,7 +56,7 @@ pub fn inspect(operation: &Operation) -> Inspection {
                 rows.push(("Runs in", cwd.clone()));
             }
             for offer in offered {
-                rows.push(("Not offered", format!("The agent also offered {offer}.")));
+                rows.push(("Not offered", format!("Codex also offered {offer}.")));
             }
             lines.extend(
                 command
@@ -140,7 +140,7 @@ mod tests {
 
     /// Round 2, finding 3: each kind of operation shows every place it acts: a command's
     /// folder (and that a shell may have moved), a move's destination, each edit's reach, a
-    /// notebook's cell and mode, a destination and what the agent offered that Studio does not.
+    /// notebook's cell and mode, a destination and what Codex offered that Studio does not.
     #[test]
     fn every_operation_shows_where_it_acts_and_all_it_does() {
         let command = inspect(&Operation::Command {

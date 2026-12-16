@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::assembler::Action;
 use crate::process::Workers;
+use crate::supervise::Tree;
 use crate::{AgentEvent, Assembler, Clock, Command, Delta, RequestId, StartError, Violation};
 
 /// How often the watchdog looks.
@@ -62,6 +63,7 @@ impl Pipeline {
         assembler: Assembler,
         input: smol::channel::Sender<Input>,
         clock: Arc<dyn Clock>,
+        end: Option<EndProgram>,
         workers: &Workers,
     ) -> Result<(Arc<Self>, smol::channel::Receiver<AgentEvent>), StartError> {
         let (events, events_rx) = smol::channel::unbounded();
@@ -71,7 +73,7 @@ impl Pipeline {
             events,
             input,
             clock,
-            end: Mutex::new(None),
+            end: Mutex::new(end),
             waiting_bytes: std::sync::atomic::AtomicUsize::new(0),
         });
         Self::watch(Arc::downgrade(&pipeline), workers)?;
@@ -211,6 +213,8 @@ impl Pipeline {
         if let Some(action) = action {
             self.act(action);
         }
+        // A turn asked to stop has a deadline to watch.
+        self.due.notify_all();
     }
 
     fn check(&self) {
@@ -278,11 +282,11 @@ pub(crate) enum Input {
     Command(Command),
 }
 
-/// A conversation that runs: its events, the channel commands go in by, and whatever keeps its
-/// program alive (a replay's player).
+/// A conversation that runs: its events, the channel commands go in by, and whatever keeps it
+/// alive (a child process is ended when its session is dropped).
 ///
-/// The session owns its end: dropped or ended, it closes its input channel, which ends the input
-/// worker however many handles to the pipeline remain, and lets its program go.
+/// The session owns its end: dropped or shut down, it closes its input channel, which ends the
+/// input worker however many handles to the pipeline remain, and stops its program's tree.
 pub struct Session {
     pub events: smol::channel::Receiver<AgentEvent>,
     input: smol::channel::Sender<Input>,
@@ -290,8 +294,12 @@ pub struct Session {
     /// What keeps a program with no tree running (a replay): let go when the session is, or
     /// when the session ends its program ([`Action::End`]).
     keep: Keep,
+    /// The program's process tree, ended when the session is dropped or shut down.
+    tree: Option<Tree>,
     #[cfg(test)]
     workers: Workers,
+    /// Its recorder, when recording was asked for: what the panel shows of it.
+    recording: Option<Arc<crate::RecordingStatus>>,
 }
 
 /// What keeps a session's program running, shared with what ends it.
@@ -311,14 +319,17 @@ impl Session {
         events: smol::channel::Receiver<AgentEvent>,
         input: smol::channel::Sender<Input>,
         keep: Option<Box<dyn Send>>,
+        tree: Option<Tree>,
         workers: Workers,
     ) -> Self {
         #[cfg(not(test))]
         let _ = workers;
         let keep: Keep = Arc::new(Mutex::new(keep));
-        // The program is ended by letting go of what keeps it, so ending one that would not
-        // stop, or whose authority was withdrawn, always ends it.
-        if let Ok(mut end) = pipeline.end.lock() {
+        // A program with no tree to stop is ended by letting go of what keeps it, so ending one
+        // that would not stop, or whose authority was withdrawn, always ends it.
+        if let Ok(mut end) = pipeline.end.lock()
+            && end.is_none()
+        {
             let keep = keep.clone();
             *end = Some(Box::new(move || {
                 let kept = keep.lock().ok().and_then(|mut keep| keep.take());
@@ -330,8 +341,10 @@ impl Session {
             input,
             pipeline,
             keep,
+            tree,
             #[cfg(test)]
             workers,
+            recording: None,
         }
     }
 
@@ -341,11 +354,48 @@ impl Session {
         self.workers.clone()
     }
 
-    /// Ends the session: its program is let go and its input closed. Resolves once it has
-    /// ended, which for a replay is at once.
-    pub fn end(self) -> impl std::future::Future<Output = ()> + use<> {
+    /// The session with its recorder's status. A recording that cannot start or stops is told
+    /// in the session's own events, once, as a notice: the session's holder hears it when it
+    /// happens, with no flag of its own to keep or reset (third review, finding 14).
+    pub(crate) fn recorded(mut self, recording: Option<Arc<crate::RecordingStatus>>) -> Self {
+        if let Some(status) = &recording {
+            let pipeline = Arc::downgrade(&self.pipeline);
+            status.tell_to(Arc::new(move |why| {
+                if let Some(pipeline) = pipeline.upgrade() {
+                    pipeline.send(vec![AgentEvent::Notice(why)]);
+                }
+            }));
+        }
+        self.recording = recording;
+        self
+    }
+
+    /// Whether its program is being recorded, as it stands: `None` when recording is off (and
+    /// for a replay, the demo included, which is never recorded).
+    pub fn recording(&self) -> Option<crate::RecordingState> {
+        self.recording.as_ref().map(|status| status.get())
+    }
+
+    /// Ends the session: its program's tree is given `grace` after TERM, then killed. Resolves
+    /// once the tree is ended and reaped (at once for a session with no program). Dropping a
+    /// session ends it the same way with [`crate::supervise::GRACE`], and waits for nothing.
+    pub fn shutdown(mut self, grace: Duration) -> impl std::future::Future<Output = ()> + use<> {
+        let done = self.tree.take().map(|tree| {
+            tree.stop.now(grace);
+            tree.done
+        });
         drop(self);
-        std::future::ready(())
+        async move {
+            if let Some(done) = done {
+                done.recv().await.ok();
+            }
+        }
+    }
+
+    /// Ends the session as dropping it does, with the supervisor's own grace, and resolves once
+    /// its program's tree is reaped: the moment its run is over.
+    pub fn end(self) -> impl std::future::Future<Output = ()> + use<> {
+        self.shutdown(crate::supervise::GRACE)
     }
 
     /// Hands a message of the person's to the agent: the session accepts a turn for it, and
@@ -510,6 +560,9 @@ mod watchdog_tests {
         }
         .replay(Duration::ZERO)
         .start(SessionConfig {
+            access: crate::Access::Ask,
+            resume: None,
+            model: None,
             cwd: std::env::temp_dir(),
             context: Default::default(),
         })
@@ -542,6 +595,49 @@ mod watchdog_tests {
             clock.0.load(Ordering::SeqCst),
             resting,
             "waiting on the person, nothing sleeps on the clock"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use std::sync::Arc;
+
+    use crate::{AgentEvent, RecordingState, RecordingStatus, SystemClock};
+
+    /// Third review of PR #232, finding 14: a recording's failure reached the panel only when
+    /// some other event made it look, and a flag kept across sessions said it once in all.
+    /// Each session is told of its own recording's failure in its own events, at once, once.
+    #[test]
+    fn a_sessions_recording_failure_is_told_in_its_events_once() {
+        let status = RecordingStatus::new(RecordingState::Starting);
+        let session = crate::process::serve(
+            crate::claude::Claude::default(),
+            Box::new(|_: &str| true),
+            crate::process::up(std::iter::from_fn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                None
+            })),
+            Box::new(|| None),
+            None,
+            None,
+            Arc::new(SystemClock),
+        )
+        .unwrap()
+        .recorded(Some(status.clone()));
+        status.fail("Recording stopped: the disk is full.".to_owned());
+        status.fail("Recording stopped: again.".to_owned());
+        let mut notices = Vec::new();
+        while let Ok(event) = session.events.recv_blocking() {
+            match event {
+                AgentEvent::Notice(text) => notices.push(text),
+                AgentEvent::Exited { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            notices,
+            vec!["Recording stopped: the disk is full.".to_owned()]
         );
     }
 }

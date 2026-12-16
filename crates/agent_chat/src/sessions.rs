@@ -1,6 +1,6 @@
 //! The agent's sessions, kept for all of Studio: one history on this computer, in Studio's data
 //! directory, whatever graph, branch or tab is shown. A session is a conversation as it was last
-//! seen (the person's messages, the agent's traces and replies), the model it names, and when it
+//! seen (the person's messages, the agent's traces and replies), its agent and model, and when it
 //! was made and last used. The list is ordered by last use and grouped by how recent that was,
 //! as a chat app's sidebar is.
 //!
@@ -57,7 +57,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use agent_provider::{BUDGET, ContextUsage, Label, Presentation, ToolKind};
+use agent_provider::{BUDGET, ContextUsage, Label, Presentation, ProviderId, ToolKind};
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::{
@@ -81,9 +81,12 @@ pub const CALL_LINES: usize = 200;
 pub struct SavedSession {
     pub id: String,
     pub title: String,
+    /// The agent's program: `claude` or `codex`.
+    pub provider: String,
+    pub model: usize,
+    pub demo: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
-    /// The model the agent said it runs.
     #[serde(default)]
     pub model_name: Option<String>,
     #[serde(default)]
@@ -107,6 +110,15 @@ pub struct SavedSession {
     /// over it when it is read.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub journal: u64,
+    /// The provider's own conversation (Claude Code's session, Codex's thread), which the
+    /// agent resumes when the person next writes, so it remembers what was said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session: Option<String>,
+    /// The canonical folder `provider_session` ran in, which a resume must run in too. A
+    /// session kept before Studio wrote it (third review of PR #232, finding 10) has none,
+    /// and its agent starts fresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_folder: Option<PathBuf>,
 }
 
 impl SavedSession {
@@ -115,6 +127,9 @@ impl SavedSession {
         Self {
             id: id.to_owned(),
             title: String::new(),
+            provider: ProviderId::ClaudeCode.info().program.to_owned(),
+            model: 0,
+            demo: true,
             created_ms: 0,
             updated_ms: 0,
             model_name: None,
@@ -124,6 +139,8 @@ impl SavedSession {
             draft: String::new(),
             working: false,
             journal: 0,
+            provider_session: None,
+            provider_session_folder: None,
         }
     }
 
@@ -131,12 +148,58 @@ impl SavedSession {
     pub fn head(&self) -> Head {
         Head {
             title: self.title.clone(),
+            provider: self.provider.clone(),
+            model: self.model,
+            demo: self.demo,
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
             model_name: self.model_name.clone(),
             usage: self.usage,
             working: self.working,
+            provider_session: self.provider_session.clone(),
+            provider_session_folder: self.provider_session_folder.clone(),
         }
+    }
+
+    /// Takes `head` as its own: everything of it but its entries, draft and journal state.
+    pub fn set_head(&mut self, head: Head) {
+        let Head {
+            title,
+            provider,
+            model,
+            demo,
+            created_ms,
+            updated_ms,
+            model_name,
+            usage,
+            working,
+            provider_session,
+            provider_session_folder,
+        } = head;
+        self.title = title;
+        self.provider = provider;
+        self.model = model;
+        self.demo = demo;
+        self.created_ms = created_ms;
+        self.updated_ms = updated_ms;
+        self.model_name = model_name;
+        self.usage = usage;
+        self.working = working;
+        self.provider_session = provider_session;
+        self.provider_session_folder = provider_session_folder;
+    }
+
+    pub fn provider_id(&self) -> ProviderId {
+        provider_id(&self.provider)
+    }
+}
+
+/// The agent a kept program's name stands for: Codex's, else Claude Code's.
+fn provider_id(program: &str) -> ProviderId {
+    if program == ProviderId::Codex.info().program {
+        ProviderId::Codex
+    } else {
+        ProviderId::ClaudeCode
     }
 }
 
@@ -214,6 +277,8 @@ fn is_zero_usize(n: &usize) -> bool {
 pub struct SessionRow {
     pub id: String,
     pub title: String,
+    /// Its agent's program ([`SavedSession::provider`]).
+    pub provider: String,
     pub created_ms: u64,
     pub updated_ms: u64,
     /// The bytes its file takes, for the history's bounds.
@@ -226,10 +291,15 @@ impl SessionRow {
         Self {
             id: session.id.clone(),
             title: session.title.clone(),
+            provider: session.provider.clone(),
             created_ms: session.created_ms,
             updated_ms: session.updated_ms,
             bytes: size(session),
         }
+    }
+
+    pub fn provider_id(&self) -> ProviderId {
+        provider_id(&self.provider)
     }
 }
 
@@ -560,7 +630,7 @@ impl SessionStore {
     pub fn open(&self, id: &str) -> Landing<ReadOne> {
         if let Some(session) = self.get(id) {
             return Landing::Now(ReadOne::Session {
-                session: session.clone(),
+                session: Box::new(session.clone()),
                 repaired: false,
             });
         }
@@ -582,7 +652,7 @@ impl SessionStore {
                 if !self.has(id) {
                     return Err("This session was removed.".to_owned());
                 }
-                let shared = Arc::new(session);
+                let shared = Arc::new(*session);
                 self.put_held(Held {
                     session: shared.clone(),
                     revision: Revision::default(),
@@ -766,6 +836,7 @@ impl SessionStore {
             ..SessionRow {
                 id: held.session.id.clone(),
                 title: held.session.title.clone(),
+                provider: held.session.provider.clone(),
                 created_ms: held.session.created_ms,
                 updated_ms: held.session.updated_ms,
                 bytes: 0,
@@ -1034,8 +1105,12 @@ pub(crate) fn bound(session: &mut SavedSession) {
     bound_start(&mut session.draft, BUDGET.draft_bytes);
     let meta = BUDGET.meta_bytes;
     bound_start(&mut session.title, meta);
-    if let Some(model) = &mut session.model_name {
-        bound_start(model, meta);
+    bound_start(&mut session.provider, meta);
+    for text in [&mut session.model_name, &mut session.provider_session]
+        .into_iter()
+        .flatten()
+    {
+        bound_start(text, meta);
     }
     for entry in &mut session.entries {
         // Only an entry past its bounds is copied out of what it shares.

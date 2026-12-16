@@ -109,6 +109,7 @@ the interaction and asserts the count:
 | `agent_chat` `what_starts_to_move_as_it_is_drawn_asks_for_its_frames` | A question's card asked while the keyboard is elsewhere, and a tile turned by the pointer, start to move as they are drawn and ask for frames until they rest (none asked before, the card left at nothing in its cached part) |
 | `agent_chat` `keeps_in_a_row_put_the_newest_once` | A session's keep is bounded and measured off the main thread, and of keeps in a row only the newest is put: three keeps, one put (three serializations of the whole session on the main thread before) |
 | `agent_chat` `keeping_a_change_takes_the_changed_entries_alone` | Keeping a change of a running session takes the kept form of the entries it changed alone and shares the rest with the store: one entry added to a session of 300 takes one, and a keep with nothing changed takes none and keeps nothing (a snapshot of the whole conversation, compared with the last, on the main thread on every change before). The session's file alone is written, off the main thread |
+| `agent_provider` `a_recording_is_made_off_the_callers_thread_and_keeps_order` | A recording's folder, file and header are made on the recorder's thread, not the caller's (the main thread before); lines handed early wait and keep their order |
 
 Draw counts are exact, so they run in CI. Times are not: the machine's load moves them several
 times over.

@@ -97,6 +97,8 @@ struct IndexFile {
 pub struct IndexRow {
     pub id: String,
     pub title: String,
+    /// Its agent's program, whose mark the list draws.
+    pub provider: String,
     pub created_ms: u64,
     pub updated_ms: u64,
     /// The file's length and modification time (nanoseconds since 1970) as written.
@@ -109,6 +111,7 @@ impl IndexRow {
         Self {
             id: session.id.clone(),
             title: session.title.clone(),
+            provider: session.provider.clone(),
             created_ms: session.created_ms,
             updated_ms: session.updated_ms,
             bytes: stamp.bytes,
@@ -120,6 +123,7 @@ impl IndexRow {
         SessionRow {
             id: self.id.clone(),
             title: self.title.clone(),
+            provider: self.provider.clone(),
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
             bytes: self.bytes as usize,
@@ -175,7 +179,7 @@ pub enum ReadOne {
     /// what its file holds (a journal was folded in, or a turn cut off by a crash was said),
     /// so it is to be written back.
     Session {
-        session: SavedSession,
+        session: Box<SavedSession>,
         repaired: bool,
     },
     /// Neither a file nor a journal with anything to apply.
@@ -265,7 +269,7 @@ pub fn read_session(dir: &Path, id: &str) -> ReadOne {
     }
     sessions::bound(&mut session);
     ReadOne::Session {
-        session,
+        session: Box::new(session),
         repaired: journaled || crashed,
     }
 }
@@ -401,6 +405,7 @@ pub fn read(dir: &Path) -> Loaded {
         index_stale = true;
         match read_session(dir, id) {
             ReadOne::Session { session, repaired } => {
+                let session = *session;
                 let mut row = SessionRow::of(&session);
                 if repaired {
                     loaded.repaired.push(id.clone());

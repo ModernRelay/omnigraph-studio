@@ -1,6 +1,6 @@
 //! Sessions the demo starts with, so its list reads as a real one: a few finished
 //! conversations, made from events as an agent would send them, dated minutes, a day and weeks
-//! ago. Added only when the demo is played, each under an id of the demo's (`demo-…`).
+//! ago. Added only when the demo is played, and marked as the demo's.
 
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ enum Beat {
 struct Seed {
     id: &'static str,
     title: &'static str,
+    provider: ProviderId,
     model: &'static str,
     ago: u64,
     prompt: &'static str,
@@ -102,7 +103,7 @@ fn play(seed: &Seed, now: Instant, now_ms: u64) -> SavedSession {
     feed.end(TurnEnd::Done);
     debug_assert!(feed.assembler.violations().is_empty());
     let mut conversation = feed.conversation;
-    let window = ProviderId::ClaudeCode.info().context_window;
+    let window = seed.provider.info().context_window;
     conversation.usage = Some(ContextUsage {
         used: seed.used,
         window,
@@ -111,6 +112,9 @@ fn play(seed: &Seed, now: Instant, now_ms: u64) -> SavedSession {
     SavedSession {
         id: seed.id.to_owned(),
         title: seed.title.to_owned(),
+        provider: seed.provider.info().program.to_owned(),
+        model: 0,
+        demo: true,
         created_ms: updated_ms,
         updated_ms,
         model_name: Some(seed.model.to_owned()),
@@ -127,6 +131,7 @@ pub fn demo_sessions(now: Instant, now_ms: u64) -> Vec<SavedSession> {
         Seed {
             id: "demo-inspirations",
             title: "Track website inspirations",
+            provider: ProviderId::ClaudeCode,
             model: "claude-opus-5-5",
             ago: 10 * MINUTE,
             prompt: "How do I track website inspirations in my personal graph?",
@@ -190,6 +195,7 @@ pub fn demo_sessions(now: Instant, now_ms: u64) -> Vec<SavedSession> {
         Seed {
             id: "demo-coding",
             title: "Coding Session",
+            provider: ProviderId::ClaudeCode,
             model: "claude-opus-5-5",
             ago: DAY + 2 * 60 * MINUTE,
             prompt: "Add keyset paging to the type table, so a page never repeats a row.",
@@ -255,7 +261,8 @@ pub fn demo_sessions(now: Instant, now_ms: u64) -> Vec<SavedSession> {
         Seed {
             id: "demo-review",
             title: "Review the q4-hires branch",
-            model: "claude-opus-5-5",
+            provider: ProviderId::Codex,
+            model: "gpt-5.5-codex",
             ago: 3 * DAY,
             prompt: "What does the q4-hires branch change, and is it safe to merge?",
             used: 61_000,
@@ -287,7 +294,8 @@ pub fn demo_sessions(now: Instant, now_ms: u64) -> Vec<SavedSession> {
         Seed {
             id: "demo-onboarding",
             title: "Draft the onboarding schema",
-            model: "claude-opus-5-5",
+            provider: ProviderId::Codex,
+            model: "gpt-5.5-codex",
             ago: 12 * DAY,
             prompt: "Draft a schema for onboarding checklists.",
             used: 23_000,

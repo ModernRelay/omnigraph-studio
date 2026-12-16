@@ -462,6 +462,24 @@ pub struct ModelSettings {
     pub key_stored: bool,
 }
 
+/// The local coding agents of the agent panel (spec 056, a prototype). Off, the panel plays
+/// its demo and starts no program; on, it starts Claude Code or Codex on this computer, in the
+/// folder named here and nowhere else, given nothing of Studio's environment but what each
+/// needs (finding 1 of PR #232's review).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct AgentSettings {
+    /// Lets the agent panel start Claude Code or Codex on this computer. They read files and,
+    /// when you allow it, run commands and change files in the working folder below. Off, the
+    /// panel only plays its demo.
+    #[schemars(title = "Run local agents")]
+    pub live: bool,
+    /// The folder an agent works in. An agent does not start until one is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(title = "Working folder")]
+    pub folder: Option<std::path::PathBuf>,
+}
+
 impl Default for ModelSettings {
     fn default() -> Self {
         Self {
@@ -563,6 +581,8 @@ pub struct StudioSettings {
     pub default_control_plane: String,
     #[schemars(extend("x-section" = "Models"))]
     pub models: ModelSettings,
+    #[schemars(extend("x-section" = "Agents (experimental)"))]
+    pub agents: AgentSettings,
     #[schemars(extend("x-section" = "Control"))]
     pub control: ControlSettings,
     /// Per-graph overrides, keyed by [`overrides_key`]; edited in the settings tab's graph
@@ -643,6 +663,7 @@ impl Default for StudioSettings {
             servers: BTreeMap::new(),
             default_control_plane: OMNIGRAPH_CLOUD.to_owned(),
             models: ModelSettings::default(),
+            agents: AgentSettings::default(),
             control: ControlSettings::default(),
             graphs: BTreeMap::new(),
             panels: BTreeMap::new(),

@@ -1,14 +1,25 @@
 //! An agent's program as something that speaks JSON, a line at a time: lines written to it, and
 //! lines read from it. Each provider is a [`Protocol`]: what it writes first, what each line it
 //! reads means as deltas, and what each message or command becomes. [`serve`] runs a protocol
-//! over any such pair of lines: today a replay's, a child process's pipes next (spec 056).
+//! over any such pair of lines (a child process's pipes, or a replay); [`run`] starts a child.
+//! The child's tree is ended when its session is dropped or shut down ([`supervise`]).
 
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::Value;
 
+use crate::lines::{Line, MAX_LINE, lines};
+use crate::record::{self, Direction};
 use crate::session::{Input, Pipeline};
-use crate::{Assembler, Clock, Command, Delta, RequestId, Session, StartError};
+use crate::supervise::{self, Exit, Supervised, Tree, supervise};
+use crate::{
+    Assembler, Clock, Command, Delta, ProviderInfo, RequestId, Session, StartError, SystemClock,
+    path,
+};
 
 /// Writes one line to the program; false once it has closed its input.
 pub(crate) type WriteLine = Box<dyn FnMut(&str) -> bool + Send>;
@@ -16,12 +27,11 @@ pub(crate) type WriteLine = Box<dyn FnMut(&str) -> bool + Send>;
 /// The program's output, once it is up: waits, on the output worker, until the program has
 /// started, and is `None` when it never did. Nothing is written to a program, and it is not
 /// said to accept messages, before it is up ([`Protocol::start`]).
-pub(crate) type Output =
-    Box<dyn FnOnce() -> Option<Box<dyn Iterator<Item = String> + Send>> + Send>;
+pub(crate) type Output = Box<dyn FnOnce() -> Option<Box<dyn Iterator<Item = Line> + Send>> + Send>;
 
 /// The output of a program that is up already (a replay's).
-pub(crate) fn up(read: impl Iterator<Item = String> + Send + 'static) -> Output {
-    Box::new(move || Some(Box::new(read) as Box<dyn Iterator<Item = String> + Send>))
+pub(crate) fn up(read: impl Iterator<Item = Line> + Send + 'static) -> Output {
+    Box::new(move || Some(Box::new(read) as Box<dyn Iterator<Item = Line> + Send>))
 }
 
 /// Where a protocol's output goes: deltas to the assembler, lines to the program.
@@ -74,7 +84,7 @@ pub(crate) trait Protocol: Send + 'static {
 /// Its workers' lifetimes are the session's (review of PR #232, round 2, finding 4): the input
 /// worker ends when the session closes its input channel, which the session does when it is
 /// dropped or shut down, never waiting for the worker to let go of a sender it holds itself.
-/// The output worker ends when the program's output does.
+/// The output worker ends when the program's output does (its tree is ended with the session).
 /// A worker that cannot start fails the start.
 pub(crate) fn serve(
     protocol: impl Protocol,
@@ -82,11 +92,18 @@ pub(crate) fn serve(
     read: Output,
     ended: Box<dyn FnOnce() -> Option<String> + Send>,
     keep: Option<Box<dyn Send>>,
+    tree: Option<Tree>,
     clock: Arc<dyn Clock>,
 ) -> Result<Session, StartError> {
     let (input, input_rx) = smol::channel::unbounded::<Input>();
     let workers = Workers::default();
-    let (pipeline, events) = Pipeline::new(Assembler::default(), input.clone(), clock, &workers)?;
+    // A program that would not stop is ended at once ([`crate::assembler::Action::End`]).
+    let end: Option<crate::session::EndProgram> = tree.as_ref().map(|tree| {
+        let stop = tree.stop.clone();
+        Box::new(move || stop.now(std::time::Duration::ZERO)) as crate::session::EndProgram
+    });
+    let (pipeline, events) =
+        Pipeline::new(Assembler::default(), input.clone(), clock, end, &workers)?;
     let out = Arc::new(Out {
         pipeline: pipeline.clone(),
         write: Mutex::new(write),
@@ -103,13 +120,21 @@ pub(crate) fn serve(
             if let Ok(mut protocol) = protocol.lock() {
                 protocol.start(&out);
             }
-            // A line that is not JSON may have been the end of a turn or an approval: the
-            // protocol can no longer follow the program, so the session ends, said so, rather
-            // than go on out of step (third review of PR #232, finding 6).
+            // A line too long to read, or one that is not JSON, may have been the end of a
+            // turn or an approval: the protocol can no longer follow the program, so the
+            // session ends, said so, rather than go on out of step (round 2 of the PR #232
+            // review, finding 8; third review, finding 6).
             let mut lost = None;
             for line in read {
                 // The events not yet taken wait to be: the program waits with them.
                 out.pipeline.wait_for_room();
+                let line = match line {
+                    Line::Text(line) => line,
+                    Line::TooLong(bytes) => {
+                        lost = Some(too_long(bytes));
+                        break;
+                    }
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -141,7 +166,7 @@ pub(crate) fn serve(
         input.close();
         return Err(error);
     }
-    Ok(Session::new(pipeline, events, input, keep, workers))
+    Ok(Session::new(pipeline, events, input, keep, tree, workers))
 }
 
 /// A session's worker threads: started together, each counted until it ends, so a test (and a
@@ -181,6 +206,44 @@ impl Workers {
     }
 }
 
+/// A line written to the program that it has not read yet, counted while it waits: the
+/// program's input is bounded by bytes ([`crate::budget::Budget::program_waiting_bytes`]). A
+/// program that asks and asks while it reads nothing (each request answered by Studio at once)
+/// would otherwise grow what waits for it without end (third review of PR #232, finding 8).
+pub(crate) struct Unread {
+    line: String,
+    unread: Arc<AtomicUsize>,
+}
+
+impl Unread {
+    /// `line`, counted, when what waits with it stays within `max` bytes; else `None`.
+    pub(crate) fn admit(line: &str, unread: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let bytes = line.len() + 1;
+        let admitted = unread
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |waiting| {
+                (waiting + bytes <= max).then_some(waiting + bytes)
+            })
+            .is_ok();
+        admitted.then(|| Self {
+            line: line.to_owned(),
+            unread: unread.clone(),
+        })
+    }
+}
+
+impl AsRef<str> for Unread {
+    fn as_ref(&self) -> &str {
+        &self.line
+    }
+}
+
+impl Drop for Unread {
+    /// Written to the program, or let go with it: it no longer waits.
+    fn drop(&mut self) {
+        self.unread.fetch_sub(self.line.len() + 1, Ordering::SeqCst);
+    }
+}
+
 /// What the conversation says of a line of the agent's output that is not JSON.
 pub(crate) const NOT_JSON: &str = "The agent wrote something Studio could not read as a \
      message, so Studio could no longer follow it and ended it.";
@@ -189,6 +252,155 @@ pub(crate) const NOT_JSON: &str = "The agent wrote something Studio could not re
 pub(crate) const CLOSED_INPUT: &str =
     "The agent's program stopped reading what Studio sends, so Studio ended it.";
 
+/// How many of the program's last error lines an unexpected exit shows.
+const STDERR_LINES: usize = 6;
+/// The longest error line kept whole; a longer one is kept as its length.
+const STDERR_LINE: usize = 2048;
+
+/// What the conversation says of a line of the agent's output too long to read.
+fn too_long(bytes: usize) -> String {
+    format!(
+        "The agent sent a message of {} MB, more than the {} MB Studio reads at once, so \
+         Studio could no longer follow it and ended it.",
+        bytes.div_ceil(1024 * 1024),
+        MAX_LINE / (1024 * 1024)
+    )
+}
+
+/// The command that starts `program` for `provider` in `cwd`: with the environment built for
+/// it from `parent` ([`crate::env::built`]) and the PATH found, nothing else of Studio's. `Err`
+/// says the program is not on that PATH.
+pub(crate) fn command(
+    provider: &ProviderInfo,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<std::process::Command, StartError> {
+    // RECORD_DIR is on no list: the program never records itself.
+    let mut env = crate::env::built(provider.env, parent);
+    let program = path::resolve(program, &mut env, stopped).map_err(|why| {
+        StartError(match why {
+            path::Unresolved::Missing(named) => path::missing_message(&named),
+            path::Unresolved::Stopped => supervise::STOPPED_BEFORE_START.to_owned(),
+        })
+    })?;
+    let mut command = std::process::Command::new(&program);
+    command.args(args).current_dir(cwd).env_clear().envs(env);
+    Ok(command)
+}
+
+/// Starts `provider`'s program and runs `protocol` over its standard input and output, recorded
+/// when [`crate::RECORD_DIR`] is set. Returns at once: the program is found and started by its
+/// supervisor, off the caller's thread ([`supervise`]); one that cannot start ends the session
+/// with why ([`Delta::Exited`]).
+pub(crate) fn run(
+    provider: &'static ProviderInfo,
+    args: &[String],
+    cwd: &Path,
+    protocol: impl Protocol,
+) -> Result<Session, StartError> {
+    let (args, cwd) = (args.to_vec(), cwd.to_owned());
+    let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let (to_program, lines_rx) = mpsc::channel::<Unread>();
+    let Supervised {
+        tree,
+        started,
+        exit,
+        ..
+    } = supervise(
+        move |stopped| {
+            command(provider, provider.program, &args, &cwd, parent, stopped)
+                .map_err(|error| error.0)
+        },
+        lines_rx,
+    )?;
+    let (recorder, recording) = record::start(provider.program);
+    let write: WriteLine = {
+        let recorder = recorder.clone();
+        let unread = Arc::new(AtomicUsize::new(0));
+        Box::new(move |line: &str| {
+            let Some(line) = Unread::admit(line, &unread, crate::BUDGET.program_waiting_bytes)
+            else {
+                return false;
+            };
+            if let Some(recorder) = &recorder {
+                recorder.line(Direction::In, line.as_ref());
+            }
+            to_program.send(line).is_ok()
+        })
+    };
+    let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    let read: Output = {
+        let tail = tail.clone();
+        // Waits, on the output thread, for the program to start; `None` if it does not.
+        Box::new(move || {
+            let started = started.recv().ok()?;
+            read_stderr(started.stderr, tail);
+            let stdout = lines(started.stdout, MAX_LINE).inspect(move |line| {
+                if let (Some(recorder), Line::Text(line)) = (&recorder, line) {
+                    recorder.line(Direction::Out, line);
+                }
+            });
+            Some(Box::new(stdout) as Box<dyn Iterator<Item = Line> + Send>)
+        })
+    };
+    let ended = {
+        let stop = tree.stop.clone();
+        Box::new(move || {
+            // Its output has ended: so has the program, or it is ended now.
+            stop.now(supervise::GRACE);
+            match exit.recv() {
+                Ok(Exit::Ended { success: true }) => None,
+                Ok(Exit::NotStarted(why)) => Some(why),
+                Ok(Exit::Ended { success: false }) | Err(_) => {
+                    let said = tail
+                        .lock()
+                        .map(|tail| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
+                        .unwrap_or_default();
+                    Some(if said.is_empty() {
+                        "The agent's program stopped.".to_owned()
+                    } else {
+                        said
+                    })
+                }
+            }
+        })
+    };
+    serve(
+        protocol,
+        write,
+        read,
+        ended,
+        None,
+        Some(tree),
+        Arc::new(SystemClock),
+    )
+    .map(|session| session.recorded(recording))
+}
+
+/// Keeps the program's last error lines, which an unexpected exit shows.
+fn read_stderr(stderr: std::process::ChildStderr, tail: Arc<Mutex<VecDeque<String>>>) {
+    std::thread::Builder::new()
+        .name("agent-stderr".into())
+        .spawn(move || {
+            for line in lines(stderr, STDERR_LINE) {
+                let line = match line {
+                    Line::Text(line) => line,
+                    Line::TooLong(bytes) => format!("[a line of {bytes} bytes]"),
+                };
+                if let Ok(mut tail) = tail.lock() {
+                    if tail.len() == STDERR_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line);
+                }
+            }
+        })
+        .ok();
+}
+
 /// A string field of a JSON object, or "".
 pub(crate) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -196,13 +408,32 @@ pub(crate) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 
 #[cfg(test)]
 mod bounds {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
-
     use super::*;
-    use crate::SystemClock;
     use crate::session::EVENTS_WAITING;
 
+    /// Third review of PR #232, finding 8: what waits for the program to read it is bounded by
+    /// bytes. Past the bound a line is refused, which ends the session (the program has stopped
+    /// reading); a line written or let go no longer counts.
+    #[test]
+    fn what_waits_for_the_program_is_bounded_by_bytes() {
+        let unread = Arc::new(AtomicUsize::new(0));
+        let first = Unread::admit("12345", &unread, 12).expect("fits");
+        assert_eq!(unread.load(Ordering::SeqCst), 6, "the line and its end");
+        assert!(
+            Unread::admit("1234567", &unread, 12).is_none(),
+            "6 + 8 > 12"
+        );
+        let second = Unread::admit("12345", &unread, 12).expect("6 + 6 fits");
+        drop(first);
+        assert_eq!(unread.load(Ordering::SeqCst), 6);
+        drop(second);
+        assert_eq!(unread.load(Ordering::SeqCst), 0);
+        assert!(Unread::admit("1234567", &unread, 12).is_some());
+    }
+
+    /// Finding 9 of PR #232's review: every event the program's output made was queued for the
+    /// panel without limit. Once [`EVENTS_WAITING`] wait, the output is read no further until
+    /// they are taken; then it is read to its end.
     #[test]
     fn output_waits_while_the_panel_has_events_to_take() {
         const LINES: usize = 20 * EVENTS_WAITING;
@@ -212,7 +443,7 @@ mod bounds {
             Box::new((0..LINES).map(move |_| {
                 read_so_far.fetch_add(1, Ordering::SeqCst);
                 // Each line is one event (the program says its model).
-                r#"{"type":"system","subtype":"init","model":"m"}"#.to_owned()
+                Line::Text(r#"{"type":"system","subtype":"init","model":"m"}"#.to_owned())
             }))
         };
         let session = serve(
@@ -220,6 +451,7 @@ mod bounds {
             Box::new(|_: &str| true),
             up(read),
             Box::new(|| None),
+            None,
             None,
             Arc::new(SystemClock),
         )
@@ -250,7 +482,9 @@ mod bounds {
             let read_so_far = read_so_far.clone();
             Box::new((0..LINES).map(move |_| {
                 read_so_far.fetch_add(1, Ordering::SeqCst);
-                format!(r#"{{"type":"system","subtype":"init","model":"{model}"}}"#)
+                Line::Text(format!(
+                    r#"{{"type":"system","subtype":"init","model":"{model}"}}"#
+                ))
             }))
         };
         let session = serve(
@@ -258,6 +492,7 @@ mod bounds {
             Box::new(|_: &str| true),
             up(read),
             Box::new(|| None),
+            None,
             None,
             Arc::new(SystemClock),
         )
@@ -280,15 +515,60 @@ mod bounds {
         assert_eq!(said, LINES, "taken, it is read to its end");
     }
 
+    /// Round 2, finding 8: a line too long to read was skipped and the session went on, though
+    /// the line may have ended a turn or asked for an approval. It ends the session, said so.
+    #[test]
+    fn a_line_too_long_to_read_ends_the_session() {
+        let read = Box::new(
+            [
+                Line::Text(r#"{"type":"system","subtype":"init","model":"m"}"#.to_owned()),
+                Line::TooLong(MAX_LINE + 1),
+                Line::Text(r#"{"type":"system","subtype":"init","model":"after"}"#.to_owned()),
+            ]
+            .into_iter(),
+        );
+        let session = serve(
+            crate::claude::Claude::default(),
+            Box::new(|_: &str| true),
+            up(read),
+            Box::new(|| None),
+            None,
+            None,
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        while let Ok(event) = session.events.recv_blocking() {
+            let exited = matches!(event, crate::AgentEvent::Exited { .. });
+            seen.push(event);
+            if exited {
+                break;
+            }
+        }
+        assert_eq!(
+            seen.last(),
+            Some(&crate::AgentEvent::Exited {
+                error: Some(too_long(MAX_LINE + 1))
+            })
+        );
+        assert!(
+            !seen.iter().any(|event| matches!(
+                event,
+                crate::AgentEvent::Ready { model: Some(model) } if model == "after"
+            )),
+            "nothing after the lost line is read"
+        );
+    }
+
     /// Third review, finding 6: a line that was not JSON was skipped and the session went on.
     /// It ends the session, said so; a blank line is only skipped.
     #[test]
     fn a_line_that_is_not_json_ends_the_session() {
         let read = [
-            String::new(),
-            r#"{"type":"system","subtype":"init","model":"m"}"#.to_owned(),
-            "{\"type\":\"system\",".to_owned(),
-            r#"{"type":"system","subtype":"init","model":"after"}"#.to_owned(),
+            Line::Text(String::new()),
+            Line::Text(r#"{"type":"system","subtype":"init","model":"m"}"#.to_owned()),
+            Line::Text("{\"type\":\"system\",".to_owned()),
+            Line::Text(r#"{"type":"system","subtype":"init","model":"after"}"#.to_owned()),
         ]
         .into_iter();
         let session = serve(
@@ -296,6 +576,7 @@ mod bounds {
             Box::new(|_: &str| true),
             up(read),
             Box::new(|| None),
+            None,
             None,
             Arc::new(SystemClock),
         )
@@ -325,12 +606,12 @@ mod bounds {
     /// A program that is starting (Studio still finding it, or starting it).
     fn starting(
         written: Arc<Mutex<Vec<String>>>,
-    ) -> (Session, mpsc::Sender<()>, mpsc::Sender<String>) {
+    ) -> (Session, mpsc::Sender<()>, mpsc::Sender<Line>) {
         let (up_tx, up_rx) = mpsc::channel::<()>();
-        let (to_studio, from_program) = mpsc::channel::<String>();
+        let (to_studio, from_program) = mpsc::channel::<Line>();
         let read: Output = Box::new(move || {
             up_rx.recv().ok()?;
-            Some(Box::new(from_program.into_iter()) as Box<dyn Iterator<Item = String> + Send>)
+            Some(Box::new(from_program.into_iter()) as Box<dyn Iterator<Item = Line> + Send>)
         });
         let session = serve(
             crate::claude::Claude::default(),
@@ -340,6 +621,7 @@ mod bounds {
             }),
             read,
             Box::new(|| None),
+            None,
             None,
             Arc::new(SystemClock),
         )
@@ -421,7 +703,6 @@ mod lifetimes {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::SystemClock;
 
     /// Waits until every counted worker has ended.
     fn all_end(workers: &[Workers], within: Duration) -> bool {
@@ -438,7 +719,7 @@ mod lifetimes {
     /// Round 2, finding 4: the input worker held, through the pipeline, the sender of the very
     /// channel it waited on, so it never ended and kept the protocol, its pending input and the
     /// recorder alive. A dropped session now leaves none of its workers running: replays (the
-    /// demo), made and dropped again and again.
+    /// demo) and, on Unix, live programs, made and dropped again and again.
     #[test]
     fn a_dropped_session_leaves_no_worker_running() {
         let mut counted = Vec::new();
@@ -448,7 +729,10 @@ mod lifetimes {
             }
             .replay(Duration::ZERO)
             .play(crate::SessionConfig {
+                model: None,
                 cwd: std::env::temp_dir(),
+                access: crate::Access::Ask,
+                resume: None,
                 context: Default::default(),
             })
             .unwrap()
@@ -457,10 +741,231 @@ mod lifetimes {
             assert!(session.workers().running() > 0);
             counted.push(session.workers());
         }
+        #[cfg(unix)]
+        for _ in 0..10 {
+            let session = run(
+                &tests::SH,
+                &["-c".to_owned(), "cat".to_owned()],
+                &std::env::temp_dir(),
+                crate::claude::Claude::default(),
+            )
+            .unwrap();
+            session.say("Hi".to_owned());
+            assert!(session.workers().running() > 0);
+            counted.push(session.workers());
+        }
         assert!(
             all_end(&counted, Duration::from_secs(10)),
             "workers still running: {:?}",
             counted.iter().map(Workers::running).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Finding 1 of PR #232's review, end to end: a fake agent (`env`, which prints what it was
+    /// given) started the way every agent is, from a Studio environment holding sentinels.
+    /// None reaches it; what its provider lists does.
+    #[test]
+    fn a_child_is_given_none_of_studios_secrets() {
+        let studio = [
+            ("HOME", "/home/a"),
+            ("OMNIGRAPH_STUDIO_TOKEN", "sentinel-studio"),
+            ("OP_CONNECT_TOKEN", "sentinel-op"),
+            ("GITHUB_TOKEN", "sentinel-gh"),
+            ("AWS_SECRET_ACCESS_KEY", "sentinel-aws"),
+            ("OPENAI_API_KEY", "sentinel-openai"),
+            ("ANTHROPIC_API_KEY", "allowed-anthropic"),
+            ("OMNIGRAPH_AGENT_RECORD", "/tmp/elsewhere"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let claude = crate::ProviderId::ClaudeCode.info();
+        let cwd = std::env::temp_dir();
+        let output = command(claude, "/usr/bin/env", &[], &cwd, studio, &|| false)
+            .unwrap()
+            .output()
+            .unwrap();
+        let given = String::from_utf8(output.stdout).unwrap();
+        assert!(!given.contains("sentinel"), "{given}");
+        assert!(!given.contains("OMNIGRAPH"), "{given}");
+        assert!(given.lines().any(|line| line == "HOME=/home/a"), "{given}");
+        assert!(given.contains("ANTHROPIC_API_KEY=allowed-anthropic"));
+        assert!(given.lines().any(|line| line.starts_with("PATH=")));
+    }
+
+    pub(crate) static SH: ProviderInfo = ProviderInfo {
+        id: crate::ProviderId::ClaudeCode,
+        label: "sh",
+        program: "sh",
+        models: &[],
+        context_window: 0,
+        env: &[],
+        credentials: &[],
+        policies: &[],
+    };
+
+    /// A session's shutdown, which Studio's quit awaits, resolves once the program and what it
+    /// started have ended (finding 5).
+    #[test]
+    fn a_shut_down_session_leaves_no_process_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 300 & echo $! > {}; sleep 300", pidfile.display());
+        let session = run(
+            &SH,
+            &["-c".to_owned(), script],
+            dir.path(),
+            crate::claude::Claude::default(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let grandchild = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(crate::supervise::tests::alive(grandchild));
+        smol::block_on(session.shutdown(std::time::Duration::from_millis(100)));
+        assert!(crate::supervise::tests::ended_within(
+            grandchild,
+            std::time::Duration::from_secs(2)
+        ));
+    }
+
+    /// The events up to the first that `stop` matches.
+    fn until(
+        session: &Session,
+        stop: impl Fn(&crate::AgentEvent) -> bool,
+    ) -> Vec<crate::AgentEvent> {
+        let mut seen = Vec::new();
+        loop {
+            let event = smol::block_on(async {
+                smol::future::or(async { session.events.recv().await.ok() }, async {
+                    smol::Timer::after(std::time::Duration::from_secs(10)).await;
+                    None
+                })
+                .await
+            })
+            .unwrap_or_else(|| panic!("no event; seen {seen:#?}"));
+            let last = stop(&event);
+            seen.push(event);
+            if last {
+                return seen;
+            }
+        }
+    }
+
+    /// Round 2, finding 8: a program that closed its input while keeping its output open left
+    /// the session waiting for good. The broken pipe ends the program and the session, said so,
+    /// and nothing is sent again.
+    #[test]
+    fn a_program_that_stops_reading_ends_the_session() {
+        let session = run(
+            &SH,
+            &["-c".to_owned(), "exec 0<&-; sleep 300".to_owned()],
+            &std::env::temp_dir(),
+            crate::claude::Claude::default(),
+        )
+        .unwrap();
+        session.say("Hello".to_owned());
+        let seen = until(&session, |event| {
+            matches!(event, crate::AgentEvent::Exited { .. })
+        });
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                crate::AgentEvent::TurnEnded {
+                    end: crate::TurnEnd::Failed(_),
+                    ..
+                }
+            )),
+            "{seen:#?}"
+        );
+        assert!(
+            !session.say("Again".to_owned()) || {
+                let again = until(&session, |event| {
+                    matches!(event, crate::AgentEvent::TurnEnded { .. })
+                });
+                matches!(
+                    again.last(),
+                    Some(crate::AgentEvent::TurnEnded {
+                        end: crate::TurnEnd::Failed(_),
+                        ..
+                    })
+                )
+            }
+        );
+    }
+
+    /// Round 2, finding 8: a second Stop for a turn the program will not end ends the program
+    /// at once, and the turn as interrupted.
+    #[test]
+    fn a_second_stop_ends_a_program_that_will_not_stop() {
+        // `cat` echoes what it is given and never answers an interrupt.
+        let session = run(
+            &SH,
+            &["-c".to_owned(), "cat".to_owned()],
+            &std::env::temp_dir(),
+            crate::claude::Claude::default(),
+        )
+        .unwrap();
+        session.say("Hello".to_owned());
+        until(&session, |event| {
+            matches!(event, crate::AgentEvent::TurnStarted { .. })
+        });
+        session.send(crate::Command::Interrupt);
+        session.send(crate::Command::Interrupt);
+        let seen = until(&session, |event| {
+            matches!(event, crate::AgentEvent::Exited { .. })
+        });
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            crate::AgentEvent::TurnEnded {
+                end: crate::TurnEnd::Interrupted,
+                ..
+            }
+        )));
+        assert!(seen.iter().any(
+            |event| matches!(event, crate::AgentEvent::Notice(why) if why.contains("did not stop"))
+        ));
+    }
+
+    /// A program that is not there ends the session with why, as an event: the caller learns it
+    /// without waiting for the search.
+    #[test]
+    fn a_missing_program_ends_the_session_with_why() {
+        static MISSING: ProviderInfo = ProviderInfo {
+            program: "studio-no-such-agent",
+            ..SH
+        };
+        let session = run(
+            &MISSING,
+            &[],
+            &std::env::temp_dir(),
+            crate::claude::Claude::default(),
+        )
+        .unwrap();
+        let exited = smol::block_on(async {
+            loop {
+                if let crate::AgentEvent::Exited { error } = session.events.recv().await.unwrap() {
+                    break error;
+                }
+            }
+        });
+        assert_eq!(
+            exited.as_deref(),
+            Some(path::missing_message("studio-no-such-agent").as_str())
         );
     }
 }

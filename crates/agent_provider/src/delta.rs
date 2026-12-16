@@ -13,8 +13,8 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
-    /// The program can take a message from now on (Claude Code at once). Until then messages
-    /// wait.
+    /// The program can take a message from now on (Claude Code at once, Codex once its thread
+    /// is made). Until then messages wait.
     Accepting,
     /// The program can never take a message: it could not start its conversation. The session
     /// ends with why.
