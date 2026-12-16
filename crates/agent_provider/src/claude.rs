@@ -1,6 +1,7 @@
 //! Claude Code over its streaming JSON mode: `claude -p --input-format stream-json
-//! --output-format stream-json`, with partial messages for text as it is written and
-//! permission prompts asked on the same stream (`--permission-prompt-tool stdio`).
+//! --output-format stream-json`, with partial messages for text as it is written, permission
+//! prompts asked on the same stream (`--permission-prompt-tool stdio`), and each message it
+//! reads echoed back (`--replay-user-messages`), which is when it has the message.
 
 use std::collections::{HashMap, HashSet};
 
@@ -47,6 +48,8 @@ fn args(config: &SessionConfig) -> Vec<String> {
             "--include-partial-messages",
             "--permission-prompt-tool",
             "stdio",
+            // It echoes each message it reads, marked `isReplay`: the moment it has it.
+            "--replay-user-messages",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -78,10 +81,20 @@ struct Pending {
     questions: Option<Questions>,
 }
 
+/// The message Claude Code was given and has not finished: written to it, then read, which it
+/// says by echoing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    Written(RequestId),
+    Read(RequestId),
+}
+
 /// Claude Code's dialect as deltas. It takes a message at any time and has no turn of its
-/// own: the session gives it one message at a time ([`crate::assembler::Action`]), a turn opens
-/// with the first thing it writes after it, and its `result` ends it. Text streams are keyed by
-/// message and block (`msg_1:0`), tool calls by their id.
+/// own: the session gives it one message at a time ([`crate::assembler::Action`]). It has the
+/// message once it echoes it (`isReplay`), or answers it as a command it runs itself
+/// ([`READ`]); a turn opens with the first thing it writes after that, and its `result` ends
+/// it. Since it is given one message at a time, an echo names the one written: its text is not
+/// compared. Text streams are keyed by message and block (`msg_1:0`), tool calls by their id.
 #[derive(Default)]
 pub(crate) struct Claude {
     /// The session it was started to resume.
@@ -89,7 +102,7 @@ pub(crate) struct Claude {
     /// Whether it has named its session yet.
     named: bool,
     /// The message it was given and has not finished.
-    given: Option<RequestId>,
+    given: Option<Given>,
     /// Turns opened, which scope the keys of what each streams.
     turns: u64,
     in_turn: bool,
@@ -174,6 +187,26 @@ impl Protocol for Claude {
 
     fn line(&mut self, line: Value, out: &Out) {
         let kind = text(&line, "type");
+        // The echo of the message it read: only now does it have it.
+        if says_read(&line) == Some(Read::Echo) {
+            match self.given {
+                Some(Given::Written(request)) => {
+                    self.given = Some(Given::Read(request));
+                    out.emit(Delta::InputDispatched { request });
+                }
+                // Read twice: the assembler names the fault.
+                Some(Given::Read(request)) => out.emit(Delta::InputDispatched { request }),
+                None => log::warn!("agent events: Claude Code echoed a message it was not given"),
+            }
+            return;
+        }
+        // A command it answers itself (`/cost`) is never echoed: its answer says it read it.
+        if says_read(&line) == Some(Read::Answered)
+            && let Some(Given::Written(request)) = self.given
+        {
+            self.given = Some(Given::Read(request));
+            out.emit(Delta::InputDispatched { request });
+        }
         if matches!(
             kind,
             "system" | "stream_event" | "assistant" | "user" | "control_request"
@@ -241,9 +274,18 @@ impl Protocol for Claude {
                 self.streamed.clear();
                 // What the turn asked goes with it: a late answer reaches nothing.
                 self.asks = Asks::default();
-                // A result before any turn opened is a message it failed before it began.
-                if let Some(request) = self.given.take() {
-                    out.emit(Delta::TurnBoundary { request, end });
+                // It ends the message it read, begun or not (a result before any turn opened
+                // is a message it failed before it began). A result before it read the one
+                // written is for no message of Studio's: that one waits for its echo.
+                match self.given {
+                    Some(Given::Read(request)) => {
+                        self.given = None;
+                        out.emit(Delta::TurnBoundary { request, end });
+                    }
+                    Some(Given::Written(_)) => log::warn!(
+                        "agent events: Claude Code ended a turn before it read the message"
+                    ),
+                    None => {}
                 }
             }
             "control_request" => self.control_request(&line, out),
@@ -269,8 +311,8 @@ impl Protocol for Claude {
             "type": "user",
             "message": {"role": "user", "content": [{"type": "text", "text": message}]},
         }));
-        self.given = Some(request);
-        out.emit(Delta::InputDispatched { request });
+        // Written, not yet read: it is dispatched when it echoes it.
+        self.given = Some(Given::Written(request));
     }
 
     fn command(&mut self, command: Command, out: &Out) {
@@ -339,10 +381,10 @@ impl Protocol for Claude {
 }
 
 impl Claude {
-    /// The program has begun work on the message it was given.
+    /// The program has begun work on the message it read.
     fn open_turn(&mut self, out: &Out) {
         if !self.in_turn
-            && let Some(request) = self.given
+            && let Some(Given::Read(request)) = self.given
         {
             self.turns += 1;
             self.in_turn = true;
@@ -668,6 +710,38 @@ impl Claude {
     }
 }
 
+/// How a line of Claude Code's says it read the message it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    /// Its echo (`--replay-user-messages`).
+    Echo,
+    /// Its answer to a command it runs itself, which it never echoes.
+    Answered,
+}
+
+/// The lines that say Claude Code read the message it was given, by type and the field that
+/// marks them (checked against Claude Code 2.1.328): the echo of a message for the model, and
+/// the reply and result of a command it answers itself (`/cost`, `/compact`).
+const READ: &[(&str, &str, Read)] = &[
+    ("user", "/isReplay", Read::Echo),
+    ("assistant", "/local_command_run", Read::Answered),
+    ("result", "/local_command", Read::Answered),
+];
+
+/// Whether `line` says Claude Code read the message it was given, and how.
+fn says_read(line: &Value) -> Option<Read> {
+    let kind = text(line, "type");
+    READ.iter().find_map(|(of, marked, read)| {
+        let field = line.pointer(marked)?;
+        (*of == kind && !field.is_null() && *field != Value::Bool(false)).then_some(*read)
+    })
+}
+
+/// Whether `line` is Claude Code's echo of the message it read.
+pub(crate) fn reads(line: &Value) -> bool {
+    says_read(line) == Some(Read::Echo)
+}
+
 /// What Claude Code writes when `written` interrupts it, for a replay that recorded none: the
 /// request's answer, and a result that ends the turn as interrupted.
 pub(crate) fn interrupted(written: &Value) -> Option<Vec<Value>> {
@@ -990,6 +1064,10 @@ mod tests {
             context: crate::PromptContext::default(),
         };
         let ask = args(&config(crate::Access::Ask));
+        assert!(
+            ask.contains(&"--replay-user-messages".to_owned()),
+            "it says when it has read each message"
+        );
         let at = ask
             .iter()
             .position(|arg| arg == "--permission-mode")

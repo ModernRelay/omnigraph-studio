@@ -30,8 +30,9 @@ pub enum Delta {
         id: String,
         resumed: bool,
     },
-    /// The program has the message `request` it was given (it is written to it, or it took
-    /// it).
+    /// The program says it has read the message `request` it was given (Claude Code echoes it,
+    /// Codex answers `turn/start`): only then is it dispatched. Never said on writing it: a
+    /// message written and never read is not delivered.
     InputDispatched {
         request: RequestId,
     },

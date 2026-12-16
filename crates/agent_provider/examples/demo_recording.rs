@@ -1,6 +1,7 @@
 //! Writes the demo's recordings (`fixtures/demo/`): one conversation in Claude Code's
 //! streaming JSON dialect, as `claude -p --input-format stream-json --output-format stream-json
-//! --verbose --include-partial-messages --permission-prompt-tool stdio` writes it, in the
+//! --verbose --include-partial-messages --permission-prompt-tool stdio --replay-user-messages`
+//! writes it, in the
 //! recording format of `agent_provider::Recording`. It parts where the person chooses: the edit
 //! allowed (then one recording for each answer to the closing question) or declined. A fifth,
 //! `afterwards`, answers anything said after.
@@ -147,6 +148,14 @@ impl Tape {
             "message": {"role": "user", "content": [{"type": "text", "text": text}]}}))
     }
 
+    /// The program echoes the message it read (`--replay-user-messages`), after its init, as
+    /// Claude Code 2.1.328 does: `text`, or whatever was said when the recording takes any.
+    fn read(&mut self, text: &str) -> &mut Self {
+        self.agent(json!({"type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            "session_id": "demo-session", "parent_tool_use_id": null, "isReplay": true}))
+    }
+
     fn write(&self, dir: &std::path::Path, name: &str) {
         let mut text =
             json!({"recording": 1, "program": "claude", "origin": "authored", "note": NOTE})
@@ -193,7 +202,7 @@ const OPTIONS: [(&str, &str, &str); 3] = [
 /// The conversation up to the edit's approval, which every recording shares.
 fn until_the_edit() -> (Tape, String, Value) {
     let mut tape = Tape::new();
-    tape.say(PROMPT).init();
+    tape.say(PROMPT).init().read(PROMPT);
     let message = tape.message();
     tape.wait(300).block(
         0,
@@ -369,7 +378,7 @@ fn declined() -> Tape {
 
 fn afterwards() -> Tape {
     let mut tape = Tape::new();
-    tape.studio_any().init();
+    tape.studio_any().init().read("(what the person said)");
     tape.message();
     tape.wait(300).block(
         0,

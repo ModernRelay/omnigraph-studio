@@ -68,7 +68,7 @@ pub(crate) trait Protocol: Send + 'static {
     fn start(&mut self, out: &Out);
     fn line(&mut self, line: Value, out: &Out);
     /// A message of the person's, accepted as `request`; the protocol says when the program
-    /// has it ([`Delta::InputDispatched`]).
+    /// says it has read it ([`Delta::InputDispatched`]), never on writing it.
     fn say(&mut self, request: RequestId, text: String, out: &Out);
     fn command(&mut self, command: Command, out: &Out);
 }
@@ -932,10 +932,15 @@ pub(crate) mod tests {
     /// at once, and the turn as interrupted.
     #[test]
     fn a_second_stop_ends_a_program_that_will_not_stop() {
-        // `cat` echoes what it is given and never answers an interrupt.
+        // It echoes what it is given, as Claude Code does (`isReplay`), and never answers an
+        // interrupt.
         let session = run(
             &SH,
-            &["-c".to_owned(), "cat".to_owned()],
+            &[
+                "-c".to_owned(),
+                r#"while read -r line; do printf '%s\n' "${line%\}},\"isReplay\":true}"; done"#
+                    .to_owned(),
+            ],
             &std::env::temp_dir(),
             false,
             crate::claude::Claude::default(),
@@ -943,7 +948,7 @@ pub(crate) mod tests {
         .unwrap();
         session.say("Hello".to_owned());
         until(&session, |event| {
-            matches!(event, crate::AgentEvent::TurnStarted { .. })
+            matches!(event, crate::AgentEvent::TurnDispatched { .. })
         });
         session.send(crate::Command::Interrupt);
         session.send(crate::Command::Interrupt);

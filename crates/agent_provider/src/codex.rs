@@ -290,7 +290,7 @@ impl AppServer {
             early: Vec::new(),
             early_bytes: 0,
         });
-        out.emit(Delta::InputDispatched { request });
+        // Written, not yet taken: its answer to `turn/start` says it has the message.
     }
 
     /// The answer to Studio's `turn/start` names its turn: a Stop asked before is asked now,
@@ -299,6 +299,10 @@ impl AppServer {
         let Some(given) = &mut self.given else {
             return;
         };
+        // It took the message: dispatched now, before anything it said of the turn is read.
+        out.emit(Delta::InputDispatched {
+            request: given.request,
+        });
         given.answered = true;
         given.turn = Some(turn);
         let early = std::mem::take(&mut given.early);
