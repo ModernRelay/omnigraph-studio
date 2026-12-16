@@ -120,6 +120,9 @@ struct ActiveModal {
 pub enum ToastKind {
     Info,
     Success,
+    /// What was asked was not done, and why. Shown while an action runs, it is also that
+    /// action's decline ([`studio_actions::registry::decline`]), so a program that ran it through
+    /// the control socket hears the same reason as the person (spec 055).
     Error,
 }
 
@@ -3108,6 +3111,9 @@ impl Workspace {
         graph: Option<GraphAt>,
         cx: &mut Context<Self>,
     ) {
+        if kind == ToastKind::Error {
+            studio_actions::registry::decline(message.to_string(), cx);
+        }
         let id = self.next_toast;
         self.next_toast += 1;
         self.make_room();
@@ -6955,6 +6961,34 @@ pub fn workspace_for(window: &Window) -> Option<Entity<Workspace>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error toast shown while an action runs is that action's decline, so a program that
+    /// ran it through the control socket hears why; a toast that tells of something done, or
+    /// any toast while no action is listened to, declines nothing (spec 055).
+    #[gpui::test]
+    fn an_error_toast_while_an_action_runs_is_its_decline(cx: &mut gpui::TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        let shown = |kind, message: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| studio_actions::registry::listen(cx));
+            workspace.update(cx, |workspace, cx| workspace.show_toast(kind, message, cx));
+            cx.update(|_, cx| studio_actions::registry::declined(cx))
+        };
+        assert_eq!(
+            shown(ToastKind::Error, "The schema has no type Nope.", cx).as_deref(),
+            Some("The schema has no type Nope.")
+        );
+        assert_eq!(shown(ToastKind::Info, "Copied.", cx), None);
+        assert_eq!(shown(ToastKind::Success, "Saved.", cx), None);
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(ToastKind::Error, "Unlistened.", cx)
+        });
+        cx.update(|_, cx| studio_actions::registry::listen(cx));
+        assert_eq!(
+            cx.update(|_, cx| studio_actions::registry::declined(cx)),
+            None
+        );
+    }
 
     /// A modal standing in for a dialog whose write may be running.
     struct Busy {

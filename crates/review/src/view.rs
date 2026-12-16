@@ -4490,7 +4490,7 @@ pub fn open_review_with(
     };
     if branch == target {
         workspace.show_toast(
-            studio_workspace::ToastKind::Info,
+            studio_workspace::ToastKind::Error,
             format!("You are on {target}. Switch to another branch to review it against {target}."),
             cx,
         );

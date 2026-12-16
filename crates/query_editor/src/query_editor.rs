@@ -121,7 +121,7 @@ pub(crate) fn open_stored(
 ) -> Option<Entity<QueryEditor>> {
     let Some(session) = workspace.session().cloned() else {
         workspace.show_toast(
-            ToastKind::Info,
+            ToastKind::Error,
             "Open a graph first; stored queries belong to one.",
             cx,
         );
@@ -186,7 +186,7 @@ fn open_schema(
 ) {
     let Some(session) = workspace.session().cloned() else {
         workspace.show_toast(
-            ToastKind::Info,
+            ToastKind::Error,
             "Open a graph first to read its schema.",
             cx,
         );

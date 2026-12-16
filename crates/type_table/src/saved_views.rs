@@ -219,7 +219,6 @@ fn session_of<'a>(graph: &str, open: &'a [Session], cx: &App) -> Option<&'a Sess
 }
 
 fn refuse(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>) {
-    studio_actions::registry::decline(message.clone(), cx);
     workspace.show_toast(ToastKind::Error, message, cx);
 }
 
@@ -279,6 +278,50 @@ mod tests {
                 .map(|message| message.to_string())
                 .collect()
         })
+    }
+
+    /// Studio's handlers refuse an unknown type, cards of one, and a deleted view with an error
+    /// toast, which is also the action's decline: a program that ran it through the control
+    /// socket hears the reason the person sees, not that it was done (spec 055).
+    #[gpui::test]
+    fn a_refusal_the_person_is_shown_is_the_actions_decline(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            crate::init(cx);
+        });
+        let session = session(PEOPLE, cx);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.start_with_no_saved_tabs();
+            workspace.set_session(session, window, cx);
+        });
+        cx.run_until_parked();
+        for (name, args, reason) in [
+            (
+                "studio_graph::OpenType",
+                json!({"type_name": "Nope"}),
+                "The schema has no type Nope.",
+            ),
+            (
+                "studio_graph::ShowSetInCards",
+                json!({"title": "Nope", "type_name": "Nope"}),
+                "The schema has no node type Nope.",
+            ),
+            (
+                "studio_graph::OpenSavedView",
+                json!({"id": "gone"}),
+                "That view was deleted.",
+            ),
+        ] {
+            cx.update(|window, cx| {
+                registry::listen(cx);
+                registry::dispatch(name, Some(args), window, cx).unwrap();
+            });
+            cx.run_until_parked();
+            let declined = cx.update(|_, cx| registry::declined(cx));
+            assert_eq!(declined.as_deref(), Some(reason), "{name}");
+        }
     }
 
     /// CreateView saves the view it is given under an id of Studio's, through the settings'
