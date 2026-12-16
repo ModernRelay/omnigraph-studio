@@ -35,6 +35,11 @@ Measured against Zed v1.23.2 (`crates/gpui/src/window.rs`, `view.rs`):
   measured itself at, and drawn uncached until it has: when its content grows, the next frame
   gives it the new height (the agent panel's composer and what is over it,
   `agent_chat::panel::Part`).
+- A view asks for its next animation frame after what moves in it has started: a motion that
+  starts as the view draws it (a card fading in, a row's tile turning as the list builds the
+  row) is looked at once the content is built, from a canvas prepainted after it
+  (`agent_chat`'s `frames_while`), never before. Asked before, the first frame of the motion
+  asks for no next, and a cached view stays at that frame.
 - `notify` only for state the view draws. A handler that runs on every key (`BufferEdited`)
   does not notify a view the field is not inside; the view around the field draws again
   anyway.
@@ -101,6 +106,7 @@ the interaction and asserts the count:
 | `agent_chat` `streaming_into_the_last_reply_makes_its_markdown_alone` | A change makes the markdown source of the replies it changed and of those drawn with the caret: streaming into the ninth reply of a conversation makes that reply's alone (every reply's, on every tick, before) |
 | `agent_chat` `the_transcript_builds_only_what_is_shown` | Counts work built, not only parts drawn: a folded trace builds none of its steps, items or output lines (each before, open or not); opened it builds them, folded again none; typing builds no transcript row; a streamed word rebuilds at most the rows on screen (GPUI's list builds every row on screen when its part draws), never the history |
 | `agent_chat` `a_streamed_word_builds_the_same_rows_however_long_the_conversation` | A word streamed into a reply builds the rows GPUI's list lays out, on screen and in its overdraw: 40 after 303 entries and 40 after 603, never the history |
+| `agent_chat` `what_starts_to_move_as_it_is_drawn_asks_for_its_frames` | A question's card asked while the keyboard is elsewhere, and a tile turned by the pointer, start to move as they are drawn and ask for frames until they rest (none asked before, the card left at nothing in its cached part) |
 | `agent_chat` `keeps_in_a_row_put_the_newest_once` | A session's keep is bounded and measured off the main thread, and of keeps in a row only the newest is put: three keeps, one put (three serializations of the whole session on the main thread before) |
 | `agent_chat` `keeping_a_change_takes_the_changed_entries_alone` | Keeping a change of a running session takes the kept form of the entries it changed alone and shares the rest with the store: one entry added to a session of 300 takes one, and a keep with nothing changed takes none and keeps nothing (a snapshot of the whole conversation, compared with the last, on the main thread on every change before). The session's file alone is written, off the main thread |
 
