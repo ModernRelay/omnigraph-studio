@@ -2050,6 +2050,10 @@ fn agent_status(
                 .disabled(true)
                 .aside(format!("{}", path.display()))
         }
+        Found::Unanswered { path } => ContextMenuEntry::new("Did not answer: look again")
+            .icon(IconName::Warning)
+            .disabled(true)
+            .aside(format!("{}", path.display())),
         Found::Missing => {
             let install = detect.install;
             ContextMenuEntry::new(format!("Not installed: get {}", info.label))

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::detect::{PROBE_WITHIN, Unwaited, wait_for};
+use crate::detect::{PROBE_WITHIN, Unwaited, let_go, wait_for};
 use crate::lines::{Line, lines};
 use crate::{Access, ProviderId, ProviderInfo, path, supervise};
 
@@ -257,11 +257,7 @@ pub(crate) fn converse(
             }
         })?;
         // What it says on its error stream is read and let go, so it never waits to write it.
-        let stderr = started.stderr;
-        std::thread::Builder::new()
-            .name("agent-models-stderr".into())
-            .spawn(move || lines(stderr, ANSWER_LINE).for_each(drop))
-            .map_err(|error| error.to_string())?;
+        let_go(started.stderr).map_err(|error| error.to_string())?;
         let (line_tx, read) = mpsc::channel();
         let stdout = started.stdout;
         std::thread::Builder::new()
