@@ -125,6 +125,19 @@ pub fn write_new(path: &Path, contents: &[u8], access: Access) -> std::io::Resul
     replace(path, contents, access, Place::IfAbsent, |_| Ok(true))
 }
 
+/// Appends `contents` to the file at `path`, first made empty as `access` says where there is
+/// none, and syncs it: a record added to a log, never the file replaced. A reader sees what the
+/// file held before and, after a crash during the append, at most its end cut short.
+pub fn append(path: &Path, contents: &[u8], access: Access) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_err() {
+        // Made as a whole new file is, so it is private from the call that makes it.
+        write_new(path, b"", access)?;
+    }
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    file.write_all(contents)?;
+    file.sync_data()
+}
+
 /// How [`replace`] puts its contents at the path.
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
@@ -505,6 +518,24 @@ mod tests {
         assert!(leftovers(&dir).is_empty());
         // A missing directory is made.
         write_atomic(&dir.join("deeper/state.json"), b"x", Access::Private).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An append adds to the file, never replaces it; a new one is made private.
+    #[test]
+    fn an_append_adds_to_the_file_and_makes_it_private() {
+        let dir = scratch("append");
+        let path = dir.join("log.journal");
+        append(&path, b"one\n", Access::Private).unwrap();
+        append(&path, b"two\n", Access::Private).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\n");
+        assert!(leftovers(&dir).is_empty(), "no temporary file is left");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
