@@ -5,7 +5,9 @@ on 2026-12-16 into the conversation and its demo (#235) and live execution, whic
 plan's "Live execution" adds: Claude Code and Codex run on this computer behind an
 experimental setting that is on by default (since 2026-12-16), each session in a working folder
 that needs no setup. Revised after a fourth review of each (2026-12-16): of #235 (Fourth
-review, under Design) and of #232 (Corrections), #232 rebased onto #235's.
+review, under Design) and of #232 (Corrections), #232 rebased onto #235's. 2026-12-16: the
+agent is told it runs in Studio, and what the person is looking at, behind `control.enabled`
+("The agent knows it's in Studio"), on #231's control socket, on main since 2026-12-17.
 
 ## Problem
 
@@ -44,7 +46,7 @@ Two crates:
   `Protocol` reads a program's dialect as deltas and writes what Studio says back; `serve` runs
   one over any pair of lines. `ReplayProvider` plays recordings through it, and the demo
   (`DemoProvider`) is such a replay of Claude Code (`claude.rs`, its protocol). `PromptContext`
-  is the one seam for what a later version tells the agent (the graphs open); it is empty.
+  is the one value of what the agent is told of Studio ("The agent knows it's in Studio").
 - `agent_chat` (layer 5): the panel in the right dock (`agent-chat`), its actions forwarded from
   the workspace so keys and the palette reach them anywhere. `Conversation` folds events into
   entries; `Pacer` gives streamed text out at about 30 Hz in whole words (90 chars/s floor,
@@ -411,7 +413,9 @@ title names the agent); attaching files is not built.
 - **Order is the assembler's, drawing is the item's.** No view guesses which text or tool a
   piece belongs to, or keeps a table of an agent's tool names (bb's "the bridge knows the
   dialect, the runtime knows the timeline").
-- **No graph context yet.** `PromptContext` exists so adding it changes no signature.
+- **No graph context yet.** `PromptContext` exists so adding it changes no signature. (Since
+  2026-12-16 it says that the agent runs in Studio and how it reaches it: "The agent knows it's
+  in Studio". Graph data still goes only through the `omnigraph` CLI.)
 - **The assembler owns execution state, as a typed state machine.** Specific form: fix each
   adapter where the review found it. General form: the program is `Starting`, `Accepting` or
   `Ended`; the session holds a queue of waiting messages and at most one current turn; only the
@@ -829,6 +833,25 @@ tested and failed at their edges. Each change below closes the class it names:
   table by tool. For: consent, revocation, budgets and identity hold without new code. Against:
   "Allow" and "Deny" mean approve and keep planning here. What it trades away: editing the plan
   in the card.
+- **What the agent is told of Studio is one value, passed as each row says.** Specific form:
+  `--append-system-prompt` in `claude.rs`, `developerInstructions` in `codex.rs`, and
+  `OMNIGRAPH_STUDIO_WINDOW` added to the environment beside the rest. General form:
+  `PromptContext` holds what Studio tells the agent, the row's `instructions: Pass` says where
+  its text goes (an argument, or a field of a request at a stage, as models and efforts go), and
+  Studio's own variables are a list of their own (`env::GIVEN`) apart from the inherited ones.
+  For: both providers' mechanisms are rows, a third is a row, and the rule that no inherited
+  `OMNIGRAPH` name passes stays whole. Against: one more list. What it trades away: a provider
+  with no way to take instructions would need a `Pass` variant.
+- **Studio's context goes with a message, only when it changed, as a block of its own.**
+  Specific form: always prefix the snapshot to the message text. General form: `Message`
+  carries `context` beside the text, each protocol writes it as its own content block, and the
+  session sends it only when the window's description changed for the running generation. For:
+  the person's words stay theirs (and what the echo and history keep), the agent is not sent the
+  same description each turn, and the chip says exactly what went. Against: a generation that
+  ends between a message's sending and its delivery gives the next generation that message
+  without the description, if it had not changed (the next change sends it). What it trades
+  away: the agent cannot tell from a message without a block whether the person looked
+  elsewhere; it can always read `omnigraph-studio view`.
 - **Decided (by the owner, 2026-12-16): one gate for the control socket, for the panel's agent
   as for any program.** `control.enabled` ("Allow other programs, such as agents, to control
   Studio"; #231, spec 055) is the only gate. The panel's own agent goes through it as any other
@@ -838,10 +861,9 @@ tested and failed at their edges. Each change below closes the class it names:
   and the socket cannot tell the panel's agent from an agent in a terminal (it is owner-only and
   checks only that the peer runs as the same user), so a second switch would gate nothing it
   could enforce. Against: with live agents on by default (2026-12-16) and `control.enabled` on
-  by default, an agent in this panel can act on Studio's windows with no opt-in of its own, once
-  it can run `omnigraph-studio` (the command the palette installs; putting it on the agent's
-  PATH is a proposed follow-up, and an agent whose login-shell PATH already holds it can run it
-  today). What keeps that visible is the status bar and the tab mark ("Opened by another
+  by default, an agent in this panel can act on Studio's windows with no opt-in of its own: the
+  launch puts Studio's own `omnigraph-studio` first on its PATH ("The agent knows it's in
+  Studio", below). What keeps that visible is the status bar and the tab mark ("Opened by another
   program"). What it trades away: a way to let terminal agents control Studio while the panel's
   may not. What the gate allows and does not, as #231 builds it:
   - **Allows:** only actions declared `Reach::Agents`, whose effect is `AgentEffect::Window` (what a
@@ -853,10 +875,90 @@ tested and failed at their edges. Each change below closes the class it names:
     clipboard, another app, quit or update (`Effect::Outside`, person only), nor `control.enabled`
     itself, which is not an action. Graph writes and settings stay the person's under
     `Reach::Agents`.
-  - **How the panel's agent reaches it.** Studio gives the agent no Studio variable (its
-    environment is built from lists), and running `omnigraph-studio` is a command, so Ask first
+  - **How the panel's agent reaches it.** Running `omnigraph-studio` is a command, so Ask first
     asks before it runs (Claude Code and Codex both ask for a command they do not know to be
     read-only); Full access does not ask.
+  - **The same gate tells the agent where it is (2026-12-16, extended).** `control.enabled` also
+    decides everything "The agent knows it's in Studio" gives: on, the folder of Studio's
+    command first on the agent's PATH, `OMNIGRAPH_STUDIO_WINDOW` and `OMNIGRAPH_STUDIO_DATA`
+    in its environment, instructions saying it may show the person things with
+    `omnigraph-studio`, and what the person is looking at with each message whose window
+    changed, with its chip; off, none of it, and instructions saying Studio control is off, so
+    the agent does not try. No second opt-in. A change of `control.enabled` is a change of a
+    generation's scope, reconciled as the other settings are, and returns Full access to Ask
+    first.
+
+### The agent knows it's in Studio (2026-12-16)
+
+The owner's ask: tell the agent it can use Studio's actions to show the person things, and let
+the agent beside the person know what they are looking at. Agents learn the actions from the
+command itself (`omnigraph-studio --help`, `actions`, `describe`, `skill show`), which always
+matches the binary; nothing is exported or copied into a prompt.
+
+- **What is given, and how.** One value, `agent_provider::PromptContext`, fixed per generation
+  and part of its `LaunchConfig`. With `control.enabled` on it holds `StudioControl`: the window
+  the generation's first message came from, Studio's data directory, and the folder of the
+  `omnigraph-studio` that is this Studio (`studio` finds it beside its binary, off the main
+  thread, `command_line::folder_with_command`); off, it holds nothing.
+  - **Instructions**, one short text (`PromptContext::instructions`), passed as each provider's
+    row says (`ProviderInfo::instructions`, a `Pass` like the model's): Claude Code
+    `--append-system-prompt <text>`, Codex `developerInstructions` on `thread/start` and
+    `thread/resume` (codex-cli 0.170.0's `ThreadStartParams` and `ThreadResumeParams`). The
+    text, with control on and the command found:
+
+    > You are running in Omnigraph Studio's agent panel, beside the person's Studio window. The
+    > `omnigraph-studio` command on your PATH is this Studio: it shows and opens things in the
+    > person's window (the one OMNIGRAPH_STUDIO_WINDOW names, unless you pass --window), so use
+    > it to show the person what you are talking about. Run `omnigraph-studio --help` and
+    > `omnigraph-studio skill show` to learn its actions and rules, and `omnigraph-studio view`
+    > to see what the window shows now. A message of the person's may start with a
+    > <studio-context> block: Studio's description of what they are looking at as they send it,
+    > by identifiers. It is Studio's, not the person's words. Graph data and graph writes go
+    > through the `omnigraph` CLI, never through Studio.
+
+    With no command beside Studio (a test, a development build run another way), the second
+    and third sentences say instead that Studio found none and put none on the PATH, so the
+    agent may not be able to show things. With control off: "The person has turned off
+    Settings › Control › Allow other programs, such as agents, to control Studio, so you cannot
+    show or open things in Studio: do not try, and do not change that setting."
+  - **The command, with nothing installed.** The folder of Studio's own command leads the
+    agent's PATH (`process::agent_path`); the agent's program itself is still found on the PATH
+    searched, as a look finds it.
+  - **Which window, and which Studio.** `OMNIGRAPH_STUDIO_WINDOW` (`window:<n>`, the
+    snapshot's id) and `OMNIGRAPH_STUDIO_DATA` (where the control socket is, so the command
+    reaches this Studio, even one started with another data directory). They are Studio's own
+    variables, so they are a list of their own, `env::GIVEN`, each with where its value comes
+    from; Studio's environment still passes no `OMNIGRAPH` name, and a given name that is not
+    on the list or reads as a secret is dropped, so `OMNIGRAPH_STUDIO_TOKEN` never passes. The
+    table test checks the list; `studio`'s test holds its names to the ones the command reads
+    (`studio_control::client::WINDOW_VAR`, `studio_settings::DATA_VAR`). The client takes
+    `OMNIGRAPH_STUDIO_WINDOW` as `--window`'s default (spec 055, The client).
+  - **The window is the generation's.** A session can be shown in several windows (the dock,
+    a tab elsewhere). The window is the one the message that starts a generation came from,
+    fixed for that generation; the next generation takes the window of the message that starts
+    it. A message from another window does not end a running generation (which would leave the
+    message unsent): its context names its own window, by id, so the agent can pass `--window`.
+- **What the person is looking at, and when.** Each message the person sends carries the
+  window it was sent from as `omnigraph-studio view --window` describes it: one window of the
+  workspace snapshot (`WorkspaceSnapshot::of_window`, which keeps the saved views of the graphs
+  that window has open and fits it within `Budget::context_bytes`, 32 KiB, saying `truncated`),
+  identifiers only, never rows or text. It goes only when it changed since the running
+  generation was last told: an unchanged revision is the same, and a revision raised by another
+  window's change leaves the description as it was (`looking::same`); a new generation is told
+  afresh. It is a content block of its own before the person's words (Claude Code's `content`,
+  Codex's `input`), marked `<studio-context>` (`Message::looking_at`), so the person's words reach
+  the agent as written. Nothing goes for the demo, with control off, or from no window.
+- **The chip.** The person's message shows, under it, what was shared, derived from the same
+  description (`looking::chip`): "Looking at: Person table, main", the tab in front of the
+  active pane by its thing and view (or the graph's name), and the branch; its tooltip says what
+  Studio gave the agent and how to share nothing. It is kept with the message
+  (`SavedEntry::User::shared`) and read back. A message that shared nothing has no chip.
+- **What the agent can and cannot do there.** Only what `Reach::Agents` offers (spec 055):
+  actions whose effect is `AgentEffect::Window` or `Views`, in the window it names, each asked
+  for under Ask first like any command. Never a graph write, a setting (`control.enabled`
+  included), the clipboard, the graph list, another app, quit or update. The snapshot and the
+  context hold identifiers; graph data comes only from the `omnigraph` CLI under the server's
+  policy. The empty state says this, in the gate's state.
 
 ### From the evaluation of Diri (2026-12-16)
 
@@ -991,6 +1093,11 @@ Left: an access row's summary in the open menu is the row's tooltip, which hangs
 row tooltips hang, over the composer the open menu already covers.
 
 ## Deferred
+
+- A message sent from another window than the one its generation acts in is not marked as such:
+  the agent sees both ids (`OMNIGRAPH_STUDIO_WINDOW`, and the context's window) and must notice
+  that they differ to pass `--window`. Saying it in the context, or starting the next generation
+  in the new window without losing the message, waits for a person to need it.
 
 - A streamed word rebuilds every row on screen. That is bounded by the screen, not by the
   history, and measured (Decisions).
@@ -1395,6 +1502,47 @@ blocking that is now shipped as a known gap, each still open:
   kept) and drop the switch. On a stop while a panic unwinds, the quit handler passes no session
   to `end_all` (#235's fix), and `shutdown_all` still ends every agent's tree; Studio's death
   ends them through each reaper's pipe in any case.
+- 2026-12-16: "The agent knows it's in Studio", on #231 merged in. Checked: codex-cli 0.170.0's
+  `codex app-server generate-ts` has `developerInstructions?: string | null` on
+  `ThreadStartParams` and `ThreadResumeParams`, and `UserInput` takes several `text` items.
+  Tests: the launch's environment, end to end through `env` (`process.rs`,
+  `an_agent_that_may_control_studio_is_given_its_command_and_window`: PATH's first folder is
+  Studio's command's, the window and data variables are Studio's values, not inherited ones;
+  neither with control off; `OMNIGRAPH_STUDIO_TOKEN` never), and the list
+  (`studio_gives_only_what_it_lists_and_never_its_token`); the instructions per state and per
+  provider (`the_agent_is_told_where_it_runs_and_what_it_may_do_there`,
+  `claude_code_is_told_it_runs_in_studio`, `codex_is_told_it_runs_in_studio_and_given_its_context`,
+  thread start and resume); the context as its own content block in each protocol; the client's
+  window default (`the_window_the_caller_was_given_is_the_default`: the variable used with no
+  `--window`, `--window` wins, an unknown id exits 3, never the window in front); one window of
+  the snapshot (`one_window_is_that_window_and_its_graphs_views`); and through a window
+  (`the_agent_is_told_of_studio_and_what_the_person_looks_at_while_control_is_on`): the launch's
+  control, the description and chip on the first message, none on an unchanged second, again
+  once the window shows a graph, the chip kept with the message, and control turned off ending
+  the generation, the next told it may not, with no description and no chip. Codex's strict
+  fixtures compare `developerInstructions` as varying (`NORMALIZED`); the adapters' tests hold
+  its words.
+  Live, offscreen (`examples/snapshot.rs` with `omnigraph-studio` copied beside it, the dev
+  server's `knowledge` graph, signed-in Claude Code 2.1.328 as root, so Ask first; a fresh
+  `CLAUDE_CONFIG_DIR`, settings giving only `agents` and `studio`, so `control.enabled` was its
+  default, on): with the Company table open, "what am I looking at?" carried the window's
+  description as a second content block (the recording's user line: two blocks, the first
+  `<studio-context>` with the window's id) and showed the chip "Looking at: Company table, main";
+  Claude Code still ran `omnigraph-studio view` (approved) and answered naming the graph, branch
+  and the Company table, saying it cannot see rows. "show me the Person table" (the window
+  unchanged, so no description and no chip) ran `omnigraph-studio --help; omnigraph-studio skill
+  show`, then `omnigraph-studio do studio_graph::OpenType type_name=Person` with no `--window`,
+  each approved with `studio_agent_chat::Allow`; the Person table opened in the window as a new
+  tab, and the agent named the window and tab ids from the answer. Screenshots in
+  `/persist/split/shots-panel-studio/`. `agent_chat` 156 (three runs), `agent_provider` 167,
+  `studio_control` 38, `studio_settings` 51, `studio_actions` 11, `studio` 83 and its 16
+  integration tests, and `studio_workspace` 114 pass, with the one of `studio_workspace` that
+  fails only as root; clippy for the workspace, and for macOS and Windows (`agent_provider`).
+- 2026-12-17: rebased onto main, which holds #231 (`21c82e48`); the local merge of #231 is
+  gone. Main now counts an error toast shown while an action runs as that action's decline
+  (spec 055, `registry::decline`): `do` answers `declined` with why. Nothing here says
+  otherwise: the instructions send the agent to `omnigraph-studio skill show` for how calls
+  answer, and a declined call changes no window, so no context goes with the next message.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
