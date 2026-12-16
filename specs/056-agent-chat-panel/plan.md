@@ -1,0 +1,311 @@
+# 056 Agent chat panel (prototype)
+
+**Status**: prototype, 2026-12-11; revised after three reviews of PR #232 (2026-12-15) and split
+on 2026-12-16. This plan describes the conversation and its demo: the agent panel, sessions and
+their tabs, the store, and a recorded Claude Code conversation played through Claude Code's own
+protocol. Nothing runs on this computer. Running Claude Code or Codex here is the next step
+(Live execution, below), in PR #232.
+
+## Problem
+
+PR #199 removed the agents panel (spec 011, 013): its Omnigraph CLI home, loopback TLS gateway
+and UI tool server were more liability than they were worth. What people still want is a
+conversation with the coding agent they already use, beside their graph, that reads well while
+it works: text that streams evenly, tools whose state is plain at a glance, and the agent's
+requests for approval and its questions where the hand already is. This first part settles how
+that conversation looks, moves and is kept, with a demo that needs nothing installed.
+
+## Principles
+
+Constitution I (Studio reaches Omnigraph only over HTTP: the agent is given nothing of
+Studio's), VI (every state says what it is: running, waiting for you, done, failed), VII (motion
+only for changes the person should follow, none where the system reduces motion).
+
+## What exists today (checked)
+
+- Docks and panels: `studio_workspace::Workspace::add_panel`, `set_panel_focus`,
+  `register_action` (`crates/studio_workspace/src/studio_workspace.rs`).
+- Zed's `markdown` crate renders replies (`markdown::MarkdownElement`, `MarkdownFont::Agent`).
+- GPUI's `ListState` with `FollowMode::Tail` keeps a list at its end while it grows.
+- Claude Code's streaming JSON dialect (`claude -p --input-format stream-json --output-format
+  stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`, Claude Code
+  2.1.328), which the demo's recordings and two captures of a signed-in run are in.
+
+## Design
+
+Two crates:
+
+- `agent_provider` (layer 2, no `gpui`): `AgentEvent` out, messages (`Session::say`) and
+  `Command`s in, a `Provider` trait, `PROVIDERS` as data (label, program, context window). A
+  `Protocol` reads a program's dialect as deltas and writes what Studio says back; `serve` runs
+  one over any pair of lines. `ReplayProvider` plays recordings through it, and the demo
+  (`DemoProvider`) is such a replay of Claude Code (`claude.rs`, its protocol). `PromptContext`
+  is the one seam for what a later version tells the agent (the graphs open); it is empty.
+- `agent_chat` (layer 5): the panel in the right dock (`agent-chat`), its actions forwarded from
+  the workspace so keys and the palette reach them anywhere. `Conversation` folds events into
+  entries; `Pacer` gives streamed text out at about 30 Hz in whole words (90 chars/s floor,
+  220 ms catch-up); `motion` holds the curves, tweens, shimmer, dot spinner and context ring;
+  `DrivenClock` moves the demo with GPUI's clock, so tests and offscreen recordings keep pace.
+
+Every session plays the demo: a message is answered by the recordings, which part where the
+person allows or declines an edit and answers a question, and say, once they run out, that this
+is a demo. The panel shows "Demo" where a running agent would show its folder.
+
+Motion is Studio's (`studio_ui::motion`): rows and cards arrive over `ENTER` (150 ms), folds
+and the send button's width glide over `GLIDE` (220 ms) and retarget mid-flight; the chat's
+own curves (`agent_chat::motion`) are the shimmer over live labels (a band across the letters
+every 1.6 s) and the stream's tick. Agent work shows Studio's working mark (`ds::working_mark`,
+a 3 × 3 dot wave); I/O shows `ds::spinner`. All of it is still where the system reduces motion.
+
+Icons are Zed's (`IconName`): its brand mark for Claude, and drawings of Studio's own under
+`assets/icons/studio/` (lock, lock-open, terminal, bot, chat; see its `NOTICE`) served in place
+of Zed's at the same names. A timeline's branch is painted.
+
+### Turns and items (v4, from bb)
+
+Ported in design from bb (get-bb/bb @ `1df26c3`, MIT): its provider bridge grammar and delta
+assembler (`docs/provider-bridge-protocol.md`), its item presentation
+(`docs/provider-plugin-api.md`) and its record mode.
+
+- **Deltas, then one assembler.** A protocol reads its program's dialect as `Delta`s that
+  carry the program's own keys: a turn opened or ended (`TurnOpen`, `TurnBoundary`, which may
+  claim a turn that never started), an item opened or closed with its full shape, text or
+  output streamed into one. One `Assembler` per session makes every `AgentEvent` from them,
+  with `TurnId`s and `ItemId`s it mints, and keeps the rules: a turn moves accepted →
+  dispatched → started → ended (done, failed or interrupted), each once; a message sent while a
+  turn runs waits its turn; text opens its item, output never does; an item finishes once, and
+  a turn's open items finish before it ends. A delta that breaks a rule is dropped with a
+  warning naming it (`Violation`, bb's rule names). A watchdog says once when the oldest
+  waiting message has not started after `STALL_AFTER` (30 s); the turn stays live, so the
+  person can stop it. `Conversation` finds each item by its id and each trace by its turn.
+- **Items draw themselves.** An item carries a `Presentation`: its verb running and done
+  (`Label`), an icon by its name in Studio's design system (`glyph`, resolved by
+  `ds::icon::named`, a dash when unknown), its headline, what it acts on in a line (at most
+  `DETAIL_CHARS`), and `suppress` for bookkeeping. The protocols fill it in, so each tool name
+  lives in its own agent's protocol and nowhere else (`ToolKind::from_name` is gone; `ToolKind`
+  stays as the vocabulary a phase is summed up by). The close's presentation wins, the open's
+  survives one that carries none; saved sessions keep it.
+- **Record and replay.** A recording is every line that crossed a program's standard input and
+  output, in order, as NDJSON (`record.rs`). `ReplayProvider` plays recordings back through the
+  protocol: the program's lines at their
+  pace (capped), waiting where Studio wrote; recordings that part where the person chose
+  differently play as one, the person's choice picking; an interrupt no recording made is
+  answered in the program's dialect; `afterwards` answers what is said once they run out. The
+  demo is the replay of `agent_provider/fixtures/demo/`, recordings authored in Claude Code's
+  stream-json dialect by `examples/demo_recording.rs`.
+
+### On Studio's design system
+
+What is not particular to a chat is a design-system primitive, shown in the design gallery's
+"Agent work" section:
+
+- `studio_theme::agent`: the ink ramp (`Ink`: eight strengths of the theme's text, from
+  strong to a wash), the tiles (`Tile`, `TileFace`) light and dark, the rail, and the working mark's palette.
+- `studio_ui::ds::timeline`: a tile with a mark that trades places with a chevron
+  (`tile_morph`), the rail and its painted branch (`step`, `rail_from_heading`).
+- `ds::working_mark`, `ds::gauge_ring` (`size::GAUGE`), `ds::floating_card` over
+  `ds::bottom_fade` (`size::BOTTOM_FADE`), `ds::request_card` (an approval), and
+  `ds::icon::chevron` (a chevron turned by a fold's progress).
+
+Radii come from `ds::radii(cx)`, so `studio.corner_radius` (0 included) reaches the panel;
+type from `ds::text`'s roles; colour from the ink ramp, `surface::*` and `Color`. The panel's
+title line is the dock's: `Workspace::set_panel_title` names the session shown, and
+`set_panel_actions` carries Open in tab and New session. Chat-only pieces stay in `agent_chat`: the message
+bubble, the markdown tuning, the send button's morph, the shimmer and the pacer.
+
+### The conversation's look (ported)
+
+The conversation was first ported from MonoCode (hardbeat920/monocode @ `09d0443`, MIT,
+"Copyright (c) 2026 Nick"), from its source rather than from screenshots; the table records
+where each part came from. Each copied or ported item names its source in a comment, and the
+notices are in `crates/agent_chat/NOTICE` (MonoCode) and `crates/agent_provider/NOTICE` (bb),
+which `script/generate-licenses` copies into the shipped third-party notices. Its sizes, inks and
+timings have since been moved onto Studio's tokens (above), so the panel follows the theme, the
+corner radius and the reduced-motion setting as every other view does.
+
+| Part | Ported from (reference source) | Approximated with stock GPUI |
+|---|---|---|
+| Working header, shimmer | `transcript.rs` `work_title` and the work line; `activity.rs` `shimmer` (1.6 s sweep from −0.25 to 1.25 of the line, triangle half-width 2/7, sampled a quarter em into each glyph, ink 0.4 → 1.0); `pulse.rs` (every other 33 ms tick) | The reference paints each glyph through a fork-only line accessor; here the line is shaped once for glyph positions and drawn again with a colour run per letter, which in stock GPUI colours glyphs without reshaping them |
+| Worked-for trace | the work line's fold; `phase_tile.rs` (300 ms push of mark and chevron, chevron turn 200 ms on `(.4,0,.2,1)`); `tab_tile.rs` `surface` (lift, gradient, sheen, rim) and `ACTIVITY_TILE` 22 × 18 r5; `activity.rs` `tile_rail`, `TILE_RAIL_X`, `TILE_RAIL_INDENT`, `tool-branch.svg`; `transcript/phases.rs` grouping; `activity.rs` `summary` and the dominant glyph; `reveal.rs` `Disclosure`, `Motion::phase` (320/220 ms) and step arrival (480 ms) | The work fold is open while the turn runs and folds when it ends (the reference's `fold_work` preference, on); a tool row expands to its output lines in the steps' style, where the reference expands only a chained command's steps or an error |
+| Person's message | `transcript.rs` prompt bubble: 14/20, `px 12 py 8`, max 576, inset 56, pill under 37 px else r12, `content(0.1)`; entrance 16 px / 360 ms | No "Show more" clamp |
+| Reply | `markdown.rs` tones (prose 0.78), 14/24 body, headings 22/18/16 semibold, inline chips `content(0.08)` | Zed's markdown renders it; its chips, list markers and paragraph gaps are Zed's own; bold takes the heading weight but not the reference's full ink |
+| Composer | `conversation.rs` composer (r12, `content(0.1/0.2)` edge, light two-layer drop, `px 12 pt 10 pb 14`, toolbar pills 26 px), `theme.rs` composer fill and shadow, `send_morph.rs` (26 px, r7, 320 ms width, 240 ms roll, ring, gradient, bevel), the workspace bar and `context_meter.rs` ring, the jump button (30 px) | No backdrop blur (fork-only); the 40 px bottom fade is a gradient overlay to the page colour, where the reference masks alpha with a fork-only Metal shader; the input is Zed's editor |
+| Approval ledge, question card | `conversation/approvals.rs`, `composer_shelf.rs` (r10 ledge, `content(0.03)`, buttons 26 px), `pane_motion.rs` `PaneSlide` spring (ω 34, v₀ 12, 40 px/unit); `questions.rs` (r12 card, options, badges, footer, 200 ms crossfade over the composer) | The diff in an approval keeps red and green lines, whole, folded after 12 with the count said; a request's questions are asked one at a time, each with its place ("2 of 3") |
+| Sessions | `shell/sidebar_list.rs` `age_label`, `section_label`, the session row (32 px, `px 9`, mark 16, 14 medium, age 11/16 at 0.4), the New row; its core crate's `time::relative` | A panel of the left dock (`agent-sessions`) on `ds::SidebarRow`; no filter, folders or pins |
+
+### Sessions
+
+One store for all of Studio, `agent-sessions.json` in Studio's data directory, written whole on
+Studio's write thread (`studio_settings::write_atomic_in_turn`). Its key is the session's own id;
+no graph, branch, tab or window takes part in it. Each window has a Sessions panel in its left dock
+(`agent-sessions`), which shows with no graph open (`Workspace::set_panel_works_without_graph`, as
+the agent panel does)
+and whose button carries a dot while the agent works or waits on the person; it and the
+agent panel belong to the window, not to a graph or a tab, and show the store; switching sessions keeps the one left and restores the
+other's conversation. A session nothing was said in is not kept. The demo adds
+four sessions (dated minutes, a day, three days and twelve days ago) the first time it plays.
+Groups are the days on this computer's calendar: Today, Yesterday, Last 7 days, Older; ages read
+`now`, `15m`, `2h 59m`, `1d`, then the date.
+
+### Sessions as tabs (v5)
+
+A session can also open as a tab of the center, beside the graph's tabs, as well as show in the
+agent panel's dock. One session, any number of views:
+
+- `live::LiveSession`, one entity per running session, holds what the conversation is: its agent's
+  program and events, the conversation, the replies' markdown, and the composer's draft (a `MultiBuffer` every view's composer edits). `AgentChatPanel` is a view
+  of one: the dock's moves between sessions; a tab's (`tab::SessionTab`, an `Item`) shows one for
+  good. A view keeps only how it draws it: its list's scroll and measures, its tiles' and cards'
+  motion, its own `Editor` over the shared draft (Zed's split editors over one buffer). A view
+  follows `LiveEvent::Changed { changed, rows }`; `LiveEvent::Named` alone updates a tab's title
+  and icon.
+- A registry (`live::LiveSessions`) finds a running session by id: weakly while views hold it,
+  strongly while its agent works with no view. Closing a tab or the dock moving to another
+  session no longer ends a running turn; the entity goes, ending the program, once nothing shows
+  it and it is idle, and the session is kept either way.
+- The tab is named for its session as it is renamed, marked with its agent's brand, keyed
+  `agent-session:<id>`, and reads nothing of the graph. Opening a session that has a tab brings
+  that tab to the front (`Workspace::open_item`, as Zed's `AgentDiffPane::deploy_in_workspace`
+  finds its pane first). It opens from a session row with the command key, from the row's menu
+  (Open in Tab), from the dock's title line (`IconName::ArrowUpRight`), and with
+  `studio_agent_chat::OpenSessionInTab`.
+- Each view's keys and buttons act on its own session: the view handles Send, Stop, the
+  approvals and the question itself, and its buttons call it rather than dispatching through the
+  keyboard's focus.
+- Zed v1.32.0 shows a live thread only in its panel and gives it the center's room by zooming the
+  panel; no thread opens as an item there (its only thread item is a test's). Studio's tab is the
+  item Zed has not made, built on Zed's patterns.
+- Panels move as Zed's do, by a menu of docks: a panel at home in the right dock (the inspector,
+  the agent) is now offered Dock Right, and the right and bottom docks' titles carry the menu, the
+  right dock having no buttons. Placement is `panels.<id>.dock`. Studio's agent may go to the
+  bottom dock; Zed's may not.
+
+### What the reviews settled (PR #232)
+
+Three reviews of PR #232 found defects in what this part ships as well as in live execution.
+Each fix here closes a class:
+
+- **The assembler owns execution state**, as a typed state machine (Decisions): a turn moves
+  accepted, dispatched, started, ended, each once; one waits while another runs; Stop and its
+  deadline go through it. Work the session accepted holds the session, its program and its events
+  until its end is drawn (`LiveSession::busy`), which retention, switching and quit read.
+- **Every interaction has a typed identity** (`InteractionId`: the run, the turn, the request, a
+  question's place, and the instance the assembler stamps). Buttons capture it; every control of a
+  card has a GPUI id that includes the instance, so a press begun on one card never completes on
+  the card that replaces it; keys act only on the focused view's card; a request with no id or the
+  id of one still waiting is refused before it is shown.
+- **Approvals decode into typed operations** (`Operation`): a command with its folder and
+  environment, file changes each with its kind, move destination, diff and reach, a notebook's
+  cell, mode and type, a network host, a tool's whole input. A request Studio cannot show whole is
+  refused, never asked blind; the card's body scrolls within one bound.
+- **One budget table** (`BUDGET`) bounds admission (a message over it stays in the composer),
+  what waits for the panel by count and by bytes (each event weighed on all it carries), what a
+  running session holds, each saved entry, label and draft, and the history file by its bytes as
+  written.
+- **The store owns every change** of a session by revision, newest kept; clearing a draft and
+  deleting a session are revisions, and a deleted session never returns. The file is read
+  bounded and measured off the main thread, written whole on Studio's write thread, never larger
+  than the reader takes (open sessions over the budget: nothing written, the last file kept, the
+  person told), and private to the person on every platform (owner-only mode on Unix, an
+  access list naming only them on Windows).
+- **Replies are their messages by identity**, per turn, and drawn from their parts in order, so a
+  correction mends exactly its own message and a queued message never splits a running reply.
+- **A strict replay holds Studio to every line**: no wildcard; each program line waits until
+  Studio has finished with the one before; the verdict is given only once the recording has played
+  to its end and Studio's side has closed. A line Studio writes before the program's lines that
+  ask nothing (`CLOSING`) is judged in its place; any other early line is a fault.
+- **Drawing**: no render path touches the filesystem; the transcript and the part under it are
+  cached views; a change makes only the changed replies' markdown; a folded trace builds nothing
+  it hides; a tick visits only what streams or moves; tests count work built (`docs/drawing.md`).
+- **Keys**: the panel's keys are bound in the composer's context too, and its blocks come last,
+  so Zed's editor keymap never wins while the person types.
+- **Quit** keeps every session once, and a turn quit cut off says so when it is shown again.
+
+## Decisions
+
+- **A provider trait over events, not a panel per agent.** The panel never learns which program
+  it talks to; the demo and, next, each agent are rows of the same vocabulary.
+- **The demo is a provider**, so the panel's code path is the one a real agent takes; since v4
+  it is a replay, so the protocol's is too. That is why Claude Code's protocol is part of this
+  step though nothing starts Claude Code: the demo's recordings are read by it, and two captures
+  of a signed-in run are played strictly against it.
+- **Order is the assembler's, drawing is the item's.** No view guesses which text or tool a
+  piece belongs to, or keeps a table of an agent's tool names (bb's "the bridge knows the
+  dialect, the runtime knows the timeline").
+- **No graph context yet.** `PromptContext` exists so adding it changes no signature.
+- **The assembler owns execution state, as a typed state machine.** Specific form: fix each
+  adapter where the review found it. General form: the program is `Starting`, `Accepting` or
+  `Ended`; the session holds a queue of waiting messages and at most one current turn; only the
+  assembler decides to give the program a message or ask it to stop (`Action`). For the general
+  form: one place answers "may the program be given this now", for every protocol, and the
+  protocols shrink to their dialect. Against it: a larger assembler. What it trades away:
+  steering (a message sent mid-turn reaching the running turn), deferred.
+- **No lasting grant.** "Allow for this session" is removed rather than narrowed: allow once, or
+  deny.
+- **An approval that cannot be shown is refused**, never asked blind.
+- **Which program lines ask nothing is a table** (`CLOSING`: Claude Code's `content_block_stop`,
+  `message_delta`, `message_stop`): a recording is one order of two sides writing at once, and a
+  program takes an answer any time after it asks.
+- **A streamed word's rows are measured, not cached.** Each row draws inside the transcript's
+  cached part, which a word redraws, and a cached view inside a redrawn part is redrawn too. The
+  cost is bounded by the screen (40 rows per word at 303 and at 603 entries) and measured in
+  `docs/drawing.md`.
+- **Live execution is a step of its own.** This part ships no way to run a program: no
+  supervisor, no environment, no launcher, no setting. Three reviews found that the conversation
+  had converged while running agents kept finding new classes of defect, so the two are
+  reviewed and merged apart.
+
+## Live execution (next step)
+
+PR #232 adds, on top of this: Claude Code and Codex run on this computer, behind an experimental
+setting (off by default) and in a working folder the person sets; one supervisor per process
+tree with platform containment (a Linux subreaper, a macOS process group, a Windows job); an
+environment built from lists; the Codex app-server protocol; launch generations that withdraw
+authority when settings change; resume of the provider's own conversation where it ran;
+private recordings of a running program; and the native test suites. What it still has open is
+listed there. This part's history file is read by it as a set of demo sessions.
+
+## Deferred
+
+- A streamed word rebuilds every row on screen. That is bounded by the screen, not by the
+  history, and measured (Decisions).
+- Each change to a running session still builds a snapshot of its conversation and compares it on
+  the main thread: work proportional to the session, at most its 1 MB budget. Removing it needs a
+  change counter in `conversation.rs`.
+- Per-word fade of streamed text; the reference's tail-following spring.
+- Steering: a message sent while a turn runs waits for the next turn.
+- A session's tab is not remembered after a restart (no `Item::serialize`). Its tabs park with
+  the graph shown when they opened, as every tab does; a tab opened with no graph open goes when
+  a graph is shown.
+
+## Validation log
+
+- 2026-12-11: the demo recorded offscreen at 30 fps (`examples/snapshot.rs` `record:`), with
+  the demo's clock driven by GPUI's.
+- 2026-12-11: the conversation ported from the reference's source; light and dark stills and a
+  30 fps film recorded offscreen. `agent_chat`'s window tests make sessions, switch them, and
+  show the panel's session and conversation unchanged while the window shows another graph.
+- 2026-12-11: v3 moved onto the design system (above). Window tests: the Sessions panel shows
+  in the left dock with no graph open, choosing a session shows it in the agent panel and names
+  the dock's title line; `studio_workspace` tests a panel that works without a graph.
+- 2026-12-14: v4, from bb: turn and item ids kept by one assembler, items drawn from their
+  presentation, NDJSON record and replay; the demo is a replay. Recordings replayed through the
+  assembler and `Conversation` (`agent_chat` `replays.rs`): the demo streaming, its tools, its
+  approval and question, declined, and stopped mid-turn. Each keeps the grammar
+  (`Session::violations` empty).
+- 2026-12-14: v5, sessions as tabs. `agent_chat` window tests: a session opens in one tab that
+  shows the dock's session (one entity, two views), opened again its tab comes to the front; the
+  dock and the tab grow by the same entry and edit one draft; closing the tab keeps the session,
+  an idle session no view shows goes, one shown in a tab outlives the dock moving on; a
+  command-click on a row and the dock's button open a tab once. Recorded offscreen with the demo's
+  replay: the tab and the dock stream the same words, a second tab from the row's menu, the first
+  brought back by a command-click and by the button with no tab added.
+- 2026-12-15: three reviews of PR #232, in its validation log. The regression tests for what
+  this part ships (interaction identity, typed operations, budgets, the store's revisions and
+  private file, replies by identity, strict replay, drawing counts, keys, quit) run here.
+- 2026-12-16: split from PR #232. Live execution was taken out of the code, not turned off:
+  the supervisor, the environment, the PATH search, the Codex protocol, the recorder, the
+  launcher and the setting are gone, with their tests (15 in `agent_chat`, the process and
+  recorder tests in `agent_provider`). The demo's closing line no longer points at an agent
+  picker. `agent_chat` 99 and `agent_provider` 68 tests pass, three runs each, and Studio's whole
+  check list passes.
