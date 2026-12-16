@@ -12,6 +12,7 @@
 mod activity;
 mod clock;
 mod conversation;
+mod found;
 mod history;
 mod inspect;
 mod journal;

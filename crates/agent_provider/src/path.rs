@@ -42,13 +42,12 @@ const LOOK: Duration = Duration::from_millis(20);
 /// `None` once `stopped` says the agent was stopped: the search ends at once, and one cut short
 /// is not kept, so the next agent searches again.
 pub(crate) fn agent_path(stopped: &dyn Fn() -> bool) -> Option<OsString> {
-    static PATH: Mutex<Option<OsString>> = Mutex::new(None);
     // One search at a time; one waiting for another still sees its own Stop.
     let mut found = loop {
         if stopped() {
             return None;
         }
-        match PATH.try_lock() {
+        match AGENT_PATH.try_lock() {
             Ok(found) => break found,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(LOOK),
@@ -83,6 +82,42 @@ pub(crate) fn agent_path(stopped: &dyn Fn() -> bool) -> Option<OsString> {
     Some(path)
 }
 
+/// The PATH found, once: what every launch and every look for the agents uses, so the agent
+/// menu's "found" is the program a launch starts.
+static AGENT_PATH: Mutex<Option<OsString>> = Mutex::new(None);
+
+/// Forgets the PATH found, so the next search reads the login shell again: when the person asks
+/// Studio to look for the agents again, after installing one.
+pub(crate) fn forget_agent_path() {
+    let mut found = match AGENT_PATH.lock() {
+        Ok(found) => found,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *found = None;
+}
+
+/// `program` on `path` as a launch would find it: on Unix the first absolute folder holding it
+/// as an executable; on Windows the first holding it with one of `PATHEXT`'s endings, as the
+/// system's own search does.
+pub(crate) fn locate(program: &str, path: &OsStr) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    #[cfg(not(windows))]
+    {
+        find(program, &dirs, is_executable)
+    }
+    #[cfg(windows)]
+    {
+        let endings = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        dirs.iter().filter(|dir| dir.is_absolute()).find_map(|dir| {
+            endings
+                .split(';')
+                .filter(|ending| !ending.is_empty())
+                .map(|ending| dir.join(format!("{program}{}", ending.to_ascii_lowercase())))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+}
+
 /// Why a program was not resolved.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unresolved {
@@ -102,16 +137,14 @@ pub(crate) fn resolve(
 ) -> Result<String, Unresolved> {
     let path = agent_path(stopped).ok_or(Unresolved::Stopped)?;
     env.insert(OsString::from("PATH"), path.clone());
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
     #[cfg(windows)]
     {
         // Windows finds the program on the PATH itself when the process starts.
-        let _ = dirs;
         Ok(program.to_owned())
     }
     #[cfg(not(windows))]
     {
-        find(program, &dirs, is_executable)
+        locate(program, &path)
             .map(|found| found.to_string_lossy().into_owned())
             .ok_or_else(|| Unresolved::Missing(program.to_owned()))
     }

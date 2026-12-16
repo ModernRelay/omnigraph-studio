@@ -23,7 +23,7 @@
     clippy::too_many_arguments
 )]
 
-use crate::ds::{elevation, radii, size, space, surface};
+use crate::ds::{Tipped as _, elevation, radii, size, space, surface};
 use gpui::{
     Action, Anchor, AnchoredPositionMode, AnyElement, App, Bounds, DismissEvent, Entity,
     EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
@@ -94,6 +94,8 @@ pub struct ContextMenuEntry {
     handler: Rc<dyn Fn(Option<&FocusHandle>, &mut Window, &mut App)>,
     action: Option<Box<dyn Action>>,
     disabled: bool,
+    /// What the row says more of under the pointer (Studio's): a tooltip on the row.
+    aside: Option<SharedString>,
 }
 
 impl ContextMenuEntry {
@@ -107,7 +109,14 @@ impl ContextMenuEntry {
             handler: Rc::new(|_, _, _| {}),
             action: None,
             disabled: false,
+            aside: None,
         }
+    }
+
+    /// What the row says more of under the pointer: a tooltip on the row (Studio's).
+    pub fn aside(mut self, aside: impl Into<SharedString>) -> Self {
+        self.aside = Some(aside.into());
+        self
     }
 
     pub fn toggleable(mut self, toggle_position: IconPosition, toggled: bool) -> Self {
@@ -283,6 +292,7 @@ impl ContextMenu {
             icon_color: None,
             action,
             disabled: false,
+            aside: None,
         }));
         self
     }
@@ -304,6 +314,7 @@ impl ContextMenu {
             icon_color: None,
             action,
             disabled: false,
+            aside: None,
         }));
         self
     }
@@ -323,6 +334,7 @@ impl ContextMenu {
             icon_position: IconPosition::End,
             icon_color: None,
             disabled: false,
+            aside: None,
         }));
         self
     }
@@ -1040,6 +1052,7 @@ impl ContextMenu {
             icon_color,
             action,
             disabled,
+            aside,
         } = entry;
         // Report the item's keyboard shortcut to assistive technology, resolving
         // the action's binding the same way the visible accelerator (rendered
@@ -1101,6 +1114,9 @@ impl ContextMenu {
 
         div()
             .id(("context-menu-child", ix))
+            .when_some(aside.clone(), |row, aside| {
+                row.tip(crate::ds::tooltip(aside))
+            })
             .child(
                 MenuRow::new(ix)
                     .disabled(*disabled)

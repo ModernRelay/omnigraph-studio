@@ -17,9 +17,18 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext
 }
 
 /// Studio's settings for a test, local agents off until it turns them on
-/// (`studio_settings::init_test`).
+/// (`studio_settings::init_test`), and no look for the real agents: each is a stand-in, found.
 fn hermetic(cx: &mut gpui::App) {
     studio_settings::init_test(cx);
+    cx.set_global(crate::found::Detector(found_everywhere));
+}
+
+/// Every agent found, as a test's stand-in programs are.
+fn found_everywhere(_: agent_provider::ProviderId, _: bool) -> agent_provider::Found {
+    agent_provider::Found::Ready {
+        path: std::path::PathBuf::from("/stand-in"),
+        version: None,
+    }
 }
 
 fn panel(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<AgentChatPanel> {
@@ -3397,6 +3406,51 @@ fn a_picked_folder_is_the_sessions_across_a_restart(cx: &mut TestAppContext) {
         .update(|_, cx| again.read(cx).next_launch(cx))
         .expect("an agent may start there");
     assert_eq!(launch.folder, picked.canonicalize().unwrap());
+}
+
+/// Nothing found: every agent, as the look finds it on a computer with none installed.
+fn found_nowhere(_: agent_provider::ProviderId, _: bool) -> agent_provider::Found {
+    agent_provider::Found::Missing
+}
+
+/// An agent the look did not find is not picked: the conversation says why, and where to get
+/// it, and the session keeps its agent. With none found, the panel says so (`found::none_usable`).
+#[gpui::test]
+fn an_agent_not_found_is_not_picked_and_says_why(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| cx.set_global(crate::found::Detector(found_nowhere)));
+    cx.update(|_, cx| studio_settings::keep_changes_in_memory(cx));
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = true));
+    let panel = panel(&workspace, cx);
+    cx.update(|_, cx| crate::found::look(true, cx));
+    until(cx, |cx| cx.update(|_, cx| crate::found::none_usable(cx)));
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_provider(agent_provider::ProviderId::Codex, window, cx)
+    });
+    cx.run_until_parked();
+    let (provider, said) = cx.update(|_, cx| {
+        let live = panel.read(cx).session().read(cx);
+        let said = live
+            .conversation
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.kind {
+                crate::conversation::EntryKind::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+        (live.provider, said)
+    });
+    assert_eq!(
+        provider,
+        agent_provider::ProviderId::ClaudeCode,
+        "kept its agent"
+    );
+    let said = said.expect("the conversation says why");
+    let codex = agent_provider::ProviderId::Codex.info();
+    assert!(
+        said.contains(codex.label) && said.contains(codex.detect.install),
+        "{said}"
+    );
 }
 
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open

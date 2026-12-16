@@ -1,0 +1,323 @@
+//! Which agents are on this computer, as the agent menu shows them before one is picked: found
+//! (with its version and path), too old, not signed in, or not installed. What to look for is
+//! each provider's row ([`crate::ProviderInfo::detect`]); nothing here names a provider.
+//!
+//! One look finds the program the way a launch does: on the PATH a launch runs with
+//! ([`crate::path::agent_path`], the login shell's, read once and shared), with the environment
+//! a launch builds for that provider ([`crate::env::built`]), so "found" is the program a launch
+//! starts and "signed in" is what that program sees. The look runs the program twice at most,
+//! briefly and read-only: its version command, and its sign-in check where it has a cheap one.
+//! Each runs under a supervisor of its own, contained as an agent is, and is ended after
+//! [`PROBE_WITHIN`]. A look runs off the main thread, and only while local agents are on.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::{ProviderId, ProviderInfo, path, supervise};
+
+/// How long a version command or a sign-in check may take before it is ended and the look goes
+/// on without it.
+pub(crate) const PROBE_WITHIN: Duration = Duration::from_secs(10);
+
+/// The most of a probe's output that is read: a version is in its first line.
+const PROBE_OUTPUT: u64 = 64 * 1024;
+
+/// What to look for to know whether a provider's program is here and usable: data in its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Detect {
+    /// The arguments that make the program print its version, which the first `x.y.z` in its
+    /// output is read from.
+    pub version: &'static [&'static str],
+    /// The oldest release Studio's protocol for it was checked against: an older one is not
+    /// started.
+    pub minimum: Version,
+    /// The arguments of a cheap check that ends well when the program is signed in and not when
+    /// it is not, where the program has one.
+    pub signed_in: Option<&'static [&'static str]>,
+    /// What the person runs in a terminal to sign in.
+    pub sign_in: &'static str,
+    /// Where to get the program.
+    pub install: &'static str,
+}
+
+/// A release, as `major.minor.patch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version(pub u64, pub u64, pub u64);
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+impl Version {
+    /// The first `x.y.z` in `text`.
+    pub fn first_in(text: &str) -> Option<Self> {
+        text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .find_map(|word| {
+                let mut parts = word.split('.').filter(|part| !part.is_empty());
+                let major = parts.next()?.parse().ok()?;
+                let minor = parts.next()?.parse().ok()?;
+                let patch = parts.next()?.parse().ok()?;
+                Some(Self(major, minor, patch))
+            })
+    }
+}
+
+/// What a look found of one provider's program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// It is here and usable: where, and its version when it printed one.
+    Ready {
+        path: PathBuf,
+        version: Option<Version>,
+    },
+    /// It is here, older than the oldest release Studio checked.
+    TooOld { path: PathBuf, version: Version },
+    /// It is here and says it is not signed in.
+    SignedOut {
+        path: PathBuf,
+        version: Option<Version>,
+    },
+    /// It is on no folder of the PATH a launch runs with.
+    Missing,
+}
+
+impl Found {
+    /// Whether a launch of it can go ahead.
+    pub fn usable(&self) -> bool {
+        matches!(self, Found::Ready { .. })
+    }
+
+    /// Why `provider`'s program cannot be started, in the panel's words, or `None` when it can.
+    pub fn why_not(&self, provider: &ProviderInfo) -> Option<String> {
+        let detect = &provider.detect;
+        match self {
+            Found::Ready { .. } => None,
+            Found::TooOld { version, .. } => Some(format!(
+                "{} {version} is older than {}, the oldest release Studio works with. Update it, \
+                 then look again from the agent menu.",
+                provider.label, detect.minimum
+            )),
+            Found::SignedOut { .. } => Some(format!(
+                "{} is not signed in. Run `{}` in a terminal, then look again from the agent menu.",
+                provider.label, detect.sign_in
+            )),
+            Found::Missing => Some(format!(
+                "Studio did not find {} on this computer. Install it from {}, then look again from \
+                 the agent menu.",
+                provider.label, detect.install
+            )),
+        }
+    }
+}
+
+/// Looks for `id`'s program now, blocking: run it off the main thread. `fresh` reads the login
+/// shell's PATH again first, which every later launch then uses too.
+pub fn detect(id: ProviderId, fresh: bool) -> Found {
+    if fresh {
+        path::forget_agent_path();
+    }
+    let Some(search) = path::agent_path(&|| false) else {
+        return Found::Missing;
+    };
+    let provider = id.info();
+    let mut env = crate::env::built(provider.env, std::env::vars_os());
+    env.insert(OsString::from("PATH"), search.clone());
+    detect_on(provider, &search, &env)
+}
+
+/// What `provider`'s program is on `search`, run with `env`.
+pub(crate) fn detect_on(
+    provider: &ProviderInfo,
+    search: &OsStr,
+    env: &BTreeMap<OsString, OsString>,
+) -> Found {
+    let Some(found) = path::locate(provider.program, search) else {
+        return Found::Missing;
+    };
+    let detect = &provider.detect;
+    let version =
+        probe(&found, detect.version, env).and_then(|(_, output)| Version::first_in(&output));
+    if let Some(version) = version
+        && version < detect.minimum
+    {
+        return Found::TooOld {
+            path: found,
+            version,
+        };
+    }
+    // A check that could not run says nothing: the launch will say what is wrong, if anything.
+    let signed_out = detect
+        .signed_in
+        .and_then(|args| probe(&found, args, env))
+        .is_some_and(|(success, _)| !success);
+    if signed_out {
+        Found::SignedOut {
+            path: found,
+            version,
+        }
+    } else {
+        Found::Ready {
+            path: found,
+            version,
+        }
+    }
+}
+
+/// Runs `program` with `args` and `env` under a supervisor, its input closed, for at most
+/// [`PROBE_WITHIN`]: whether it ended well, and the start of its output. `None` when it could not
+/// run or did not end in time, when it is ended.
+fn probe(
+    program: &Path,
+    args: &[&str],
+    env: &BTreeMap<OsString, OsString>,
+) -> Option<(bool, String)> {
+    let deadline = Instant::now() + PROBE_WITHIN;
+    let (program, args, env) = (
+        program.to_owned(),
+        args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+        env.clone(),
+    );
+    // No line is ever written: the program's input closes as it starts.
+    let (_, lines) = mpsc::channel::<String>();
+    let supervised = supervise::supervise(
+        move |_| {
+            let mut command = std::process::Command::new(&program);
+            command
+                .args(&args)
+                .current_dir(std::env::temp_dir())
+                .env_clear()
+                .envs(env);
+            Ok(command)
+        },
+        lines,
+    )
+    .ok()?;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let Ok(started) = supervised.started.recv_timeout(left()) else {
+        supervised.tree.stop.now(Duration::ZERO);
+        return None;
+    };
+    let (output_tx, output) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("agent-probe-output".into())
+        .spawn(move || {
+            let mut text = String::new();
+            started
+                .stdout
+                .take(PROBE_OUTPUT)
+                .read_to_string(&mut text)
+                .ok();
+            output_tx.send(text).ok();
+        })
+        .ok()?;
+    match supervised.exit.recv_timeout(left()) {
+        Ok(supervise::Exit::Ended { success }) => {
+            let text = output.recv_timeout(left()).unwrap_or_default();
+            Some((success, text))
+        }
+        Ok(supervise::Exit::NotStarted(_)) => None,
+        Err(_) => {
+            supervised.tree.stop.now(Duration::ZERO);
+            None
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::PROVIDERS;
+
+    /// A folder holding a stand-in for `program` that prints `version` and ends its sign-in
+    /// check with `signed_in`.
+    fn fixture(program: &str, version: &str, signed_in: bool) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(program);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"{version} ({program})\" ;;\n  *) exit {} ;;\nesac\n",
+                if signed_in { 0 } else { 1 }
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    fn look(provider: &ProviderInfo, dir: &Path) -> Found {
+        let search = std::env::join_paths([dir, Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+        let env = BTreeMap::from([(OsString::from("PATH"), search.clone())]);
+        detect_on(provider, &search, &env)
+    }
+
+    /// Each provider's program, as its row says to find it: found and usable, too old, not
+    /// signed in, and not installed, each from a PATH of stand-ins.
+    #[test]
+    fn each_agent_is_found_too_old_signed_out_or_missing() {
+        for provider in PROVIDERS {
+            let minimum = provider.detect.minimum;
+            let newer = Version(minimum.0, minimum.1, minimum.2 + 1).to_string();
+
+            let ready = fixture(provider.program, &newer, true);
+            let Found::Ready { path, version } = look(provider, ready.path()) else {
+                panic!("{} is found", provider.label)
+            };
+            assert_eq!(path, ready.path().join(provider.program));
+            assert_eq!(version.map(|v| v.to_string()), Some(newer.clone()));
+
+            let old = fixture(provider.program, "0.0.1", true);
+            assert!(matches!(
+                look(provider, old.path()),
+                Found::TooOld {
+                    version: Version(0, 0, 1),
+                    ..
+                }
+            ));
+
+            if provider.detect.signed_in.is_some() {
+                let out = fixture(provider.program, &newer, false);
+                let found = look(provider, out.path());
+                assert!(matches!(found, Found::SignedOut { .. }), "{found:?}");
+                assert!(
+                    found
+                        .why_not(provider)
+                        .unwrap()
+                        .contains(provider.detect.sign_in)
+                );
+            }
+
+            let empty = tempfile::tempdir().unwrap();
+            let search = std::env::join_paths([empty.path()]).unwrap();
+            let missing = detect_on(provider, &search, &BTreeMap::new());
+            assert_eq!(missing, Found::Missing);
+            assert!(
+                missing
+                    .why_not(provider)
+                    .unwrap()
+                    .contains(provider.detect.install)
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_is_the_first_three_numbers_in_its_output() {
+        assert_eq!(
+            Version::first_in("2.1.328 (Claude Code)"),
+            Some(Version(2, 1, 328))
+        );
+        assert_eq!(
+            Version::first_in("codex-cli 0.170.0"),
+            Some(Version(0, 170, 0))
+        );
+        assert_eq!(Version::first_in("no version here 1.2"), None);
+        assert!(Version(0, 170, 0) < Version(2, 1, 328));
+    }
+}

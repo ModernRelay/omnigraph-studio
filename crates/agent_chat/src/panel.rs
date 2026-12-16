@@ -328,6 +328,9 @@ impl AgentChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Which agents are here, looked for once a view would show them (off the main thread,
+        // and only while local agents are on).
+        crate::found::look(false, cx);
         let list = ListState::new(0, ListAlignment::Top, px(512.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         let panel = cx.entity().downgrade();
@@ -690,6 +693,12 @@ impl AgentChatPanel {
     ) {
         let live = self.live.read(cx);
         if live.provider == provider {
+            return;
+        }
+        // An agent that is not usable here is not chosen, in this session or a new one: the
+        // conversation says why.
+        if let Some(why) = crate::found::why_not(provider, cx).filter(|_| !live.demo) {
+            self.live.update(cx, |live, cx| live.tell(why, cx));
             return;
         }
         if live.conversation.entries.is_empty() {

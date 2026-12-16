@@ -816,6 +816,13 @@ pub(crate) mod tests {
         env: &[],
         credentials: &[],
         policies: &[],
+        detect: crate::Detect {
+            version: &[],
+            minimum: crate::Version(0, 0, 0),
+            signed_in: None,
+            sign_in: "",
+            install: "",
+        },
     };
 
     /// A session's shutdown, which Studio's quit awaits, resolves once the program and what it

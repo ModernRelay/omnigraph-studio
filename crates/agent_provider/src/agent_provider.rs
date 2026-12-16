@@ -23,6 +23,7 @@ mod clock;
 mod codex;
 mod delta;
 mod demo;
+mod detect;
 mod env;
 mod event;
 mod lines;
@@ -39,6 +40,7 @@ pub use budget::{BUDGET, Budget};
 pub use clock::{Clock, SystemClock};
 pub use delta::Delta;
 pub use demo::{DEMO_PROMPT, DemoProvider, demo_recordings};
+pub use detect::{Detect, Found, Version, detect};
 pub use event::{
     AgentEvent, Answer, AnswerShape, Approval, ApprovalKind, CellType, Command, ContextUsage,
     DETAIL_CHARS, Decision, FileChange, FileChangeKind, Generation, InteractionId, ItemId,
@@ -130,6 +132,8 @@ pub struct ProviderInfo {
     pub credentials: &'static [&'static str],
     /// Each access, as this provider enforces it: one row per [`Access`] (a test checks).
     pub policies: &'static [Policy],
+    /// How Studio tells whether its program is here and usable ([`detect`]).
+    pub detect: Detect,
 }
 
 impl ProviderInfo {
@@ -202,6 +206,14 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                        asking, wherever your account can.",
             },
         ],
+        detect: Detect {
+            version: &["--version"],
+            // The release its launch flags and stream were checked against (spec 056).
+            minimum: Version(2, 1, 328),
+            signed_in: Some(&["auth", "status"]),
+            sign_in: "claude auth login",
+            install: "https://docs.claude.com/en/docs/claude-code/setup",
+        },
     },
     ProviderInfo {
         id: ProviderId::Codex,
@@ -234,6 +246,14 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                 says: "Codex runs commands and changes files without asking, with no sandbox.",
             },
         ],
+        detect: Detect {
+            version: &["--version"],
+            // The app server's protocol Studio reads, and checks its configuration in (spec 056).
+            minimum: Version(0, 170, 0),
+            signed_in: Some(&["login", "status"]),
+            sign_in: "codex login",
+            install: "https://github.com/openai/codex",
+        },
     },
 ];
 

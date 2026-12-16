@@ -600,7 +600,13 @@ impl LiveSession {
             (std::env::temp_dir(), false)
         } else {
             let agents = cx.try_global::<LocalAgents>().cloned().unwrap_or_default();
-            agents.folder(self.folder.as_deref())?
+            let folder = agents.folder(self.folder.as_deref())?;
+            // An agent the last look found unusable is not started: why is said here, not as
+            // the program's failure.
+            if let Some(why) = crate::found::why_not(self.provider, cx) {
+                return Err(why);
+            }
+            folder
         };
         // The provider's own conversation, continued, so the agent remembers it: only by the
         // live agent that had it, in the folder it ran in.
@@ -1503,6 +1509,12 @@ impl LiveSession {
         if (provider, model) == (self.provider, self.model) || !self.may_switch() {
             return;
         }
+        // An agent that is not usable here is not chosen: the conversation says why, now,
+        // rather than its launch failing later.
+        if let Some(why) = crate::found::why_not(provider, cx).filter(|_| !self.demo) {
+            self.tell(why, cx);
+            return;
+        }
         // Another agent asks first, whatever this one was allowed (second review of PR #232,
         // finding 1).
         if provider != self.provider {
@@ -1515,6 +1527,13 @@ impl LiveSession {
         self.restart();
         cx.emit(LiveEvent::Named);
         cx.notify();
+    }
+
+    /// Says `what` in the conversation, as a notice of Studio's.
+    pub(crate) fn tell(&mut self, what: String, cx: &mut Context<Self>) {
+        let now = studio_motion::now(cx);
+        self.conversation.apply(AgentEvent::Notice(what), now);
+        self.after_change(cx);
     }
 
     /// Works in `folder` from the next start on, for this session alone, kept with it. Another
