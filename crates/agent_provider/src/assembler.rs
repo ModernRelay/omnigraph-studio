@@ -56,6 +56,9 @@ const REMEMBERED_KEYS: usize = 1024;
 
 /// What a program that ended took with it, when it did not say.
 const STOPPED: &str = "The agent's program stopped.";
+/// What a Stop says of a program that had not started.
+const NOT_STARTED_STOPPED: &str = "The agent had not started when you pressed Stop, so Studio \
+                                   ended it. Your next message starts it again.";
 
 /// How a message the program never read ends when the program does, failing with `why`: one
 /// written to it was not delivered, one still waiting was not sent. Neither is ever sent again
@@ -381,7 +384,9 @@ impl Assembler {
     /// The person stops the agent: every message still waiting ends as interrupted, and the
     /// program is asked, once, to stop its turn. The turn ends when the program says it has,
     /// or, if it has not within [`STOP_WITHIN`] ([`Assembler::overdue`]) or the person asks
-    /// again, the program is ended ([`Action::End`]) and so is the turn.
+    /// again, the program is ended ([`Action::End`]) and so is the turn. A program still
+    /// starting has no turn to stop and may never be ready: it is ended, so the next message
+    /// starts it again rather than waiting on it (fourth review of PR #232, finding 6).
     pub fn interrupt(&mut self, now: Instant) -> (Option<Action>, Vec<AgentEvent>) {
         let mut out = Vec::new();
         for waiting in std::mem::take(&mut self.waiting) {
@@ -399,6 +404,11 @@ impl Assembler {
                 Some(Action::Interrupt)
             }
             Some(_) => Some(self.abandon(now, &mut out)),
+            None if self.program == Program::Starting => {
+                self.program = Program::Ended;
+                out.push(AgentEvent::Notice(NOT_STARTED_STOPPED.to_owned()));
+                Some(Action::End)
+            }
             None => None,
         };
         (action, out)
@@ -1369,6 +1379,37 @@ mod tests {
             turn,
             end: TurnEnd::Interrupted
         }));
+    }
+
+    /// Fourth review of PR #232, finding 6: Codex is starting until its thread is made; one
+    /// whose app server never answers had no turn to stop, so Stop cleared the message and left
+    /// the program starting for good, and the next message waited on it too. Stop while a
+    /// program starts ends it, said, so the next message starts another.
+    #[test]
+    fn stop_while_the_program_starts_ends_it() {
+        let now = Instant::now();
+        let mut assembler = Assembler::default();
+        assert_eq!(assembler.program(), &Program::Starting);
+        let (_, events) = assembler.accept("Hi".to_owned(), now);
+        let turn = turn_of(&events);
+        let (action, events) = assembler.interrupt(now);
+        assert_eq!(action, Some(Action::End));
+        assert!(events.contains(&AgentEvent::TurnEnded {
+            turn,
+            end: TurnEnd::Interrupted
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Notice(why) if why.contains("had not started"))),
+            "{events:?}"
+        );
+        assert_eq!(assembler.program(), &Program::Ended);
+        assert_eq!(assembler.interrupt(now), (None, Vec::new()), "once");
+        // A program that accepts messages and has no turn is not ended by a Stop.
+        let mut idle = accepting();
+        assert_eq!(idle.interrupt(now), (None, Vec::new()));
+        assert_eq!(idle.program(), &Program::Accepting);
     }
 
     /// Finding 7: a program that cannot start (Codex refusing its thread) ends the session:
