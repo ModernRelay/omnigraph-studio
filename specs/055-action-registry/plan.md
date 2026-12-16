@@ -264,7 +264,10 @@ revision is higher than the last one it read.
   (Decisions, 2026-12-16), and the status bar says "Other programs can control Studio" while it is on.
   While it is off, `view`, `do` and `events` answer `refused` with "Other programs can't control Studio.
   Turn on Settings › Control › Allow other programs, such as agents, to control Studio." `help` always answers. With no
-  settings read at all, the control socket refuses. The setting is not an action, so the control socket cannot turn
+  settings read at all, the control socket refuses. A settings file that does not read, at a
+  start or while Studio runs, closes the gate until it reads, and so does a value under
+  `control` that does not fit or a key there that does nothing: the person may have meant to
+  turn it off, and its default, consent, is theirs to give (`CONSENTS`, Decisions). The setting is not an action, so the control socket cannot turn
   it on. The socket is owner-only, so the gate is the person's consent, not a boundary against
   their own processes. The skill tells agents never to change the setting.
 - **Which window.** `do` and `view` take `window`, resolved in this order: a full window ID, then
@@ -289,7 +292,8 @@ revision is higher than the last one it read.
   `registry::dispatch`, and answers in the next update, with nothing awaited between, so its
   effects have flushed and nothing else has run: `{"window", "revision", "changed"}`, or
   `declined` with the reason an action gives when it declines in its window
-  (`registry::decline`; Decisions). `changed` lists the tabs opened and closed, compared by the
+  (`registry::decline`; Decisions). An error toast shown while the action runs is its decline,
+  so a refusal the person is told of is the one the caller hears. `changed` lists the tabs opened and closed, compared by the
   items every window holds, the graphs open behind included, and not counting tabs reopened
   from a graph's saved state; the focus, from the snapshots; and the saved views created or
   changed, as settings hold them. Only the tabs opened are marked "Opened by another program". What an
@@ -329,7 +333,10 @@ action's schema gives the key, text as it is and anything else as JSON, over `--
 the arguments against the schema before it calls. It reads the running Studio's registry
 revision from `help`, says so when it is another build's, and sends no `do` when `help`
 fails. It trusts only an answer it can tie to its call: one line within the control socket's cap, under
-the call's id (or `busy`, under none), with exactly one of a result and an error. A Windows
+the call's id (or `busy`, under none), with exactly one of a result and an error. It waits for
+each answer at most `ANSWER_WAIT`, the call's deadline in Studio and 5 s more, and an `events`
+stream for its first answer alone; past it the call is `timeout` (exit 1), so a Studio stopped
+after it took the connection never holds the client. A Windows
 release build, which has no console, writes to the console of the terminal it was run from.
 
 ### The command
@@ -385,7 +392,7 @@ the reach on main after step 1.
 | 9 | Find which window and tab show a given graph, and focus it | The snapshot; `studio::OpenListedGraph {key}`; `studio::OpenLink` with a tab's `link` | Entries yes, snapshot no | Yes | The snapshot (step 2), read through the control socket's `view` (step 3). `OpenListedGraph` shows a graph where a window has it open and brings that window to the front; a tab's `link` activates the tab where it is open (`Thing::go_to`). Step 3: those act outside the window named, so they are the person's; an agent names the window by the graph it shows (`--window`) and uses `studio::ShowListedGraph` and `studio::ShowLink` there (Corrections) |
 | 10 | Move the window's graph to another branch | `studio::OpenLink` with `branch=` | Yes | Yes | Nothing: a link that names a branch moves the window that shows the graph to it (`show_graph_in`). `studio::SwitchBranch` opens a picker for the person. Step 3: `studio::ShowLink` with `branch=`, in the window that shows the graph |
 | 11 | Show the tab in front another way, or go back | `studio_graph::OpenAs…`, `studio::OpenViewAt`, `GoBack`, `GoForward` | Yes | Yes | Nothing |
-| 12 | Close the tabs the agent opened | `studio::CloseActiveItem` | Only the active tab | No | Closing a tab by its ID waits for step 3, with the skill's rule "close only tabs you opened", which it serves. Tab and pane switching wait with it (step 1's Decisions). Step 3: `studio::CloseTab {tab}`, `Window`, which closes the tab the snapshot names wherever it is in the window, and asks first where it holds unsaved work, as ⌘W does. Tab and pane switching still wait for a live agent to need them |
+| 12 | Close the tabs the agent opened | `studio::CloseActiveItem` | Only the active tab | No | Closing a tab by its ID waits for step 3, with the skill's rule "close only tabs you opened", which it serves. Tab and pane switching wait with it (step 1's Decisions). Step 3: `studio::CloseTab {tab}`, `Window`, which closes the tab the snapshot names wherever it is in the window, a graph open behind included, and asks first where it holds unsaved work, as ⌘W does; a tab with unsaved work behind, where that cannot be asked, and a tab the window does not have are declined. Tab and pane switching still wait for a live agent to need them |
 
 Step 2 therefore:
 
@@ -422,6 +429,11 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | One gate, with the person's switch, on by default (2026-12-16; it was off until then) | No gate, because the socket is owner-only; a gate per action; off by default | The person's call (Ragnor, 2026-12-16): an agent the person runs is the person's own process, the control socket is owner-only, and what agents may run is limited by the registry's types (`AgentEffect`: no graph write, no setting), so asking first bought little and cost every first use. The gate stays the person's off switch: off, everything but `help` is refused, and the status bar says when it is on, so it is never on unseen. Per-action reach is still the finer control |
 | An action installs the command (`studio::InstallCommand`), per platform as data (`Placement`): a link in `/usr/local/bin` on macOS, asking for a password only when needed; in `~/.local/bin` on Linux; Studio's folder on the user's PATH on Windows | Tell the person the path inside the app (the first build); a link everywhere; the Windows installer adding the PATH | It is what Zed and VS Code do, from the palette, where the person finds it. A link needs developer mode on Windows, so there the folder joins the PATH, which the action can do as the person, and which also serves a zip install. The installer's PATH task would cover only installer installs and cannot be run here. Effect `Outside`: it writes outside the window, so it is the person's |
 | Named by what it is (Ragnor, 2026-12-16): a local control socket, as kitty calls the same thing remote control. The crate is `studio_control`, the socket `<data dir>/control/studio.sock` (its lock `control/lock`), the Windows pipe `\\.\pipe\omnigraph-studio-control-<16 hex digits>`, and the setting `control.enabled`, "Allow other programs, such as agents, to control Studio", in the settings' Control section. The status bar says "Other programs can control Studio", and a tab a call opened says "Opened by another program". The CLI's subcommands keep their names. No alias for the old key, path or pipe: nothing had shipped | "The door" (`studio_door`, `<data dir>/door/`, `agents.control`, "Allow agents to control Studio"), the name until then; keeping `agents.control` with a new label | The setting lets in any program that runs as the person, not only agents: the socket cannot tell an agent from a script, so a label naming agents alone, or a tab saying an agent opened it, said less than the truth. The label still names agents, the programs it is for. A name by what the thing is reads the same in the code, the settings file and the skill |
+| A consent is withheld where the person's choice did not read: a settings file that does not read, or a value or key under `control` that does not, closes the gate (`CONSENTS` in the reader, `StudioSettings::withholding_consent`) (2026-12-16) | Defaults for a file that does not read, as every other setting takes; keep the gate as it was before a broken reload | The default is consent, so taking it for a file that may have said no opens the gate against the person. A table of consents keeps the rule in one place for the next one |
+| A refusal the person is shown is the action's decline: an error toast while an action runs calls `registry::decline` (2026-12-16) | Each handler calls `registry::decline` beside its toast (the first build) | Three handlers did and the rest did not, so the client heard "done" for a refused `OpenType`. One channel cannot be forgotten. The Info toasts that refused an offered action are errors now |
+| `CloseTab` closes a tab of a graph open behind there, and declines one with unsaved work behind, or one the window does not have (2026-12-16) | Decline every tab behind; show its graph and close | The workspace already closes a tab behind when it asks to. A question about unsaved work needs the graph shown, which the agent can do with `ShowListedGraph` |
+| The client reads Studio's lines on a thread and waits for each answer on a channel for `ANSWER_WAIT` (2026-12-16) | A read timeout on the connection | A synchronous Windows pipe has none; a channel's wait is alike on every platform |
+| The command's Windows PATH edit reads and writes `HKCU\Environment\Path` through the registry API, as UTF-16, unexpanded, with its type (2026-12-16) | PowerShell's `[Environment]::Get/SetEnvironmentVariable` (the first build) | PowerShell's output was decoded lossily and its failure read as an empty PATH, which replaced the person's; .NET hands PATH back expanded and writes it as `REG_SZ`, losing `%VARIABLE%` entries |
 | Identifiers only in the snapshot | Row values in the snapshot | The CLI already serves graph data under the server's policy. A second path for data would bypass it |
 | An entry is declared beside its action (a colon in Studio's `actions!`, `entry!` after a struct) and collected with `inventory`, as GPUI collects its actions (step 1) | The specific form: one table of names in `registry.rs`; a trait implementation per action; entries only for actions that differ from a default | The table is the simpler mechanism, but it is a second list beside the declarations, kept in step only by a test, and each new action needs two edits in two places. Beside the action, the entry is read with its doc comment, and its name comes from the type (`name_for_type`), so an entry for a removed action does not compile. The cost is two small macros and a dependency GPUI already uses. Every entry states its effect: an effect taken from a default would be wrong for a write. Palette, key and availability have defaults (`Listed`, `Default`, `Focus`), which 177 of the 242 entries use alike |
 | Zed's actions have one row per owner (`ZED_OWNERS`, 45 rows) | An entry for each of Zed's 687 actions; the palette's prefix match kept | Studio decides per owner what the palette does with Zed's actions, and no Zed action reaches agents. A row per owner holds that decision as data. A Zed pin that brings a new owner fails the registry test until someone decides |
@@ -570,12 +582,13 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-16 | The gate is on as Studio comes, and turned off it refuses all but `help` | `studio_control` `the_gate_is_open_by_default`, with the settings as they come; the tests that need the gate off or on set it (`the_gate_refuses_all_but_help` and the rest) | Pass |
 | 2026-12-16 | The command is linked where each platform's PATH finds it, never over another program, and the Windows PATH gains Studio's folder once | `studio` `command_line` tests: `each_platform_has_one_place_for_the_command`, `the_command_is_linked_and_never_over_another_program` (a link made, its folder made, already there, an old link pointed here, a file left), `studios_folder_joins_the_users_path_once`, `the_outcome_says_where_the_command_is`; the module checked and linted alone for `x86_64-pc-windows-msvc` and `aarch64-apple-darwin` | Pass on Linux. The macOS password prompt and the Windows PATH write have not run here |
 | 2026-12-16 | Named the control socket: no "door" is left in a name, a path, a key or a message, and the gate is `control.enabled` | `git grep -i door` finds only spec 016's own word, the upstream OpenAPI copy and the Decisions row that records the old name; `studio_control` `the_place_follows_the_data_directory` (`<data dir>/control/studio.sock`, or the pipe `omnigraph-studio-control-…`), `the_gate_is_open_by_default` and the gate's tests through `control.enabled`; `studio_settings` `fields` (`control.enabled`, the Control section); `studio` `the_control_section_opens_from_a_graphs_scope` | Pass on Linux; the pipe's name runs in CI's Windows job |
+| 2026-12-16 | The second review's findings hold fixed, each test failing on `d6b40a12` | `studio_settings` `a_consent_that_does_not_read_is_withheld`, `a_file_that_does_not_read_withholds_consent`; `studio` `command_line::studios_folder_joins_the_users_path_once`; `studio_workspace` `an_error_toast_while_an_action_runs_is_its_decline`, `close_tab_closes_a_tab_of_a_graph_open_behind`; `type_table` `a_refusal_the_person_is_shown_is_the_actions_decline`; `query_editor` `a_stored_query_opens_only_its_own_views`, `a_views_run_is_decided_once_when_it_opens`; `studio_control` `the_client_waits_for_an_answer_only_so_long`, `the_control_socket_names_only_actions_it_offers`. Run on a worktree at `d6b40a12`, adapted where it has no seam (Corrections) | Pass here; on `d6b40a12` each fails. The Windows registry edit was checked and linted for `x86_64-pc-windows-msvc` and its logic run through a stand-in environment; not run on Windows here |
 | 2026-12-15 | The live check holds after the review's fixes | Run 4: the same prompt, Studio and Claude Code set up as for runs 1 to 3, on the fixed branch; the control socket at `<data dir>/control/studio.sock` (`drwx------` folder, `lock`, `srw-------` socket) | Done in 5 turns, 15 s: the cards hold the active projects, "Active projects" saved, the title proposed and unsaved, both tabs marked; nothing refused. By hand: a link to a graph not in the list and an unknown key are `declined` with the reason, `OpenLink` is `not_offered`, a blank window is `window_not_found`, and `omnigraph-studio veiw` exits 2 |
 | 2026-12-14 | Codex does the same | `codex login status` on the box | **Not run**: Codex is not logged in on the box (`Not logged in`), and its device login needs the person in a browser. Open: a Codex run of the same prompt |
 | 2026-12-15 | The review of #231 (Codex, read-only, at `f6a2771c`) holds: findings 1, 2, 4, 5, 6, 8, 9, 10, 11 and 12 checked in the code before fixing; 3 and 7 by reading the transport and GPUI | Each finding's code read at `f6a2771c` (Corrections lists them) | All twelve hold; none disputed |
 | 2026-12-15 | Each required regression test fails on `f6a2771c` and passes after | The eight tests run on a worktree at `f6a2771c`, adapted only where the old API lacks a part: the deadline test waits for its answer on a thread (no read timeout on the old connection), and the window tests name `OpenListedGraph`, then offered to agents | All eight fail there, each on what it guards: `two_studios_starting_at_once_leave_one_control_socket` (2 held the control socket), `what_is_not_a_stale_socket_is_never_removed` (the file was removed), `the_deadline_holds_while_the_main_thread_is_stalled` (call 2 waited past its deadline), `an_agents_call_acts_only_in_the_window_it_names` (success for window B while window A came to the front), `showing_a_graph_open_behind_opens_no_tab` (one tab reported opened, two closed), `the_same_filtered_cards_asked_for_twice_are_one_tab` (2 tabs), `a_filter_missing_a_field_is_refused_by_the_schema` (it fit), `a_mistyped_command_exits_2_and_studio_does_not_start` (`veiw` started Studio). All pass on the fixed branch |
 | 2026-12-15 | No action offered to agents is handled app-wide | `studio`'s registry test, `no_action_offered_to_agents_is_handled_app_wide`: Studio initialised, no window, each offered action built from its example | Pass |
-| 2026-12-15 | A stream ends at the gate's closing even when it opens again first; the control socket's folder is private and its own user's; each end reads the peer's user; answers the client cannot tie to its call are refused; a stored query's view that reads runs when opened, one that writes does not; the Agents section opens from a graph's scope | `closing_the_gate_ends_every_stream_begun_before`, `the_control_folder_is_this_users_alone` (run as root, which can give the folder to another user), `each_end_reads_the_peers_user`, `the_client_refuses_answers_it_cannot_trust`, `a_stored_query_view_that_reads_runs_when_opened`, `the_agents_section_opens_from_a_graphs_scope` | Pass |
+| 2026-12-15 | A stream ends at the gate's closing even when it opens again first; the control socket's folder is private and its own user's; each end reads the peer's user; answers the client cannot tie to its call are refused; a stored query's view that reads runs when opened, one that writes does not; the Agents section opens from a graph's scope | `closing_the_gate_ends_every_stream_begun_before`, `the_control_folder_is_this_users_alone` (run as root, which can give the folder to another user), `each_end_reads_the_peers_user`, `the_client_refuses_answers_it_cannot_trust`, `a_stored_query_view_that_reads_runs_when_opened`, `the_control_section_opens_from_a_graphs_scope` | Pass |
 | 2026-12-15 | The Windows ends check each other's token user, and an `events` stream asks `PeekNamedPipe` whether its caller is there | `endpoint.rs` checked and linted alone for `x86_64-pc-windows-msvc`; the transport's tests now run on Windows in CI | Built and linted; not run with two Windows accounts, which the box cannot do |
 | 2026-12-14 | An agent's filter in a saved view's shape reads as one, and a wrong shape or operator is refused at its field before anything runs | `gq_language` `a_filter_reads_its_operator_by_key_or_name`, `type_table` `a_filters_schema_lists_every_operator`, `studio_control` `arguments_are_checked_field_by_field` (`filters[0].op` of `"equals"`); drawn offscreen with the live run's arguments: "17 rows", "status is active" | Pass |
 
@@ -736,7 +749,7 @@ regression test that fails on `f6a2771c`:
   12): now it runs when the query reads. `a_stored_query_view_that_reads_runs_when_opened`.
 - **A closed agent's tab kept its mark, and the status bar's shortcut missed its setting from a
   graph's scope** (lower). `do_runs_the_action_and_says_what_changed`,
-  `the_agents_section_opens_from_a_graphs_scope`.
+  `the_control_section_opens_from_a_graphs_scope`.
 
 Found merging main at `c47d213` (2026-12-15):
 
@@ -748,3 +761,27 @@ Found merging main at `c47d213` (2026-12-15):
   revision test, merged beside it, unwrapped it as a handle (CI run 49311969186 fails on main).
   This branch fixes that test, and the control socket's, with the test context's `add_window`.
 
+Found by a second review (Codex, at `d6b40a12`, 2026-12-16), each fixed in its own commit:
+
+- **A settings file that did not read re-opened the gate** (P1): it applied the defaults, and
+  the gate's default is on. So did a value under `control` that did not fit.
+  `a_consent_that_does_not_read_is_withheld`, `a_file_that_does_not_read_withholds_consent`.
+- **Installing the command on Windows could replace the user's PATH** (P1): PowerShell's read
+  failing gave an empty PATH, its output was decoded lossily, and .NET expanded `%VARIABLE%`
+  entries and wrote them back as `REG_SZ`. `studios_folder_joins_the_users_path_once`, through a
+  stand-in environment; on `d6b40a12`, adapted to its flow, a read that fails writes Studio's
+  folder alone.
+- **An unknown or mismatched view ran a stored query** (P2): `OpenStoredQuery` ran whenever a
+  view id was given, never checking it was the query's. `a_stored_query_opens_only_its_own_views`.
+- **A view's run on opening outlived the opening** (P2): one whose values did not fill its
+  parameters ran at a later catalog reading. `a_views_run_is_decided_once_when_it_opens`.
+- **Refusals the person was shown answered "done"** (P2): only handlers calling
+  `registry::decline` declined. `an_error_toast_while_an_action_runs_is_its_decline`,
+  `a_refusal_the_person_is_shown_is_the_actions_decline`.
+- **The client could wait for ever** (P2) on a Studio stopped after it took the connection.
+  `the_client_waits_for_an_answer_only_so_long`; on `d6b40a12`, with `command` for
+  `command_within`, it never returns.
+- **`CloseTab` of a tab of a graph open behind closed nothing and answered success** (P2), as
+  did a tab the window did not have. `close_tab_closes_a_tab_of_a_graph_open_behind`.
+- **A graph open behind was answered with the person's `OpenListedGraph`** (P3).
+  `the_control_socket_names_only_actions_it_offers`, over the control socket's code and guide.
