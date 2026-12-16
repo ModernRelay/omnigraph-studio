@@ -2121,11 +2121,13 @@ fn a_new_conversation_keeps_the_keyboard_in_the_composer(cx: &mut TestAppContext
 
 /// A program that fails a message at once, as Claude Code does signed out.
 const FAILS_AT_ONCE: &str = concat!(
-    r#"{"recording":1,"program":"claude","origin":"authored","note":"a message failed before any event is taken"}"#,
+    r#"{"recording":1,"program":"claude","origin":"authored","note":"a message failed before any event is taken: read (echoed) and failed, as Claude Code 2.1.328 does when not signed in"}"#,
     "\n",
     r#"{"seq":1,"ms":0,"dir":"in","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}"}"#,
     "\n",
-    r#"{"seq":2,"ms":0,"dir":"out","line":"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in\"}"}"#,
+    r#"{"seq":2,"ms":0,"dir":"out","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]},\"isReplay\":true}"}"#,
+    "\n",
+    r#"{"seq":3,"ms":0,"dir":"out","line":"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in\"}"}"#,
     "\n",
 );
 
@@ -3218,13 +3220,15 @@ const ASKS_AND_IS_STOPPED: &str = concat!(
     "\n",
     r#"{"seq":1,"ms":0,"dir":"in","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}"}"#,
     "\n",
-    r#"{"seq":2,"ms":0,"dir":"out","line":"{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"rm -rf ~\"}}}"}"#,
+    r#"{"seq":2,"ms":0,"dir":"out","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]},\"isReplay\":true}"}"#,
     "\n",
-    r#"{"seq":3,"ms":0,"dir":"in","line":"{\"type\":\"control_request\",\"request_id\":\"studio-1\",\"request\":{\"subtype\":\"interrupt\"}}"}"#,
+    r#"{"seq":3,"ms":0,"dir":"out","line":"{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"rm -rf ~\"}}}"}"#,
     "\n",
-    r#"{"seq":4,"ms":0,"dir":"out","line":"{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"studio-1\"}}"}"#,
+    r#"{"seq":4,"ms":0,"dir":"in","line":"{\"type\":\"control_request\",\"request_id\":\"studio-1\",\"request\":{\"subtype\":\"interrupt\"}}"}"#,
     "\n",
-    r#"{"seq":5,"ms":0,"dir":"out","line":"{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":false,\"result\":\"\"}"}"#,
+    r#"{"seq":5,"ms":0,"dir":"out","line":"{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"studio-1\"}}"}"#,
+    "\n",
+    r#"{"seq":6,"ms":0,"dir":"out","line":"{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":false,\"result\":\"\"}"}"#,
     "\n",
 );
 

@@ -436,7 +436,7 @@ pub enum AgentEvent {
     TurnAccepted {
         turn: TurnId,
     },
-    /// The agent's program has the message.
+    /// The agent's program said it read the message.
     TurnDispatched {
         turn: TurnId,
     },

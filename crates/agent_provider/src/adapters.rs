@@ -138,6 +138,28 @@ mod codex {
         json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": turn, "status": status}}})
     }
 
+    /// A message is dispatched once Codex answers the `turn/start` that carried it, which says
+    /// it took it; never on writing it.
+    #[test]
+    fn a_message_is_dispatched_when_codex_answers_its_start() {
+        let program = started();
+        program.session.say("One".to_owned());
+        let start = turn_start(&program);
+        program.says(
+            json!({"method": "turn/started", "params": {"threadId": "th1", "turn": {"id": "t1"}}}),
+        );
+        program.reads_nothing();
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        let seen = program.until(|e| matches!(e, AgentEvent::TurnStarted { .. }));
+        let at = |wanted: fn(&AgentEvent) -> bool| seen.iter().position(wanted);
+        assert!(
+            at(|e| matches!(e, AgentEvent::TurnDispatched { .. }))
+                < at(|e| matches!(e, AgentEvent::TurnStarted { .. })),
+            "{seen:#?}"
+        );
+        assert!(at(|e| matches!(e, AgentEvent::TurnDispatched { .. })).is_some());
+    }
+
     /// Finding 6: a second message is given to the server only once the first turn ends.
     #[test]
     fn a_second_message_waits_for_the_first_turn_to_end() {
@@ -881,10 +903,139 @@ mod claude {
         })
     }
 
+    /// Studio's message, read by Claude Code, which echoes it (`--replay-user-messages`).
     fn user(program: &Fake) -> Value {
+        let said = written(program);
+        program.says(echo(&said));
+        said
+    }
+
+    /// Studio's message, written and not yet read.
+    fn written(program: &Fake) -> Value {
         let said = program.reads();
         assert_eq!(said["type"], "user");
         said
+    }
+
+    /// Claude Code's echo of `said`, as 2.1.328 writes it once it has read it.
+    fn echo(said: &Value) -> Value {
+        json!({"type": "user", "message": said["message"], "session_id": "s",
+            "parent_tool_use_id": null, "uuid": "u1", "isReplay": true})
+    }
+
+    /// A message is dispatched only when Claude Code echoes it, never on writing it: what it
+    /// writes before the echo (its `init`) opens no turn, a `result` before it ends none, and
+    /// the turn it then opens and ends is the echoed message's.
+    #[test]
+    fn a_message_is_dispatched_when_claude_code_echoes_it() {
+        let program = fake(claude());
+        program.session.say("One".to_owned());
+        let said = written(&program);
+        program.says(json!({"type": "system", "subtype": "init", "model": "claude-opus-5-5"}));
+        program.says(result());
+        let seen = program.until(|e| matches!(e, AgentEvent::Ready { .. }));
+        program.says(echo(&said));
+        let seen = [
+            seen,
+            program.until(|e| matches!(e, AgentEvent::TurnDispatched { .. })),
+        ]
+        .concat();
+        assert!(
+            !seen.iter().any(|e| matches!(
+                e,
+                AgentEvent::TurnStarted { .. } | AgentEvent::TurnEnded { .. }
+            )),
+            "nothing of the turn before its echo: {seen:#?}"
+        );
+        program.says(
+            json!({"type": "assistant", "message": {"id": "msg_1", "content": [
+            {"type": "text", "text": "Done."}]}}),
+        );
+        program.says(result());
+        let seen = program.until(ended);
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, AgentEvent::TurnStarted { .. }))
+        );
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::TurnEnded {
+                end: TurnEnd::Done,
+                ..
+            })
+        ));
+        assert!(program.session.violations().is_empty());
+    }
+
+    /// A command Claude Code answers itself (`/cost`) is never echoed: its answer, marked as a
+    /// local command's, says it read it, and its reply is drawn (as 2.1.328 writes it).
+    #[test]
+    fn a_command_claude_code_answers_itself_is_read_by_its_answer() {
+        let program = fake(claude());
+        program.session.say("/cost".to_owned());
+        written(&program);
+        program.says(json!({"type": "system", "subtype": "init"}));
+        program.says(
+            json!({"type": "assistant", "local_command_run": {"command": "usage", "args": ""},
+            "message": {"id": "c1", "model": "<synthetic>", "content": [
+                {"type": "text", "text": "Estimated cost: $0.0000"}]}}),
+        );
+        program.says(
+            json!({"type": "result", "subtype": "success", "is_error": false,
+            "local_command": "cost", "result": "Estimated cost: $0.0000"}),
+        );
+        let seen = program.until(ended);
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, AgentEvent::TurnDispatched { .. }))
+        );
+        assert_eq!(replies(&seen), ["Estimated cost: $0.0000"]);
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::TurnEnded {
+                end: TurnEnd::Done,
+                ..
+            })
+        ));
+    }
+
+    /// A message written and never echoed before Claude Code exits is said to be not
+    /// delivered, and is never written again; nor is the message waiting behind it.
+    #[test]
+    fn a_message_never_echoed_before_the_program_exits_is_not_delivered() {
+        let Fake {
+            to_studio,
+            written: from_studio,
+            session,
+        } = fake(claude());
+        session.say("One".to_owned());
+        let said: Value = serde_json::from_str(&from_studio.recv_timeout(WAIT).unwrap()).unwrap();
+        assert_eq!(said["message"]["content"][0]["text"], "One");
+        session.say("Two".to_owned());
+        drop(to_studio);
+        let mut ends = Vec::new();
+        while let Ok(event) = session.events.recv_blocking() {
+            match event {
+                AgentEvent::TurnEnded { end, .. } => ends.push(end),
+                AgentEvent::Exited { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(
+            matches!(
+                ends.as_slice(),
+                [TurnEnd::Failed(written), TurnEnd::Failed(waiting)]
+                    if written.starts_with("Not delivered, and not sent again")
+                        && waiting.starts_with("Not sent")
+            ),
+            "{ends:?}"
+        );
+        assert!(
+            from_studio
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "nothing sent again"
+        );
     }
 
     fn result() -> Value {

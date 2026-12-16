@@ -103,6 +103,16 @@ impl Dialect {
         })
     }
 
+    /// Whether the program's `line` says it read the message it was given, which it says
+    /// before it ends that message's turn, interrupted or not: Claude Code's echo. Codex says
+    /// it in its answer to `turn/start`, which Studio awaits before it interrupts.
+    fn reads(self, line: &str) -> bool {
+        match self {
+            Dialect::Claude => serde_json::from_str(line).is_ok_and(|line| claude::reads(&line)),
+            Dialect::Codex => false,
+        }
+    }
+
     /// What the program writes when `written` interrupts it, if it is an interrupt.
     fn interrupted(self, written: &Value) -> Option<Vec<Value>> {
         match self {
@@ -528,6 +538,11 @@ impl Player {
                     return;
                 }
                 Err(Stop::Interrupted(written)) => {
+                    // A message it was given and has not yet said it read, it reads first, as
+                    // Claude Code does when stopped at once (a signed-in run of 2.1.328).
+                    if let Some(read) = self.unread() {
+                        self.send(read).ok();
+                    }
                     for line in self.dialect.interrupted(&written).unwrap_or_default() {
                         self.send(line.to_string()).ok();
                     }
@@ -594,6 +609,19 @@ impl Player {
         ahead[..place]
             .iter()
             .all(|entry| entry.direction == Direction::In || self.dialect.closing(&entry.line))
+    }
+
+    /// The line still to play, before the recording's next line of Studio's, that says the
+    /// program read the message it was given ([`Dialect::reads`]).
+    fn unread(&self) -> Option<String> {
+        let first = *self.live.first()?;
+        let entries = &self.playing.get(first)?.entries;
+        entries
+            .get(self.at..)?
+            .iter()
+            .take_while(|entry| entry.direction == Direction::Out)
+            .find(|entry| self.dialect.reads(&entry.line))
+            .map(|entry| entry.line.clone())
     }
 
     /// Sends the program's next line to Studio's reader.

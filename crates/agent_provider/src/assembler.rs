@@ -2,14 +2,19 @@
 //! here, from the deltas an agent's protocol reads ([`Delta`]), so no view guesses where a piece
 //! of text or a tool's output belongs:
 //!
-//! - **Turns** move `accepted → dispatched → started → ended` (done, failed or interrupted),
-//!   each step once, and every accepted turn ends exactly once, from whatever state it is in.
-//!   The assembler alone decides when the program is given a message ([`Action`]): only once
-//!   it accepts messages ([`Program`]) and has no turn, so it has at most one, by construction
-//!   (review of PR #232, finding 6). A message sent while a turn runs waits for it to end. A
-//!   turn's start and end name the message they are for ([`RequestId`]); one for a message the
-//!   program does not have is dropped. Stop ends every waiting message and asks the program,
-//!   once, to stop the one it has, which is cancelling until it says it has stopped (finding 7).
+//! - **Turns** move `accepted → sent → dispatched → started → ended` (done, failed or
+//!   interrupted), each step once, and every accepted turn ends exactly once, from whatever
+//!   state it is in. The assembler alone decides when the program is given a message
+//!   ([`Action`]): only once it accepts messages ([`Program`]) and has no turn, so it has at
+//!   most one, by construction (review of PR #232, finding 6). A message sent while a turn runs
+//!   waits for it to end. A message written to the program is *sent*; it is *dispatched* only
+//!   once the program says it has read it ([`Delta::InputDispatched`]: Claude Code echoes it,
+//!   Codex answers `turn/start`), never assumed on writing. A turn's start and end name the
+//!   message they are for ([`RequestId`]) and are taken only for a message the program has
+//!   read; one for any other is dropped. A message the program never read when it ends is said
+//!   to be not delivered, and is never sent again. Stop ends every waiting message and asks the
+//!   program, once, to stop the one it has, which is cancelling until it says it has stopped
+//!   (finding 7).
 //! - **Ids** of turns, items and requests are unique in all of Studio, so a conversation that
 //!   outlives its program never meets one again (finding 8).
 //! - **What a turn asked** the person (approvals, questions) is settled with it: what still
@@ -52,6 +57,19 @@ const REMEMBERED_KEYS: usize = 1024;
 /// What a program that ended took with it, when it did not say.
 const STOPPED: &str = "The agent's program stopped.";
 
+/// How a message the program never read ends when the program does, failing with `why`: one
+/// written to it was not delivered, one still waiting was not sent. Neither is ever sent again
+/// (AGENTS.md: never retry a write automatically). A stop ends either as interrupted.
+fn unread(end: &TurnEnd, written: bool) -> TurnEnd {
+    match end {
+        TurnEnd::Failed(why) if written => {
+            TurnEnd::Failed(format!("Not delivered, and not sent again: {why}"))
+        }
+        TurnEnd::Failed(why) => TurnEnd::Failed(format!("Not sent: {why}")),
+        other => other.clone(),
+    }
+}
+
 /// Ids unique in all of Studio, not only in a session: a conversation that outlives its
 /// program (another model, a restart) never sees an id again that it already holds (review of
 /// PR #232, finding 8).
@@ -69,7 +87,9 @@ fn mint(next: &AtomicU64) -> u64 {
 pub enum TurnState {
     /// Taken, and waiting for the program to be free.
     Accepted,
-    /// Given to the program, which has not begun it.
+    /// Written to the program, which has not said it read it.
+    Sent,
+    /// The program has said it read it, and has not begun it.
     Dispatched,
     Started,
     /// Stop was asked; the program has not ended it yet.
@@ -131,7 +151,7 @@ pub enum Violation {
     /// An item or stream with no turn running, or a turn for a message the program was not
     /// given.
     TurnKnown,
-    /// The program has a message the session never gave it.
+    /// The program says it read a message the session never gave it, or read one twice.
     InputKnown,
 }
 
@@ -161,7 +181,10 @@ struct Waiting {
 struct Current {
     id: TurnId,
     request: RequestId,
-    dispatched: Instant,
+    /// When it was written to the program, from when a turn that does not start stalls.
+    sent: Instant,
+    /// The program has said it read it ([`Delta::InputDispatched`]).
+    dispatched: bool,
     started: bool,
     /// When Stop was asked, if it was.
     cancelling: Option<Instant>,
@@ -265,8 +288,10 @@ impl Assembler {
                 TurnState::Cancelling
             } else if current.started {
                 TurnState::Started
-            } else {
+            } else if current.dispatched {
                 TurnState::Dispatched
+            } else {
+                TurnState::Sent
             });
         }
         self.waiting
@@ -316,7 +341,8 @@ impl Assembler {
     }
 
     /// What the program is to be given next: the oldest waiting message, when it accepts
-    /// messages and has no turn.
+    /// messages and has no turn. Its turn is sent; it is dispatched once the program says it
+    /// read it.
     pub fn next(&mut self, now: Instant) -> (Option<Action>, Vec<AgentEvent>) {
         if self.revoked.is_some() {
             // Withdrawn: once its turn has stopped, the program is ended, and nothing more is
@@ -336,7 +362,8 @@ impl Assembler {
         self.current = Some(Current {
             id: waiting.id,
             request: waiting.request,
-            dispatched: now.max(waiting.accepted),
+            sent: now.max(waiting.accepted),
+            dispatched: false,
             started: false,
             cancelling: None,
             stalled: waiting.stalled,
@@ -347,7 +374,7 @@ impl Assembler {
                 request: waiting.request,
                 text: waiting.text,
             }),
-            vec![AgentEvent::TurnDispatched { turn: waiting.id }],
+            Vec::new(),
         )
     }
 
@@ -484,8 +511,7 @@ impl Assembler {
     /// The turn that may stall, and since when it has waited.
     fn stalling(&self) -> Option<(TurnId, Instant)> {
         if let Some(current) = &self.current {
-            return (!current.started && !current.stalled)
-                .then_some((current.id, current.dispatched));
+            return (!current.started && !current.stalled).then_some((current.id, current.sent));
         }
         if self.program != Program::Starting {
             return None;
@@ -532,11 +558,17 @@ impl Assembler {
                     out.push(AgentEvent::Resolved { id });
                 }
             }
-            Delta::InputDispatched { request } => {
-                if self.current.as_ref().map(|current| current.request) != Some(request) {
-                    self.violate(Violation::InputKnown, "a message the program was not given");
+            // The program says it read the message: only now is it dispatched, once.
+            Delta::InputDispatched { request } => match &mut self.current {
+                Some(current) if current.request == request && !current.dispatched => {
+                    current.dispatched = true;
+                    out.push(AgentEvent::TurnDispatched { turn: current.id });
                 }
-            }
+                Some(current) if current.request == request => {
+                    self.violate(Violation::InputKnown, "a message read twice")
+                }
+                _ => self.violate(Violation::InputKnown, "a message the program was not given"),
+            },
             Delta::DispatchFailed { request, error } => match &self.current {
                 Some(current) if current.request == request && !current.started => {
                     self.end_current(TurnEnd::Failed(error), now, &mut out);
@@ -550,6 +582,10 @@ impl Assembler {
                 }
             }
             Delta::TurnOpen { request } => match &mut self.current {
+                Some(current) if current.request == request && !current.dispatched => self.violate(
+                    Violation::TurnKnown,
+                    "a turn opened for a message the program has not said it read",
+                ),
                 Some(current) if current.request == request => {
                     if current.started {
                         self.violate(Violation::TurnStartsOnce, "a turn opened twice");
@@ -564,6 +600,10 @@ impl Assembler {
                 ),
             },
             Delta::TurnBoundary { request, end } => match &self.current {
+                Some(current) if current.request == request && !current.dispatched => self.violate(
+                    Violation::TurnKnown,
+                    "an end for a message the program has not said it read",
+                ),
                 Some(current) if current.request == request => {
                     self.end_current(end, now, &mut out);
                 }
@@ -769,18 +809,25 @@ impl Assembler {
     }
 
     /// The program will take nothing more: every turn ends with `end`, and so does every
-    /// question it asked. Whether any turn ended.
+    /// question it asked. A message it never read, written to it or still waiting, fails as not
+    /// delivered or not sent ([`unread`]) rather than as the agent's own failure. Whether any
+    /// turn ended.
     fn end_all(&mut self, end: TurnEnd, now: Instant, out: &mut Vec<AgentEvent>) -> bool {
         self.program = Program::Ended;
         let mut ended = false;
-        if self.current.is_some() {
-            self.end_current(end.clone(), now, out);
+        if let Some(current) = &self.current {
+            let end = if current.dispatched {
+                end.clone()
+            } else {
+                unread(&end, true)
+            };
+            self.end_current(end, now, out);
             ended = true;
         }
         for waiting in std::mem::take(&mut self.waiting) {
             out.push(AgentEvent::TurnEnded {
                 turn: waiting.id,
-                end: end.clone(),
+                end: unread(&end, false),
             });
             ended = true;
         }
@@ -1060,15 +1107,24 @@ mod tests {
                     request,
                     text: "Hi".to_owned()
                 }),
-                vec![AgentEvent::TurnDispatched { turn }]
-            )
+                Vec::new()
+            ),
+            "written, not yet read"
+        );
+        assert_eq!(assembler.state(turn), Some(TurnState::Sent));
+        assert_eq!(
+            assembler.apply(Delta::InputDispatched { request }, now),
+            [AgentEvent::TurnDispatched { turn }],
+            "dispatched once the program says it read it"
         );
         assert_eq!(assembler.state(turn), Some(TurnState::Dispatched));
         assert!(
             assembler
                 .apply(Delta::InputDispatched { request }, now)
-                .is_empty()
+                .is_empty(),
+            "read once"
         );
+        assert_eq!(assembler.violations(), [Violation::InputKnown]);
         assert_eq!(
             assembler.apply(Delta::TurnOpen { request }, now),
             [AgentEvent::TurnStarted { turn }]
@@ -1083,7 +1139,81 @@ mod tests {
         );
         assert_eq!(assembler.state(turn), None);
         assert!(assembler.apply(done(request), now).is_empty(), "once");
-        assert_eq!(assembler.violations(), [Violation::TurnSettlesOnce]);
+        assert_eq!(
+            assembler.violations(),
+            [Violation::InputKnown, Violation::TurnSettlesOnce]
+        );
+    }
+
+    /// A message is dispatched only once the program says it read it, never on writing: its
+    /// turn neither starts nor ends before then, and one the program never read when it exits
+    /// is said to be not delivered (with a message still waiting behind it), never sent again.
+    #[test]
+    fn a_message_is_dispatched_only_once_the_program_has_read_it() {
+        let now = Instant::now();
+        let mut assembler = accepting();
+        let (request, events) = assembler.accept("Hi".to_owned(), now);
+        let turn = turn_of(&events);
+        let (_, events) = assembler.accept("Then this".to_owned(), now);
+        let behind = turn_of(&events);
+        assert!(matches!(
+            assembler.next(now).0,
+            Some(Action::Dispatch { .. })
+        ));
+        assert!(
+            assembler.apply(Delta::TurnOpen { request }, now).is_empty(),
+            "not begun before it is read"
+        );
+        assert!(assembler.apply(done(request), now).is_empty());
+        assert_eq!(assembler.state(turn), Some(TurnState::Sent));
+        assert_eq!(
+            assembler.violations(),
+            [Violation::TurnKnown, Violation::TurnKnown]
+        );
+        let events = assembler.apply(Delta::Exited { error: None }, now);
+        let ends: Vec<(TurnId, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TurnEnded {
+                    turn,
+                    end: TurnEnd::Failed(why),
+                } => Some((*turn, why.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends.len(), 2, "{events:?}");
+        assert_eq!(ends[0].0, turn);
+        assert_eq!(ends[1].0, behind);
+        assert_eq!(
+            ends[0].1,
+            format!("Not delivered, and not sent again: {STOPPED}"),
+            "written, never read"
+        );
+        assert_eq!(ends[1].1, format!("Not sent: {STOPPED}"), "never written");
+        assert_eq!(
+            assembler.next(now),
+            (None, Vec::new()),
+            "nothing sent again"
+        );
+    }
+
+    /// A message the program read before it exited ended as the program's failure, not as
+    /// undelivered.
+    #[test]
+    fn a_message_read_before_the_program_exits_fails_with_its_error() {
+        let now = Instant::now();
+        let mut assembler = accepting();
+        let (turn, _) = started(&mut assembler, now);
+        let events = assembler.apply(
+            Delta::Exited {
+                error: Some("It crashed.".to_owned()),
+            },
+            now,
+        );
+        assert!(events.contains(&AgentEvent::TurnEnded {
+            turn,
+            end: TurnEnd::Failed("It crashed.".to_owned())
+        }));
     }
 
     /// Finding 6 of PR #232's review: both adapters gave the program a second message while
@@ -1167,6 +1297,7 @@ mod tests {
         let (request, events) = assembler.accept("Go".to_owned(), now);
         let turn = turn_of(&events);
         assembler.next(now);
+        assembler.apply(Delta::InputDispatched { request }, now);
         let (_, events) = assembler.accept("Then this".to_owned(), now);
         let behind = turn_of(&events);
         let (action, events) = assembler.interrupt(now);
@@ -1254,7 +1385,7 @@ mod tests {
             [
                 AgentEvent::TurnEnded {
                     turn,
-                    end: TurnEnd::Failed(why.clone())
+                    end: TurnEnd::Failed(format!("Not sent: {why}"))
                 },
                 AgentEvent::Exited {
                     error: Some(why.clone())
@@ -1695,6 +1826,7 @@ mod tests {
         let later = now + Duration::from_secs(61);
         assembler.apply(Delta::Accepting, later);
         assembler.next(later);
+        assembler.apply(Delta::InputDispatched { request }, later);
         assert_eq!(
             assembler.apply(Delta::TurnOpen { request }, later),
             [AgentEvent::TurnStarted { turn }]
