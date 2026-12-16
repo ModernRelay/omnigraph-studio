@@ -23,15 +23,20 @@ use crate::live::{self, LiveEvent, LiveSession};
 /// The most scopes kept: past it, the answers are forgotten and asked again when wanted.
 const MOST_SCOPES: usize = 64;
 
-/// How a scope's program is asked: [`agent_provider::ask_models`], or a stand-in in tests.
+/// How a scope's program is asked: [`agent_provider::ask_models`], or a stand-in in tests. Its
+/// last argument says when to stop ([`crate::found::Probes`]).
 #[derive(Clone, Copy)]
-pub(crate) struct Asker(pub fn(ProviderId, Option<PathBuf>, Access) -> Result<Offered, String>);
+pub(crate) struct Asker(
+    pub fn(ProviderId, Option<PathBuf>, Access, &dyn Fn() -> bool) -> Result<Offered, String>,
+);
 
 impl Global for Asker {}
 
 impl Default for Asker {
     fn default() -> Self {
-        Self(|id, folder, access| agent_provider::ask_models(id, folder.as_deref(), access))
+        Self(|id, folder, access, stopped| {
+            agent_provider::ask_models(id, folder.as_deref(), access, stopped)
+        })
     }
 }
 
@@ -251,6 +256,7 @@ fn ask(scope: Scope, cx: &mut App) {
     state.answers.insert(scope.clone(), Answer::Asking);
     let round = state.round;
     let asker = cx.try_global::<Asker>().copied().unwrap_or_default().0;
+    let life = crate::found::Probes::current(cx);
     let asked = cx.background_spawn({
         let scope = scope.clone();
         async move {
@@ -258,6 +264,7 @@ fn ask(scope: Scope, cx: &mut App) {
                 scope.provider,
                 scope.made.then(|| scope.folder.clone()),
                 scope.access,
+                &|| life.ended(),
             )
         }
     });
@@ -289,5 +296,14 @@ fn ask(scope: Scope, cx: &mut App) {
 pub(crate) fn forget(cx: &mut App) {
     let state = cx.default_global::<ModelsFound>();
     state.answers.clear();
+    state.round += 1;
+}
+
+/// Local agents were turned off while scopes were being asked ([`crate::found::stop_probes`]):
+/// their answers are not taken in, and each is asked again when next wanted. What was said
+/// already is kept.
+pub(crate) fn stopped(cx: &mut App) {
+    let state = cx.default_global::<ModelsFound>();
+    state.answers.retain(|_, answer| *answer != Answer::Asking);
     state.round += 1;
 }

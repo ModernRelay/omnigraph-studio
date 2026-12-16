@@ -44,16 +44,21 @@ fn says_nothing(
     _: agent_provider::ProviderId,
     _: Option<std::path::PathBuf>,
     _: agent_provider::Access,
+    _: &dyn Fn() -> bool,
 ) -> Result<agent_provider::Offered, String> {
     Err("A stand-in says nothing.".to_owned())
 }
 
 /// Every agent found, as a test's stand-in programs are.
-fn found_everywhere(_: agent_provider::ProviderId, _: bool) -> agent_provider::Found {
-    agent_provider::Found::Ready {
+fn found_everywhere(
+    _: agent_provider::ProviderId,
+    _: bool,
+    _: &dyn Fn() -> bool,
+) -> Option<agent_provider::Found> {
+    Some(agent_provider::Found::Ready {
         path: std::path::PathBuf::from("/stand-in"),
         version: None,
-    }
+    })
 }
 
 fn panel(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<AgentChatPanel> {
@@ -3621,8 +3626,12 @@ fn a_picked_folder_is_the_sessions_across_a_restart(cx: &mut TestAppContext) {
 }
 
 /// Nothing found: every agent, as the look finds it on a computer with none installed.
-fn found_nowhere(_: agent_provider::ProviderId, _: bool) -> agent_provider::Found {
-    agent_provider::Found::Missing
+fn found_nowhere(
+    _: agent_provider::ProviderId,
+    _: bool,
+    _: &dyn Fn() -> bool,
+) -> Option<agent_provider::Found> {
+    Some(agent_provider::Found::Missing)
 }
 
 /// An agent the look did not find is not picked: the conversation says why, and where to get
@@ -3937,6 +3946,7 @@ fn codex_says(
     provider: agent_provider::ProviderId,
     _: Option<std::path::PathBuf>,
     _: agent_provider::Access,
+    _: &dyn Fn() -> bool,
 ) -> Result<agent_provider::Offered, String> {
     match provider {
         agent_provider::ProviderId::Codex => {
@@ -3958,9 +3968,10 @@ fn codex_says_counted(
     provider: agent_provider::ProviderId,
     folder: Option<std::path::PathBuf>,
     access: agent_provider::Access,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<agent_provider::Offered, String> {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    codex_says(provider, folder, access)
+    codex_says(provider, folder, access, stopped)
 }
 
 /// What the agent menu offers for `provider`, once its program has answered.
@@ -4144,6 +4155,98 @@ fn a_chosen_model_and_effort_are_launched_and_kept(cx: &mut TestAppContext) {
     .unwrap();
     assert_eq!(old.model().as_deref(), Some("opus"));
     assert_eq!(old.effort, None);
+}
+
+thread_local! {
+    /// Each probe a stand-in was asked for on this thread, and whether it was told to stop.
+    static PROBED: std::cell::RefCell<Vec<(&'static str, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A look that finds each agent, unless it was told to stop.
+fn found_unless_stopped(
+    provider: agent_provider::ProviderId,
+    fresh: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Option<agent_provider::Found> {
+    PROBED.with(|probed| probed.borrow_mut().push((provider.info().label, stopped())));
+    if stopped() {
+        return None;
+    }
+    found_everywhere(provider, fresh, stopped)
+}
+
+/// A program that says its models, unless it was told to stop.
+fn says_unless_stopped(
+    provider: agent_provider::ProviderId,
+    folder: Option<std::path::PathBuf>,
+    access: agent_provider::Access,
+    stopped: &dyn Fn() -> bool,
+) -> Result<agent_provider::Offered, String> {
+    PROBED.with(|probed| probed.borrow_mut().push(("models", stopped())));
+    if stopped() {
+        return Err("stopped".to_owned());
+    }
+    codex_says(provider, folder, access, stopped)
+}
+
+/// Fourth review of PR #232, finding 4: local agents turned off while Studio looked for them
+/// still let the look run to its end (sign-in checks and later agents included) and took in
+/// what it found, and each question of models with it. Turned off, every probe under way is
+/// told to stop, none starts after, and nothing it would have said is taken in.
+#[gpui::test]
+fn turning_local_agents_off_stops_every_probe(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| {
+        cx.set_global(crate::found::Detector(found_unless_stopped));
+        cx.set_global(crate::models::Asker(says_unless_stopped));
+    });
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    cx.update(|_, cx| crate::found::look(true, cx));
+    cx.run_until_parked();
+    let looked_at = cx.update(|_, cx| cx.global::<crate::found::AgentsFound>().at);
+    assert!(looked_at.is_some(), "a look while they are on is taken in");
+
+    PROBED.with(|probed| probed.borrow_mut().clear());
+    cx.update(|_, cx| {
+        crate::found::look(true, cx);
+        crate::models::forget(cx);
+        crate::models::want(&live, cx);
+        studio_settings::update(cx, |settings| settings.agents.live = false);
+    });
+    cx.run_until_parked();
+    let probed = PROBED.with(|probed| probed.borrow().clone());
+    assert!(
+        probed.iter().all(|(_, stopped)| *stopped),
+        "every probe under way was told to stop: {probed:?}"
+    );
+    assert!(
+        probed.iter().filter(|(what, _)| *what != "models").count() <= 1,
+        "no agent is looked at after the Stop: {probed:?}"
+    );
+    assert!(
+        probed.iter().any(|(what, _)| *what == "models"),
+        "a question of models was under way: {probed:?}"
+    );
+    cx.update(|_, cx| {
+        let found = cx.global::<crate::found::AgentsFound>();
+        assert_eq!(found.at, looked_at, "the stopped look is not taken in");
+        assert!(!found.looking);
+    });
+
+    // On again, a look runs whole.
+    PROBED.with(|probed| probed.borrow_mut().clear());
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = true));
+    cx.update(|_, cx| crate::found::look(true, cx));
+    cx.run_until_parked();
+    let probed = PROBED.with(|probed| probed.borrow().clone());
+    assert!(
+        probed.iter().any(|(_, stopped)| !stopped),
+        "probes run again once local agents are on: {probed:?}"
+    );
 }
 
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open

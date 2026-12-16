@@ -8,7 +8,9 @@
 //! starts and "signed in" is what that program sees. The look runs the program twice at most,
 //! briefly and read-only: its version command, and its sign-in check where it has a cheap one.
 //! Each runs under a supervisor of its own, contained as an agent is, and is ended after
-//! [`PROBE_WITHIN`]. A look runs off the main thread, and only while local agents are on.
+//! [`PROBE_WITHIN`]. A look runs off the main thread, and only while local agents are on: it is
+//! given what says they were turned off (`stopped`), which ends the probe under way and starts
+//! no other (fourth review of PR #232, finding 4).
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -117,46 +119,51 @@ impl Found {
 }
 
 /// Looks for `id`'s program now, blocking: run it off the main thread. `fresh` reads the login
-/// shell's PATH again first, which every later launch then uses too.
-pub fn detect(id: ProviderId, fresh: bool) -> Found {
+/// shell's PATH again first, which every later launch then uses too. `None` once `stopped` says
+/// so: the search for the PATH and any probe under way end at once, and no other starts.
+pub fn detect(id: ProviderId, fresh: bool, stopped: &dyn Fn() -> bool) -> Option<Found> {
+    if stopped() {
+        return None;
+    }
     if fresh {
         path::forget_agent_path();
     }
-    let Some(search) = path::agent_path(&|| false) else {
-        return Found::Missing;
+    let Some(search) = path::agent_path(stopped) else {
+        return (!stopped()).then_some(Found::Missing);
     };
     let provider = id.info();
     let mut env = crate::env::built(provider.env, std::env::vars_os());
     env.insert(OsString::from("PATH"), search.clone());
-    detect_on(provider, &search, &env)
+    detect_on(provider, &search, &env, stopped)
 }
 
-/// What `provider`'s program is on `search`, run with `env`.
+/// What `provider`'s program is on `search`, run with `env`; `None` once `stopped` says so.
 pub(crate) fn detect_on(
     provider: &ProviderInfo,
     search: &OsStr,
     env: &BTreeMap<OsString, OsString>,
-) -> Found {
+    stopped: &dyn Fn() -> bool,
+) -> Option<Found> {
     let Some(found) = path::locate(provider.program, search) else {
-        return Found::Missing;
+        return Some(Found::Missing);
     };
     let detect = &provider.detect;
-    let version =
-        probe(&found, detect.version, env).and_then(|(_, output)| Version::first_in(&output));
+    let version = probe(&found, detect.version, env, stopped)?
+        .and_then(|(_, output)| Version::first_in(&output));
     if let Some(version) = version
         && version < detect.minimum
     {
-        return Found::TooOld {
+        return Some(Found::TooOld {
             path: found,
             version,
-        };
+        });
     }
     // A check that could not run says nothing: the launch will say what is wrong, if anything.
-    let signed_out = detect
-        .signed_in
-        .and_then(|args| probe(&found, args, env))
-        .is_some_and(|(success, _)| !success);
-    if signed_out {
+    let signed_out = match detect.signed_in {
+        Some(args) => probe(&found, args, env, stopped)?.is_some_and(|(success, _)| !success),
+        None => false,
+    };
+    Some(if signed_out {
         Found::SignedOut {
             path: found,
             version,
@@ -166,17 +173,52 @@ pub(crate) fn detect_on(
             path: found,
             version,
         }
+    })
+}
+
+/// Why a probe's wait ended without what it waited for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unwaited {
+    /// Its time was up.
+    Late,
+    /// `stopped` said so.
+    Stopped,
+    /// What it waited on has gone.
+    Gone,
+}
+
+/// Waits for `from` until `deadline`, looking every [`path::LOOK`] whether `stopped` says to
+/// stop: what a probe waits on is never waited for past a Stop.
+pub(crate) fn wait_for<T>(
+    from: &mpsc::Receiver<T>,
+    deadline: Instant,
+    stopped: &dyn Fn() -> bool,
+) -> Result<T, Unwaited> {
+    loop {
+        if stopped() {
+            return Err(Unwaited::Stopped);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Unwaited::Late);
+        }
+        match from.recv_timeout(left.min(path::LOOK)) {
+            Ok(value) => return Ok(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Unwaited::Gone),
+        }
     }
 }
 
 /// Runs `program` with `args` and `env` under a supervisor, its input closed, for at most
-/// [`PROBE_WITHIN`]: whether it ended well, and the start of its output. `None` when it could not
-/// run or did not end in time, when it is ended.
+/// [`PROBE_WITHIN`]: whether it ended well, and the start of its output. `Some(None)` when it
+/// could not run or did not end in time; `None` once `stopped` says so. Either way it is ended.
 fn probe(
     program: &Path,
     args: &[&str],
     env: &BTreeMap<OsString, OsString>,
-) -> Option<(bool, String)> {
+    stopped: &dyn Fn() -> bool,
+) -> Option<Option<(bool, String)>> {
     let deadline = Instant::now() + PROBE_WITHIN;
     let (program, args, env) = (
         program.to_owned(),
@@ -185,7 +227,7 @@ fn probe(
     );
     // No line is ever written: the program's input closes as it starts.
     let (_, lines) = mpsc::channel::<String>();
-    let supervised = supervise::supervise(
+    let Ok(supervised) = supervise::supervise(
         move |_| {
             Ok(supervise::Invocation {
                 program: program.into(),
@@ -195,12 +237,17 @@ fn probe(
             })
         },
         lines,
-    )
-    .ok()?;
-    let left = || deadline.saturating_duration_since(Instant::now());
-    let Ok(started) = supervised.started.recv_timeout(left()) else {
-        supervised.tree.stop.now(Duration::ZERO);
-        return None;
+    ) else {
+        return Some(None);
+    };
+    let stop = supervised.tree.stop.clone();
+    let ended = |why: Unwaited| {
+        stop.now(Duration::ZERO);
+        (why != Unwaited::Stopped).then_some(None)
+    };
+    let started = match wait_for(&supervised.started, deadline, stopped) {
+        Ok(started) => started,
+        Err(why) => return ended(why),
     };
     let (output_tx, output) = mpsc::channel();
     std::thread::Builder::new()
@@ -215,16 +262,16 @@ fn probe(
             output_tx.send(text).ok();
         })
         .ok()?;
-    match supervised.exit.recv_timeout(left()) {
+    match wait_for(&supervised.exit, deadline, stopped) {
         Ok(supervise::Exit::Ended { success }) => {
-            let text = output.recv_timeout(left()).unwrap_or_default();
-            Some((success, text))
+            let text = wait_for(&output, deadline, stopped);
+            if text == Err(Unwaited::Stopped) {
+                return ended(Unwaited::Stopped);
+            }
+            Some(Some((success, text.unwrap_or_default())))
         }
-        Ok(supervise::Exit::NotStarted(_)) => None,
-        Err(_) => {
-            supervised.tree.stop.now(Duration::ZERO);
-            None
-        }
+        Ok(supervise::Exit::NotStarted(_)) => Some(None),
+        Err(why) => ended(why),
     }
 }
 
@@ -254,7 +301,7 @@ mod tests {
     fn look(provider: &ProviderInfo, dir: &Path) -> Found {
         let search = std::env::join_paths([dir, Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
         let env = BTreeMap::from([(OsString::from("PATH"), search.clone())]);
-        detect_on(provider, &search, &env)
+        detect_on(provider, &search, &env, &|| false).unwrap()
     }
 
     /// Each provider's program, as its row says to find it: found and usable, too old, not
@@ -295,7 +342,7 @@ mod tests {
 
             let empty = tempfile::tempdir().unwrap();
             let search = std::env::join_paths([empty.path()]).unwrap();
-            let missing = detect_on(provider, &search, &BTreeMap::new());
+            let missing = detect_on(provider, &search, &BTreeMap::new(), &|| false).unwrap();
             assert_eq!(missing, Found::Missing);
             assert!(
                 missing
@@ -304,6 +351,51 @@ mod tests {
                     .contains(provider.detect.install)
             );
         }
+    }
+
+    /// A stand-in for `program` whose probes run `version` and `signed_in` as shell commands.
+    fn scripted(program: &str, version: &str, signed_in: &str) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(program);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  --version) {version} ;;\n  *) {signed_in} ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    /// Fourth review of PR #232, finding 4: turning local agents off during a slow look still
+    /// ran the rest of it, sign-in check and all. A look told to stop ends the probe under way
+    /// at once and starts no other.
+    #[test]
+    fn a_stopped_look_ends_its_probe_and_starts_no_other() {
+        let provider = ProviderId::ClaudeCode.info();
+        let marker = tempfile::tempdir().unwrap();
+        let signed_in = marker.path().join("asked");
+        let dir = scripted(
+            provider.program,
+            "sleep 300",
+            &format!("touch {}", signed_in.display()),
+        );
+        let search =
+            std::env::join_paths([dir.path(), Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+        let env = BTreeMap::from([(OsString::from("PATH"), search.clone())]);
+        let began = Instant::now();
+        let stopped = move || began.elapsed() > Duration::from_millis(300);
+        assert_eq!(detect_on(provider, &search, &env, &stopped), None);
+        assert!(
+            began.elapsed() < PROBE_WITHIN / 2,
+            "ended with the Stop, not its time: {:?}",
+            began.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!signed_in.exists(), "the sign-in check never ran");
+        assert_eq!(detect(provider.id, false, &|| true), None, "nothing starts");
     }
 
     #[test]

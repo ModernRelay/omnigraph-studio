@@ -8,8 +8,14 @@
 //! an agent the look found unusable is not started, and the conversation says why. Each agent a
 //! look finds is then asked which models it has (`models.rs`); a look the person asks for
 //! forgets what they said, so they are asked again.
+//!
+//! Every look and every question of models lives as long as local agents stay on ([`Probes`]):
+//! turning them off ends the program a probe is running, starts no other, and drops what was
+//! under way unread (fourth review of PR #232, finding 4).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_provider::{Found, PROVIDERS, ProviderId};
@@ -22,8 +28,9 @@ use crate::live::{self, LiveEvent};
 pub(crate) const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 /// How a look finds a provider's program: [`agent_provider::detect`], or a stand-in in tests.
+/// `None`: it was stopped.
 #[derive(Clone, Copy)]
-pub(crate) struct Detector(pub fn(ProviderId, bool) -> Found);
+pub(crate) struct Detector(pub fn(ProviderId, bool, &dyn Fn() -> bool) -> Option<Found>);
 
 impl Global for Detector {}
 
@@ -31,6 +38,36 @@ impl Default for Detector {
     fn default() -> Self {
         Self(agent_provider::detect)
     }
+}
+
+/// The lifetime of the probes of local agents started while they are on: a look for them and
+/// each question of their models. It ends, for good, when local agents are turned off; probes
+/// started after have a new one.
+#[derive(Clone, Default)]
+pub(crate) struct Probes(Arc<AtomicBool>);
+
+impl Global for Probes {}
+
+impl Probes {
+    /// The lifetime a probe started now has.
+    pub(crate) fn current(cx: &mut App) -> Self {
+        cx.default_global::<Probes>().clone()
+    }
+
+    /// Whether it has ended: what a probe asks, between and during its programs.
+    pub(crate) fn ended(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Local agents were turned off: every probe under way ends, its program with it, and what it
+/// would have said is never taken in. The look under way is no longer under way, and the
+/// questions of models under way are asked again once local agents are on.
+pub(crate) fn stop_probes(cx: &mut App) {
+    let ended = std::mem::take(cx.default_global::<Probes>());
+    ended.0.store(true, Ordering::SeqCst);
+    cx.default_global::<AgentsFound>().looking = false;
+    crate::models::stopped(cx);
 }
 
 /// What the last look found, and whether one is under way.
@@ -65,15 +102,25 @@ pub(crate) fn look(fresh: bool, cx: &mut App) {
         crate::models::forget(cx);
     }
     let detect = cx.try_global::<Detector>().copied().unwrap_or_default().0;
-    let look = cx.background_spawn(async move {
-        PROVIDERS
-            .iter()
-            .map(|provider| (provider.id, detect(provider.id, fresh)))
-            .collect::<HashMap<_, _>>()
+    let life = Probes::current(cx);
+    let look = cx.background_spawn({
+        let life = life.clone();
+        async move {
+            let stopped = || life.ended();
+            // Each provider in turn, and none once it was stopped.
+            PROVIDERS
+                .iter()
+                .map_while(|provider| Some((provider.id, detect(provider.id, fresh, &stopped)?)))
+                .collect::<HashMap<_, _>>()
+        }
     });
     cx.spawn(async move |cx| {
         let found = look.await;
         cx.update(|cx| {
+            // A look stopped is not taken in, whole or in part.
+            if life.ended() {
+                return;
+            }
             let state = cx.default_global::<AgentsFound>();
             state.found = found;
             state.at = Some(Instant::now());
