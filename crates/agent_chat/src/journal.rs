@@ -392,11 +392,13 @@ pub fn records(bytes: &[u8]) -> Vec<Record> {
         .collect()
 }
 
-/// A record's line as appended: its JSON and a line's end.
-pub fn line(record: &Record) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(record).unwrap_or_default();
+/// A record's line as appended: its JSON and a line's end, or why it cannot be written; never
+/// an empty line in its place (fourth review of PR #232, finding 3).
+pub fn line(record: &Record) -> Result<Vec<u8>, String> {
+    let mut bytes = serde_json::to_vec(record)
+        .map_err(|error| format!("a step could not be written as JSON: {error}"))?;
     bytes.push(b'\n');
-    bytes
+    Ok(bytes)
 }
 
 /// The state a record's line makes, read without the rest of it.
@@ -490,7 +492,7 @@ mod tests {
         );
         let mut session = SavedSession::empty("s");
         session.journal = 1;
-        let bytes: Vec<u8> = records.iter().flat_map(line).collect();
+        let bytes: Vec<u8> = records.iter().flat_map(|r| line(r).unwrap()).collect();
         let replayed = replay(&mut session, super::records(&bytes));
         assert_eq!(replayed.applied, 3);
         assert_eq!(
@@ -521,11 +523,11 @@ mod tests {
             6,
             &[(0, Some(&reply("Hello, wor")), &reply("Hello, world"))],
         );
-        let mut bytes = line(&held);
-        bytes.extend(line(&next));
+        let mut bytes = line(&held).unwrap();
+        bytes.extend(line(&next).unwrap());
         bytes.extend(br#"{"seq":5,"after":4,"hea"#);
         bytes.push(b'\n');
-        bytes.extend(line(&after_gap));
+        bytes.extend(line(&after_gap).unwrap());
         let replayed = replay(&mut session, records(&bytes));
         assert_eq!(
             replayed,

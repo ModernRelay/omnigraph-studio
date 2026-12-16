@@ -3523,6 +3523,33 @@ fn the_composers_pills_keep_their_outlines(cx: &mut TestAppContext) {
     }
 }
 
+/// Fourth review of PR #232, finding 3: a folder whose path is not text could not be written
+/// with its session. It is never taken: the session keeps the folder it had, and says why.
+#[cfg(unix)]
+#[gpui::test]
+fn a_picked_folder_whose_path_is_not_text_is_not_taken(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStrExt as _;
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        hermetic(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let picked = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/work/caf\xe9"));
+    live.update(cx, |live, cx| live.set_folder(picked, cx));
+    cx.run_until_parked();
+    live.read_with(cx, |live, _| {
+        assert_eq!(live.folder, None, "not taken");
+        assert!(
+            format!("{:?}", live.conversation.entries).contains("path is text"),
+            "said"
+        );
+    });
+}
+
 /// A folder picked for a session is that session's: its next launch resolves there, it is
 /// written with the session and read back after a restart, and a session restored from what was
 /// written works there again.

@@ -1667,6 +1667,14 @@ impl LiveSession {
         if self.folder.as_ref() == Some(&folder) || !self.may_switch() {
             return;
         }
+        // A folder the session could not keep is never taken: its file would be refused.
+        if folder.to_str().is_none() {
+            let now = studio_motion::now(cx);
+            self.conversation
+                .apply(AgentEvent::Notice(crate::launch::NOT_TEXT.to_owned()), now);
+            self.after_change(cx);
+            return;
+        }
         crate::launch::check_folder(folder.clone(), true, cx);
         self.folder = Some(folder);
         if self.access == Access::Full {
