@@ -5766,44 +5766,63 @@ impl Workspace {
         .gap(px(studio_ui::ds::space::XS))
         .border_b_1()
         .border_color(hairline)
-        .children(dock.active_panel().map(|panel| {
-            // As a panel's status-bar button: its menu moves it to another dock. A panel of
-            // the right dock has no button, so its title carries the menu.
-            let (id, home, title) = (panel.id.clone(), panel.home, panel.title.clone());
-            let workspace = cx.entity().downgrade();
-            let selector = format!("dock-title-{id}");
-            right_click_menu(SharedString::from(format!("dock-title-menu-{id}")))
-                .trigger(move |_, _, _| {
-                    let selector = selector.clone();
-                    div().min_w_0().debug_selector(move || selector).child(
-                        studio_ui::ds::text::body(title.clone())
-                            .single_line()
-                            .truncate(),
-                    )
-                })
-                .menu(move |window, cx| {
-                    let (workspace, id) = (workspace.clone(), id.clone());
-                    ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        for to in docks_for(home) {
+        .debug_selector(move || format!("dock-header-{position:?}"))
+        // The title is the one child that gives way: it takes what the buttons leave and ends
+        // in an ellipsis, so a long title never pushes them out of the dock. Zed's
+        // `right_click_menu` lays itself out at its content's width, so the room is a box of
+        // its own around it.
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .children(dock.active_panel().map(|panel| {
+                    // As a panel's status-bar button: its menu moves it to another dock. A panel of
+                    // the right dock has no button, so its title carries the menu.
+                    let (id, home, title) = (panel.id.clone(), panel.home, panel.title.clone());
+                    let workspace = cx.entity().downgrade();
+                    let selector = format!("dock-title-{id}");
+                    right_click_menu(SharedString::from(format!("dock-title-menu-{id}")))
+                        .trigger(move |_, _, _| {
+                            let selector = selector.clone();
+                            div().min_w_0().debug_selector(move || selector).child(
+                                studio_ui::ds::text::body(title.clone())
+                                    .single_line()
+                                    .truncate(),
+                            )
+                        })
+                        .menu(move |window, cx| {
                             let (workspace, id) = (workspace.clone(), id.clone());
-                            menu = menu.toggleable_entry(
-                                to.label(),
-                                to == position,
-                                IconPosition::Start,
-                                None,
-                                move |_, cx| {
-                                    workspace
-                                        .update(cx, |w, cx| w.dock_panel(id.clone(), to, cx))
-                                        .ok();
-                                },
-                            );
-                        }
-                        menu
-                    })
-                })
+                            ContextMenu::build(window, cx, move |mut menu, _, _| {
+                                for to in docks_for(home) {
+                                    let (workspace, id) = (workspace.clone(), id.clone());
+                                    menu = menu.toggleable_entry(
+                                        to.label(),
+                                        to == position,
+                                        IconPosition::Start,
+                                        None,
+                                        move |_, cx| {
+                                            workspace
+                                                .update(cx, |w, cx| {
+                                                    w.dock_panel(id.clone(), to, cx)
+                                                })
+                                                .ok();
+                                        },
+                                    );
+                                }
+                                menu
+                            })
+                        })
+                })),
+        )
+        .children(dock.active_panel().and_then(|panel| {
+            panel.actions.clone().map(|actions| {
+                div()
+                    .flex_none()
+                    .debug_selector(move || format!("dock-actions-{position:?}"))
+                    .child(actions)
+            })
         }))
-        .child(div().flex_1())
-        .children(dock.active_panel().and_then(|panel| panel.actions.clone()))
         .child(
             div()
                 .flex_none()
@@ -5832,20 +5851,25 @@ impl Workspace {
                 ),
         )
         .child(
-            IconButton::new(
-                SharedString::from(format!("hide-dock-{position:?}")),
-                IconName::Close,
-            )
-            .tip_fn(move |_, cx| {
-                studio_ui::ds::tooltip_for_action_view(
-                    hide_label,
-                    toggle_action(position).as_ref(),
-                    cx,
-                )
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.set_dock_open(position, false, window, cx)
-            })),
+            div()
+                .flex_none()
+                .debug_selector(move || format!("hide-dock-{position:?}"))
+                .child(
+                    IconButton::new(
+                        SharedString::from(format!("hide-dock-{position:?}")),
+                        IconName::Close,
+                    )
+                    .tip_fn(move |_, cx| {
+                        studio_ui::ds::tooltip_for_action_view(
+                            hide_label,
+                            toggle_action(position).as_ref(),
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_dock_open(position, false, window, cx)
+                    })),
+                ),
         )
     }
 
