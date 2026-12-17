@@ -143,6 +143,9 @@ struct Stored {
     /// Whether the tab showed other values than the view as saved when it last said so, so a
     /// keystroke in a parameter redraws the tab only when that changes.
     view_changed: bool,
+    /// A view just opened runs once the catalog says its query reads and its parameters are
+    /// filled ([`QueryEditor::run_view_when_ready`]).
+    run_view: bool,
 }
 
 /// The saved view (spec 024) a file's tab shows: one of its queries, run with the view's values.
@@ -1038,6 +1041,7 @@ impl QueryEditor {
             pending: Map::new(),
             view,
             view_changed: false,
+            run_view: false,
         };
         // A restored tab is made before anything asked for the catalog it reads its query from.
         session.update(cx, |session, cx| session.want_stored_queries(cx));
@@ -2742,7 +2746,42 @@ impl QueryEditor {
         self.sync_stored_params(window, cx);
         // Before a run, the result area says whether the query writes.
         self.redraw_expected(cx);
+        self.run_stored_view(window, cx);
         cx.notify();
+    }
+
+    /// A stored query's view opened now runs, as a file's view does (spec 024), once Studio
+    /// knows it: when the graph's catalog is read and says the query reads, and its parameters
+    /// are filled. A query that writes never runs by being opened; the person runs it.
+    pub(crate) fn run_view_when_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(stored) = &mut self.stored
+            && stored.view.is_some()
+        {
+            stored.run_view = true;
+        }
+        self.run_stored_view(window, cx);
+    }
+
+    /// The opening's run, decided once, the first time the catalog is known: it runs then, or
+    /// never. A view whose values do not fill its parameters waits for the person, who runs it
+    /// when they have filled them; a later reading of the catalog does not run it for them.
+    fn run_stored_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).stored_queries.loaded().is_none() {
+            return;
+        }
+        let Some(stored) = &mut self.stored else {
+            return;
+        };
+        if !std::mem::take(&mut stored.run_view) {
+            return;
+        }
+        let Some(stored) = &self.stored else {
+            return;
+        };
+        if stored.gone || stored.entry.mutation || self.prepare_stored(stored, false, cx).is_err() {
+            return;
+        }
+        self.run(&Run, window, cx);
     }
 
     fn prepare_stored(&self, stored: &Stored, explain: bool, cx: &App) -> Result<Prepared, String> {
@@ -7589,6 +7628,231 @@ mod tests {
                 let saved = editor.serialize(cx).unwrap();
                 assert_eq!(saved.data["values"], json!({"title": "CEO", "limit": 5}));
             });
+        }
+
+        /// A stored query's view, opened, runs once the catalog says its query reads and its
+        /// parameters are filled, as a file's view does; one whose query writes is not run by
+        /// being opened (spec 055, Agent task 5).
+        #[gpui::test]
+        async fn a_stored_query_view_that_reads_runs_when_opened(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            for (mutation, runs) in [(false, true), (true, false)] {
+                let (session, asked) = served(cx, Vec::new());
+                let entry = QueryCatalogEntry {
+                    name: "people_titled".into(),
+                    tool_name: None,
+                    description: None,
+                    instruction: None,
+                    mutation,
+                    params: vec![ParamDescriptor {
+                        name: "title".into(),
+                        ..param(ParamKind::String)
+                    }],
+                };
+                let graph = session.read_with(cx, |session, _| session.overrides_key());
+                let mut params = Map::new();
+                params.insert("title".into(), json!("Founder"));
+                let query = studio_settings::ViewQuery {
+                    stored: "people_titled".into(),
+                    params: params.clone(),
+                    ..Default::default()
+                };
+                let id = cx.update(|cx| {
+                    let mut id = None;
+                    studio_settings::update(cx, |settings| {
+                        id = settings.save_query_view(
+                            &graph,
+                            &format!("Founders {mutation}"),
+                            query,
+                        );
+                    });
+                    id.expect("the view is saved")
+                });
+                let catalog = entry.clone();
+                session.update(cx, |session, _| {
+                    session.stored_queries = graph_store::Loadable::Loaded(Arc::new(vec![catalog]));
+                });
+                let (editor, cx) = cx.add_window_view(move |window, cx| {
+                    QueryEditor::new_stored(1, session, entry, Some(id), window, cx)
+                });
+                editor.update_in(cx, |editor, window, cx| {
+                    editor.fill_params(&params, window, cx);
+                    editor.run_view_when_ready(window, cx);
+                });
+                cx.run_until_parked();
+                let posted = asked.lock().unwrap().iter().any(|asked| {
+                    asked.starts_with("POST") && asked.ends_with("/queries/people_titled")
+                });
+                assert_eq!(posted, runs, "a query that writes: {mutation}");
+            }
+        }
+
+        /// A view whose values do not fill its query's parameters does not run when opened,
+        /// and its run is not left waiting: once the person fills them, a later reading of the
+        /// catalog runs nothing for them; the person's own run does.
+        #[gpui::test]
+        async fn a_views_run_is_decided_once_when_it_opens(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = served(cx, Vec::new());
+            let entry = QueryCatalogEntry {
+                name: "people_titled".into(),
+                tool_name: None,
+                description: None,
+                instruction: None,
+                mutation: false,
+                params: vec![ParamDescriptor {
+                    name: "title".into(),
+                    ..param(ParamKind::String)
+                }],
+            };
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let query = studio_settings::ViewQuery {
+                stored: "people_titled".into(),
+                ..Default::default()
+            };
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_query_view(&graph, "No title", query);
+                });
+                id.expect("the view is saved")
+            });
+            let catalog = entry.clone();
+            session.update(cx, |session, _| {
+                session.stored_queries = graph_store::Loadable::Loaded(Arc::new(vec![catalog]));
+            });
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::new_stored(1, session, entry, Some(id), window, cx)
+            });
+            let posts = || {
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|asked| {
+                        asked.starts_with("POST") && asked.ends_with("/queries/people_titled")
+                    })
+                    .count()
+            };
+            editor.update_in(cx, |editor, window, cx| {
+                editor.run_view_when_ready(window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(posts(), 0, "a required parameter is empty");
+
+            let mut filled = Map::new();
+            filled.insert("title".into(), json!("Founder"));
+            editor.update_in(cx, |editor, window, cx| {
+                editor.fill_params(&filled, window, cx);
+                editor.catalog_changed(window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(posts(), 0, "the catalog read again runs nothing");
+
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| editor.catalog_changed(window, cx));
+            cx.run_until_parked();
+            assert_eq!(posts(), 1, "the person's run alone");
+        }
+
+        /// OpenStoredQuery opens a saved view only when it is one of that query's: an id no
+        /// view of the graph has, or a view of another query, is refused with why, and nothing
+        /// opens or runs; the view's own query opens it (spec 055, Agent task 5).
+        #[gpui::test]
+        async fn a_stored_query_opens_only_its_own_views(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+                crate::init(cx);
+            });
+            let (session, asked) = served(cx, Vec::new());
+            let entry = |name: &str, params: Vec<ParamDescriptor>| QueryCatalogEntry {
+                name: name.into(),
+                tool_name: None,
+                description: None,
+                instruction: None,
+                mutation: false,
+                params,
+            };
+            let titled = vec![ParamDescriptor {
+                name: "title".into(),
+                ..param(ParamKind::String)
+            }];
+            let catalog = vec![
+                entry("everyone", Vec::new()),
+                entry("people_titled", titled),
+            ];
+            session.update(cx, |session, _| {
+                session.stored_queries = graph_store::Loadable::Loaded(Arc::new(catalog));
+            });
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let mut params = Map::new();
+            params.insert("title".into(), json!("Founder"));
+            let query = studio_settings::ViewQuery {
+                stored: "people_titled".into(),
+                params,
+                ..Default::default()
+            };
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_query_view(&graph, "Founders", query);
+                });
+                id.expect("the view is saved")
+            });
+            let (workspace, cx) = cx.add_window_view(studio_workspace::Workspace::new);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.start_with_no_saved_tabs();
+                workspace.set_session(session, window, cx);
+            });
+            cx.run_until_parked();
+            let open = |args: Value, cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| {
+                    studio_actions::registry::listen(cx);
+                    studio_actions::registry::dispatch(
+                        "studio_graph::OpenStoredQuery",
+                        Some(args),
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                });
+                cx.run_until_parked();
+                cx.update(|_, cx| studio_actions::registry::declined(cx))
+            };
+            assert_eq!(
+                open(json!({"name": "everyone", "view": "nope"}), cx).as_deref(),
+                Some("everyone has no saved view nope in this graph.")
+            );
+            assert_eq!(
+                open(json!({"name": "everyone", "view": id}), cx).as_deref(),
+                Some("“Founders” is not a view of the stored query everyone.")
+            );
+            let posted = || {
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|asked| asked.starts_with("POST") && asked.contains("/queries/"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert!(posted().is_empty(), "nothing ran: {:?}", posted());
+            let tabs = workspace.read_with(cx, |workspace, _| workspace.tab_ids().len());
+            assert_eq!(tabs, 0, "nothing opened");
+
+            assert_eq!(open(json!({"name": "people_titled", "view": id}), cx), None);
+            assert_eq!(posted().len(), 1, "the view of its own query runs");
         }
 
         /// A saved view of a stored query (spec 024): its tab is named and keyed by the view,

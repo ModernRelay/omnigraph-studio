@@ -349,6 +349,16 @@ pub mod workspace {
     }
     entry!(OpenViewAt: agents(AgentEffect::Window));
 
+    /// Close one tab by its id, as the workspace snapshot names it (`tab:12`), wherever it is
+    /// in the window, a graph open behind included. A tab with unsaved work asks first, as
+    /// closing it with ⌘W does; behind, where that cannot be asked, it is declined.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    pub struct CloseTab {
+        pub tab: String,
+    }
+    entry!(CloseTab: agents(AgentEffect::Window).unbound());
+
     actions!(
         studio,
         [
@@ -368,6 +378,11 @@ pub mod workspace {
             ShowKeyBindings: person(Window),
             /// Show Studio's log file in the file manager.
             RevealLog: person(Outside).unbound(),
+            /// Install the `omnigraph-studio` command, so a terminal, and an agent it runs, can
+            /// reach Studio: a link in /usr/local/bin on macOS (asking for your password when
+            /// the folder needs it), a link in ~/.local/bin on Linux, and Studio's folder on
+            /// your PATH on Windows. A file already there that is not a link is left alone.
+            InstallCommand: person(Outside).unbound(),
             /// Step GPUI's frame-time overlay through its views and off again, in a build
             /// with the `perf` feature.
             ToggleFrameOverlay: person(Window),
@@ -431,7 +446,9 @@ pub mod workspace {
     pub struct OpenLink {
         pub url: String,
     }
-    entry!(OpenLink: agents(AgentEffect::Window).unbound());
+    // It opens where the link's graph is, in any window, and may add a graph to the list (once
+    // the person agrees), which is not what a window shows: agents have `ShowLink` (spec 055).
+    entry!(OpenLink: person(Outside).unbound());
 
     /// Open a graph of your list, by its address's key (spec 053): in this window, or in a
     /// window of its own with `new_window`. A graph a window has open already is shown there.
@@ -442,7 +459,28 @@ pub mod workspace {
         #[serde(default)]
         pub new_window: bool,
     }
-    entry!(OpenListedGraph: agents(AgentEffect::Window).unbound());
+    // It brings another window to the front, or opens one: agents act in the window they name,
+    // with `ShowListedGraph` (spec 055).
+    entry!(OpenListedGraph: person(Window).unbound());
+
+    /// Show what an `omnigraph-studio://` link names in this window: a graph of your list, a
+    /// node or a query to read. Nothing is added to your list: a link to a graph not in it is
+    /// declined, and so is one to a graph another window has open, which is shown there.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio)]
+    pub struct ShowLink {
+        pub url: String,
+    }
+    entry!(ShowLink: agents(AgentEffect::Window).unbound());
+
+    /// Show a graph of your list in this window, by its address's key, as the workspace
+    /// snapshot names it. A graph another window has open is declined: it is shown there.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio)]
+    pub struct ShowListedGraph {
+        pub key: String,
+    }
+    entry!(ShowListedGraph: agents(AgentEffect::Window).unbound());
 
     /// Take a graph out of your list, by its address's key, and delete what Studio keeps of it
     /// on this computer: its tabs, drafts and saved queries. The graph itself is not touched.
@@ -607,10 +645,10 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
-        /// Filters a new table opens with, as a table saves them; an open table is left as it
-        /// is, since it may hold other work.
+        /// Filters a new table opens with, as a saved view keeps them; an open table is left as
+        /// it is, since it may hold other work.
         #[serde(default)]
-        pub filters: Option<serde_json::Value>,
+        pub filters: Option<Vec<crate::views::SavedFilter>>,
         /// With `filter_id`: open the filtered rows in a tab of their own, which can be closed,
         /// and leave the type's open table as it is.
         #[serde(default)]
@@ -660,9 +698,9 @@ pub mod graph {
         /// The type it reads, and the table it came from; none for a query's result.
         #[serde(default)]
         pub type_name: Option<String>,
-        /// The filters it reads under, as a table keeps them.
+        /// The filters it reads under, as a saved view keeps them.
         #[serde(default)]
-        pub filters: Option<serde_json::Value>,
+        pub filters: Option<Vec<crate::views::SavedFilter>>,
         /// The nodes it holds, when they are listed rather than read.
         #[serde(default)]
         pub nodes: Option<Vec<ResultNode>>,
@@ -689,12 +727,12 @@ pub mod graph {
         /// The set in words, as its tab names it: "Note, design".
         pub title: String,
         pub type_name: String,
-        /// The filters it reads under, as a table keeps them.
+        /// The filters it reads under, as a saved view keeps them.
         #[serde(default)]
-        pub filters: Option<serde_json::Value>,
-        /// The order it reads in: `{"property", "descending"}`, as a table keeps it.
+        pub filters: Option<Vec<crate::views::SavedFilter>>,
+        /// The order it reads in, as a saved view keeps it.
         #[serde(default)]
-        pub sort: Option<serde_json::Value>,
+        pub sort: Option<crate::views::SavedSort>,
         /// The rows it holds, by id, when they are listed rather than read.
         #[serde(default)]
         pub ids: Option<Vec<String>>,

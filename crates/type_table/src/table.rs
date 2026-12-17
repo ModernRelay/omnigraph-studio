@@ -1877,19 +1877,8 @@ impl TypeTable {
         studio_settings::SavedView {
             name: String::new(),
             type_name: self.type_name.clone(),
-            filters: self
-                .filters
-                .iter()
-                .map(|filter| studio_settings::SavedFilter {
-                    property: filter.property.clone(),
-                    op: filter.op.key().to_owned(),
-                    value: filter.value.clone(),
-                })
-                .collect(),
-            sort: self.sort.as_ref().map(|sort| studio_settings::SavedSort {
-                property: sort.property.clone(),
-                descending: sort.descending,
-            }),
+            filters: crate::saved_filters(&self.filters),
+            sort: self.sort.as_ref().map(crate::saved_sort),
             group_by: self.grouping.as_ref().map(|g| g.property.clone()),
             hidden: self.layout.hidden.clone(),
             order: self.layout.order.clone(),
@@ -7887,9 +7876,7 @@ impl TypeTable {
         Box::new(studio_actions::graph::ShowSetInTree {
             title,
             type_name: Some(self.type_name.clone()),
-            filters: (!self.filters.is_empty())
-                .then(|| serde_json::to_value(&self.filters).ok())
-                .flatten(),
+            filters: (!self.filters.is_empty()).then(|| crate::saved_filters(&self.filters)),
             nodes,
             total,
             at_commit: self.at_commit.clone(),
@@ -7924,15 +7911,19 @@ impl TypeTable {
         Some(Box::new(studio_actions::graph::ShowSetInCards {
             title,
             type_name: self.type_name.clone(),
-            filters: (ids.is_none() && !filters.is_empty())
-                .then(|| serde_json::to_value(filters).ok())
-                .flatten(),
-            sort: self.sort.as_ref().filter(|_| ids.is_none()).map(|sort| {
-                serde_json::json!({"property": sort.property, "descending": sort.descending})
-            }),
+            filters: (ids.is_none() && !filters.is_empty()).then(|| crate::saved_filters(filters)),
+            sort: self
+                .sort
+                .as_ref()
+                .filter(|_| ids.is_none())
+                .map(crate::saved_sort),
             ids,
             at_commit: self.at_commit.clone(),
-            snapshot: self.paging.pinned.clone().filter(|_| self.at_commit.is_none()),
+            snapshot: self
+                .paging
+                .pinned
+                .clone()
+                .filter(|_| self.at_commit.is_none()),
             select: self.cursor_row().map(|row| row.id.clone()),
             preview: true,
         }))
@@ -17306,9 +17297,11 @@ mod tests {
                 .expect("the Cards action");
             assert_eq!(
                 cards.filters,
-                Some(serde_json::json!([
-                    { "property": "born", "op": "Today", "value": null }
-                ]))
+                Some(vec![studio_settings::SavedFilter {
+                    property: "born".into(),
+                    op: "today".into(),
+                    value: serde_json::Value::Null,
+                }])
             );
             assert_eq!(cards.title, "Person, born is today");
         });

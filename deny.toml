@@ -38,6 +38,9 @@ allow = [
     "CC0-1.0",
     "BSL-1.0",
     "CDLA-Permissive-2.0",
+    # The Zero-Clause BSD licence: no conditions at all, so GPL compatible. `interprocess`'s
+    # `recvmsg` and `doctest-file`, for the control socket's named pipe on Windows (spec 055).
+    "0BSD",
 ]
 # "BSL-1.0" above is the Boost licence. The Business Source License is not an SPDX identifier
 # cargo-deny allows; review any crate that declares it and refuse it.

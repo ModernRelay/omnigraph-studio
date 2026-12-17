@@ -114,6 +114,11 @@ fn init(cx: &mut TestAppContext) {
     });
 }
 
+/// Filters as actions and saved tabs write them.
+fn written(filters: Value) -> Vec<studio_settings::SavedFilter> {
+    serde_json::from_value(filters).expect("filters as they are written")
+}
+
 fn opening(type_name: &str) -> ShowSetInCards {
     ShowSetInCards {
         title: type_name.into(),
@@ -1023,7 +1028,10 @@ async fn an_empty_page_that_is_not_the_last_reads_on(cx: &mut TestAppContext) {
         cx,
     );
     let sorted = ShowSetInCards {
-        sort: Some(json!({ "property": "written", "descending": false })),
+        sort: Some(studio_settings::SavedSort {
+            property: "written".into(),
+            descending: false,
+        }),
         ..opening("Note")
     };
     let (cards, cx) = open(session, sorted, cx);
@@ -1364,7 +1372,10 @@ async fn retry_with_no_row_shown_reads_the_page_again_at_the_pin(cx: &mut TestAp
     );
     // Opened from a table that read commit c0.
     let sorted = ShowSetInCards {
-        sort: Some(json!({ "property": "written", "descending": false })),
+        sort: Some(studio_settings::SavedSort {
+            property: "written".into(),
+            descending: false,
+        }),
         snapshot: Some("c0".into()),
         ..opening("Note")
     };
@@ -2274,10 +2285,13 @@ async fn a_date_preset_is_resolved_at_each_read_and_saved_as_itself(cx: &mut Tes
         let saved = Item::serialize(cards, cx).expect("saved");
         assert_eq!(
             saved.data["filters"],
-            json!([{ "property": "due", "op": "Today", "value": null }]),
-            "and saved as it"
+            json!([{ "property": "due", "op": "today", "value": null }]),
+            "and saved as it, by its key"
         );
-        assert_eq!(cards.opening().filters, saved.data.get("filters").cloned());
+        assert_eq!(
+            cards.opening().filters,
+            serde_json::from_value(saved.data["filters"].clone()).unwrap()
+        );
     });
     // The days of the read: today's, whichever side of midnight the test ran.
     let days = |now| crate::model::preset_range(FilterOp::Today, Some(ScalarKind::Date), now);
@@ -2309,11 +2323,14 @@ async fn a_filter_the_schema_lost_is_dropped_and_said(cx: &mut TestAppContext) {
     let (session, writer, served) = session_served(NOTES, notes_under(12), cx);
     // A saved tab whose filter names a property the schema never had.
     let mut saved = opening("Note");
-    saved.filters = Some(json!([
-        { "property": "topic", "op": "Eq", "value": "design" },
-        { "property": "title", "op": "Contains", "value": "1" },
-    ]));
-    saved.sort = Some(json!({ "property": "title", "descending": true }));
+    saved.filters = Some(written(json!([
+        { "property": "topic", "op": "eq", "value": "design" },
+        { "property": "title", "op": "contains", "value": "1" },
+    ])));
+    saved.sort = Some(studio_settings::SavedSort {
+        property: "title".into(),
+        descending: true,
+    });
     let (cards, cx) = open(session.clone(), saved, cx);
     let title = Filter {
         property: "title".into(),
@@ -2739,6 +2756,96 @@ async fn typing_a_filter_draws_the_cards_no_times(cx: &mut TestAppContext) {
     assert_eq!(grid_renders(&cards, cx), before + 3, "and no more");
 }
 
+/// A Cards tab saved before filters were written by key, its operators by name, comes back
+/// with them read by key (spec 055): the one place the old spelling is read.
+#[test]
+fn a_tab_saved_with_operators_by_name_comes_back_with_them() {
+    let saved = json!({
+        "title": "Task, due is this week",
+        "type_name": "Task",
+        "filters": [
+            { "property": "name", "op": "Contains", "value": "Task" },
+            { "property": "due", "op": "ThisWeek", "value": null }
+        ],
+        "sort": { "property": "points", "descending": true },
+        "format": { "size": "large" }
+    });
+    let (opening, _) = crate::saved_cards(&saved).expect("the tab comes back");
+    let ops: Vec<String> = opening
+        .filters
+        .unwrap()
+        .into_iter()
+        .map(|filter| filter.op)
+        .collect();
+    assert_eq!(ops, ["contains", "this_week"]);
+}
+
+/// The same filtered set asked for twice, as an agent sends it by name (spec 055), is one tab:
+/// the tab's key is written from the filters it holds in the spelling the call used. A filter
+/// missing a field does not build the action at all, so nothing opens unfiltered.
+#[gpui::test]
+async fn the_same_filtered_cards_asked_for_twice_are_one_tab(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(crate::init);
+    let (session, _) = session_with_files(NOTES, notes_under(12), None, cx);
+    cx.run_until_parked();
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.start_with_no_saved_tabs();
+        workspace.set_session(session.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    let args = json!({
+        "title": "Note, title contains 1",
+        "type_name": "Note",
+        "filters": [{"property": "title", "op": "contains", "value": "1"}],
+        "sort": {"property": "title", "descending": true}
+    });
+    for _ in 0..2 {
+        cx.update(|window, cx| {
+            studio_actions::registry::dispatch(
+                "studio_graph::ShowSetInCards",
+                Some(args.clone()),
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        settle(cx);
+    }
+    let tabs = workspace.read_with(cx, |workspace, _| workspace.items().len());
+    assert_eq!(tabs, 1, "one tab for one set");
+    let filters = workspace.read_with(cx, |workspace, cx| {
+        let cards = workspace.items()[0]
+            .to_any()
+            .downcast::<TypeCards>()
+            .expect("a Cards tab");
+        cards.read(cx).filters.clone()
+    });
+    assert_eq!(filters.len(), 1, "opened under its filter");
+    assert_eq!(filters[0].op, FilterOp::Contains);
+
+    let missing = json!({
+        "title": "Note", "type_name": "Note",
+        "filters": [{"property": "title", "op": "contains"}]
+    });
+    let refused = cx.update(|window, cx| {
+        studio_actions::registry::dispatch(
+            "studio_graph::ShowSetInCards",
+            Some(missing),
+            window,
+            cx,
+        )
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(studio_actions::registry::Refused::Arguments(_))
+        ),
+        "a filter without its value is refused: {refused:?}"
+    );
+}
+
 /// A preview tab is replaced by the next preview until the person changes its filters, its
 /// order or its format: then it is theirs, and the next preview opens beside it (spec 020).
 #[gpui::test]
@@ -2858,8 +2965,8 @@ async fn a_saved_tab_comes_back_with_its_filters_order_and_format(cx: &mut TestA
     assert_eq!(
         saved.data["filters"],
         json!([
-            { "property": "name", "op": "Contains", "value": "Task" },
-            { "property": "due", "op": "ThisWeek", "value": null },
+            { "property": "name", "op": "contains", "value": "Task" },
+            { "property": "due", "op": "this_week", "value": null },
         ])
     );
     assert_eq!(
@@ -4057,7 +4164,7 @@ async fn a_saved_tab_keeps_an_answers_filters_as_ordinary_ones(cx: &mut TestAppC
     let saved = cards.read_with(cx, |cards, cx| Item::serialize(cards, cx).expect("saved"));
     assert_eq!(
         saved.data["filters"],
-        json!([{ "property": "title", "op": "Contains", "value": "1" }])
+        json!([{ "property": "title", "op": "contains", "value": "1" }])
     );
     assert_eq!(
         saved.data["sort"],
@@ -4185,7 +4292,9 @@ async fn a_preset_is_resolved_once_for_every_page_of_a_reading(cx: &mut TestAppC
     crate::filter_bar::set_clock(Some(before_midnight));
     let (session, _, served) = session_served(EVENTS, events_answering(5000), cx);
     let mut saved = opening("Event");
-    saved.filters = Some(json!([{ "property": "day", "op": "Today", "value": null }]));
+    saved.filters = Some(written(
+        json!([{ "property": "day", "op": "today", "value": null }]),
+    ));
     let (cards, cx) = open(session, saved, cx);
     let days = |read: &Value| json!([read["params"]["f0"], read["params"]["f0_end"]]);
     let pages = served.sent("studio_page");

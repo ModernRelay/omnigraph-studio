@@ -4,6 +4,8 @@
 mod about;
 mod activity;
 mod cloud_settings;
+mod command_line;
+mod control_status;
 pub mod deep_link;
 #[cfg(debug_assertions)]
 mod design_gallery;
@@ -35,11 +37,19 @@ use graph_store::graph_list::{At, Entry, Origin};
 use studio_actions::registry;
 use studio_actions::update::{CheckForUpdates, DownloadUpdate, RestartToUpdate, ViewReleaseNotes};
 use studio_actions::workspace::{
-    About, DecreaseFontSize, IncreaseFontSize, NewWindow, OpenLink, OpenSettings, Quit,
-    ResetFontSize, RevealLog,
+    About, DecreaseFontSize, IncreaseFontSize, InstallCommand, NewWindow, OpenLink, OpenSettings,
+    Quit, ResetFontSize, RevealLog,
 };
 use studio_update::{UpdateState, Updater};
 use studio_workspace::{SavedGraph, SavedWindow, ToastKind, Workspace};
+
+/// Whether `arg` is one Studio's platforms start it with: an `omnigraph-studio://` link (the
+/// Linux desktop entry's `%u`, the Windows URL protocol's `"%1"`) or the process serial number
+/// older macOS passes (`-psn_…`). Any other argument is a command for the client (spec 055).
+pub fn launches_app(arg: &str) -> bool {
+    !deep_link::links_in_args([std::ffi::OsString::from(arg)]).is_empty()
+        || arg.starts_with("-psn_")
+}
 
 /// Sets up settings, themes, the editor, keymaps, the server registry and every feature.
 pub fn init(cx: &mut App) {
@@ -69,6 +79,8 @@ pub fn init(cx: &mut App) {
     query_editor::init(cx);
     review::init(cx);
     history::init(cx);
+    // Last: the control socket runs only the actions the crates above registered (spec 055).
+    studio_control::init(cx);
 
     #[cfg(debug_assertions)]
     studio_workspace::register_item_kind(cx, "design-system", |_, workspace, window, cx| {
@@ -191,6 +203,30 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &OpenSettings, window, cx| {
             open_settings(workspace, window, cx);
         });
+        // In the window it was asked in, which says what happened; off the main thread, since
+        // macOS may ask for a password (spec 055, The command).
+        workspace.register_action(|_, _: &InstallCommand, _, cx| {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let home = std::env::home_dir().unwrap_or_default();
+            let placement = command_line::Placement::here(&exe, &home);
+            cx.spawn(async move |this, cx| {
+                let at = placement.clone();
+                let outcome = cx
+                    .background_spawn(async move { command_line::install(&exe, &at) })
+                    .await;
+                let kind = if outcome.is_ok() {
+                    ToastKind::Info
+                } else {
+                    ToastKind::Error
+                };
+                let message = command_line::said(&outcome, &placement);
+                this.update(cx, |workspace, cx| workspace.show_toast(kind, message, cx))
+                    .ok();
+            })
+            .detach();
+        });
         workspace.register_action_when(
             |workspace, _| workspace.session().is_some(),
             |workspace, _: &studio_actions::workspace::CopyLink, _, cx| copy_link(workspace, cx),
@@ -205,6 +241,10 @@ pub fn init(cx: &mut App) {
                 )))
             },
         );
+        // While the person lets other programs control Studio, the status bar says so (spec 055).
+        let this = cx.entity().downgrade();
+        let status = cx.new(|_| control_status::ControlStatus::new(this));
+        workspace.add_status_item(status.into(), studio_control::enabled, cx);
         if let Some(updater) = Updater::global(cx) {
             let status = cx.new(|cx| update_status::UpdateStatus::new(updater.clone(), cx));
             workspace.add_status_item(
@@ -2537,6 +2577,283 @@ mod start_tests {
             registry.add_entry(entry, cx);
             address
         })
+    }
+
+    /// An agent's call through the control socket (spec 055): `do` with `args` in `window`,
+    /// answered as the control socket answers it.
+    fn socket_do(
+        name: &str,
+        args: serde_json::Value,
+        window: &str,
+        cx: &mut TestAppContext,
+    ) -> studio_control::protocol::Answer {
+        let call = studio_control::protocol::Call {
+            id: serde_json::json!(1),
+            method: "do".into(),
+            params: serde_json::json!({"name": name, "args": args, "window": window}),
+        };
+        let task =
+            cx.update(|cx| cx.spawn(async move |cx| studio_control::answer(&call, cx).await));
+        cx.run_until_parked();
+        cx.foreground_executor().block_test(task)
+    }
+
+    /// Two windows, each with its id as the control socket names it.
+    type Windows = [(WindowHandle<Workspace>, String); 2];
+
+    /// Two windows of a Studio whose list holds `notes` and `people` on one server and
+    /// `tasks` on another, the control socket enabled: the first shows `notes`, the second
+    /// `people`. Their ids as the control socket names them, and the list's addresses.
+    fn two_windows(cx: &mut TestAppContext) -> (Windows, [Address; 3], Entity<ConnectionRegistry>) {
+        let (registry, servers, _asked) = studio_with_servers(cx);
+        cx.update(|cx| {
+            studio_settings::keep_changes_in_memory(cx);
+            studio_settings::update(cx, |settings| settings.control.enabled = true);
+            listed_graphs::init(cx);
+        });
+        let notes = listed(&servers[0], "notes", cx);
+        let people = listed(&servers[0], "people", cx);
+        let tasks = listed(&servers[1], "tasks", cx);
+        let windows = [&notes, &people].map(|address| {
+            let handle = cx.add_window(|window, cx| {
+                let mut workspace = Workspace::new(window, cx);
+                workspace.start_with_no_saved_tabs();
+                workspace
+            });
+            let key = address.key();
+            handle
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(studio_actions::workspace::OpenListedGraph {
+                            key,
+                            new_window: false,
+                        }),
+                        cx,
+                    )
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let id = studio_workspace::workspace_snapshot::window_id(handle.into());
+            (handle, id)
+        });
+        (windows, [notes, people, tasks], registry)
+    }
+
+    /// The graph each window shows.
+    fn shown(windows: &Windows, cx: &mut TestAppContext) -> Vec<String> {
+        windows
+            .iter()
+            .map(|(handle, _)| {
+                handle
+                    .read_with(cx, |workspace, cx| {
+                        workspace
+                            .session()
+                            .map(|session| session.read(cx).graph_id.clone())
+                            .unwrap_or_default()
+                    })
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// With Studio's own handlers and two windows, an agent's call acts in the window it names
+    /// or is declined there, saying why; it never moves another window, and never adds to the
+    /// list. Opening a link or a graph as the person does, in whichever window, is the
+    /// person's alone.
+    #[gpui::test]
+    fn an_agents_call_acts_only_in_the_window_it_names(cx: &mut TestAppContext) {
+        let (windows, [notes, people, tasks], registry) = two_windows(cx);
+        assert_eq!(shown(&windows, cx), ["notes", "people"]);
+        let second = windows[1].1.clone();
+
+        // `notes` is the first window's: the second does not take it.
+        let taken = socket_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": notes.key()}),
+            &second,
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(taken.code, studio_control::protocol::Code::Declined);
+        assert!(taken.message.contains(&windows[0].1), "{}", taken.message);
+        assert_eq!(shown(&windows, cx), ["notes", "people"], "nothing moved");
+
+        // A graph no window has opens in the window named, which says so.
+        let opened = socket_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": tasks.key()}),
+            &second,
+            cx,
+        )
+        .expect("shown");
+        assert_eq!(opened["window"], second.as_str());
+        assert_eq!(shown(&windows, cx), ["notes", "tasks"]);
+
+        // A link: the same, and one to a graph not in the list adds nothing and asks nothing.
+        let url = |graph: &str| {
+            format!("omnigraph-studio://graph?server=https%3A%2F%2Fa.test&graph={graph}")
+        };
+        let back = socket_do(
+            "studio::ShowLink",
+            serde_json::json!({"url": url("people")}),
+            &second,
+            cx,
+        )
+        .expect("shown");
+        assert_eq!(back["window"], second.as_str());
+        assert_eq!(shown(&windows, cx), ["notes", "people"]);
+        let listed_before = registry.read_with(cx, |registry, _| registry.entries().len());
+        // The test's servers are the development server's kind, whose every graph a link opens;
+        // a graph on another server is not in the list.
+        let unlisted_url =
+            "omnigraph-studio://graph?server=https%3A%2F%2Felsewhere.test&graph=secrets";
+        let unlisted = socket_do(
+            "studio::ShowLink",
+            serde_json::json!({"url": unlisted_url}),
+            &second,
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(unlisted.code, studio_control::protocol::Code::Declined);
+        assert!(
+            unlisted.message.contains("not in your graphs"),
+            "{}",
+            unlisted.message
+        );
+        let listed_after = registry.read_with(cx, |registry, _| registry.entries().len());
+        assert_eq!(listed_after, listed_before, "nothing added to the list");
+        for (handle, _) in &windows {
+            let asking = handle
+                .read_with(cx, |workspace, _| workspace.has_modal())
+                .unwrap();
+            assert!(!asking, "no window asks to add it");
+        }
+        let elsewhere = socket_do(
+            "studio::ShowLink",
+            serde_json::json!({"url": url("notes")}),
+            &second,
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(elsewhere.code, studio_control::protocol::Code::Declined);
+        assert_eq!(shown(&windows, cx), ["notes", "people"]);
+
+        // The person's own actions, which act in any window or add to the list.
+        for (name, args) in [
+            ("studio::OpenLink", serde_json::json!({"url": url("notes")})),
+            (
+                "studio::OpenListedGraph",
+                serde_json::json!({"key": notes.key()}),
+            ),
+        ] {
+            let refused = socket_do(name, args, &second, cx).expect_err(name);
+            assert_eq!(
+                refused.code,
+                studio_control::protocol::Code::NotOffered,
+                "{name}"
+            );
+        }
+        let _ = people;
+    }
+
+    /// A tab the person opened, for the tests of what an agent's call opened.
+    struct PersonsTab(gpui::FocusHandle);
+
+    impl gpui::EventEmitter<studio_workspace::ItemEvent> for PersonsTab {}
+
+    impl gpui::Focusable for PersonsTab {
+        fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
+            self.0.clone()
+        }
+    }
+
+    impl gpui::Render for PersonsTab {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            use gpui::InteractiveElement as _;
+            gpui::div().track_focus(&self.0)
+        }
+    }
+
+    impl studio_workspace::Item for PersonsTab {
+        fn tab_title(&self, _: &App) -> gpui::SharedString {
+            "The person's".into()
+        }
+    }
+
+    /// Shows the list's graph `address` in `handle`'s window, as the person does, and opens a
+    /// tab of theirs in it.
+    fn show_with_a_tab(
+        handle: WindowHandle<Workspace>,
+        address: &Address,
+        cx: &mut TestAppContext,
+    ) -> gpui::EntityId {
+        let key = address.key();
+        handle
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(
+                    Box::new(studio_actions::workspace::OpenListedGraph {
+                        key,
+                        new_window: false,
+                    }),
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let tab = handle
+            .update(cx, |workspace, window, cx| {
+                workspace
+                    .open_item_with(address.graph.clone(), false, window, cx, |_, cx| {
+                        PersonsTab(cx.focus_handle())
+                    })
+                    .expect("opened")
+                    .entity_id()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        tab
+    }
+
+    /// An agent that shows a graph open behind the window's opens no tab: the tabs that come
+    /// into view were the person's all along, and none says it was opened by another program.
+    #[gpui::test]
+    fn showing_a_graph_open_behind_opens_no_tab(cx: &mut TestAppContext) {
+        let (windows, [notes, people, _], _) = two_windows(cx);
+        let (first, id) = windows[0].clone();
+        // The first window: `notes` with a tab, then `people` with one, then `notes` again.
+        let notes_tab = show_with_a_tab(first, &notes, cx);
+        let people_tab = {
+            // `people` is the second window's: close it there first.
+            windows[1]
+                .0
+                .update(cx, |workspace, window, cx| {
+                    workspace.close_graph(window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            show_with_a_tab(first, &people, cx)
+        };
+        show_with_a_tab(first, &notes, cx);
+        assert_eq!(shown(&windows, cx)[0], "notes");
+
+        let answer = socket_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": people.key()}),
+            &id,
+            cx,
+        )
+        .expect("shown");
+        assert_eq!(shown(&windows, cx)[0], "people");
+        let changed = &answer["changed"];
+        assert!(changed.get("tabs_opened").is_none(), "{answer}");
+        assert!(changed.get("tabs_closed").is_none(), "{answer}");
+        first
+            .read_with(cx, |workspace, _| {
+                for tab in [notes_tab, people_tab] {
+                    assert!(!workspace.opened_by_program(tab), "the person's tab");
+                }
+            })
+            .unwrap();
     }
 
     /// The list's actions run from a window, as the palette dispatches them: each reads every

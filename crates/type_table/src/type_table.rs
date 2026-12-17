@@ -155,11 +155,7 @@ pub fn init(cx: &mut App) {
                 },
             });
             // Filters that come with the action: a captured set's table, reopened (spec 020).
-            let captured: Vec<Filter> = action
-                .filters
-                .clone()
-                .and_then(|filters| serde_json::from_value(filters).ok())
-                .unwrap_or_default();
+            let captured = filters_from(action.filters.as_deref().unwrap_or_default());
             // A filtered table opened beside the type's own (a view's) has a key of
             // its own, so the type's table, as the person has it, is left alone.
             let own_key = (action.separate && filter.is_some()).then(|| {
@@ -258,6 +254,11 @@ pub(crate) const CARDS_KIND: &str = "cards";
 /// keeps whatever the type's is by now. `None` for the format when the tab kept none that
 /// reads: it then opens as a new tab does.
 pub(crate) fn saved_cards(data: &Value) -> Option<(ShowSetInCards, Option<CardFormat>)> {
+    let mut data = data.clone();
+    // A tab saved before filters were written by key holds operators by name.
+    if let Some(filters) = data.get_mut("filters") {
+        gq_language::builder::saved_tab_ops_to_keys(filters);
+    }
     let opening = serde_json::from_value::<ShowSetInCards>(data.clone()).ok()?;
     let format = data
         .get("format")
@@ -389,21 +390,47 @@ pub(crate) fn saved_table(data: &Value) -> Option<(String, Option<String>, Openi
     Some((type_name, at_commit, opening))
 }
 
+/// Filters as saved views, saved tabs and actions write them (`op` by its key), in the one
+/// spelling Studio writes (spec 055).
+pub(crate) fn saved_filters(filters: &[Filter]) -> Vec<studio_settings::SavedFilter> {
+    filters
+        .iter()
+        .map(|filter| studio_settings::SavedFilter {
+            property: filter.property.clone(),
+            op: filter.op.key().to_owned(),
+            value: filter.value.clone(),
+        })
+        .collect()
+}
+
+/// Filters as a table reads them, from how they are written. One whose operator this build
+/// does not know is left out; an action's schema refuses one before it gets here.
+pub(crate) fn filters_from(saved: &[studio_settings::SavedFilter]) -> Vec<Filter> {
+    saved
+        .iter()
+        .filter_map(|filter| {
+            Some(Filter {
+                property: filter.property.clone(),
+                op: FilterOp::from_key(&filter.op)?,
+                value: filter.value.clone(),
+            })
+        })
+        .collect()
+}
+
+/// An order as saved views, saved tabs and actions write it.
+pub(crate) fn saved_sort(sort: &gq_language::Sort) -> studio_settings::SavedSort {
+    studio_settings::SavedSort {
+        property: sort.property.clone(),
+        descending: sort.descending,
+    }
+}
+
 /// What a saved view's tab first shows: its filters, order, grouping and columns. Those the
 /// schema no longer has are left out when it is read, as a restored tab's are.
 pub(crate) fn view_opening(view: &studio_settings::SavedView) -> Opening {
     Opening {
-        filters: view
-            .filters
-            .iter()
-            .filter_map(|filter| {
-                Some(Filter {
-                    property: filter.property.clone(),
-                    op: FilterOp::from_key(&filter.op)?,
-                    value: filter.value.clone(),
-                })
-            })
-            .collect(),
+        filters: filters_from(&view.filters),
         sort: view.sort.as_ref().map(|sort| gq_language::Sort {
             property: sort.property.clone(),
             descending: sort.descending,
@@ -921,6 +948,14 @@ fn undo_delete(workspace: &mut Workspace, action: &UndoDelete, cx: &mut Context<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The operators a filter's schema lists are the ones Studio reads (spec 055): the action
+    /// layer cannot see `gq_language`, so this holds the two alike.
+    #[test]
+    fn a_filters_schema_lists_every_operator() {
+        let keys: Vec<&str> = FilterOp::ALL.iter().map(|op| op.key()).collect();
+        assert_eq!(keys, studio_actions::views::FILTER_OPS);
+    }
 
     /// A view deleted from a table's Views menu goes as one deleted from the sidebar: that view
     /// alone, by its id, with Undo on the toast (constitution IV). The menu used to delete by

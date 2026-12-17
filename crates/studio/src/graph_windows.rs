@@ -26,6 +26,13 @@ fn identity_of(connection: &Entity<Connection>, graph: &str, cx: &App) -> (Graph
     )
 }
 
+/// Where `graph` on `connection` is: the window that has it open, a window opening with it, or
+/// neither. An agent's action asks before it shows a graph in its own window (spec 055).
+pub(crate) fn where_open(connection: &Entity<Connection>, graph: &str, cx: &App) -> GraphWindow {
+    let (endpoint, _) = identity_of(connection, graph, cx);
+    graph_windows::graph_window(&endpoint, cx)
+}
+
 /// A graph's place in one window, given while that window is updated and for that update alone:
 /// the right to show the graph there ([`Self::show`]). It is given only for the window that has
 /// the graph open, or, for a graph no window has open or is opening with, the window chosen for
