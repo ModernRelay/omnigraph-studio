@@ -54,8 +54,9 @@ running, or its control socket cannot be reached.
 
 Each window: its `id` (`window:3`), whether it is `focused`, the `graph` it shows by its key
 (`server:<url>/<graph>`, or a cluster's) and `branch`, its `cli` (the `--target` and `--graph`
-to pass the `omnigraph` CLI for it, or null when no CLI target names it: ask the person before
-`omnigraph target add`), the graphs open `behind` it, and its
+to pass the `omnigraph` CLI for it, or null when no CLI target names it: then you cannot read
+its data from the command line, so say so and ask the person, and never change their CLI
+configuration yourself), the graphs open `behind` it, and its
 `panes`, each with its `tabs`. A tab has an `id` (`tab:12`), the `thing` it shows (`"schema"`,
 `{"type": …}`, `{"node": {"type": …, "id": …}}`, `{"branch": …}`, `{"commit": …}`, or null), the
 `view` it shows it as (`table`, `cards`, `page`, `tree`, `canvas`, …), a `link` that opens it
@@ -150,9 +151,14 @@ mod tests {
             "Read `view` before acting",
             "say which window you acted in",
             "Studio: install command",
+            "never change their CLI\nconfiguration yourself",
         ] {
             assert!(skill.contains(rule), "{rule}");
         }
         assert!(skill.starts_with("---\nname: omnigraph-studio\n"));
+        assert!(
+            !skill.contains("target add"),
+            "finding 4: never a CLI target of an agent's"
+        );
     }
 }

@@ -568,12 +568,20 @@ fn the_agent_is_told_where_it_runs_and_what_it_may_do_there() {
             said.contains("never by reading a graph's storage folder"),
             "{said}"
         );
-        assert!(said.contains("ask the person before adding one with `omnigraph target add`"));
+        // Finding 4: never a CLI target of its own making, and never the command that makes one.
+        assert!(
+            said.contains("Never change the person's CLI configuration"),
+            "{said}"
+        );
+        assert!(!said.contains("target add"), "{said}");
     }
     assert!(
         on.contains("`omnigraph <command> --target <target> --graph <graph>`, the command first")
     );
-    assert!(on.contains("When `cli` is null"));
+    assert!(on.contains(
+        "When `cli` is null, you cannot read or write that graph's data from the command line: \
+         say so, and ask the person"
+    ));
     assert!(!off.contains("`cli`"), "no window is described to it");
     assert!(off.contains("do not try"));
     assert!(!off.contains("<studio-context>") && !off.contains("skill show"));
@@ -646,18 +654,22 @@ const CONTEXT_SAID: &str = "A message of the person's may start with a <studio-c
     Studio's description of what they are looking at as they send it, by identifiers. It is \
     Studio's, not the person's words.";
 
-/// How the agent finds the CLI target of the graph shown, while Studio describes its window.
+/// How the agent finds the CLI target of the graph shown, while Studio describes its window, and
+/// what it does when there is none: it cannot reach that graph's data, and says so (spec 056,
+/// "the graph's CLI target comes from where the graph came from").
 const CLI_SAID: &str = "The window's `cli` (in that block, and in `omnigraph-studio view`) names \
     the CLI target and graph of the graph it shows: read and write its data with `omnigraph \
     <command> --target <target> --graph <graph>`, the command first, as in `omnigraph query \
-    --target <target> --graph <graph> -e '...'`. When `cli` is null, no CLI target names that \
-    graph.";
+    --target <target> --graph <graph> -e '...'`. When `cli` is null, you cannot read or write \
+    that graph's data from the command line: say so, and ask the person how to go on.";
 
-/// Where graph data comes from, whatever it may do in Studio.
+/// Where graph data comes from, whatever it may do in Studio, and that the CLI's configuration
+/// is the person's: a target an agent adds can fail where Studio's connection works (a token
+/// over plain HTTP, which the CLI refuses) and stays behind in the person's file.
 const GRAPHS: &str = "Graph data and graph writes go through the `omnigraph` CLI, with the \
     person's own CLI login, never through Studio, and never by reading a graph's storage folder \
-    directly. Where no CLI target names a graph, ask the person before adding one with \
-    `omnigraph target add`.";
+    directly. Never change the person's CLI configuration (its targets, profiles or \
+    credentials): that is theirs to do.";
 
 impl PromptContext {
     /// Studio's instructions to the agent, which its provider's row says how to pass

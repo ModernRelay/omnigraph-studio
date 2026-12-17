@@ -4743,7 +4743,8 @@ fn last_chip(
 /// Spec 056, "The agent knows it's in Studio", the graph's CLI target: a graph the operator file
 /// gave Studio is described with the target and graph the agent passes `omnigraph --target
 /// <target> --graph <graph>`; a graph added by its address with `"cli":null`, and the agent is
-/// told to ask the person before `omnigraph target add` (the command graph_store names). In
+/// told it cannot read that graph's data from the command line, and never to add a target
+/// (`omnigraph target add`, the command graph_store names, is nowhere in what it is told). In
 /// both, no credential reaches the agent: not the server's token in what it is told, nor in what
 /// it is started with.
 #[gpui::test]
@@ -4851,7 +4852,10 @@ fn the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token(cx: &mut Tes
         .read_with(cx, |live, _| live.launched().cloned())
         .unwrap();
     let told = launched.context.instructions();
-    assert!(told.contains(TARGET_ADD), "{told}");
+    // Finding 4: never told to add a target, which fails for a token over plain HTTP and is left
+    // behind in the person's file; with no target, it says it cannot read the graph and asks.
+    assert!(!told.contains(TARGET_ADD), "{told}");
+    assert!(told.contains("When `cli` is null, you cannot read or write that graph's data"));
     assert!(told.contains("`omnigraph <command> --target <target> --graph <graph>`"));
     for said in [
         &named,
