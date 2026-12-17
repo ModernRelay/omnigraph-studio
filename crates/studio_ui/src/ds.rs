@@ -1768,7 +1768,8 @@ pub fn meta(icon: IconName, value: impl Into<SharedString>) -> Div {
 /// a wrapper that may shrink, or as a truncating label, it is measured as nothing in a
 /// toolbar's row and shows none of the name, or less than there is room for.
 pub fn toolbar_title(name: impl Into<SharedString>, cx: &App) -> cell_text::CellText {
-    cell_text::cell_text(name, cx).title(cx).hug()
+    // After the sentence field and the like have given way to their least.
+    cell_text::cell_text(name, cx).title(cx).hug().yields_last()
 }
 
 /// [`meta`] with the value in the buffer font, for commit ids and keys.
