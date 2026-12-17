@@ -46,6 +46,11 @@ pub struct WorkspaceSnapshot {
     pub windows: Vec<WindowSnapshot>,
     /// Each graph's saved views, by the graph's key, in the order they were made.
     pub views: BTreeMap<String, Vec<ViewSnapshot>>,
+    /// The windows a description of one window leaves out ([`WorkspaceSnapshot::of_window`]),
+    /// by their identifiers only: so its reader knows the other graphs open, and the window to
+    /// pass `--window` for one. Empty, and not written, where every window is described.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<OtherWindow>,
     /// What was left out to keep within the bounds: windows past [`MAX_WINDOWS`] here, and the
     /// rest of each list cut as it is written within its bytes ([`WorkspaceSnapshot::within`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -58,6 +63,15 @@ pub struct WorkspaceSnapshot {
 pub struct LeftOut {
     pub path: String,
     pub count: usize,
+}
+
+/// Another window, beside the one described: its id, its graph and branch.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OtherWindow {
+    pub id: String,
+    pub focused: bool,
+    pub graph: Option<String>,
+    pub branch: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -424,9 +438,10 @@ fn within_caps(snapshot: &mut WorkspaceSnapshot) {
 
 impl WorkspaceSnapshot {
     /// The window `id` of it, as `omnigraph-studio view --window` gives it: that window, with
-    /// only the saved views of the graphs it has open (shown or behind). Studio's agent panel
-    /// tells its agent this, within its bytes, as what the person is looking at (spec 056).
-    /// `None` when it describes no such window.
+    /// only the saved views of the graphs it has open (shown or behind), and the other windows
+    /// by their ids, graphs and branches. Studio's agent panel tells its agent this, within its
+    /// bytes, as what the person is looking at (spec 056). `None` when it describes no such
+    /// window.
     pub fn of_window(&self, id: &str) -> Option<WorkspaceSnapshot> {
         let window = self.windows.iter().find(|window| window.id == id)?.clone();
         let graphs: HashSet<&str> = window
@@ -441,11 +456,33 @@ impl WorkspaceSnapshot {
             .filter(|(graph, _)| graphs.contains(graph.as_str()))
             .map(|(graph, views)| (graph.clone(), views.clone()))
             .collect();
+        let others = self
+            .windows
+            .iter()
+            .filter(|other| other.id != id)
+            .map(|other| OtherWindow {
+                id: other.id.clone(),
+                focused: other.focused,
+                graph: other.graph.clone(),
+                branch: other.branch.clone(),
+            })
+            .collect();
+        // Windows past the cap are other windows here.
+        let left_out = self
+            .left_out
+            .iter()
+            .filter(|left_out| left_out.path == "/windows")
+            .map(|left_out| LeftOut {
+                path: "/others".into(),
+                count: left_out.count,
+            })
+            .collect();
         Some(WorkspaceSnapshot {
             revision: self.revision,
             windows: vec![window],
             views,
-            left_out: Vec::new(),
+            others,
+            left_out,
         })
     }
 
@@ -515,12 +552,14 @@ type Place = &'static [&'static str];
 /// before the next step's are touched ([`WorkspaceSnapshot::within`]).
 ///
 /// Saved views first: they describe graphs, not what a window shows, and `view` lists them.
+/// Then the other windows, a pointer list for a reader that can ask `view --window` for any.
 /// Then every list in the windows, whatever it holds (the schema's types and properties, the
 /// graphs behind, and any list a tab's description holds), the longest first: no list is worth
 /// more than another before it is read, and a list of a thousand is the one in the way. Tabs
 /// last, and only when the windows' identities and tabs alone pass the bound.
-const GIVE_WAY: [GivesWay; 3] = [
+const GIVE_WAY: [GivesWay; 4] = [
     GivesWay::At(&[&["views", "*"]]),
+    GivesWay::At(&[&["others"]]),
     GivesWay::Rest,
     GivesWay::At(&[TABS]),
 ];
@@ -539,8 +578,9 @@ const TABS: Place = &["windows", "*", "panes", "*", "tabs"];
 const KEPT: [Place; 3] = [&["windows"], &["windows", "*", "panes"], &["left_out"]];
 
 /// What a list left out is called, in words, where its own name does not say it.
-const WORDS: [(Place, &str); 4] = [
+const WORDS: [(Place, &str); 5] = [
     (&["views", "*"], "saved views"),
+    (&["others"], "other windows"),
     (&["windows"], "windows"),
     (&["windows", "*", "schema", "nodes"], "node types"),
     (&["windows", "*", "schema", "edges"], "edge types"),
@@ -1464,7 +1504,7 @@ mod tests {
         );
     }
 
-    /// The saved views give way before anything in the window described;
+    /// The other windows and the saved views give way before anything in the window described;
     /// tabs, last, only when the window's tabs alone pass the bound, and still within it.
     #[test]
     fn what_gives_way_first_is_outside_the_window() {
@@ -1491,6 +1531,7 @@ mod tests {
             ..WorkspaceSnapshot::default()
         };
         let one = snapshot.of_window("window:1").unwrap();
+        assert_eq!(one.others.len(), 38);
         let whole = written_bytes(&one.within(usize::MAX));
         let window_alone = serde_json::to_vec(&WorkspaceSnapshot {
             windows: one.windows.clone(),
@@ -1510,7 +1551,7 @@ mod tests {
             within
                 .left_out
                 .iter()
-                .all(|left_out| left_out.path.starts_with("/views/")),
+                .all(|left_out| left_out.path == "/others" || left_out.path.starts_with("/views/")),
             "{:?}",
             within.left_out
         );
@@ -1526,10 +1567,11 @@ mod tests {
         assert_eq!(within.left_out[0].words(), "tabs");
     }
 
-    /// One window of the snapshot is that window as `view --window` describes it, with the
-    /// saved views of the graphs it has open and no others, within the bytes asked for.
+    /// Finding 22 of the agents' stress test: one window of the snapshot is that window as
+    /// `view --window` describes it, with the saved views of the graphs it has open and no
+    /// others, and the other windows named by their ids, graphs and branches, never their tabs.
     #[test]
-    fn one_window_is_that_window_and_its_graphs_views() {
+    fn one_window_is_that_window_its_graphs_views_and_the_others_named() {
         let view = |n: usize| ViewSnapshot {
             id: format!("v{n}"),
             name: format!("View {n}"),
@@ -1572,8 +1614,19 @@ mod tests {
             ],
             "only the graphs it has open"
         );
+        assert_eq!(
+            serde_json::to_value(&one).unwrap()["others"],
+            serde_json::json!([{
+                "id": "window:2",
+                "focused": false,
+                "graph": "server:http://127.0.0.1:8787/topics",
+                "branch": "review",
+            }])
+        );
         assert!(one.left_out.is_empty());
         assert_eq!(snapshot.of_window("window:9"), None);
+        let whole = serde_json::to_value(&snapshot).unwrap();
+        assert!(whole.get("others").is_none(), "every window is described");
 
         let small = one.within(1024);
         assert!(written_bytes(&small) <= 1024);

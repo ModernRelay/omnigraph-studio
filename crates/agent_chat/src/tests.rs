@@ -5014,12 +5014,13 @@ fn the_agent_is_told_of_studio_and_what_the_person_looks_at_while_control_is_on(
     assert_eq!(last_chip(&live, cx), None);
 }
 
-/// Findings 3 and 13 of the agents' stress test (2026-12-17): the context of a message names the
-/// shown graph's schema by its identifiers. A window whose description passes the context's
-/// bound is cut inside, its longest lists first, never past the bound, `left_out` says what
-/// went, and the chip says it in words.
+/// Findings 3, 13 and 22 of the agents' stress test (2026-12-17): the context of a message names
+/// the shown graph's schema by its identifiers, and the other windows by their ids, graphs and
+/// branches, so the agent can pass `--window` for a graph its own window does not show. A
+/// window whose description passes the context's bound is cut inside, its longest lists first,
+/// never past the bound, `left_out` says what went, and the chip says it in words.
 #[gpui::test]
-fn the_agent_is_told_the_schema_and_what_was_left_out(cx: &mut TestAppContext) {
+fn the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let (workspace, cx) = window(cx);
     live_agents(folder.path(), cx);
@@ -5038,7 +5039,37 @@ fn the_agent_is_told_the_schema_and_what_was_left_out(cx: &mut TestAppContext) {
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.set_session(shown, window, cx)
     });
+    let server = graph_store::ServerEntry {
+        name: "test".into(),
+        url: "https://studio.test".into(),
+        source: graph_store::ServerSource::Environment,
+        cluster: None,
+        known_graphs: Vec::new(),
+    };
+    let connection = cx.new(|_| {
+        graph_store::Connection::new(
+            server,
+            None,
+            http_client::FakeHttpClient::with_404_response(),
+        )
+        .unwrap()
+    });
+    let topics = cx.new(|cx| GraphSession::new(connection, "topics".into(), "main".into(), cx));
+    let opening = cx.update(|_, cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Workspace::new(window, cx))
+        })
+    });
     cx.run_until_parked();
+    let other = gpui::block_on(opening).unwrap();
+    other
+        .update(cx, |workspace, window, cx| {
+            workspace.set_session(topics, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let other_id = studio_workspace::workspace_snapshot::window_id(other.into());
+
     let panel = panel(&workspace, cx);
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
     let handle = cx.update(|window, _| window.window_handle());
@@ -5049,7 +5080,7 @@ fn the_agent_is_told_the_schema_and_what_was_left_out(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
 
-    // The dense window: cut inside.
+    // The dense window: cut inside, the other windows first.
     say("What am I looking at?", cx);
     until(cx, |cx| given(cx).len() == 1);
     let context = given(cx)[0].context.clone().expect("the window");
@@ -5066,13 +5097,51 @@ fn the_agent_is_told_the_schema_and_what_was_left_out(cx: &mut TestAppContext) {
     );
     assert!(context.contains(r#""panes":[{"#), "{context}");
     assert!(
-        context.contains(r#""left_out":[{"path":"/windows/0/schema/nodes","count":"#),
+        context.contains(
+            r#""left_out":[{"path":"/others","count":1},{"path":"/windows/0/schema/nodes","count":"#
+        ),
         "{context}"
     );
     let chip = last_chip(&live, cx).unwrap();
     assert!(
         chip.starts_with("Looking at: knowledge, main · ")
-            && chip.ends_with(" node types left out"),
+            && chip.ends_with(" node types, 1 other window left out"),
         "{chip}"
+    );
+
+    // A window within the bound names the others.
+    let server = graph_store::ServerEntry {
+        name: "test".into(),
+        url: "https://studio.test".into(),
+        source: graph_store::ServerSource::Environment,
+        cluster: None,
+        known_graphs: Vec::new(),
+    };
+    let connection = cx.new(|_| {
+        graph_store::Connection::new(
+            server,
+            None,
+            http_client::FakeHttpClient::with_404_response(),
+        )
+        .unwrap()
+    });
+    let scratch = cx.new(|cx| GraphSession::new(connection, "scratch".into(), "main".into(), cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_session(scratch, window, cx)
+    });
+    cx.run_until_parked();
+    say("Open the Topic cards.", cx);
+    until(cx, |cx| given(cx).len() == 2);
+    let context = given(cx)[1].context.clone().expect("the window changed");
+    let others = format!(r#""others":[{{"id":"{other_id}","focused":"#);
+    assert!(context.contains(&others), "{context}");
+    assert!(
+        context.contains(r#""graph":"server:https://studio.test/topics","branch":"main"}]"#),
+        "{context}"
+    );
+    assert!(!context.contains("left_out"), "{context}");
+    assert_eq!(
+        last_chip(&live, cx).as_deref(),
+        Some("Looking at: scratch, main")
     );
 }

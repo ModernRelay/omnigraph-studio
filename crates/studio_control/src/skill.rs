@@ -66,7 +66,9 @@ the graphs open `behind` it, and its
 `{"type": …}`, `{"node": {"type": …, "id": …}}`, `{"branch": …}`, `{"commit": …}`, or null), the
 `view` it shows it as (`table`, `cards`, `page`, `tree`, `canvas`, …), a `link` that opens it
 again, the commit it is held `at_commit`, and whether it holds `unsaved` work. `views` lists
-each graph's saved views. Where the answer would pass its bound, the longest lists are cut from
+each graph's saved views. With `--window` (as Studio's agent panel gives it), `others` names the
+other windows by `id`, `graph` and `branch`: pass one's `id` as `--window` to read or act on a
+graph that window shows. Where the answer would pass its bound, the longest lists are cut from
 their ends, never a window or a tab while another list can be, and `left_out` lists each list
 cut, by its `path` (a JSON Pointer) and the `count` of items left out. The
 `<studio-context>` block Studio's agent panel adds to a message is bounded tighter than `view`:
@@ -162,6 +164,7 @@ mod tests {
             "Studio: install command",
             "never change their CLI\nconfiguration yourself",
             "the shown graph's `schema`",
+            "`others` names the\nother windows",
             "`left_out` lists each list",
         ] {
             assert!(skill.contains(rule), "{rule}");

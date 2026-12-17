@@ -217,10 +217,11 @@ mod tests {
                     left_out("/windows/0/panes/0/tabs/0/shows/canvas/relationships", 1208),
                     left_out("/windows/0/schema/nodes/1/properties", 3),
                     left_out("/windows/0/schema/nodes", 4),
+                    left_out("/others", 1),
                 ]
             ),
             "Looking at: Topic topic-01084 canvas, main · 1,208 relationships, 5 properties, \
-             4 node types left out"
+             4 node types, 1 other window left out"
         );
     }
 

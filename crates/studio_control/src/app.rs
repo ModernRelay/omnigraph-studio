@@ -137,14 +137,17 @@ struct ViewParams {
     window: Option<String>,
 }
 
-/// The workspace snapshot, or one window of it, within [`MAX_BYTES`].
+/// The workspace snapshot, or one window of it with the others named
+/// ([`WorkspaceSnapshot::of_window`]), within [`MAX_BYTES`].
 fn view(raw: &Value, cx: &mut App) -> Answer {
     gate(cx)?;
     let ViewParams { window } = params(raw)?;
     let mut snapshot = snapshot(cx);
     if window.is_some() {
         let id = resolve(&snapshot, window.as_deref())?;
-        snapshot.windows.retain(|window| window.id == id);
+        if let Some(one) = snapshot.of_window(&id) {
+            snapshot = one;
+        }
     }
     Ok(snapshot.within(MAX_BYTES).json)
 }
