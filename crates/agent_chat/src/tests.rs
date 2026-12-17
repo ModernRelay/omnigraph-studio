@@ -2489,3 +2489,44 @@ fn an_open_session_lets_its_earliest_entries_go_past_its_budget(cx: &mut TestApp
     assert!(kept.earlier >= origin);
     assert!(kept.entries.len() < entries);
 }
+
+/// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open
+/// in tab, New, zoom, close) off the panel's edge, since the title would not give way. The
+/// title takes what the buttons leave and ends in an ellipsis; every button stays in the dock.
+#[gpui::test]
+fn a_long_title_leaves_the_docks_buttons_in_view(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(600.)));
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| {
+        live.rename(
+            "Which London companies own the most projects, and who works on each of them?",
+            cx,
+        )
+    });
+    settle(cx);
+    let header = cx
+        .debug_bounds("dock-header-Right")
+        .expect("the dock's header is drawn");
+    let title = cx
+        .debug_bounds("dock-title-agent-chat")
+        .expect("the title is drawn");
+    let actions = cx
+        .debug_bounds("dock-actions-Right")
+        .expect("the panel's buttons are drawn");
+    for name in ["dock-actions-Right", "zoom-dock-Right", "hide-dock-Right"] {
+        let button = cx.debug_bounds(name).expect("the button is drawn");
+        assert!(
+            button.left() >= header.left() && button.right() <= header.right(),
+            "{name} is in the dock: {button:?} in {header:?}"
+        );
+    }
+    assert!(
+        title.right() <= actions.left(),
+        "the title ends before the buttons: {title:?}, {actions:?}"
+    );
+}
