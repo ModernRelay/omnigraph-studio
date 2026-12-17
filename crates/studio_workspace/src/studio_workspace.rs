@@ -5932,14 +5932,16 @@ impl Workspace {
     }
 
     /// The toasts, at the right edge of the document, `inset` in from the window's: under the
-    /// top bar and a pane's tabs, so a toast never covers the scope or a tab, and left of a right
-    /// dock, so one never covers what a panel there shows (an agent's conversation, the
-    /// inspector).
+    /// top bar, a pane's tabs and a tab's toolbar, so a toast never covers the scope, a tab or
+    /// its controls, and left of a right dock, so one never covers what a panel there shows (an
+    /// agent's conversation, the inspector).
     fn render_toasts(&self, inset: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let moves = studio_ui::motion::enabled(cx);
         v_flex()
             .absolute()
-            .top(px(HEADER_HEIGHT * 2. + studio_ui::ds::space::MD))
+            .top(px(HEADER_HEIGHT * 2.
+                + studio_ui::ds::size::TOOLBAR
+                + studio_ui::ds::space::MD))
             .right(px(inset + studio_ui::ds::space::LG))
             .gap(px(studio_ui::ds::space::MD))
             .children(self.toasts_drawn().into_iter().map(|(toast, leaving)| {

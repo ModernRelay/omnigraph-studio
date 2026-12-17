@@ -592,7 +592,8 @@ and a 97 % fill let the text behind show through.
   to make room like one. The person's own errors stay until dismissed. The same words about
   the same graph with no follow-up join the toast already up and count ("×3") rather than
   stacking; a write's outcome, which has a follow-up, is always its own. The stack sits at the
-  document's right edge, left of a right dock, so it never covers a panel there (since
+  document's right edge, below a tab's toolbar and left of a right dock, so it never covers a
+  tab's controls or a panel there (since
   2026-12-17; before, an agent's declines stayed for minutes, stacked twice over, on top of the
   inspector and the agent's conversation: agent stress test, findings row 17).
 - A write's follow-up (View commit, Undo, Open history) names the graph written to, by its
