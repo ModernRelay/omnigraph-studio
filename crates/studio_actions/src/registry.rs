@@ -116,15 +116,53 @@ pub enum Available {
     When(&'static str),
 }
 
+/// What an action offered to agents is for: the groups `omnigraph-studio actions` and the
+/// skill list them under, in this order (agent stress test, 2026-12-17: in name order, the
+/// actions an agent needs first came past the first screen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    /// A type's rows: its table or cards, under filters, and saved views of them.
+    Rows,
+    /// One node: its page, tree, canvas, history and text.
+    Node,
+    /// Walking a canvas: the nodes it expands, selects, hides and pins, and where it looks.
+    Canvas,
+    /// A graph of the person's, a link, a branch, a commit.
+    Graph,
+    /// The schema, and queries.
+    Schema,
+    /// The window's tabs: which is in front, closing one, back and forward.
+    Tabs,
+}
+
+impl Purpose {
+    /// Its heading where actions are listed.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Purpose::Rows => "A type's rows",
+            Purpose::Node => "One node",
+            Purpose::Canvas => "Walking a canvas",
+            Purpose::Graph => "Graphs, links and branches",
+            Purpose::Schema => "The schema and queries",
+            Purpose::Tabs => "Tabs",
+        }
+    }
+}
+
 /// One action's entry: what GPUI does not know of it. Build one with [`person`] or [`agents`],
 /// then [`internal`](Entry::internal), [`unbound`](Entry::unbound) and
-/// [`when`](Entry::when) where it differs from the usual.
+/// [`when`](Entry::when) where it differs from the usual; an action offered to agents says what
+/// it is for ([`purpose`](Entry::purpose)) and whether it is one of the few an agent needs most
+/// ([`common`](Entry::common)), which order every list of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Entry {
     reach: Reach,
     palette: Palette,
     key: Key,
     available: Available,
+    purpose: Option<Purpose>,
+    common: Option<u8>,
 }
 
 /// An entry the person alone may run. It is listed in the palette, has a default key, and is
@@ -145,7 +183,24 @@ impl Entry {
             palette: Palette::Listed,
             key: Key::Default,
             available: Available::Focus,
+            purpose: None,
+            common: None,
         }
+    }
+
+    /// What an action offered to agents is for, which groups it where they are listed. Every
+    /// one says (a test holds it).
+    pub const fn purpose(mut self, purpose: Purpose) -> Self {
+        self.purpose = Some(purpose);
+        self
+    }
+
+    /// One of the few actions an agent needs most, `rank`th among them: listed first, in that
+    /// order, in `--help`, `actions` and at the front of the skill. No two share a rank (a test
+    /// holds it).
+    pub const fn common(mut self, rank: u8) -> Self {
+        self.common = Some(rank);
+        self
     }
 
     /// Never listed in the palette.
@@ -185,6 +240,15 @@ impl Entry {
 
     pub fn available(&self) -> Available {
         self.available
+    }
+
+    pub fn what_for(&self) -> Option<Purpose> {
+        self.purpose
+    }
+
+    /// Its rank among the actions an agent needs most ([`Entry::common`]); none for the rest.
+    pub fn common_rank(&self) -> Option<u8> {
+        self.common
     }
 }
 
@@ -247,7 +311,7 @@ pub const ZED_OWNERS: &[(&str, Palette)] = &[
 /// What a declaration beside an action names: `use crate::registry::prelude::*`.
 pub(crate) mod prelude {
     pub(crate) use super::Effect::{Graph, Outside, Views, Window};
-    pub(crate) use super::{AgentEffect, agents, person};
+    pub(crate) use super::{AgentEffect, Purpose, agents, person};
 }
 
 /// One Studio action's entry as declared beside it, which `inventory` collects.
@@ -375,6 +439,11 @@ pub struct Description {
     pub available: Available,
     /// Arguments that build it: each required one, with a placeholder of its type.
     pub example: serde_json::Value,
+    /// What it is for, which groups it where actions are listed.
+    pub purpose: Option<Purpose>,
+    /// Its rank among the few an agent needs most, listed first in that order; none for the
+    /// rest.
+    pub common: Option<u8>,
 }
 
 impl serde::Serialize for Effect {
@@ -419,16 +488,26 @@ pub fn describe(name: &str) -> Option<Description> {
         args,
         effect: entry.effect(),
         available: entry.available(),
+        purpose: entry.what_for(),
+        common: entry.common_rank(),
     })
 }
 
-/// Every action offered to agents ([`Reach::Agents`]), described, by name.
+/// Every action offered to agents ([`Reach::Agents`]), described: the common ones first, by
+/// their rank, then the rest by what they are for ([`Purpose`]), each group by name. The order
+/// is the entries' own, so no list kept beside the registry can drift from it.
 pub fn offered() -> Vec<Description> {
     let mut offered: Vec<Description> = entries()
         .filter(|(_, entry)| matches!(entry.reach(), Reach::Agents(_)))
         .filter_map(|(name, _)| describe(name))
         .collect();
-    offered.sort_by_key(|description| description.name);
+    offered.sort_by_key(|description| {
+        (
+            description.common.unwrap_or(u8::MAX),
+            description.purpose,
+            description.name,
+        )
+    });
     offered
 }
 
@@ -845,6 +924,37 @@ fn split_words(action: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every action offered to agents says what it is for, the common ones have one rank each,
+    /// and the list of them is in the order those columns give: the common ones by rank, then
+    /// the rest by purpose and name. No list kept beside the registry orders them.
+    #[test]
+    fn every_action_offered_to_agents_says_what_it_is_for_and_lists_by_it() {
+        let offered = offered();
+        assert!(!offered.is_empty());
+        for description in &offered {
+            assert!(
+                description.purpose.is_some(),
+                "{} says not what it is for (Entry::purpose)",
+                description.name
+            );
+        }
+        let ranks: Vec<u8> = offered.iter().filter_map(|d| d.common).collect();
+        let mut unique = ranks.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ranks.len(), "two common actions share a rank");
+        assert_eq!(ranks, unique, "the common ones come first, by rank");
+        let rest: Vec<_> = offered
+            .iter()
+            .skip(ranks.len())
+            .map(|d| (d.purpose, d.name))
+            .collect();
+        let mut ordered = rest.clone();
+        ordered.sort();
+        assert_eq!(rest, ordered, "then by purpose and name");
+        assert_eq!(offered[0].name, "studio_graph::OpenType");
+    }
     use crate::graph::{OpenAsCards, OpenSavedView};
     use crate::update::{CheckForUpdates, RestartToUpdate, ViewReleaseNotes};
     use crate::workspace::ToggleCommandPalette;
@@ -1014,7 +1124,12 @@ mod tests {
     #[gpui::test]
     fn the_registry_describes_what_it_offers(cx: &mut gpui::TestAppContext) {
         let offered = offered();
-        assert!(offered.windows(2).all(|pair| pair[0].name < pair[1].name));
+        let mut names: Vec<_> = offered.iter().map(|d| d.name).collect();
+        names.sort();
+        assert!(
+            names.windows(2).all(|pair| pair[0] < pair[1]),
+            "each action once"
+        );
         let close = offered
             .iter()
             .find(|description| description.name == "studio::CloseTab")
