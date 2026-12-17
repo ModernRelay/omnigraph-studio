@@ -191,6 +191,7 @@ alone (Corrections).
     "focused": true,
     "graph": "cluster:acme/main-graph",
     "branch": "main",
+    "cli": {"target": "acme", "graph": "main-graph"},
     "behind": [{"graph": "server:http://127.0.0.1:8787/notes", "branch": "main"}],
     "active_pane": 0,
     "panes": [{
@@ -214,7 +215,12 @@ alone (Corrections).
 `studio_workspace::workspace_snapshot` builds it. `thing` is `"schema"`, `{"type": …}`,
 `{"node": {"type": …, "id": …}}`, `{"branch": …}` or `{"commit": …}`, or `null` for a tab that
 shows no thing (a query, the settings); `view` is the view's slug. `behind` lists the other
-graphs open in the window. `unsaved` is the tab's own answer to "is there work here that closing
+graphs open in the window. `cli` is what to pass the `omnigraph` CLI for the shown graph
+(`omnigraph --target <target> --graph <graph>`): the operator file's target its graph list
+entry came from, while the file still has that target at the graph's address
+(`OperatorFile::target_of`), derived each time and never kept; `null` when no target names it
+(an address typed in, the environment's server) or the window shows no graph (spec 056,
+2026-12-17). `unsaved` is the tab's own answer to "is there work here that closing
 would lose" (`Item::is_dirty`).
 
 The snapshot holds identifiers, never row values or text: no tab title, no filter value, and no

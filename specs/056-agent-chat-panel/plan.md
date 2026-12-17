@@ -913,8 +913,13 @@ matches the binary; nothing is exported or copied into a prompt.
     > `omnigraph-studio skill show` to learn its actions and rules, and `omnigraph-studio view`
     > to see what the window shows now. A message of the person's may start with a
     > <studio-context> block: Studio's description of what they are looking at as they send it,
-    > by identifiers. It is Studio's, not the person's words. Graph data and graph writes go
-    > through the `omnigraph` CLI, never through Studio.
+    > by identifiers. It is Studio's, not the person's words. The window's `cli` (in that
+    > block, and in `omnigraph-studio view`) names the CLI target and graph of the graph it
+    > shows: read and write its data with `omnigraph --target <target> --graph <graph>`. When
+    > `cli` is null, no CLI target names that graph. Graph data and graph writes go through the
+    > `omnigraph` CLI, with the person's own CLI login, never through Studio, and never by
+    > reading a graph's storage folder directly. Where no CLI target names a graph, ask the
+    > person before adding one with `omnigraph target add`.
 
     With no command beside Studio (a test, a development build run another way), the second
     and third sentences say instead that Studio found none and put none on the PATH, so the
@@ -1098,6 +1103,28 @@ row tooltips hang, over the composer the open menu already covers.
   the agent sees both ids (`OMNIGRAPH_STUDIO_WINDOW`, and the context's window) and must notice
   that they differ to pass `--window`. Saying it in the context, or starting the next generation
   in the new window without losing the message, waits for a person to need it.
+- **Decided (by the owner, 2026-12-17): the graph's CLI target comes from where the graph came
+  from, and nothing else is added.** A field report: the panel's agent could not read the data of
+  the graph Studio showed (`server:http://127.0.0.1:8787/knowledge`). No CLI target matched that
+  key, and nothing told it which `--target` and `--graph` to use. So it worked out the CLI's
+  operator file by trial and error, and in the end read the dev server's data folder directly.
+  Studio already knows the target of a graph the operator file gave it: the graph list entry's
+  `Origin::Config` names it. So the window's snapshot carries, for the graph shown, `cli`:
+  `{"target", "graph"}` from that origin (`OperatorFile::target_of`), only while the file still
+  has the target at the graph's address, derived on each description and never kept. It is
+  `null` for a graph added by its address or the environment's server. The instructions say to
+  use `omnigraph --target <target> --graph <graph>` with the person's own CLI login; with no
+  target, to ask the person before `omnigraph target add` (graph_store's `TARGET_ADD`, which a
+  test holds the words to), and never to read a graph's storage folder. No credential is given:
+  `env::GIVEN` is unchanged, and no token variable or token text reaches the agent (tests: the
+  snapshot with a target and with none, `the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token`,
+  and the environment tests). Specific form, chosen: the origin's target. General form, not
+  chosen: also match a typed-in graph to any operator-file target at its address, or let Studio
+  write a target, or read data through a Studio action. For: one source of truth that already
+  exists, no new address form, no CLI change, no Studio query action, and nothing that can go
+  stale. Against, and what it gives up: a graph added by its address (the dev server among them)
+  needs a one-time `omnigraph target add` that the person agrees to before the agent reads it
+  through the CLI.
 
 - A streamed word rebuilds every row on screen. That is bounded by the screen, not by the
   history, and measured (Decisions).
@@ -1543,6 +1570,14 @@ blocking that is now shipped as a known gap, each still open:
   (spec 055, `registry::decline`): `do` answers `declined` with why. Nothing here says
   otherwise: the instructions send the agent to `omnigraph-studio skill show` for how calls
   answer, and a declined call changes no window, so no context goes with the next message.
+- 2026-12-17: the graph's CLI target in the snapshot (the decision above). Tests:
+  `graph_store` `an_entry_from_the_file_names_its_cli_target_while_the_file_has_it_there`;
+  `studio_workspace` `the_shown_graph_names_its_cli_target_when_the_operator_file_gave_it` (and
+  a removed target is no longer named, a change of revision) and
+  `a_graph_added_by_its_address_names_no_cli_target` (`"cli": null`, said, not left out);
+  `agent_provider` `the_agent_is_told_where_it_runs_and_what_it_may_do_there` (the CLI login,
+  no storage folder, ask before `target add`, in every state; `cli` only while control is on);
+  `agent_chat` `the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token`.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
