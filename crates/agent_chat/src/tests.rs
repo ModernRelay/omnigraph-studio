@@ -1780,9 +1780,8 @@ fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppConte
 }
 
 /// Third review of PR #232, finding 10: the demo named its recording's conversation, which was
-/// kept, and `set_demo` left it, so the next live program was asked to resume a conversation
-/// only a recording had. The demo's conversation is not kept; the live agent starts fresh,
-/// said so.
+/// kept, so a live program could later be asked to resume a conversation only a recording had.
+/// The demo's conversation is not kept.
 #[gpui::test]
 fn the_demo_conversation_is_never_resumed_by_a_live_agent(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
@@ -1810,21 +1809,10 @@ fn the_demo_conversation_is_never_resumed_by_a_live_agent(cx: &mut TestAppContex
     until(cx, |cx| live.read_with(cx, |live, _| !live.busy()));
     assert_eq!(
         live.read_with(cx, |live, _| live.provider_session.clone()),
-        None
+        None,
+        "the demo's conversation is not kept; a session's demo is fixed when it is made \
+         (stress test of 2026-12-17, finding 15), so no live agent follows it in one"
     );
-
-    live.update(cx, |live, cx| {
-        live.set_demo(false, cx);
-        live.say("Go on".to_owned(), cx);
-    });
-    live.read_with(cx, |live, _| {
-        let entries = &live.conversation.entries;
-        assert!(matches!(
-            &entries[entries.len() - 2].kind,
-            crate::conversation::EntryKind::Notice { text, .. } if text == crate::live::FRESH
-        ));
-        assert_eq!(live.launched().unwrap().resume, None);
-    });
 }
 
 /// Third review of PR #232, finding 10: a conversation that could not be resumed ended in a
@@ -4268,74 +4256,6 @@ fn turning_local_agents_off_stops_every_probe(cx: &mut TestAppContext) {
     );
 }
 
-/// Fourth review of PR #232, finding 7: turning the demo on in an idle Codex conversation made
-/// the session Claude Code's and kept Codex's thread id apart from the agent that named it, so
-/// once saved and read again it was passed to `claude --resume`. The kept conversation carries
-/// its agent; restored, it is still Codex's, and Claude Code never resumes it.
-#[gpui::test]
-fn a_kept_conversation_stays_its_agents_across_the_demo(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().unwrap();
-    let canonical = folder.path().canonicalize().unwrap();
-    let (_workspace, cx) = window(cx);
-    live_agents(folder.path(), cx);
-    let store = cx.update(|_, cx| store(cx).unwrap());
-    let mut saved = sessions::SavedSession::empty(&crate::live::new_id());
-    saved.provider = agent_provider::ProviderId::Codex.info().program.to_owned();
-    saved.demo = false;
-    saved
-        .entries
-        .push(std::sync::Arc::new(sessions::SavedEntry::User {
-            text: "Earlier".to_owned(),
-        }));
-    saved.provider_conversation = Some(sessions::KeptConversation {
-        provider: "codex".to_owned(),
-        id: "th_codex".to_owned(),
-        folder: canonical.clone(),
-    });
-    let id = saved.id.clone();
-    store.update(cx, |store, _| store.put(saved));
-    let live = cx
-        .update(|_, cx| crate::live::live(&id, &store, cx))
-        .expect("restored");
-    live.update(cx, |live, cx| live.set_demo(true, cx));
-    assert_eq!(
-        live.read_with(cx, |live, _| live.provider),
-        agent_provider::ProviderId::ClaudeCode,
-        "the demo is Claude Code's"
-    );
-
-    // Saved and read again, as a restart would.
-    live.update(cx, |live, cx| live.persist_now(cx));
-    cx.run_until_parked();
-    let kept = store.read_with(cx, |store, _| store.get(&id).cloned().unwrap());
-    assert_eq!(
-        kept.provider_conversation
-            .as_ref()
-            .map(|kept| kept.provider.as_str()),
-        Some("codex"),
-        "kept with the agent that named it"
-    );
-    let mut again = kept.clone();
-    again.id = crate::live::new_id();
-    let again_id = again.id.clone();
-    store.update(cx, |store, _| store.put(again));
-    let again = cx
-        .update(|_, cx| crate::live::live(&again_id, &store, cx))
-        .expect("restored");
-    again.update(cx, |live, cx| live.set_demo(false, cx));
-    let resume = cx.update(|_, cx| again.read(cx).next_launch(cx).map(|next| next.resume));
-    assert_eq!(resume, Ok(None), "Claude Code never resumes Codex's thread");
-    assert_eq!(
-        again.read_with(cx, |live, _| live.provider_session.clone()),
-        Some(crate::launch::ProviderSession {
-            id: "th_codex".to_owned(),
-            provider: agent_provider::ProviderId::Codex,
-            folder: canonical,
-        }),
-        "still Codex's"
-    );
-}
-
 /// Fourth review of PR #232, finding 9: the working folder could be picked only by clicking its
 /// chip. It is an action with a key now: pressed in the composer, it opens the system's folder
 /// picker, directories only, and the folder picked is the session's; the chip runs the same.
@@ -4634,4 +4554,32 @@ fn started_again_after_a_stop_mid_turn_the_dock_shows_the_interrupted_session(
             crate::conversation::EntryKind::Notice { text, .. } if text == crate::journal::CRASH_NOTICE
         ));
     });
+}
+
+/// Stress test of 2026-12-17, finding 15: the agent panel's title line carried a "Demo" toggle in
+/// every session, live ones too, and it pushed the dock's buttons out. The title line holds only
+/// what acts on any session: Open in tab and New, nothing beside them.
+#[gpui::test]
+fn the_agent_panels_title_line_holds_only_open_in_tab_and_new(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let _panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    let actions = cx
+        .debug_bounds("dock-actions-Right")
+        .expect("the panel's buttons are drawn");
+    let open = cx.debug_bounds("agent-open-in-tab").expect("Open in tab");
+    let new = cx.debug_bounds("agent-new").expect("New");
+    assert_eq!(actions.left(), open.left(), "Open in tab comes first");
+    assert_eq!(
+        actions.right(),
+        new.right(),
+        "New comes last, with nothing after it"
+    );
+    assert!(
+        new.left() - open.right() <= gpui::px(studio_ui::ds::space::XXS) + gpui::px(0.5),
+        "nothing between them: {open:?} {new:?}"
+    );
 }

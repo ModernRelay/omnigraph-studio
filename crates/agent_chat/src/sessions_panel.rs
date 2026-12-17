@@ -8,7 +8,7 @@
 //! shows with no graph open.
 //!
 //! Its title line carries New ([`SessionsActions`]), as the dock's other panels carry theirs; the
-//! agent panel's carries Demo, Open in Tab and New ([`AgentActions`]).
+//! agent panel's carries Open in Tab and New ([`AgentActions`]).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -20,7 +20,7 @@ use studio_actions::agent_chat::{DeleteSession, NewConversation, OpenSessionInTa
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_ui::ds::{self, Tipped as _, space, text};
 use studio_workspace::{Attention, Workspace};
-use ui::{Clickable as _, Color, IconName, Toggleable as _, right_click_menu, v_flex};
+use ui::{Clickable as _, Color, IconName, right_click_menu, v_flex};
 
 use crate::live::{self, LiveSession};
 use crate::render::provider_mark;
@@ -386,71 +386,45 @@ impl Render for SessionsActions {
     }
 }
 
-/// The agent panel's buttons in its dock's title line: the demo, its session in a tab, and a new
-/// session.
-pub struct AgentActions {
-    chat: WeakEntity<AgentChatPanel>,
-    demo: bool,
-    _observe: Subscription,
-}
+/// The agent panel's buttons in its dock's title line: its session in a tab, and a new session.
+/// Only what applies to any session: the demo starts from a new session's empty conversation or
+/// `PlayDemo` (stress test of 2026-12-17, finding 15).
+pub struct AgentActions;
 
 impl AgentActions {
-    pub fn new(chat: &Entity<AgentChatPanel>, cx: &mut Context<Self>) -> Self {
-        Self {
-            chat: chat.downgrade(),
-            demo: chat.read(cx).demo(cx),
-            _observe: cx.observe(chat, |this: &mut Self, chat, cx| {
-                let demo = chat.read(cx).demo(cx);
-                if demo != this.demo {
-                    this.demo = demo;
-                    cx.notify();
-                }
-            }),
-        }
+    pub fn new(_chat: &Entity<AgentChatPanel>, _cx: &mut Context<Self>) -> Self {
+        Self
     }
 }
 
 impl Render for AgentActions {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let chat = self.chat.clone();
-        let demo = self.demo;
         ui::h_flex()
             .gap(px(space::XXS))
             .child(
-                ds::row_button("agent-demo", "Demo")
-                    .variant(ds::Variant::Ghost)
-                    .toggle_state(demo)
-                    .tip(ds::tooltip(if demo {
-                        "The next message goes to the demo, a recorded Claude Code"
-                    } else {
-                        "Send the next message to the demo, a recorded Claude Code"
-                    }))
-                    .on_click(move |_, _, cx| {
-                        if let Some(chat) = chat.upgrade() {
-                            chat.update(cx, |chat, cx| chat.set_demo(!demo, cx));
-                        }
-                    }),
-            )
-            .child(
                 // As a link opened in a tab of its own: the session beside the graph's tabs.
-                ds::row_icon_button("agent-open-in-tab", IconName::ArrowUpRight)
-                    .icon_color(Color::Muted)
-                    .tip_fn(|_, cx| {
-                        ds::tooltip_for_action_view("Open in tab", &OpenSessionInTab, cx)
-                    })
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenSessionInTab), cx)
-                    }),
+                div().debug_selector(|| "agent-open-in-tab".into()).child(
+                    ds::row_icon_button("agent-open-in-tab", IconName::ArrowUpRight)
+                        .icon_color(Color::Muted)
+                        .tip_fn(|_, cx| {
+                            ds::tooltip_for_action_view("Open in tab", &OpenSessionInTab, cx)
+                        })
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenSessionInTab), cx)
+                        }),
+                ),
             )
             .child(
-                ds::row_icon_button("agent-new", IconName::Plus)
-                    .icon_color(Color::Muted)
-                    .tip_fn(|_, cx| {
-                        ds::tooltip_for_action_view("New session", &NewConversation, cx)
-                    })
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(NewConversation), cx)
-                    }),
+                div().debug_selector(|| "agent-new".into()).child(
+                    ds::row_icon_button("agent-new", IconName::Plus)
+                        .icon_color(Color::Muted)
+                        .tip_fn(|_, cx| {
+                            ds::tooltip_for_action_view("New session", &NewConversation, cx)
+                        })
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(NewConversation), cx)
+                        }),
+                ),
             )
     }
 }
