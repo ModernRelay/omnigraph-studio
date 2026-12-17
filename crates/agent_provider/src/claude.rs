@@ -1337,9 +1337,9 @@ mod tests {
     /// a rule for one of them, matches none of the commands allowed.
     #[test]
     fn no_write_is_allowed_without_asking() {
-        let allowed: Vec<String> = crate::UNASKED
+        let allowed: Vec<String> = crate::COMMANDS
             .iter()
-            .flat_map(crate::UnaskedCommands::each)
+            .flat_map(crate::KnownCommands::unasked)
             .collect();
         for write in [
             "omnigraph mutate",
@@ -1372,11 +1372,11 @@ mod tests {
                 "{write} would run without asking"
             );
         }
-        let omnigraph = crate::UNASKED
+        let omnigraph = crate::COMMANDS
             .iter()
             .find(|row| row.program == "omnigraph")
             .unwrap();
-        assert_eq!(omnigraph.still_asks, ["--stats", "--claim"]);
+        assert_eq!(omnigraph.writes_with, ["--stats", "--claim"]);
     }
 
     /// Studio's instructions reach Claude Code as its row says, added to its system prompt

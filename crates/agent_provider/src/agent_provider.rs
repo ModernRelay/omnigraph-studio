@@ -25,6 +25,7 @@ mod budget;
 mod claude;
 mod clock;
 mod codex;
+mod commands;
 #[cfg(windows)]
 mod create_process;
 mod delta;
@@ -45,6 +46,7 @@ mod supervise;
 pub use assembler::{Action, Assembler, Program, STALL_AFTER, TurnState, Violation};
 pub use budget::{BUDGET, Budget};
 pub use clock::{Clock, SystemClock};
+pub use commands::{COMMANDS, Does, KnownCommands, does};
 pub use delta::Delta;
 pub use demo::{DEMO_PROMPT, DemoProvider, demo_recordings};
 pub use detect::{Detect, Found, Version, detect};
@@ -119,12 +121,14 @@ pub struct Policy {
     /// The rest of it, behind a Details disclosure: every exception to the summary (what runs
     /// without asking) and where the agent can act.
     pub details: &'static str,
-    /// How its program is told to run the commands of [`UNASKED`] without asking, while the
+    /// How its program is told to run the commands of [`COMMANDS`] that change no data without
+    /// asking ([`KnownCommands::unasked`]), while the
     /// person lets programs control Studio (spec 056, "Fewer cards under Ask first").
     pub unasked: Unasked,
 }
 
-/// How a provider's program is told, at launch, to run [`UNASKED`]'s commands without asking.
+/// How a provider's program is told, at launch, to run the commands of [`COMMANDS`] that change no
+/// data without asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unasked {
     /// Claude Code's permission rules: `Bash(<command> *)` for each command, given with
@@ -137,90 +141,21 @@ pub enum Unasked {
     No,
 }
 
-/// Commands an agent may run without asking under Ask first, while the person lets programs
-/// control Studio: what they can do is bounded, so asking adds nothing. One row per program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnaskedCommands {
-    pub program: &'static str,
-    /// Its subcommands that pass, by their words; `None`: every one.
-    pub commands: Option<&'static [&'static str]>,
-    /// Options that make any of them write, so a command carrying one still asks.
-    pub still_asks: &'static [&'static str],
-    /// Why they are safe, as the panel says it.
-    pub why: &'static str,
-}
-
-/// What runs without asking (spec 056, "Fewer cards under Ask first").
-pub const UNASKED: &[UnaskedCommands] = &[
-    // This Studio's control socket runs only actions registered as reachable by agents, and
-    // those change only what a window shows (spec 055): never the graph, a setting or a file.
-    UnaskedCommands {
-        program: "omnigraph-studio",
-        commands: None,
-        still_asks: &[],
-        why: "it only shows and opens things in Studio's windows",
-    },
-    // The `omnigraph` CLI's read commands, from `omnigraph --help` and each one's own help,
-    // checked against omnigraph 0.18.1: `query` refuses a mutation or a branch write ("mutation
-    // query cannot be typechecked with read-query API", "'branch create' is a control write").
-    // Every command takes `--stats <PATH>`, which writes a file, and `--claim`, which claims a
-    // branch: those still ask. Not here, as they write or stream: `mutate`, `load`, `export`,
-    // `blob`, `changes`, `branch create|delete|merge`, `commit publish|drop`, `schema plan|apply`,
-    // `target add|refresh|remove`, `skill export`, `login`, `cleanup` and the rest.
-    UnaskedCommands {
-        program: "omnigraph",
-        commands: Some(&[
-            "query",
-            "schema show",
-            "snapshot",
-            "diff",
-            "commit list",
-            "commit show",
-            "commit changes",
-            "branch list",
-            "branch diff",
-            "branch merge-base",
-            "access",
-            "queries list",
-            "target list",
-            "target inspect",
-            "lint",
-            "catalogue",
-            "skill show",
-            "version",
-        ]),
-        still_asks: &["--stats", "--claim"],
-        why: "they only read",
-    },
-];
-
-impl UnaskedCommands {
-    /// Each command it lets pass, as typed: `omnigraph query`, or the program alone.
-    pub fn each(&self) -> Vec<String> {
-        match self.commands {
-            None => vec![self.program.to_owned()],
-            Some(commands) => commands
-                .iter()
-                .map(|command| format!("{} {command}", self.program))
-                .collect(),
-        }
-    }
-}
-
 impl Unasked {
-    /// The arguments its program is started with, so it runs [`UNASKED`] without asking.
+    /// The arguments its program is started with, so it runs what [`KnownCommands::unasked`]
+    /// lists without asking.
     pub fn args(self) -> Vec<String> {
         match self {
             Unasked::BashRules => {
-                let allow: Vec<String> = UNASKED
+                let allow: Vec<String> = COMMANDS
                     .iter()
-                    .flat_map(UnaskedCommands::each)
+                    .flat_map(KnownCommands::unasked)
                     .map(|command| format!("Bash({command} *)"))
                     .collect();
-                let ask: Vec<String> = UNASKED
+                let ask: Vec<String> = COMMANDS
                     .iter()
                     .flat_map(|row| {
-                        row.still_asks
+                        row.writes_with
                             .iter()
                             .map(move |option| format!("Bash({} * {option}*)", row.program))
                     })
@@ -243,19 +178,24 @@ impl Unasked {
         match self {
             Unasked::No => None,
             Unasked::BashRules => {
-                let each: Vec<String> = UNASKED
+                let each: Vec<String> = COMMANDS
                     .iter()
                     .map(|row| {
-                        let commands = match row.commands {
-                            None => format!("{} (all of it)", row.program),
-                            Some(commands) => {
-                                format!("the {} CLI's {}", row.program, commands.join(", "))
-                            }
+                        let commands = if row.unasked_whole {
+                            format!("{} (all of it)", row.program)
+                        } else {
+                            let program = format!("{} ", row.program);
+                            let each: Vec<String> = row
+                                .unasked()
+                                .iter()
+                                .map(|line| line.trim_start_matches(&program).to_owned())
+                                .collect();
+                            format!("the {} CLI's {}", row.program, each.join(", "))
                         };
-                        let asks = if row.still_asks.is_empty() {
+                        let asks = if row.writes_with.is_empty() {
                             String::new()
                         } else {
-                            format!(", except with {}", row.still_asks.join(" or "))
+                            format!(", except with {}", row.writes_with.join(" or "))
                         };
                         format!("{commands}, as {}{asks}", row.why)
                     })
@@ -457,11 +397,14 @@ fn ask_first_says_what_runs_without_asking() {
     let on = claude.details(Access::Ask, true);
     assert!(on.starts_with(claude.policy(Access::Ask).details));
     assert!(on.contains("omnigraph-studio (all of it)"), "{on}");
-    for row in UNASKED {
-        for command in row.commands.unwrap_or_default() {
-            assert!(on.contains(command), "{command}: {on}");
+    for row in COMMANDS {
+        for (command, does) in row.commands {
+            if !row.unasked_whole && does.changes_no_data() {
+                assert!(on.contains(command), "{command}: {on}");
+            }
         }
     }
+    assert!(!on.contains("mutate"), "{on}");
     assert!(on.contains("except with --stats or --claim"), "{on}");
     assert_eq!(
         claude.details(Access::Ask, false),

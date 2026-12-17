@@ -54,6 +54,9 @@ pub fn inspect(operation: &Operation) -> Inspection {
             may_move,
             environment,
         } => {
+            // What it does, first, from the table both what runs unasked and this read
+            // (spec 056, finding 14): never a read Studio cannot vouch for.
+            rows.push(("Does", agent_provider::does(command).says().to_owned()));
             if let Some(environment) = environment {
                 rows.push(("Environment", environment.clone()));
             }
@@ -188,7 +191,7 @@ mod tests {
             may_move: true,
             environment: None,
         });
-        assert_eq!(command.rows[0], ("Starts in", "/work".to_owned()));
+        assert_eq!(command.rows[1], ("Starts in", "/work".to_owned()));
         assert_eq!(command.lines, ["ls", "rm -rf build"]);
 
         let files = inspect(&Operation::Files {
@@ -313,6 +316,44 @@ mod tests {
                 .rows
                 .contains(&("Environment", "remote-1".to_owned()))
         );
+    }
+
+    /// Finding 14: a command's card says first what it does, from the table of commands Studio
+    /// knows: shows in the window, reads, writes, or a command Studio cannot tell, never "reads"
+    /// for a line of which any part writes or is unknown.
+    #[test]
+    fn a_commands_card_says_what_it_does() {
+        let does = |command: &str| {
+            inspect(&Operation::Command {
+                command: command.to_owned(),
+                cwd: "/w".to_owned(),
+                may_move: false,
+                environment: None,
+            })
+            .rows[0]
+                .clone()
+        };
+        for (command, said) in [
+            (
+                "omnigraph-studio do studio_graph::OpenType type_name=Person",
+                "Shows things in your Studio window; changes no graph",
+            ),
+            ("omnigraph-studio view", "Only reads what Studio shows"),
+            (
+                "omnigraph query --target dev --graph notes -e 'x'",
+                "Only reads: a graph, or the omnigraph CLI's settings",
+            ),
+            (
+                "omnigraph branch create --target dev --graph notes fix",
+                "Writes: it can change a graph, a branch, a file or your CLI settings",
+            ),
+            (
+                "omnigraph query -e 'x' && rm -rf build",
+                "Runs a command on this computer; Studio cannot tell what it changes",
+            ),
+        ] {
+            assert_eq!(does(command), ("Does", said.to_owned()), "{command}");
+        }
     }
 
     /// A plan is shown as the document it is, whole, to approve or to keep planning.

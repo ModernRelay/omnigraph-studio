@@ -1153,8 +1153,9 @@ row tooltips hang, over the composer the open menu already covers.
 - **Decided (by the owner, 2026-12-17): fewer cards under Ask first, by least privilege.** A field
   report: under Ask first every `omnigraph-studio view` and `do` asked the person, as Claude Code
   runs in manual mode with no settings file loaded, where only its built-in read-only commands
-  pass. What can run without asking is now data, decided by what it can do: `UNASKED`, a row per
-  program. `omnigraph-studio`, all of it, since the control socket runs only actions registered
+  pass. What can run without asking is now data, decided by what it can do: `UNASKED` (since
+  2026-12-17 read from `agent_provider::COMMANDS`, "A card says what its command does"), a row
+  per program. `omnigraph-studio`, all of it, since the control socket runs only actions registered
   as reachable by agents, which change only what a window shows (spec 055). And the `omnigraph`
   CLI's read commands, from `omnigraph --help` and each command's own help, checked against
   omnigraph 0.18.1 (`query`, `schema show`, `snapshot`, `diff`, `commit list|show|changes`,
@@ -1223,6 +1224,30 @@ row tooltips hang, over the composer the open menu already covers.
   of the person's counts as theirs. What it trades away: an agent cannot put the person's
   keyboard anywhere, which `AgentEffect::Window` named as one of the things it may change (its
   "focus" stays the tab in front).
+- **Decided (2026-12-17): a card says what its command does (stress test, finding 14).** Each
+  command card said only "Run this command?" (or the agent's own description). A command's card
+  now says first, in a row of its own ("Does"), what the command does, from data:
+  `agent_provider::COMMANDS`, a row per program Studio knows, each of its commands with what it
+  does (`Does`): `omnigraph-studio do` shows things in your Studio window; its `view`,
+  `actions`, `describe`, `events`, `skill`, `help` read what Studio shows; the `omnigraph` CLI's
+  read commands (the list "Fewer cards under Ask first" decided) read; its writing commands,
+  each from `omnigraph --help` and the command's own help at 0.18.1 (`mutate`, `load`, `init`,
+  `branch create|delete|merge`, `blob put|clear`, `commit publish|drop`, `schema apply`,
+  `target add|refresh|remove`, `credentials set|remove`, `cluster apply|push|…`, `skill export`
+  and the rest) write, and so does any of its commands with `--stats` or `--claim`. Anything else
+  is "Runs a command on this computer; Studio cannot tell what it changes": a program not in the
+  table, one named by a path, a command of a known program not in its row (`export`, `schema
+  plan`, options before the command), and a line Studio cannot read whole (a substitution, a
+  redirection, a variable, a pattern, a lone `&`, an open quote). A line of several commands
+  (`;`, `&&`, `||`, `|`, a line end, quotes respected) says the most any of them does, so it
+  never says "reads" when any part writes or is unknown. The same rows give what runs without
+  asking (`KnownCommands::unasked`: Studio's command whole, as decided, and each CLI command that
+  changes no data), so a read the card names and a read that runs unasked are one list. Specific
+  form, not chosen: string checks in the card for `omnigraph` and `mutate`. General form,
+  chosen: one table, two readers. Against: the table names a CLI release and goes stale with the
+  next; a write the CLI adds under a command not listed is said as unknown, never as a read.
+  What it trades away: Codex's commands that come wrapped in a shell (`bash -lc …`) are said as
+  unknown.
 - A streamed word rebuilds every row on screen. That is bounded by the screen, not by the
   history, and measured (Decisions).
 - Keeping a change takes, on the main thread, the kept form of each entry it changed, whole: a
@@ -1714,6 +1739,14 @@ blocking that is now shipped as a known gap, each still open:
   `studio_gives_only_what_it_lists_and_never_its_token` (`OMNIGRAPH_STUDIO_TOKEN` still never
   passes), `studio` `the_agent_is_given_the_variables_the_command_reads`
   (`studio_control::client::CALLER_VAR`). The first fails without the row.
+- 2026-12-17: a card says what its command does (the decision above, finding 14). Tests:
+  `agent_provider` `a_command_is_said_to_do_what_the_table_says` (per case, unknown ones
+  included), `a_compound_command_says_the_most_any_part_does` (a part that writes or is unknown,
+  quotes, substitutions, redirections, variables), `what_runs_without_asking_is_what_changes_no_data`
+  (the unasked list and the card read one table); `claude.rs`
+  `ask_first_allows_studio_and_cli_reads_only_while_control_is_on` and
+  `no_write_is_allowed_without_asking` unchanged in what they allow; `agent_chat`
+  `a_commands_card_says_what_it_does` (the card's first row), which fails without it.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
