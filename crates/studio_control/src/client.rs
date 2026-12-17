@@ -1217,7 +1217,10 @@ mod tests {
         assert_eq!(code, EXIT_BUSY);
         assert_ne!(EXIT_BUSY, EXIT_UNREACHABLE);
         assert!(err.contains("try again when one closes. (busy)"), "{err}");
-        assert!(USAGE.contains("5 Studio busy"), "--help names the busy exit code");
+        assert!(
+            USAGE.contains("5 Studio busy"),
+            "--help names the busy exit code"
+        );
 
         let (_dir, place, _) = scripted(|call| json!({"id": call["id"]}).to_string());
         let (code, err) = run(&place, &view);

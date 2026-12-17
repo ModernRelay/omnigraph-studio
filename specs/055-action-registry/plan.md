@@ -237,9 +237,13 @@ query's tab, whose link carries its text. A tab of a type's rows says the view i
 filters' values, which the person or a program gave it, never rows read (Decisions, step 4). An agent reads graph data with the CLI. It
 is capped at 256 KiB and 64 windows: the focused window always stays, then saved views and then
 tabs are left out from the end, and `"truncated": true` says so. `revision` rises by one on every
-change to what the snapshot describes. Window and tab IDs last as long as the process.
+change to what the snapshot describes. Window and tab IDs last as long as the process. `epoch`
+names the process (`workspace_snapshot::epoch`: when it was first asked for and the process's
+id), so an agent can tell a Studio that restarted, whose revision and IDs started again, from
+the one it read before; `do` answers and each `events` line carry it too (agent stress test,
+2026-12-17).
 `SnapshotRevision` emits `RevisionChanged` in Studio after each change (step 2). `events`
-streams one line, `{"revision": n}`, for each (step 3), and a caller reads `view` again when the
+streams one line, `{"revision": n, "epoch": …}`, for each (step 3), and a caller reads `view` again when the
 revision is higher than the last one it read.
 
 ### The control socket

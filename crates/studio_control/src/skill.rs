@@ -38,7 +38,7 @@ person unpacked Studio.
 ```
 omnigraph-studio view [--window W] [--json]       what the windows show, by identifiers
 omnigraph-studio do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
-omnigraph-studio events                           a line {"revision": n} at each change
+omnigraph-studio events                           a line {"revision", "epoch"} at each change
 omnigraph-studio actions [--json]                 the actions below, with their schemas
 omnigraph-studio describe <name> [--json]         one action, its arguments and an example
 omnigraph-studio skill show                       this guide
@@ -128,8 +128,10 @@ who opens the link themselves.
   shows). Otherwise act in the focused one, and say which window you acted in. When Studio
   answers `ambiguous`, ask the person which of the candidates they mean. A graph another window
   has open is that window's: act there.
-- Read `view` before acting. After a call that timed out, read `view` and compare the revision
-  before you call again: the call may have run.
+- Read `view` before acting. After a call that timed out, read `view` and compare its `epoch`
+  and `revision` with the last you read before you call again. Under the same epoch, a higher
+  revision means the call may have run. Under another epoch Studio restarted: the window and tab
+  ids you hold name nothing now, and what the call did may be gone, so act from this `view`.
 - Close only tabs you opened, with `studio::CloseTab`. A tab you opened says so to the person
   until they focus it.
 - Graph writes go through the `omnigraph` CLI. Studio offers agents none.

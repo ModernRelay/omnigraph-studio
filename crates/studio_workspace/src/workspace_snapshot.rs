@@ -32,11 +32,32 @@ pub const MAX_WINDOWS: usize = 64;
 /// from the end, and `truncated` says so.
 pub const MAX_BYTES: usize = 256 * 1024;
 
+/// This Studio process, as an agent tells one Studio from the next: made once, the first time
+/// it is asked for, from when that was and the process's id. The revision, window ids and tab ids
+/// start again in a Studio that restarted, so they compare only under the same epoch.
+pub fn epoch() -> &'static str {
+    static EPOCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(|| {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        epoch_of(since.as_millis(), std::process::id())
+    })
+}
+
+/// The epoch of a process started at `millis` (since 1970) with the id `pid`.
+fn epoch_of(millis: u128, pid: u32) -> String {
+    format!("{millis:x}-{pid:x}")
+}
+
 /// What Studio's windows show, by identifiers only.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct WorkspaceSnapshot {
     /// Rises by one on every change to what the rest describes.
     pub revision: u64,
+    /// This Studio process ([`epoch`]): another epoch is another Studio, whose revisions and ids
+    /// start again.
+    pub epoch: String,
     /// Every window with a workspace, in the order they were opened.
     pub windows: Vec<WindowSnapshot>,
     /// Each graph's saved views, by the graph's key, in the order they were made.
@@ -417,7 +438,8 @@ impl SnapshotRevision {
     }
 }
 
-/// Studio's windows and saved views as they are now, within the caps, with revision 0.
+/// Studio's windows and saved views as they are now, within the caps, with revision 0 and this
+/// process's [`epoch`].
 pub fn describe(cx: &App) -> WorkspaceSnapshot {
     let open = cx.windows();
     let front = cx.active_window();
@@ -452,6 +474,7 @@ pub fn describe(cx: &App) -> WorkspaceSnapshot {
     }
     let mut snapshot = WorkspaceSnapshot {
         revision: 0,
+        epoch: epoch().to_owned(),
         windows,
         views,
         truncated: false,
@@ -1018,6 +1041,7 @@ mod tests {
             .collect();
         let mut snapshot = WorkspaceSnapshot {
             revision: 7,
+            epoch: epoch().to_owned(),
             windows,
             views,
             truncated: false,
@@ -1046,5 +1070,29 @@ mod tests {
         let before = small.clone();
         within_caps(&mut small);
         assert_eq!(small, before, "nothing left out under the caps");
+    }
+
+    /// The snapshot names the Studio it describes by an epoch: the same for every snapshot of
+    /// this process, and another for a process started at another time or with another id, under
+    /// which the revision and the ids start again.
+    #[gpui::test]
+    fn the_snapshot_names_its_studio_by_an_epoch(cx: &mut TestAppContext) {
+        let (workspace, _session, cx) = window_with_graph(cx);
+        let first = snapshot(cx);
+        assert_eq!(first.epoch, epoch());
+        open(
+            &workspace,
+            "table",
+            Thing::Type("Person".into()),
+            ViewKind::Table,
+            cx,
+        );
+        let second = snapshot(cx);
+        assert!(second.revision > first.revision);
+        assert_eq!(second.epoch, first.epoch, "one epoch for the process");
+        let json = serde_json::to_value(&second).unwrap();
+        assert_eq!(json["epoch"], epoch());
+        assert_ne!(epoch_of(1_000, 7), epoch_of(1_001, 7), "a later start");
+        assert_ne!(epoch_of(1_000, 7), epoch_of(1_000, 8), "another process");
     }
 }
