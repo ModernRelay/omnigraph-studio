@@ -496,7 +496,11 @@ impl LiveSession {
                     continue;
                 }
                 cx.background_executor().timer(time::STREAM_TICK / 2).await;
-                driven.set(cx.update(|cx| studio_motion::now(cx)));
+                // The pause it was started for may have ended meanwhile (the last move passed
+                // it): with nothing waiting, it is not moved again.
+                if driven.waited_on() {
+                    driven.set(cx.update(|cx| studio_motion::now(cx)));
+                }
             }
         }));
         #[cfg(test)]
