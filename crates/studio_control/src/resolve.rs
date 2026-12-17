@@ -134,6 +134,8 @@ mod tests {
         behind.behind.push(GraphSnapshot {
             graph: "server:http://127.0.0.1:8787/other".into(),
             branch: "main".into(),
+            active_pane: 0,
+            panes: Vec::new(),
         });
         let two = snapshot(vec![window(1, Some(DEV), true), behind]);
         assert_eq!(resolve(&two, Some("window:2")).unwrap(), "window:2");

@@ -558,8 +558,9 @@ pub mod workspace {
     }
     entry!(ShowLink: agents(AgentEffect::Window).unbound());
 
-    /// Show a graph of your list in this window, by its address's key, as the workspace
-    /// snapshot names it. A graph another window has open is declined: it is shown there.
+    /// Show a graph of your list, or one open in this window behind the graph it shows, in this
+    /// window, by its address's key, as the workspace snapshot names it. A graph another window
+    /// has open is declined: it is shown there.
     #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
     #[action(namespace = studio)]
     pub struct ShowListedGraph {

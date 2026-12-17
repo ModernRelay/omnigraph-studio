@@ -79,10 +79,31 @@ fn show_link_here(workspace: Entity<Workspace>, here: AnyWindowHandle, url: &str
     show_here(workspace, here, connection, shown, cx);
 }
 
-/// `ShowListedGraph`: the list's graph, in `workspace`'s window, `here`, alone ([`show_here`]).
+/// `ShowListedGraph`: the graph whose key is `key`, in `workspace`'s window, `here`, alone. A
+/// graph open in this window behind the one it shows is brought to the front, the environment's
+/// server's included, which is in no list: what the workspace snapshot lists `behind` a window
+/// can be shown there. Else the list's graph, as [`show_here`] shows one.
 fn show_listed_here(workspace: Entity<Workspace>, here: AnyWindowHandle, key: &str, cx: &mut App) {
+    let open_here = workspace
+        .read(cx)
+        .open_graphs()
+        .into_iter()
+        .find(|(session, _)| session.read(cx).overrides_key() == key);
+    if let Some((session, shown)) = open_here {
+        if !shown {
+            let id = session.entity_id();
+            here.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.show_graph(id, window, cx))
+            })
+            .ok();
+        }
+        return;
+    }
     let Some(address) = listed(key, cx) else {
-        let message = format!("No graph in your list has the key {key}.");
+        let message = match open_in_another_window(key, here, cx) {
+            Some(elsewhere) => format!("{key} is open in {elsewhere}. Act in that window."),
+            None => format!("No graph in your list, or open in this window, has the key {key}."),
+        };
         return refuse(&workspace, message, cx);
     };
     let registry = ConnectionRegistry::global(cx);
@@ -155,6 +176,22 @@ fn show_here(
         },
         cx,
     );
+}
+
+/// The window, as the snapshot names it, other than `here` that has the graph whose key is `key`
+/// open, shown or behind: one the list does not have, such as the environment's server's.
+fn open_in_another_window(key: &str, here: AnyWindowHandle, cx: &App) -> Option<String> {
+    studio_workspace::workspaces(cx)
+        .into_iter()
+        .filter(|(_, handle)| *handle != here)
+        .find(|(workspace, _)| {
+            workspace
+                .read(cx)
+                .open_graphs()
+                .iter()
+                .any(|(session, _)| session.read(cx).overrides_key() == key)
+        })
+        .map(|(_, handle)| studio_workspace::workspace_snapshot::window_id(handle))
 }
 
 /// The address of the list's graph whose key is `key`.

@@ -85,10 +85,17 @@ pub struct WindowSnapshot {
     pub panes: Vec<PaneSnapshot>,
 }
 
+/// A graph open in a window behind the one it shows: its key and branch, and its panes and
+/// tabs as the shown graph's are described, so its tabs can be named (`studio::CloseTab`) and the
+/// graph shown again (`studio::ShowListedGraph` with its key). A graph reopened behind at a start
+/// has no tabs until it is first shown, as its tabs are opened then.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GraphSnapshot {
     pub graph: String,
     pub branch: String,
+    /// The pane that had the keyboard when the graph was last shown, by its place in `panes`.
+    pub active_pane: usize,
+    pub panes: Vec<PaneSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -534,8 +541,14 @@ fn left_out_last(snapshot: &mut WorkspaceSnapshot) -> Option<usize> {
         }
         return Some(json_bytes(&view));
     }
+    // A window's graphs behind go before the graph it shows.
     for window in snapshot.windows.iter_mut().rev() {
-        for pane in window.panes.iter_mut().rev() {
+        let behind = window
+            .behind
+            .iter_mut()
+            .rev()
+            .flat_map(|graph| graph.panes.iter_mut().rev());
+        for pane in behind.chain(window.panes.iter_mut().rev()) {
             if let Some(tab) = pane.tabs.pop() {
                 if pane.active.is_some_and(|active| active >= pane.tabs.len()) {
                     pane.active = pane.tabs.len().checked_sub(1);
@@ -564,14 +577,7 @@ impl Workspace {
         let panes = order
             .iter()
             .filter_map(|id| self.pane(*id))
-            .map(|pane| PaneSnapshot {
-                active: (!pane.items.is_empty()).then_some(pane.active),
-                tabs: pane
-                    .items
-                    .iter()
-                    .map(|item| describe_tab(item.as_ref(), target.as_ref(), cx))
-                    .collect(),
-            })
+            .map(|pane| describe_pane(pane, target.as_ref(), cx))
             .collect();
         WindowSnapshot {
             id: window_id(handle),
@@ -579,14 +585,32 @@ impl Workspace {
             graph: shown.map(|session| session.overrides_key()),
             branch: shown.map(|session| session.branch.clone()),
             behind: self
-                .open_graphs()
-                .into_iter()
-                .filter(|(_, shown)| !shown)
-                .map(|(session, _)| {
-                    let session = session.read(cx);
+                .graph_order
+                .iter()
+                .filter_map(|id| {
+                    self.parked
+                        .iter()
+                        .find(|parked| parked.session.entity_id() == *id)
+                })
+                .map(|parked| {
+                    let session = parked.session.read(cx);
+                    let target = Target {
+                        address: session.address.clone(),
+                        branch: Some(session.branch.clone()),
+                    };
+                    let order = parked.center.panes();
                     GraphSnapshot {
                         graph: session.overrides_key(),
                         branch: session.branch.clone(),
+                        active_pane: order
+                            .iter()
+                            .position(|id| *id == parked.active_pane)
+                            .unwrap_or_default(),
+                        panes: order
+                            .iter()
+                            .filter_map(|id| parked.panes.iter().find(|pane| pane.id == *id))
+                            .map(|pane| describe_pane(pane, Some(&target), cx))
+                            .collect(),
                     }
                 })
                 .collect(),
@@ -607,6 +631,22 @@ pub fn window_id(window: AnyWindowHandle) -> String {
 /// A tab's id in the snapshot, `tab:<n>`, for as long as Studio runs.
 pub fn tab_id(item: EntityId) -> String {
     format!("tab:{}", item.as_u64())
+}
+
+/// A pane as the snapshot describes it: its tabs, and the one in front.
+fn describe_pane(
+    pane: &crate::pane::Pane<Box<dyn ItemHandle>>,
+    target: Option<&Target>,
+    cx: &App,
+) -> PaneSnapshot {
+    PaneSnapshot {
+        active: (!pane.items.is_empty()).then_some(pane.active),
+        tabs: pane
+            .items
+            .iter()
+            .map(|item| describe_tab(item.as_ref(), target, cx))
+            .collect(),
+    }
 }
 
 /// A tab as the snapshot describes it: what it shows and how, never what it reads.
@@ -769,6 +809,30 @@ mod tests {
     fn save_view(graph: &str, view: SavedView, cx: &mut VisualTestContext) {
         let graph = graph.to_owned();
         cx.update(|_, cx| studio_settings::update(cx, |settings| settings.save_view(&graph, view)));
+    }
+
+    /// The snapshot names the Studio it describes by an epoch: the same for every snapshot of
+    /// this process, and another for a process started at another time or with another id, under
+    /// which the revision and the ids start again.
+    #[gpui::test]
+    fn the_snapshot_names_its_studio_by_an_epoch(cx: &mut TestAppContext) {
+        let (workspace, _session, cx) = window_with_graph(cx);
+        let first = snapshot(cx);
+        assert_eq!(first.epoch, epoch());
+        open(
+            &workspace,
+            "table",
+            Thing::Type("Person".into()),
+            ViewKind::Table,
+            cx,
+        );
+        let second = snapshot(cx);
+        assert!(second.revision > first.revision);
+        assert_eq!(second.epoch, first.epoch, "one epoch for the process");
+        let json = serde_json::to_value(&second).unwrap();
+        assert_eq!(json["epoch"], epoch());
+        assert_ne!(epoch_of(1_000, 7), epoch_of(1_001, 7), "a later start");
+        assert_ne!(epoch_of(1_000, 7), epoch_of(1_000, 8), "another process");
     }
 
     /// The snapshot names the window's graph and branch, its panes and tabs by what they show
@@ -1070,29 +1134,5 @@ mod tests {
         let before = small.clone();
         within_caps(&mut small);
         assert_eq!(small, before, "nothing left out under the caps");
-    }
-
-    /// The snapshot names the Studio it describes by an epoch: the same for every snapshot of
-    /// this process, and another for a process started at another time or with another id, under
-    /// which the revision and the ids start again.
-    #[gpui::test]
-    fn the_snapshot_names_its_studio_by_an_epoch(cx: &mut TestAppContext) {
-        let (workspace, _session, cx) = window_with_graph(cx);
-        let first = snapshot(cx);
-        assert_eq!(first.epoch, epoch());
-        open(
-            &workspace,
-            "table",
-            Thing::Type("Person".into()),
-            ViewKind::Table,
-            cx,
-        );
-        let second = snapshot(cx);
-        assert!(second.revision > first.revision);
-        assert_eq!(second.epoch, first.epoch, "one epoch for the process");
-        let json = serde_json::to_value(&second).unwrap();
-        assert_eq!(json["epoch"], epoch());
-        assert_ne!(epoch_of(1_000, 7), epoch_of(1_001, 7), "a later start");
-        assert_ne!(epoch_of(1_000, 7), epoch_of(1_000, 8), "another process");
     }
 }

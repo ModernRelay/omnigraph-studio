@@ -2768,6 +2768,97 @@ mod start_tests {
         let _ = people;
     }
 
+    /// The control socket's `view` of every window.
+    fn socket_view(cx: &mut TestAppContext) -> serde_json::Value {
+        let call = studio_control::protocol::Call {
+            id: serde_json::json!(1),
+            method: "view".into(),
+            params: serde_json::json!({}),
+        };
+        let task =
+            cx.update(|cx| cx.spawn(async move |cx| studio_control::answer(&call, cx).await));
+        cx.run_until_parked();
+        cx.foreground_executor().block_test(task).expect("a view")
+    }
+
+    /// What the snapshot lists `behind` a window can be shown there with `ShowListedGraph`, the
+    /// environment's server's graphs included, which are in no list; and each graph behind is
+    /// described with its tabs, so an agent can name them (agent stress test, 2026-12-17: the
+    /// environment's graph was listed behind, and `ShowListedGraph` declined it as not in the
+    /// list).
+    #[gpui::test]
+    fn a_graph_behind_a_window_is_described_and_shown_there(cx: &mut TestAppContext) {
+        let (windows, [_, people, _], registry) = two_windows(cx);
+        let (second, id) = windows[1].clone();
+        // `extra` is served by the environment's server, and not in the list: a link shows it.
+        let extra = people.key().replace("/people", "/extra");
+        let url = "omnigraph-studio://graph?server=https%3A%2F%2Fa.test&graph=extra";
+        socket_do("studio::ShowLink", serde_json::json!({"url": url}), &id, cx).expect("shown");
+        assert_eq!(shown(&windows, cx), ["notes", "extra"]);
+        let listed = registry.read_with(cx, |registry, _| {
+            registry
+                .entries()
+                .iter()
+                .any(|entry| entry.address.key() == extra)
+        });
+        assert!(!listed, "the environment's graph is in no list");
+        let tab = second
+            .update(cx, |workspace, window, cx| {
+                workspace
+                    .open_item_with("extra".to_owned(), false, window, cx, |_, cx| {
+                        PersonsTab(cx.focus_handle())
+                    })
+                    .expect("opened")
+                    .entity_id()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        socket_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": people.key()}),
+            &id,
+            cx,
+        )
+        .expect("shown");
+        assert_eq!(shown(&windows, cx), ["notes", "people"]);
+
+        let view = socket_view(cx);
+        let window = view["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|window| window["id"] == id.as_str())
+            .unwrap();
+        let behind = &window["behind"][0];
+        assert_eq!(behind["graph"], extra.as_str());
+        assert_eq!(
+            behind["panes"][0]["tabs"][0]["id"],
+            studio_workspace::workspace_snapshot::tab_id(tab),
+            "a graph behind is described with its tabs"
+        );
+
+        socket_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": extra}),
+            &id,
+            cx,
+        )
+        .expect("what `behind` lists is shown");
+        assert_eq!(shown(&windows, cx), ["notes", "extra"]);
+
+        // From another window it is that window's, as a listed graph is.
+        let elsewhere = socket_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": extra}),
+            &windows[0].1,
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(elsewhere.code, studio_control::protocol::Code::Declined);
+        assert!(elsewhere.message.contains(&id), "{}", elsewhere.message);
+        assert_eq!(shown(&windows, cx), ["notes", "extra"]);
+    }
+
     /// A tab the person opened, for the tests of what an agent's call opened.
     struct PersonsTab(gpui::FocusHandle);
 
