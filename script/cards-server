@@ -10,8 +10,10 @@
 #
 # Data lives in CARDS_DATA (default dev/.cards-data); CARDS_BIND changes the address.
 # Needs Omnigraph's `omnigraph` and `omnigraph-server` speaking HTTP contract 0.14, on PATH or
-# named by OMNIGRAPH_BIN and OMNIGRAPH_SERVER_BIN. script/dev-server explains the lock handling
-# this script shortens.
+# named by OMNIGRAPH_BIN and OMNIGRAPH_SERVER_BIN, and Python's NumPy and Pillow, which
+# script/cards-graph.py draws the files with (`python3 -m pip install numpy pillow`): checked
+# first, before anything is written. script/dev-server explains the lock handling this script
+# shortens.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,6 +22,13 @@ BIND=${CARDS_BIND:-127.0.0.1:8790}
 CLI=${OMNIGRAPH_BIN:-omnigraph}
 SERVER=${OMNIGRAPH_SERVER_BIN:-omnigraph-server}
 TOKEN=dev-token
+
+# The generator's modules, asked for before anything is written: without them a first run
+# applied the cluster and then stopped on an ImportError.
+if ! python3 -c 'import numpy, PIL' 2> /dev/null; then
+  echo "cards-server: script/cards-graph.py needs Python's NumPy and Pillow; install them with: python3 -m pip install numpy pillow" >&2
+  exit 1
+fi
 
 if [[ "${1:-}" == "--reset" ]]; then
   rm -rf "$DATA"
