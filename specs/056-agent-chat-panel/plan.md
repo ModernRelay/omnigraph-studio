@@ -915,8 +915,9 @@ matches the binary; nothing is exported or copied into a prompt.
     > <studio-context> block: Studio's description of what they are looking at as they send it,
     > by identifiers. It is Studio's, not the person's words. The window's `cli` (in that
     > block, and in `omnigraph-studio view`) names the CLI target and graph of the graph it
-    > shows: read and write its data with `omnigraph --target <target> --graph <graph>`. When
-    > `cli` is null, no CLI target names that graph. Graph data and graph writes go through the
+    > shows: read and write its data with `omnigraph <command> --target <target> --graph
+    > <graph>`, the command first, as in `omnigraph query --target <target> --graph <graph> -e
+    > '...'`. When `cli` is null, no CLI target names that graph. Graph data and graph writes go through the
     > `omnigraph` CLI, with the person's own CLI login, never through Studio, and never by
     > reading a graph's storage folder directly. Where no CLI target names a graph, ask the
     > person before adding one with `omnigraph target add`.
@@ -1113,7 +1114,7 @@ row tooltips hang, over the composer the open menu already covers.
   `{"target", "graph"}` from that origin (`OperatorFile::target_of`), only while the file still
   has the target at the graph's address, derived on each description and never kept. It is
   `null` for a graph added by its address or the environment's server. The instructions say to
-  use `omnigraph --target <target> --graph <graph>` with the person's own CLI login; with no
+  use `omnigraph <command> --target <target> --graph <graph>` with the person's own CLI login; with no
   target, to ask the person before `omnigraph target add` (graph_store's `TARGET_ADD`, which a
   test holds the words to), and never to read a graph's storage folder. No credential is given:
   `env::GIVEN` is unchanged, and no token variable or token text reaches the agent (tests: the
@@ -1125,6 +1126,45 @@ row tooltips hang, over the composer the open menu already covers.
   stale. Against, and what it gives up: a graph added by its address (the dev server among them)
   needs a one-time `omnigraph target add` that the person agrees to before the agent reads it
   through the CLI.
+- **Decided (by the owner, 2026-12-17): fewer cards under Ask first, by least privilege.** A field
+  report: under Ask first every `omnigraph-studio view` and `do` asked the person, as Claude Code
+  runs in manual mode with no settings file loaded, where only its built-in read-only commands
+  pass. What can run without asking is now data, decided by what it can do: `UNASKED`, a row per
+  program. `omnigraph-studio`, all of it, since the control socket runs only actions registered
+  as reachable by agents, which change only what a window shows (spec 055). And the `omnigraph`
+  CLI's read commands, from `omnigraph --help` and each command's own help, checked against
+  omnigraph 0.18.1 (`query`, `schema show`, `snapshot`, `diff`, `commit list|show|changes`,
+  `branch list|diff|merge-base`, `access`, `queries list`, `target list|inspect`, `lint`,
+  `catalogue`, `skill show`, `version`). `query` refuses a mutation and a branch write (checked).
+  Every command also takes `--stats <PATH>`, which writes a file, and `--claim`, which claims a
+  branch, so a command carrying either still asks. Each provider's Ask-first row says how its
+  program is told (`Policy::unasked`):
+  - **Claude Code** (`Unasked::BashRules`): `--allowedTools` with `Bash(<command> *)` for each,
+    and an ask rule `Bash(omnigraph * <option>*)` for each option that writes, in Studio's own
+    `--settings` JSON. Claude Code has no flag for ask rules, an ask rule wins over an allow
+    rule, and `--setting-sources ""` still keeps every settings file of the person's away.
+    Checked with 2.1.328: `omnigraph version` and `omnigraph-studio actions` ran,
+    `omnigraph version --stats <file>` and `omnigraph target remove` were held for approval.
+  - **Codex** (`Unasked::No`): codex-cli 0.170.0 takes command rules (`prefix_rule`) only from
+    `.rules` files in the `rules/` folder of a configuration layer: the person's
+    `~/.codex/rules`, or a project's `.codex/rules` once the person trusts it. `thread/start`
+    and its `config` have no field for them, and `acceptWithExecpolicyAmendment` answers a
+    request the person was already asked, by writing the person's rules. Writing either folder
+    would change the person's own configuration, so Codex keeps asking.
+
+  Only while `control.enabled` is on, the same gate as the rest of "The agent knows it's in
+  Studio"; never under Full access, which asks about nothing. The panel's words for Ask first
+  (`ProviderInfo::says`) then add exactly what runs without asking. The instructions put the
+  command before `--target` and `--graph`, since a rule matches from the start of the command, and
+  `omnigraph --target … query` would ask. Specific form, chosen: named commands, as one row of
+  data per program. General form, not chosen: Full access, or the person's own settings files.
+  Against: a CLI release that adds a writing option to a read command, or a writing subcommand
+  under a listed one, would pass until the row is checked again, so the row names the release it
+  was checked against. What it trades away: a read written with the options first (`omnigraph
+  --target x query`) still asks; a command typed another way (a path to the program, `sh -c`) is
+  not matched and asks; on Codex nothing changes. Tests: `claude.rs`
+  `ask_first_allows_studio_and_cli_reads_only_while_control_is_on` (per gate and access) and
+  `no_write_is_allowed_without_asking`; `ask_first_says_what_runs_without_asking` (per provider).
 
 - A streamed word rebuilds every row on screen. That is bounded by the screen, not by the
   history, and measured (Decisions).
@@ -1578,6 +1618,14 @@ blocking that is now shipped as a known gap, each still open:
   `agent_provider` `the_agent_is_told_where_it_runs_and_what_it_may_do_there` (the CLI login,
   no storage folder, ask before `target add`, in every state; `cli` only while control is on);
   `agent_chat` `the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token`.
+- 2026-12-17: fewer cards under Ask first (the decision above). Live, offscreen, signed-in Claude
+  Code 2.1.328 under Ask first with control on, the dev server's `knowledge` graph from the
+  operator file's `studio-dev`: "Run omnigraph-studio view to see what I have open, then open the
+  Company table for me" ran `omnigraph-studio view`, `--help`, `actions`, `skill show` and
+  `omnigraph-studio do studio_graph::OpenType type_name=Company` with no card, and the Company
+  table opened. "Now create a branch named try-cards in this graph with the omnigraph CLI" asked:
+  the card "Run this command?" for `omnigraph --target studio-dev --graph knowledge branch create
+  try-cards`, not allowed.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and

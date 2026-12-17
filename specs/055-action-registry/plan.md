@@ -216,7 +216,7 @@ alone (Corrections).
 `{"node": {"type": …, "id": …}}`, `{"branch": …}` or `{"commit": …}`, or `null` for a tab that
 shows no thing (a query, the settings); `view` is the view's slug. `behind` lists the other
 graphs open in the window. `cli` is what to pass the `omnigraph` CLI for the shown graph
-(`omnigraph --target <target> --graph <graph>`): the operator file's target its graph list
+(`omnigraph <command> --target <target> --graph <graph>`): the operator file's target its graph list
 entry came from, while the file still has that target at the graph's address
 (`OperatorFile::target_of`), derived each time and never kept; `null` when no target names it
 (an address typed in, the environment's server) or the window shows no graph (spec 056,
