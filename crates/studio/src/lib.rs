@@ -243,10 +243,11 @@ pub fn init(cx: &mut App) {
                 )))
             },
         );
-        // While the person lets other programs control Studio, the status bar says so (spec 055).
+        // While the person lets other programs control Studio, the status bar says so, and what
+        // they do (spec 055).
         let this = cx.entity().downgrade();
-        let status = cx.new(|_| control_status::ControlStatus::new(this));
-        workspace.add_status_item(status.into(), studio_control::enabled, cx);
+        let status = cx.new(|cx| control_status::ControlStatus::new(this, cx));
+        workspace.add_status_item(status.into(), control_status::shown, cx);
         if let Some(updater) = Updater::global(cx) {
             let status = cx.new(|cx| update_status::UpdateStatus::new(updater.clone(), cx));
             workspace.add_status_item(

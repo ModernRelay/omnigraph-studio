@@ -1,64 +1,9 @@
 //! Names and ranking for the palette: humanized action names, a fuzzy matcher that prefers word
 //! starts and runs of characters, and the order rows appear in (spec 002).
 
-/// `studio_graph::OpenType` → `Graph: open type`; `studio::ToggleSidebar` → `Studio: toggle
-/// sidebar`; `editor::SelectAll` → `Editor: select all`. Acronyms stay one word
-/// (`editor::OpenURL` → `Editor: open url`).
-pub fn humanize_action_name(name: &str) -> String {
-    let (namespace, action) = match name.rsplit_once("::") {
-        Some((namespace, action)) => (namespace, action),
-        None => ("", name),
-    };
-    let namespace = namespace.replace("::", " ");
-    let namespace = namespace
-        .strip_prefix("studio_")
-        .unwrap_or(&namespace)
-        .replace('_', " ");
-    let words = split_words(action).join(" ");
-    if namespace.is_empty() {
-        capitalize(&words)
-    } else {
-        format!("{}: {words}", capitalize(&namespace))
-    }
-}
-
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-/// Splits `CamelCase`, `snake_case` and `ACRONYMWords` into lowercase words.
-fn split_words(action: &str) -> Vec<String> {
-    let chars: Vec<char> = action.chars().collect();
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '_' || c == ' ' {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        if c.is_uppercase() && !current.is_empty() {
-            let previous = chars[i - 1];
-            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
-            if previous.is_lowercase()
-                || previous.is_ascii_digit()
-                || (previous.is_uppercase() && next_lower)
-            {
-                words.push(std::mem::take(&mut current));
-            }
-        }
-        current.extend(c.to_lowercase());
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words
-}
+/// An action's name as the palette lists it: its title in the registry, the one source of an
+/// action's title (spec 055), which the control socket's status item shows too.
+pub use studio_actions::registry::title as humanize_action_name;
 
 /// Folds what a person types into the shape of humanized names: `studio_graph::open` and
 /// `graph: open` both search `Graph: open …`.

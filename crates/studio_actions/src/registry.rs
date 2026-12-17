@@ -666,6 +666,31 @@ pub fn held(cx: &mut App) -> Vec<String> {
     why
 }
 
+/// The work an action held its caller's answer for ([`hold`]), as it was when asked: who answers
+/// the call keeps it to know when that work lands, after the answer went as `pending`.
+#[derive(Clone, Default)]
+pub struct HeldWork(Vec<(std::rc::Weak<()>, String)>);
+
+impl HeldWork {
+    /// What is still out, in words, each once; empty once it has all landed.
+    pub fn out(&self) -> Vec<String> {
+        let mut why: Vec<String> = Vec::new();
+        for (hold, reason) in &self.0 {
+            if hold.strong_count() > 0 && !why.contains(reason) {
+                why.push(reason.clone());
+            }
+        }
+        why
+    }
+}
+
+/// The work the action run since [`listen`] still holds, to watch after its caller is answered.
+pub fn held_work(cx: &App) -> HeldWork {
+    cx.try_global::<Told>()
+        .map(|told| HeldWork(told.holds.clone()))
+        .unwrap_or_default()
+}
+
 /// Whether a program's call is running: an action now runs for the caller listening, not for the
 /// person. What the person does alone is never undone by it: a tab the call did not name is not
 /// replaced (`studio_workspace`'s preview).
@@ -754,6 +779,67 @@ pub fn dispatch_from(
     }
     focus.dispatch_action(action.as_ref(), window, cx);
     Ok(())
+}
+
+/// An action's title, made from its name: what the palette lists it as and the control
+/// socket's status item names it by (spec 055), so no list of labels is kept beside the
+/// registry. `studio_graph::OpenType` → `Graph: open type`; `studio::ToggleSidebar` → `Studio: toggle
+/// sidebar`; `editor::SelectAll` → `Editor: select all`. Acronyms stay one word
+/// (`editor::OpenURL` → `Editor: open url`).
+pub fn title(name: &str) -> String {
+    let (namespace, action) = match name.rsplit_once("::") {
+        Some((namespace, action)) => (namespace, action),
+        None => ("", name),
+    };
+    let namespace = namespace.replace("::", " ");
+    let namespace = namespace
+        .strip_prefix("studio_")
+        .unwrap_or(&namespace)
+        .replace('_', " ");
+    let words = split_words(action).join(" ");
+    if namespace.is_empty() {
+        capitalize(&words)
+    } else {
+        format!("{}: {words}", capitalize(&namespace))
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Splits `CamelCase`, `snake_case` and `ACRONYMWords` into lowercase words.
+fn split_words(action: &str) -> Vec<String> {
+    let chars: Vec<char> = action.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' || c == ' ' {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if c.is_uppercase() && !current.is_empty() {
+            let previous = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            if previous.is_lowercase()
+                || previous.is_ascii_digit()
+                || (previous.is_uppercase() && next_lower)
+            {
+                words.push(std::mem::take(&mut current));
+            }
+        }
+        current.extend(c.to_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }
 
 #[cfg(test)]

@@ -20,8 +20,10 @@ graph.
 
 Studio answers while Settings › Control › Allow other programs, such as agents, to control
 Studio is on, as it is unless the person turned it off; then every command but `actions`,
-`describe` and `skill show` is refused. Studio's status bar says "Other programs can control
-Studio" while it is on.
+`describe` and `skill show` is refused. Studio's status bar says "Control on" while it is on,
+and shows the person each action a program runs: who asked, the action, and how it ended.
+`do` names you to Studio as the program that ran `omnigraph-studio`; `--caller NAME` names you
+otherwise. Studio shows the name and uses it for nothing else.
 
 When `omnigraph-studio` is not on the PATH, ask the person to run "Studio: install command"
 from Studio's command palette (`studio::InstallCommand`): it links the command into

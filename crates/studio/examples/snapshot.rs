@@ -16,7 +16,8 @@
 //! holds signed in to a sample organization; `cluster-graphs` then has its first cluster answer
 //! with two graphs. `serve:<path>` runs the app until a file appears at `path`, answering on its
 //! control socket (spec 055) meanwhile, so a live agent can drive the window and later steps draw
-//! the result. `drag:<x1>,<y1>,<x2>,<y2>` presses at the first point, moves to the second in steps,
+//! the result. `running:<caller>|<action>` stages an action a program has begun through the control
+//! socket and not ended, which the status bar draws running. `drag:<x1>,<y1>,<x2>,<y2>` presses at the first point, moves to the second in steps,
 //! and releases (`,shift` or `,cmd` held); `wait:<ms>` lets that long pass (for a write from
 //! outside to land between steps); `shot:<path>` saves the window as it is to another PNG, so one
 //! run can record the frames of a sequence; `measure:<n>[,refresh]` draws n frames after notifying
@@ -1332,6 +1333,25 @@ fn main() {
         // `serve:<path>` runs the app until a file appears at `path`, answering on its control
         // socket meanwhile (spec 055): a run's data directory with `control.enabled` on lets a
         // live agent drive this window, and the steps after it draw what the agent left.
+        // `running:<caller>|<action>` stages an action a program has begun and not ended in the
+        // control socket's stream (spec 055), so the status bar's item draws it running: a real
+        // call ends in the update it began in, before a frame can draw it.
+        if let Some(staged) = spec.strip_prefix("running:") {
+            let (caller, name) = staged.split_once('|').expect("running:<caller>|<action>");
+            let action = studio_actions::registry::entries()
+                .map(|(name, _)| name)
+                .find(|known| *known == name.trim())
+                .expect("an action the registry has");
+            cx.update(|cx| {
+                let now = cx.background_executor().now();
+                let activity = studio_control::activity::Activity::global(cx);
+                activity.update(cx, |activity, cx| {
+                    activity.begin(caller.trim().to_owned(), action, now, cx)
+                });
+            });
+            rest(&mut cx, handle, &mut recorder, step_wait);
+            continue;
+        }
         if let Some(path) = spec.strip_prefix("serve:") {
             let stop = std::path::Path::new(path.trim());
             eprintln!(
