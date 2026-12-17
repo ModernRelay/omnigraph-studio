@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "declined",
+    "message": "studio_graph::OpenView changed nothing in window:4294967297 that `view` describes: what it asks for is so already, or it does nothing where it ran."
+  }
+}

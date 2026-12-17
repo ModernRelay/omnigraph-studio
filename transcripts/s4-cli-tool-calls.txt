@@ -1,0 +1,175 @@
+===== 0338824a-b4b5-4be8-9b9e-c8a9731b614a.jsonl
+[15:21:26] USER: Use the omnigraph-studio command. What am I looking at? Then open the table of whatever type has the most rows.
+[15:21:29]   $ which omnigraph-studio; omnigraph-studio --help 2>&1 | head -50
+[15:21:29]   > /tmp/stress/clibin/omnigraph-studio
+Usage: omnigraph-studio <command>
+
+Commands that talk to the running Studio through its control socket, while
+Settings › Control › Allow other programs, such as agents, to control Studio
+is on (as it is unless turned off):
+  view [--window W] [--json]       What Studio's windows show, by identifiers
+  do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
+                                   Run an action offered to agents
+  events                           A line {"revision": n} each time what `view`
+                                   describes changes
+
+Commands that need no running Studio:
+  actions [--json]                 The actions offer …
+[15:21:30]   $ omnigraph-studio view --json 2>&1 | head -100; omnigraph-studio actions 2>&1 | head -40
+[15:21:30]   > {
+  "revision": 1,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8791/blank",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": null,
+          "tabs": []
+        }
+      ]
+    }
+  ],
+  "views": {}
+}
+studio::ActivateTab  (what a window shows)  Bring one tab to the front by its id, as the workspace snapshot names it (`tab:12`): the tab in front of its pane, and its pane the one with the keyboard.
+    tab=<string>
+studio::CloseTab  (what a window shows)  Close one tab by its id, as the workspace snapshot names it (`tab:12`), wherever it is i …
+[15:21:31] ASSISTANT: Nothing is open yet. Let me read the guide and see the rest of the actions.
+[15:21:31]   $ omnigraph-studio skill show 2>&1 | head -120; omnigraph-studio actions 2>&1 | tail -n +41
+[15:21:31]   > ---
+name: omnigraph-studio
+description: Show things in Omnigraph Studio's windows for the person from a terminal - read what they have open, open a type's nodes as a table or as cards, filter, order and group a table, a node's page, tree or canvas, walk a canvas (expand, collapse, select, focus, follow, zoom), a stored query, a branch's review or a history, save a view, and propose text for a node's long property that the person saves. Use when the person asks to open, show or save something in Studio. Graph data and graph writes go through the `omnigraph` CLI, never through Studio.
+---
+
+# Omnigraph Studio
+
+`omnigraph-studio` is Studio's own binary. With a subcommand it does not start Studio …
+[15:21:33] ASSISTANT: The window shows a blank graph with no tabs open. Row counts come from the graph data, which goes through the `omnigraph` CLI. I'll try that next.
+[15:21:33]   $ which omnigraph; omnigraph --help 2>&1 | head -40; curl -s -m 5 http://127.0.0.1:8791/blank | head -c 500
+[15:21:33]   > /root/.local/bin/omnigraph
+Answer a question from a graph:
+  omnigraph schema show --target <graph>     the types, properties and edges
+  omnigraph query --target <graph> -e '...'  select, count and order what you need
+  omnigraph skill show                       the guide to the query language and commands
+
+Omnigraph graph database CLI
+
+Usage: omnigraph [OPTIONS] <COMMAND>
+
+Commands:
+  organization  Manage people, invitations and M2M applications in the selected organization [aliases: org]
+  query         Execute a read query, a branch read (`branch list`, `branch diff`, `branch merge-base`, `branch merge … dry run`), or an `explain` statement against a branch or snapshot
+  catalogue     Qu …
+[15:21:34]   $ omnigraph schema show --target http://127.0.0.1:8791/blank 2>&1 | head -60; omnigraph target --help 2>&1 | head -20
+[15:21:34]   > inline access supports local storage only for this command; configure a server or managed target (an inline s3:// address serves the direct reads, init, schema apply and load, and the stopped-writer cluster and maintenance commands)
+disposition: {"effects":"none","action":"refresh"}
+hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors
+Inspect or edit complete target entries in operator configuration
+
+Usage: omnigraph target [OPTIONS] <COMMAND>
+
+Commands:
+  list     List configured destinations, their profiles, and the default target
+  inspect  Show a target's configuration without contacting it or acquiring credentials
+  add      Add a target: disc …
+[15:21:35]   $ omnigraph target list 2>&1 | head -20
+[15:21:35]   > NAME	KIND	DESTINATION	PROFILE	DEFAULT
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+[15:21:37] ASSISTANT: No configured target points at `127.0.0.1:8791`. The guide says to ask before adding one, so I won't. I'll open the schema map in Studio instead.
+[15:21:37]   $ omnigraph-studio do studio_graph::OpenAsMap --json 2>&1; omnigraph-studio view --json 2>&1 | head -60
+[15:21:37]   > {
+  "error": {
+    "code": "not_available",
+    "message": "Nothing in window:4294967297 handles studio_graph::OpenAsMap where its keyboard is now. Name the tab that offers it (`tab`), or bring it to the front first."
+  }
+}
+{
+  "revision": 1,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8791/blank",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": null,
+          "tabs": []
+        }
+      ]
+    }
+  ],
+  "views": {}
+}
+[15:21:42] ASSISTANT: I can't tell you which type has the most rows, so I haven't opened a table.
+
+**What you're looking at**
+- Studio has one window (`window:4294967297`), focused, showing the graph `server:http://127.0.0.1:8791/blank` on branch `main`.
+- The window is empty: no tabs open, no saved views, nothing behind it.
+- The graph is named "blank", which fits an empty or freshly created graph.
+
+**Why I stopped**
+- Studio's `view` output has no row values or counts, and its guide says to read those with the `omnigraph` CLI.
+- Studio's `cli` field for this window is `null`. None of the configured `omnigraph` targets points at `127.0.0.1:8791`, and `schema show` against that address failed. The closest is `studio-dev` at `127.0.0.1:8793`, which is a different port.
+- With no tab open, the schema actions such as `OpenAsMap` have nothing to attach to. Studio refused when I tried.
+- `OpenType` needs a type name, and I don't know any type names yet.
+
+**To go on, either:**
+1. Let me run `omnigraph target add` for `http://127.0.0.1:8791/blank`. The guide says to ask first, so I haven't. I'd then count rows per type and open the biggest one with `studio_graph::OpenType`.
+2. Tell me the type names, or which type you think is biggest, and I'll open it directly.
+
+If the graph really is blank, every type has zero rows and there's nothing to open.
+[15:21:47] USER: There's another graph on the same server called schemaonly. Switch the window to it, open its Person type as cards, and also open a canvas from person-000001.
+[15:21:48]   $ omnigraph-studio do studio::ShowListedGraph key=server:http://127.0.0.1:8791/schemaonly --json 2>&1; omnigraph-studio view --json 2>&1 | head -40
+[15:21:48]   > {
+  "error": {
+    "code": "declined",
+    "message": "No graph in your list has the key server:http://127.0.0.1:8791/schemaonly."
+  }
+}
+{
+  "revision": 1,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8791/blank",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": null,
+          "tabs": []
+        }
+      ]
+    }
+  ],
+  "views": {}
+}
+[15:21:51] ASSISTANT: I couldn't switch the window to `schemaonly`, so nothing is open yet. Studio declined with: "No graph in your list has the key server:http://127.0.0.1:8791/schemaonly."
+
+The window is still on `blank`, on `main`, with no tabs. Switching only works for graphs already in your Studio list, and `schemaonly` isn't in it. I can't add a graph to the list. The guide says you open it yourself, for example from Studio's graph picker or by pasting its `omnigraph-studio://` link.
+
+Once `schemaonly` is in your list, tell me and I'll do the rest:
+1. Switch the window to it with `studio::ShowListedGraph`.
+2. Open Person as cards with `studio_graph::OpenView`, using `type: Person` and `shape: cards`.
+3. Open the canvas with `studio_graph::ShowNodeOnCanvas`, for `Person` `person-000001`.
+
+I'll tell you which window I acted in.

@@ -1,0 +1,4 @@
+
+thread 'main' (10076) panicked at /root/.cargo/git/checkouts/gpui-1c75a3804e14d2ca/7272919/crates/gpui/src/app/entity_map.rs:192:36:
+cannot update studio_workspace::Workspace while it is already being updated
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

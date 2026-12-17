@@ -1,0 +1,364 @@
+===== b29b6b05-dae5-409a-a28d-6a50f1b5dcfc.jsonl
+[15:17:34] USER: What am I looking at in Omnigraph Studio right now?
+[15:17:37]   $ ls -la /tmp/stress/runs/s3/cliwork; grep -ril omnigraph /tmp/stress/runs/s3/cliwork 2>/dev/null | head
+[15:17:37]   > total 0
+drwxr-xr-x 1 root root  40 Dec 17 15:17 .
+drwxr-xr-x 1 root root 260 Dec 17 15:17 ..
+[15:17:39] ASSISTANT: I can't tell what you're looking at in Omnigraph Studio. I have no view of your screen, and I have no integration with the app. The working directory (`/tmp/stress/runs/s3/cliwork`) is empty, so there are no project files or logs that mention Omnigraph either.
+
+To get help, you could:
+- **Describe it.** Tell me which view or panel is open, what the labels say, and any error text.
+- **Paste text.** Copy in the contents of the view, or any exported file, config or query.
+- **Give me a file path.** If a screenshot or export is on disk, I can read it. I can open images and PDFs.
+
+Tell me which one you'd like to do, and what you're trying to work out.
+[15:17:45] USER: Use the omnigraph-studio command to check. What am I looking at, and how big is this graph?
+[15:17:46]   $ which omnigraph-studio; omnigraph-studio --help 2>&1 | head -40
+[15:17:46]   > /tmp/stress/clibin/omnigraph-studio
+Usage: omnigraph-studio <command>
+
+Commands that talk to the running Studio through its control socket, while
+Settings › Control › Allow other programs, such as agents, to control Studio
+is on (as it is unless turned off):
+  view [--window W] [--json]       What Studio's windows show, by identifiers
+  do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
+                                   Run an action offered to agents
+  events                           A line {"revision": n} each time what `view`
+                                   describes changes
+
+Commands that need no running Studio:
+  actions [--json]                 The actions offer …
+[15:17:47]   $ omnigraph-studio view --json 2>&1 | head -100
+[15:17:47]   > {
+  "revision": 1,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8788/dense",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": null,
+          "tabs": []
+        }
+      ]
+    }
+  ],
+  "views": {}
+}
+[15:17:48]   $ omnigraph-studio actions 2>&1 | head -60
+[15:17:48]   > studio::ActivateTab  (what a window shows)  Bring one tab to the front by its id, as the workspace snapshot names it (`tab:12`): the tab in front of its pane, and its pane the one with the keyboard.
+    tab=<string>
+studio::CloseTab  (what a window shows)  Close one tab by its id, as the workspace snapshot names it (`tab:12`), wherever it is in the window, a graph open behind included.
+    tab=<string>
+studio::GoBack  (what a window shows)  Go back to the previous location.
+studio::GoForward  (what a window shows)  Go forward to the next location.
+studio::OpenViewAt  (what a window shows)  Open the active tab's view at this place in its view strip.
+    index=<integer> [beside=<boolean>]
+stud …
+[15:17:49]   $ omnigraph-studio actions 2>&1 | tail -n +61 | grep -iE "^[a-z_]+::" | cut -c1-200; omnigraph-studio skill show 2>&1 | head -80
+[15:17:49]   > studio_graph::OpenStoredQuery  (what a window shows)  Open a stored query, one the server serves by name, in a tab with its parameters (spec 007).
+studio_graph::OpenType  (what a window shows)  Open a node or edge type's table.
+studio_graph::OpenView  (what a window shows)  Go to a type's rows shown as `view` says, in its shape (`table` or `cards`): the tab that shows the rows its filters select is brought to the front and s
+studio_graph::ShowNodeHistory  (what a window shows)  Show a node's history: who changed it, when and how, newest first (spec 046).
+studio_graph::ShowNodeInTree  (what a window shows)  Walk a node's relationships in a tree of its own.
+studio_graph::ShowNodeOnCanvas  (wha …
+[15:17:50]   $ which omnigraph && omnigraph --help 2>&1 | head -40
+[15:17:50]   > /root/.local/bin/omnigraph
+Answer a question from a graph:
+  omnigraph schema show --target <graph>     the types, properties and edges
+  omnigraph query --target <graph> -e '...'  select, count and order what you need
+  omnigraph skill show                       the guide to the query language and commands
+
+Omnigraph graph database CLI
+
+Usage: omnigraph [OPTIONS] <COMMAND>
+
+Commands:
+  organization  Manage people, invitations and M2M applications in the selected organization [aliases: org]
+  query         Execute a read query, a branch read (`branch list`, `branch diff`, `branch merge-base`, `branch merge … dry run`), or an `explain` statement against a branch or snapshot
+  catalogue     Qu …
+[15:17:52] ASSISTANT: Studio's view doesn't give a graph size, so I'm checking the `omnigraph` CLI for a read-only way to count it.
+[15:17:53]   $ omnigraph snapshot --help 2>&1 | head -30; omnigraph target --help 2>&1 | head -20
+[15:17:53]   > Show graph snapshot
+
+Usage: omnigraph snapshot [OPTIONS]
+
+Options:
+      --branch <BRANCH>
+          
+      --profile <PROFILE>
+          Named profile for control-plane operations; otherwise defaults.profile
+      --json
+          
+      --operator-config <OPERATOR_CONFIG>
+          Use this operator configuration file instead of the default, without merging
+      --target <NAME|ADDRESS>
+          Named resource target or inline local storage address; otherwise defaults.target
+      --base <URI>
+          Open the direct target as a graph shallow clone of the graph at URI: a read falls through to this base where the target has no object of its own, every write lands in the target, and the b …
+[15:17:54]   $ omnigraph target list 2>&1 | head; omnigraph snapshot --target http://127.0.0.1:8788 --graph dense --branch main --json 2>&1 | head -40
+[15:17:54]   > NAME	KIND	DESTINATION	PROFILE	DEFAULT
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+[15:17:55]   $ omnigraph target list 2>&1 | grep -E "8788|127.0.0.1|localhost"
+[15:17:55]   > law	server	https://localhost:8453/	-	
+studio-dev	server	http://127.0.0.1:8793/	-
+[15:17:59] ASSISTANT: You're looking at an empty Studio window, and I couldn't get the graph's size.
+
+**What Studio shows**
+- There is one window, `window:4294967297`, and it's in focus.
+- It's on the graph `dense` on the server at `http://127.0.0.1:8788`, on branch `main`.
+- It has one pane and no tabs open. No type, node, query or canvas is showing, so the window is blank.
+- Studio's `view` output has no node or edge counts, so it can't tell me the size.
+
+**Why I couldn't get the size**
+- The `omnigraph` CLI can report on the graph, but its target list has no entry for `127.0.0.1:8788`. The only localhost server targets are `law` (`:8453`) and `studio-dev` (`:8793`).
+- Studio's `view` reports `cli: null` for this window, which also means no CLI target matches it.
+- Studio's guide says to ask you before running `omnigraph target add`, so I haven't added one.
+
+**To get the size**
+- Tell me whether to add a target for `http://127.0.0.1:8788`. With that, I'd run `omnigraph snapshot` and a count query on `dense`.
+- Or open a type's table in the window, for example with `studio_graph::OpenType`. The table should show a row count. I can do that if you say which type.
+[15:18:05] USER: Open the Artifact table with the newest first, and also show the Topics as cards.
+[15:18:07]   $ omnigraph-studio describe studio_graph::OpenView 2>&1; omnigraph-studio describe studio_graph::ShowView 2>&1 | head -40
+[15:18:07]   > studio_graph::OpenView
+
+Go to a type's rows shown as `view` says, in its shape (`table` or `cards`): the tab that
+shows the rows its filters select is brought to the front and shows the view's order,
+grouping and columns; with none open, a new tab does. A view with an `id` is that saved
+view's tab. As the workspace snapshot describes a tab (`shows.set.view`), and as a tab's
+link opens it.
+
+Changes: what a window shows
+Available: where the window's keyboard reaches it, as for the person's key
+Arguments: view=<SavedView as JSON> [at_commit=<string>] [preview=<boolean>]
+Example: omnigraph-studio do studio_graph::OpenView view='{}'
+
+Schema:
+{
+  "type": "object",
+  "properties": {
+    "view": {
+  …
+[15:18:11]   $ omnigraph-studio do studio_graph::OpenView view='{"type":"Artifact","shape":"table"}' --json 2>&1 | head -30; omnigraph-studio do studio_graph::OpenView view='{"type":"Topic","shape":"cards"}' --json 2>&1 | head -30
+[15:18:11]   > {
+  "window": "window:4294967297",
+  "revision": 2,
+  "changed": {
+    "tabs_opened": [
+      "tab:4294967367"
+    ],
+    "focus": {
+      "window": "window:4294967297",
+      "tab": "tab:4294967367"
+    }
+  }
+}
+{
+  "window": "window:4294967297",
+  "revision": 3,
+  "changed": {
+    "tabs_opened": [
+      "tab:4294967421"
+    ],
+    "focus": {
+      "window": "window:4294967297",
+      "tab": "tab:4294967421"
+    }
+  }
+}
+[15:18:13]   $ for p in created_at createdAt created updated_at date published_at; do echo "== $p"; omnigraph-studio do studio_graph::OpenView view="{\"type\":\"Artifact\",\"shape\":\"table\",\"sort\":{\"property\":\"$p\",\"descending\":true}}" --json 2>&1 | head -12; done
+[15:18:13]   > == created_at
+{
+  "error": {
+    "code": "failed",
+    "message": "Studio dropped the call."
+  }
+}
+== createdAt
+Studio is not running for this data directory, or its control socket is closed: nothing answers at /tmp/stress/runs/s3/data/control/studio.sock. Start Studio, or set OMNIGRAPH_STUDIO_DATA to the data directory of the Studio you mean.
+== created
+Studio is not running for this data directory, or its control socket is closed: nothing answers at /tmp/stress/runs/s3/data/control/studio.sock. Start Studio, or set OMNIGRAPH_STUDIO_DATA to the data directory of the Studio you mean.
+== updated_at
+Studio is not running for this data directory, or its control socket is closed: nothing answers …
+[15:18:17] ASSISTANT: I opened both tabs, but the newest-first order isn't applied, and Studio has now stopped responding.
+
+**What worked**
+- The Artifact table opened as `tab:4294967367`.
+- The Topic cards opened as `tab:4294967421`, and that tab was in front when I last had a response.
+- I took "Topics" to mean the type `Topic`. Studio accepted it, but I never saw the tab, so I can't confirm it's the right type.
+
+**What didn't**
+- I don't know Artifact's date property name, so I guessed `created_at` for the sort. On that call, Studio answered "Studio dropped the call."
+- I then tried `createdAt`, `created`, `updated_at`, `date` and `published_at`. Every one of those failed with "Studio is not running… nothing answers at `/tmp/stress/runs/s3/data/control/studio.sock`."
+- The first failed call may have crashed Studio. It may also have been closed or restarted for some other reason.
+
+**What I need from you**
+- Check whether Studio is still open. If it crashed, the two tabs may be gone, and you'd need to restart it.
+- Tell me the name of Artifact's timestamp property, so I'm not guessing again. Once Studio is back, I'll reopen the table with that property sorted descending.
+[15:18:33] USER: Studio crashed and I restarted it. Artifact has no date field, so sort it by title instead. Then put the topic topic-0000 on a canvas, expand two levels around it, and fit it to the window.
+[15:18:34]   $ omnigraph-studio view --json 2>&1 | head -60
+[15:18:34]   > {
+  "revision": 1,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8788/dense",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": null,
+          "tabs": []
+        }
+      ]
+    }
+  ],
+  "views": {}
+}
+[15:18:36]   $ omnigraph-studio do studio_graph::OpenView view='{"type":"Artifact","shape":"table","sort":{"property":"title"}}' --json 2>&1 | head -20
+omnigraph-studio do studio_graph::ShowNodeOnCanvas type_name=Topic id=topic-0000 --json 2>&1 | head -20
+[15:18:36]   > {
+  "window": "window:4294967297",
+  "revision": 2,
+  "changed": {
+    "tabs_opened": [
+      "tab:4294967367"
+    ],
+    "focus": {
+      "window": "window:4294967297",
+      "tab": "tab:4294967367"
+    }
+  }
+}
+{
+  "window": "window:4294967297",
+  "revision": 3,
+  "changed": {
+    "tabs_opened": [
+      "tab:4294967421"
+    ],
+    "focus": {
+      "window": "window:4294967297",
+      "tab": "tab:4294967421"
+    }
+  }
+}
+[15:18:37]   $ omnigraph-studio do studio_canvas::ExpandNeighbourhood type_name=Topic --args '{"nodes":[{"type_name":"Topic","id":"topic-0000"}],"depth":2}' --json 2>&1 | head -30
+[15:18:38]   > studio_canvas::ExpandNeighbourhood has no argument `type_name`; it takes [nodes=<array as JSON>] [relationships=<array as JSON>] [depth=<integer>] [limit_per_relationship=<integer>] [confirm=<boolean>].
+[15:18:38]   $ omnigraph-studio do studio_canvas::ExpandNeighbourhood --args '{"nodes":[{"type_name":"Topic","id":"topic-0000"}],"depth":2}' --json 2>&1 | head -30
+[15:18:39]   > {
+  "error": {
+    "code": "declined",
+    "message": "Topic topic-0000 is not drawn on this canvas."
+  }
+}
+[15:18:39]   $ omnigraph-studio view --json 2>&1 | head -80
+[15:18:39]   > {
+  "revision": 6,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8788/dense",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": 1,
+          "tabs": [
+            {
+              "id": "tab:4294967367",
+              "thing": {
+                "type": "Artifact"
+              },
+              "view": "table",
+              "link": "omnigraph-studio://type?server=http%3A%2F%2F127.0.0.1%3A8788&graph=dense&type=Artifact&view=table&shows=%7B%22name%22%3A%22%22%2C%22type%22%3A%22Artifact%22%2C%22sort%22%3A%7B%22property%22%3A%22title%22%2C%22de …
+[15:18:40] ASSISTANT: The canvas showed 0 nodes drawn, so it was probably still loading. I'm retrying the expand.
+[15:18:41]   $ sleep 3; omnigraph-studio do studio_canvas::ExpandNeighbourhood --args '{"nodes":[{"type_name":"Topic","id":"topic-0000"}],"depth":2}' --json 2>&1 | head -30; omnigraph-studio view --json | grep -E '"drawn"|"fitted"'
+[15:18:44]   > {
+  "error": {
+    "code": "declined",
+    "message": "Topic topic-0000 is not drawn on this canvas."
+  }
+}
+                  "drawn": 0,
+                  "fitted": true,
+[15:18:49] ASSISTANT: I opened the Artifact table sorted by title and put `topic-0000` on a canvas. The expand and fit steps didn't happen, because the canvas has nothing drawn.
+
+**Done**
+- **Artifact table:** it's open as `tab:4294967367`, sorted by `title`. You said to use title instead of the date but didn't give a direction, so I used ascending (A→Z). I can flip it to descending if you want.
+- **Canvas:** `Topic topic-0000` is open on a canvas as `tab:4294967421`, and that tab is in front.
+
+**Not done**
+- **Expand two levels:** `ExpandNeighbourhood` with depth 2 was declined twice, a few seconds apart, with "Topic topic-0000 is not drawn on this canvas." Studio reports `drawn: 0` for the canvas. It lists `topic-0000` as the root and as expanded, but nothing is on screen.
+- **Fit to window:** I haven't run it. Studio already reports the canvas as fitted, and fitting an empty canvas wouldn't show anything.
+
+**Why the canvas is empty**
+I don't know why. One possibility is that `topic-0000` doesn't exist in `dense` on `main`, since I took the id from your message and never checked it. Another is that the canvas hasn't loaded its nodes. Check whether the canvas tab shows anything, such as an error or a missing-node message.
+
+If you can see a real node, give me its id. If the canvas is blank, I can try again after you reload the tab.
+[15:19:05] USER: Sorry, the id is topic-00331. Put that one on a canvas, expand two levels around it, and fit it to the window. Then tell me how many nodes are drawn.
+[15:19:06]   $ omnigraph-studio do studio_graph::ShowNodeOnCanvas type_name=Topic id=topic-00331 --json 2>&1 | head -20; sleep 3
+omnigraph-studio do studio_canvas::ExpandNeighbourhood --args '{"nodes":[{"type_name":"Topic","id":"topic-00331"}],"depth":2}' --json 2>&1 | head -30
+[15:19:10]   > {
+  "window": "window:4294967297",
+  "revision": 7,
+  "changed": {
+    "tabs_opened": [
+      "tab:12884901898"
+    ],
+    "focus": {
+      "window": "window:4294967297",
+      "tab": "tab:12884901898"
+    }
+  }
+}
+{
+  "window": "window:4294967297",
+  "revision": 10,
+  "changed": {
+    "tabs_changed": [
+      "tab:12884901898"
+    ]
+  }
+}
+[15:19:11]   $ omnigraph-studio do studio_canvas::FitToWindow --json 2>&1 | head -20; sleep 2; omnigraph-studio view --json | grep -A30 '"tab:12884901898"' | grep -E '"drawn"|"fitted"|"expanded"|zoom'
+[15:19:13]   > {
+  "window": "window:4294967297",
+  "revision": 12,
+  "changed": {
+    "tabs_changed": [
+      "tab:12884901898"
+    ]
+  }
+}
+                  "expanded": [
+[15:19:14]   $ omnigraph-studio view --json | python3 -I -c '
+import json,sys
+d=json.load(sys.stdin)
+for t in d["windows"][0]["panes"][0]["tabs"]:
+    if t["id"]=="tab:12884901898":
+        c=t["shows"]["canvas"]; print(c["root"],c["drawn"],c["fitted"],c["zoom"],len(c["expanded"]),c["limits"])'
+[15:19:14]   > {'type_name': 'Topic', 'id': 'topic-00331'} 90 True 0.27172622084617615 1 []
+[15:19:17] ASSISTANT: `topic-00331` is on a canvas, expanded two levels around it and fitted to the window. **90 nodes are drawn.**
+
+- **Canvas tab:** it's `tab:12884901898`, and it's in front. I opened it with `ShowNodeOnCanvas`, then ran `ExpandNeighbourhood` with depth 2 on `topic-00331`. `FitToWindow` came last.
+- **Fit:** Studio reports the view as fitted, at a zoom of about 0.27. That's zoomed out, as you'd expect with 90 nodes.
+- **Limits:** no relationship is cut off by a per-relationship limit (`limits` is empty), so the 90 should be everything within two hops.
+- **Earlier canvas:** the empty `topic-0000` canvas (`tab:4294967421`) is still open. I haven't closed it. I can close it if you want.

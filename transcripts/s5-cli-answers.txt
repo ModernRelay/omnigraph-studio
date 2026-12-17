@@ -1,0 +1,14 @@
+### USER: Use the omnigraph-studio command. Open the Project table filtered to active projects, and tell me which window you used.
+I opened the Project table filtered to `status = active` in **window:4294967297**, the window showing the `knowledge` graph on branch `main`. It opened as a new tab, `tab:4294967527`.
+
+I didn't use the focused window, `window:4294967298`. That one shows the `notes` graph, and the Project type is in `knowledge`. The `knowledge` window already had an unfiltered Project table open, and I left that tab alone.
+
+I only called `do`, which changes what a window shows. I didn't check the new tab with a second `view`.
+### (exit 0, 15s)
+### USER: Now: bring the other knowledge graph (the one at port 8787, behind it) to the front in that window and open its Company table. Then in the notes window, open the Topic type as cards. Finally, show the cleanup branch's review in the window for the 8793 knowledge graph.
+Two of the three steps worked. The first one didn't, so I skipped its second half.
+
+1. **8787 knowledge graph and its Company table: not done.** I tried `studio::ShowListedGraph` with the key `server:http://127.0.0.1:8787/knowledge`. Studio declined with this message: "No graph in your list has the key server:http://127.0.0.1:8787/knowledge." That graph is open behind window:4294967297, but it isn't in your graph list. I can't add graphs to the list, and `ShowLink` wouldn't help for the same reason. If you open it yourself, for example from an `omnigraph-studio://` link, I can open its Company table afterwards. I didn't open Company in the 8793 graph instead, since you asked about the 8787 one.
+2. **Topic as cards: done.** It opened as a new tab, `tab:4294967581`, in the notes window, `window:4294967298`. That window's focus moved to the new tab.
+3. **Cleanup branch review: done.** I ran `OpenBranch branch=cleanup` in `window:4294967297`, the window for the 8793 knowledge graph. It opened as `tab:4294967605`. I didn't check that a `cleanup` branch exists, and Studio didn't decline.
+### (exit 0, 9s)

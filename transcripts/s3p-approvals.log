@@ -1,0 +1,2 @@
+15:28:51 #1 Allow Bash {"command": "omnigraph-studio view"}
+15:28:59 #2 Allow Bash {"command": "cd /tmp/stress/runs/s3p/claude/projects/-root-Omnigraph-Studio/e4c8717d-d6d9-431a-be8d-ed198fb6abc3/tool-results/ && python3 -I -c \"\nimport json\nd=json.load(open('bu5uq5k9e.txt'))\nfor w in d['windows']:\n  for p in w['panes']:\n    for t in p['tabs']:\n      s=t['shows']\n      prin

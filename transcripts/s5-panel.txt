@@ -1,0 +1,65 @@
+===== 058851e9-b064-4628-8f9a-170455391579.jsonl
+[15:27:14] USER: <studio-context> What the person is looking at in Omnigraph Studio as they send this message, as `omnigraph-studio view` …[478 chars]
+[15:27:14] USER: Open the Topic type as cards for me.
+[15:27:15]   $ omnigraph-studio --help; omnigraph-studio skill show
+[15:27:21]   > Usage: omnigraph-studio <command>
+
+Commands that talk to the running Studio through its control socket, while
+Settings › Control › Allow other programs, such as agents, to control Studio
+is on (as it is unless turned off):
+  view [--window W] [--json]       What Studio's windows show, by identifiers
+  do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
+                                   Run an action offered to agents
+  events                           A line {"revision": n} each time what `view`
+                                   describes changes
+
+Commands that need no running Studio:
+  actions [--json]                 The actions offered to agents
+  describe <name> [--js …
+[15:27:23]   $ omnigraph-studio do studio_graph::OpenView --args '{"view":{"type":"Topic","shape":"cards"}}'
+[15:27:29]   > Exit code 1
+The schema has no node type Topic. (declined) [is_error]
+[15:27:30]   $ omnigraph --target studio-dev --graph knowledge schema show 2>&1 | head -50
+[15:27:36]   > target studio-dev (explicit): server http://127.0.0.1:8793/; graph=knowledge; config=/root/.omnigraph/config.yaml
+// Studio's development graph: people, companies and projects.
+
+node Person {
+  slug: String @key
+  name: String
+  title: String?
+  email: String?
+  born: Date?
+  tags: [String]?
+}
+
+node Company {
+  slug: String @key
+  name: String
+  founded: I32?
+  city: String?
+}
+
+node Project {
+  slug: String @key
+  name: String
+  status: enum(active, paused, done)
+  started: Date?
+}
+
+edge WorksAt: Person -> Company @card(0..) {
+  role: String?
+  since: Date?
+}
+
+edge Knows: Person -> Person @card(0..)
+
+edge Contributes: Person -> Project @card(0..) {
+  hours: I32?
+}
+
+edge Owns: Company -> Proj …
+[15:27:38] ASSISTANT: I couldn't open Topic as cards because the `knowledge` graph in this window has no `Topic` type. The window shows `server:http://127.0.0.1:8793/knowledge`, and Studio declined the request with "The schema has no node type Topic."
+
+The graph has three node types: `Person`, `Company` and `Project`. A `Topic` type might exist in the other graph open behind this window, `server:http://127.0.0.1:8787/knowledge`. I haven't checked that one.
+
+Do you want one of these types as cards, or should I look for `Topic` in the other graph?

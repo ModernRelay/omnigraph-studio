@@ -1,0 +1,8 @@
+thread 'main' (10928) panicked at /root/.cargo/git/checkouts/gpui-1c75a3804e14d2ca/7272919/crates/gpui/src/app/entity_map.rs:192:36:
+cannot update studio_workspace::Workspace while it is already being updated
+             at /src/omnigraph-studio/crates/type_table/src/table.rs:2016:46
+             at /src/omnigraph-studio/crates/type_table/src/table.rs:1998:18
+             at /src/omnigraph-studio/crates/type_table/src/tab_view.rs:177:52
+             at /src/omnigraph-studio/crates/type_table/src/tab_view.rs:177:23
+             at /src/omnigraph-studio/crates/type_table/src/type_table.rs:207:13
+             at /src/omnigraph-studio/crates/studio_workspace/src/studio_workspace.rs:3628:21

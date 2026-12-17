@@ -1,0 +1,31 @@
+### USER: I switched the window to the schemaonly graph. Open its Person type as cards filtered to the title Engineer, then open a canvas from person-000001, then tell me what I'm looking at.
+I couldn't do any of this, so I can't tell you what you're looking at.
+
+- **No tools for it:** I have no tool that can control your window, switch graphs, or open a Person type as cards or a canvas. The only tools that came up in my search were a design-system sync tool and a process monitor. Neither is related.
+- **No data to read:** The working directory is empty. I also found no schemaonly graph or person-000001 on disk. I won't invent a description of cards or a canvas that I haven't seen.
+
+If the app has a UI or CLI for this, you could do it yourself:
+1. Open the Person type in cards view.
+2. Filter on title = Engineer.
+3. Open a canvas from person-000001.
+
+If you paste the output, or a screenshot or export of what's on screen, I can explain it. If there's a CLI or API for this graph tool, tell me how to reach it and I'll run the steps.
+### (exit 0, 7s)
+### USER: Use the omnigraph-studio command for this: open the Person type as cards filtered to the title Engineer, then open a canvas from person-000001, then tell me what I'm looking at.
+I've opened both tabs in the schemaonly window. I'm now summarizing what they show.
+
+**Tab 1: Person as cards, filtered to `title = Engineer`**
+- It's a cards view of the Person type on branch `main` of `server:http://127.0.0.1:8791/schemaonly`. The filter is `title eq "Engineer"`.
+- The view is unsaved and has no name, so it exists only as this tab.
+- Studio's `view` output gives identifiers and view settings, not row values. I can't tell you how many Engineers match or what the cards say.
+
+**Tab 2 (in front): canvas rooted at `Person/person-000001`**
+- The canvas has one node drawn, person-000001. It's the root, it's selected, and it's expanded.
+- No relationships are open, so you see a single node and no neighbours.
+- Nothing is marked, hidden or pinned. The view is fitted at zoom about 1.1.
+- Opening it from the node doesn't expand its neighbourhood. You'd need to expand it to see connections.
+
+I can't say whether person-000001 is one of the Engineers. Studio doesn't expose row values through this command, and graph data is read with the separate `omnigraph` CLI. That CLI has no target for this window (`cli: null`), so I'd have to ask you before setting one up.
+
+I can expand person-000001's neighbourhood on the canvas if you want to see its relationships.
+### (exit 0, 12s)

@@ -1,0 +1,15 @@
+14:44:41 #1 Allow Bash {"command": "omnigraph-studio view"}
+14:45:00 #2 Allow Bash {"command": "omnigraph-studio --help; omnigraph-studio skill show"}
+14:45:06 #3 Allow Bash {"command": "omnigraph-studio describe studio_graph::OpenView --json"}
+14:45:13 #4 Allow Bash {"command": "omnigraph-studio do studio_graph::OpenView --json --args '{\"view\":{\"type\":\"Project\",\"shape\":\"cards\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"created_at\",\"descending\":true}}}'"}
+14:47:16 #5 Allow Bash {"command": "omnigraph-studio --help; omnigraph-studio skill show"}
+14:47:22 #6 Allow Bash {"command": "omnigraph-studio describe studio_graph::OpenView; omnigraph-studio do studio_graph::OpenAsMap --json; omnigraph-studio view --json"}
+14:47:29 #7 Allow Bash {"command": "omnigraph target list 2>&1 | head -20"}
+14:47:38 #8 QUESTION (left for the tester) {"questions": [{"question": "How should I find out how this graph marks a project as active and what 'newest' means?", "header": "Next step", "multiSelect": false, "options": [{"label": "Add a CLI target", "description": "I run `omnigraph target add` for http://127.0.0.1:8787, graph 'knowledge'. I t
+14:49:54 #9 Allow Bash {"command": "omnigraph target add --help 2>&1 | head -30"}
+14:50:03 #10 Allow Bash {"command": "echo '{\"kind\":\"server\",\"endpoint\":\"http://127.0.0.1:8787/\"}' | omnigraph target add studio-knowledge --json 2>&1; omnigraph target list 2>&1 | grep studio"}
+14:50:09 #11 Allow Bash {"command": "omnigraph target show law --json 2>&1 | head -30"}
+14:50:16 #12 Allow Bash {"command": "omnigraph target inspect law --json 2>&1 | head -20"}
+14:50:26 #13 Allow Bash {"command": "echo '{\"kind\":\"server\",\"endpoint\":\"http://127.0.0.1:8787/\",\"auth\":{\"provider\":\"anonymous\"}}' | omnigraph target add studio-knowledge --json 2>&1 | head; omnigraph --target studio-knowledge --graph knowledge schema show 2>&1 | head -60"}
+14:55:19 #14 Allow Bash {"command": "omnigraph-studio do studio_graph::OpenView --args '{\"view\":{\"type\":\"Project\",\"shape\":\"cards\",\"name\":\"Active projects\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"started\",\"descending\":true}}}' --json"}
+14:55:24 #15 Allow Bash {"command": "omnigraph-studio view --json | head -60"}

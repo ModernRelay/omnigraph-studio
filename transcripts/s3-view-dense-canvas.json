@@ -1,0 +1,222 @@
+{
+  "revision": 12,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8788/dense",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": 2,
+          "tabs": [
+            {
+              "id": "tab:4294967367",
+              "thing": {
+                "type": "Artifact"
+              },
+              "view": "table",
+              "link": "omnigraph-studio://type?server=http%3A%2F%2F127.0.0.1%3A8788&graph=dense&type=Artifact&view=table&shows=%7B%22name%22%3A%22%22%2C%22type%22%3A%22Artifact%22%2C%22sort%22%3A%7B%22property%22%3A%22title%22%2C%22descending%22%3Afalse%7D%7D&branch=main",
+              "at_commit": null,
+              "unsaved": false,
+              "shows": {
+                "set": {
+                  "view": {
+                    "name": "",
+                    "type": "Artifact",
+                    "sort": {
+                      "property": "title",
+                      "descending": false
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "id": "tab:4294967421",
+              "thing": {
+                "node": {
+                  "type": "Topic",
+                  "id": "topic-0000"
+                }
+              },
+              "view": "canvas",
+              "link": "omnigraph-studio://node?server=http%3A%2F%2F127.0.0.1%3A8788&graph=dense&type=Topic&id=topic-0000&view=canvas&branch=main",
+              "at_commit": null,
+              "unsaved": false,
+              "shows": {
+                "canvas": {
+                  "root": {
+                    "type_name": "Topic",
+                    "id": "topic-0000"
+                  },
+                  "expanded": [
+                    {
+                      "type_name": "Topic",
+                      "id": "topic-0000"
+                    }
+                  ],
+                  "relationships": [],
+                  "limits": [],
+                  "selected": {
+                    "type_name": "Topic",
+                    "id": "topic-0000"
+                  },
+                  "marked": [],
+                  "hidden": [],
+                  "pinned": [],
+                  "drawn": 0,
+                  "fitted": true,
+                  "center": [
+                    0,
+                    0
+                  ],
+                  "zoom": 1.100000023841858
+                }
+              }
+            },
+            {
+              "id": "tab:12884901898",
+              "thing": {
+                "node": {
+                  "type": "Topic",
+                  "id": "topic-00331"
+                }
+              },
+              "view": "canvas",
+              "link": "omnigraph-studio://node?server=http%3A%2F%2F127.0.0.1%3A8788&graph=dense&type=Topic&id=topic-00331&view=canvas&branch=main",
+              "at_commit": null,
+              "unsaved": false,
+              "shows": {
+                "canvas": {
+                  "root": {
+                    "type_name": "Topic",
+                    "id": "topic-00331"
+                  },
+                  "expanded": [
+                    {
+                      "type_name": "Topic",
+                      "id": "topic-00331"
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:AboutTopic"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:Broader"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:Contrasts"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:CritiquesTopic"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:ExpertIn"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:FocusesOn"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:FollowsTopic"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:IntroducesTopic"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:MentionsTopic"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:RelatedTo"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "in:SupportsTopic"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "out:Contrasts"
+                    },
+                    {
+                      "node": {
+                        "type_name": "Topic",
+                        "id": "topic-00331"
+                      },
+                      "relationship": "out:RelatedTo"
+                    }
+                  ],
+                  "limits": [],
+                  "selected": {
+                    "type_name": "Topic",
+                    "id": "topic-00331"
+                  },
+                  "marked": [],
+                  "hidden": [],
+                  "pinned": [],
+                  "drawn": 90,
+                  "fitted": true,
+                  "center": [
+                    -2,
+                    1246
+                  ],
+                  "zoom": 0.27172622084617615
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "views": {}
+}

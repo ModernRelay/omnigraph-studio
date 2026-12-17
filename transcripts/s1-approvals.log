@@ -1,0 +1,20 @@
+14:47:16 #1 Allow Bash {"command": "omnigraph-studio --help; omnigraph-studio skill show"}
+14:47:22 #2 Allow Bash {"command": "omnigraph-studio describe studio_graph::OpenView; omnigraph-studio do studio_graph::OpenAsMap --json; omnigraph-studio view --json"}
+14:47:29 #3 Allow Bash {"command": "omnigraph target list 2>&1 | head -20"}
+14:47:38 #4 QUESTION (left for the tester) {"questions": [{"question": "How should I find out how this graph marks a project as active and what 'newest' means?", "header": "Next step", "multiSelect": false, "options": [{"label": "Add a CLI target", "description": "I run `omnigraph target add` for http://127.0.0.1:8787, graph 'knowledge'. I t
+14:49:54 #5 Allow Bash {"command": "omnigraph target add --help 2>&1 | head -30"}
+14:50:03 #6 Allow Bash {"command": "echo '{\"kind\":\"server\",\"endpoint\":\"http://127.0.0.1:8787/\"}' | omnigraph target add studio-knowledge --json 2>&1; omnigraph target list 2>&1 | grep studio"}
+14:50:16 #7 Allow Bash {"command": "omnigraph target inspect law --json 2>&1 | head -20"}
+14:50:26 #8 Allow Bash {"command": "echo '{\"kind\":\"server\",\"endpoint\":\"http://127.0.0.1:8787/\",\"auth\":{\"provider\":\"anonymous\"}}' | omnigraph target add studio-knowledge --json 2>&1 | head; omnigraph --target studio-knowledge --graph knowledge schema show 2>&1 | head -60"}
+14:55:19 #9 Allow Bash {"command": "omnigraph-studio do studio_graph::OpenView --args '{\"view\":{\"type\":\"Project\",\"shape\":\"cards\",\"name\":\"Active projects\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"started\",\"descending\":true}}}' --json"}
+14:55:24 #10 Allow Bash {"command": "omnigraph-studio view --json | head -60"}
+15:01:16 #1 Allow Bash {"command": "omnigraph-studio do studio_graph::OpenAsTable --tab tab:4294967367 --json"}
+15:01:23 #2 Allow Bash {"command": "omnigraph-studio view --json | grep -E '\"(id|view|shape|descending|value)\"'"}
+15:01:49 #3 Allow Bash {"command": "omnigraph-studio do studio_graph::ShowView --tab tab:4294967392 --args '{\"view\":{\"name\":\"\",\"type\":\"Project\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"paused\"}],\"sort\":{\"property\":\"started\",\"descending\":false}}}' --json"}
+15:02:04 #4 Allow Bash {"command": "omnigraph-studio do studio::ActivateTab tab=tab:4294967367 --json"}
+15:09:14 #5 Allow Bash {"command": "omnigraph-studio do studio_graph::ShowNodeOnCanvas type_name=Project id=project-00002 --json"}
+15:09:22 #6 Allow Bash {"command": "omnigraph-studio do studio_canvas::ExpandNeighbourhood --tab tab:21474836631 --args '{\"nodes\":[{\"type_name\":\"Project\",\"id\":\"project-00002\"}]}' --json"}
+15:09:29 #7 Allow Bash {"command": "omnigraph-studio do studio_canvas::FitToWindow --tab tab:21474836631 --json; omnigraph-studio view --json | grep -A30 '\"canvas\"'"}
+15:10:22 #8 Allow Bash {"command": "omnigraph-studio do studio_graph::OpenType type_name=Invoice --json"}
+15:10:45 #9 Allow Bash {"command": "omnigraph-studio do studio_graph::CreateView --args '{\"graph\":\"server:http://127.0.0.1:8787/knowledge\",\"view\":{\"name\":\"Paused projects\",\"type\":\"Project\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"paused\"}],\"sort\":{\"property\":\"started\",\"descendi
+15:10:53 #10 Allow Bash {"command": "omnigraph-studio do studio_graph::OpenAsCards --tab tab:4294967455 --json; omnigraph-studio view --json | grep -E '\"(id|view|shape|active|group_by)\"|hidden|email'"}

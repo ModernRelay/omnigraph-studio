@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "busy",
+    "message": "Studio holds 8 connections from other programs already; try again when one closes."
+  }
+}

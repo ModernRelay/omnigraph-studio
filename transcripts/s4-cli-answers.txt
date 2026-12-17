@@ -1,0 +1,32 @@
+### USER: Use the omnigraph-studio command. What am I looking at? Then open the table of whatever type has the most rows.
+I can't tell you which type has the most rows, so I haven't opened a table.
+
+**What you're looking at**
+- Studio has one window (`window:4294967297`), focused, showing the graph `server:http://127.0.0.1:8791/blank` on branch `main`.
+- The window is empty: no tabs open, no saved views, nothing behind it.
+- The graph is named "blank", which fits an empty or freshly created graph.
+
+**Why I stopped**
+- Studio's `view` output has no row values or counts, and its guide says to read those with the `omnigraph` CLI.
+- Studio's `cli` field for this window is `null`. None of the configured `omnigraph` targets points at `127.0.0.1:8791`, and `schema show` against that address failed. The closest is `studio-dev` at `127.0.0.1:8793`, which is a different port.
+- With no tab open, the schema actions such as `OpenAsMap` have nothing to attach to. Studio refused when I tried.
+- `OpenType` needs a type name, and I don't know any type names yet.
+
+**To go on, either:**
+1. Let me run `omnigraph target add` for `http://127.0.0.1:8791/blank`. The guide says to ask first, so I haven't. I'd then count rows per type and open the biggest one with `studio_graph::OpenType`.
+2. Tell me the type names, or which type you think is biggest, and I'll open it directly.
+
+If the graph really is blank, every type has zero rows and there's nothing to open.
+### (exit 0, 17s)
+### USER: There's another graph on the same server called schemaonly. Switch the window to it, open its Person type as cards, and also open a canvas from person-000001.
+I couldn't switch the window to `schemaonly`, so nothing is open yet. Studio declined with: "No graph in your list has the key server:http://127.0.0.1:8791/schemaonly."
+
+The window is still on `blank`, on `main`, with no tabs. Switching only works for graphs already in your Studio list, and `schemaonly` isn't in it. I can't add a graph to the list. The guide says you open it yourself, for example from Studio's graph picker or by pasting its `omnigraph-studio://` link.
+
+Once `schemaonly` is in your list, tell me and I'll do the rest:
+1. Switch the window to it with `studio::ShowListedGraph`.
+2. Open Person as cards with `studio_graph::OpenView`, using `type: Person` and `shape: cards`.
+3. Open the canvas with `studio_graph::ShowNodeOnCanvas`, for `Person` `person-000001`.
+
+I'll tell you which window I acted in.
+### (exit 0, 5s)

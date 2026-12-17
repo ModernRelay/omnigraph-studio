@@ -1,0 +1,64 @@
+===== e4c8717d-d6d9-431a-be8d-ed198fb6abc3.jsonl
+[15:28:45] USER: <studio-context> What the person is looking at in Omnigraph Studio as they send this message, as `omnigraph-studio view` …[385 chars]
+[15:28:45] USER: What am I looking at?
+[15:28:48]   $ omnigraph-studio view
+[15:28:55]   > <persisted-output>
+Output too large (285.1KB). Full output saved to: /tmp/stress/runs/s3p/claude/projects/-root-Omnigraph-Studio/e4c8717d-d6d9-431a-be8d-ed198fb6abc3/tool-results/bu5uq5k9e.txt
+
+Preview (first 2KB):
+{
+  "revision": 8,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8788/dense",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": 0,
+          "tabs": [
+            {
+              "id": "tab:4294967367",
+              "thing": {
+                "node": {
+                  "type": "Topic",
+                  "id": "topic-01084"
+    …
+[15:28:57]   $ cd /tmp/stress/runs/s3p/claude/projects/-root-Omnigraph-Studio/e4c8717d-d6d9-431a-be8d-ed198fb6abc3/tool-results/ && python3 -I -c "
+import json
+d=json.load(open('bu5uq5k9e.txt'))
+for w in d['windows']:
+  for p in w['panes']:
+    for t in p['tabs']:
+      s=t['shows']
+      print(t['thing'],t['view'],list(s.keys()))
+      c=s.get('canvas')
+      if c:
+        print(c['root'],len(c['expanded']))
+        from collections import Counter
+        print(Counter(e['type_name'] for e in c['expanded']))
+        print([k for k in c if k not in('root','expanded')])
+"
+[15:29:03]   > {'node': {'type': 'Topic', 'id': 'topic-01084'}} canvas ['canvas']
+{'type_name': 'Topic', 'id': 'topic-01084'} 89
+Counter({'Topic': 28, 'Artifact': 22, 'Mention': 16, 'Person': 15, 'Org': 8})
+['relationships', 'limits', 'selected', 'marked', 'hidden', 'pinned', 'drawn', 'fitted', 'center', 'zoom']
+Shell cwd was reset to /root/Omnigraph Studio
+[15:29:06] ASSISTANT: You're looking at a graph canvas in Omnigraph Studio.
+
+- **Graph:** `dense`, served at `http://127.0.0.1:8788`, on branch `main`. No CLI target is attached to it, so I can't read or write its data from here yet.
+- **Tab:** one tab, in the only pane. It shows the node **Topic `topic-01084`** in canvas view.
+- **Canvas:** it starts at that Topic and has been expanded to 89 nodes:
+  - 28 Topics
+  - 22 Artifacts
+  - 16 Mentions
+  - 15 People
+  - 8 Orgs
+
+The graph looks like a knowledge graph of topics, artifacts, mentions, people and orgs. The tab has no unsaved changes.
+
+I haven't looked at the selected or pinned nodes, or at what the relationships between nodes are. I can look at those next, or work out why `topic-01084` is central. I'd need a CLI target for `dense` before I could query the graph itself.

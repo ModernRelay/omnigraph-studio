@@ -1,0 +1,69 @@
+### USER: What am I looking at in Omnigraph Studio right now?
+I can't tell what you're looking at in Omnigraph Studio. I have no view of your screen, and I have no integration with the app. The working directory (`/tmp/stress/runs/s3/cliwork`) is empty, so there are no project files or logs that mention Omnigraph either.
+
+To get help, you could:
+- **Describe it.** Tell me which view or panel is open, what the labels say, and any error text.
+- **Paste text.** Copy in the contents of the view, or any exported file, config or query.
+- **Give me a file path.** If a screenshot or export is on disk, I can read it. I can open images and PDFs.
+
+Tell me which one you'd like to do, and what you're trying to work out.
+### (exit 0, 5s)
+### USER: Use the omnigraph-studio command to check. What am I looking at, and how big is this graph?
+You're looking at an empty Studio window, and I couldn't get the graph's size.
+
+**What Studio shows**
+- There is one window, `window:4294967297`, and it's in focus.
+- It's on the graph `dense` on the server at `http://127.0.0.1:8788`, on branch `main`.
+- It has one pane and no tabs open. No type, node, query or canvas is showing, so the window is blank.
+- Studio's `view` output has no node or edge counts, so it can't tell me the size.
+
+**Why I couldn't get the size**
+- The `omnigraph` CLI can report on the graph, but its target list has no entry for `127.0.0.1:8788`. The only localhost server targets are `law` (`:8453`) and `studio-dev` (`:8793`).
+- Studio's `view` reports `cli: null` for this window, which also means no CLI target matches it.
+- Studio's guide says to ask you before running `omnigraph target add`, so I haven't added one.
+
+**To get the size**
+- Tell me whether to add a target for `http://127.0.0.1:8788`. With that, I'd run `omnigraph snapshot` and a count query on `dense`.
+- Or open a type's table in the window, for example with `studio_graph::OpenType`. The table should show a row count. I can do that if you say which type.
+### (exit 0, 15s)
+### USER: Open the Artifact table with the newest first, and also show the Topics as cards.
+I opened both tabs, but the newest-first order isn't applied, and Studio has now stopped responding.
+
+**What worked**
+- The Artifact table opened as `tab:4294967367`.
+- The Topic cards opened as `tab:4294967421`, and that tab was in front when I last had a response.
+- I took "Topics" to mean the type `Topic`. Studio accepted it, but I never saw the tab, so I can't confirm it's the right type.
+
+**What didn't**
+- I don't know Artifact's date property name, so I guessed `created_at` for the sort. On that call, Studio answered "Studio dropped the call."
+- I then tried `createdAt`, `created`, `updated_at`, `date` and `published_at`. Every one of those failed with "Studio is not running… nothing answers at `/tmp/stress/runs/s3/data/control/studio.sock`."
+- The first failed call may have crashed Studio. It may also have been closed or restarted for some other reason.
+
+**What I need from you**
+- Check whether Studio is still open. If it crashed, the two tabs may be gone, and you'd need to restart it.
+- Tell me the name of Artifact's timestamp property, so I'm not guessing again. Once Studio is back, I'll reopen the table with that property sorted descending.
+### (exit 0, 13s)
+### USER: Studio crashed and I restarted it. Artifact has no date field, so sort it by title instead. Then put the topic topic-0000 on a canvas, expand two levels around it, and fit it to the window.
+I opened the Artifact table sorted by title and put `topic-0000` on a canvas. The expand and fit steps didn't happen, because the canvas has nothing drawn.
+
+**Done**
+- **Artifact table:** it's open as `tab:4294967367`, sorted by `title`. You said to use title instead of the date but didn't give a direction, so I used ascending (A→Z). I can flip it to descending if you want.
+- **Canvas:** `Topic topic-0000` is open on a canvas as `tab:4294967421`, and that tab is in front.
+
+**Not done**
+- **Expand two levels:** `ExpandNeighbourhood` with depth 2 was declined twice, a few seconds apart, with "Topic topic-0000 is not drawn on this canvas." Studio reports `drawn: 0` for the canvas. It lists `topic-0000` as the root and as expanded, but nothing is on screen.
+- **Fit to window:** I haven't run it. Studio already reports the canvas as fitted, and fitting an empty canvas wouldn't show anything.
+
+**Why the canvas is empty**
+I don't know why. One possibility is that `topic-0000` doesn't exist in `dense` on `main`, since I took the id from your message and never checked it. Another is that the canvas hasn't loaded its nodes. Check whether the canvas tab shows anything, such as an error or a missing-node message.
+
+If you can see a real node, give me its id. If the canvas is blank, I can try again after you reload the tab.
+### (exit 0, 17s)
+### USER: Sorry, the id is topic-00331. Put that one on a canvas, expand two levels around it, and fit it to the window. Then tell me how many nodes are drawn.
+`topic-00331` is on a canvas, expanded two levels around it and fitted to the window. **90 nodes are drawn.**
+
+- **Canvas tab:** it's `tab:12884901898`, and it's in front. I opened it with `ShowNodeOnCanvas`, then ran `ExpandNeighbourhood` with depth 2 on `topic-00331`. `FitToWindow` came last.
+- **Fit:** Studio reports the view as fitted, at a zoom of about 0.27. That's zoomed out, as you'd expect with 90 nodes.
+- **Limits:** no relationship is cut off by a per-relationship limit (`limits` is empty), so the 90 should be everything within two hops.
+- **Earlier canvas:** the empty `topic-0000` canvas (`tab:4294967421`) is still open. I haven't closed it. I can close it if you want.
+### (exit 0, 13s)

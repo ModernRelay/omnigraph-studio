@@ -1,0 +1,17 @@
+15:13:51 #1 Allow Bash {"command": "omnigraph-studio --help; omnigraph-studio skill show"}
+15:13:58 #2 Allow Bash {"command": "omnigraph --target studio-dev --graph knowledge --help | head -40; omnigraph --target studio-dev --graph knowledge schema show 2>&1 | head -80"}
+15:14:05 #3 Allow Bash {"command": "omnigraph skill show | head -120"}
+15:14:13 #4 Allow Bash {"command": "omnigraph query --target studio-dev --graph knowledge --format json -e 'query q() {\n match { $c: Company  $c owns $p }\n return { $c.slug, $c.name, $c.city, count($p.slug) as projects }\n order { projects desc }\n}'"}
+15:14:22 #5 Allow Bash {"command": "omnigraph-studio describe studio_graph::OpenView"}
+15:14:29 #6 Allow Bash {"command": "omnigraph-studio do studio_graph::OpenView view='{\"type\":\"Company\",\"shape\":\"table\",\"filters\":[{\"property\":\"city\",\"op\":\"eq\",\"value\":\"London\"}]}'"}
+15:14:59 #7 Allow Bash {"command": "omnigraph query --target studio-dev --graph knowledge --format json -e 'query q() {\n match { $c: Company { slug: \"company-00019\" }  $p worksAt $c  $p contributes $j }\n return { $p.slug, $p.name, count($j.slug) as projects }\n order { projects desc }\n}'\nomnigraph query --target stu
+15:15:07 #8 Allow Bash {"command": "omnigraph-studio do studio_graph::ShowNodeOnCanvas type_name=Company id=company-00019; sleep 1; omnigraph-studio view --json | head -c 1500"}
+15:15:15 #9 Allow Bash {"command": "omnigraph-studio do studio_canvas::ExpandNeighbourhood --tab tab:4294967425 --args '{\"nodes\":[{\"type_name\":\"Company\",\"id\":\"company-00019\"}],\"relationships\":[\"in:WorksAt\"],\"depth\":1}'; sleep 1; omnigraph-studio view --json | grep -A30 '\"canvas\"' | head -50"}
+15:15:23 #10 Allow Bash {"command": "omnigraph-studio do studio_canvas::SelectNode --tab tab:4294967425 type_name=Person id=person-000032 && omnigraph-studio do studio_canvas::FocusNode --tab tab:4294967425 type_name=Person id=person-000032"}
+15:15:53 #11 Allow Bash {"command": "omnigraph branch --help | head -20; omnigraph skill show references/data.md | grep -n -i -B2 -A12 'update' | head -60"}
+15:16:03 #12 Allow Bash {"command": "omnigraph skill show references/queries.md | grep -n -i -A8 'update' | head -30\nomnigraph branch create --help | grep -A3 -i -E 'usage|from'"}
+15:16:10 #13 Allow Bash {"command": "omnigraph skill show references/queries.md | sed -n '395,430p'; omnigraph mutate --help | grep -i -E 'branch|--query|-e,'"}
+15:16:18 #14 Allow Bash {"command": "T=\"--target studio-dev --graph knowledge\"\nomnigraph branch create cleanup $T && \\\nomnigraph mutate rename -e 'query rename() { update Company set { name: \"Liskov Works Ltd\" } where slug = \"company-00019\" }' --branch cleanup $T\nomnigraph query --format json $T --branch cleanup 
+15:16:26 #15 Allow Bash {"command": "omnigraph branch create cleanup --target studio-dev --graph knowledge && \\\nomnigraph mutate rename -e 'query rename() { update Company set { name: \"Liskov Works Ltd\" } where slug = \"company-00019\" }' --branch cleanup --target studio-dev --graph knowledge\nomnigraph query --format 
+15:16:34 #16 Allow Bash {"command": "omnigraph-studio view --json | grep -E '\"(id|thing|view|branch)\"|tab:' | head -30"}
+15:16:41 #17 Allow Bash {"command": "omnigraph-studio do studio::CloseTab tab=tab:38654705791; omnigraph-studio do studio_graph::OpenBranch branch=cleanup"}

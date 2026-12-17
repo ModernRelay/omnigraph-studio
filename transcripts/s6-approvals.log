@@ -1,0 +1,4 @@
+15:23:19 #1 Allow Bash {"command": "omnigraph target list 2>&1 | head -30; ls \"/root/Omnigraph Studio\" 2>&1 | head", "description": "List CLI targets and working directory"}
+15:23:54 #2 Allow Bash {"command": "omnigraph-studio --help 2>&1 | head -40", "description": "Show omnigraph-studio CLI help"}
+15:24:01 #3 Allow Bash {"command": "omnigraph-studio actions 2>&1 | head -40; omnigraph-studio skill show 2>&1 | head -60", "description": "List agent actions and guide"}
+15:24:10 #4 Allow Bash {"command": "omnigraph-studio do studio::ShowLink 'url=omnigraph-studio://type?server=http%3A%2F%2F127.0.0.1%3A8787&graph=knowledge&type=Company&view=table&branch=main' 2>&1; omnigraph-studio view 2>&1 | head -30", "description": "Open Company table in Studio"}

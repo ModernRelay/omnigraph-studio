@@ -1,0 +1,10 @@
+s6/studio.log:measure: frames over 16.7 ms: 0 of 120, over 33 ms: 0, over 100 ms: 0
+s6/studio.log:measure: 120 frames, median 3.36ms, p90 3.84ms, p95 4.17ms, p99 5.25ms, max 6.37ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 3.33ms | allocs median 3039, p95 3039, max 3042, bytes median 458231
+s6/studio.log:measure (type): frames over 16.7 ms: 1 of 60, over 33 ms: 0, over 100 ms: 0
+s6/studio.log:measure (type): 60 frames, median 8.17ms, p90 9.20ms, p95 9.84ms, p99 11.45ms, max 24.83ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 7.83ms | allocs median 4193, p95 4218, max 14770, bytes median 946498
+s1/studio.log:measure: frames over 16.7 ms: 0 of 120, over 33 ms: 0, over 100 ms: 0
+s1/studio.log:measure: 120 frames, median 3.43ms, p90 3.90ms, p95 4.33ms, p99 6.03ms, max 10.15ms | cpu median 0.00ns, p95 10.00ms, p99 10.00ms, mean 3.33ms | allocs median 2969, p95 2969, max 2972, bytes median 479471
+s1/studio.log:measure (refresh): frames over 16.7 ms: 0 of 120, over 33 ms: 0, over 100 ms: 0
+s1/studio.log:measure (refresh): 120 frames, median 8.15ms, p90 9.56ms, p95 9.75ms, p99 11.78ms, max 12.10ms | cpu median 10.00ms, p95 10.00ms, p99 10.00ms, mean 7.92ms | allocs median 5820, p95 5820, max 9135, bytes median 1711662
+s1/studio.log:measure (type): frames over 16.7 ms: 1 of 60, over 33 ms: 0, over 100 ms: 0
+s1/studio.log:measure (type): 60 frames, median 8.82ms, p90 9.60ms, p95 10.05ms, p99 11.71ms, max 19.92ms | cpu median 10.00ms, p95 10.00ms, p99 20.00ms, mean 9.00ms | allocs median 4134, p95 4152, max 9919, bytes median 978382

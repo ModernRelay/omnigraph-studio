@@ -1,0 +1,79 @@
+===== c4123014-8bb6-4e2c-a14e-828023bafe2b.jsonl
+[15:23:14] USER: What am I looking at? Then open the Company table for me.
+[15:23:16] ASSISTANT: I'll check what the CLI can see.
+[15:23:17]   $ omnigraph target list 2>&1 | head -30; ls "/root/Omnigraph Studio" 2>&1 | head
+[15:23:23]   > NAME	KIND	DESTINATION	PROFILE	DEFAULT
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+<target>	<redacted>
+[15:23:26] ASSISTANT: I can't tell which graph you have open in Studio, and I can't open the Company table for you.
+
+**What you're looking at:** this is Omnigraph Studio's agent panel, next to your Studio window. I can run the `omnigraph` CLI with your login. I can't see or control Studio's UI, because "Allow other programs, such as agents, to control Studio" is turned off. I haven't changed that setting.
+
+**Opening the Company table:** you'll need to click it in Studio yourself. I can read Company data through the CLI and show it here, but I need to know which graph to use.
+
+Your CLI has these targets:
+- **Managed:** <target names redacted>
+- **Server:** <target names redacted>
+
+None of them is marked as the default.
+
+Which target is the graph you have open? Once you tell me, I can query its Company table and show the rows here.
+[15:23:48] USER: <studio-context> What the person is looking at in Omnigraph Studio as they send this message, as `omnigraph-studio view` …[700 chars]
+[15:23:48] USER: I turned control back on. Now open the Company table please.
+[15:23:51]   $ omnigraph-studio --help 2>&1 | head -40
+[15:23:57]   > Usage: omnigraph-studio <command>
+
+Commands that talk to the running Studio through its control socket, while
+Settings › Control › Allow other programs, such as agents, to control Studio
+is on (as it is unless turned off):
+  view [--window W] [--json]       What Studio's windows show, by identifiers
+  do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
+                                   Run an action offered to agents
+  events                           A line {"revision": n} each time what `view`
+                                   describes changes
+
+Commands that need no running Studio:
+  actions [--json]                 The actions offered to agents
+  describe <name> [--js …
+[15:23:58]   $ omnigraph-studio actions 2>&1 | head -40; omnigraph-studio skill show 2>&1 | head -60
+[15:24:05]   > studio::ActivateTab  (what a window shows)  Bring one tab to the front by its id, as the workspace snapshot names it (`tab:12`): the tab in front of its pane, and its pane the one with the keyboard.
+    tab=<string>
+studio::CloseTab  (what a window shows)  Close one tab by its id, as the workspace snapshot names it (`tab:12`), wherever it is in the window, a graph open behind included.
+    tab=<string>
+studio::GoBack  (what a window shows)  Go back to the previous location.
+studio::GoForward  (what a window shows)  Go forward to the next location.
+studio::OpenViewAt  (what a window shows)  Open the active tab's view at this place in its view strip.
+    index=<integer> [beside=<boolean>]
+stud …
+[15:24:07]   $ omnigraph-studio do studio::ShowLink 'url=omnigraph-studio://type?server=http%3A%2F%2F127.0.0.1%3A8787&graph=knowledge&type=Company&view=table&branch=main' 2>&1; omnigraph-studio view 2>&1 | head -30
+[15:24:14]   > Ran studio::ShowLink in window:4294967297, now at revision 2: opened tab:4294967424; tab:4294967424 in front.
+{
+  "revision": 2,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8787/knowledge",
+      "branch": "main",
+      "cli": null,
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": 1,
+          "tabs": [
+            {
+              "id": "tab:4294967366",
+              "thing": {
+                "type": "Person"
+              },
+              "view": "table",
+              "link": "omnigraph-studio://type?server=http%3A%2F%2F127.0.0.1%3A8787&graph=knowledge&type=Person&view=table …
+[15:24:15] ASSISTANT: I opened the Company table in a new tab in your Studio window. It shows the `knowledge` graph on `main`, and it's in front. Your Person table is still open in the tab beside it.
+
+I only checked that Studio accepted the action. I didn't check that the tab actually lists Company rows. If it looks empty or shows an error, the graph may not have a type called Company.

@@ -1,0 +1,123 @@
+===== 36924477-9f1e-43d3-a3ec-8524db1b0838.jsonl
+[15:25:26] USER: Use the omnigraph-studio command. Open the Project table filtered to active projects, and tell me which window you used.
+[15:25:27]   $ command -v omnigraph-studio || ls ~/.claude/commands .claude/commands 2>/dev/null
+[15:25:27]   > /tmp/stress/clibin/omnigraph-studio
+[15:25:28]   $ omnigraph-studio --help
+[15:25:28]   > Usage: omnigraph-studio <command>
+
+Commands that talk to the running Studio through its control socket, while
+Settings › Control › Allow other programs, such as agents, to control Studio
+is on (as it is unless turned off):
+  view [--window W] [--json]       What Studio's windows show, by identifiers
+  do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
+                                   Run an action offered to agents
+  events                           A line {"revision": n} each time what `view`
+                                   describes changes
+
+Commands that need no running Studio:
+  actions [--json]                 The actions offered to agents
+  describe <name> [--js …
+[15:25:29]   $ omnigraph-studio skill show; omnigraph-studio actions; omnigraph-studio view
+[15:25:29]   > <persisted-output>
+Output too large (30KB). Full output saved to: /tmp/stress/runs/s5/cliclaude/projects/-tmp-stress-runs-s5-cliwork/36924477-9f1e-43d3-a3ec-8524db1b0838/tool-results/b0n82dbfe.txt
+
+Preview (first 2KB):
+---
+name: omnigraph-studio
+description: Show things in Omnigraph Studio's windows for the person from a terminal - read what they have open, open a type's nodes as a table or as cards, filter, order and group a table, a node's page, tree or canvas, walk a canvas (expand, collapse, select, focus, follow, zoom), a stored query, a branch's review or a history, save a view, and propose text for a node's long property that the person saves. Use when the person asks to open, show or …
+[15:25:31]   $ Read {"file_path": "/tmp/stress/runs/s5/cliclaude/projects/-tmp-stress-runs-s5-cliwork/36924477-9f1e-43d3-a3ec-8524db1b0838/tool-results/b0n82dbfe.txt"}
+[15:25:31]   > 1	---
+2	name: omnigraph-studio
+3	description: Show things in Omnigraph Studio's windows for the person from a terminal - read what they have open, open a type's nodes as a table or as cards, filter, order and group a table, a node's page, tree or canvas, walk a canvas (expand, collapse, select, focus, follow, zoom), a stored query, a branch's review or a history, save a view, and propose text for a node's long property that the person saves. Use when the person asks to open, show or save something in Studio. Graph data and graph writes go through the `omnigraph` CLI, never through Studio.
+4	---
+5	
+6	# Omnigraph Studio
+7	
+8	`omnigraph-studio` is Studio's own binary. With a subcommand it does  …
+[15:25:34]   $ echo "win=$OMNIGRAPH_STUDIO_WINDOW"; omnigraph-studio describe studio_graph::OpenView; which omnigraph
+[15:25:34]   > win=
+studio_graph::OpenView
+
+Go to a type's rows shown as `view` says, in its shape (`table` or `cards`): the tab that
+shows the rows its filters select is brought to the front and shows the view's order,
+grouping and columns; with none open, a new tab does. A view with an `id` is that saved
+view's tab. As the workspace snapshot describes a tab (`shows.set.view`), and as a tab's
+link opens it.
+
+Changes: what a window shows
+Available: where the window's keyboard reaches it, as for the person's key
+Arguments: view=<SavedView as JSON> [at_commit=<string>] [preview=<boolean>]
+Example: omnigraph-studio do studio_graph::OpenView view='{}'
+
+Schema:
+{
+  "type": "object",
+  "properties": {
+    "view" …
+[15:25:35] ASSISTANT: I'm checking the Project schema for its "active" property. Then I'll open the table.
+[15:25:36]   $ omnigraph --help 2>&1 | head -30; omnigraph schema show --target studio-dev --graph knowledge 2>&1 | grep -n -i -A12 "node Project"
+[15:25:36]   > Answer a question from a graph:
+  omnigraph schema show --target <graph>     the types, properties and edges
+  omnigraph query --target <graph> -e '...'  select, count and order what you need
+  omnigraph skill show                       the guide to the query language and commands
+
+Omnigraph graph database CLI
+
+Usage: omnigraph [OPTIONS] <COMMAND>
+
+Commands:
+  organization  Manage people, invitations and M2M applications in the selected organization [aliases: org]
+  query         Execute a read query, a branch read (`branch list`, `branch diff`, `branch merge-base`, `branch merge … dry run`), or an `explain` statement against a branch or snapshot
+  catalogue     Query this binary's engine ca …
+[15:25:38]   $ omnigraph-studio do studio_graph::OpenView --window window:4294967297 view='{"type":"Project","name":"","filters":[{"property":"status","op":"eq","value":"active"}]}' --json
+[15:25:38]   > {
+  "window": "window:4294967297",
+  "revision": 2,
+  "changed": {
+    "tabs_opened": [
+      "tab:4294967527"
+    ]
+  }
+}
+[15:25:40] ASSISTANT: I opened the Project table filtered to `status = active` in **window:4294967297**, the window showing the `knowledge` graph on branch `main`. It opened as a new tab, `tab:4294967527`.
+
+I didn't use the focused window, `window:4294967298`. That one shows the `notes` graph, and the Project type is in `knowledge`. The `knowledge` window already had an unfiltered Project table open, and I left that tab alone.
+
+I only called `do`, which changes what a window shows. I didn't check the new tab with a second `view`.
+[15:25:45] USER: Now: bring the other knowledge graph (the one at port 8787, behind it) to the front in that window and open its Company table. Then in the notes window, open the Topic type as cards. Finally, show the cleanup branch's review in the window for the 8793 knowledge graph.
+[15:25:47]   $ omnigraph-studio do studio::ShowListedGraph key='server:http://127.0.0.1:8787/knowledge' --window window:4294967297 --json
+[15:25:47]   > Exit code 1
+{
+  "error": {
+    "code": "declined",
+    "message": "No graph in your list has the key server:http://127.0.0.1:8787/knowledge."
+  }
+} [is_error]
+[15:25:50]   $ omnigraph-studio do studio_graph::OpenView --window window:4294967298 view='{"type":"Topic","name":"","shape":"cards"}' --json; omnigraph-studio do studio_graph::OpenBranch branch=cleanup --window window:4294967297 --json
+[15:25:50]   > {
+  "window": "window:4294967298",
+  "revision": 3,
+  "changed": {
+    "tabs_opened": [
+      "tab:4294967581"
+    ],
+    "focus": {
+      "window": "window:4294967298",
+      "tab": "tab:4294967581"
+    }
+  }
+}
+{
+  "window": "window:4294967297",
+  "revision": 4,
+  "changed": {
+    "tabs_opened": [
+      "tab:4294967605"
+    ]
+  }
+}
+[15:25:54] ASSISTANT: Two of the three steps worked. The first one didn't, so I skipped its second half.
+
+1. **8787 knowledge graph and its Company table: not done.** I tried `studio::ShowListedGraph` with the key `server:http://127.0.0.1:8787/knowledge`. Studio declined with this message: "No graph in your list has the key server:http://127.0.0.1:8787/knowledge." That graph is open behind window:4294967297, but it isn't in your graph list. I can't add graphs to the list, and `ShowLink` wouldn't help for the same reason. If you open it yourself, for example from an `omnigraph-studio://` link, I can open its Company table afterwards. I didn't open Company in the 8793 graph instead, since you asked about the 8787 one.
+2. **Topic as cards: done.** It opened as a new tab, `tab:4294967581`, in the notes window, `window:4294967298`. That window's focus moved to the new tab.
+3. **Cleanup branch review: done.** I ran `OpenBranch branch=cleanup` in `window:4294967297`, the window for the 8793 knowledge graph. It opened as `tab:4294967605`. I didn't check that a `cleanup` branch exists, and Studio didn't decline.

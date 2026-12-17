@@ -1,0 +1,298 @@
+===== 5f4dbf17-7a8a-47fe-b305-27e5a8ab59b6.jsonl
+[15:13:47] USER: <studio-context> What the person is looking at in Omnigraph Studio as they send this message, as `omnigraph-studio view` …[411 chars]
+[15:13:47] USER: Which London companies own the most projects? Show me those companies as a table, and tell me the top three.
+[15:13:48]   $ omnigraph-studio --help; omnigraph-studio skill show
+[15:13:54]   > Usage: omnigraph-studio <command>
+
+Commands that talk to the running Studio through its control socket, while
+Settings › Control › Allow other programs, such as agents, to control Studio
+is on (as it is unless turned off):
+  view [--window W] [--json]       What Studio's windows show, by identifiers
+  do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
+                                   Run an action offered to agents
+  events                           A line {"revision": n} each time what `view`
+                                   describes changes
+
+Commands that need no running Studio:
+  actions [--json]                 The actions offered to agents
+  describe <name> [--js …
+[15:13:56]   $ omnigraph --target studio-dev --graph knowledge --help | head -40; omnigraph --target studio-dev --graph knowledge schema show 2>&1 | head -80
+[15:14:02]   > Answer a question from a graph:
+  omnigraph schema show --target <graph>     the types, properties and edges
+  omnigraph query --target <graph> -e '...'  select, count and order what you need
+  omnigraph skill show                       the guide to the query language and commands
+
+Omnigraph graph database CLI
+
+Usage: omnigraph [OPTIONS] <COMMAND>
+
+Commands:
+  organization  Manage people, invitations and M2M applications in the selected organization [aliases: org]
+  query         Execute a read query, a branch read (`branch list`, `branch diff`, `branch merge-base`, `branch merge … dry run`), or an `explain` statement against a branch or snapshot
+  catalogue     Query this binary's engine ca …
+[15:14:03]   $ omnigraph skill show | head -120
+[15:14:09]   > ---
+name: omnigraph
+description: Operate Omnigraph graphs and deployments. Use for first-time setup and onboarding, `.pg` schemas, `.gq` queries, Omnigraph CLI commands, `file://`/`s3://`/`az://`/`gs://` graph URIs, `cluster.yaml`, operator config, bearer-authenticated servers, graph-backed knowledge or memory, Blob values, embeddings, branches, commits, and change feeds. Apply especially before schema changes, bulk loads, and retries after uncertain remote outcomes.
+license: MIT (see LICENSE at repo root)
+compatibility: Covers the current Omnigraph CLI and server, using HTTP contract 0.14. Upgrade the CLI, server and HTTP integrations together; the storage formats `omnigraph version` report …
+[15:14:10]   $ omnigraph query --target studio-dev --graph knowledge --format json -e 'query q() {
+ match { $c: Company  $c owns $p }
+ return { $c.slug, $c.name, $c.city, count($p.slug) as projects }
+ order { projects desc }
+}'
+[15:14:17]   > target studio-dev (explicit): server http://127.0.0.1:8793/; graph=knowledge; config=/root/.omnigraph/config.yaml
+{
+  "query_name": "q",
+  "target": {
+    "branch": "main",
+    "snapshot": null
+  },
+  "row_count": 20,
+  "columns": [
+    "c.slug",
+    "c.name",
+    "c.city",
+    "projects"
+  ],
+  "rows": [{"c.slug":"company-00002","c.name":"Allen Labs","c.city":"Tokyo","projects":7},{"c.slug":"company-00020","c.name":"Sutherland AI","c.city":"San Francisco","projects":5},{"c.slug":"company-00008","c.name":"Goldwasser Systems","c.city":"Toronto","projects":3},{"c.slug":"company-00023","c.name":"Allen Works","c.city":"Tokyo","projects":3},{"c.slug":"company-00003","c.name":"Liskov Systems","c.c …
+[15:14:19]   $ omnigraph-studio describe studio_graph::OpenView
+[15:14:25]   > studio_graph::OpenView
+
+Go to a type's rows shown as `view` says, in its shape (`table` or `cards`): the tab that
+shows the rows its filters select is brought to the front and shows the view's order,
+grouping and columns; with none open, a new tab does. A view with an `id` is that saved
+view's tab. As the workspace snapshot describes a tab (`shows.set.view`), and as a tab's
+link opens it.
+
+Changes: what a window shows
+Available: where the window's keyboard reaches it, as for the person's key
+Arguments: view=<SavedView as JSON> [at_commit=<string>] [preview=<boolean>]
+Example: omnigraph-studio do studio_graph::OpenView view='{}'
+
+Schema:
+{
+  "type": "object",
+  "properties": {
+    "view": {
+  …
+[15:14:26] ASSISTANT: Opening the London companies as a table in Studio, so you can see them there.
+[15:14:26]   $ omnigraph-studio do studio_graph::OpenView view='{"type":"Company","shape":"table","filters":[{"property":"city","op":"eq","value":"London"}]}'
+[15:14:32]   > Ran studio_graph::OpenView in window:4294967297, now at revision 3: opened tab:21474836547; tab:21474836547 in front.
+[15:14:35] ASSISTANT: I opened a table of London companies in your Studio window. It's a new tab, filtered to city = London. Here are the London companies ranked by how many projects they own:
+
+| Company | Slug | Projects owned |
+|---|---|---|
+| Liskov Works | company-00019 | 2 |
+| Thompson Systems | company-00022 | 2 |
+| Sammet Systems | company-00000 | 1 |
+| Sammet Systems | company-00016 | 1 |
+| Berners-Lee Labs | company-00005 | 1 |
+| Thompson AI | company-00018 | 1 |
+
+**Top three:**
+1. **Liskov Works**, with 2 projects.
+2. **Thompson Systems**, with 2 projects.
+3. A four-way tie at 1 project: Sammet Systems (company-00000), Sammet Systems (company-00016), Berners-Lee Labs and Thompson AI. Only the first two places are clear-cut, so I can't name a single third.
+
+Two companies are both called "Sammet Systems" but have different slugs, so they are separate records. I counted only companies that own at least one project. London companies with no projects don't appear in the ranking, though they'll show in the Studio table.
+[15:14:54] USER: <studio-context> What the person is looking at in Omnigraph Studio as they send this message, as `omnigraph-studio view` …[912 chars]
+[15:14:54] USER: Put Liskov Works on a canvas with the people who work there, select whoever has contributed to the most projects, and zoom in on them.
+[15:14:56]   $ omnigraph query --target studio-dev --graph knowledge --format json -e 'query q() {
+ match { $c: Company { slug: "company-00019" }  $p worksAt $c  $p contributes $j }
+ return { $p.slug, $p.name, count($j.slug) as projects }
+ order { projects desc }
+}'
+omnigraph query --target studio-dev --graph knowledge --format json -e 'query w() {
+ match { $c: Company { slug: "company-00019" }  $p worksAt $c }
+ return { $p.slug, $p.name }
+}'
+[15:15:03]   > target studio-dev (explicit): server http://127.0.0.1:8793/; graph=knowledge; config=/root/.omnigraph/config.yaml
+{
+  "query_name": "q",
+  "target": {
+    "branch": "main",
+    "snapshot": null
+  },
+  "row_count": 8,
+  "columns": [
+    "p.slug",
+    "p.name",
+    "projects"
+  ],
+  "rows": [{"p.slug":"person-000032","p.name":"Hedy Hopper","projects":3},{"p.slug":"person-000058","p.name":"Hedy Hopper","projects":3},{"p.slug":"person-000072","p.name":"Jean Lamarr","projects":2},{"p.slug":"person-000164","p.name":"Leslie Turing","projects":2},{"p.slug":"person-000195","p.name":"Grace Sutherland","projects":2},{"p.slug":"person-000091","p.name":"Margaret Dijkstra","projects":1},{"p.slug":"person- …
+[15:15:04]   $ omnigraph-studio do studio_graph::ShowNodeOnCanvas type_name=Company id=company-00019; sleep 1; omnigraph-studio view --json | head -c 1500
+[15:15:11]   > Ran studio_graph::ShowNodeOnCanvas in window:4294967297, now at revision 4: opened tab:4294967425; tab:4294967425 in front.
+{
+  "revision": 6,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8793/knowledge",
+      "branch": "main",
+      "cli": {
+        "target": "studio-dev",
+        "graph": "knowledge"
+      },
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": 1,
+          "tabs": [
+            {
+              "id": "tab:21474836547",
+              "thing": {
+                "type": "Company"
+              },
+              "view": "table",
+              "link": "omnigraph-studio: …
+[15:15:12]   $ omnigraph-studio do studio_canvas::ExpandNeighbourhood --tab tab:4294967425 --args '{"nodes":[{"type_name":"Company","id":"company-00019"}],"relationships":["in:WorksAt"],"depth":1}'; sleep 1; omnigraph-studio view --json | grep -A30 '"canvas"' | head -50
+[15:15:20]   > Ran studio_canvas::ExpandNeighbourhood in window:4294967297, now at revision 7: changed tab:4294967425.
+              "view": "canvas",
+              "link": "omnigraph-studio://node?server=http%3A%2F%2F127.0.0.1%3A8793&graph=knowledge&type=Company&id=company-00019&view=canvas&branch=main",
+              "at_commit": null,
+              "unsaved": false,
+              "shows": {
+                "canvas": {
+                  "root": {
+                    "type_name": "Company",
+                    "id": "company-00019"
+                  },
+                  "expanded": [
+                    {
+                      "type_name": "Company",
+                      "id": "company-00019"
+            …
+[15:15:21] ASSISTANT: Nine nodes are drawn: the company and its eight people. Next I'll select Hedy Hopper and zoom in on her.
+[15:15:21]   $ omnigraph-studio do studio_canvas::SelectNode --tab tab:4294967425 type_name=Person id=person-000032 && omnigraph-studio do studio_canvas::FocusNode --tab tab:4294967425 type_name=Person id=person-000032
+[15:15:27]   > Ran studio_canvas::SelectNode in window:4294967297, now at revision 9: changed tab:4294967425.
+Ran studio_canvas::FocusNode in window:4294967297, now at revision 10: changed tab:4294967425.
+[15:15:29] ASSISTANT: Liskov Works is now on a canvas in a new tab in your window. The canvas shows the company and its 8 people, with Hedy Hopper (person-000032) selected and zoomed in on.
+
+Two Hedy Hoppers work at Liskov Works (person-000032 and person-000058), and each has contributed to 3 projects. That's the most of anyone there, so they tie. I picked person-000032 arbitrarily. If you want the other one, I can select person-000058 instead.
+[15:15:50] USER: <studio-context> What the person is looking at in Omnigraph Studio as they send this message, as `omnigraph-studio view` …[1572 chars]
+[15:15:50] USER: Make a branch called cleanup, rename Liskov Works to Liskov Works Ltd on it, and show me the branch's review in Studio.
+[15:15:51]   $ omnigraph branch --help | head -20; omnigraph skill show references/data.md | grep -n -i -B2 -A12 'update' | head -60
+[15:15:57]   > Branch operations
+
+Usage: omnigraph branch [OPTIONS] <COMMAND>
+
+Commands:
+  create      Create a new branch
+  list        List branches
+  delete      Delete a branch
+  merge       Merge a source branch into a target branch
+  diff        What a branch changed since its merge base with a target branch: the net entity changes from the base to the branch head. Auto-paginates
+  merge-base  The commit a merge of a source branch into a target branch would classify against
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --profile <PROFILE>
+          Named profile for control-plane operations; otherwise defaults.profile
+      --operator-config <OPERATOR_CONFIG> …
+[15:16:00]   $ omnigraph skill show references/queries.md | grep -n -i -A8 'update' | head -30
+omnigraph branch create --help | grep -A3 -i -E 'usage|from'
+[15:16:06]   > 24:- One `mutations.gq` file for all insert/update/delete queries
+25-- Put query files in `queries/`, then declare `graphs.<id>.queries: queries/` in
+26-  `cluster.yaml`; cluster mode does not scan an undeclared directory.
+27-
+28-## Linting
+29-
+30-```bash
+31-omnigraph lint --schema schema.pg --query queries/signals.gq
+32-```
+--
+43:- `"warnings": N` — count of `L201` warnings (a nullable property that no update query sets)
+44-
+45-Run lint after every `.gq` or `.pg` edit. Wire into precommit.
+46-
+47-## Parameterization
+48-
+49-### Always declare typed parameters
+50-
+51-```gq
+--
+369:> **No top-level `mutation { ... }` wrapper.** Agents trained on GraphQL reflexively write `mutation { insert T {  …
+[15:16:08]   $ omnigraph skill show references/queries.md | sed -n '395,430p'; omnigraph mutate --help | grep -i -E 'branch|--query|-e,'
+[15:16:13]   > Lint permits omission of a non-null Vector target annotated with
+`@embed(source)` when its source is supplied, but mutation execution does not
+auto-embed and still rejects the missing vector. Supply that target explicitly;
+use the offline embedding pipeline for generated values. A nullable target may
+remain null even when its source is present.
+
+### Insert edge
+
+```gq
+query link_signal_forms_pattern($signal: String, $pattern: String) {
+    insert FormsPattern { from: $signal, to: $pattern }
+}
+```
+
+A propertyless edge needs only `from` and `to`, which are logical endpoint IDs.
+GQ has no nested `data {}` block. These assignments are distinct from the
+endpoint meta-fields used in filters: `dele …
+[15:16:15]   $ T="--target studio-dev --graph knowledge"
+omnigraph branch create cleanup $T && \
+omnigraph mutate rename -e 'query rename() { update Company set { name: "Liskov Works Ltd" } where slug = "company-00019" }' --branch cleanup $T
+omnigraph query --format json $T --branch cleanup -e 'query q() { match { $c: Company { slug: "company-00019" } } return { $c.name } }' | grep rows
+omnigraph-studio do studio_graph::OpenBranch branch=cleanup
+[15:16:21]   > error: unexpected argument '--target studio-dev --graph knowledge' found
+
+  tip: a similar argument exists: '--target'
+
+Usage: omnigraph branch create --target <NAME|ADDRESS> <NAME>
+
+For more information, try '--help'.
+hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors
+error: unexpected argument '--target studio-dev --graph knowledge' found
+
+  tip: a similar argument exists: '--target'
+
+Usage: omnigraph query --format <FORMAT> --target <NAME|ADDRESS> [NAME]
+
+For more information, try '--help'.
+hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors
+Ran studio_graph::OpenBranch in window:4294967297, now at  …
+[15:16:23]   $ omnigraph branch create cleanup --target studio-dev --graph knowledge && \
+omnigraph mutate rename -e 'query rename() { update Company set { name: "Liskov Works Ltd" } where slug = "company-00019" }' --branch cleanup --target studio-dev --graph knowledge
+omnigraph query --format json --target studio-dev --graph knowledge --branch cleanup -e 'query q() { match { $c: Company { slug: "company-00019" } } return { $c.name } }' | grep rows
+omnigraph query --format json --target studio-dev --graph knowledge -e 'query q() { match { $c: Company { slug: "company-00019" } } return { $c.name } }' | grep rows
+[15:16:30]   > target studio-dev (explicit): server http://127.0.0.1:8793/; graph=knowledge; branch=cleanup; config=/root/.omnigraph/config.yaml
+created branch cleanup from main at hb1.01MA28YFV3HF2YBESC3GJE8GYZ.1.01MA28YFV3HF2YBESC3GJE8GYZ
+target studio-dev (explicit): server http://127.0.0.1:8793/; graph=knowledge; config=/root/.omnigraph/config.yaml
+target write scope: branch=cleanup
+changed cleanup via rename: 1 nodes, 0 edges
+target studio-dev (explicit): server http://127.0.0.1:8793/; graph=knowledge; config=/root/.omnigraph/config.yaml
+  "rows": [{"c.name":"Liskov Works Ltd"}],
+target studio-dev (explicit): server http://127.0.0.1:8793/; graph=knowledge; config=/root/.omnigraph/config.yaml
+  "rows": …
+[15:16:31] ASSISTANT: The branch and rename are done, and main is unchanged. Now I'll check which tab Studio opened for the review, since I opened it before the branch existed.
+[15:16:31]   $ omnigraph-studio view --json | grep -E '"(id|thing|view|branch)"|tab:' | head -30
+[15:16:37]   >       "id": "window:4294967297",
+      "branch": "main",
+              "id": "tab:21474836547",
+              "thing": {
+              "view": "table",
+                  "view": {
+              "id": "tab:4294967425",
+              "thing": {
+                  "id": "company-00019"
+              "view": "canvas",
+                    "id": "company-00019"
+                      "id": "company-00019"
+                        "id": "company-00019"
+                    "id": "person-000032"
+              "id": "tab:38654705791",
+              "thing": {
+                "branch": "cleanup"
+              "view": "review",
+[15:16:38]   $ omnigraph-studio do studio::CloseTab tab=tab:38654705791; omnigraph-studio do studio_graph::OpenBranch branch=cleanup
+[15:16:44]   > Ran studio::CloseTab in window:4294967297, now at revision 12: closed tab:38654705791; tab:4294967425 in front.
+Ran studio_graph::OpenBranch in window:4294967297, now at revision 13: opened tab:12884902025; tab:12884902025 in front.
+[15:16:47] ASSISTANT: I created the `cleanup` branch from `main` and renamed Liskov Works (company-00019) to "Liskov Works Ltd" on it. I've opened the branch's review against `main` in a new tab. I haven't looked at the review in the window, so I can't say what it lists.
+
+I checked the names with queries. `cleanup` returns "Liskov Works Ltd" and `main` still returns "Liskov Works", so nothing is merged. The write changed 1 node and no edges.
+
+I first opened a review tab before the branch existed. I closed it and opened a fresh one, so there's only the one review tab now.
