@@ -2268,11 +2268,14 @@ fn the_demos_clock_is_moved_only_while_the_demo_pauses(cx: &mut TestAppContext) 
     let clock = live.read_with(cx, |live, _| live.clock.clone().expect("the demo's clock"));
     assert!(clock.moves() > 0, "the demo's pauses moved it");
     // The demo plays out its lines before the approval, then waits on the person: a round of
-    // the app's clock passes with nothing waiting on the demo's, and it is not moved.
-    let mut last = clock.moves();
+    // the app's clock passes with nothing waiting on the demo's, and it is not moved. A pause
+    // that has just ended may leave the clock's last timer to fire (it was set while the pause
+    // still waited, and is shorter than a round): resting is a whole round with no pause waiting
+    // at its start or end and no move in it.
+    let mut last = (clock.moves(), clock.waited_on());
     until(cx, |_| {
-        let now = clock.moves();
-        let rested = now == last && !clock.waited_on();
+        let now = (clock.moves(), clock.waited_on());
+        let rested = now.0 == last.0 && !now.1 && !last.1;
         last = now;
         rested
     });
