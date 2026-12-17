@@ -552,14 +552,23 @@ fn the_agent_is_told_where_it_runs_and_what_it_may_do_there() {
         assert!(said.starts_with("You are running in Omnigraph Studio's agent panel"));
         assert!(said.contains("go through the `omnigraph` CLI"), "{said}");
     }
+    // Where to learn the actions, cheapest first; and that the context already holds `view`.
     for told in [
-        "`omnigraph-studio --help`",
-        "`omnigraph-studio skill show`",
+        "`omnigraph-studio actions` for its actions, the common ones first",
+        "`omnigraph-studio describe <name>`",
+        "`omnigraph-studio skill show`, its whole guide, only when",
+        "already holds what `omnigraph-studio view` says of the window",
+        "do not run `view` for that window",
         "OMNIGRAPH_STUDIO_WINDOW",
         "<studio-context>",
+        "types and properties (`schema`)",
     ] {
-        assert!(on.contains(told), "{told}");
+        assert!(on.contains(told), "{told}: {on}");
     }
+    assert!(
+        !on.contains("--help"),
+        "the action list, not the whole help"
+    );
     assert!(missing.contains("found no `omnigraph-studio` command"));
     assert!(!missing.contains("skill show"), "no command is promised");
     for said in [&on, &missing, &off] {
@@ -633,12 +642,17 @@ const CONTEXT_TAG: &str = "studio-context";
 const IN_STUDIO: &str = "You are running in Omnigraph Studio's agent panel, beside the person's \
                          Studio window.";
 
-/// What it is told while it may control Studio, and Studio has its command beside it.
+/// What it is told while it may control Studio, and Studio has its command beside it: where to
+/// learn its actions, cheapest first, and that what `view` says of the window is already in its
+/// context. The actions themselves are the command's to list, never copied here.
 const CONTROL_ON: &str = "The `omnigraph-studio` command on your PATH is this Studio: it shows \
     and opens things in the person's window (the one OMNIGRAPH_STUDIO_WINDOW names, unless you \
     pass --window), so use it to show the person what you are talking about. Run \
-    `omnigraph-studio --help` and `omnigraph-studio skill show` to learn its actions and rules, \
-    and `omnigraph-studio view` to see what the window shows now.";
+    `omnigraph-studio actions` for its actions, the common ones first, and `omnigraph-studio \
+    describe <name>` for one action's arguments and an example; read `omnigraph-studio skill \
+    show`, its whole guide, only when they leave a question open. A message's <studio-context> \
+    block already holds what `omnigraph-studio view` says of the window it came from, so do not \
+    run `view` for that window; run it for another window, or to see what changed since.";
 
 /// What it is told while it may control Studio, and Studio has no command beside it.
 const CONTROL_NO_COMMAND: &str = "Studio found no `omnigraph-studio` command beside itself, so \
@@ -651,13 +665,15 @@ const CONTROL_OFF: &str = "The person has turned off Settings › Control › Al
 
 /// What it is told of a message's Studio context, while there is one.
 const CONTEXT_SAID: &str = "A message of the person's may start with a <studio-context> block: \
-    Studio's description of what they are looking at as they send it, by identifiers. It is \
-    Studio's, not the person's words.";
+    Studio's description of what they are looking at as they send it, by identifiers, the shown \
+    graph's types and properties (`schema`) among them, never its data. It is Studio's, not the \
+    person's words.";
 
 /// How the agent finds the CLI target of the graph shown, while Studio describes its window, and
 /// what it does when there is none: it cannot reach that graph's data, and says so (spec 056,
 /// "the graph's CLI target comes from where the graph came from").
-const CLI_SAID: &str = "The window's `cli` (in that block, and in `omnigraph-studio view`) names \
+const CLI_SAID: &str = "The window's `cli` (in the <studio-context> block, and in \
+    `omnigraph-studio view`) names \
     the CLI target and graph of the graph it shows: read and write its data with `omnigraph \
     <command> --target <target> --graph <graph>`, the command first, as in `omnigraph query \
     --target <target> --graph <graph> -e '...'`. When `cli` is null, you cannot read or write \
@@ -683,7 +699,7 @@ impl PromptContext {
                 } else {
                     CONTROL_NO_COMMAND
                 };
-                format!("{reach} {CONTEXT_SAID} {CLI_SAID}")
+                format!("{CONTEXT_SAID} {reach} {CLI_SAID}")
             }
             None => CONTROL_OFF.to_owned(),
         };

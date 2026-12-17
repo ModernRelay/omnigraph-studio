@@ -906,24 +906,29 @@ matches the binary; nothing is exported or copied into a prompt.
     `thread/resume` (codex-cli 0.170.0's `ThreadStartParams` and `ThreadResumeParams`). The
     text, with control on and the command found:
 
-    > You are running in Omnigraph Studio's agent panel, beside the person's Studio window. The
-    > `omnigraph-studio` command on your PATH is this Studio: it shows and opens things in the
-    > person's window (the one OMNIGRAPH_STUDIO_WINDOW names, unless you pass --window), so use
-    > it to show the person what you are talking about. Run `omnigraph-studio --help` and
-    > `omnigraph-studio skill show` to learn its actions and rules, and `omnigraph-studio view`
-    > to see what the window shows now. A message of the person's may start with a
-    > <studio-context> block: Studio's description of what they are looking at as they send it,
-    > by identifiers. It is Studio's, not the person's words. The window's `cli` (in that
-    > block, and in `omnigraph-studio view`) names the CLI target and graph of the graph it
-    > shows: read and write its data with `omnigraph <command> --target <target> --graph
-    > <graph>`, the command first, as in `omnigraph query --target <target> --graph <graph> -e
-    > '...'`. When `cli` is null, no CLI target names that graph. Graph data and graph writes go through the
-    > `omnigraph` CLI, with the person's own CLI login, never through Studio, and never by
-    > reading a graph's storage folder directly. Where no CLI target names a graph, ask the
-    > person before adding one with `omnigraph target add`.
+    > You are running in Omnigraph Studio's agent panel, beside the person's Studio window. A
+    > message of the person's may start with a <studio-context> block: Studio's description of
+    > what they are looking at as they send it, by identifiers, the shown graph's types and
+    > properties (`schema`) among them, never its data. It is Studio's, not the person's words.
+    > The `omnigraph-studio` command on your PATH is this Studio: it shows and opens things in
+    > the person's window (the one OMNIGRAPH_STUDIO_WINDOW names, unless you pass --window), so
+    > use it to show the person what you are talking about. Run `omnigraph-studio actions` for
+    > its actions, the common ones first, and `omnigraph-studio describe <name>` for one
+    > action's arguments and an example; read `omnigraph-studio skill show`, its whole guide,
+    > only when they leave a question open. A message's <studio-context> block already holds
+    > what `omnigraph-studio view` says of the window it came from, so do not run `view` for
+    > that window; run it for another window, or to see what changed since. The window's `cli`
+    > (in the <studio-context> block, and in `omnigraph-studio view`) names the CLI target and
+    > graph of the graph it shows: read and write its data with `omnigraph <command> --target
+    > <target> --graph <graph>`, the command first, as in `omnigraph query --target <target>
+    > --graph <graph> -e '...'`. When `cli` is null, you cannot read or write that graph's data
+    > from the command line: say so, and ask the person how to go on. Graph data and graph
+    > writes go through the `omnigraph` CLI, with the person's own CLI login, never through
+    > Studio, and never by reading a graph's storage folder directly. Never change the person's
+    > CLI configuration (its targets, profiles or credentials): that is theirs to do.
 
-    With no command beside Studio (a test, a development build run another way), the second
-    and third sentences say instead that Studio found none and put none on the PATH, so the
+    With no command beside Studio (a test, a development build run another way), the sentences
+    about the command say instead that Studio found none and put none on the PATH, so the
     agent may not be able to show things. With control off: "The person has turned off
     Settings › Control › Allow other programs, such as agents, to control Studio, so you cannot
     show or open things in Studio: do not try, and do not change that setting."
@@ -1690,6 +1695,13 @@ blocking that is now shipped as a known gap, each still open:
   `agent_chat` `the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token` (inverted:
   `TARGET_ADD` is not in what it is told); `studio_control` `the_skill_lists_what_the_registry_offers`
   (the skill's `cli` sentence; no `target add`). Each fails with the earlier words.
+- 2026-12-17: discovery, cheapest source first (trace analysis, "top five" item 2). The
+  instructions send the agent to `omnigraph-studio actions` (the common actions first, as main
+  is making it) and `describe <name>`, to `skill show` only when those leave a question open,
+  and say the `<studio-context>` block already holds what `view` says of its window; the
+  actions are still not copied (`!on.contains("studio::")`). Test:
+  `the_agent_is_told_where_it_runs_and_what_it_may_do_there`, which fails with the earlier
+  words.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
