@@ -50,7 +50,9 @@ object.
 
 Exit codes: 0 done; 1 refused or failed (`--json` gives the code); 2 a bad command line or
 arguments; 3 the window was not found or is ambiguous, and nothing was done; 4 Studio is not
-running, or its control socket cannot be reached.
+running, or its control socket cannot be reached; 5 Studio is busy: it holds as many
+connections from other programs as it takes, and nothing was done, so try again when one
+closes.
 
 ## What `view` says
 

@@ -100,10 +100,11 @@ pub enum Code {
 impl Code {
     /// The client's exit code for an answer with this code (spec 055, The client).
     pub fn exit_code(self) -> i32 {
+        use crate::client::{EXIT_BUSY, EXIT_FAILED, EXIT_USAGE, EXIT_WINDOW};
         match self {
-            Code::BadArgs | Code::NotOffered => 2,
-            Code::WindowNotFound | Code::Ambiguous => 3,
-            Code::Busy => 4,
+            Code::BadArgs | Code::NotOffered => EXIT_USAGE,
+            Code::WindowNotFound | Code::Ambiguous => EXIT_WINDOW,
+            Code::Busy => EXIT_BUSY,
             Code::Refused
             | Code::NotAvailable
             | Code::Declined
@@ -111,7 +112,7 @@ impl Code {
             | Code::TooLarge
             | Code::BadRequest
             | Code::UnknownMethod
-            | Code::Failed => 1,
+            | Code::Failed => EXIT_FAILED,
         }
     }
 }

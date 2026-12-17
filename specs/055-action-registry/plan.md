@@ -435,8 +435,10 @@ or macOS's `-psn_…` (`studio::launches_app`). No arguments start Studio.
 
 Exit codes: 0 done, 1 refused or failed (`--json` gives the code), 2 bad command line or
 arguments, 3 window not found or ambiguous (nothing done), 4 Studio not running or the control socket
-unreachable. By code: `bad_args` and `not_offered` are 2 (the client finds both itself first),
-`window_not_found` and `ambiguous` 3, `busy` 4, and every other 1.
+unreachable, 5 Studio busy (nothing done; try again when a connection closes). By code: `bad_args`
+and `not_offered` are 2 (the client finds both itself first), `window_not_found` and `ambiguous` 3,
+`busy` 5, and every other 1. `busy` has its own code because Studio is running: under 4 an agent
+read a busy Studio as one that is not (agent stress test, 2026-12-17).
 
 `omnigraph-studio help` prints the commands. The client reads `key=value` by the type the
 action's schema gives the key, text as it is and anything else as JSON, over `--args`, and checks

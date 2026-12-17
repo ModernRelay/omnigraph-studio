@@ -33,6 +33,9 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_WINDOW: i32 = 3;
 /// Studio is not running, or its control socket cannot be reached.
 pub const EXIT_UNREACHABLE: i32 = 4;
+/// Studio is running and answered, but holds as many connections from other programs as it
+/// takes ([`crate::protocol::MAX_CONNECTIONS`]): nothing was done; try again when one closes.
+pub const EXIT_BUSY: i32 = 5;
 
 const SUBCOMMANDS: [&str; 8] = [
     "actions", "describe", "view", "do", "events", "skill", "help", "--help",
@@ -62,7 +65,8 @@ Studio's palette command \"Studio: install command\" puts omnigraph-studio on PA
 
 Exit codes: 0 done, 1 refused or failed, 2 bad command line or arguments,
 3 window not found or ambiguous (nothing done), 4 Studio not running or its
-control socket unreachable.
+control socket unreachable, 5 Studio busy: it holds as many connections from
+other programs as it takes (nothing done; try again when one closes).
 ";
 
 /// Whether `first`, the first argument after the program, is one of the client's subcommands.
@@ -1203,6 +1207,17 @@ mod tests {
         let (code, err) = run(&place, &view);
         assert_eq!(code, EXIT_FAILED);
         assert!(err.contains("answered call 99"), "{err}");
+
+        // A Studio that holds all its connections answers `busy`, under no id, and closes: it is
+        // running, so the caller is told so by an exit code of its own, never "not running" (4).
+        let (_dir, place, _) = scripted(|_| {
+            json!({"id": null, "error": {"code": "busy", "message": "Studio holds 8 connections from other programs already; try again when one closes."}}).to_string()
+        });
+        let (code, err) = run(&place, &view);
+        assert_eq!(code, EXIT_BUSY);
+        assert_ne!(EXIT_BUSY, EXIT_UNREACHABLE);
+        assert!(err.contains("try again when one closes. (busy)"), "{err}");
+        assert!(USAGE.contains("5 Studio busy"), "--help names the busy exit code");
 
         let (_dir, place, _) = scripted(|call| json!({"id": call["id"]}).to_string());
         let (code, err) = run(&place, &view);
