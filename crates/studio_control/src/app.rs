@@ -357,15 +357,42 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
     if let Some(reason) = registry::unavailable(action.as_ref(), cx) {
         return Err(CallError::new(Code::NotAvailable, reason));
     }
-    let focus = match &tab {
-        Some(tab) => Some(tab_focus(&before.0, &window, tab, cx)?),
+    // A call named to a tab runs on that tab wherever it is (spec 055): an action the tab
+    // handles itself runs on it directly, drawn or not; any other runs where the tab's keyboard
+    // is, which needs the tab drawn, in front of its pane.
+    let named = match &tab {
+        Some(tab) => Some(named_tab(handle, &window, tab, cx)?),
         None => None,
     };
+    if let Some((item, front)) = &named {
+        registry::listen(cx);
+        let ran = handle
+            .update(cx, |_, window, cx| {
+                item.run_named(action.as_ref(), window, cx)
+            })
+            .unwrap_or(false);
+        if ran {
+            return Ok(Ran {
+                name,
+                window,
+                before,
+            });
+        }
+        registry::declined(cx);
+        let tab = tab.as_deref().unwrap_or_default();
+        if !front {
+            return Err(CallError::new(
+                Code::Declined,
+                format!(
+                    "{name} acts on the tab in front of its pane, and {tab} is behind another: bring it there with studio::ActivateTab first. What {tab} does itself runs on it wherever it is."
+                ),
+            ));
+        }
+    }
+    let focus = named.as_ref().map(|(item, _)| item.focus_handle(cx));
     if !reaches(handle, action.as_ref(), focus.as_ref(), cx) {
         let reason = match &tab {
-            Some(tab) => format!(
-                "{tab} does not handle {name}, or is not in front of its pane: bring it there with studio::ActivateTab."
-            ),
+            Some(tab) => format!("{tab} does not handle {name}."),
             None => format!(
                 "Nothing in {window} handles {name} where its keyboard is now. Name the tab that offers it (`tab`), or bring it to the front first."
             ),
@@ -399,37 +426,24 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
     })
 }
 
-/// The keyboard's place in the tab `tab` of the window `window`, which the snapshot shows there.
-fn tab_focus(
-    snapshot: &WorkspaceSnapshot,
+/// The tab `tab` of the window `window`, wherever the window holds it (the shown graph's panes,
+/// or a graph's open behind), and whether it is drawn, in front of its pane.
+fn named_tab(
+    handle: AnyWindowHandle,
     window: &str,
     tab: &str,
     cx: &App,
-) -> Result<gpui::FocusHandle, CallError> {
-    let shown = snapshot
-        .windows
-        .iter()
-        .filter(|shown| shown.id == window)
-        .flat_map(|shown| &shown.panes)
-        .flat_map(|pane| &pane.tabs)
-        .any(|shown| shown.id == tab);
-    let item = studio_workspace::workspaces(cx)
+) -> Result<(Box<dyn studio_workspace::ItemHandle>, bool), CallError> {
+    studio_workspace::workspaces(cx)
         .into_iter()
-        .find(|(_, handle)| window_id(*handle) == window)
-        .and_then(|(workspace, _)| {
-            workspace
-                .read(cx)
-                .all_items()
-                .find(|item| tab_id(item.item_id()) == tab)
-                .map(|item| item.focus_handle(cx))
-        });
-    match item {
-        Some(focus) if shown => Ok(focus),
-        _ => Err(CallError::new(
-            Code::NotAvailable,
-            format!("{window} shows no tab {tab}. `view` lists the tabs it shows."),
-        )),
-    }
+        .find(|(_, shown)| *shown == handle)
+        .and_then(|(workspace, _)| workspace.read(cx).named_tab(tab))
+        .ok_or_else(|| {
+            CallError::new(
+                Code::NotAvailable,
+                format!("{window} has no tab {tab}. `view` lists the tabs it shows."),
+            )
+        })
 }
 
 fn bad_args(field: &str, message: impl Into<String>) -> CallError {

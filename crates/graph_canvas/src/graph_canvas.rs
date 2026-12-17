@@ -145,6 +145,31 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// The actions a canvas handles itself, which agents reach (spec 055): its render listens for
+/// them, and a call named to a canvas runs them wherever the canvas is.
+pub(crate) fn tab_actions() -> &'static studio_workspace::TabActions<GraphCanvas> {
+    static ACTIONS: std::sync::OnceLock<studio_workspace::TabActions<GraphCanvas>> =
+        std::sync::OnceLock::new();
+    ACTIONS.get_or_init(|| {
+        studio_workspace::TabActions::default()
+            .with(GraphCanvas::fit_to_window)
+            .with(GraphCanvas::reset_layout)
+            .with(GraphCanvas::zoom_in)
+            .with(GraphCanvas::zoom_out)
+            .with(GraphCanvas::select_node)
+            .with(GraphCanvas::expand_neighbourhood)
+            .with(GraphCanvas::collapse_nodes)
+            .with(GraphCanvas::show_more_of)
+            .with(GraphCanvas::hide_nodes)
+            .with(GraphCanvas::show_hidden)
+            .with(GraphCanvas::pin_nodes)
+            .with(GraphCanvas::unpin_nodes)
+            .with(GraphCanvas::focus_node)
+            .with(GraphCanvas::follow_from)
+            .with(GraphCanvas::zoom_to_level)
+    })
+}
+
 fn open_ontology(
     workspace: &mut Workspace,
     preview: bool,
@@ -160,7 +185,7 @@ fn open_ontology(
 
 /// `ShowNodeOnCanvas`: a canvas walking from `root`, which opens once the node is read, so a
 /// canvas never opens on a node that does not exist: that one is refused with the read's words
-/// ("No Topic with key … at this commit"), and nothing opens. The walk the read starts is the
+/// ("There is no Topic … in this graph."), and nothing opens. The walk the read starts is the
 /// one the canvas draws (`Exploration::for_walk`), so the node is read once; a program's call
 /// waits for it (spec 055).
 fn show_node_on_canvas(
@@ -191,34 +216,71 @@ fn show_node_on_canvas(
                 ),
                 cx,
             );
-            // The observer keeps the walk, and itself, until the read lands.
-            let observer: Rc<RefCell<Option<Subscription>>> = Rc::default();
-            let slot = observer.clone();
-            let mut waiting = Some((hold, root, at_commit));
-            let walk = exploration.clone();
-            let subscription =
-                cx.observe_in(&exploration, window, move |workspace, _, window, cx| {
-                    let read = walk.read(cx).state().root_status.clone();
-                    if matches!(read, Loadable::NotLoaded | Loadable::Loading) {
-                        return;
+            let (workspace, window) = (cx.entity().downgrade(), window.window_handle());
+            let node = root.clone();
+            when_read(&session, node, at_commit.clone(), cx, move |read, cx| {
+                let _hold = hold;
+                match read {
+                    Ok(()) => {
+                        window
+                            .update(cx, |_, window, cx| {
+                                workspace.update(cx, |workspace, cx| {
+                                    open_canvas(workspace, root, at_commit, preview, window, cx);
+                                })
+                            })
+                            .ok();
                     }
-                    let Some((_hold, root, at_commit)) = waiting.take() else {
-                        return;
-                    };
-                    match read {
-                        Loadable::Failed(message) => {
-                            workspace.show_toast(studio_workspace::ToastKind::Error, message, cx)
-                        }
-                        _ => {
-                            open_canvas(workspace, root, at_commit, preview, window, cx);
-                        }
-                    }
-                    let slot = slot.clone();
-                    cx.defer(move |_| drop(slot.borrow_mut().take()));
-                });
-            *observer.borrow_mut() = Some(subscription);
+                    Err(message) => studio_workspace::toast_from(
+                        &workspace,
+                        studio_workspace::ToastKind::Error,
+                        message,
+                        cx,
+                    ),
+                }
+            });
         }
     }
+}
+
+/// Calls `then` once `node` is read at `at_commit`: `Ok` when the graph has it, else the read's
+/// words ("There is no Topic topic-0000 in this graph."). The read is the walk from the node
+/// (`Exploration::for_walk`), kept until it lands, so a canvas opened on it reads nothing again;
+/// a walk that read it already answers at once.
+pub(crate) fn when_read(
+    session: &Entity<GraphSession>,
+    node: NodeRef,
+    at_commit: Option<String>,
+    cx: &mut App,
+    then: impl FnOnce(Result<(), String>, &mut App) + 'static,
+) {
+    fn read(walk: &Entity<Exploration>, cx: &App) -> Option<Result<(), String>> {
+        match &walk.read(cx).state().root_status {
+            Loadable::Loaded(()) => Some(Ok(())),
+            Loadable::Failed(message) => Some(Err(message.clone())),
+            Loadable::NotLoaded | Loadable::Loading => None,
+        }
+    }
+    let walk = Exploration::for_walk(session, node, at_commit, cx);
+    if let Some(result) = read(&walk, cx) {
+        then(result, cx);
+        return;
+    }
+    // The observer keeps the walk, and itself, until the read lands.
+    let observer: Rc<RefCell<Option<Subscription>>> = Rc::default();
+    let slot = observer.clone();
+    let mut then = Some(then);
+    let held = walk.clone();
+    let subscription = cx.observe(&walk, move |_, cx| {
+        let Some(result) = read(&held, cx) else {
+            return;
+        };
+        if let Some(then) = then.take() {
+            then(result, cx);
+        }
+        let slot = slot.clone();
+        cx.defer(move |_| drop(slot.borrow_mut().take()));
+    });
+    *observer.borrow_mut() = Some(subscription);
 }
 
 fn open_canvas(
@@ -694,6 +756,15 @@ impl Item for GraphCanvas {
 
     fn shows(&self, cx: &App) -> Option<studio_workspace::workspace_snapshot::TabShows> {
         self.described(cx)
+    }
+
+    fn run_named(
+        &mut self,
+        action: &dyn gpui::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        tab_actions().run(self, action, window, cx)
     }
 
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
@@ -3850,10 +3921,7 @@ impl Render for GraphCanvas {
             .relative()
             .overflow_hidden()
             .bg(background)
-            .on_action(cx.listener(Self::fit_to_window))
-            .on_action(cx.listener(Self::reset_layout))
-            .on_action(cx.listener(Self::zoom_in))
-            .on_action(cx.listener(Self::zoom_out))
+            .map(|root| tab_actions().listen(root, cx.entity().downgrade()))
             .on_action(cx.listener(Self::expand_node))
             .on_action(cx.listener(Self::collapse_node))
             .on_action(cx.listener(Self::walk_back))
@@ -3863,18 +3931,7 @@ impl Render for GraphCanvas {
             .on_action(cx.listener(Self::follow_relationship))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::clear_selection))
-            .on_action(cx.listener(Self::select_node))
-            .on_action(cx.listener(Self::expand_neighbourhood))
-            .on_action(cx.listener(Self::collapse_nodes))
-            .on_action(cx.listener(Self::show_more_of))
-            .on_action(cx.listener(Self::hide_nodes))
-            .on_action(cx.listener(Self::show_hidden))
-            .on_action(cx.listener(Self::pin_nodes))
-            .on_action(cx.listener(Self::unpin_nodes))
             .on_action(cx.listener(Self::reroot_here))
-            .on_action(cx.listener(Self::focus_node))
-            .on_action(cx.listener(Self::follow_from))
-            .on_action(cx.listener(Self::zoom_to_level))
             // As in the tree: Refresh reads the walk again, and the workspace the session.
             .on_action(cx.listener(|this, _: &Refresh, _, cx| {
                 if this.draws_exploration() {
@@ -5088,12 +5145,12 @@ mod tests {
             (
                 "studio_canvas::FocusNode",
                 json!({"type_name": "Person", "id": "p99"}),
-                "Person p99 is not drawn on this canvas.",
+                "Person p99 is in the graph but not drawn on this canvas: expand a node it neighbours, or walk from it with studio_graph::ShowNodeOnCanvas.",
             ),
             (
                 "studio_canvas::CollapseNodes",
                 json!({"nodes": [person(98), person(99)]}),
-                "Person p98, Person p99 are not drawn on this canvas.",
+                "Person p98, Person p99 are in the graph but not drawn on this canvas: expand nodes they neighbour, or walk from one with studio_graph::ShowNodeOnCanvas.",
             ),
             (
                 "studio_canvas::FollowFrom",

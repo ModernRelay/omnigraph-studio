@@ -18,8 +18,44 @@ use studio_workspace::workspace_snapshot::{
 
 use super::*;
 
+/// The reads of nodes named and not drawn, as they land, and the call they hold.
+type Answers = (
+    Vec<(NodeId, Result<(), String>)>,
+    Option<studio_actions::registry::Hold>,
+);
+
 /// The most nodes a refusal names before it counts the rest.
 const NAMED_AT_MOST: usize = 3;
+
+/// Why nodes named are not drawn, as their reads said: those the graph does not have, by the
+/// read's words, and those it has that the canvas does not draw, with what would draw them.
+fn undrawn_reason(read: &[(NodeId, Result<(), String>)], more: usize) -> String {
+    let mut words: Vec<String> = read
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().err().cloned())
+        .collect();
+    let there: Vec<String> = read
+        .iter()
+        .filter(|(_, result)| result.is_ok())
+        .map(|(node, _)| format!("{} {}", node.type_name, node.id))
+        .collect();
+    match there.as_slice() {
+        [] => {}
+        [one] => words.push(format!(
+            "{one} is in the graph but not drawn on this canvas: expand a node it neighbours, or walk from it with studio_graph::ShowNodeOnCanvas."
+        )),
+        many => words.push(format!(
+            "{} are in the graph but not drawn on this canvas: expand nodes they neighbour, or walk from one with studio_graph::ShowNodeOnCanvas.",
+            many.join(", ")
+        )),
+    }
+    if more > 0 {
+        words.push(format!(
+            "{more} more named are not drawn on this canvas either."
+        ));
+    }
+    words.join(" ")
+}
 
 pub(crate) fn node_id(node: &NodeRef) -> NodeId {
     NodeId {
@@ -61,44 +97,62 @@ impl GraphCanvas {
         }
     }
 
-    /// The nodes named that the canvas does not draw, in words; none when it draws them all.
-    fn undrawn(&self, nodes: &[NodeId]) -> Option<String> {
-        let missing: Vec<String> = nodes
-            .iter()
-            .filter(|node| self.index_of(&SceneId::Node(node_ref(node))).is_none())
-            .map(|node| format!("{} {}", node.type_name, node.id))
-            .collect();
-        let named = missing
-            .iter()
-            .take(NAMED_AT_MOST)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        match missing.len() {
-            0 => None,
-            1 => Some(format!("{named} is not drawn on this canvas.")),
-            n if n <= NAMED_AT_MOST => Some(format!("{named} are not drawn on this canvas.")),
-            n => Some(format!(
-                "{named} and {} more are not drawn on this canvas.",
-                n - NAMED_AT_MOST
-            )),
-        }
-    }
-
-    /// Refuses an action that names nodes the canvas does not draw; whether it did.
+    /// Refuses an action that names nodes the canvas does not draw; whether it did. Each such
+    /// node is read first (up to [`NAMED_AT_MOST`]), so the refusal tells a node the graph does
+    /// not have from one it has and the canvas does not draw, and a program's call waits for it
+    /// (spec 055).
     fn refused_undrawn(
         &self,
         nodes: &[NodeId],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        match self.undrawn(nodes) {
-            Some(reason) => {
-                self.refuse(reason, window, cx);
-                true
-            }
-            None => false,
+        let mut undrawn: Vec<NodeId> = nodes
+            .iter()
+            .filter(|node| self.index_of(&SceneId::Node(node_ref(node))).is_none())
+            .cloned()
+            .collect();
+        undrawn.dedup();
+        if undrawn.is_empty() {
+            return false;
         }
+        let read: Vec<NodeId> = undrawn.iter().take(NAMED_AT_MOST).cloned().collect();
+        let more = undrawn.len() - read.len();
+        let hold =
+            studio_actions::registry::hold("reading whether the nodes named are in the graph", cx);
+        let workspace =
+            studio_workspace::workspace_for(window).map(|workspace| workspace.downgrade());
+        let total = read.len();
+        let answers: Rc<RefCell<Answers>> = Rc::new(RefCell::new((Vec::new(), Some(hold))));
+        for node in read {
+            let (answers, workspace) = (answers.clone(), workspace.clone());
+            let named = node.clone();
+            crate::when_read(
+                &self.session,
+                node_ref(&node),
+                self.held_at(),
+                cx,
+                move |result, cx| {
+                    let (reason, hold) = {
+                        let mut answers = answers.borrow_mut();
+                        answers.0.push((named, result));
+                        if answers.0.len() < total {
+                            return;
+                        }
+                        answers.0.sort_by(|a, b| a.0.cmp(&b.0));
+                        (undrawn_reason(&answers.0, more), answers.1.take())
+                    };
+                    match &workspace {
+                        Some(workspace) => {
+                            studio_workspace::toast_from(workspace, ToastKind::Error, reason, cx)
+                        }
+                        None => studio_actions::registry::decline(reason, cx),
+                    }
+                    drop(hold);
+                },
+            );
+        }
+        true
     }
 
     /// The nodes among [`Self::target_ids`].
@@ -492,10 +546,13 @@ impl GraphCanvas {
         second_level.sort();
         second_level.dedup();
         let reading = self.draws_exploration() && exploration.reading();
-        let pending = (reading || !second_level.is_empty()).then_some(CanvasPending {
-            reading,
-            second_level,
-        });
+        let laying_out = self.layout_owed || self.layout_task.is_some();
+        let pending =
+            (reading || laying_out || !second_level.is_empty()).then_some(CanvasPending {
+                reading,
+                laying_out,
+                second_level,
+            });
         // A pin's key names a node as `node:<type>/<id>`; a relationship's pill is not a node.
         let pinned = self
             .pinned

@@ -1123,7 +1123,7 @@ mod tests {
     fn a_root_that_could_not_be_read_draws_no_chip() {
         let schema = SchemaModel::parse(SCHEMA).unwrap();
         let mut state = ExploreState::rooted(person("nobody"));
-        state.root_status = Loadable::Failed("No Person with key nobody at this commit.".into());
+        state.root_status = Loadable::Failed("There is no Person nobody in this graph.".into());
         let scene = explore_scene(&state.entries(&schema), &state, &HashMap::new(), node_cap());
         assert!(scene.nodes.is_empty(), "{:?}", scene.nodes);
     }

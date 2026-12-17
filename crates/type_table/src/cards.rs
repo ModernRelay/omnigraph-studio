@@ -4068,7 +4068,24 @@ fn fields_menu(
     )
 }
 
+/// The actions a Cards tab handles itself, which agents reach (spec 055): its render
+/// listens for them, and a call named to the tab runs them wherever the tab is.
+fn tab_actions() -> &'static studio_workspace::TabActions<TypeCards> {
+    static ACTIONS: std::sync::OnceLock<studio_workspace::TabActions<TypeCards>> =
+        std::sync::OnceLock::new();
+    ACTIONS.get_or_init(|| studio_workspace::TabActions::default().with(TypeCards::show_view))
+}
+
 impl Item for TypeCards {
+    fn run_named(
+        &mut self,
+        action: &dyn gpui::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        tab_actions().run(self, action, window, cx)
+    }
+
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
         Some(studio_actions::Thing::Type(self.type_name.clone()))
     }
@@ -4376,7 +4393,7 @@ impl Render for TypeCards {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(studio_ui::ds::surface::document(cx))
-            .on_action(cx.listener(Self::show_view))
+            .map(|root| tab_actions().listen(root, cx.entity().downgrade()))
             .on_action(cx.listener(|this, _: &MoveLeft, _, cx| this.move_cursor(Step::Left, cx)))
             .on_action(cx.listener(|this, _: &MoveRight, _, cx| this.move_cursor(Step::Right, cx)))
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_cursor(Step::Up, cx)))

@@ -82,22 +82,26 @@ relationships an expansion's `second_level` opens from once they are read. Empty
 It holds no row values and no text: read those with the `omnigraph` CLI.
 
 `do` answers with the `window` it acted in, the new `revision`, and what `changed`: tabs opened,
-closed and changed (what they show), the tab in front, views created and changed, and what it
+closed and changed, what each of those `shows` now (by tab id, the value `view` gives, so there is
+no need to read `view` back), the tab in front, views created and changed, and what it
 `left_out` of what it was given, by the view's field names: a view shown in a shape that cannot
 show all of it (cards show no `group_by`, `hidden` or `order`) is shown without them, and says
 so. An action acts only in that window, and never closes a tab the call did not name. One that
 declines there (a taken view name, text that no longer fits, a property the type lacks, a node
 that does not exist, a graph another window has open) changes nothing, answers `declined` with
-why, and tells the person the same. A call that
-changes nothing `view` describes answers `declined` too, whatever the action: what it asked for
+why and with what would work (the properties a type can be ordered or filtered by; whether a
+node is not in the graph at all, or is and is not drawn), and tells the person the same. A call
+that changes nothing `view` describes answers `declined` too, whatever the action: what it asked for
 was so already, or it does nothing where it ran. `declined` always means nothing will change. What lands after the answer is listed in
-`pending`, in words: a question put to the person first, or a canvas still reading or opening
-an expansion's second level; read `view` again, or wait for `events`, to see it land.
+`pending`, in words: a question put to the person first, or a canvas still reading, laying out,
+or opening an expansion's second level; wait for `events` to see it land. An answer with no
+`pending` is final.
 
-A tab's own actions (`studio_graph::ShowView`, `studio_canvas::…`, the view strip's
-`studio_graph::OpenAs…`) run in the tab `--tab` names, as its keyboard would, wherever the
-person's keyboard is; without `--tab`, where the window's keyboard is. The tab must be in front
-of its pane: `studio::ActivateTab` brings one there by its id.
+A tab's own actions (`studio_graph::ShowView`, `studio_canvas::…`) run on the tab `--tab` names
+wherever it is, in front of its pane or behind another, without bringing it forward or moving
+the person's keyboard. The view strip's `studio_graph::OpenAs…` acts on the tab in front of its
+pane: named to a tab behind, it is declined, and `studio::ActivateTab` brings the tab there.
+Without `--tab`, an action runs where the window's keyboard is.
 
 To show a type's rows under filters, in an order, grouped or with some columns, as a table or
 as cards, use `studio_graph::OpenView` with the view; to change what an open tab shows, use

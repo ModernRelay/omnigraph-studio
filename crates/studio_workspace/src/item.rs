@@ -198,6 +198,18 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
         None
     }
 
+    /// Runs `action` on the tab when the tab handles it itself ([`crate::TabActions`]), whether or
+    /// not the tab is drawn: what a call named to the tab runs (spec 055). Whether it did; an
+    /// action the tab does not handle (one the workspace runs on the tab in front) is not run.
+    fn run_named(
+        &mut self,
+        _action: &dyn gpui::Action,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        false
+    }
+
     /// The item has unsaved work; closing asks first, and the next preview does not take its
     /// place (spec 020). Asked when a preview would replace the tab, and when the tab says its
     /// state changed ([`ItemEvent::UpdateTab`]), which keeps it.
@@ -256,6 +268,7 @@ pub trait ItemHandle: 'static {
     fn link(&self, cx: &App) -> Option<studio_actions::Link>;
     fn place_state(&self, cx: &App) -> Option<serde_json::Value>;
     fn restore_place(&self, state: &serde_json::Value, window: &mut Window, cx: &mut App);
+    fn run_named(&self, action: &dyn gpui::Action, window: &mut Window, cx: &mut App) -> bool;
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind>;
     fn inspected(&self, cx: &mut App) -> Option<Inspected>;
     fn shows(&self, cx: &App) -> Option<crate::workspace_snapshot::TabShows>;
@@ -326,6 +339,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn restore_place(&self, state: &serde_json::Value, window: &mut Window, cx: &mut App) {
         self.update(cx, |item, cx| item.restore_place(state, window, cx));
+    }
+
+    fn run_named(&self, action: &dyn gpui::Action, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |item, cx| item.run_named(action, window, cx))
     }
 
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind> {

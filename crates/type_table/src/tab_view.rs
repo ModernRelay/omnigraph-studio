@@ -33,8 +33,20 @@ pub(crate) struct Fit<'a> {
     pub filter_keys: Vec<String>,
     pub columns: &'a [ColumnSpec],
     pub schema_read: bool,
-    /// The tab can group its rows by a key; none for cards, which group nothing.
-    pub groups: Option<&'a dyn Fn(&str) -> bool>,
+    /// The keys the tab can group its rows by; none for cards, which group nothing.
+    pub groups: Option<&'a [String]>,
+}
+
+/// `keys` as a decline lists what would work: each in backticks, or that there is none.
+fn listed(keys: &[&str]) -> String {
+    match keys {
+        [] => "nothing".to_owned(),
+        keys => keys
+            .iter()
+            .map(|key| format!("`{key}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
 }
 
 /// Why a tab that shows `fit.shown` cannot show `view` whole, if it cannot. Its type and saved
@@ -75,7 +87,25 @@ pub(crate) fn misfit(view: &SavedView, fit: &Fit<'_>) -> Option<String> {
         .iter()
         .find(|filter| !fit.filter_keys.contains(&filter.property))
     {
-        return Some(format!("{ty} has no {} to filter by.", filter.property));
+        // The type's own properties and relationships; a neighbour's property is named after
+        // its relationship, so one example stands for them.
+        let own: Vec<&str> = fit
+            .filter_keys
+            .iter()
+            .map(String::as_str)
+            .filter(|key| !key.contains('.') && !key.starts_with('@'))
+            .collect();
+        let neighbour = fit
+            .filter_keys
+            .iter()
+            .find(|key| key.contains('.') && !key.starts_with('@'))
+            .map(|key| format!(", or a neighbour's property, as `{key}`"))
+            .unwrap_or_default();
+        return Some(format!(
+            "{ty} has no {} to filter by. It can be filtered by {}{neighbour}.",
+            filter.property,
+            listed(&own)
+        ));
     }
     if let Some(filter) = view
         .filters
@@ -90,9 +120,12 @@ pub(crate) fn misfit(view: &SavedView, fit: &Fit<'_>) -> Option<String> {
             descending: sort.descending,
         };
         if !crate::model::can_sort_by(fit.columns, &sort) {
+            let choices = crate::model::sort_choices(fit.columns);
+            let keys: Vec<&str> = choices.iter().map(|(key, _)| key.as_str()).collect();
             return Some(format!(
-                "{ty}'s rows cannot be ordered by {}.",
-                sort.property
+                "{ty}'s rows cannot be ordered by {}. They can be ordered by {}.",
+                sort.property,
+                listed(&keys)
             ));
         }
     }
@@ -100,16 +133,35 @@ pub(crate) fn misfit(view: &SavedView, fit: &Fit<'_>) -> Option<String> {
         None if view.group_by.is_some() || !view.hidden.is_empty() || !view.order.is_empty() => {
             Some("Cards show no grouping or columns: show these rows as a table for those.".into())
         }
-        Some(groups) if view.group_by.as_deref().is_some_and(|key| !groups(key)) => Some(format!(
-            "{ty}'s rows cannot be grouped by {}.",
-            view.group_by.as_deref().unwrap_or_default()
-        )),
+        Some(groups)
+            if view
+                .group_by
+                .as_deref()
+                .is_some_and(|key| !groups.iter().any(|group| group == key)) =>
+        {
+            let keys: Vec<&str> = groups.iter().map(String::as_str).collect();
+            Some(format!(
+                "{ty}'s rows cannot be grouped by {}. They can be grouped by {}.",
+                view.group_by.as_deref().unwrap_or_default(),
+                listed(&keys)
+            ))
+        }
         _ => view
             .hidden
             .iter()
             .chain(&view.order)
             .find(|key| !fit.columns.iter().any(|column| column.key == **key))
-            .map(|key| format!("{ty} has no column {key}.")),
+            .map(|key| {
+                let keys: Vec<&str> = fit
+                    .columns
+                    .iter()
+                    .map(|column| column.key.as_str())
+                    .collect();
+                format!(
+                    "{ty} has no column {key}. Its columns are {}.",
+                    listed(&keys)
+                )
+            }),
     }
 }
 

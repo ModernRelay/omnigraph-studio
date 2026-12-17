@@ -1058,7 +1058,24 @@ impl FilterHost for TypeTable {
     }
 }
 
+/// The actions a table handles itself, which agents reach (spec 055): its render
+/// listens for them, and a call named to the tab runs them wherever the tab is.
+fn tab_actions() -> &'static studio_workspace::TabActions<TypeTable> {
+    static ACTIONS: std::sync::OnceLock<studio_workspace::TabActions<TypeTable>> =
+        std::sync::OnceLock::new();
+    ACTIONS.get_or_init(|| studio_workspace::TabActions::default().with(TypeTable::show_view))
+}
+
 impl Item for TypeTable {
+    fn run_named(
+        &mut self,
+        action: &dyn gpui::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        tab_actions().run(self, action, window, cx)
+    }
+
     /// The view the table shows now, saved or not (spec 055, Tab state).
     fn shows(&self, cx: &App) -> Option<studio_workspace::workspace_snapshot::TabShows> {
         Some(studio_workspace::workspace_snapshot::TabShows::Set(
@@ -2036,7 +2053,11 @@ impl TypeTable {
             return None;
         }
         let choices = self.filter_choices();
-        let groups = |key: &str| self.can_group_by(key);
+        let groups: Vec<String> = self
+            .group_choices()
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
         let fit = crate::tab_view::Fit {
             shown: &shown,
             filter_keys: choices.iter().map(|(key, _, _)| key.clone()).collect(),
@@ -10870,7 +10891,7 @@ impl Render for TypeTable {
                     );
                 }))
             })
-            .on_action(cx.listener(Self::show_view))
+            .map(|root| tab_actions().listen(root, cx.entity().downgrade()))
             // Only in a view's tab changed since it was saved, so the palette offers them there.
             .when(self.view_changed(cx), |table| {
                 table

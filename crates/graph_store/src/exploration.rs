@@ -1424,7 +1424,7 @@ impl ExploreState {
             }
             None => {
                 self.root_status = Loadable::Failed(format!(
-                    "No {} with key {} at this commit.",
+                    "There is no {} {} in this graph.",
                     root.type_name, root.id
                 ));
             }

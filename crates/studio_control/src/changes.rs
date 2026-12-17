@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
-use studio_workspace::workspace_snapshot::{TabSnapshot, WindowSnapshot, WorkspaceSnapshot};
+use studio_workspace::workspace_snapshot::{
+    TabShows, TabSnapshot, WindowSnapshot, WorkspaceSnapshot,
+};
 
 /// The most ids each list of [`Changed`] holds; past it, `truncated` says so.
 pub const MAX_LISTED: usize = 256;
@@ -42,6 +44,11 @@ pub struct Changed {
     /// and says so here (spec 055).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
+    /// What each tab opened or changed now shows, by its id: its `shows` as `view` gives it,
+    /// taken from the same snapshot, so the answer and `view` cannot differ (spec 055). Work it
+    /// has yet to do is in its `pending`, and the answer's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub shows: BTreeMap<String, TabShows>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -116,8 +123,20 @@ pub fn changed(before: Moment<'_>, after: Moment<'_>, acted: &str) -> Changed {
         views_created: Vec::new(),
         views_changed: Vec::new(),
         left_out: Vec::new(),
+        shows: BTreeMap::new(),
         truncated: false,
     };
+    changed.shows = after
+        .snapshot
+        .windows
+        .iter()
+        .flat_map(|window| &window.panes)
+        .flat_map(|pane| &pane.tabs)
+        .filter(|tab| {
+            changed.tabs_opened.contains(&tab.id) || changed.tabs_changed.contains(&tab.id)
+        })
+        .filter_map(|tab| Some((tab.id.clone(), tab.shows.clone()?)))
+        .collect();
     let front_after = front(after.snapshot, acted);
     if front(before.snapshot, acted) != front_after {
         changed.focus = front_after;

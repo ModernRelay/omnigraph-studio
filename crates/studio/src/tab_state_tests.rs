@@ -708,7 +708,10 @@ fn a_canvas_of_a_node_that_does_not_exist_is_declined(cx: &mut TestAppContext) {
         None,
         cx,
     ));
-    assert!(message.contains("No Project with key nope"), "{message}");
+    assert!(
+        message.contains("There is no Project nope in this graph"),
+        "{message}"
+    );
     assert!(tabs(&window, cx).0.is_empty(), "nothing opened");
     let apollo = run(
         "studio_graph::ShowNodeOnCanvas",
@@ -750,4 +753,212 @@ fn an_unsaved_view_is_titled_by_its_rows_and_has_no_name(cx: &mut TestAppContext
         })
         .unwrap();
     assert_eq!(titles, ["Project, active"]);
+}
+
+/// Trace item F6: `do` answers with what each tab it opened or changed now shows, the same
+/// `shows` value `view` gives, and what lands after the answer is `pending`. Before, the answer
+/// named the tabs only, and agents read `view` back, often after a `sleep`.
+#[gpui::test]
+fn an_answer_says_what_each_tab_it_changed_shows(cx: &mut TestAppContext) {
+    let (_, window) = studio(cx);
+    let answer = run(
+        "studio_graph::OpenView",
+        json!({"view": {"type": "Project", "filters": active()}}),
+        &window,
+        None,
+        cx,
+    )
+    .expect("opened");
+    let table = answer["changed"]["tabs_opened"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (now, _) = tabs(&window, cx);
+    assert_eq!(
+        answer["changed"]["shows"][&table],
+        tab(&now, &table)["shows"]
+    );
+
+    let shown = run(
+        "studio_graph::ShowView",
+        json!({"view": {"filters": active(), "sort": {"property": "name", "descending": true}}}),
+        &window,
+        Some(&table),
+        cx,
+    )
+    .expect("shown");
+    let (now, _) = tabs(&window, cx);
+    assert_eq!(
+        shown["changed"]["shows"][&table],
+        tab(&now, &table)["shows"]
+    );
+    assert_eq!(
+        shown["changed"]["shows"][&table]["set"]["view"]["sort"]["property"],
+        "name"
+    );
+
+    // A canvas's reads and layout land after the answer: what the answer shows is so then, and
+    // anything still to land is pending.
+    let opened = run(
+        "studio_graph::ShowNodeOnCanvas",
+        json!({"type_name": "Project", "id": "p1"}),
+        &window,
+        None,
+        cx,
+    )
+    .expect("opened");
+    let canvas = opened["changed"]["tabs_opened"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expanded = run(
+        "studio_canvas::ExpandNeighbourhood",
+        json!({"nodes": [{"type_name": "Project", "id": "p1"}]}),
+        &window,
+        Some(&canvas),
+        cx,
+    )
+    .expect("expanded");
+    let answered = expanded["changed"]["shows"][&canvas].clone();
+    assert!(answered["canvas"].is_object(), "{expanded}");
+    let (later, _) = tabs(&window, cx);
+    let landed = tab(&later, &canvas)["shows"].clone();
+    if answered != landed {
+        assert!(
+            expanded["pending"].to_string().contains(&canvas),
+            "what changed after the answer was pending in it: {expanded} then {landed}"
+        );
+    }
+}
+
+/// Trace item F5: a decline names what would work, from the schema and the canvas. Before, ten
+/// guessed sort properties drew ten declines that named none, and a node the graph lacks was
+/// "not drawn on this canvas", like one it has.
+#[gpui::test]
+fn a_decline_names_what_would_work(cx: &mut TestAppContext) {
+    let (_, window) = studio(cx);
+    let table = opened(&run(
+        "studio_graph::OpenType",
+        json!({"type_name": "Project"}),
+        &window,
+        None,
+        cx,
+    ));
+    let sort = declined(run(
+        "studio_graph::ShowView",
+        json!({"view": {"sort": {"property": "created_at", "descending": true}}}),
+        &window,
+        Some(&table[0]),
+        cx,
+    ));
+    for property in ["`name`", "`status`"] {
+        assert!(sort.contains(property), "{sort}");
+    }
+    assert!(sort.contains("can be ordered by"), "{sort}");
+    let filter = declined(run(
+        "studio_graph::ShowView",
+        json!({"view": {"filters": [{"property": "owner", "op": "is_empty", "value": null}]}}),
+        &window,
+        Some(&table[0]),
+        cx,
+    ));
+    assert!(filter.contains("can be filtered by"), "{filter}");
+    assert!(
+        filter.contains("`status`") && filter.contains("`out:DependsOn`"),
+        "{filter}"
+    );
+
+    let canvas = opened(&run(
+        "studio_graph::ShowNodeOnCanvas",
+        json!({"type_name": "Project", "id": "p1"}),
+        &window,
+        None,
+        cx,
+    ));
+    let missing = declined(run(
+        "studio_canvas::SelectNode",
+        json!({"type_name": "Project", "id": "nope"}),
+        &window,
+        Some(&canvas[0]),
+        cx,
+    ));
+    assert!(
+        missing.contains("no Project nope in this graph"),
+        "{missing}"
+    );
+    let undrawn = declined(run(
+        "studio_canvas::SelectNode",
+        json!({"type_name": "Project", "id": "p2"}),
+        &window,
+        Some(&canvas[0]),
+        cx,
+    ));
+    assert!(
+        undrawn.contains("Project p2 is in the graph but not drawn"),
+        "{undrawn}"
+    );
+}
+
+/// Trace item F12: a call named to a tab acts on that tab wherever it is, without bringing it
+/// forward; an action that works only on the tab in front is declined with why. Before, every
+/// call named to a tab behind another was refused until `ActivateTab`.
+#[gpui::test]
+fn a_call_named_to_a_tab_acts_on_it_where_it_is(cx: &mut TestAppContext) {
+    let (_, window) = studio(cx);
+    let table = opened(&run(
+        "studio_graph::OpenType",
+        json!({"type_name": "Project"}),
+        &window,
+        None,
+        cx,
+    ));
+    let canvas = opened(&run(
+        "studio_graph::ShowNodeOnCanvas",
+        json!({"type_name": "Project", "id": "p1"}),
+        &window,
+        None,
+        cx,
+    ));
+    assert_eq!(tabs(&window, cx).1.as_deref(), Some(canvas[0].as_str()));
+    let shown = run(
+        "studio_graph::ShowView",
+        json!({"view": {"filters": active()}}),
+        &window,
+        Some(&table[0]),
+        cx,
+    )
+    .expect("the table behind the canvas changes");
+    assert_eq!(shown["changed"]["tabs_changed"], json!(table));
+    assert_eq!(shown["changed"].get("focus"), None, "nothing came forward");
+    assert_eq!(tabs(&window, cx).1.as_deref(), Some(canvas[0].as_str()));
+
+    // The canvas, behind the table now, expands where it is.
+    run(
+        "studio::ActivateTab",
+        json!({"tab": table[0]}),
+        &window,
+        None,
+        cx,
+    )
+    .unwrap();
+    let expanded = run(
+        "studio_canvas::ExpandNeighbourhood",
+        json!({"nodes": [{"type_name": "Project", "id": "p1"}]}),
+        &window,
+        Some(&canvas[0]),
+        cx,
+    )
+    .expect("the canvas behind the table expands");
+    assert_eq!(expanded["changed"]["tabs_changed"], json!(canvas));
+    assert_eq!(tabs(&window, cx).1.as_deref(), Some(table[0].as_str()));
+
+    // The view strip acts on the tab in front, so a tab behind declines it, with why.
+    let strip = declined(run(
+        "studio_graph::OpenAsCards",
+        json!({}),
+        &window,
+        Some(&canvas[0]),
+        cx,
+    ));
+    assert!(strip.contains("acts on the tab in front"), "{strip}");
 }

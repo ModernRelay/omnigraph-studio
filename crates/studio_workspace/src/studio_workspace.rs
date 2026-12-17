@@ -17,6 +17,7 @@ mod pane;
 mod panels;
 mod persistence;
 mod process_stats;
+mod tab_actions;
 pub mod workspace_snapshot;
 
 use std::cell::RefCell;
@@ -70,6 +71,7 @@ pub use persistence::{
     SavedGraph, SavedItem, SavedPane, SavedSession, SavedWindow, SavedWorkspace,
     keep_saved_windows, load_windows, saved_window_bounds,
 };
+pub use tab_actions::TabActions;
 
 /// A modal: dismissing it emits [`DismissEvent`]. Following Zed's modal layer, the workspace
 /// asks [`ModalView::on_before_dismiss`] before every close.
@@ -1930,6 +1932,27 @@ impl Workspace {
             self._item_subscriptions.retain(|(item, _)| *item != id);
         }
         self.activate_in(pane_id, index, true, window, cx);
+    }
+
+    /// The tab the workspace snapshot names `tab` (`tab:<n>`), wherever this window holds it: in
+    /// the shown graph's panes or a graph's open behind; and whether it is drawn now, in front of
+    /// its pane in the shown graph (spec 055, a call named to a tab).
+    pub fn named_tab(&self, tab: &str) -> Option<(Box<dyn ItemHandle>, bool)> {
+        let shown = self.panes.iter().find_map(|pane| {
+            let index = pane
+                .items
+                .iter()
+                .position(|item| crate::workspace_snapshot::tab_id(item.item_id()) == tab)?;
+            Some((pane.items[index].boxed_clone(), pane.active == index))
+        });
+        shown.or_else(|| {
+            self.parked
+                .iter()
+                .flat_map(|parked| parked.panes.iter())
+                .flat_map(|pane| pane.items.iter())
+                .find(|item| crate::workspace_snapshot::tab_id(item.item_id()) == tab)
+                .map(|item| (item.boxed_clone(), false))
+        })
     }
 
     /// Every tab this window holds, of the shown graph and of each graph open behind it: what

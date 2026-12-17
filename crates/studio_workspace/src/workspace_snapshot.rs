@@ -195,6 +195,9 @@ pub struct CanvasPending {
     /// Reads are out (the root, or the neighbours of relationships open): `drawn` grows, and the
     /// limits change, as they land.
     pub reading: bool,
+    /// What the walk changed is still to be laid out, when the canvas is next drawn (a canvas
+    /// behind another tab waits to be shown): `drawn`, the limits and the camera change then.
+    pub laying_out: bool,
     /// An expansion's second level (`depth` 2): once these relationships' neighbours are read,
     /// each neighbour's relationships open in turn. Ordered by node and relationship.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -210,7 +213,13 @@ impl TabShows {
             TabShows::Canvas(canvas) => {
                 let pending = canvas.pending.as_ref()?;
                 Some(match (pending.reading, pending.second_level.len()) {
-                    (_, 0) => "the canvas is reading; it draws more as the reads land".to_owned(),
+                    (false, 0) => {
+                        "the canvas lays out what changed when it is next drawn; `drawn` follows"
+                            .to_owned()
+                    }
+                    (true, 0) => {
+                        "the canvas is reading; it draws more as the reads land".to_owned()
+                    }
                     (_, n) => format!(
                         "the canvas opens an expansion's second level from {n} relationship{} once their neighbours are read",
                         if n == 1 { "" } else { "s" }
