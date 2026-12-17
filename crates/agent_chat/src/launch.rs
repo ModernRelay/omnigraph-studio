@@ -547,7 +547,7 @@ pub(crate) fn reach(provider: ProviderId, access: Access, demo: bool, control: b
             details: None,
         };
     }
-    let policy = provider.info().policy(access);
+    let info = provider.info();
     let studio = if control {
         "Studio gives it no graph, no Studio token and no Studio setting. As other programs \
          may control Studio, it can show you things in this window with omnigraph-studio, \
@@ -559,11 +559,11 @@ pub(crate) fn reach(provider: ProviderId, access: Access, demo: bool, control: b
     Reach {
         lead: format!(
             "Runs on this computer in the folder below. {}",
-            policy.summary
+            info.policy(access).summary
         ),
         details: Some(format!(
             "{} It starts when you send a message, with its own sign-in. {studio}",
-            policy.details
+            info.details(access, control)
         )),
     }
 }

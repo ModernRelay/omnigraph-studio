@@ -41,6 +41,10 @@ impl Provider for ClaudeCode {
 fn args(config: &SessionConfig) -> Vec<String> {
     let info = ProviderId::ClaudeCode.info();
     let mut args = launch(config.access);
+    // What runs without asking, only while the person lets programs control Studio (spec 056).
+    if config.context.control.is_some() {
+        args.extend(info.policy(config.access).unasked.args());
+    }
     args.extend(
         info.models
             .args(config.model.as_deref(), config.effort.as_deref()),
@@ -1269,6 +1273,110 @@ mod tests {
         let at = resumed.iter().position(|arg| arg == "--resume").unwrap();
         assert_eq!(resumed[at + 1], "s_kept", "its own session, continued");
         assert!(!full.contains(&"manual".to_owned()));
+    }
+
+    /// Spec 056, "Fewer cards under Ask first": while the person lets programs control Studio,
+    /// Ask first starts Claude Code allowing `omnigraph-studio` and the `omnigraph` CLI's read
+    /// commands, with an ask rule for each option that makes one write; with control off, or with
+    /// Full access, none of it.
+    #[test]
+    fn ask_first_allows_studio_and_cli_reads_only_while_control_is_on() {
+        let config = |access, control: bool| SessionConfig {
+            model: None,
+            effort: None,
+            cwd: std::env::temp_dir(),
+            make_cwd: false,
+            access,
+            resume: None,
+            context: crate::PromptContext {
+                control: control.then(|| crate::StudioControl {
+                    window: Some("window:3".to_owned()),
+                    data_dir: std::path::PathBuf::from("/data"),
+                    command: Some(std::path::PathBuf::from("/studio/bin")),
+                }),
+            },
+        };
+        let value = |args: &[String], flag: &str| {
+            let at = args.iter().position(|arg| arg == flag)?;
+            Some(args[at + 1].clone())
+        };
+        let on = args(&config(crate::Access::Ask, true));
+        let allowed = value(&on, "--allowedTools").expect("allowed while control is on");
+        let rules: Vec<&str> = allowed.split(',').collect();
+        for rule in [
+            "Bash(omnigraph-studio *)",
+            "Bash(omnigraph query *)",
+            "Bash(omnigraph schema show *)",
+            "Bash(omnigraph branch list *)",
+        ] {
+            assert!(rules.contains(&rule), "{rule} in {allowed}");
+        }
+        let settings: serde_json::Value =
+            serde_json::from_str(&value(&on, "--settings").expect("its ask rules")).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({"permissions": {"ask": [
+                "Bash(omnigraph * --stats*)",
+                "Bash(omnigraph * --claim*)",
+            ]}})
+        );
+        assert_eq!(value(&on, "--permission-mode").as_deref(), Some("manual"));
+        assert_eq!(value(&on, "--setting-sources").as_deref(), Some(""));
+        for off in [
+            args(&config(crate::Access::Ask, false)),
+            args(&config(crate::Access::Full, true)),
+        ] {
+            assert!(
+                !off.iter()
+                    .any(|arg| arg == "--allowedTools" || arg == "--settings")
+            );
+        }
+    }
+
+    /// No command that writes is on the list: each of the `omnigraph` CLI's writes (0.18.1), and
+    /// a rule for one of them, matches none of the commands allowed.
+    #[test]
+    fn no_write_is_allowed_without_asking() {
+        let allowed: Vec<String> = crate::UNASKED
+            .iter()
+            .flat_map(crate::UnaskedCommands::each)
+            .collect();
+        for write in [
+            "omnigraph mutate",
+            "omnigraph load",
+            "omnigraph export",
+            "omnigraph blob put",
+            "omnigraph blob get",
+            "omnigraph branch create",
+            "omnigraph branch delete",
+            "omnigraph branch merge",
+            "omnigraph commit publish",
+            "omnigraph commit drop",
+            "omnigraph schema apply",
+            "omnigraph schema plan",
+            "omnigraph target add",
+            "omnigraph target remove",
+            "omnigraph skill export",
+            "omnigraph login",
+            "omnigraph cleanup",
+            "omnigraph init",
+            "omnigraph graphs",
+            "omnigraph cluster",
+            "omnigraph changes",
+            "omnigraph credentials",
+        ] {
+            assert!(
+                !allowed
+                    .iter()
+                    .any(|command| write == command || write.starts_with(&format!("{command} "))),
+                "{write} would run without asking"
+            );
+        }
+        let omnigraph = crate::UNASKED
+            .iter()
+            .find(|row| row.program == "omnigraph")
+            .unwrap();
+        assert_eq!(omnigraph.still_asks, ["--stats", "--claim"]);
     }
 
     /// Studio's instructions reach Claude Code as its row says, added to its system prompt

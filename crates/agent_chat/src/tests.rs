@@ -4852,7 +4852,7 @@ fn the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token(cx: &mut Tes
         .unwrap();
     let told = launched.context.instructions();
     assert!(told.contains(TARGET_ADD), "{told}");
-    assert!(told.contains("`omnigraph --target <target> --graph <graph>`"));
+    assert!(told.contains("`omnigraph <command> --target <target> --graph <graph>`"));
     for said in [
         &named,
         &none,

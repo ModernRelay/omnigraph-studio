@@ -68,7 +68,7 @@ pub struct WindowSnapshot {
     pub panes: Vec<PaneSnapshot>,
 }
 
-/// What to pass the `omnigraph` CLI for a graph: `omnigraph --target <target> --graph <graph>`.
+/// What to pass the `omnigraph` CLI for a graph: `omnigraph <command> --target <target> --graph <graph>`.
 /// Derived from the graph list's entry and the operator file each time, never kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CliTarget {
@@ -620,7 +620,7 @@ mod tests {
 
     /// The shown graph's CLI target is named while its graph list entry came from the operator
     /// file and the file still has that target there, with the graph's name: what an agent passes
-    /// `omnigraph --target <target> --graph <graph>`. An entry added by its address names none,
+    /// `omnigraph <command> --target <target> --graph <graph>`. An entry added by its address names none,
     /// and says so (`"cli": null`). It follows the file: a target that goes is no longer named.
     #[gpui::test]
     fn the_shown_graph_names_its_cli_target_when_the_operator_file_gave_it(

@@ -119,6 +119,154 @@ pub struct Policy {
     /// The rest of it, behind a Details disclosure: every exception to the summary (what runs
     /// without asking) and where the agent can act.
     pub details: &'static str,
+    /// How its program is told to run the commands of [`UNASKED`] without asking, while the
+    /// person lets programs control Studio (spec 056, "Fewer cards under Ask first").
+    pub unasked: Unasked,
+}
+
+/// How a provider's program is told, at launch, to run [`UNASKED`]'s commands without asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unasked {
+    /// Claude Code's permission rules: `Bash(<command> *)` for each command, given with
+    /// `--allowedTools`, and an ask rule for each option that writes, in Studio's own
+    /// `--settings` (it has no flag for ask rules, and an ask rule wins over an allow rule).
+    BashRules,
+    /// Nothing is pre-approved: the access asks about nothing anyway (Full access), or its
+    /// program has no way Studio can give it at launch (Codex 0.170.0 loads command rules only
+    /// from the `rules/` folders of the person's configuration).
+    No,
+}
+
+/// Commands an agent may run without asking under Ask first, while the person lets programs
+/// control Studio: what they can do is bounded, so asking adds nothing. One row per program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnaskedCommands {
+    pub program: &'static str,
+    /// Its subcommands that pass, by their words; `None`: every one.
+    pub commands: Option<&'static [&'static str]>,
+    /// Options that make any of them write, so a command carrying one still asks.
+    pub still_asks: &'static [&'static str],
+    /// Why they are safe, as the panel says it.
+    pub why: &'static str,
+}
+
+/// What runs without asking (spec 056, "Fewer cards under Ask first").
+pub const UNASKED: &[UnaskedCommands] = &[
+    // This Studio's control socket runs only actions registered as reachable by agents, and
+    // those change only what a window shows (spec 055): never the graph, a setting or a file.
+    UnaskedCommands {
+        program: "omnigraph-studio",
+        commands: None,
+        still_asks: &[],
+        why: "it only shows and opens things in Studio's windows",
+    },
+    // The `omnigraph` CLI's read commands, from `omnigraph --help` and each one's own help,
+    // checked against omnigraph 0.18.1: `query` refuses a mutation or a branch write ("mutation
+    // query cannot be typechecked with read-query API", "'branch create' is a control write").
+    // Every command takes `--stats <PATH>`, which writes a file, and `--claim`, which claims a
+    // branch: those still ask. Not here, as they write or stream: `mutate`, `load`, `export`,
+    // `blob`, `changes`, `branch create|delete|merge`, `commit publish|drop`, `schema plan|apply`,
+    // `target add|refresh|remove`, `skill export`, `login`, `cleanup` and the rest.
+    UnaskedCommands {
+        program: "omnigraph",
+        commands: Some(&[
+            "query",
+            "schema show",
+            "snapshot",
+            "diff",
+            "commit list",
+            "commit show",
+            "commit changes",
+            "branch list",
+            "branch diff",
+            "branch merge-base",
+            "access",
+            "queries list",
+            "target list",
+            "target inspect",
+            "lint",
+            "catalogue",
+            "skill show",
+            "version",
+        ]),
+        still_asks: &["--stats", "--claim"],
+        why: "they only read",
+    },
+];
+
+impl UnaskedCommands {
+    /// Each command it lets pass, as typed: `omnigraph query`, or the program alone.
+    pub fn each(&self) -> Vec<String> {
+        match self.commands {
+            None => vec![self.program.to_owned()],
+            Some(commands) => commands
+                .iter()
+                .map(|command| format!("{} {command}", self.program))
+                .collect(),
+        }
+    }
+}
+
+impl Unasked {
+    /// The arguments its program is started with, so it runs [`UNASKED`] without asking.
+    pub fn args(self) -> Vec<String> {
+        match self {
+            Unasked::BashRules => {
+                let allow: Vec<String> = UNASKED
+                    .iter()
+                    .flat_map(UnaskedCommands::each)
+                    .map(|command| format!("Bash({command} *)"))
+                    .collect();
+                let ask: Vec<String> = UNASKED
+                    .iter()
+                    .flat_map(|row| {
+                        row.still_asks
+                            .iter()
+                            .map(move |option| format!("Bash({} * {option}*)", row.program))
+                    })
+                    .collect();
+                let settings = serde_json::json!({"permissions": {"ask": ask}});
+                vec![
+                    "--allowedTools".to_owned(),
+                    allow.join(","),
+                    "--settings".to_owned(),
+                    settings.to_string(),
+                ]
+            }
+            Unasked::No => Vec::new(),
+        }
+    }
+
+    /// What the panel adds to the access's words while it applies: exactly what runs without
+    /// asking.
+    pub fn says(self) -> Option<String> {
+        match self {
+            Unasked::No => None,
+            Unasked::BashRules => {
+                let each: Vec<String> = UNASKED
+                    .iter()
+                    .map(|row| {
+                        let commands = match row.commands {
+                            None => format!("{} (all of it)", row.program),
+                            Some(commands) => {
+                                format!("the {} CLI's {}", row.program, commands.join(", "))
+                            }
+                        };
+                        let asks = if row.still_asks.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", except with {}", row.still_asks.join(" or "))
+                        };
+                        format!("{commands}, as {}{asks}", row.why)
+                    })
+                    .collect();
+                Some(format!(
+                    "While other programs may control Studio, it also runs without asking: {}.",
+                    each.join("; ")
+                ))
+            }
+        }
+    }
 }
 
 /// The most words a policy's summary takes: it is a tooltip, one short sentence.
@@ -151,6 +299,17 @@ pub struct ProviderInfo {
 }
 
 impl ProviderInfo {
+    /// What `access` leaves to the person beyond its summary, behind the panel's Details: the
+    /// policy's details, with what runs without asking while the person lets programs control
+    /// Studio (`control`). The summary, which the tooltip and the menu say, is the same either way.
+    pub fn details(&self, access: Access, control: bool) -> String {
+        let policy = self.policy(access);
+        match policy.unasked.says().filter(|_| control) {
+            Some(more) => format!("{} {more}", policy.details),
+            None => policy.details.to_owned(),
+        }
+    }
+
     /// How this provider enforces `access`.
     pub fn policy(&self, access: Access) -> &'static Policy {
         self.policies
@@ -213,12 +372,14 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                           plan and memory files, and fetches a few documentation sites. Your \
                           Claude Code settings files are not loaded, so their rules let nothing \
                           else past you.",
+                unasked: Unasked::BashRules,
             },
             Policy {
                 access: Access::Full,
                 launch: Launch::Args(&["--dangerously-skip-permissions"]),
                 summary: "Runs commands, changes files and uses the web without asking.",
                 details: "It can act anywhere your user account can.",
+                unasked: Unasked::No,
             },
         ],
         detect: Detect {
@@ -255,6 +416,10 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                 },
                 summary: "Asks before changing files or running commands not known to be safe.",
                 details: "Its commands run in a read-only sandbox. It reads files without asking.",
+                // Codex 0.170.0 takes command rules only from `.rules` files in the `rules/`
+                // folder of a configuration layer (the person's own, or a trusted project's);
+                // `thread/start` has no field for them, so it keeps asking (spec 056).
+                unasked: Unasked::No,
             },
             Policy {
                 access: Access::Full,
@@ -264,6 +429,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                 },
                 summary: "Runs commands and changes files without asking.",
                 details: "There is no sandbox: it can act anywhere your user account can.",
+                unasked: Unasked::No,
             },
         ],
         detect: Detect {
@@ -279,6 +445,44 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         instructions: Pass::Field(Stage::Thread, "developerInstructions"),
     },
 ];
+
+/// What Ask first says behind Details states exactly what runs without asking: for Claude Code while control is
+/// on, `omnigraph-studio` and each read command of the CLI, and the options that still ask;
+/// nothing more with control off. Codex has no way to be told, so it says nothing more and is
+/// started as before.
+#[cfg(test)]
+#[test]
+fn ask_first_says_what_runs_without_asking() {
+    let claude = ProviderId::ClaudeCode.info();
+    let on = claude.details(Access::Ask, true);
+    assert!(on.starts_with(claude.policy(Access::Ask).details));
+    assert!(on.contains("omnigraph-studio (all of it)"), "{on}");
+    for row in UNASKED {
+        for command in row.commands.unwrap_or_default() {
+            assert!(on.contains(command), "{command}: {on}");
+        }
+    }
+    assert!(on.contains("except with --stats or --claim"), "{on}");
+    assert_eq!(
+        claude.details(Access::Ask, false),
+        claude.policy(Access::Ask).details
+    );
+    assert_eq!(
+        claude.details(Access::Full, true),
+        claude.policy(Access::Full).details
+    );
+    let codex = ProviderId::Codex.info();
+    assert_eq!(codex.policy(Access::Ask).unasked, Unasked::No);
+    assert_eq!(
+        codex.details(Access::Ask, true),
+        codex.policy(Access::Ask).details
+    );
+    assert!(Unasked::No.args().is_empty());
+    // The tooltip's summary stays one short sentence whatever runs without asking.
+    for access in [Access::Ask, Access::Full] {
+        assert!(!claude.policy(access).summary.contains("omnigraph"));
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -366,7 +570,9 @@ fn the_agent_is_told_where_it_runs_and_what_it_may_do_there() {
         );
         assert!(said.contains("ask the person before adding one with `omnigraph target add`"));
     }
-    assert!(on.contains("`omnigraph --target <target> --graph <graph>`"));
+    assert!(
+        on.contains("`omnigraph <command> --target <target> --graph <graph>`, the command first")
+    );
     assert!(on.contains("When `cli` is null"));
     assert!(!off.contains("`cli`"), "no window is described to it");
     assert!(off.contains("do not try"));
@@ -443,7 +649,9 @@ const CONTEXT_SAID: &str = "A message of the person's may start with a <studio-c
 /// How the agent finds the CLI target of the graph shown, while Studio describes its window.
 const CLI_SAID: &str = "The window's `cli` (in that block, and in `omnigraph-studio view`) names \
     the CLI target and graph of the graph it shows: read and write its data with `omnigraph \
-    --target <target> --graph <graph>`. When `cli` is null, no CLI target names that graph.";
+    <command> --target <target> --graph <graph>`, the command first, as in `omnigraph query \
+    --target <target> --graph <graph> -e '...'`. When `cli` is null, no CLI target names that \
+    graph.";
 
 /// Where graph data comes from, whatever it may do in Studio.
 const GRAPHS: &str = "Graph data and graph writes go through the `omnigraph` CLI, with the \
