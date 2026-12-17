@@ -148,6 +148,9 @@ struct Toast {
     /// A fold of errors about several graphs, or about graphs and the servers
     /// ([`Workspace::fold_oldest_error`]).
     across: bool,
+    /// How many times more the same toast was asked for while it was up: one toast that counts
+    /// them, never a stack of the same words ([`Workspace::push_toast`]).
+    repeats: usize,
 }
 
 impl Toast {
@@ -155,7 +158,8 @@ impl Toast {
     /// ([`Workspace::make_room`]): an error, which stays until dismissed and is folded at
     /// most, and an Undo, which only this toast offers.
     fn kept(&self) -> bool {
-        self.kind == ToastKind::Error || self.action.as_ref().is_some_and(|f| f.undoes)
+        (self.kind == ToastKind::Error && self.remaining.is_none())
+            || self.action.as_ref().is_some_and(|f| f.undoes)
     }
 
     /// The toast that stands for `count` errors about `graph` folded off a full stack. It stays
@@ -187,6 +191,7 @@ impl Toast {
             folded: count,
             graph,
             across: false,
+            repeats: 0,
         }
     }
 
@@ -213,6 +218,7 @@ impl Toast {
             folded: count,
             graph: None,
             across: true,
+            repeats: 0,
         }
     }
 }
@@ -3247,16 +3253,42 @@ impl Workspace {
         graph: Option<GraphAt>,
         cx: &mut Context<Self>,
     ) {
+        // An error while another program's call runs is that call's decline: the program hears
+        // why, and the control socket's record keeps it, so its toast goes by itself. The person's
+        // own errors stay until dismissed (spec 002).
+        let a_programs =
+            kind == ToastKind::Error && studio_actions::registry::runs_for_a_program(cx);
         if kind == ToastKind::Error {
             studio_actions::registry::decline(message.to_string(), cx);
+        }
+        let remaining = match kind {
+            ToastKind::Error if !a_programs => None,
+            ToastKind::Error | ToastKind::Info | ToastKind::Success => Some(TOAST_DURATION),
+        };
+        // The same words about the same graph, with no follow-up, join the toast already up
+        // and count, rather than stacking: an agent that tries a thing twice is told once.
+        if action.is_none()
+            && let Some(same) = self.toasts.iter_mut().find(|toast| {
+                toast.kind == kind
+                    && toast.message == message
+                    && toast.graph == graph
+                    && toast.action.is_none()
+                    && toast.folded == 0
+            })
+        {
+            same.repeats += 1;
+            // It stays as long as the newest would: a person's error that joins one going by
+            // itself stays now.
+            same.remaining = match (same.remaining, remaining) {
+                (None, _) | (_, None) => None,
+                (Some(_), Some(fresh)) => Some(fresh),
+            };
+            cx.notify();
+            return;
         }
         let id = self.next_toast;
         self.next_toast += 1;
         self.make_room();
-        let remaining = match kind {
-            ToastKind::Error => None,
-            ToastKind::Info | ToastKind::Success => Some(TOAST_DURATION),
-        };
         self.toasts.push(Toast {
             id,
             kind,
@@ -3267,6 +3299,7 @@ impl Workspace {
             folded: 0,
             graph,
             across: false,
+            repeats: 0,
         });
         cx.notify();
         if remaining.is_none() {
@@ -3280,11 +3313,13 @@ impl Workspace {
                         let Some(toast) = this.toasts.iter_mut().find(|t| t.id == id) else {
                             return true;
                         };
+                        // One that now stays until dismissed (an error of the person's joined
+                        // it) is no longer counted down.
+                        let Some(remaining) = toast.remaining else {
+                            return true;
+                        };
                         if !toast.hovered {
-                            let left = toast
-                                .remaining
-                                .unwrap_or_default()
-                                .saturating_sub(TOAST_TICK);
+                            let left = remaining.saturating_sub(TOAST_TICK);
                             toast.remaining = Some(left);
                             if left.is_zero() {
                                 this.let_toast_go(id, cx);
@@ -5791,6 +5826,7 @@ impl Workspace {
         };
         Some(
             column
+                .debug_selector(|| "right-dock".into())
                 .relative()
                 .flex()
                 .flex_col()
@@ -5831,13 +5867,16 @@ impl Workspace {
         cx.notify();
     }
 
-    fn render_toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The toasts, at the right edge of the document, `inset` in from the window's: under the
+    /// top bar and a pane's tabs, so a toast never covers the scope or a tab, and left of a right
+    /// dock, so one never covers what a panel there shows (an agent's conversation, the
+    /// inspector).
+    fn render_toasts(&self, inset: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let moves = studio_ui::motion::enabled(cx);
-        // Under the top bar and a pane's tabs, so a toast never covers the scope or a tab.
         v_flex()
             .absolute()
             .top(px(HEADER_HEIGHT * 2. + studio_ui::ds::space::MD))
-            .right(px(studio_ui::ds::space::LG))
+            .right(px(inset + studio_ui::ds::space::LG))
             .gap(px(studio_ui::ds::space::MD))
             .children(self.toasts_drawn().into_iter().map(|(toast, leaving)| {
                 let color = match toast.kind {
@@ -5846,8 +5885,10 @@ impl Workspace {
                     ToastKind::Error => Color::Error,
                 };
                 let id = toast.id;
+                let repeats = toast.repeats;
                 let toast = h_flex()
                     .id(("toast", id))
+                    .debug_selector(move || format!("toast-{id}"))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if let Some(toast) = this.toasts.iter_mut().find(|t| t.id == id) {
                             toast.hovered = *hovered;
@@ -5868,6 +5909,10 @@ impl Workspace {
                             .min_w_0()
                             .child(studio_ui::ds::text::body(toast.message.clone())),
                     )
+                    // How many times it was asked for, when more than once.
+                    .when(repeats > 0, |toast| {
+                        toast.child(studio_ui::ds::text::muted(format!("×{}", repeats + 1)))
+                    })
                     .children(toast.action.as_ref().map(|follow_up| {
                         studio_ui::ds::button(("toast-action", id), follow_up.label.clone())
                             .style(ButtonStyle::Subtle)
@@ -6398,7 +6443,7 @@ impl Render for Workspace {
                         .overflow_hidden()
                         .children(tab),
                 )
-                .child(self.render_toasts(cx))
+                .child(self.render_toasts(0., cx))
                 .children(modal);
         }
         // Columns, each with its own header strip, over one status bar across the window, as
@@ -6444,6 +6489,12 @@ impl Render for Workspace {
         let right = self
             .render_right_dock(right_width, cx)
             .map(IntoElement::into_any_element);
+        // The toasts keep left of a right dock, past the gap a glass sheet keeps from the edge.
+        let toast_inset = match &right {
+            Some(_) if glass => right_width + studio_ui::ds::size::SHEET_GAP,
+            Some(_) => right_width,
+            None => 0.,
+        };
         let row = || {
             h_flex()
                 .flex_1()
@@ -6499,7 +6550,7 @@ impl Render for Workspace {
                     .children(self.render_zoomed(cx)),
             )
             .child(self.render_status_bar(status, cx))
-            .child(self.render_toasts(cx))
+            .child(self.render_toasts(toast_inset, cx))
             .children(modal)
     }
 }
@@ -7150,6 +7201,98 @@ mod tests {
         assert_eq!(
             cx.update(|_, cx| studio_actions::registry::declined(cx)),
             None
+        );
+    }
+
+    /// An error while another program's call runs is that call's decline: the program hears it,
+    /// and the toast goes by itself after the usual time. The person's own error stays until
+    /// dismissed (agent stress test, 2026-12-17: an agent's declines stayed on screen for
+    /// minutes, over what the person read).
+    #[gpui::test]
+    fn a_programs_decline_goes_by_itself_and_the_persons_error_stays(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.update(|_, cx| studio_actions::registry::listen(cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(ToastKind::Error, "The schema has no type Nope.", cx)
+        });
+        let heard = cx.update(|_, cx| studio_actions::registry::declined(cx));
+        assert_eq!(heard.as_deref(), Some("The schema has no type Nope."));
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(ToastKind::Error, "The person's own.", cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(TOAST_DURATION);
+        cx.run_until_parked();
+        cx.executor().advance_clock(studio_ui::motion::LEAVE);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.toast_messages(), ["The person's own."]);
+        });
+    }
+
+    /// The same words again, with no follow-up, join the toast already up and count, rather than
+    /// stacking (agent stress test, 2026-12-17: two identical toasts stacked); a toast with a
+    /// follow-up, a write's outcome, is always its own (spec 002).
+    #[gpui::test]
+    fn the_same_toast_again_is_counted_not_stacked(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update(cx, |workspace, cx| {
+            for _ in 0..3 {
+                workspace.show_toast(ToastKind::Error, "Topic t1 is not drawn here.", cx);
+            }
+            workspace.show_toast(ToastKind::Error, "Another.", cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.toast_messages(),
+                ["Topic t1 is not drawn here.", "Another."]
+            );
+            assert_eq!(workspace.toasts[0].repeats, 2);
+        });
+        let shown = workspace.read_with(cx, |workspace, _| workspace.toasts[0].id);
+        let drawn = cx
+            .debug_bounds(Box::leak(format!("toast-{shown}").into_boxed_str()))
+            .expect("drawn");
+        assert!(drawn.size.width > px(0.));
+    }
+
+    /// The toasts keep left of a right dock, so one never covers what a panel there shows, an
+    /// agent's conversation or the inspector (agent stress test, 2026-12-17).
+    #[gpui::test]
+    fn toasts_keep_left_of_the_right_dock(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            add_panels(workspace, cx);
+            workspace.activate_panel("inspector", cx);
+            workspace.set_dock_open(PanelPosition::Right, true, window, cx);
+            workspace.show_toast(ToastKind::Error, "Something the person should read.", cx);
+        });
+        cx.run_until_parked();
+        let id = workspace.read_with(cx, |workspace, _| workspace.toasts[0].id);
+        let toast = cx
+            .debug_bounds(Box::leak(format!("toast-{id}").into_boxed_str()))
+            .expect("the toast");
+        let dock = cx.debug_bounds("right-dock").expect("the right dock");
+        assert!(
+            toast.right() <= dock.left(),
+            "the toast ends at {:?}, left of the dock at {:?}",
+            toast.right(),
+            dock.left()
         );
     }
 

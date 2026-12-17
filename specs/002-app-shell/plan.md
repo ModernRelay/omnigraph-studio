@@ -587,6 +587,14 @@ and a 97 % fill let the text behind show through.
   only while Undos fill it, each gone after its 10 s (since 2026-10-21; before, such a stack
   grew by every error, so an agent's dozen refused writes pushed what came after them, a
   delete's Undo among it, below the window's edge).
+- An error shown while another program's call runs is that call's decline (spec 055): the
+  program hears why, so its toast goes by itself after 10 s like a notice, and is taken away
+  to make room like one. The person's own errors stay until dismissed. The same words about
+  the same graph with no follow-up join the toast already up and count ("×3") rather than
+  stacking; a write's outcome, which has a follow-up, is always its own. The stack sits at the
+  document's right edge, left of a right dock, so it never covers a panel there (since
+  2026-12-17; before, an agent's declines stayed for minutes, stacked twice over, on top of the
+  inspector and the agent's conversation: agent stress test, findings row 17).
 - A write's follow-up (View commit, Undo, Open history) names the graph written to, by its
   server's address and id as tabs identify it, and the branch, and acts there whatever the
   window shows when it is pressed: the window shows that graph first, bringing it back if it
