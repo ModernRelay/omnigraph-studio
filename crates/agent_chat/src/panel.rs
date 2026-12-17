@@ -591,10 +591,6 @@ impl AgentChatPanel {
         self.live.read(cx).provider
     }
 
-    pub(crate) fn demo(&self, cx: &App) -> bool {
-        self.live.read(cx).demo
-    }
-
     /// The conversation shown.
     pub fn conversation<'a>(&self, cx: &'a App) -> &'a Conversation {
         &self.live.read(cx).conversation
@@ -744,10 +740,6 @@ impl AgentChatPanel {
 
     pub(crate) fn use_codex(&mut self, _: &UseCodex, window: &mut Window, cx: &mut Context<Self>) {
         self.choose_provider(ProviderId::Codex, window, cx);
-    }
-
-    pub(crate) fn set_demo(&mut self, demo: bool, cx: &mut Context<Self>) {
-        self.live.update(cx, |live, cx| live.set_demo(demo, cx));
     }
 
     pub(crate) fn set_access(&mut self, access: Access, cx: &mut Context<Self>) {

@@ -1299,6 +1299,16 @@ blocking that is now shipped as a known gap, each still open:
   `studio_settings` 49, `studio_ui` 74, `studio` 74, `studio_actions` 10 and `studio_workspace`
   111 tests pass, with the one of `studio_workspace` that fails only as root; clippy for Linux
   (the seven crates), and for macOS and Windows (`agent_provider`).
+- 2026-12-17: the "Demo" toggle leaves the dock's title line (stress test, finding 15): it showed
+  during live sessions too, and with a long title it pushed the buttons out. As in #235's part,
+  the title line holds only what acts on any session (Open in tab, New); the demo starts from a
+  new session's empty conversation ("Play the demo conversation", shown with agents found or
+  not) and `PlayDemo` (palette, its key). A session's demo is now fixed when the session is made,
+  so `set_demo` is gone with the toggle, and with it the only path by which a demo session became
+  a live one; the two tests of that path keep what still holds (the demo's conversation is never
+  kept) and drop the switch. On a stop while a panic unwinds, the quit handler passes no session
+  to `end_all` (#235's fix), and `shutdown_all` still ends every agent's tree; Studio's death
+  ends them through each reaper's pipe in any case.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and

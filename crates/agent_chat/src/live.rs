@@ -1572,24 +1572,6 @@ impl LiveSession {
             || self.conversation.is_running()
     }
 
-    /// Plays the demo in place of the provider's program from the next message on.
-    pub(crate) fn set_demo(&mut self, demo: bool, cx: &mut Context<Self>) {
-        if self.demo != demo && self.may_switch() {
-            self.demo = demo;
-            // The demo is a recording of Claude Code.
-            if demo {
-                self.provider = ProviderId::ClaudeCode;
-                self.model = None;
-                self.effort = None;
-            }
-            // Another program altogether: what the last was allowed is not carried over.
-            self.access = Access::Ask;
-            self.restart();
-            cx.emit(LiveEvent::Named);
-            cx.notify();
-        }
-    }
-
     /// Talks to `provider`'s `model` (`None`: its program's default) from the next message on:
     /// for a conversation nothing was said in, or another model of its own agent. The effort
     /// chosen stays when the new model offers it too, as its program said; else it is the
