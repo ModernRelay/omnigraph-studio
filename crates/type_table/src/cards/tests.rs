@@ -5476,7 +5476,8 @@ async fn a_narrow_toolbar_shortens_the_type_name_and_keeps_the_count(cx: &mut Te
     let (session, _writer, _) = session_served(NOTES, notes_under(12), cx);
     let (_cards, cx) = open_fixed(session.clone(), opening("Note"), cx);
     let bounds = |name: &'static str, cx: &mut VisualTestContext| {
-        cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is drawn"))
+        cx.debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is drawn"))
     };
     // Wide enough for every word: the name whole.
     cx.simulate_resize(gpui::size(px(1400.), px(900.)));

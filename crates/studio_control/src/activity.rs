@@ -72,12 +72,15 @@ pub enum Outcome {
 
 impl Outcome {
     /// The outcome of a call answered with `answer`: done, or pending when the answer says what
-    /// may still land; an action's decline in its own words, which the person was told in the
-    /// window too; a refusal before the action ran in fixed words by its code, never the message,
-    /// which may hold what the caller sent.
+    /// may still land, or names a `server` Studio cannot read from now, so what the call opened
+    /// reads only once it answers; an action's decline in its own words, which the person was
+    /// told in the window too; a refusal before the action ran in fixed words by its code, never
+    /// the message, which may hold what the caller sent.
     pub fn of(answer: &Answer) -> Self {
         let error = match answer {
-            Ok(answer) if answer.get("pending").is_some() => return Outcome::Pending,
+            Ok(answer) if answer.get("pending").is_some() || answer.get("server").is_some() => {
+                return Outcome::Pending;
+            }
             Ok(_) => return Outcome::Done,
             Err(error) => error,
         };

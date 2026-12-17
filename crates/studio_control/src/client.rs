@@ -881,7 +881,7 @@ fn summary(name: &str, result: &Value) -> String {
     if let Some(tab) = changed["focus"]["tab"].as_str() {
         said.push(format!("{tab} in front"));
     }
-    if said.is_empty() {
+    let ran = if said.is_empty() {
         format!(
             "Ran {name} in {window}; nothing `view` describes changed (revision {revision}). If Studio refused it, it says why in that window."
         )
@@ -890,6 +890,20 @@ fn summary(name: &str, result: &Value) -> String {
             "Ran {name} in {window}, now at revision {revision}: {}.",
             said.join("; ")
         )
+    };
+    // A window whose graph's server Studio cannot reach: what the call showed cannot read.
+    match result["server"]["state"].as_str() {
+        Some(state) => {
+            let why = result["server"]["why"]
+                .as_str()
+                .map(|why| format!(": {why}"))
+                .unwrap_or_default();
+            format!(
+                "{ran}\nStudio cannot read this window's graph now (its server is {state}{why}): \
+                 what the call showed reads once the server answers."
+            )
+        }
+        None => ran,
     }
 }
 
@@ -1358,5 +1372,15 @@ mod tests {
         );
         let nothing = json!({"window": "window:3", "revision": 42, "changed": {}});
         assert!(summary("studio::GoBack", &nothing).contains("nothing `view` describes changed"));
+        // On a server Studio cannot reach, the call says it could not read.
+        let unread = json!({"window": "window:3", "revision": 43,
+            "changed": {"tabs_opened": ["tab:16"]},
+            "server": {"state": "unreachable", "why": "the connection was refused"}});
+        assert!(
+            summary("studio_graph::OpenType", &unread)
+                .ends_with("its server is unreachable: the connection was refused): what the call showed reads once the server answers."),
+            "{}",
+            summary("studio_graph::OpenType", &unread)
+        );
     }
 }

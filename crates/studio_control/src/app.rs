@@ -391,6 +391,18 @@ fn answer_of(ran: &Ran, cx: &mut App) -> Answer {
     pending.extend(changes::pending(&after.0, &changed));
     let mut answer = json!({"window": ran.window, "revision": after.0.revision,
                             "epoch": after.0.epoch, "changed": changed});
+    // A window whose graph's server Studio cannot reach now: what the call opened or changed
+    // there cannot read, which the answer says rather than leave it to look done.
+    let server = after
+        .0
+        .windows
+        .iter()
+        .find(|window| window.id == ran.window)
+        .and_then(|window| window.server.clone())
+        .filter(|server| !server.ready());
+    if let Some(server) = server {
+        answer["server"] = serde_json::to_value(server).unwrap_or_default();
+    }
     if !pending.is_empty() {
         answer["pending"] = json!(pending);
     }
@@ -723,6 +735,22 @@ mod tests {
         tab_id(tab.entity_id())
     }
 
+    /// Puts the window's server in `state`, as the window's connection says it.
+    fn set_server(
+        workspace: &Entity<Workspace>,
+        state: graph_store::ConnectionState,
+        cx: &mut VisualTestContext,
+    ) {
+        let connection = workspace.read_with(cx, |workspace, cx| {
+            workspace.session().unwrap().read(cx).connection.clone()
+        });
+        connection.update(cx, |connection, cx| {
+            connection.state = state;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
     fn call(method: &str, params: Value, cx: &mut VisualTestContext) -> Answer {
         let call = Call {
             id: json!(1),
@@ -1025,6 +1053,8 @@ mod tests {
     #[gpui::test]
     fn each_call_is_a_record_of_who_did_what_and_how_it_ended(cx: &mut TestAppContext) {
         let (workspace, cx, _dir) = studio(true, cx);
+        // A call in a window that reads its server is done; one that cannot read is pending.
+        set_server(&workspace, graph_store::ConnectionState::Ready, cx);
         let tab = open_tab(&workspace, "Person", cx);
         let run = |params: Value, cx: &mut VisualTestContext| call("do", params, cx);
         run(
@@ -1181,6 +1211,44 @@ mod tests {
                 "{secret} reached the activity: {said}"
             );
         }
+    }
+
+    /// A window whose graph's server Studio cannot reach says so in `view`, why included, and a
+    /// call there says the window cannot read; `events` hears the server go (agent stress test,
+    /// 2026-12-17: with the server stopped, calls answered as done and `view` said nothing).
+    #[gpui::test]
+    fn a_server_studio_cannot_reach_is_said_in_view_and_answers(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        let tab = open_tab(&workspace, "Person", cx);
+        set_server(&workspace, graph_store::ConnectionState::Ready, cx);
+        let view = call("view", json!({}), cx).unwrap();
+        assert_eq!(view["windows"][0]["server"]["state"], "ready");
+        let before = view["revision"].as_u64().unwrap();
+        set_server(
+            &workspace,
+            graph_store::ConnectionState::Unreachable("the connection was refused".into()),
+            cx,
+        );
+        let view = call("view", json!({}), cx).unwrap();
+        assert!(
+            view["revision"].as_u64().unwrap() > before,
+            "the revision rises"
+        );
+        assert_eq!(
+            view["windows"][0]["server"],
+            json!({"state": "unreachable", "why": "the connection was refused"})
+        );
+        let done = call(
+            "do",
+            json!({"name": "studio::CloseTab", "args": {"tab": tab}}),
+            cx,
+        )
+        .unwrap();
+        assert_eq!(done["server"]["state"], "unreachable", "{done}");
+        // Nor does the status bar's record say it is done: it waits on the server, as a call
+        // whose work is still out does (#239's outcome).
+        let last = records(cx).last().cloned().expect("a record");
+        assert_eq!(last.outcome, Some(activity::Outcome::Pending));
     }
 
     /// `view`, every `do` answer and `events` name this Studio by its epoch, one for the process:

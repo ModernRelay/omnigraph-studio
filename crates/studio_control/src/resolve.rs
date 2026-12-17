@@ -107,6 +107,7 @@ mod tests {
             focused,
             graph: graph.map(str::to_owned),
             branch: graph.map(|_| "main".to_owned()),
+            server: None,
             behind: Vec::new(),
             active_pane: 0,
             panes: Vec::new(),
@@ -134,6 +135,9 @@ mod tests {
         behind.behind.push(GraphSnapshot {
             graph: "server:http://127.0.0.1:8787/other".into(),
             branch: "main".into(),
+            server: studio_workspace::workspace_snapshot::ServerSnapshot::of(
+                &graph_store::ConnectionState::Ready,
+            ),
             active_pane: 0,
             panes: Vec::new(),
         });

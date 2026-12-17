@@ -235,6 +235,7 @@ mod tests {
                 focused,
                 graph: None,
                 branch: None,
+                server: None,
                 behind: Vec::new(),
                 active_pane: 0,
                 panes: vec![PaneSnapshot {

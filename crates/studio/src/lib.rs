@@ -2869,7 +2869,9 @@ mod start_tests {
                 .cloned()
                 .expect("the environment's server")
         });
-        server.update(cx, |server, _| server.server.known_graphs.push("served".into()));
+        server.update(cx, |server, _| {
+            server.server.known_graphs.push("served".into())
+        });
         let served = people.key().replace("/people", "/served");
         let before = registry.read_with(cx, |registry, _| registry.entries().len());
         socket_do(

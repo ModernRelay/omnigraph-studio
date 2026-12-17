@@ -279,6 +279,10 @@ pub struct Connection {
     watchers: Rc<()>,
     /// A health check came while nothing watched the server: the next watch checks at once.
     check_missed: bool,
+    /// A read of the server failed for its transport (a refused connection), and a check asked
+    /// at once is under way: the read was the first failure, so a failed check is the second
+    /// ([`Connection::read_failed`]).
+    read_failed: bool,
     /// What the person sees of signing in to the server (spec 016).
     pub sign_in: SignIn,
     /// What Studio needs to sign in to a server that asks; `None` for a connection that never
@@ -584,6 +588,7 @@ impl Connection {
             _health_check: None,
             watchers: Rc::new(()),
             check_missed: false,
+            read_failed: false,
             sign_in: SignIn::NotOffered,
             sign_in_context: None,
             standby: None,
@@ -2287,6 +2292,21 @@ impl Connection {
         });
     }
 
+    /// A read of this server failed for its transport (the connection refused, the server gone):
+    /// its health is checked at once rather than at the next interval, and the read counts as
+    /// the first failure, so a check that fails too shows the server unreachable then. The
+    /// header's dot, the workspace snapshot and the agents that read it follow within the check,
+    /// where before they showed it ready for up to the interval and its recheck (agent stress
+    /// test, 2026-12-17). Nothing is asked while one such check is under way, nor of a server
+    /// not shown ready.
+    pub fn read_failed(&mut self, cx: &mut Context<Self>) {
+        if self.state != ConnectionState::Ready || self.read_failed {
+            return;
+        }
+        self.read_failed = true;
+        self.check_health_after(Duration::ZERO, None, cx);
+    }
+
     /// Takes `features` as the server's, as a health answer of its release would: for the tests
     /// of views that ask what the server serves without a server to connect to.
     #[cfg(any(test, feature = "test-support"))]
@@ -2320,8 +2340,12 @@ impl Connection {
         // The first failure of a ready server after a look that answered (a slow answer, a
         // moment without network) is checked again soon, the server still shown ready: only a
         // second failure in a row shows it unreachable. The latency is that look's answer.
-        let first_failure =
-            health.is_err() && self.state == ConnectionState::Ready && self.latency.is_some();
+        // A read that failed for its transport, which asked this check, was the first.
+        let after_a_failed_read = std::mem::take(&mut self.read_failed);
+        let first_failure = health.is_err()
+            && self.state == ConnectionState::Ready
+            && self.latency.is_some()
+            && !after_a_failed_read;
         let latency = health.is_ok().then_some(latency);
         // Shown in whole milliseconds, so a change under one is not a change.
         if latency.map(|l| l.as_millis()) != self.latency.map(|l| l.as_millis()) {
@@ -3367,6 +3391,68 @@ mod tests {
             assert!(!connection.watched());
             assert_eq!(connection.state, ConnectionState::Ready);
         });
+    }
+
+    /// A read that failed for its transport asks the server's health at once, and counts as the
+    /// first failure: a check that fails too shows the server unreachable then, not at the next
+    /// interval and its recheck (agent stress test, 2026-12-17: a stopped server's dot stayed
+    /// green while its tabs said it could not be reached). A server that answers the check
+    /// stays ready.
+    #[gpui::test]
+    async fn a_failed_read_checks_the_server_at_once(cx: &mut TestAppContext) {
+        let down = Arc::new(AtomicBool::new(false));
+        let failing = down.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let health = request.uri().path().ends_with("/healthz");
+            let failed = health && failing.load(Ordering::SeqCst);
+            async move {
+                let (status, body) = if failed {
+                    (503, r#"{"error":"down"}"#)
+                } else if health {
+                    (
+                        200,
+                        r#"{"status":"ok","version":"0.14.0","internal_schema_version":16}"#,
+                    )
+                } else {
+                    (200, r#"{"graphs":[]}"#)
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        let server = ServerEntry {
+            name: "dev".into(),
+            url: "http://127.0.0.1:8787".into(),
+            source: ServerSource::Url,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
+        let _shown = connection.update(cx, |connection, cx| {
+            connection.connect(cx);
+            connection.watch(cx)
+        });
+        cx.run_until_parked();
+        let state = |cx: &mut TestAppContext| connection.read_with(cx, |c, _| c.state.clone());
+        assert_eq!(state(cx), ConnectionState::Ready);
+
+        // A read failed, but the server answers its check: still ready.
+        connection.update(cx, |connection, cx| connection.read_failed(cx));
+        cx.run_until_parked();
+        assert_eq!(state(cx), ConnectionState::Ready);
+
+        // The server goes: the next failed read shows it unreachable, with no time passing.
+        down.store(true, Ordering::SeqCst);
+        connection.update(cx, |connection, cx| connection.read_failed(cx));
+        cx.run_until_parked();
+        assert!(
+            matches!(state(cx), ConnectionState::Unreachable(_)),
+            "{:?}",
+            state(cx)
+        );
     }
 
     /// One failed check of a ready server is checked again soon, the server still shown ready;

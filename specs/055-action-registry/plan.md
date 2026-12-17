@@ -241,7 +241,12 @@ query's tab, whose link carries its text. A tab of a type's rows says the view i
 filters' values, which the person or a program gave it, never rows read (Decisions, step 4). An agent reads graph data with the CLI. It
 is capped at 256 KiB and 64 windows: the focused window always stays, then saved views and then
 tabs are left out from the end, and `"truncated": true` says so. `revision` rises by one on every
-change to what the snapshot describes. Window and tab IDs last as long as the process. `epoch`
+change to what the snapshot describes. Window and tab IDs last as long as the process. Each window and each graph behind names its `server` (`ready`, `connecting`, `unreachable`
+with `why`, `unauthorized`, `incompatible`, `contract_mismatch` or `not_connected`, as the header's
+dot says it; `ServerSnapshot`), and a `do` in a window whose server is not `ready` answers with it
+too, so a call that cannot read says so rather than look done; the revision rises when it changes,
+and a read that fails for its transport has the connection check at once (agent stress test,
+2026-12-17, findings row 11). `epoch`
 names the process (`workspace_snapshot::epoch`: when it was first asked for and the process's
 id), so an agent can tell a Studio that restarted, whose revision and IDs started again, from
 the one it read before; `do` answers and each `events` line carry it too (agent stress test,
@@ -385,7 +390,9 @@ revision is higher than the last one it read.
   leaves the outcome open (`Outcome::Pending`): when all that is pending is work the action held
   (`registry::hold`), the record closes as done once that work lands (`registry::HeldWork`,
   watched for the call's 10 s); when the person is asked first, or a tab still reads, it is
-  shown as pending. It keeps the last 20 (`activity::KEPT`) in
+  shown as pending. So is an answer that names the window's `server`, which Studio cannot read
+  from now: what the call opened reads only once the server answers, and the record does not
+  say done before it can (`Outcome::of`; agent stress test, 2026-12-17, row 11). It keeps the last 20 (`activity::KEPT`) in
   memory; nothing is written. A record holds the caller's label, the action's registry name, the
   window and graph, its times and its outcome. The title is the registry's (`registry::title`,
   the palette's label), so no list of labels is kept beside it. A decline keeps the words the

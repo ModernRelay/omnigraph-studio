@@ -57,12 +57,14 @@ closes.
 ## What `view` says
 
 Each window: its `id` (`window:3`), whether it is `focused`, the `graph` it shows by its key
-(`server:<url>/<graph>`, or a cluster's) and `branch`, the graphs open `behind` it, and its
-`panes`, each with its `tabs`. A tab has an `id` (`tab:12`), the `thing` it shows (`"schema"`,
-`{"type": …}`, `{"node": {"type": …, "id": …}}`, `{"branch": …}`, `{"commit": …}`, or null), the
-`view` it shows it as (`table`, `cards`, `page`, `tree`, `canvas`, …), a `link` that opens it
-again, the commit it is held `at_commit`, whether it holds `unsaved` work, and what it `shows`
-of its thing beyond its view, or null.
+(`server:<url>/<graph>`, or a cluster's) and `branch`, its `server` (whether Studio reaches the
+graph's server: `ready`, or another `state` such as `unreachable` with `why`), the graphs open
+`behind` it (each with its `graph`, `branch` and `panes`), and its `panes`, each with its
+`tabs`. A tab has an `id` (`tab:12`), the `thing` it shows (`"schema"`, `{"type": …}`,
+`{"node": {"type": …, "id": …}}`, `{"branch": …}`, `{"commit": …}`, or null), the `view` it
+shows it as (`table`, `cards`, `page`, `tree`, `canvas`, …), a `link` that opens it again, the
+commit it is held `at_commit`, whether it holds `unsaved` work, and what it `shows` of its thing
+beyond its view, or null.
 
 A tab of a type's rows (a table, cards) `shows` `{"set": {"view": …}}`: the view it shows now,
 saved or not, written as a saved view is and as `studio_graph::OpenView`, `ShowView` and
@@ -83,23 +85,27 @@ relationships an expansion's `second_level` opens from once they are read. Empty
 `capped` mean the canvas draws all it opened.
 
 `views` lists each graph's saved views. `revision` rises by one at every change to any of it.
-It holds no row values and no text: read those with the `omnigraph` CLI.
+`epoch` names this Studio process: when it differs from the one you read before, Studio
+restarted, and the revision and every window and tab id started again. It holds no row values
+and no text: read those with the `omnigraph` CLI.
 
-`do` answers with the `window` it acted in, the new `revision`, and what `changed`: tabs opened,
-closed and changed, what each of those `shows` now (by tab id, the value `view` gives, so there is
-no need to read `view` back), the tab in front, views created and changed, and what it
-`left_out` of what it was given, by the view's field names: a view shown in a shape that cannot
-show all of it (cards show no `group_by`, `hidden` or `order`) is shown without them, and says
-so. An action acts only in that window, and never closes a tab the call did not name. One that
-declines there (a taken view name, text that no longer fits, a property the type lacks, a node
-that does not exist, a graph another window has open) changes nothing, answers `declined` with
-why and with what would work (the properties a type can be ordered or filtered by; whether a
-node is not in the graph at all, or is and is not drawn), and tells the person the same. A call
-that changes nothing `view` describes answers `declined` too, whatever the action: what it asked for
-was so already, or it does nothing where it ran. `declined` always means nothing will change. What lands after the answer is listed in
-`pending`, in words: a question put to the person first, or a canvas still reading, laying out,
-or opening an expansion's second level; wait for `events` to see it land. An answer with no
-`pending` is final.
+`do` answers with the `window` it acted in, the new `revision` and the `epoch`, and what `changed`:
+tabs opened, closed and changed, what each of those `shows` now (by tab id, the value `view` gives,
+so there is no need to read `view` back), the tab in front, views created and changed, and what it
+`left_out` of what it was given, by the view's field names: a view shown in a shape that cannot show
+all of it (cards show no `group_by`, `hidden` or `order`) is shown without them, and says so. An
+action acts only in that window, and never closes a tab the call did not name. One that declines
+there (a taken view name, text that no longer fits, a property the type lacks, a node that does not
+exist, a graph another window has open) changes nothing, answers `declined` with why and with what
+would work (the properties a type can be ordered or filtered by; whether a node is not in the graph
+at all, or is and is not drawn), and tells the person the same. A call that
+changes nothing `view` describes answers `declined` too, whatever the action: what it asked for was
+so already, or it does nothing where it ran. `declined` always means nothing will change. What lands
+after the answer is listed in `pending`, in words: a question put to the person first, or a canvas
+still reading, laying out, or opening an expansion's second level; wait for `events` to see it land.
+An answer with no `pending` is final. A window whose graph's server is not `ready` cannot read: a
+`do` there answers with its `server` too, and what it opened shows its rows only once the server
+answers.
 
 A tab's own actions (`studio_graph::ShowView`, `studio_canvas::…`) run on the tab `--tab` names
 wherever it is, in front of its pane or behind another, without bringing it forward or moving

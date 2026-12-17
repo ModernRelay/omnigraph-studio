@@ -77,6 +77,9 @@ pub struct WindowSnapshot {
     /// branch; none in a window that shows no graph.
     pub graph: Option<String>,
     pub branch: Option<String>,
+    /// Whether Studio reaches the server of the graph the window shows; none in a window that
+    /// shows no graph.
+    pub server: Option<ServerSnapshot>,
     /// The other graphs open in the window, in the switcher's order.
     pub behind: Vec<GraphSnapshot>,
     /// The pane with the keyboard, by its place in `panes`.
@@ -93,9 +96,43 @@ pub struct WindowSnapshot {
 pub struct GraphSnapshot {
     pub graph: String,
     pub branch: String,
+    pub server: ServerSnapshot,
     /// The pane that had the keyboard when the graph was last shown, by its place in `panes`.
     pub active_pane: usize,
     pub panes: Vec<PaneSnapshot>,
+}
+
+/// Whether Studio reaches a graph's server, as the window's header dot says it: `ready`,
+/// `connecting`, `unreachable` (with `why`, in Studio's words, never a request's address),
+/// `unauthorized` (its credential refused or missing), `incompatible` or `contract_mismatch`
+/// (this Studio and the server disagree), or `not_connected`. A graph whose server is not
+/// `ready` cannot be read: what a call opens there says it could not read.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ServerSnapshot {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl ServerSnapshot {
+    pub fn of(state: &graph_store::ConnectionState) -> Self {
+        use graph_store::ConnectionState as S;
+        let (state, why) = match state {
+            S::Ready => ("ready", None),
+            S::Idle => ("not_connected", None),
+            S::Connecting => ("connecting", None),
+            S::Unreachable(why) => ("unreachable", Some(why.clone())),
+            S::Unauthorized => ("unauthorized", None),
+            S::Incompatible { .. } => ("incompatible", Some(state.label())),
+            S::ContractMismatch { .. } => ("contract_mismatch", Some(state.label())),
+        };
+        Self { state, why }
+    }
+
+    /// Studio can read the graph's server.
+    pub fn ready(&self) -> bool {
+        self.state == "ready"
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -439,6 +476,12 @@ impl SnapshotRevision {
                 self.watched
                     .entry(session.entity_id())
                     .or_insert_with(|| cx.observe(&session, |this, _, cx| this.owe(cx)));
+                // Its server: what the snapshot says of reaching it.
+                let connection = session.read(cx).connection.clone();
+                seen.insert(connection.entity_id());
+                self.watched
+                    .entry(connection.entity_id())
+                    .or_insert_with(|| cx.observe(&connection, |this, _, cx| this.owe(cx)));
             }
         }
         self.watched.retain(|id, _| seen.contains(id));
@@ -584,6 +627,7 @@ impl Workspace {
             focused,
             graph: shown.map(|session| session.overrides_key()),
             branch: shown.map(|session| session.branch.clone()),
+            server: shown.map(|session| ServerSnapshot::of(&session.connection.read(cx).state)),
             behind: self
                 .graph_order
                 .iter()
@@ -602,6 +646,7 @@ impl Workspace {
                     GraphSnapshot {
                         graph: session.overrides_key(),
                         branch: session.branch.clone(),
+                        server: ServerSnapshot::of(&session.connection.read(cx).state),
                         active_pane: order
                             .iter()
                             .position(|id| *id == parked.active_pane)
@@ -1076,6 +1121,7 @@ mod tests {
             focused,
             graph: Some("server:http://127.0.0.1:8787/dev".into()),
             branch: Some("main".into()),
+            server: None,
             behind: Vec::new(),
             active_pane: 0,
             panes: vec![PaneSnapshot {

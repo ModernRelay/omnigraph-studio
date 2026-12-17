@@ -3114,7 +3114,10 @@ mod tests {
                     let graphs = [graph_info("blank"), graph_info("schemaonly")];
                     (200, json!({ "graphs": graphs }).to_string())
                 } else {
-                    (404, json!({"error": "not found", "code": "not_found"}).to_string())
+                    (
+                        404,
+                        json!({"error": "not found", "code": "not_found"}).to_string(),
+                    )
                 };
                 Ok(Response::builder()
                     .status(status)
