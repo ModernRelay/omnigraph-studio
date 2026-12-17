@@ -89,6 +89,13 @@ impl CellText {
         self
     }
 
+    /// At a title's size and weight, as [`crate::ds::text::title`] draws one.
+    pub fn title(mut self, cx: &App) -> Self {
+        self.style.font_size = Some(ui::TextSize::default().rems(cx).into());
+        self.style.font_weight = Some(crate::ds::text::weight::HEADING);
+        self
+    }
+
     /// As wide as its line, narrower (and cut) when its parent has less room, as a tag is.
     pub fn hug(mut self) -> Self {
         self.hug = true;

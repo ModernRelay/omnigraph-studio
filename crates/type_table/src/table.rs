@@ -8393,10 +8393,15 @@ impl TypeTable {
                 self.session.read(cx).type_tints(),
                 cx,
             ))
-            .child(studio_ui::ds::text::title(self.type_name.clone()))
+            .child(
+                studio_ui::ds::toolbar_title("table-title", self.type_name.clone(), cx)
+                    .debug_selector(|| "table-title".into()),
+            )
             .child(
                 div()
                     .id("row-count")
+                    .debug_selector(|| "table-count".into())
+                    .flex_none()
                     .when_some(count_error, |d, error| d.tip(studio_ui::ds::tooltip(error)))
                     .child(studio_ui::ds::text::muted(count)),
             )

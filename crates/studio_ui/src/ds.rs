@@ -1761,6 +1761,25 @@ pub fn meta(icon: IconName, value: impl Into<SharedString>) -> Div {
         .child(text::meta(value).single_line())
 }
 
+/// A toolbar's name for what its tab shows (a type's table or cards): of the toolbar's words,
+/// the first to give way in a narrow tab, cut at its end with an ellipsis and whole in its
+/// tooltip, never hidden behind what follows it (agent stress test, 2026-12-17: "Projec").
+pub fn toolbar_title(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let name = name.into();
+    // A line that asks for its own width and gives way when there is less ([`CellText::hug`]):
+    // a truncating label is measured as nothing in a toolbar's row, and showed none of it.
+    div()
+        .id(id)
+        .flex()
+        .min_w_0()
+        .child(cell_text::cell_text(name.clone(), cx).title(cx).hug())
+        .tip(tooltip(name))
+}
+
 /// [`meta`] with the value in the buffer font, for commit ids and keys.
 pub fn meta_code(icon: IconName, value: impl Into<SharedString>, cx: &App) -> Div {
     h_flex()
