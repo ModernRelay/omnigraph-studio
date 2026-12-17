@@ -1308,6 +1308,14 @@ mod tests {
         .expect_err("declined");
         assert_eq!(declined.code, Code::Declined);
         assert_eq!(declined.message, "dev has no branch nope.");
+        // The activity record (#239) ends with the late decision, as the status bar says it.
+        let last = records(cx).last().cloned().expect("a record");
+        assert_eq!(
+            last.outcome,
+            Some(activity::Outcome::Declined(
+                "dev has no branch nope.".into()
+            ))
+        );
         let went = call(
             "do",
             json!({"name": "studio_graph::OpenBranch", "args": {"branch": "feature"}}),
