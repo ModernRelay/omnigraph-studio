@@ -43,8 +43,8 @@ use studio_actions::cards::{
     ToggleCardsWithoutFile, ToggleCoverShape, TogglePick,
 };
 use studio_actions::graph::{
-    OpenAsCanvas, OpenBlob, OpenNodePage, OpenType, ResultNode, ShowNodeOnCanvas, ShowSetInCards,
-    ShowSetInTree,
+    OpenAsCanvas, OpenBlob, OpenNodePage, OpenView, ResultNode, ShowNodeOnCanvas, ShowSetInCards,
+    ShowSetInTree, ShowView,
 };
 use studio_actions::table::{AddFilter, ClearFilters, ConfirmEdit, FilterInWords};
 use studio_actions::workspace::ToggleInspector;
@@ -625,6 +625,70 @@ impl TypeCards {
 
     /// What reopens these cards, as an action: the set they hold and where it is read. What a
     /// card shows is the tab's format, saved beside it ([`Item::serialize`]).
+    /// The tab's state (spec 055, Tab state): the view it shows now, as cards.
+    pub(crate) fn state(&self) -> studio_settings::SavedView {
+        crate::tab_view::cards_view(&self.opening())
+    }
+
+    /// `ShowView`: shows the filters and order of the view an action gives, or refuses it whole
+    /// in an error toast, which is its decline, when the cards cannot show all of it.
+    fn show_view(&mut self, action: &ShowView, _: &mut Window, cx: &mut Context<Self>) {
+        let mut view = action.view.clone();
+        if view.type_name.is_empty() {
+            view.type_name = self.type_name.clone();
+        }
+        self.show_whole(&view, cx);
+    }
+
+    /// Shows `view` when it differs from what the cards show: what `OpenView` does with the tab
+    /// that shows its rows.
+    pub(crate) fn show_if_other(
+        &mut self,
+        view: &studio_settings::SavedView,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state().shows_as(view) {
+            self.show_whole(view, cx);
+        }
+    }
+
+    /// Shows `view` whole, or refuses it with why.
+    fn show_whole(&mut self, view: &studio_settings::SavedView, cx: &mut Context<Self>) {
+        let shown = self.state();
+        let choices = self.filter_choices();
+        let fit = crate::tab_view::Fit {
+            shown: &shown,
+            filter_keys: choices.iter().map(|(key, _, _)| key.clone()).collect(),
+            columns: &self.all_columns,
+            schema_read: self.schema.is_some(),
+            groups: None,
+        };
+        let reason = if self.ids.is_some() {
+            Some(
+                "These cards hold rows listed by id, which filters do not select: studio_graph::OpenView shows a view's rows as cards.".to_owned(),
+            )
+        } else {
+            crate::tab_view::misfit(view, &fit)
+        };
+        if let Some(reason) = reason {
+            match self.workspace.upgrade() {
+                Some(workspace) => workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(ToastKind::Error, reason, cx)
+                }),
+                None => studio_actions::registry::decline(reason, cx),
+            }
+            return;
+        }
+        self.filters = crate::filters_from(&view.filters);
+        self.sort = view.sort.as_ref().map(|sort| Sort {
+            property: sort.property.clone(),
+            descending: sort.descending,
+        });
+        self.lost.clear();
+        self.read_again(cx);
+        self.person_changed(cx);
+    }
+
     pub(crate) fn opening(&self) -> ShowSetInCards {
         ShowSetInCards {
             title: self.words(),
@@ -4061,14 +4125,23 @@ impl Item for TypeCards {
 
     fn view_action(&self, kind: ViewKind, _cx: &App) -> Option<Box<dyn gpui::Action>> {
         match kind {
-            ViewKind::Table => Some(Box::new(OpenType {
-                type_name: self.type_name.clone(),
+            // The same rows as a table, in their order: the tab that shows them (spec 055).
+            ViewKind::Table if self.ids.is_none() => Some(Box::new(OpenView {
+                view: studio_settings::SavedView {
+                    shape: studio_settings::ViewShape::Table,
+                    ..self.state()
+                },
                 at_commit: self.at_commit.clone(),
-                filter_id: None,
-                via: None,
                 preview: true,
-                filters: self.filters_written(),
-                separate: false,
+            })),
+            // A pick of rows has no table of its own: the type's.
+            ViewKind::Table => Some(Box::new(OpenView {
+                view: studio_settings::SavedView {
+                    type_name: self.type_name.clone(),
+                    ..studio_settings::SavedView::default()
+                },
+                at_commit: self.at_commit.clone(),
+                preview: true,
             })),
             ViewKind::Tree => Some(Box::new(ShowSetInTree {
                 title: self.words(),
@@ -4166,8 +4239,27 @@ impl Item for TypeCards {
         Some(IconName::Image)
     }
 
+    /// The tab that shows what this one shows now (spec 055, Tab state).
     fn dedupe_key(&self, _cx: &App) -> Option<SharedString> {
         Some(crate::cards_key(&self.opening()).into())
+    }
+
+    /// Opens what this tab shows now: its view, round-tripped. A pick of rows, listed by id,
+    /// has no link: a link names rows by the filters that select them.
+    fn link(&self, _cx: &App) -> Option<studio_actions::Link> {
+        self.ids
+            .is_none()
+            .then(|| studio_actions::Link::set(self.state(), self.at_commit.clone()))
+    }
+
+    /// The view the cards show now (spec 055, Tab state), and the rows when they are listed.
+    fn shows(&self, _cx: &App) -> Option<studio_workspace::workspace_snapshot::TabShows> {
+        Some(studio_workspace::workspace_snapshot::TabShows::Set(
+            studio_workspace::workspace_snapshot::SetShows {
+                view: self.state(),
+                ids: self.ids.clone(),
+            },
+        ))
     }
 
     /// Saved as kind `cards`: the set, and the tab's format as `format`, which the tab keeps
@@ -4295,6 +4387,7 @@ impl Render for TypeCards {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(studio_ui::ds::surface::document(cx))
+            .on_action(cx.listener(Self::show_view))
             .on_action(cx.listener(|this, _: &MoveLeft, _, cx| this.move_cursor(Step::Left, cx)))
             .on_action(cx.listener(|this, _: &MoveRight, _, cx| this.move_cursor(Step::Right, cx)))
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_cursor(Step::Up, cx)))

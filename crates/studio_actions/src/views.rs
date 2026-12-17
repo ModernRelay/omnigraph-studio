@@ -78,7 +78,7 @@ impl ViewQuery {
     }
 }
 
-/// How a view shows its rows (spec 024).
+/// How a view shows its rows (spec 024): the view of the type a tab of them is (spec 055).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewShape {
@@ -86,11 +86,30 @@ pub enum ViewShape {
     Table,
     Tree,
     Canvas,
+    /// As cards (spec 048).
+    Cards,
 }
 
 impl ViewShape {
     fn is_table(&self) -> bool {
         *self == ViewShape::Table
+    }
+
+    /// The view a tab of this shape is.
+    pub fn kind(self) -> crate::ViewKind {
+        match self {
+            ViewShape::Table => crate::ViewKind::Table,
+            ViewShape::Tree => crate::ViewKind::Tree,
+            ViewShape::Canvas => crate::ViewKind::Canvas,
+            ViewShape::Cards => crate::ViewKind::Cards,
+        }
+    }
+
+    /// The shape a tab of this view has, if it shows a type's rows.
+    pub fn of(kind: crate::ViewKind) -> Option<Self> {
+        [Self::Table, Self::Tree, Self::Canvas, Self::Cards]
+            .into_iter()
+            .find(|shape| shape.kind() == kind)
     }
 }
 
@@ -103,6 +122,33 @@ impl SavedView {
         } else {
             self.id.clone()
         }
+    }
+
+    /// The tab that shows this view, held at `at_commit` or not (spec 055, Tab state): a saved
+    /// view's tab is the view's, whatever it shows now; any other is its type, its shape and the
+    /// rows its filters select. A filtered tab is so another tab than the type's own, and a
+    /// tab's order, grouping and columns change how it shows its rows, not which tab it is. A
+    /// tab's key is made from what it shows now, so opening what a tab shows finds that tab.
+    pub fn tab_key(&self, at_commit: Option<&str>) -> String {
+        let at = at_commit
+            .map(|commit| format!("@{commit}"))
+            .unwrap_or_default();
+        let shape = match self.shape {
+            ViewShape::Table => String::new(),
+            shape => format!("/{}", shape.kind().slug()),
+        };
+        if !self.id.is_empty() {
+            return format!("view:{}{shape}{at}", self.id);
+        }
+        let rows = if self.filters.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "?{}",
+                serde_json::to_string(&self.filters).unwrap_or_default()
+            )
+        };
+        format!("type:{}{shape}{at}{rows}", self.type_name)
     }
 
     /// Whether `other` shows the same rows the same way: the same filters, order, grouping and
@@ -172,4 +218,89 @@ pub struct SavedSort {
     pub property: String,
     #[serde(default)]
     pub descending: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active() -> Vec<SavedFilter> {
+        vec![SavedFilter {
+            property: "status".into(),
+            op: "eq".into(),
+            value: "active".into(),
+        }]
+    }
+
+    /// A tab is its type, shape, commit and the rows its filters select; a saved view's tab is
+    /// the view's whatever it shows; order, grouping and columns are not what a tab is (spec 055).
+    #[test]
+    fn a_tabs_key_is_what_it_selects() {
+        let all = SavedView {
+            type_name: "Project".into(),
+            ..SavedView::default()
+        };
+        let filtered = SavedView {
+            filters: active(),
+            ..all.clone()
+        };
+        let sorted = SavedView {
+            sort: Some(SavedSort {
+                property: "name".into(),
+                descending: true,
+            }),
+            group_by: Some("owner".into()),
+            hidden: vec!["slug".into()],
+            ..filtered.clone()
+        };
+        let cards = SavedView {
+            shape: ViewShape::Cards,
+            ..filtered.clone()
+        };
+        assert_eq!(all.tab_key(None), "type:Project");
+        assert_eq!(all.tab_key(Some("c1")), "type:Project@c1");
+        assert_ne!(
+            filtered.tab_key(None),
+            all.tab_key(None),
+            "filtered rows are another tab"
+        );
+        assert_eq!(
+            sorted.tab_key(None),
+            filtered.tab_key(None),
+            "the same rows, shown otherwise"
+        );
+        assert_ne!(
+            cards.tab_key(None),
+            filtered.tab_key(None),
+            "cards are another tab"
+        );
+        let saved = SavedView {
+            id: "v1".into(),
+            ..filtered.clone()
+        };
+        assert_eq!(saved.tab_key(None), "view:v1");
+        assert_eq!(
+            SavedView {
+                filters: Vec::new(),
+                ..saved
+            }
+            .tab_key(None),
+            "view:v1",
+            "a saved view's tab whatever it shows"
+        );
+    }
+
+    /// Each shape is the view a tab of it is, and back.
+    #[test]
+    fn a_shape_is_a_view() {
+        for shape in [
+            ViewShape::Table,
+            ViewShape::Tree,
+            ViewShape::Canvas,
+            ViewShape::Cards,
+        ] {
+            assert_eq!(ViewShape::of(shape.kind()), Some(shape));
+        }
+        assert_eq!(ViewShape::of(crate::ViewKind::Page), None);
+    }
 }

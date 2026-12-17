@@ -89,6 +89,12 @@ pub fn confirm(
         on_confirm(window, cx);
         return;
     };
+    // A program that ran the action hears that the person is asked, and that nothing is done
+    // until they answer (spec 055).
+    studio_actions::registry::decline(
+        "Studio asks the person first, and does it only if they agree. Read `view` again later to see whether they did.",
+        cx,
+    );
     let (title, description, action) = (title.into(), description.into(), action.into());
     workspace.update(cx, |workspace: &mut Workspace, cx| {
         workspace.show_modal(window, cx, move |_, cx| Confirm {

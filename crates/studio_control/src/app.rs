@@ -197,10 +197,14 @@ struct DoParams {
     args: Option<Value>,
     #[serde(default)]
     window: Option<String>,
+    /// The tab to run the action in, as its keyboard would, wherever the window's keyboard is.
+    #[serde(default)]
+    tab: Option<String>,
 }
 
 /// What a `do` checked and ran, and Studio before it.
 struct Ran {
+    name: String,
     window: String,
     before: (WorkspaceSnapshot, Views, Tabs),
 }
@@ -243,6 +247,19 @@ async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
             return Err(CallError::new(Code::Declined, reason));
         }
         let after = (snapshot(cx), views(cx), live_tabs(cx));
+        // An action that changed nothing an agent can read says so, whatever the action: one
+        // rule here, for every action, rather than a decline in each handler that might be
+        // forgotten (spec 055, Tab state).
+        let (before, now) = (&ran.before, &after);
+        if before.0.revision == now.0.revision && before.1 == now.1 && before.2 == now.2 {
+            return Err(CallError::new(
+                Code::Declined,
+                format!(
+                    "{} changed nothing in {} that `view` describes: what it asks for is so already, or it does nothing where it ran.",
+                    ran.name, ran.window
+                ),
+            ));
+        }
         let changed = changes::changed(moment(&ran.before), moment(&after), &ran.window);
         mark_opened_by_program(&changed.tabs_opened, cx);
         Ok(json!({"window": ran.window, "revision": after.0.revision, "changed": changed}))
@@ -251,7 +268,12 @@ async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
 
 fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
     gate(cx)?;
-    let DoParams { name, args, window } = params(raw)?;
+    let DoParams {
+        name,
+        args,
+        window,
+        tab,
+    } = params(raw)?;
     let offered = registry::entry(&name).map(|entry| entry.reach());
     match offered {
         Some(Reach::Agents(_)) => {}
@@ -290,18 +312,26 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
     if let Some(reason) = registry::unavailable(action.as_ref(), cx) {
         return Err(CallError::new(Code::NotAvailable, reason));
     }
-    if !reaches(handle, action.as_ref(), cx) {
-        return Err(CallError::new(
-            Code::NotAvailable,
-            format!(
-                "Nothing in {window} handles {name} where its keyboard is now. Bring the tab that offers it to the front first."
+    let focus = match &tab {
+        Some(tab) => Some(tab_focus(&before.0, &window, tab, cx)?),
+        None => None,
+    };
+    if !reaches(handle, action.as_ref(), focus.as_ref(), cx) {
+        let reason = match &tab {
+            Some(tab) => format!(
+                "{tab} does not handle {name}, or is not in front of its pane: bring it there with studio::ActivateTab."
             ),
-        ));
+            None => format!(
+                "Nothing in {window} handles {name} where its keyboard is now. Name the tab that offers it (`tab`), or bring it to the front first."
+            ),
+        };
+        return Err(CallError::new(Code::NotAvailable, reason));
     }
     // A handler that declines in the window says why, and the call answers with it.
     registry::listen(cx);
-    let dispatched = handle.update(cx, |_, window, cx| {
-        registry::dispatch(&name, Some(args), window, cx)
+    let dispatched = handle.update(cx, |_, window, cx| match &focus {
+        Some(focus) => registry::dispatch_from(&name, Some(args), focus, window, cx),
+        None => registry::dispatch(&name, Some(args), window, cx),
     });
     let dispatched = dispatched.map_err(|_| {
         registry::declined(cx);
@@ -317,7 +347,44 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
         registry::Refused::Arguments(message) => bad_args("", message),
         registry::Refused::Unavailable(reason) => CallError::new(Code::NotAvailable, reason),
     })?;
-    Ok(Ran { window, before })
+    Ok(Ran {
+        name,
+        window,
+        before,
+    })
+}
+
+/// The keyboard's place in the tab `tab` of the window `window`, which the snapshot shows there.
+fn tab_focus(
+    snapshot: &WorkspaceSnapshot,
+    window: &str,
+    tab: &str,
+    cx: &App,
+) -> Result<gpui::FocusHandle, CallError> {
+    let shown = snapshot
+        .windows
+        .iter()
+        .filter(|shown| shown.id == window)
+        .flat_map(|shown| &shown.panes)
+        .flat_map(|pane| &pane.tabs)
+        .any(|shown| shown.id == tab);
+    let item = studio_workspace::workspaces(cx)
+        .into_iter()
+        .find(|(_, handle)| window_id(*handle) == window)
+        .and_then(|(workspace, _)| {
+            workspace
+                .read(cx)
+                .all_items()
+                .find(|item| tab_id(item.item_id()) == tab)
+                .map(|item| item.focus_handle(cx))
+        });
+    match item {
+        Some(focus) if shown => Ok(focus),
+        _ => Err(CallError::new(
+            Code::NotAvailable,
+            format!("{window} shows no tab {tab}. `view` lists the tabs it shows."),
+        )),
+    }
 }
 
 fn bad_args(field: &str, message: impl Into<String>) -> CallError {
@@ -331,9 +398,17 @@ fn bad_args(field: &str, message: impl Into<String>) -> CallError {
 /// window's focused element to its root. An action offered to agents has no handler the app
 /// registers for every window, which would act wherever it liked; `studio`'s registry test
 /// holds every offered action to that, so the window's own path is the whole answer.
-fn reaches(window: AnyWindowHandle, action: &dyn Action, cx: &mut App) -> bool {
+fn reaches(
+    window: AnyWindowHandle,
+    action: &dyn Action,
+    focus: Option<&gpui::FocusHandle>,
+    cx: &mut App,
+) -> bool {
     window
-        .update(cx, |_, window, cx| window.is_action_available(action, cx))
+        .update(cx, |_, window, cx| match focus {
+            Some(focus) => window.is_action_available_in(action, focus, cx),
+            None => window.is_action_available(action, cx),
+        })
         .unwrap_or(false)
 }
 
@@ -767,10 +842,10 @@ mod tests {
                 cx,
             )
         };
-        assert!(
-            cards(&in_front, cx).is_ok(),
-            "the window in front offers it"
-        );
+        // Offered there, it runs; this test's tab opens nothing for it, which the answer says.
+        let ran = cards(&in_front, cx).expect_err("the test's tab opens no cards");
+        assert_eq!(ran.code, Code::Declined, "the window in front offers it");
+        assert!(ran.message.contains("changed nothing"), "{}", ran.message);
         let refused = cards(&behind, cx).expect_err("not offered there");
         assert_eq!(refused.code, Code::NotAvailable, "{}", refused.message);
         let blank = call("do", json!({"name": "studio::GoBack", "window": ""}), cx)

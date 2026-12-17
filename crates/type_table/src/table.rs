@@ -33,6 +33,7 @@ use graph_store::{
 };
 use serde_json::Value;
 use studio_actions::blob::{ChooseFile, ClearValue};
+use studio_actions::graph::ShowView;
 use studio_actions::table::{
     AddFilter, Cancel, ClearFilters, ConfirmEdit, CopyAsStoredQuery, CopyCell, DeleteRow, EditCell,
     ExpandCell, FillColumn, FilterBySelection, FilterInWords, InsertRow, MoveDown, MoveLeft,
@@ -624,9 +625,6 @@ pub struct Opening {
     pub layout: ColumnLayout,
     /// The saved view the tab is (spec 024), by id: what it saves to and is named by.
     pub view: Option<String>,
-    /// The tab's own key, for a filtered table opened beside the type's own: it is
-    /// not the type's table, which stays as the person has it.
-    pub own_key: Option<String>,
 }
 
 pub struct TypeTable {
@@ -853,8 +851,6 @@ pub struct TypeTable {
     _subscriptions: Vec<Subscription>,
     /// The saved view this tab is (spec 024), by id; `None` is the type's own table.
     view_id: Option<String>,
-    /// The key of a filtered table opened beside the type's own.
-    own_key: Option<String>,
     /// How often the table drew, for the test that moving through the offers draws it and
     /// leaves the grid alone.
     #[cfg(test)]
@@ -1060,6 +1056,16 @@ impl FilterHost for TypeTable {
 }
 
 impl Item for TypeTable {
+    /// The view the table shows now, saved or not (spec 055, Tab state).
+    fn shows(&self, cx: &App) -> Option<studio_workspace::workspace_snapshot::TabShows> {
+        Some(studio_workspace::workspace_snapshot::TabShows::Set(
+            studio_workspace::workspace_snapshot::SetShows {
+                view: self.state(cx),
+                ids: None,
+            },
+        ))
+    }
+
     /// The row under the cursor, by id, and the first line in view: what Back puts back when it
     /// reopens this table after another preview replaced it (navigation.md, R3).
     fn place_state(&self, cx: &App) -> Option<Value> {
@@ -1190,17 +1196,17 @@ impl Item for TypeTable {
         Some(IconName::Table)
     }
 
-    fn dedupe_key(&self, _cx: &App) -> Option<SharedString> {
-        if let (Some(key), None) = (&self.own_key, &self.view_id) {
-            return Some(key.clone().into());
-        }
-        Some(
-            match &self.view_id {
-                Some(view) => crate::view_key(view, self.at_commit.as_deref()),
-                None => crate::table_key(&self.type_name, self.at_commit.as_deref()),
-            }
-            .into(),
-        )
+    /// The tab that shows what this one shows now (spec 055, Tab state).
+    fn dedupe_key(&self, cx: &App) -> Option<SharedString> {
+        Some(self.state(cx).tab_key(self.at_commit.as_deref()).into())
+    }
+
+    /// Opens what this tab shows now: its view, round-tripped.
+    fn link(&self, cx: &App) -> Option<studio_actions::Link> {
+        Some(studio_actions::Link::set(
+            self.state(cx),
+            self.at_commit.clone(),
+        ))
     }
 
     fn serialize(&self, _cx: &App) -> Option<SavedItem> {
@@ -1220,7 +1226,6 @@ impl Item for TypeTable {
                 "order": self.layout.order,
                 "widths": self.layout.widths,
                 "view": self.view_id,
-                "own_key": self.own_key,
             }),
         })
     }
@@ -1441,7 +1446,6 @@ impl TypeTable {
             diff_task: None,
             _subscriptions: subscriptions,
             view_id: opening.view,
-            own_key: opening.own_key,
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -1956,6 +1960,68 @@ impl TypeTable {
         self.reload(true, cx);
     }
 
+    /// The tab's state (spec 055, Tab state): the view it shows now, as a table, and the saved
+    /// view it is, by id and name. Its key, its link and what the workspace snapshot says of it
+    /// are made from it.
+    pub(crate) fn state(&self, cx: &App) -> studio_settings::SavedView {
+        studio_settings::SavedView {
+            id: self.view_id.clone().unwrap_or_default(),
+            name: self
+                .saved_self(cx)
+                .map(|view| view.name)
+                .unwrap_or_default(),
+            ..self.current_view()
+        }
+    }
+
+    /// `ShowView`: shows the view an action gives, as Revert shows the saved one, or refuses it
+    /// whole in an error toast, which is its decline, when the table cannot show all of it.
+    fn show_view(&mut self, action: &ShowView, _: &mut Window, cx: &mut Context<Self>) {
+        let mut view = action.view.clone();
+        if view.type_name.is_empty() {
+            view.type_name = self.type_name.clone();
+        }
+        if view.id.is_empty() {
+            view.id = self.view_id.clone().unwrap_or_default();
+        }
+        self.show_whole(&view, cx);
+    }
+
+    /// Shows `view` when it differs from what the table shows: what `OpenView` does with the tab
+    /// that shows its rows.
+    pub(crate) fn show_if_other(
+        &mut self,
+        view: &studio_settings::SavedView,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current_view().shows_as(view) {
+            self.show_whole(view, cx);
+        }
+    }
+
+    /// Shows `view` whole, or refuses it with why.
+    fn show_whole(&mut self, view: &studio_settings::SavedView, cx: &mut Context<Self>) {
+        let shown = self.state(cx);
+        let choices = self.filter_choices();
+        let groups = |key: &str| self.can_group_by(key);
+        let fit = crate::tab_view::Fit {
+            shown: &shown,
+            filter_keys: choices.iter().map(|(key, _, _)| key.clone()).collect(),
+            columns: &self.all_columns,
+            schema_read: self.schema.is_some(),
+            groups: Some(&groups),
+        };
+        match crate::tab_view::misfit(view, &fit) {
+            Some(reason) => match self.workspace.upgrade() {
+                Some(workspace) => workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(ToastKind::Error, reason, cx)
+                }),
+                None => studio_actions::registry::decline(reason, cx),
+            },
+            None => self.apply_view(view, cx),
+        }
+    }
+
     /// The type this table shows.
     pub(crate) fn type_name(&self) -> &str {
         &self.type_name
@@ -2046,8 +2112,6 @@ impl TypeTable {
     /// Makes this tab the saved view `id`: one saved from it as a new view.
     pub(crate) fn become_view(&mut self, id: String, cx: &mut Context<Self>) {
         self.view_id = Some(id);
-        // A filtered table saved as a view is that view's tab, found by the view's key.
-        self.own_key = None;
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
     }
@@ -10776,6 +10840,7 @@ impl Render for TypeTable {
                     );
                 }))
             })
+            .on_action(cx.listener(Self::show_view))
             // Only in a view's tab changed since it was saved, so the palette offers them there.
             .when(self.view_changed(cx), |table| {
                 table

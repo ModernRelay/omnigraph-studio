@@ -636,6 +636,28 @@ pub fn dispatch(
     Ok(())
 }
 
+/// Runs the action `name` with `args` as [`dispatch`] does, from the element `focus` tracks
+/// rather than from the window's keyboard: what the keyboard there would reach, without moving
+/// it. That element must have been drawn in the window's last frame; one not drawn (a tab behind
+/// another in its pane) reaches nothing.
+pub fn dispatch_from(
+    name: &str,
+    args: Option<serde_json::Value>,
+    focus: &gpui::FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), Refused> {
+    let action = cx.build_action(name, args).map_err(|error| match error {
+        gpui::ActionBuildError::NotFound { name } => Refused::Unknown(name.into()),
+        error => Refused::Arguments(error.to_string()),
+    })?;
+    if let Some(reason) = unavailable(action.as_ref(), cx) {
+        return Err(Refused::Unavailable(reason));
+    }
+    focus.dispatch_action(action.as_ref(), window, cx);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,6 +685,66 @@ mod tests {
             Some(Reach::Agents(AgentEffect::Window))
         );
         assert!(entry("studio::NoSuchAction").is_none());
+    }
+
+    /// Step 4 (spec 055, Tab state): agents reach a tab's view, a tab by its id and the canvas,
+    /// each changing only what the window shows; the canvas's person-only actions stay so.
+    #[test]
+    fn agents_reach_a_tabs_view_a_tab_and_the_canvas() {
+        for name in [
+            "studio_graph::OpenView",
+            "studio_graph::ShowView",
+            "studio::ActivateTab",
+            "studio_canvas::SelectNode",
+            "studio_canvas::ExpandNeighbourhood",
+            "studio_canvas::CollapseNodes",
+            "studio_canvas::ShowMore",
+            "studio_canvas::HideNodes",
+            "studio_canvas::ShowHidden",
+            "studio_canvas::PinNodes",
+            "studio_canvas::UnpinNodes",
+            "studio_canvas::FocusNode",
+            "studio_canvas::FollowFrom",
+            "studio_canvas::ZoomTo",
+            "studio_canvas::ZoomIn",
+            "studio_canvas::ZoomOut",
+            "studio_canvas::FitToWindow",
+            "studio_canvas::ResetLayout",
+        ] {
+            assert_eq!(
+                entry(name).map(Entry::reach),
+                Some(Reach::Agents(AgentEffect::Window)),
+                "{name}"
+            );
+        }
+        for name in [
+            "studio_canvas::ExpandNode",
+            "studio_canvas::FocusSelected",
+            "studio_canvas::FollowRelationship",
+            "studio_canvas::RerootHere",
+            "studio_table::AddFilter",
+            "studio_table::ClearFilters",
+        ] {
+            assert!(
+                matches!(entry(name).map(Entry::reach), Some(Reach::Person(_))),
+                "{name}: the person's key, whose addressed form agents run"
+            );
+        }
+        // The addressed forms need their target, so the palette lists the keys' forms alone.
+        for name in [
+            "studio_canvas::FocusNode",
+            "studio_canvas::FollowFrom",
+            "studio_canvas::ZoomTo",
+            "studio_graph::ShowView",
+            "studio_graph::OpenView",
+            "studio::ActivateTab",
+        ] {
+            let required = args(name).unwrap()["required"].clone();
+            assert!(
+                required.as_array().is_some_and(|fields| !fields.is_empty()),
+                "{name}: {required}"
+            );
+        }
     }
 
     /// No entry that agents reach writes a graph, or reaches outside the window but to saved

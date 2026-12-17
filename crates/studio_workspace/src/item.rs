@@ -184,6 +184,15 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
         None
     }
 
+    /// What the tab shows of its thing beyond its view, as the workspace snapshot describes it
+    /// (spec 055): a table's view, a canvas's walk. By identifiers and the values a view was
+    /// given, never rows or text read. `None` for a tab with nothing more to describe. Asked
+    /// whenever the tab notifies while an agent reads the snapshot, so it reads what it needs
+    /// cheaply.
+    fn shows(&self, _cx: &App) -> Option<crate::workspace_snapshot::TabShows> {
+        None
+    }
+
     /// The item has unsaved work; closing asks first, and the next preview does not take its
     /// place (spec 020). Asked when a preview would replace the tab, and when the tab says its
     /// state changed ([`ItemEvent::UpdateTab`]), which keeps it.
@@ -229,6 +238,7 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
 
 pub trait ItemHandle: 'static {
     fn item_id(&self) -> EntityId;
+    fn boxed_clone(&self) -> Box<dyn ItemHandle>;
     fn to_any(&self) -> AnyView;
     fn tab_title(&self, cx: &App) -> SharedString;
     fn tab_icon(&self, cx: &App) -> Option<IconName>;
@@ -243,6 +253,9 @@ pub trait ItemHandle: 'static {
     fn restore_place(&self, state: &serde_json::Value, window: &mut Window, cx: &mut App);
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind>;
     fn inspected(&self, cx: &mut App) -> Option<Inspected>;
+    fn shows(&self, cx: &App) -> Option<crate::workspace_snapshot::TabShows>;
+    /// Calls `on_notify` whenever the item notifies, until the subscription is dropped.
+    fn observe(&self, on_notify: Box<dyn Fn(&mut App)>, cx: &mut App) -> gpui::Subscription;
     fn is_dirty(&self, cx: &App) -> bool;
     fn is_stale(&self, cx: &App) -> bool;
     fn focus_handle(&self, cx: &App) -> FocusHandle;
@@ -256,6 +269,10 @@ pub trait ItemHandle: 'static {
 impl<T: Item> ItemHandle for Entity<T> {
     fn item_id(&self) -> EntityId {
         self.entity_id()
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ItemHandle> {
+        Box::new(self.clone())
     }
 
     fn to_any(&self) -> AnyView {
@@ -312,6 +329,14 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn inspected(&self, cx: &mut App) -> Option<Inspected> {
         self.update(cx, |item, cx| item.inspected(cx))
+    }
+
+    fn shows(&self, cx: &App) -> Option<crate::workspace_snapshot::TabShows> {
+        self.read(cx).shows(cx)
+    }
+
+    fn observe(&self, on_notify: Box<dyn Fn(&mut App)>, cx: &mut App) -> gpui::Subscription {
+        cx.observe(self, move |_, cx| on_notify(cx))
     }
 
     fn is_dirty(&self, cx: &App) -> bool {

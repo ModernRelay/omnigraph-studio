@@ -46,7 +46,7 @@ use studio_actions::workspace::{
     Refresh, SplitDown, SplitLeft, SplitRight, SplitUp, ToggleActivity, ToggleFocusMode,
     ToggleInspector, TogglePinTab, ToggleSidebar, ToggleZoom,
 };
-use studio_actions::workspace::{CloseTab, OpenViewAt};
+use studio_actions::workspace::{ActivateTab, CloseTab, OpenViewAt};
 use studio_actions::{ViewKind, ViewLink};
 use studio_settings::{BottomDockLayout, ServerEnvironment, StudioSettings};
 use studio_ui::ds::IconButton;
@@ -1931,6 +1931,41 @@ impl Workspace {
             }
             None => false,
         }
+    }
+
+    /// Brings the tab the workspace snapshot names `tab` (`tab:<n>`) to the front of its pane, and
+    /// gives its pane the keyboard (spec 055). A tab of a graph open behind, or one the window does
+    /// not have, is refused with an error that says why; one in front already is declined, and
+    /// takes the keyboard.
+    pub fn activate_tab(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let named = |id: EntityId| crate::workspace_snapshot::tab_id(id) == tab;
+        let shown = self.panes.iter().find_map(|pane| {
+            let index = pane.items.iter().position(|item| named(item.item_id()))?;
+            Some((pane.id, index, pane.active == index))
+        });
+        if let Some((pane, index, active)) = shown {
+            if active && pane == self.active_pane {
+                studio_actions::registry::decline(format!("{tab} is in front already."), cx);
+            }
+            self.activate_in(pane, index, true, window, cx);
+            return;
+        }
+        let behind = self.parked.iter().find_map(|parked| {
+            parked
+                .panes
+                .iter()
+                .flat_map(|pane| pane.items.iter())
+                .any(|item| named(item.item_id()))
+                .then(|| parked.session.clone())
+        });
+        let message = match behind {
+            Some(session) => format!(
+                "{tab} is a tab of {}, which is open behind the graph this window shows: show it with studio::ShowListedGraph first.",
+                session.read(cx).overrides_key()
+            ),
+            None => format!("This window has no tab {tab}. `view` lists the tabs it shows."),
+        };
+        self.show_toast(ToastKind::Error, message, cx);
     }
 
     /// Closes the tab the workspace snapshot names `tab` (`tab:<n>`), wherever it is in this
@@ -6041,6 +6076,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, action: &CloseTab, window, cx| {
                 this.close_tab(&action.tab, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &ActivateTab, window, cx| {
+                this.activate_tab(&action.tab, window, cx);
             }))
             // The person's key or click on a tab another program opened: the tab no longer says so.
             .when(!self.opened_by_program.is_empty(), |root| {

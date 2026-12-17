@@ -1,14 +1,32 @@
 //! The canvas's actions that name their nodes by id: what a person reached only by pointer
 //! (selecting a node, expanding several nodes' neighbourhoods, collapsing, showing more,
-//! hiding, pinning, starting a walk from a node), from the palette and by the marked nodes.
+//! hiding, pinning, starting a walk from a node), from the palette and by the marked nodes; and
+//! the addressed forms of the keys that act on the selected node (focusing, following a
+//! relationship) and of the zoom keys, which agents run through the control socket (spec 055).
+//! A key and its addressed form run one handler: the key with the selected node, the form with
+//! the node it names. A node named that the canvas does not draw is refused in words.
 
 use studio_actions::NodeId;
 use studio_actions::canvas::{
-    CollapseNodes, ExpandNeighbourhood, HideNodes, PinNodes, RerootHere, SelectNode, ShowHidden,
-    ShowMore, UnpinNodes,
+    CollapseNodes, ExpandNeighbourhood, FocusNode, FollowFrom, HideNodes, PinNodes, RerootHere,
+    SelectNode, ShowHidden, ShowMore, UnpinNodes, ZoomTo,
+};
+use studio_workspace::ToastKind;
+use studio_workspace::workspace_snapshot::{
+    CanvasShows, NodeRelationship, RelationshipLimit, TabShows,
 };
 
 use super::*;
+
+/// The most nodes a refusal names before it counts the rest.
+const NAMED_AT_MOST: usize = 3;
+
+pub(crate) fn node_id(node: &NodeRef) -> NodeId {
+    NodeId {
+        type_name: node.type_name.clone(),
+        id: node.id.clone(),
+    }
+}
 
 fn node_ref(node: &NodeId) -> NodeRef {
     NodeRef::new(node.type_name.clone(), node.id.clone())
@@ -31,6 +49,58 @@ impl GraphCanvas {
         self.selected.iter().cloned().collect()
     }
 
+    /// Says why an action does nothing: an error toast in the canvas's window, which is the
+    /// action's decline for a program that ran it (spec 055); without a workspace, as a canvas
+    /// drawn alone in a test, the decline alone.
+    fn refuse(&self, reason: String, window: &mut Window, cx: &mut Context<Self>) {
+        match studio_workspace::workspace_for(window) {
+            Some(workspace) => workspace.update(cx, |workspace, cx| {
+                workspace.show_toast(ToastKind::Error, reason, cx)
+            }),
+            None => studio_actions::registry::decline(reason, cx),
+        }
+    }
+
+    /// The nodes named that the canvas does not draw, in words; none when it draws them all.
+    fn undrawn(&self, nodes: &[NodeId]) -> Option<String> {
+        let missing: Vec<String> = nodes
+            .iter()
+            .filter(|node| self.index_of(&SceneId::Node(node_ref(node))).is_none())
+            .map(|node| format!("{} {}", node.type_name, node.id))
+            .collect();
+        let named = missing
+            .iter()
+            .take(NAMED_AT_MOST)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        match missing.len() {
+            0 => None,
+            1 => Some(format!("{named} is not drawn on this canvas.")),
+            n if n <= NAMED_AT_MOST => Some(format!("{named} are not drawn on this canvas.")),
+            n => Some(format!(
+                "{named} and {} more are not drawn on this canvas.",
+                n - NAMED_AT_MOST
+            )),
+        }
+    }
+
+    /// Refuses an action that names nodes the canvas does not draw; whether it did.
+    fn refused_undrawn(
+        &self,
+        nodes: &[NodeId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.undrawn(nodes) {
+            Some(reason) => {
+                self.refuse(reason, window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The nodes among [`Self::target_ids`].
     fn target_nodes(&self, nodes: &[NodeId]) -> Vec<NodeRef> {
         self.target_ids(nodes)
@@ -45,7 +115,7 @@ impl GraphCanvas {
     pub(crate) fn select_node(
         &mut self,
         action: &SelectNode,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // None named: the node the walk starts from.
@@ -57,8 +127,10 @@ impl GraphCanvas {
         } else {
             NodeRef::new(action.type_name.clone(), action.id.clone())
         };
-        let id = SceneId::Node(node);
-        if let Some(index) = self.index_of(&id) {
+        if self.refused_undrawn(&[node_id(&node)], window, cx) {
+            return;
+        }
+        if let Some(index) = self.index_of(&SceneId::Node(node)) {
             self.select(Some(index), cx);
         }
     }
@@ -76,6 +148,9 @@ impl GraphCanvas {
             return;
         }
         let expansion = &action.expansion;
+        if self.refused_undrawn(&expansion.nodes, window, cx) {
+            return;
+        }
         let nodes = self.target_nodes(&expansion.nodes);
         if nodes.is_empty() {
             return;
@@ -105,9 +180,12 @@ impl GraphCanvas {
     pub(crate) fn collapse_nodes(
         &mut self,
         action: &CollapseNodes,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_undrawn(&action.nodes, window, cx) {
+            return;
+        }
         let ids = self.target_ids(&action.nodes);
         self.close_all(&ids, cx);
     }
@@ -116,25 +194,47 @@ impl GraphCanvas {
     pub(crate) fn show_more_of(
         &mut self,
         action: &ShowMore,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(key) = self.more_key(action, cx) {
-            self.show_more(key, cx);
+        if let Some(node) = &action.node
+            && self.refused_undrawn(std::slice::from_ref(node), window, cx)
+        {
+            return;
         }
+        match self.more_key(action, cx) {
+            Some(key) => self.show_more(key, cx),
+            None => {
+                if let (Some(node), Some(relationship)) = (&action.node, &action.relationship) {
+                    let reason = format!("{} has no relationship {relationship}.", node.type_name);
+                    self.refuse(reason, window, cx);
+                }
+            }
+        }
+    }
+
+    /// The relationship `relationship` (`out:ReportsTo`) of `node`'s type, by the schema.
+    fn relationship_of(
+        &self,
+        node: &NodeRef,
+        relationship: &str,
+        cx: &App,
+    ) -> Option<gq_language::RelationshipGroup> {
+        let schema = self.session.read(cx).schema_model()?;
+        schema
+            .relationships_of(&node.type_name)
+            .iter()
+            .find(|group| graph_store::relationship_key(group) == relationship)
+            .cloned()
     }
 
     /// The relationship an action shows more of: the one named, else the selected one's.
     fn more_key(&self, action: &ShowMore, cx: &App) -> Option<GroupKey> {
         match (&action.node, &action.relationship) {
             (Some(node), Some(relationship)) => {
-                let schema = self.session.read(cx).schema_model()?;
-                let group = schema
-                    .relationships_of(&node.type_name)
-                    .iter()
-                    .find(|group| graph_store::relationship_key(group) == *relationship)?
-                    .clone();
-                Some(GroupKey::new(node_ref(node), group))
+                let node = node_ref(node);
+                let group = self.relationship_of(&node, relationship, cx)?;
+                Some(GroupKey::new(node, group))
             }
             _ => match self.selected.as_ref()? {
                 SceneId::Hub(key) | SceneId::More(key) => Some(key.clone()),
@@ -146,11 +246,14 @@ impl GraphCanvas {
     pub(crate) fn hide_nodes(
         &mut self,
         action: &HideNodes,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A query's result picture draws its result whole.
         if !self.draws_exploration() {
+            return;
+        }
+        if self.refused_undrawn(&action.nodes, window, cx) {
             return;
         }
         let root = self.exploration.read(cx).root().cloned();
@@ -181,7 +284,15 @@ impl GraphCanvas {
         }
     }
 
-    pub(crate) fn pin_nodes(&mut self, action: &PinNodes, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pin_nodes(
+        &mut self,
+        action: &PinNodes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refused_undrawn(&action.nodes, window, cx) {
+            return;
+        }
         let ids = self.target_ids(&action.nodes);
         self.pin_marked(&ids, cx);
     }
@@ -189,11 +300,185 @@ impl GraphCanvas {
     pub(crate) fn unpin_nodes(
         &mut self,
         action: &UnpinNodes,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_undrawn(&action.nodes, window, cx) {
+            return;
+        }
         let ids = self.target_ids(&action.nodes);
         self.unpin(&ids, cx);
+    }
+
+    /// F's addressed form: centres and zooms on the node named.
+    pub(crate) fn focus_node(
+        &mut self,
+        action: &FocusNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let node = NodeId {
+            type_name: action.type_name.clone(),
+            id: action.id.clone(),
+        };
+        if self.refused_undrawn(std::slice::from_ref(&node), window, cx) {
+            return;
+        }
+        if let Some(index) = self.index_of(&SceneId::Node(node_ref(&node))) {
+            self.focus_at(index, cx);
+        }
+    }
+
+    /// ⌥↵'s addressed form: follows the relationship named from the node named, by its pill, or
+    /// on along the relationship the node was reached through.
+    pub(crate) fn follow_from(
+        &mut self,
+        action: &FollowFrom,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let named = NodeId {
+            type_name: action.type_name.clone(),
+            id: action.id.clone(),
+        };
+        if self.refused_undrawn(std::slice::from_ref(&named), window, cx) {
+            return;
+        }
+        let node = node_ref(&named);
+        let start = match &action.relationship {
+            None => self.index_of(&SceneId::Node(node.clone())),
+            Some(relationship) => {
+                let Some(group) = self.relationship_of(&node, relationship, cx) else {
+                    let reason = format!("{} has no relationship {relationship}.", node.type_name);
+                    self.refuse(reason, window, cx);
+                    return;
+                };
+                let pill = self.index_of(&SceneId::Hub(GroupKey::new(node.clone(), group)));
+                if pill.is_none() {
+                    let reason = format!(
+                        "{} {} shows no {relationship} on this canvas: expand it first.",
+                        node.type_name, node.id
+                    );
+                    self.refuse(reason, window, cx);
+                    return;
+                }
+                pill
+            }
+        };
+        let started = start.is_some_and(|index| self.start_follow(index, cx));
+        if !started {
+            let reason = match &action.relationship {
+                Some(relationship) => format!(
+                    "{relationship} is not a relationship to one node, which is what is followed."
+                ),
+                None => format!(
+                    "{} {} was not reached through a relationship to one node: name the relationship to follow.",
+                    node.type_name, node.id
+                ),
+            };
+            self.refuse(reason, window, cx);
+        }
+    }
+
+    /// The zoom keys' addressed form: zooms to the level named, within the canvas's reach.
+    pub(crate) fn zoom_to_level(
+        &mut self,
+        action: &ZoomTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !action.zoom.is_finite() || action.zoom <= 0. {
+            let reason = format!(
+                "{} is not a zoom: 1 draws the chips at their own size.",
+                action.zoom
+            );
+            self.refuse(reason, window, cx);
+            return;
+        }
+        self.zoom_to(action.zoom, window, cx);
+    }
+
+    /// The canvas as the workspace snapshot describes it (spec 055); none for the schema's map,
+    /// which has its own view.
+    pub(crate) fn described(&self, cx: &App) -> Option<TabShows> {
+        if self.schema_walk.is_some() {
+            return None;
+        }
+        let state = self.exploration.read(cx).state();
+        let root = self.walk.as_ref().map(|(root, _)| node_id(root));
+        let expanded = match (&state.root, self.draws_exploration()) {
+            (Some(root), true) => state
+                .expanded
+                .iter()
+                .filter(|path| path.ends_at_node())
+                .map(|path| node_id(path.node(root)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut relationships: Vec<NodeRelationship> = match (&state.root, self.draws_exploration())
+        {
+            (Some(root), true) => state
+                .expanded
+                .iter()
+                .filter_map(|path| {
+                    Some(NodeRelationship {
+                        node: node_id(path.node(root)),
+                        relationship: graph_store::relationship_key(path.last_group()?),
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        relationships.sort();
+        relationships.dedup();
+        let nodes = |ids: &mut dyn Iterator<Item = &SceneId>| -> Vec<NodeId> {
+            ids.filter_map(|id| match id {
+                SceneId::Node(node) => Some(node_id(node)),
+                _ => None,
+            })
+            .collect()
+        };
+        let mut limits: Vec<RelationshipLimit> = self
+            .hub_limits
+            .iter()
+            .filter(|(key, _)| key.within.is_none())
+            .map(|(key, drawn)| RelationshipLimit {
+                node: node_id(&key.node),
+                relationship: graph_store::relationship_key(&key.group),
+                drawn: *drawn,
+            })
+            .collect();
+        limits.sort_by(|a, b| {
+            (&a.node.type_name, &a.node.id, &a.relationship).cmp(&(
+                &b.node.type_name,
+                &b.node.id,
+                &b.relationship,
+            ))
+        });
+        // A pin's key names a node as `node:<type>/<id>`; a relationship's pill is not a node.
+        let pinned = self
+            .pinned
+            .keys()
+            .filter_map(|key| key.strip_prefix("node:")?.split_once('/'))
+            .map(|(type_name, id)| NodeId {
+                type_name: type_name.to_owned(),
+                id: id.to_owned(),
+            })
+            .collect();
+        Some(TabShows::Canvas(CanvasShows {
+            root,
+            expanded: CanvasShows::ordered(expanded),
+            relationships,
+            limits,
+            selected: nodes(&mut self.selected.iter()).into_iter().next(),
+            marked: CanvasShows::ordered(nodes(&mut self.marked.iter())),
+            hidden: CanvasShows::ordered(self.hidden.iter().map(node_id).collect()),
+            pinned: CanvasShows::ordered(pinned),
+            drawn: self.node_count,
+            fitted: !self.camera_touched || self.fit_pending,
+            center: [self.center.x.round() as i64, self.center.y.round() as i64],
+            zoom: self.zoom,
+        }))
     }
 
     /// Starts a walk from the selected node in a tab of its own, as the tree's Re-root does and

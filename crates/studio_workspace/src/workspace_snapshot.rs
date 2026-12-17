@@ -2,12 +2,14 @@
 //! window's graph and branch, the other graphs it has open, its panes and their tabs, and every
 //! graph's saved views, by identifiers only: a tab is its thing, its view, its link and the
 //! commit it holds, never its title, rows or text, which can hold the graph's values. An agent
-//! reads those with the `omnigraph` CLI, under the server's policy.
+//! reads those with the `omnigraph` CLI, under the server's policy. A tab also says what it
+//! shows of its thing beyond its view ([`TabShows`]): a table's view, as a saved view is written,
+//! and a canvas's walk, by node ids.
 //!
 //! [`SnapshotRevision`] holds the last snapshot and its revision, which rises by one on every
 //! change to what the snapshot describes. It compares a new snapshot with the last after each
 //! change to a window, a graph's session or the settings, once the app's effects have flushed,
-//! and says so with [`RevisionChanged`]. Nothing is described until something asks for it
+//! and says so with [`RevisionChanged`]: a window, a graph's session, a tab or the settings. Nothing is described until something asks for it
 //! ([`SnapshotRevision::global`]), so a Studio no agent reads pays nothing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,8 +19,8 @@ use gpui::{
     Subscription,
 };
 use serde::Serialize;
-use studio_actions::views::ViewShape;
-use studio_actions::{Link, Thing, ViewKind};
+use studio_actions::views::{SavedView, ViewShape};
+use studio_actions::{Link, NodeId, Thing, ViewKind};
 use studio_settings::StudioSettings;
 
 use crate::link::{Target, link_to};
@@ -89,6 +91,94 @@ pub struct TabSnapshot {
     pub at_commit: Option<String>,
     /// The tab holds work that is not saved: closing it asks first.
     pub unsaved: bool,
+    /// What the tab shows of its thing beyond its view; none for a tab with nothing more to
+    /// describe.
+    pub shows: Option<TabShows>,
+}
+
+/// What a tab shows of its thing beyond its view (spec 055), so an agent sees what its actions
+/// changed: written as those actions take it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabShows {
+    /// A set of a type's rows (a table, cards): its state, the one source of the tab's identity,
+    /// its link and this description (spec 055, Tab state).
+    Set(SetShows),
+    /// A canvas.
+    Canvas(CanvasShows),
+}
+
+/// A tab of a type's rows as the snapshot describes it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SetShows {
+    /// The view it shows now, saved or not, as `studio_graph::OpenView`, `ShowView` and
+    /// `CreateView` take one: its type, filters, order, grouping, columns and shape, and the id
+    /// of the saved view the tab is. Its filters hold the values the person or a program gave
+    /// them, never rows read.
+    pub view: SavedView,
+    /// The rows it holds when they were listed by id (a pick of rows shown as cards), rather than
+    /// selected by filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+}
+
+/// A canvas as the snapshot describes it: its walk by node ids, and its view.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CanvasShows {
+    /// The node the walk starts from; none on a query result's canvas.
+    pub root: Option<NodeId>,
+    /// The nodes the walk opened, each once, ordered by type and id: their relationships show
+    /// as pills.
+    pub expanded: Vec<NodeId>,
+    /// The relationships the walk opened, each once, ordered by node and relationship: their
+    /// neighbours show.
+    pub relationships: Vec<NodeRelationship>,
+    /// How many of a relationship's neighbours are drawn, where more were asked for than the
+    /// canvas's own step ("+K more", `ShowMore`), ordered by node and relationship.
+    pub limits: Vec<RelationshipLimit>,
+    /// The node selected; none when nothing is, or a relationship is.
+    pub selected: Option<NodeId>,
+    /// The nodes marked together, ordered by type and id.
+    pub marked: Vec<NodeId>,
+    /// The nodes hidden from the canvas until Show hidden, ordered by type and id.
+    pub hidden: Vec<NodeId>,
+    /// The nodes kept where they were dragged or pinned, ordered by type and id.
+    pub pinned: Vec<NodeId>,
+    /// How many nodes are drawn.
+    pub drawn: usize,
+    /// The view fits the whole walk, and fits it again as it grows; false once it is moved or
+    /// zoomed.
+    pub fitted: bool,
+    /// The point the view is centred on, in the canvas's own units, rounded.
+    pub center: [i64; 2],
+    /// The zoom the view is at, or gliding to: 1 draws chips at their own size.
+    pub zoom: f32,
+}
+
+/// One node's relationship on a canvas ([`CanvasShows::relationships`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct NodeRelationship {
+    pub node: NodeId,
+    /// The relationship with its direction from the node: `out:WorksAt`.
+    pub relationship: String,
+}
+
+/// One relationship's limit on a canvas ([`CanvasShows::limits`]).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RelationshipLimit {
+    pub node: NodeId,
+    /// The relationship with its direction from the node: `out:WorksAt`.
+    pub relationship: String,
+    pub drawn: usize,
+}
+
+impl CanvasShows {
+    /// Puts `nodes` in the order the snapshot gives them, each once.
+    pub fn ordered(mut nodes: Vec<NodeId>) -> Vec<NodeId> {
+        nodes.sort_by(|a, b| (&a.type_name, &a.id).cmp(&(&b.type_name, &b.id)));
+        nodes.dedup();
+        nodes
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -204,7 +294,9 @@ impl SnapshotRevision {
         }
     }
 
-    /// Watches every workspace and every open graph's session, and lets go of those gone.
+    /// Watches every workspace, every open graph's session and every tab shown, and lets go of
+    /// those gone: a tab describes what it shows ([`TabShows`]), which changes without its
+    /// workspace's knowing (a canvas's walk, a table's filters).
     fn watch(&mut self, cx: &mut Context<Self>) {
         let mut seen = HashSet::new();
         for (workspace, _) in workspaces(cx) {
@@ -214,6 +306,21 @@ impl SnapshotRevision {
                 .into_iter()
                 .map(|(session, _)| session)
                 .collect();
+            let tabs: Vec<Box<dyn ItemHandle>> = workspace
+                .read(cx)
+                .all_items()
+                .map(|item| item.boxed_clone())
+                .collect();
+            for tab in tabs {
+                seen.insert(tab.item_id());
+                self.watched.entry(tab.item_id()).or_insert_with(|| {
+                    let this = cx.entity().downgrade();
+                    let owe = Box::new(move |cx: &mut App| {
+                        this.update(cx, |this, cx| this.owe(cx)).ok();
+                    });
+                    tab.observe(owe, cx)
+                });
+            }
             seen.insert(workspace.entity_id());
             self.watched
                 .entry(workspace.entity_id())
@@ -411,6 +518,7 @@ fn describe_tab(item: &dyn ItemHandle, target: Option<&Target>, cx: &App) -> Tab
         link,
         at_commit: item.held_at(cx),
         unsaved: item.is_dirty(cx),
+        shows: item.shows(cx),
     }
 }
 
@@ -436,6 +544,7 @@ mod tests {
         title: String,
         at_commit: Option<String>,
         dirty: bool,
+        shows: Option<TabShows>,
         focus_handle: FocusHandle,
     }
 
@@ -472,6 +581,10 @@ mod tests {
 
         fn is_dirty(&self, _: &App) -> bool {
             self.dirty
+        }
+
+        fn shows(&self, _: &App) -> Option<TabShows> {
+            self.shows.clone()
         }
     }
 
@@ -533,6 +646,7 @@ mod tests {
                     title,
                     at_commit: None,
                     dirty: false,
+                    shows: None,
                     focus_handle: cx.focus_handle(),
                 })
                 .expect("opened")
@@ -555,7 +669,9 @@ mod tests {
 
     /// The snapshot names the window's graph and branch, its panes and tabs by what they show
     /// and how, with a link that opens each again, and the graph's saved views; never a tab's
-    /// title or a view's filter values, which hold the graph's data.
+    /// title, which holds the graph's data, or a saved view's filters, which its tab says when it
+    /// is open. A table's tab says the view it shows, its filters' values with it, as the person
+    /// or an agent gave them.
     #[gpui::test]
     fn the_snapshot_names_what_is_shown_and_holds_no_values(cx: &mut TestAppContext) {
         let (workspace, session, cx) = window_with_graph(cx);
@@ -572,7 +688,22 @@ mod tests {
             ViewKind::Table,
             cx,
         );
-        held.update(cx, |held, _| held.at_commit = Some("c42".into()));
+        let filtered = SavedView {
+            type_name: "Person".into(),
+            filters: vec![SavedFilter {
+                property: "name".into(),
+                op: "eq".into(),
+                value: "Grace".into(),
+            }],
+            ..SavedView::default()
+        };
+        held.update(cx, |held, _| {
+            held.at_commit = Some("c42".into());
+            held.shows = Some(TabShows::Set(SetShows {
+                view: filtered.clone(),
+                ids: None,
+            }));
+        });
         page.update(cx, |page, _| page.dirty = true);
         save_view(
             &graph,
@@ -631,6 +762,17 @@ mod tests {
             serde_json::json!({"node": {"type": "Person", "id": "p1"}})
         );
         assert_eq!(value["windows"][0]["panes"][0]["tabs"][1]["view"], "table");
+        assert_eq!(
+            value["windows"][0]["panes"][0]["tabs"][1]["shows"],
+            serde_json::json!({"set": {
+                "view": {"name": "", "type": "Person", "filters": [{"property": "name", "op": "eq", "value": "Grace"}]},
+            }}),
+            "the view the table shows, as CreateView takes one"
+        );
+        assert_eq!(
+            value["windows"][0]["panes"][0]["tabs"][0]["shows"],
+            serde_json::Value::Null
+        );
     }
 
     /// The revision rises by one on each change to what the snapshot describes, once the
@@ -685,6 +827,28 @@ mod tests {
         });
         rises(&mut last, "work left unsaved in a tab", cx);
 
+        // A tab's own state changes without its workspace's knowing: the tab notifies.
+        first.update(cx, |first, cx| {
+            first.shows = Some(TabShows::Canvas(CanvasShows {
+                root: None,
+                expanded: Vec::new(),
+                relationships: Vec::new(),
+                limits: Vec::new(),
+                selected: None,
+                marked: Vec::new(),
+                hidden: Vec::new(),
+                pinned: Vec::new(),
+                drawn: 3,
+                fitted: true,
+                center: [0, 0],
+                zoom: 1.,
+            }));
+            cx.notify();
+        });
+        rises(&mut last, "what a tab shows", cx);
+        first.update(cx, |_, cx| cx.notify());
+        assert_eq!(revision(cx), last, "a tab drawn again, showing the same");
+
         session.update(cx, |session, cx| session.set_branch("dev".into(), cx));
         rises(&mut last, "the graph on another branch", cx);
 
@@ -735,6 +899,7 @@ mod tests {
             link: Some(format!("omnigraph-studio://type?{}", "x".repeat(600))),
             at_commit: None,
             unsaved: false,
+            shows: None,
         };
         WindowSnapshot {
             id: format!("window:{n}"),
