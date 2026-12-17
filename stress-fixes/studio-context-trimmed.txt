@@ -1,0 +1,338 @@
+$ cargo test -p agent_chat --lib -- the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out --nocapture
+(a window whose graph has 400 node types of 9 properties each, ~140 KB of schema; another window shows server:https://studio.test/topics)
+
+--- message 1: the <studio-context> block as the agent was given it, verbatim (32194 bytes; bound 32,768) ---
+<studio-context>
+What the person is looking at in Omnigraph Studio as they send this message, as `omnigraph-studio view` describes it:
+{"revision":1,"windows":[{"id":"window:4294967297","focused":false,"graph":"server:http://127.0.0.1:8787/knowledge","branch":"main","cli":null,"schema":{"state":"loaded","nodes":[{"type":"Type000","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type001","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type002","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type003","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type004","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type005","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type006","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type007","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type008","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type009","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type010","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type011","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type012","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type013","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type014","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type015","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type016","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type017","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type018","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type019","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type020","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type021","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type022","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type023","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type024","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type025","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type026","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type027","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type028","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type029","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type030","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type031","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type032","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type033","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type034","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type035","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type036","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type037","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type038","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type039","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type040","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type041","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type042","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type043","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type044","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type045","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type046","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type047","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type048","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type049","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type050","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type051","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type052","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type053","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type054","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type055","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type056","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type057","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type058","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type059","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type060","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type061","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type062","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type063","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type064","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type065","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type066","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type067","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type068","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type069","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type070","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type071","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type072","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type073","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type074","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type075","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type076","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type077","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type078","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type079","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]},{"type":"Type080","key":"slug","properties":[{"name":"slug","type":"String"},{"name":"property_0","type":"String?"},{"name":"property_1","type":"String?"},{"name":"property_2","type":"String?"},{"name":"property_3","type":"String?"},{"name":"property_4","type":"String?"},{"name":"property_5","type":"String?"},{"name":"property_6","type":"String?"},{"name":"property_7","type":"String?"}]}],"edges":[]},"behind":[],"active_pane":0,"panes":[{"active":null,"tabs":[]}]}],"views":{},"others":[],"left_out":[{"path":"/others","count":1},{"path":"/windows/0/schema/nodes","count":319}]}
+</studio-context>
+
+--- its chip ---
+Looking at: knowledge, main · 319 node types, 1 other window left out
+
+--- the same JSON, pretty-printed, the kept node types after the first two elided ---
+{
+  "revision": 1,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": false,
+      "graph": "server:http://127.0.0.1:8787/knowledge",
+      "branch": "main",
+      "cli": null,
+      "schema": {
+        "state": "loaded",
+        "nodes": [
+          {
+            "type": "Type000",
+            "key": "slug",
+            "properties": [
+              {
+                "name": "slug",
+                "type": "String"
+              },
+              {
+                "name": "property_0",
+                "type": "String?"
+              },
+              {
+                "name": "property_1",
+                "type": "String?"
+              },
+              {
+                "name": "property_2",
+                "type": "String?"
+              },
+              {
+                "name": "property_3",
+                "type": "String?"
+              },
+              {
+                "name": "property_4",
+                "type": "String?"
+              },
+              {
+                "name": "property_5",
+                "type": "String?"
+              },
+              {
+                "name": "property_6",
+                "type": "String?"
+              },
+              {
+                "name": "property_7",
+                "type": "String?"
+              }
+            ]
+          },
+          {
+            "type": "Type001",
+            "key": "slug",
+            "properties": [
+              {
+                "name": "slug",
+                "type": "String"
+              },
+              {
+                "name": "property_0",
+                "type": "String?"
+              },
+              {
+                "name": "property_1",
+                "type": "String?"
+              },
+              {
+                "name": "property_2",
+                "type": "String?"
+              },
+              {
+                "name": "property_3",
+                "type": "String?"
+              },
+              {
+                "name": "property_4",
+                "type": "String?"
+              },
+              {
+                "name": "property_5",
+                "type": "String?"
+              },
+              {
+                "name": "property_6",
+                "type": "String?"
+              },
+              {
+                "name": "property_7",
+                "type": "String?"
+              }
+            ]
+          },
+          "… 79 more kept node types …"
+        ],
+        "edges": []
+      },
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": null,
+          "tabs": []
+        }
+      ]
+    }
+  ],
+  "views": {},
+  "others": [],
+  "left_out": [
+    {
+      "path": "/others",
+      "count": 1
+    },
+    {
+      "path": "/windows/0/schema/nodes",
+      "count": 319
+    }
+  ]
+}
+
+--- message 2: the window switched to a small graph; the other window is named ---
+{
+  "revision": 3,
+  "windows": [
+    {
+      "id": "window:4294967297",
+      "focused": false,
+      "graph": "server:https://studio.test/scratch",
+      "branch": "main",
+      "cli": null,
+      "schema": {
+        "state": "failed"
+      },
+      "behind": [
+        {
+          "graph": "server:http://127.0.0.1:8787/knowledge",
+          "branch": "main"
+        }
+      ],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": null,
+          "tabs": []
+        }
+      ]
+    }
+  ],
+  "views": {},
+  "others": [
+    {
+      "id": "window:4294967298",
+      "focused": false,
+      "graph": "server:https://studio.test/topics",
+      "branch": "main"
+    }
+  ]
+}
+
+
+--- studio_workspace a_long_list_in_a_tab_gives_way_and_no_tab_does: a window of three tabs, one a canvas
+    whose description holds 1,208 relationships and 89 expanded nodes (the field #237 adds; here written
+    into the JSON), within 32 KiB - 512. Long strings and lists elided for reading; the rest as written. ---
+{
+  "revision": 0,
+  "windows": [
+    {
+      "id": "window:1",
+      "focused": true,
+      "graph": "server:http://127.0.0.1:8787/dev",
+      "branch": "main",
+      "cli": {
+        "target": "dense",
+        "graph": "dense"
+      },
+      "schema": {
+        "state": "loaded",
+        "nodes": [
+          {
+            "type": "Type0",
+            "key": "property_0",
+            "properties": [
+              {
+                "name": "property_0",
+                "type": "String?"
+              },
+              {
+                "name": "property_1",
+                "type": "String?"
+              },
+              {
+                "name": "property_2",
+                "type": "String?"
+              },
+              {
+                "name": "property_3",
+                "type": "String?"
+              },
+              {
+                "name": "property_4",
+                "type": "String?"
+              },
+              {
+                "name": "property_5",
+                "type": "String?"
+              }
+            ]
+          },
+          {
+            "type": "Type1",
+            "key": "property_0",
+            "properties": "[… 6 properties, all kept …]"
+          },
+          {
+            "type": "Type2",
+            "key": "property_0",
+            "properties": "[… 6 properties, all kept …]"
+          },
+          {
+            "type": "Type3",
+            "key": "property_0",
+            "properties": "[… 6 properties, all kept …]"
+          },
+          {
+            "type": "Type4",
+            "key": "property_0",
+            "properties": "[… 6 properties, all kept …]"
+          }
+        ],
+        "edges": [
+          {
+            "type": "Knows",
+            "from": "Type0",
+            "to": "Type1",
+            "properties": []
+          }
+        ]
+      },
+      "behind": [],
+      "active_pane": 0,
+      "panes": [
+        {
+          "active": 0,
+          "tabs": [
+            {
+              "id": "tab:10",
+              "thing": {
+                "type": "Person"
+              },
+              "view": "table",
+              "link": "omnigraph-studio://type?xxxxxxxxxxxxxxxx…",
+              "at_commit": null,
+              "unsaved": false
+            },
+            {
+              "id": "tab:11",
+              "thing": {
+                "type": "Person"
+              },
+              "view": "table",
+              "link": "omnigraph-studio://type?xxxxxxxxxxxxxxxx…",
+              "at_commit": null,
+              "unsaved": false,
+              "shows": {
+                "canvas": {
+                  "root": {
+                    "type_name": "Topic",
+                    "id": "topic-01084"
+                  },
+                  "expanded": [
+                    {
+                      "type_name": "Topic",
+                      "id": "topic-00000"
+                    },
+                    {
+                      "type_name": "Topic",
+                      "id": "topic-00001"
+                    },
+                    "… 87 more kept …"
+                  ],
+                  "relationships": [
+                    {
+                      "edge": "Mentions",
+                      "from": "topic-00000",
+                      "to": "artifact-00000"
+                    },
+                    {
+                      "edge": "Mentions",
+                      "from": "topic-00001",
+                      "to": "artifact-00001"
+                    },
+                    "… 386 more kept …"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "tab:12",
+              "thing": {
+                "type": "Person"
+              },
+              "view": "table",
+              "link": "omnigraph-studio://type?xxxxxxxxxxxxxxxx…",
+              "at_commit": null,
+              "unsaved": false
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "views": {},
+  "left_out": [
+    {
+      "path": "/windows/0/panes/0/tabs/1/shows/canvas/relationships",
+      "count": 820
+    }
+  ]
+}
+
+test result: ok
