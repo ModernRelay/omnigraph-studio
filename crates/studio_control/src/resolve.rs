@@ -108,6 +108,7 @@ mod tests {
             graph: graph.map(str::to_owned),
             branch: graph.map(|_| "main".to_owned()),
             cli: None,
+            schema: None,
             behind: Vec::new(),
             active_pane: 0,
             panes: Vec::new(),

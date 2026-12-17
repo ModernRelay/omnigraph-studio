@@ -2,7 +2,9 @@
 //! window's graph and branch, the other graphs it has open, its panes and their tabs, and every
 //! graph's saved views, by identifiers only: a tab is its thing, its view, its link and the
 //! commit it holds, never its title, rows or text, which can hold the graph's values. An agent
-//! reads those with the `omnigraph` CLI, under the server's policy.
+//! reads those with the `omnigraph` CLI, under the server's policy. The shown graph's schema is
+//! described by its identifiers too (type, property and edge names, and each property's type),
+//! so an agent with no CLI target for the graph still names what the graph holds.
 //!
 //! [`SnapshotRevision`] holds the last snapshot and its revision, which rises by one on every
 //! change to what the snapshot describes. It compares a new snapshot with the last after each
@@ -60,6 +62,8 @@ pub struct WindowSnapshot {
     /// and the graph's name; `null` when no target names it (an address typed in, the
     /// environment's server) or the window shows no graph.
     pub cli: Option<CliTarget>,
+    /// The shown graph's schema, by its identifiers; none in a window that shows no graph.
+    pub schema: Option<SchemaSnapshot>,
     /// The other graphs open in the window, in the switcher's order.
     pub behind: Vec<GraphSnapshot>,
     /// The pane with the keyboard, by its place in `panes`.
@@ -74,6 +78,88 @@ pub struct WindowSnapshot {
 pub struct CliTarget {
     pub target: String,
     pub graph: String,
+}
+
+/// A graph's schema as the snapshot describes it: its node and edge types and their properties,
+/// by name and type, never a row, a count or a value; or that Studio has not read it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SchemaSnapshot {
+    /// Studio is reading it, or has yet to.
+    Loading,
+    /// Studio could not read it; the window says why.
+    Failed,
+    Loaded {
+        nodes: Vec<TypeSnapshot>,
+        edges: Vec<EdgeSnapshot>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TypeSnapshot {
+    #[serde(rename = "type")]
+    pub name: String,
+    /// The `@key` property, whose value is a node's id, when the type declares one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub properties: Vec<PropertySnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EdgeSnapshot {
+    #[serde(rename = "type")]
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub properties: Vec<PropertySnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PropertySnapshot {
+    pub name: String,
+    /// As the schema states it: `String`, `I32?`, `[String]`, `enum(a, b)`.
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+impl SchemaSnapshot {
+    fn of(schema: &graph_store::Loadable<std::sync::Arc<gq_language::SchemaModel>>) -> Self {
+        use graph_store::Loadable;
+        let properties = |properties: &[gq_language::Property]| {
+            properties
+                .iter()
+                .map(|property| PropertySnapshot {
+                    name: property.name.clone(),
+                    type_name: property.display_type(),
+                })
+                .collect()
+        };
+        match schema {
+            Loadable::NotLoaded | Loadable::Loading => Self::Loading,
+            Loadable::Failed(_) => Self::Failed,
+            Loadable::Loaded(model) => Self::Loaded {
+                nodes: model
+                    .nodes
+                    .iter()
+                    .map(|node| TypeSnapshot {
+                        name: node.name.clone(),
+                        key: node.key.clone(),
+                        properties: properties(&node.properties),
+                    })
+                    .collect(),
+                edges: model
+                    .edges
+                    .iter()
+                    .map(|edge| EdgeSnapshot {
+                        name: edge.name.clone(),
+                        from: edge.from.clone(),
+                        to: edge.to.clone(),
+                        properties: properties(&edge.properties),
+                    })
+                    .collect(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -432,6 +518,7 @@ impl Workspace {
             graph: shown.map(|session| session.overrides_key()),
             branch: shown.map(|session| session.branch.clone()),
             cli: shown.and_then(|session| cli_target(&session.overrides_key(), cx)),
+            schema: shown.map(|session| SchemaSnapshot::of(&session.schema)),
             behind: self
                 .open_graphs()
                 .into_iter()
@@ -709,6 +796,86 @@ mod tests {
         );
     }
 
+    /// Finding 3 of the agents' stress test (2026-12-17): the shown graph's schema is named by
+    /// its identifiers, each type with its key and its properties' names and types as the
+    /// schema states them, each edge type with its ends; never a row or a count. Until Studio
+    /// has read it, the snapshot says so, and its arrival, or a change of it, raises the
+    /// revision.
+    #[gpui::test]
+    fn the_shown_graphs_schema_is_named_by_its_identifiers(cx: &mut TestAppContext) {
+        const SCHEMA: &str = "node Person {\n  slug: String @key\n  name: String\n  \
+                              born: Date?\n  tags: [String]?\n  level: enum(junior, senior)\n}\n\
+                              node Company {\n  slug: String @key\n  founded: I32?\n}\n\
+                              edge WorksAt: Person -> Company {\n  since: Date?\n}\n";
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            studio_settings::keep_changes_in_memory(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.run_until_parked();
+        // Made with nothing run since, so its schema is still being read.
+        let (session, served) = graph_store::test_server::followed_session(
+            SCHEMA,
+            |_| serde_json::json!([{"slug": "ada", "name": "Ada Lovelace"}]),
+            cx,
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.start_with_no_saved_tabs();
+            workspace.set_session(session.clone(), window, cx);
+        });
+        let loading = snapshot(cx);
+        assert_eq!(loading.windows[0].schema, Some(SchemaSnapshot::Loading));
+        assert_eq!(
+            serde_json::to_value(&loading).unwrap()["windows"][0]["schema"],
+            serde_json::json!({"state": "loading"}),
+            "said, not left out"
+        );
+        let before = loading.revision;
+
+        cx.run_until_parked();
+        let loaded = snapshot(cx);
+        assert!(loaded.revision > before, "its arrival is a change");
+        let json = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(
+            json["windows"][0]["schema"],
+            serde_json::json!({
+                "state": "loaded",
+                "nodes": [
+                    {"type": "Company", "key": "slug", "properties": [
+                        {"name": "slug", "type": "String"},
+                        {"name": "founded", "type": "I32?"},
+                    ]},
+                    {"type": "Person", "key": "slug", "properties": [
+                        {"name": "slug", "type": "String"},
+                        {"name": "name", "type": "String"},
+                        {"name": "born", "type": "Date?"},
+                        {"name": "tags", "type": "[String]?"},
+                        {"name": "level", "type": "enum(junior, senior)"},
+                    ]},
+                ],
+                "edges": [
+                    {"type": "WorksAt", "from": "Person", "to": "Company", "properties": [
+                        {"name": "since", "type": "Date?"},
+                    ]},
+                ],
+            })
+        );
+        let text = json.to_string();
+        assert!(!text.contains("Ada"), "no row: {text}");
+
+        let before = loaded.revision;
+        served.lock().unwrap().schema = format!("{SCHEMA}node Topic {{\n  slug: String @key\n}}\n");
+        session.update(cx, |session, cx| session.reload_schema(cx));
+        cx.run_until_parked();
+        let changed = snapshot(cx);
+        assert!(changed.revision > before, "a change of it is a change");
+        let Some(SchemaSnapshot::Loaded { nodes, .. }) = &changed.windows[0].schema else {
+            panic!("{:?}", changed.windows[0].schema);
+        };
+        assert!(nodes.iter().any(|node| node.name == "Topic"), "{nodes:?}");
+    }
+
     /// The snapshot names the window's graph and branch, its panes and tabs by what they show
     /// and how, with a link that opens each again, and the graph's saved views; never a tab's
     /// title or a view's filter values, which hold the graph's data.
@@ -898,6 +1065,7 @@ mod tests {
             graph: Some("server:http://127.0.0.1:8787/dev".into()),
             branch: Some("main".into()),
             cli: None,
+            schema: None,
             behind: Vec::new(),
             active_pane: 0,
             panes: vec![PaneSnapshot {

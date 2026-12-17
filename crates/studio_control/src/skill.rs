@@ -56,7 +56,12 @@ Each window: its `id` (`window:3`), whether it is `focused`, the `graph` it show
 (`server:<url>/<graph>`, or a cluster's) and `branch`, its `cli` (the `--target` and `--graph`
 to pass the `omnigraph` CLI for it, or null when no CLI target names it: then you cannot read
 its data from the command line, so say so and ask the person, and never change their CLI
-configuration yourself), the graphs open `behind` it, and its
+configuration yourself), the shown graph's `schema` by its identifiers, never rows (`"state":
+"loaded"` with its `nodes`, each a `type` with its `key` and `properties`, and its `edges`, each
+a `type` `from` one node type `to` another with its `properties`; a property is a `name` and a
+`type` as the schema states it, such as `String?`, `[String]` or `enum(a, b)`; or `"state":
+"loading"` or `"failed"` while Studio has not read it),
+the graphs open `behind` it, and its
 `panes`, each with its `tabs`. A tab has an `id` (`tab:12`), the `thing` it shows (`"schema"`,
 `{"type": …}`, `{"node": {"type": …, "id": …}}`, `{"branch": …}`, `{"commit": …}`, or null), the
 `view` it shows it as (`table`, `cards`, `page`, `tree`, `canvas`, …), a `link` that opens it
@@ -152,6 +157,7 @@ mod tests {
             "say which window you acted in",
             "Studio: install command",
             "never change their CLI\nconfiguration yourself",
+            "the shown graph's `schema`",
         ] {
             assert!(skill.contains(rule), "{rule}");
         }

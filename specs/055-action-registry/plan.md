@@ -192,6 +192,14 @@ alone (Corrections).
     "graph": "cluster:acme/main-graph",
     "branch": "main",
     "cli": {"target": "acme", "graph": "main-graph"},
+    "schema": {
+      "state": "loaded",
+      "nodes": [{"type": "Project", "key": "slug", "properties": [
+        {"name": "slug", "type": "String"}, {"name": "tags", "type": "[String]?"},
+        {"name": "status", "type": "enum(active, done)"}
+      ]}],
+      "edges": [{"type": "OwnedBy", "from": "Project", "to": "Person", "properties": []}]
+    },
     "behind": [{"graph": "server:http://127.0.0.1:8787/notes", "branch": "main"}],
     "active_pane": 0,
     "panes": [{
@@ -221,7 +229,13 @@ entry came from, while the file still has that target at the graph's address
 (`OperatorFile::target_of`), derived each time and never kept; `null` when no target names it
 (an address typed in, the environment's server) or the window shows no graph (spec 056,
 2026-12-17). `unsaved` is the tab's own answer to "is there work here that closing
-would lose" (`Item::is_dirty`).
+would lose" (`Item::is_dirty`). `schema` is the shown graph's, by its identifiers (2026-12-17,
+the agents' stress test, finding 3): each node type with its `key` and its properties' names and
+types as the schema states them (`Property::display_type`), each edge type with its ends and
+properties; `{"state": "loading"}` or `{"state": "failed"}` until Studio has read it, said rather
+than left out; `null` in a window that shows no graph. No row counts: they change with every
+write to the graph, anyone's, so the revision would rise, and the panel's context be sent again,
+for a change to no window.
 
 The snapshot holds identifiers, never row values or text: no tab title, no filter value, and no
 link for a query's tab, whose link carries its text. An agent reads graph data with the CLI. It
