@@ -887,6 +887,41 @@ tested and failed at their edges. Each change below closes the class it names:
     the agent does not try. No second opt-in. A change of `control.enabled` is a change of a
     generation's scope, reconciled as the other settings are, and returns Full access to Ask
     first.
+- **Decided (2026-12-17, the agents' stress test, findings 3, 13 and 22): what the window's
+  description gives the agent is whole where it matters, and bounded inside.** Three gaps in
+  `<studio-context>`, all in the one snapshot (spec 055, The snapshot), so `view` gets the
+  same. (3) With `"cli": null` an agent could not learn a type's or a property's name, so it
+  guessed (a guessed sort property crashed Studio in #237) or stopped: each window now carries
+  its shown graph's `schema` by identifiers (node types with their key and properties' names
+  and types as the schema states them, edge types with their ends), `{"state": "loading"}` until
+  Studio has read it, never a row, a value or a count. Counts are left out though the sidebar
+  shows them: they change with every write, anyone's, so the revision, and the context sent
+  with the next message, would follow the graph's data and not what the person looks at. (13) A
+  window past 32 KiB lost every tab (`"tabs":[]`, `"active":null`), and the chip said only
+  "Looking at: dense, main". (22) The agent knew only its own window, so asked for Topic cards
+  it pointed at a graph without them. Specific form: cut a canvas's `relationships` by name,
+  and add a list of other windows to the panel's message. General form: the snapshot stays
+  whole and is bounded only as it is written (`WorkspaceSnapshot::within`), on its JSON, so a
+  list any field holds, a later PR's tab state included, gives way with no code of its own:
+  lists give way in a table's order (`GIVE_WAY`): saved views, then `others`, the other
+  windows by id, graph and branch (`of_window`, which `view --window` gives too), then every
+  other list in the windows, each cut to the same most items that fit, so the longest go first
+  and a list of six only when every list is that short; tabs last, only when the tabs alone
+  pass the bound; windows, panes and a window's id, graph, branch and `cli` never. `left_out`
+  lists each list cut by JSON Pointer `path` and `count`, replacing `truncated` (the paragraph
+  above that says "saying `truncated`" is superseded), and the chip says it in words, from the
+  same list: "Looking at: Topic topic-01084 canvas, main · 1,208 relationships left out". For
+  the general form: the cases exist today (saved views, the schema's lists, `behind`, and #237's canvas
+  lists), one rule serves `view`'s 256 KiB and the context's 32 KiB, and the snapshot's other
+  readers (`do`'s `changed`, the resolver, the chip) read it whole, never a copy with tabs
+  gone. Against it: a table of JSON paths instead of typed fields, a binary search over
+  serialisations (a dozen per step), and a schema of thousands of properties cut by a level
+  rather than by meaning. Saved views and other windows giving way before the window's own
+  lists means a dense window loses the pointer to the other windows first, though it is a
+  hundred bytes; `view --window` still names them. What it trades away: a description cut to
+  exactly its bound (a level of items leaves up to one item per list unused), the old
+  `truncated` field, and, last, tabs past the bound in a window of hundreds of tabs, since a
+  context past 32 KiB is refused outright (`Session::say`).
 
 ### The agent knows it's in Studio (2026-12-16)
 
@@ -1747,6 +1782,24 @@ blocking that is now shipped as a known gap, each still open:
   `ask_first_allows_studio_and_cli_reads_only_while_control_is_on` and
   `no_write_is_allowed_without_asking` unchanged in what they allow; `agent_chat`
   `a_commands_card_says_what_it_does` (the card's first row), which fails without it.
+- 2026-12-17: the window's description whole where it matters and bounded inside (the decision
+  above; the agents' stress test, findings 3, 13 and 22). Tests, each failing without its fix
+  (checked by putting each back: no `schema`, tabs before the windows' other lists in
+  `GIVE_WAY`, no chip suffix, no `others`): `studio_workspace`
+  `the_shown_graphs_schema_is_named_by_its_identifiers` (loading said, then the schema, a raised
+  revision on its arrival and on a change, no row), `a_long_list_in_a_tab_gives_way_and_no_tab_does`
+  (1,208 canvas relationships written into a tab's JSON cut to fit 32 KiB, three tabs, graph,
+  branch and `cli` kept), `what_gives_way_first_is_outside_the_window`,
+  `the_snapshot_keeps_within_its_caps` and
+  `one_window_is_that_window_its_graphs_views_and_the_others_named`; `agent_chat`
+  `the_chip_says_what_was_left_out` and
+  `the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out` (a 400-type schema:
+  the context within 32 KiB, 81 types kept and 319 said left out, the chip "Looking at:
+  knowledge, main · 319 node types, 1 other window left out"; switched to a small graph, the
+  other window named); `studio_control` `the_skill_lists_what_the_registry_offers`. The trimmed
+  contexts as given, captured from these tests: `/persist/split/fix236-snapshot/`. No offscreen
+  snapshot: the chip's look is unchanged, only its words, and a window past 32 KiB needs #237's
+  tab state or a schema of hundreds of types on a live server.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
