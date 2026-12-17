@@ -304,9 +304,12 @@ revision is higher than the last one it read.
      (`studio`'s registry test holds it so), so the window's own dispatch path is the whole
      answer.
 
-  With `tab` (step 4), the tab must be one the window shows, in front of its pane, and the availability check (5)
-  asks whether its own dispatch path reaches a handler (`Window::is_action_available_in`)
-  rather than the keyboard's: "tab:12 does not handle …, or is not in front of its pane".
+  With `tab` (step 4), the tab must be one the window holds, in the graph shown or one open
+  behind. An action the tab handles itself (its `TabActions`) runs on it wherever it is,
+  through `Item::run_named`, drawn or not; any other runs from the tab's focus, which needs the
+  tab in front of its pane, and a tab behind declines it: "… acts on the tab in front of its
+  pane, and tab:12 is behind another: bring it there with studio::ActivateTab first" (trace
+  analysis, F12).
 
   It then builds the action with `build_action`, dispatches it in that window through
   `registry::dispatch` (from the tab named, `registry::dispatch_from`), and answers in the next
@@ -322,8 +325,10 @@ revision is higher than the last one it read.
   items every window holds, the graphs open behind included, and not counting tabs reopened
   from a graph's saved state; the focus, from the snapshots; and the saved views created or
   changed, as settings hold them; and (step 4) `tabs_changed`, the tabs whose description
-  changed, what they show among it; and `left_out`, the fields of what the call gave that the
-  view it opened cannot show (`registry::leave_out`). Only the tabs opened are marked "Opened by another program".
+  changed, what they show among it; `shows`, what each tab opened or changed now shows, by its
+  id, the `shows` value `view` gives, taken from the same snapshot (`changes::changed`), so the
+  answer and `view` cannot differ (trace analysis, F6); and `left_out`, the fields of what the
+  call gave that the view it opened cannot show (`registry::leave_out`). Only the tabs opened are marked "Opened by another program".
 
   An action whose outcome a read decides holds the answer until the read lands
   (`registry::hold`): `ShowNodeOnCanvas` reads the node before its canvas opens. The answer then waits, polling every
@@ -450,12 +455,16 @@ A tab whose view the person or a program changed is no longer its pane's preview
 and while a program's call runs, opening a preview replaces no tab (`registry::runs_for_a_program`
 in `Workspace::insert`): a call never closes a tab it did not name.
 
-**A call named to a tab.** `do` takes `tab` (`--tab`), and runs the action from that tab's
-focus, as its keyboard would, wherever the person's keyboard is (GPUI's
-`FocusHandle::dispatch_action` and `Window::is_action_available_in`). The tab must be in front of
-its pane, which `studio::ActivateTab {tab}` brings about; it declines a tab in front already, and
-refuses one of a graph open behind, or one the window does not have. Without `tab`, a call runs
-where the window's keyboard is, as before.
+**A call named to a tab.** `do` takes `tab` (`--tab`), and acts on that tab wherever it is,
+without bringing it forward or moving the person's keyboard. A kind of tab lists the actions it
+handles itself once (`studio_workspace::TabActions`: the canvas's fifteen agents reach, a table's
+and cards' `ShowView`); its render listens for them through that list, the keyboard's route, and
+`Item::run_named` runs them on the tab through the same list, drawn or not. An action the tab does
+not handle itself (the view strip's `OpenAs…`, which the workspace runs on the tab in front) runs
+from the tab's focus (GPUI's `FocusHandle::dispatch_action`), which needs the tab in front of its
+pane; named to a tab behind, it is declined with why. `studio::ActivateTab {tab}` brings a tab
+forward; it declines a tab in front already. Without `tab`, a call runs where the window's
+keyboard is, as before.
 
 **The canvas.** The canvas already had the general form in its addressed actions
 (`graph_canvas/src/by_id.rs`): `SelectNode`, `ExpandNeighbourhood`, `CollapseNodes`, `ShowMore`,
@@ -584,7 +593,10 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | A tab is its type, shape, commit and filters; its order, grouping and columns are how it shows its rows (step 4) | The whole view as the key; the filters a tab was opened with | The whole view would make a person's sorted table another tab than the type's, so the sidebar would open a second one. The filters it was opened with would let a link of a tab filtered since open a duplicate, which was problem 4. What a tab selects is what it is; `OpenView` then shows the order, grouping and columns it names on the tab it finds |
 | The person's tables follow the same rule (step 4): a table the person filtered is no longer the tab the sidebar's type opens | Keep "the type's table" as any table of the type | A filtered tab being another tab is the decision; making the sidebar an exception would be the second idea of a tab this replaces. It costs the person a second tab where they had filtered theirs, which the preview slot holds |
 | `OpenView` goes to a view's tab, and `ShowView` changes the tab it runs in (step 4) | One action with an optional `tab`; `ShowView` with a `tab` argument handled by the window | Going and changing are two behaviours, each a handler. A tab argument on every action that acts in a tab is a flag per action; `do --tab` names the tab once for all of them |
-| `do` takes `tab` and dispatches from that tab's focus, without moving the keyboard (step 4) | Keep dispatching where the window's keyboard is, with `ActivateTab` to move it; a `tab` field on each tab action | The person's keyboard is theirs: an agent's call that depends on it lands in whichever tab the person is typing in, or nowhere. GPUI dispatches from any drawn focus handle (`FocusHandle::dispatch_action`, `is_action_available_in` at `72729192`), so naming the tab is one mechanism for every tab action. The tab must be drawn, in front of its pane |
+| `do` takes `tab` and acts on that tab without moving the keyboard (step 4) | Keep dispatching where the window's keyboard is, with `ActivateTab` to move it; a `tab` field on each tab action | The person's keyboard is theirs: an agent's call that depends on it lands in whichever tab the person is typing in, or nowhere. GPUI dispatches from any drawn focus handle (`FocusHandle::dispatch_action`, `is_action_available_in` at `72729192`), so naming the tab is one mechanism for every tab action. As first built the tab had to be drawn, in front of its pane (corrected below, trace analysis F12) |
+| A tab's own actions are one list per kind of tab, which its render listens through and a call named to the tab runs through, drawn or not (`TabActions`, trace analysis F12) | Bring the tab forward for the call and put the other back; a handler table beside the render's `on_action`s; decline every tab behind | GPUI reaches a listener only in the last frame's tree, so a tab behind another hears nothing. Bringing it forward moves what the person sees and needs a frame before the dispatch. A second table would drift from the render's; one list both read cannot. GPUI's type-erased listener (`on_boxed_action`) replays a stored action, so the list keeps a typed listener per action. Actions the workspace runs on the tab in front still need it there, and say so |
+| `do` answers with each changed tab's `shows`, from the snapshot `view` gives (trace analysis F6) | Wait in every call until the tab's reads and layout land; a per-action result | Agents read `view` back after 32 of their calls, often after a `sleep`. The answer's value is `view`'s by construction. Waiting would bring back the deadline the dense graph's second level missed; what is still to land is `pending` (a canvas's `reading`, `laying_out`, `second_level`), and an answer with none is final |
+| A decline names what would work, from the tab's own choices and a read of the node (trace analysis F5) | A list of properties in the guide; "not drawn" for every node not drawn | Ten guessed sort properties drew ten declines naming none (s3/03). The table's and cards' filter, sort, grouping and column choices are what the schema gives them, so the decline lists exactly those. A node not drawn is read (the walk `ShowNodeOnCanvas` would draw, `when_read`), so "There is no Topic topic-0000 in this graph." is told from "Topic x is in the graph but not drawn on this canvas", at the price of a read that the call waits for |
 | A call that changes nothing the snapshot, the views or the tabs describe answers `declined`, decided by the control socket for every action (step 4) | A decline in each handler that can do nothing; a per-action result | Correct by construction: a handler that forgets cannot answer success for nothing, and an action added later needs no code. The obligation moves to the description: an offered action's effect must show in `view`. Step 4 met it for what it offers: the canvas says its camera, pins, limits and open relationships; a question asked first is `pending` (corrected from a decline after the stress run). `ResetLayout` on a canvas with nothing pinned whose view fits says nothing changed, though the nodes kept from before are placed afresh |
 | The snapshot carries a set's filters with their values (step 4), which amends "Identifiers only" | Identifiers only, with no way for an agent to see what a tab shows; property and operator without the value | The value is what the person or a program typed, or a cell copied into a filter, never rows read, and saved views and saved tabs already keep it in the person's own files. Without it an agent cannot tell a filtered tab from another, which was problem 3. Rows, titles and text stay out |
 | The canvas's addressed actions are its existing `by_id` actions, offered, and three new ones for F, ⌥↵ and the zoom keys, each running the key's handler (step 4) | A twin of each canvas action for agents; optional node arguments on the keys' own actions | The canvas had the general form; adding twins would have been a second set. An optional node on F's action would make its name (`FocusSelected`) lie, and a required one keeps the new forms out of the palette, where the key's form is already listed |
@@ -741,6 +753,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-17 | Claude Code does the five tasks and walks a canvas from `--help` and `skill show` alone | Set up as step 3's runs (Studio offscreen with `serve:`, `script/dev-server`'s `knowledge`, a fresh data directory, an empty Claude Code config, `omnigraph-studio` and `omnigraph` on `PATH`). Claude Code 2.1, `claude -p`. The prompt: open the Project table; the active projects as cards by name; the same rows as a table; change that table to the paused projects, newest started first; bring the unfiltered table back; a canvas from project-00002 with its neighbourhood expanded; save nothing; say what each tab shows from `view` | Done in 9 turns, 20 s: `OpenType`, `OpenView` as cards then as a table (a new tab each), `ShowView --tab` on the table (`tabs_changed`), `ActivateTab`, `ShowNodeOnCanvas`, `ExpandNeighbourhood --tab`. Its account of the four tabs (filters, order, shape; the canvas's root, open relationships and 8 nodes drawn) matched `view`; nothing refused. By hand after: `ShowView` on the table behind the canvas is `not_available` naming `ActivateTab`; a filter on `owner` is `declined` ("Project has no owner to filter by."), as is a repeat `OpenType` ("changed nothing …") and `ActivateTab` of a tab the window lacks |
 | 2026-12-17 | Each stress-run finding on step 4 (rows 1, 5–9, 18, 19) is fixed, each by a test that fails before | `studio` `tab_state_tests`: `a_view_no_tab_can_show_is_declined_and_studio_carries_on` (1), `a_shape_change_says_what_it_left_out` (5), `a_call_closes_no_tab_it_did_not_name` (6), `an_expansion_is_done_to_its_depth_or_refused` (8), `a_canvas_of_a_node_that_does_not_exist_is_declined` (9), `an_unsaved_view_is_titled_by_its_rows_and_has_no_name` (18, 19); `graph_canvas` `the_canvas_says_what_it_leaves_undrawn` (7); `studio_workspace` `the_snapshot_names_what_is_shown_and_holds_no_values` (19). Run on a worktree of `eb4749e5` with the same tests | Pass here. At `eb4749e5` all eight fail: GPUI's "cannot update Workspace while it is already being updated"; `tabs_closed` naming the filtered preview; `left_out` null; depth 3 and a missing node answered as done; `limits: []`; `"name": ""` |
 | 2026-12-17 | The stress transcript's failing calls, live | Offscreen Studio (`serve:`) on `script/dev-server`'s `knowledge` and on the dense graph (`script/dense-server`, its load run with `--as act-dev`), through `omnigraph-studio`. `OpenView` as cards and as a table by `created_at`; the s1 sequence to `OpenAsCards` on Person grouped by title with `email` hidden; `ShowNodeOnCanvas` of `Company company-0003` and `Topic topic-0000`; `ExpandNeighbourhood` depth 3, and depth 2 on `topic-00331` with and without `confirm` | Declined with the reason ("Project's rows cannot be ordered by created_at."), Studio answering after; `left_out: ["group_by", "hidden"]`, the paused-projects table still open, no `name` in any unsaved view; "No Topic with key topic-0000 at this commit."; depth 3 declined; depth 2 without `confirm` `pending` on the person's question, with `limits` naming all 11 relationships cut (`in:AboutTopic` 837, 8 drawn); with `confirm`, `changed` and `pending` on the second level at once, then 1,334 drawn and `capped` `{"not_shown": 16, "limit": 2000}`, the banner's numbers. Holding that call for its second level, as first built, timed out at 10 s, so the hold was taken off it (Decisions) |
+| 2026-12-17 | The trace analysis's F6, F5 and F12 are fixed, each by a test that fails before, and live | `studio` `an_answer_says_what_each_tab_it_changed_shows`, `a_decline_names_what_would_work`, `a_call_named_to_a_tab_acts_on_it_where_it_is`, run at `cbf0927a` with the same tests; `graph_canvas` `the_canvas_runs_its_addressed_actions_by_name` with its declines reworded. Live on `knowledge` through `omnigraph-studio`: `ShowView` by `created_at` and on `owner`; `ShowView --tab` on a table behind a canvas; `ExpandNeighbourhood` of `project-00002`; `SelectNode` of `project-9999` and of `person-000150`; `OpenAsCards --tab` on a tab behind | Pass here. At `cbf0927a`: `changed.shows` null; "cannot be ordered by created_at." naming nothing; `not_available` for the table behind. Live: "…They can be ordered by `name`, `status`, `started`."; the table behind changed, nothing brought forward, its `shows` in the answer; the expansion answered with `pending` (`reading`, `laying_out`) and `drawn` 1, then `view` 8 with none pending; "There is no Project project-9999 in this graph." and "Person person-000150 is in the graph but not drawn on this canvas: …"; `OpenAsCards` declined as acting on the tab in front |
 
 ## Steps
 
@@ -997,3 +1010,20 @@ Found by the agent stress run of step 4 (2026-12-17, `agent-stress-2026-12-17-sc
   which an agent read as a name filter: `SavedView::name` is an `Option`, left out when none.
   `an_unsaved_view_is_titled_by_its_rows_and_has_no_name`, and `studio_workspace`
   `the_snapshot_names_what_is_shown_and_holds_no_values`.
+
+Found by the trace analysis of the stress run (2026-12-17, `trace-analysis.md` on
+`agent-stress-2026-12-17-screenshots`, top five changes, items 4 and 5, and F12), each fixed with
+a test that fails at `cbf0927a`:
+
+- **F6: an answer did not say what a tab now shows.** Agents read `view` back after 32 calls,
+  often after a `sleep`; in s3/05 `ExpandNeighbourhood` answered revision 16 and its layout landed
+  as 17, 0.1 s later, unsaid. `changed.shows` carries each opened or changed tab's `shows` from the
+  answer's own snapshot, which is `view`'s, and a canvas whose layout is still to come says so
+  (`pending.laying_out`). `an_answer_says_what_each_tab_it_changed_shows`.
+- **F5: a decline did not say what would work.** An order, filter, grouping or column a type
+  lacks is declined with what it has; a node a canvas does not draw is read, and declined as not
+  in the graph ("There is no Topic topic-0000 in this graph.") or as in it and not drawn, with how
+  to draw it. `a_decline_names_what_would_work`.
+- **F12: `--tab` needed the tab in front.** A call named to a tab acts on it wherever it is
+  (`TabActions`, `Item::run_named`); an action that works only on the tab in front is declined
+  with why. `a_call_named_to_a_tab_acts_on_it_where_it_is`.
