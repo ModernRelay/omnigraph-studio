@@ -566,8 +566,10 @@ fn within_bytes(snapshot: &mut WorkspaceSnapshot) {
         let Some(bytes) = left_out else { break };
         snapshot.truncated = true;
         over = over.saturating_sub(bytes);
-        // What one element takes is its JSON and a comma; an exact count settles the rest.
-        if over == 0 {
+        // What one element takes is its JSON and a comma, an estimate: a graph's last view takes
+        // its key with it, and an emptied pane's `active` grows. Within one element of the cap
+        // an exact count settles the rest, so no more is left out than needed.
+        if over <= bytes {
             over = size(snapshot).saturating_sub(MAX_BYTES);
         }
     }
