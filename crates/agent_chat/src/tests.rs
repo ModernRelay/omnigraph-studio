@@ -2599,3 +2599,47 @@ fn a_session_cut_off_by_a_panic_says_studio_stopped_not_quit(cx: &mut TestAppCon
         .collect();
     assert_eq!(notices, [crate::journal::CRASH_NOTICE]);
 }
+
+/// Stress test of 2026-12-17: after Studio stopped mid-turn, the panel started again on a new
+/// session, so the person's next message reached an agent that had lost the conversation (three
+/// tasks failed so). Started again, the dock shows the session last worked in, the newest the
+/// history keeps: here the one the turn was cut off in, read back with its work and the notice
+/// that Studio stopped.
+#[gpui::test]
+fn started_again_after_a_stop_mid_turn_the_dock_shows_the_interrupted_session(
+    first: &mut TestAppContext,
+    again: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    first.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::load(path.clone()), cx);
+    });
+    let id = demo_waiting_mid_turn(&path, first);
+    // Killed: nothing more is written. Studio starts again over the same history, read off the
+    // main thread as it is at launch.
+    again.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_history(path.clone(), cx);
+    });
+    let (workspace, cx) = again.add_window_view(Workspace::new);
+    let panel = panel(&workspace, cx);
+    until(cx, |cx| {
+        cx.update(|_, cx| {
+            store(cx).unwrap().read(cx).kept() != &sessions::Kept::Unread
+                && !panel.read(cx).conversation(cx).entries.is_empty()
+        })
+    });
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.active_session(cx), id, "the interrupted session");
+        assert!(matches!(
+            &panel.conversation(cx).entries.last().unwrap().kind,
+            crate::conversation::EntryKind::Notice { text, .. } if text == crate::journal::CRASH_NOTICE
+        ));
+    });
+}

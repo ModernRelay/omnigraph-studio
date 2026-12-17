@@ -17,9 +17,9 @@ use std::time::Instant;
 use agent_provider::{Answer, DEMO_PROMPT, Decision, InteractionId};
 use editor::{Editor, EditorMode};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ListAlignment, ListState, Pixels, Render, Subscription, Task, WeakEntity, Window,
-    px,
+    AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, IntoElement, ListAlignment, ListState, Pixels, Render, Subscription, Task,
+    WeakEntity, Window, px,
 };
 use studio_actions::agent_chat::{
     Allow, ChooseOption, Deny, NewConversation, PlayDemo, Send, SkipQuestion, Stop,
@@ -29,7 +29,7 @@ use studio_ui::motion as studio_motion;
 use crate::conversation::{Conversation, Fold};
 use crate::live::{self, LiveEvent, LiveSession};
 use crate::motion::{ENTER, Folding, arrival, progress, time};
-use crate::sessions::{SessionStore, now_ms};
+use crate::sessions::{Kept, SessionStore, now_ms};
 use studio_ui::motion::Glide;
 
 /// The demo's session, as its first message would name it.
@@ -213,6 +213,10 @@ pub struct AgentChatPanel {
     pub(crate) beside_details: Rc<Cell<Option<Pixels>>>,
     /// What that part showed of the session when last told to draw.
     under_shows: Option<Under>,
+    /// The new session the dock's view started on while the history was still being read: it
+    /// gives way to the newest kept session once the history is read, if nothing was said or
+    /// written in it meanwhile ([`Self::open_newest`]).
+    starting: Option<EntityId>,
     _live: [Subscription; 2],
     _store: Subscription,
 }
@@ -245,10 +249,55 @@ impl AgentChatPanel {
         }
     }
 
-    /// The dock's view, showing a new session.
+    /// The dock's view, showing the session last worked in: the newest the history keeps, the
+    /// first of the Sessions list. After a stop mid-turn that is the session the turn was cut
+    /// off in, whose message and work were written ahead of the agent; after a quit, the one
+    /// last written in. A new session when the history keeps none, and while it is still being
+    /// read, until it is.
     pub fn new(store: Entity<SessionStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let live = live::fresh(&store, cx);
-        Self::showing(store, live, true, window, cx)
+        let read = *store.read(cx).kept() != Kept::Unread;
+        let newest = read
+            .then(|| newest_session(&store, cx))
+            .flatten()
+            .and_then(|id| live::live(&id, &store, cx));
+        let (live, starting) = match newest {
+            Some(live) => (live, None),
+            None => {
+                let live = live::fresh(&store, cx);
+                let starting = (!read).then(|| live.entity_id());
+                (live, starting)
+            }
+        };
+        let mut this = Self::showing(store.clone(), live, true, window, cx);
+        this.starting = starting;
+        this._store = cx.observe_in(&store, window, |this, _, window, cx| {
+            this.open_newest(window, cx);
+            cx.notify()
+        });
+        this
+    }
+
+    /// Once the history is read, the dock's view that started on a new session while it was
+    /// being read shows the newest kept session in its place, as [`Self::new`] would have, if
+    /// that new session is still as it began: nothing said, written or sent in it.
+    fn open_newest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(starting) = self.starting else {
+            return;
+        };
+        if *self.store.read(cx).kept() == Kept::Unread {
+            return;
+        }
+        self.starting = None;
+        let untouched = self.live.entity_id() == starting
+            && self.conversation(cx).entries.is_empty()
+            && !self.live.read(cx).busy()
+            && self.composer.read(cx).is_empty(cx);
+        if !untouched {
+            return;
+        }
+        if let Some(id) = newest_session(&self.store, cx) {
+            self.switch_session(&id, window, cx);
+        }
     }
 
     /// A view of `live`: the dock's (`docked`), or a tab's, which shows it for good.
@@ -318,6 +367,7 @@ impl AgentChatPanel {
             below_composer: Rc::new(Cell::new(None)),
             beside_details: Rc::new(Cell::new(None)),
             under_shows: None,
+            starting: None,
         }
     }
 
@@ -766,6 +816,11 @@ impl AgentChatPanel {
                 .as_ref()
                 .is_some_and(|(_, at)| progress(*at, ENTER, now) < 1.)
     }
+}
+
+/// The session last worked in: the newest the history keeps, as the Sessions list orders it.
+fn newest_session(store: &Entity<SessionStore>, cx: &App) -> Option<String> {
+    store.read(cx).sessions().first().map(|row| row.id.clone())
 }
 
 #[cfg(test)]

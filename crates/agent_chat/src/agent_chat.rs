@@ -74,7 +74,11 @@ pub fn init(cx: &mut App) {
     // The history (its index, and the sessions it cannot stand for) is read off the main
     // thread; until it is, the store writes nothing. There is no earlier single file to read:
     // the history was a file of its own only before any release (spec 056).
-    let path = studio_settings::data_dir().join(history::DIR);
+    init_with_history(studio_settings::data_dir().join(history::DIR), cx);
+}
+
+/// [`init`] over the history in folder `path`, read off the main thread.
+pub(crate) fn init_with_history(path: std::path::PathBuf, cx: &mut App) {
     init_with_store(SessionStore::unread(path.clone()), cx);
     if let Some(store) = store(cx) {
         let read = cx.background_spawn(async move { sessions::read(&path) });
