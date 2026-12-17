@@ -5,8 +5,8 @@ use studio_actions::registry;
 
 use crate::client::{arguments_line, effect_label, example_line, first_sentence};
 
-/// The guide's text, before its list of actions.
-const GUIDE: &str = r#"---
+/// The guide's front: what the command is, before [`start_here`].
+const FRONT: &str = r#"---
 name: omnigraph-studio
 description: Show things in Omnigraph Studio's windows for the person from a terminal - read what they have open, open a type's nodes as a table or as cards, filter, order and group a table, a node's page, tree or canvas, walk a canvas (expand, collapse, select, focus, follow, zoom), a stored query, a branch's review or a history, save a view, and propose text for a node's long property that the person saves. Use when the person asks to open, show or save something in Studio. Graph data and graph writes go through the `omnigraph` CLI, never through Studio.
 ---
@@ -14,16 +14,21 @@ description: Show things in Omnigraph Studio's windows for the person from a ter
 # Omnigraph Studio
 
 `omnigraph-studio` is Studio's own binary. With a subcommand it does not start Studio: it talks
-to the Studio running for this user, through its control socket, which only this user can
-open, and runs the same actions the person runs with keys and the palette. It never writes a
-graph.
+to the Studio running for this user and runs the actions the person runs with keys and the
+palette, in the person's windows. It never writes a graph.
+"#;
 
-Studio answers while Settings › Control › Allow other programs, such as agents, to control
-Studio is on, as it is unless the person turned it off; then every command but `actions`,
-`describe` and `skill show` is refused. Studio's status bar says "Control on" while it is on,
-and shows the person each action a program runs: who asked, the action, and how it ended.
-`do` names you to Studio as the program that ran `omnigraph-studio`; `--caller NAME` names you
-otherwise. Studio shows the name and uses it for nothing else.
+/// The guide's text after [`start_here`], before its list of actions.
+const GUIDE: &str = r#"
+## Before you start
+
+Studio listens on a control socket only this user can open, and answers while Settings ›
+Control › Allow other programs, such as agents, to control Studio is on, as it is unless the
+person turned it off; then every command but `actions`, `describe` and `skill show` is refused.
+Studio's status bar says "Control on" while it is on, and shows the person each action a
+program runs: who asked, the action, and how it ended. `do` names you to Studio as the program
+that ran `omnigraph-studio`; `--caller NAME` names you otherwise. Studio shows the name and
+uses it for nothing else.
 
 When `omnigraph-studio` is not on the PATH, ask the person to run "Studio: install command"
 from Studio's command palette (`studio::InstallCommand`): it links the command into
@@ -151,16 +156,55 @@ that is not in it, tell the person, who opens the link themselves.
 
 ## Actions
 
-Each changes only what a window shows, or saved views. `omnigraph-studio describe <name>`
-gives an action's whole schema.
+Each changes only what a window shows, or saved views, and is listed under what it is for, the
+ones needed most first. `omnigraph-studio describe <name>` gives an action's whole schema.
 "#;
+
+/// The guide's first screen: enough to act. What `view` says, how to run an action, the actions
+/// an agent needs most (the registry's common ones, [`registry::Entry::common`]) with an example
+/// each, and where data comes from.
+fn start_here() -> String {
+    let mut text = String::from(
+        "\n## Start here\n\n\
+         1. Run `omnigraph-studio view`: what each window shows, by identifiers (its graph,\n   \
+         branch, tabs and their ids). Read it before acting.\n\
+         2. Show things with `omnigraph-studio do <action> key=value …`, in the window in\n   \
+         front or the one `--window W` names. The actions needed most, in this order:\n\n",
+    );
+    for description in registry::offered().iter().filter(|d| d.common.is_some()) {
+        text.push_str(&format!(
+            "   - `{}`: {}\n     `{}`\n",
+            description.name,
+            first_sentence(description.description),
+            example_line(description)
+        ));
+    }
+    text.push_str(
+        "\n3. Read and write the graph's data with the `omnigraph` CLI, never through Studio.\n\
+         4. When a call answers `declined` or `refused`, tell the person what it said.\n\n\
+         `omnigraph-studio describe <name>` gives an action's arguments. The rest of this guide\n\
+         says what each command and `view` say, the rules, and every action by what it is for.\n",
+    );
+    text
+}
 
 /// The guide, with every action offered to agents.
 pub fn skill() -> String {
-    let mut text = GUIDE.to_owned();
-    for description in registry::offered() {
+    let mut text = format!("{FRONT}{}{GUIDE}", start_here());
+    // Under what each is for, the ones needed most first.
+    let mut offered = registry::offered();
+    offered.sort_by_key(|d| (d.purpose, d.common.unwrap_or(u8::MAX), d.name));
+    let mut heading = None;
+    for description in offered {
+        if heading != Some(description.purpose) {
+            heading = Some(description.purpose);
+            let title = description
+                .purpose
+                .map_or("Other", |purpose| purpose.heading());
+            text.push_str(&format!("\n### {title}\n"));
+        }
         text.push_str(&format!(
-            "\n### `{}`\n\n{} Changes {}.\n",
+            "\n#### `{}`\n\n{} Changes {}.\n",
             description.name,
             first_sentence(description.description),
             effect_label(&description)

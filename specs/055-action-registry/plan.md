@@ -157,6 +157,20 @@ entry's name, description, argument schema, effect, availability rule and an exa
 skill's list of actions and the CLI's argument parsing are generated from this description, so
 they cannot disagree with the binary.
 
+An entry offered to agents also says what it is for and, for the few an agent needs most, its
+rank among them. Both are columns of the entry, declared with it (`.purpose(Purpose::Rows)`,
+`.common(1)`), and `describe` carries them as `purpose` and `common`:
+
+| Field | Meaning |
+|---|---|
+| `purpose` | `Rows` (a type's rows: tables, cards, saved views), `Node` (one node: its page, tree, canvas, history, text), `Canvas` (walking a canvas: expanding, selecting, hiding, pinning, where it looks), `Graph` (graphs, links and branches), `Schema` (the schema and queries) or `Tabs` (closing and moving between tabs). Every agent entry has one |
+| `common` | A rank, 1 first, unique among entries, for the actions an agent needs most; none for the rest |
+
+`registry::offered()` lists the common ones by rank, then the rest by purpose and name. The
+client's `actions`, its `--help` and the skill read that order, so no list beside the registry
+orders them (agent stress test, 2026-12-17: in name order, `actions | head -40` stopped before
+`studio_graph::OpenType`, and the agent built a link by hand).
+
 ### Actions this spec adds
 
 | Action | Effect | Arguments |
@@ -460,7 +474,9 @@ and `not_offered` are 2 (the client finds both itself first), `window_not_found`
 `busy` 5, and every other 1. `busy` has its own code because Studio is running: under 4 an agent
 read a busy Studio as one that is not (agent stress test, 2026-12-17).
 
-`omnigraph-studio help` prints the commands. The client reads `key=value` by the type the
+`omnigraph-studio help` prints the commands, then each common action with its first sentence and
+an example call. `actions` lists them first, under "Needed most", then the rest under what each
+is for. The client reads `key=value` by the type the
 action's schema gives the key, text as it is and anything else as JSON, over `--args`, and checks
 the arguments against the schema before it calls. It reads the running Studio's registry
 revision from `help`, says so when it is another build's, and sends no `do` when `help`
@@ -493,7 +509,10 @@ until the person runs it.
 ### The skill
 
 `omnigraph-studio skill show` prints the agent guide built into the binary, so it matches the
-installed Studio. Its list of actions comes from the registry. Its rules:
+installed Studio. Its list of actions comes from the registry. Its first screen, "Start here",
+is enough to act: read `view`, run `do` with one of the common actions, each with an example,
+read data with the `omnigraph` CLI, and tell the person a decline. The full list is grouped by
+what each action is for. Its rules:
 
 - Act in the window the person names. Otherwise act in the focused one, and say which.
 - Read `view` before acting. Check the revision after a call that timed out, before you retry.
@@ -703,6 +722,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | The caller names itself in `do` (`caller`), by default the program that ran the client, past its shells; `OMNIGRAPH_STUDIO_CALLER` for a program that starts agents | Studio asks the operating system who is at the socket's other end; a list of known agents | The socket's peer is the client, whose parent is the program; the client can look, where Studio would see only the client. A list of agents is a second registry that goes stale; a name is data. The variable is how the agent panel (#236) names its agents without writing their command lines. Any program can claim any name, so the name is shown and trusted for nothing |
 | An action's title is `registry::title`, made from its name, which the palette now takes from the registry too | A title field per entry; a first sentence of the doc comment | One source, no second table; the palette's label is already what the person knows the action by. A doc comment's first sentence runs long |
 | Settle 3 s after a burst's last action; a burst is calls each begun within 3 s of the last one's end | 1 s; 5 s; one line per call | An agent's calls in a turn come within a second or so, and turns a few seconds apart: 3 s joins a turn into one count without flicker between its calls, and holds a five-word outcome long enough to read (about 1.5 s, and as long to notice) without keeping it after the agent has moved on |
+| An agent entry's purpose and its rank among the common actions are columns of the entry; `offered()` orders by them (2026-12-17) | A list of common action names in the client and the skill; a tag per action; keep name order and point agents at `describe` | A list beside the registry drifts from it the way the palette's hidden names did. A rank, not a flag, because the order is information: `OpenType` is the first thing an agent needs, and a flag sorted by name would put `CreateView` first. Six purposes cover the 49 agent actions with no "Other"; a new action picks one, and the test fails without it. Step 4's 15 canvas actions came as a sixth, `Canvas`, a row of the enum, when this branch was rebased onto them; `OpenView` took rank 2 from `OpenAsCards`, since it opens a type's rows filtered and ordered, as a table or as cards |
 | A refusal before the action ran is said in fixed words; a decline in the action's own | The error's message | A refusal's message can repeat what the caller sent (an argument that did not fit, a window named). A decline's words are the ones the window shows the person already |
 ## Deferred
 
@@ -857,6 +877,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-17 | A client sends a `do` parameter only to a Studio whose `help` lists it: a label is left out, `tab` refuses the call | `studio_control` `client::tests::the_client_refuses_answers_it_cannot_trust` (its last part: a Studio listing them is sent `caller` "my script"; one that does not is sent none, and a `--tab` call to it is refused); live, the client against main's Studio, offscreen: both calls ran | Pass. Found taking the snapshots: the first build sent `caller` to main's Studio, which answered `bad_request` (`unknown field caller`) |
 | 2026-12-18 | A call answered `pending` leaves its record open: done once the work it held lands, pending when what is pending is the person's question | `studio_control` `app::tests::a_pending_call_closes_when_its_held_work_lands`, through `record_outcome` with a hold taken and dropped, and with a question pending | Pass |
 | 2026-12-18 | The client looks up who ran it only for a Studio that takes `caller` | CI's macOS job on `dc8f3fa9` failed `endpoint::tests::what_is_not_a_stale_socket_is_never_removed`: its second `listen` found the lock held (`flock` `WouldBlock`). On macOS the lookup runs `ps`, and the client's tests ran it in every `do`; `posix_spawn` copies the test process's descriptors, so a child shares the lock's open file until it runs, and the test read that as another Studio. Main's test binary starts no process, and passed on main and on #237. Now the lookup runs only when the running Studio lists `caller`, which the client's tests' Studios do only with `--caller` given, and `caller::tests::this_process_has_a_parent` runs on Linux only | Pass on Linux; macOS in CI |
+| 2026-12-17 | Every agent action says what it is for, the common ranks are unique, and `offered()` lists the common ones by rank, then by purpose and name; `actions` begins with `OpenType`, `--help` gives its example, and the skill's first 50 lines hold the `view`, `OpenType` and `ShowNodeOnCanvas` calls | `studio_actions` `registry::tests::every_action_offered_to_agents_says_what_it_is_for_and_lists_by_it`, `studio_control` `client::tests::the_actions_needed_most_come_first` (on main `actions` begins with `studio::ActivateTab`, and `OpenType` is at line 63) | Pass |
 | 2026-12-17 | Turning `control.enabled` off hides the item | `studio` `control_status::tests::turning_control_off_hides_the_item`: drawn, then not | Pass |
 | 2026-12-17 | The client names the program that ran it, past shells and wrappers; a name given wins | `studio_control` `caller::tests::the_caller_is_the_program_past_its_shells`, `a_name_given_wins`, `this_process_has_a_parent` | Pass on Linux; macOS reads `ps`, Windows a ToolHelp snapshot, both built by CI only |
 
