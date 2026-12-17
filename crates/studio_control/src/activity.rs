@@ -58,7 +58,7 @@ pub fn caller_label(raw: Option<&str>) -> String {
     }
 }
 
-/// How an action ended.
+/// How an action ended. Part of the activity record's interface ([`Record`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done,
@@ -99,7 +99,11 @@ impl Outcome {
     }
 }
 
-/// One action a program asked for.
+/// One action a program asked for: the activity record, an interface (spec 055, The activity
+/// record). The status bar's item and list read it, and so does the agent panel (spec 056), which
+/// makes each of its calls a line from `caller`, [`Record::title`] and `outcome`. Its fields and
+/// their meaning change only deliberately: `the_records_shape_is_an_interface` pins them. No
+/// field carries the call's arguments.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub id: u64,
@@ -383,6 +387,60 @@ mod tests {
     use super::*;
     use crate::protocol::CallError;
 
+    /// The activity record is an interface others read (spec 055, The activity record): its
+    /// fields, their types and the outcomes are pinned here, so that changing any of them changes
+    /// this test, and the spec with it. The bindings below name every field with its type and
+    /// match every outcome: a field or an outcome added, removed, renamed or retyped fails to
+    /// build.
+    #[test]
+    fn the_records_shape_is_an_interface() {
+        let began = Instant::now();
+        let record = Record {
+            id: 1,
+            caller: "Agent panel".to_owned(),
+            action: "studio_graph::OpenType",
+            window: Some("window:1".to_owned()),
+            graph: Some("server:http://127.0.0.1:8787/notes".to_owned()),
+            began,
+            ended: Some(began),
+            outcome: Some(Outcome::Done),
+        };
+        let Record {
+            id,
+            caller,
+            action,
+            window,
+            graph,
+            began: began_at,
+            ended,
+            outcome,
+        } = record.clone();
+        let _: u64 = id;
+        let _: Instant = began_at;
+        let _: String = caller;
+        let _: &'static str = action;
+        let _: Option<String> = window;
+        let _: Option<String> = graph;
+        let _: Option<Instant> = ended;
+        let said = |outcome: &Option<Outcome>| match outcome {
+            None => "running".to_owned(),
+            Some(Outcome::Done) => "done".to_owned(),
+            Some(Outcome::Declined(reason)) => format!("declined: {reason}"),
+            Some(Outcome::Pending) => "pending".to_owned(),
+        };
+        assert_eq!(said(&outcome), "done");
+        assert_eq!(said(&Some(Outcome::Pending)), "pending");
+        assert_eq!(
+            said(&Some(Outcome::Declined(
+                "The schema has no type Planet.".into()
+            ))),
+            "declined: The schema has no type Planet."
+        );
+        // The title is the registry's, made from the action's name, not a field of its own.
+        assert_eq!(record.title(), "Graph: open type");
+        assert_eq!(record.title(), registry::title(record.action));
+    }
+
     fn record(
         id: u64,
         caller: &str,
@@ -523,7 +581,9 @@ mod tests {
         );
         assert_eq!(Outcome::of(&Ok(serde_json::json!({}))), Outcome::Done);
         assert_eq!(
-            Outcome::of(&Ok(serde_json::json!({"pending": ["reading whether Person p9 exists"]}))),
+            Outcome::of(&Ok(
+                serde_json::json!({"pending": ["reading whether Person p9 exists"]})
+            )),
             Outcome::Pending,
             "pending, and without its words, which name what was asked for"
         );

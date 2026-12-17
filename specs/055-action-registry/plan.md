@@ -386,6 +386,28 @@ revision is higher than the last one it read.
   what the caller sent. No argument reaches a record, so no row value or query text reaches the
   item or the list.
 
+  **The activity record** is an interface. The status bar's item and list read it, and so
+  does the agent panel (spec 056, #236), which renders each of its calls as a line from who
+  acted, the action's title and the outcome. Its shape changes only deliberately:
+  `studio_control::activity::tests::the_records_shape_is_an_interface` names every field with
+  its type and matches every outcome, so a change to either fails to build until the test, and
+  this table, change with it.
+
+  | Field | Type | Meaning |
+  |---|---|---|
+  | `id` | `u64` | The record's number in this run of Studio, rising; not kept across runs |
+  | `caller` | `String` | Who acted, by its own label: one line of at most 32 characters, "A program" when it named none. Untrusted: shown, used for nothing else |
+  | `action` | `&'static str` | The action's registry name, `studio_graph::OpenType`; only a name the registry has |
+  | `title()` | `String`, made | The action's title, `registry::title(action)` ("Graph: open type"), not stored |
+  | `window` | `Option<String>` | The window it acted in, as the snapshot names it (`window:3`); none until resolved, or when no window fit |
+  | `graph` | `Option<String>` | The key of the graph that window showed then |
+  | `began`, `ended` | `Instant`, `Option<Instant>` | When it began, and when it was answered or its pending work landed, on Studio's clock; no ending while it runs. Not wall-clock times |
+  | `outcome` | `Option<Outcome>` | None while it runs; `Done`; `Declined(reason)`: the words the window gave the person, or fixed words by code for a refusal before it ran; or `Pending`, answered `pending`: open, it turns `Done` when the work it held lands (`record_outcome`), and carries no words, which would name what the call asked for |
+
+  No field carries the call's arguments, and none ever may: no row value, query text, filter
+  value or text an argument holds. A reader that needs more of a call asks it of the caller,
+  not of the record.
+
   **Who** is data. `do`'s `caller` is the caller's own name: the client sends `--caller NAME`,
   else `OMNIGRAPH_STUDIO_CALLER` from its environment, else the program that ran it, its parent
   process, past the shells and wrappers between (`studio_control::caller::PASSED_THROUGH`), so a
@@ -809,6 +831,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-17 | A burst of calls is one count and never says "Control on" between them; it settles 3 s after its last; a declined action shows its reason; a refusal before the action ran is said in fixed words | `studio_control` `activity::tests::a_burst_is_one_count_and_does_not_flicker` (every 50 ms from the first call until the burst settles), `a_declined_action_shows_its_reason`, `several_callers_and_one_running`; `studio` `control_status::tests::a_burst_shows_as_a_count_then_settles`, through the item, on the test clock | Pass |
 | 2026-12-17 | Every `do` the gate lets through for a registry action is a record of who, what, where and how it ended; a name the registry lacks and a call the gate refuses make none | `studio_control` `app::tests::each_call_is_a_record_of_who_did_what_and_how_it_ended` | Pass |
 | 2026-12-17 | No row value or query text a call carries reaches the record, the item's words or the list's rows | `studio_control` `app::tests::no_row_or_query_text_reaches_the_activity`: `NewQueryWithText` with a query, `CreateView` with a view named "Ada Lovelace" filtered on "Acme Holdings", `OpenType` with "Acme Holdings" in `via` | Pass |
+| 2026-12-17 | The activity record's shape is pinned: every field with its type, every outcome, and the title made from the registry | `studio_control` `activity::tests::the_records_shape_is_an_interface` | Pass |
 | 2026-12-17 | A client sends a `do` parameter only to a Studio whose `help` lists it: a label is left out, `tab` refuses the call | `studio_control` `client::tests::the_client_refuses_answers_it_cannot_trust` (its last part: a Studio listing them is sent `caller` "my script"; one that does not is sent none, and a `--tab` call to it is refused); live, the client against main's Studio, offscreen: both calls ran | Pass. Found taking the snapshots: the first build sent `caller` to main's Studio, which answered `bad_request` (`unknown field caller`) |
 | 2026-12-17 | Turning `control.enabled` off hides the item | `studio` `control_status::tests::turning_control_off_hides_the_item`: drawn, then not | Pass |
 | 2026-12-17 | The client names the program that ran it, past shells and wrappers; a name given wins | `studio_control` `caller::tests::the_caller_is_the_program_past_its_shells`, `a_name_given_wins`, `this_process_has_a_parent` | Pass on Linux; macOS reads `ps`, Windows a ToolHelp snapshot, both built by CI only |

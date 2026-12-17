@@ -389,7 +389,8 @@ fn answer_of(ran: &Ran, cx: &mut App) -> Answer {
     changed.left_out = left_out;
     mark_opened_by_program(&changed.tabs_opened, cx);
     pending.extend(changes::pending(&after.0, &changed));
-    let mut answer = json!({"window": ran.window, "revision": after.0.revision, "changed": changed});
+    let mut answer =
+        json!({"window": ran.window, "revision": after.0.revision, "changed": changed});
     if !pending.is_empty() {
         answer["pending"] = json!(pending);
     }
