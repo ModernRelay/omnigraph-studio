@@ -113,100 +113,115 @@ pub(crate) fn misfit(view: &SavedView, fit: &Fit<'_>) -> Option<String> {
     }
 }
 
-/// Refuses in the window: an error toast, which is the action's decline for a program that ran
-/// it (spec 055).
-fn refuse(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>) {
-    workspace.show_toast(ToastKind::Error, message, cx);
-}
-
 /// `OpenView`: the tab that shows the rows the view selects, in its shape, brought to the front
-/// and shown as the view says; a new one when none is open. A saved view's id names its tab.
+/// and shown as the view says; a new one when none is open. A saved view's id names its tab. A
+/// view no tab can show is refused before any tab opens or changes, in the workspace, whose
+/// update this is: a tab never tells the refusal from inside it.
 pub(crate) fn open_view(
     workspace: &mut Workspace,
     action: &OpenView,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let view = &action.view;
+    if let Err(reason) = go_to_view(workspace, action, window, cx) {
+        workspace.show_toast(ToastKind::Error, reason, cx);
+    }
+}
+
+/// What [`open_view`] does, or why it does nothing.
+fn go_to_view(
+    workspace: &mut Workspace,
+    action: &OpenView,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<(), String> {
+    let mut view = action.view.clone();
     if view.query.is_some() {
-        refuse(
-            workspace,
-            "A query's view opens with studio_graph::OpenSavedView, by its id.".into(),
-            cx,
-        );
-        return;
+        return Err("A query's view opens with studio_graph::OpenSavedView, by its id.".into());
     }
     if !view.id.is_empty() {
-        if view.shape != ViewShape::Table {
-            refuse(
+        let saved = crate::saved_view(workspace, &view.id, cx)?;
+        // A view named by its id alone is the saved view as saved.
+        if view.type_name.is_empty() {
+            view = SavedView {
+                shape: view.shape,
+                ..saved.clone()
+            };
+        }
+        if view.shape == ViewShape::Table {
+            let open = OpenSavedView {
+                id: view.id.clone(),
+                preview: action.preview,
+            };
+            let table = crate::open_saved_view_checked(
                 workspace,
-                "A saved view opens as a table; studio_graph::OpenAsCards shows its rows as cards."
-                    .into(),
+                &open,
+                |table, cx| table.refusal(&view, cx).map_or(Ok(()), Err),
+                window,
                 cx,
-            );
-            return;
+            )?;
+            if let Some(table) = table {
+                table.update(cx, |table, cx| table.show(&view, cx));
+            }
+            return Ok(());
         }
-        let open = OpenSavedView {
-            id: view.id.clone(),
-            preview: action.preview,
-        };
-        if let Some(table) = crate::open_saved_view(workspace, &open, window, cx) {
-            table.update(cx, |table, cx| table.show_if_other(view, cx));
-        }
-        return;
     }
     if view.type_name.is_empty() {
-        refuse(workspace, "The view names no type.".into(), cx);
-        return;
+        return Err("The view names no type.".into());
     }
     match view.shape {
         ViewShape::Table => {
-            let opening = crate::unsaved_opening(view);
+            let opening = crate::unsaved_opening(&view);
             let key = view.tab_key(action.at_commit.as_deref());
-            let table = crate::open_type_at(
+            let table = crate::open_type_checked(
                 workspace,
                 key,
-                &view.type_name,
+                &view.type_name.clone(),
                 action.at_commit.clone(),
                 opening,
                 action.preview,
+                |table, cx| table.refusal(&view, cx).map_or(Ok(()), Err),
                 window,
                 cx,
-            );
+            )?;
             if let Some(table) = table {
-                table.update(cx, |table, cx| table.show_if_other(view, cx));
+                table.update(cx, |table, cx| table.show(&view, cx));
             }
         }
         ViewShape::Cards => {
-            if view.group_by.is_some() || !view.hidden.is_empty() || !view.order.is_empty() {
-                refuse(
-                    workspace,
-                    "Cards show no grouping or columns: show these rows as a table for those."
-                        .into(),
-                    cx,
-                );
-                return;
+            // Cards show a set's rows and their order: the rest of the view is left out, and
+            // said (spec 055, one rule for every shape change).
+            let shown = view.in_shape(ViewShape::Cards);
+            for field in view.left_out_in(&shown) {
+                studio_actions::registry::leave_out(field, cx);
             }
-            let summary = crate::model::filters_summary(&crate::filters_from(&view.filters));
+            let summary = crate::model::filters_summary(&crate::filters_from(&shown.filters));
             let opening = ShowSetInCards {
-                title: crate::model::set_title(&view.type_name, &summary),
-                type_name: view.type_name.clone(),
-                filters: (!view.filters.is_empty()).then(|| view.filters.clone()),
-                sort: view.sort.clone(),
+                title: crate::model::set_title(&shown.type_name, &summary),
+                type_name: shown.type_name.clone(),
+                filters: (!shown.filters.is_empty()).then(|| shown.filters.clone()),
+                sort: shown.sort.clone(),
                 ids: None,
                 at_commit: action.at_commit.clone(),
                 snapshot: None,
                 select: None,
                 preview: action.preview,
             };
-            if let Some(cards) = crate::open_cards(workspace, opening, None, window, cx) {
-                cards.update(cx, |cards, cx| cards.show_if_other(view, cx));
+            let cards = crate::open_cards_checked(
+                workspace,
+                opening,
+                None,
+                |cards, cx| cards.refusal(&shown, cx).map_or(Ok(()), Err),
+                window,
+                cx,
+            )?;
+            if let Some(cards) = cards {
+                cards.update(cx, |cards, cx| cards.show(&shown, cx));
             }
         }
-        ViewShape::Tree | ViewShape::Canvas => refuse(
-            workspace,
+        ViewShape::Tree | ViewShape::Canvas => return Err(
             "A view of a type's rows opens as a table or as cards. From there, studio_graph::OpenAsTree shows them as a tree; a canvas walks from one node.".into(),
-            cx,
         ),
     }
+    Ok(())
 }

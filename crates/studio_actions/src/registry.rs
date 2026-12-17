@@ -564,45 +564,143 @@ pub fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
     (!holds).then_some(reason)
 }
 
-/// Why an action that ran declined in its window, for the one caller listening ([`listen`]):
-/// the control socket, which runs an action for an agent and answers with this reason (spec 055).
+/// What an action that ran tells the one caller listening ([`listen`]) beyond what the workspace
+/// snapshot describes: why it declined in its window, what it left out of what it was asked, and
+/// the work it holds the answer for. The control socket runs an action for an agent and answers
+/// with these (spec 055).
 #[derive(Default)]
-struct Declined {
+struct Told {
     listening: bool,
     reason: Option<String>,
+    left_out: Vec<String>,
+    pending: Vec<String>,
+    holds: Vec<(std::rc::Weak<()>, String)>,
 }
 
-impl Global for Declined {}
+impl Global for Told {}
 
 /// Says that the action running declined, with the reason it also gives the person in its
 /// window (a toast, a notice). Only the first reason is kept; with no caller listening, it is
 /// the person's alone.
 pub fn decline(reason: impl Into<String>, cx: &mut App) {
-    if !cx.has_global::<Declined>() {
+    if !cx.has_global::<Told>() {
         return;
     }
-    let declined = cx.global_mut::<Declined>();
-    if declined.listening && declined.reason.is_none() {
-        declined.reason = Some(reason.into());
+    let told = cx.global_mut::<Told>();
+    if told.listening && told.reason.is_none() {
+        told.reason = Some(reason.into());
     }
 }
 
-/// Listens for an action to decline ([`decline`]) until [`declined`] is asked.
+/// Says that the action running did what it was asked without `what`, a field of what it was
+/// given that the view it opened cannot show (cards show no grouping): done, and said, never
+/// dropped unsaid. With no caller listening, the person sees the tab.
+pub fn leave_out(what: impl Into<String>, cx: &mut App) {
+    if !cx.has_global::<Told>() {
+        return;
+    }
+    let told = cx.global_mut::<Told>();
+    let what = what.into();
+    if told.listening && !told.left_out.contains(&what) {
+        told.left_out.push(what);
+    }
+}
+
+/// Says that what the action running started may still change what `view` describes after its
+/// caller is answered (the person is asked first, and may agree): the call is answered with it
+/// as `pending`, never `declined`, which means nothing will change. With no caller listening,
+/// it is the person's alone.
+pub fn pending(why: impl Into<String>, cx: &mut App) {
+    if !cx.has_global::<Told>() {
+        return;
+    }
+    let told = cx.global_mut::<Told>();
+    let why = why.into();
+    if told.listening && !told.pending.contains(&why) {
+        told.pending.push(why);
+    }
+}
+
+/// What the action run since [`listen`] said may still land ([`pending`]), in the order it said
+/// so.
+pub fn take_pending(cx: &mut App) -> Vec<String> {
+    if !cx.has_global::<Told>() {
+        return Vec::new();
+    }
+    std::mem::take(&mut cx.global_mut::<Told>().pending)
+}
+
+/// The work an action holds its caller's answer for while it is out: a read whose answer decides
+/// whether the action does anything (a node that may not exist). Dropping it lets the answer go.
+#[must_use]
+pub struct Hold {
+    _held: Option<std::rc::Rc<()>>,
+}
+
+/// Holds the caller's answer for `why` until the [`Hold`] is dropped, so a decline or a change
+/// that a read decides is in the answer; past the caller's time, `why` is answered as pending
+/// ([`held`]). With no caller listening, it holds nothing.
+pub fn hold(why: impl Into<String>, cx: &mut App) -> Hold {
+    if !cx.has_global::<Told>() || !cx.global::<Told>().listening {
+        return Hold { _held: None };
+    }
+    let held = std::rc::Rc::new(());
+    let told = cx.global_mut::<Told>();
+    told.holds.push((std::rc::Rc::downgrade(&held), why.into()));
+    Hold { _held: Some(held) }
+}
+
+/// Why the action run since [`listen`] still holds its answer: the work out, in words, each once.
+pub fn held(cx: &mut App) -> Vec<String> {
+    if !cx.has_global::<Told>() {
+        return Vec::new();
+    }
+    let told = cx.global_mut::<Told>();
+    told.holds.retain(|(hold, _)| hold.strong_count() > 0);
+    let mut why: Vec<String> = Vec::new();
+    for (_, reason) in &told.holds {
+        if !why.contains(reason) {
+            why.push(reason.clone());
+        }
+    }
+    why
+}
+
+/// Whether a program's call is running: an action now runs for the caller listening, not for the
+/// person. What the person does alone is never undone by it: a tab the call did not name is not
+/// replaced (`studio_workspace`'s preview).
+pub fn runs_for_a_program(cx: &App) -> bool {
+    cx.try_global::<Told>().is_some_and(|told| told.listening)
+}
+
+/// Listens for an action to decline ([`decline`]), leave out ([`leave_out`]) or hold ([`hold`])
+/// until [`declined`] is asked.
 pub fn listen(cx: &mut App) {
-    cx.set_global(Declined {
+    cx.set_global(Told {
         listening: true,
-        reason: None,
+        ..Told::default()
     });
 }
 
-/// Why the action run since [`listen`] declined, if it did; stops listening.
+/// Why the action run since [`listen`] declined, if it did; stops listening. What it left out
+/// stays for [`left_out`].
 pub fn declined(cx: &mut App) -> Option<String> {
-    if !cx.has_global::<Declined>() {
+    if !cx.has_global::<Told>() {
         return None;
     }
-    let declined = cx.global_mut::<Declined>();
-    declined.listening = false;
-    declined.reason.take()
+    let told = cx.global_mut::<Told>();
+    told.listening = false;
+    told.holds.clear();
+    told.reason.take()
+}
+
+/// What the action run since [`listen`] left out of what it was asked ([`leave_out`]), in the
+/// order it said so.
+pub fn left_out(cx: &mut App) -> Vec<String> {
+    if !cx.has_global::<Told>() {
+        return Vec::new();
+    }
+    std::mem::take(&mut cx.global_mut::<Told>().left_out)
 }
 
 /// Why [`dispatch`] ran nothing.

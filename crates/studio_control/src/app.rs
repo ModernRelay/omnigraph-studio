@@ -3,6 +3,7 @@
 //! dispatch runs.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{Action, AnyWindowHandle, App, AsyncApp, Global, Subscription};
 use serde::Deserialize;
@@ -76,7 +77,7 @@ pub fn open(listener: Listener, place: Place, limits: Limits, cx: &mut App) {
             if pending.expired() {
                 continue;
             }
-            let answer = answer(&pending.call, cx).await;
+            let answer = answer_by(&pending.call, pending.deadline, cx).await;
             pending.answer(answer);
         }
     })
@@ -98,12 +99,17 @@ fn gate(cx: &App) -> Result<(), CallError> {
     }
 }
 
-/// Answers one call.
+/// Answers one call, made just now.
 pub async fn answer(call: &Call, cx: &mut AsyncApp) -> Answer {
+    answer_by(call, Instant::now() + crate::protocol::CALL_TIMEOUT, cx).await
+}
+
+/// Answers one call whose caller waits until `deadline`.
+pub async fn answer_by(call: &Call, deadline: Instant, cx: &mut AsyncApp) -> Answer {
     match call.method.as_str() {
         "help" => Ok(crate::help(cx.update(|cx| enabled(cx)))),
         "view" => cx.update(|cx| view(&call.params, cx)),
-        "do" => run(&call.params, cx).await,
+        "do" => run(&call.params, deadline, cx).await,
         "events" => cx.update(events),
         other => Err(CallError::new(
             Code::UnknownMethod,
@@ -234,24 +240,57 @@ fn live_tabs(cx: &App) -> Tabs {
         .collect()
 }
 
+/// How often a call whose action holds its answer looks again ([`registry::hold`]).
+const HOLD_POLL: Duration = Duration::from_millis(10);
+
+/// What a call leaves of its time for its answer to reach the caller, past the wait for what
+/// its action holds.
+const ANSWER_MARGIN: Duration = Duration::from_secs(1);
+
+/// The longest a call waits for what its action holds: a read that decides it (whether a node
+/// exists) lands well within it, and one slower is answered as pending rather than risk the
+/// caller's deadline.
+const HOLD_AT_MOST: Duration = Duration::from_secs(3);
+
 /// Runs an action for an agent: checked in the spec's order (the gate, that agents may run it,
 /// its arguments, the window, that it is available there), dispatched in that window through
 /// the registry, and answered with the revision and what changed once its effects flushed: in
 /// the next update, with nothing awaited between, so no input and no other task runs between
-/// the dispatch and the answer. What an action starts that lands later (a read's rows) is not
-/// in the answer; `events` says when the revision rises again.
-async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
+/// the dispatch and the answer. An action whose outcome a read decides (whether a node exists)
+/// holds the answer until the read lands ([`registry::hold`]), within the caller's time; other
+/// work an action starts that lands later (a read's rows, an expansion's second level) is
+/// `pending` in the answer, and `events` says when the revision rises again.
+async fn run(raw: &Value, deadline: Instant, cx: &mut AsyncApp) -> Answer {
     let ran = cx.update(|cx| check_and_dispatch(raw, cx))?;
+    let time = deadline
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(ANSWER_MARGIN)
+        .min(HOLD_AT_MOST);
+    let mut polls = time.as_millis() / HOLD_POLL.as_millis();
+    while polls > 0 && cx.update(|cx| !registry::held(cx).is_empty()) {
+        cx.background_executor().timer(HOLD_POLL).await;
+        polls -= 1;
+    }
     cx.update(|cx| {
-        if let Some(reason) = registry::declined(cx) {
+        // Work still held past the caller's time lands later, as a question to the person does.
+        let mut pending = registry::held(cx);
+        pending.extend(registry::take_pending(cx));
+        let left_out = registry::left_out(cx);
+        if let Some(reason) = registry::declined(cx)
+            && pending.is_empty()
+        {
             return Err(CallError::new(Code::Declined, reason));
         }
         let after = (snapshot(cx), views(cx), live_tabs(cx));
-        // An action that changed nothing an agent can read says so, whatever the action: one
-        // rule here, for every action, rather than a decline in each handler that might be
-        // forgotten (spec 055, Tab state).
+        // An action that changed nothing an agent can read, and has nothing still to land, says
+        // so, whatever the action: one rule here, for every action, rather than a decline in
+        // each handler that might be forgotten (spec 055, Tab state).
         let (before, now) = (&ran.before, &after);
-        if before.0.revision == now.0.revision && before.1 == now.1 && before.2 == now.2 {
+        if before.0.revision == now.0.revision
+            && before.1 == now.1
+            && before.2 == now.2
+            && pending.is_empty()
+        {
             return Err(CallError::new(
                 Code::Declined,
                 format!(
@@ -260,9 +299,15 @@ async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
                 ),
             ));
         }
-        let changed = changes::changed(moment(&ran.before), moment(&after), &ran.window);
+        let mut changed = changes::changed(moment(&ran.before), moment(&after), &ran.window);
+        changed.left_out = left_out;
         mark_opened_by_program(&changed.tabs_opened, cx);
-        Ok(json!({"window": ran.window, "revision": after.0.revision, "changed": changed}))
+        pending.extend(changes::pending(&after.0, &changed));
+        let mut answer = json!({"window": ran.window, "revision": after.0.revision, "changed": changed});
+        if !pending.is_empty() {
+            answer["pending"] = json!(pending);
+        }
+        Ok(answer)
     })
 }
 

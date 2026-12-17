@@ -821,10 +821,10 @@ impl Item for QueryEditor {
         let name = match (&self.stored, &self.path) {
             (Some(stored), _) => self
                 .saved_self(_cx)
-                .map(|view| view.name)
+                .map(|view| view.name().to_owned())
                 .unwrap_or_else(|| stored.entry.name.clone()),
             // A file showing a view is named by the view.
-            (None, Some(_)) if let Some(view) = self.saved_self(_cx) => view.name,
+            (None, Some(_)) if let Some(view) = self.saved_self(_cx) => view.name().to_owned(),
             (None, path) => match path {
                 Some(path) => path
                     .file_stem()
@@ -3910,10 +3910,11 @@ impl QueryEditor {
         }
     }
 
-    /// Says `text` in a toast.
+    /// Says `text` in a toast, from wherever the editor is asked to: opening a file's view runs
+    /// inside the workspace's update ([`studio_workspace::toast_from`]).
     fn say(&self, kind: studio_workspace::ToastKind, text: String, window: &Window, cx: &mut App) {
         if let Some(workspace) = studio_workspace::workspace_for(window) {
-            workspace.update(cx, |workspace, cx| workspace.show_toast(kind, text, cx));
+            studio_workspace::toast_from(&workspace.downgrade(), kind, text, cx);
         }
     }
 

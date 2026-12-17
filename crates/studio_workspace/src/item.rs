@@ -15,6 +15,11 @@ pub enum ItemEvent {
     UpdateTab,
     /// The item asks to be closed.
     Close,
+    /// The person or a program changed what the tab shows (a table's filters, order, grouping or
+    /// columns), or opened a view from it: a preview tab stops being one, so the next preview
+    /// does not take its place (spec 020, spec 055). An event, not a call into the workspace, so
+    /// a tab says it from anywhere, the workspace's own update included.
+    Keep,
     /// What the tab has selected changed, or nothing is selected now: the inspector follows
     /// ([`Item::inspected`], spec 020).
     Selected,

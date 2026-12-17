@@ -89,21 +89,28 @@ pub fn confirm(
         on_confirm(window, cx);
         return;
     };
-    // A program that ran the action hears that the person is asked, and that nothing is done
-    // until they answer (spec 055).
-    studio_actions::registry::decline(
+    // A program that ran the action hears that the person is asked, and that it is done only
+    // if they agree: pending, since it may yet land (spec 055).
+    studio_actions::registry::pending(
         "Studio asks the person first, and does it only if they agree. Read `view` again later to see whether they did.",
         cx,
     );
     let (title, description, action) = (title.into(), description.into(), action.into());
-    workspace.update(cx, |workspace: &mut Workspace, cx| {
-        workspace.show_modal(window, cx, move |_, cx| Confirm {
-            title,
-            description,
-            action,
-            on_confirm: Some(Box::new(on_confirm)),
-            focus_handle: cx.focus_handle(),
-        });
+    // Shown once the update in hand has ended, so a question asked from inside the workspace's
+    // own update (a tab it is opening) never updates it again.
+    let workspace = workspace.downgrade();
+    window.defer(cx, move |window, cx| {
+        workspace
+            .update(cx, |workspace: &mut Workspace, cx| {
+                workspace.show_modal(window, cx, move |_, cx| Confirm {
+                    title,
+                    description,
+                    action,
+                    on_confirm: Some(Box::new(on_confirm)),
+                    focus_handle: cx.focus_handle(),
+                });
+            })
+            .ok();
     });
 }
 
@@ -119,6 +126,22 @@ pub fn confirm_expand(
 ) {
     let (title, description, action) = expand_question(nodes, reads);
     confirm(window, cx, title, description, action, expand);
+}
+
+/// How an expansion's second level past what opens without asking asks the person, once its
+/// first level is read: [`confirm_expand`]'s question in `window`, as the first level asks it,
+/// so the depth asked for is done if they agree and never dropped unasked.
+pub fn second_level_question(window: &Window) -> graph_store::AskSecondLevel {
+    let handle = window.window_handle();
+    std::rc::Rc::new(move |opening, open, cx| {
+        handle
+            .update(cx, |_, window, cx| {
+                confirm_expand(window, cx, opening.nodes, opening.reads, move |_, cx| {
+                    open(cx)
+                });
+            })
+            .ok();
+    })
 }
 
 /// The words of [`confirm_expand`]: a title, what it costs, and the action's label.

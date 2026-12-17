@@ -30,7 +30,11 @@ fn studio(cx: &mut TestAppContext) -> (WindowHandle<Workspace>, String) {
             let id = asked["params"]["id"].as_str().unwrap_or("p1").to_owned();
             let label = if id == "p1" { "Apollo" } else { "Zeus" };
             match asked["name"].as_str() {
-                Some("studio_node") => json!([{"id": id, "label": label}]),
+                // Only Apollo and Zeus exist.
+                Some("studio_node") if id == "p1" || id == "p2" => {
+                    json!([{"id": id, "label": label}])
+                }
+                Some("studio_node") => json!([]),
                 Some("studio_neighbours") if id == "p1" => json!([{"id": "p2", "label": "Zeus"}]),
                 // Apollo depends on Zeus: one each way, by the degrees a page of nodes reads.
                 Some("studio_page_degrees") => {
@@ -443,4 +447,307 @@ fn a_call_that_changes_nothing_is_declined(cx: &mut TestAppContext) {
         "{}",
         again.message
     );
+}
+
+fn declined(answer: Answer) -> String {
+    let error = answer.expect_err("declined");
+    assert_eq!(
+        error.code,
+        studio_control::protocol::Code::Declined,
+        "{}",
+        error.message
+    );
+    error.message
+}
+
+fn left_out(answer: &Answer) -> Value {
+    answer.as_ref().expect("done")["changed"]["left_out"].clone()
+}
+
+/// Finding 1 of the stress run (2026-12-17): a view whose order or filter names a property the
+/// type lacks is declined with why, as a table or as cards, new or open, and Studio carries on.
+/// Before, the tab told its refusal by updating the workspace from inside the workspace's own
+/// update, and GPUI panicked: "cannot update Workspace while it is already being updated".
+#[gpui::test]
+fn a_view_no_tab_can_show_is_declined_and_studio_carries_on(cx: &mut TestAppContext) {
+    let (_, window) = studio(cx);
+    let created_at = json!({"property": "created_at", "descending": true});
+    for shape in ["table", "cards"] {
+        let message = declined(run(
+            "studio_graph::OpenView",
+            json!({"view": {"type": "Project", "shape": shape, "sort": created_at}}),
+            &window,
+            None,
+            cx,
+        ));
+        assert!(
+            message.contains("cannot be ordered by created_at"),
+            "{shape}: {message}"
+        );
+        let message = declined(run(
+            "studio_graph::OpenView",
+            json!({"view": {"type": "Project", "shape": shape,
+                "filters": [{"property": "created_at", "op": "is_empty", "value": null}]}}),
+            &window,
+            None,
+            cx,
+        ));
+        assert!(
+            message.contains("Project has no created_at"),
+            "{shape}: {message}"
+        );
+    }
+    assert!(tabs(&window, cx).0.is_empty(), "a refusal opens nothing");
+
+    // A tab that is open already is asked the same, and is left as it was.
+    let table = opened(&run(
+        "studio_graph::OpenType",
+        json!({"type_name": "Project"}),
+        &window,
+        None,
+        cx,
+    ));
+    let message = declined(run(
+        "studio_graph::OpenView",
+        json!({"view": {"type": "Project", "sort": created_at}}),
+        &window,
+        None,
+        cx,
+    ));
+    assert!(message.contains("created_at"), "{message}");
+    assert_eq!(
+        tab(&tabs(&window, cx).0, &table[0])["shows"]["set"]["view"].get("sort"),
+        None
+    );
+
+    // Cards shown in another order change in place, which a preview's keep told the workspace
+    // from inside its update before.
+    let cards = opened(&run(
+        "studio_graph::OpenView",
+        json!({"view": {"type": "Project", "shape": "cards",
+            "sort": {"property": "name", "descending": true}}}),
+        &window,
+        None,
+        cx,
+    ));
+    assert_eq!(cards.len(), 1);
+    let resorted = run(
+        "studio_graph::OpenView",
+        json!({"view": {"type": "Project", "shape": "cards",
+            "sort": {"property": "name", "descending": false}}}),
+        &window,
+        None,
+        cx,
+    )
+    .expect("shown in place");
+    assert_eq!(resorted["changed"]["tabs_changed"], json!(cards));
+    // Studio still answers.
+    assert!(call("view", json!({"window": window}), cx).is_ok());
+}
+
+/// Finding 5: a shape change shows what it can and says what it left out, one rule for every
+/// shape change. Before, the view strip's Cards dropped a table's grouping and hidden columns
+/// unsaid, while `OpenView` refused them.
+#[gpui::test]
+fn a_shape_change_says_what_it_left_out(cx: &mut TestAppContext) {
+    let (_, window) = studio(cx);
+    let grouped = json!({"type": "Project", "group_by": "status", "hidden": ["name"]});
+    let table = opened(&run(
+        "studio_graph::OpenView",
+        json!({"view": grouped}),
+        &window,
+        None,
+        cx,
+    ));
+    let view = tab(&tabs(&window, cx).0, &table[0])["shows"]["set"]["view"].clone();
+    assert_eq!(view["group_by"], "status", "{view}");
+    let cards = run(
+        "studio_graph::OpenAsCards",
+        json!({}),
+        &window,
+        Some(&table[0]),
+        cx,
+    );
+    assert_eq!(opened(&cards).len(), 1, "{cards:?}");
+    assert_eq!(left_out(&cards), json!(["group_by", "hidden"]));
+
+    let asked = run(
+        "studio_graph::OpenView",
+        json!({"view": {"type": "Project", "shape": "cards", "filters": active(), "group_by": "status"}}),
+        &window,
+        None,
+        cx,
+    );
+    assert_eq!(opened(&asked).len(), 1, "{asked:?}");
+    assert_eq!(left_out(&asked), json!(["group_by"]));
+}
+
+/// Finding 6: a call never closes a tab it did not name, and a tab whose view was changed is
+/// no longer a preview. Before, an agent's `OpenAsCards` replaced the unrelated preview table
+/// another call had filtered.
+#[gpui::test]
+fn a_call_closes_no_tab_it_did_not_name(cx: &mut TestAppContext) {
+    let (handle, window) = studio(cx);
+    let preview = opened(&run(
+        "studio_graph::OpenView",
+        json!({"view": {"type": "Project"}, "preview": true}),
+        &window,
+        None,
+        cx,
+    ));
+    assert_eq!(preview.len(), 1);
+    let next = run(
+        "studio_graph::OpenView",
+        json!({"view": {"type": "Project", "filters": active()}, "preview": true}),
+        &window,
+        None,
+        cx,
+    )
+    .expect("opened");
+    assert_eq!(next["changed"].get("tabs_closed"), None, "{next}");
+    let (all, _) = tabs(&window, cx);
+    assert!(all.iter().any(|tab| tab["id"] == preview[0]));
+
+    // A preview the person opens and a program changes is kept by the change: the person's
+    // next preview opens beside it.
+    let person = |status: &str, cx: &mut TestAppContext| {
+        handle
+            .update(cx, |_, window, cx| {
+                studio_actions::registry::dispatch(
+                    "studio_graph::OpenType",
+                    Some(json!({"type_name": "Project", "preview": true,
+                        "filters": [{"property": "status", "op": "eq", "value": status}]})),
+                    window,
+                    cx,
+                )
+                .unwrap();
+            })
+            .unwrap();
+        settle(cx);
+    };
+    person("paused", cx);
+    let theirs = tabs(&window, cx).1.expect("the person's preview");
+    run(
+        "studio_graph::ShowView",
+        json!({"view": {"filters": [{"property": "status", "op": "eq", "value": "done"}]}}),
+        &window,
+        Some(&theirs),
+        cx,
+    )
+    .expect("changed");
+    person("cancelled", cx);
+    let (after, _) = tabs(&window, cx);
+    assert!(
+        after.iter().any(|tab| tab["id"] == json!(theirs)),
+        "a tab whose view changed stays: {after:?}"
+    );
+}
+
+/// Finding 8: an expansion's depth is done or refused, and what lands after the answer is
+/// `pending`, never `declined`. Before, depth 3 was taken as 2, and depth 2 over a first level
+/// opened already answered "changed nothing", then opened its second level after the answer.
+#[gpui::test]
+fn an_expansion_is_done_to_its_depth_or_refused(cx: &mut TestAppContext) {
+    let (_, window) = studio(cx);
+    let canvas = opened(&run(
+        "studio_graph::ShowNodeOnCanvas",
+        json!({"type_name": "Project", "id": "p1"}),
+        &window,
+        None,
+        cx,
+    ));
+    let apollo = json!({"type_name": "Project", "id": "p1"});
+    let zeus = json!({"type_name": "Project", "id": "p2"});
+    let message = declined(run(
+        "studio_canvas::ExpandNeighbourhood",
+        json!({"nodes": [apollo], "depth": 3}),
+        &window,
+        Some(&canvas[0]),
+        cx,
+    ));
+    assert!(
+        message.contains("depth 1") && message.contains("not 3"),
+        "{message}"
+    );
+    run(
+        "studio_canvas::ExpandNeighbourhood",
+        json!({"nodes": [apollo]}),
+        &window,
+        Some(&canvas[0]),
+        cx,
+    )
+    .ok();
+    let deeper = run(
+        "studio_canvas::ExpandNeighbourhood",
+        json!({"nodes": [apollo], "depth": 2, "confirm": true}),
+        &window,
+        Some(&canvas[0]),
+        cx,
+    )
+    .expect("the second level opens");
+    assert_eq!(deeper["changed"]["tabs_changed"], json!(canvas), "{deeper}");
+    let pending = deeper["pending"].to_string();
+    assert!(pending.contains("second level"), "{deeper}");
+    settle(cx);
+    let walk = tab(&tabs(&window, cx).0, &canvas[0])["shows"]["canvas"].clone();
+    assert!(
+        walk["expanded"].as_array().unwrap().contains(&zeus),
+        "{walk}"
+    );
+}
+
+/// Finding 9: a canvas of a node that does not exist is declined with the read's words, and
+/// nothing opens. Before, it answered success, and `view` called the missing node the root.
+#[gpui::test]
+fn a_canvas_of_a_node_that_does_not_exist_is_declined(cx: &mut TestAppContext) {
+    let (_, window) = studio(cx);
+    let message = declined(run(
+        "studio_graph::ShowNodeOnCanvas",
+        json!({"type_name": "Project", "id": "nope"}),
+        &window,
+        None,
+        cx,
+    ));
+    assert!(message.contains("No Project with key nope"), "{message}");
+    assert!(tabs(&window, cx).0.is_empty(), "nothing opened");
+    let apollo = run(
+        "studio_graph::ShowNodeOnCanvas",
+        json!({"type_name": "Project", "id": "p1"}),
+        &window,
+        None,
+        cx,
+    );
+    assert_eq!(
+        opened(&apollo).len(),
+        1,
+        "a node that exists opens: {apollo:?}"
+    );
+}
+
+/// Findings 18 and 19: a filtered table is titled by its rows, as cards are, and a view that is
+/// not saved has no name at all, in `view` and in its link.
+#[gpui::test]
+fn an_unsaved_view_is_titled_by_its_rows_and_has_no_name(cx: &mut TestAppContext) {
+    let (handle, window) = studio(cx);
+    let filtered = opened(&run(
+        "studio_graph::OpenType",
+        json!({"type_name": "Project", "filters": active()}),
+        &window,
+        None,
+        cx,
+    ));
+    let described = tab(&tabs(&window, cx).0, &filtered[0]).clone();
+    let view = &described["shows"]["set"]["view"];
+    assert_eq!(view.get("name"), None, "{view}");
+    let link = described["link"].as_str().unwrap();
+    assert!(!link.contains("%22name%22"), "{link}");
+    let titles: Vec<String> = handle
+        .update(cx, |workspace, _, cx| {
+            workspace
+                .all_items()
+                .map(|item| item.tab_title(cx).to_string())
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(titles, ["Project, active"]);
 }

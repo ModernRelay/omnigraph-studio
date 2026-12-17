@@ -65,7 +65,7 @@ fn creatable(graph: &str, view: &SavedView, open: &[Session], cx: &App) -> Resul
     if !view.id.is_empty() {
         return Err("Studio gives a new view its id, so `view` names none.".into());
     }
-    let name = view.name.trim();
+    let name = view.name().trim();
     if name.is_empty() {
         return Err("a view needs a name.".into());
     }
@@ -346,7 +346,7 @@ mod tests {
         );
         let saved = views(&graph, cx);
         assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].name, "No owner");
+        assert_eq!(saved[0].name(), "No owner");
         assert_eq!(saved[0].type_name, "Person");
         assert_eq!(saved[0].filters[0].property, "owner");
         assert_eq!(saved[0].id.len(), 32, "Studio's id: {}", saved[0].id);
@@ -448,7 +448,7 @@ mod tests {
             update(json!({"name": "Founders 2026"})),
             cx,
         );
-        assert_eq!(views(&graph, cx)[0].name, "Founders 2026");
+        assert_eq!(views(&graph, cx)[0].name(), "Founders 2026");
 
         run(
             "studio_graph::UpdateView",
@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(
             (
                 view.id.as_str(),
-                view.name.as_str(),
+                view.name(),
                 view.type_name.as_str(),
                 view.shape
             ),

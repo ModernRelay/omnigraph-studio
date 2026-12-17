@@ -348,14 +348,15 @@ pub struct NodeId {
 /// the nodes (none: the marked nodes, else the selected one), the relationships to open
 /// (`out:WorksAt`, `in:Knows`; none: every one), how deep, and how many of each relationship's
 /// neighbours a second level opens and a canvas draws.
-#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema)]
 pub struct Expansion {
     #[serde(default)]
     pub nodes: Vec<NodeId>,
     /// Relationship names with their direction from the node: `out:WorksAt`, `in:Knows`.
     #[serde(default)]
     pub relationships: Option<Vec<String>>,
-    /// 1 opens the nodes' relationships; 2 also opens those of the neighbours they read.
+    /// 1 opens the nodes' relationships; 2 also opens those of the neighbours they read, once
+    /// they are read. Any other depth is refused.
     #[serde(default = "one")]
     pub depth: u8,
     /// How many of each relationship's neighbours are drawn and go on to the second level;
@@ -370,6 +371,33 @@ pub struct Expansion {
 
 fn one() -> u8 {
     1
+}
+
+/// One level of the marked or selected nodes' every relationship: what the action does with
+/// no arguments, from the palette.
+impl Default for Expansion {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            relationships: None,
+            depth: one(),
+            limit_per_relationship: None,
+            confirm: false,
+        }
+    }
+}
+
+impl Expansion {
+    /// Why the expansion cannot be done as asked, if it cannot: it opens one level or two, and
+    /// a depth it will not do is refused rather than done otherwise (spec 055).
+    pub fn depth_refusal(&self) -> Option<String> {
+        (!(1..=2).contains(&self.depth)).then(|| {
+            format!(
+                "An expansion opens one level (depth 1) or two (depth 2), not {}.",
+                self.depth
+            )
+        })
+    }
 }
 
 pub mod workspace {
@@ -716,8 +744,11 @@ pub mod graph {
     /// Go to a type's rows shown as `view` says, in its shape (`table` or `cards`): the tab that
     /// shows the rows its filters select is brought to the front and shows the view's order,
     /// grouping and columns; with none open, a new tab does. A view with an `id` is that saved
-    /// view's tab. As the workspace snapshot describes a tab (`shows.set.view`), and as a tab's
-    /// link opens it.
+    /// view's tab; with an `id` and no `type`, the saved view as saved. Cards show the rows and
+    /// their order, and leave out the rest of the view, which the answer lists (`left_out`). A
+    /// view no tab can show (an order or filter on a property the type lacks) is declined, and
+    /// nothing opens. As the workspace snapshot describes a tab (`shows.set.view`), and as a
+    /// tab's link opens it.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
     pub struct OpenView {
@@ -1101,7 +1132,8 @@ pub mod graph {
     }
     entry!(ShowNodeHistory: agents(AgentEffect::Window).unbound());
 
-    /// Walk a node's relationships on a canvas of its own.
+    /// Walk a node's relationships on a canvas of its own, which opens once the node is read:
+    /// a node that does not exist is declined, and nothing opens.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
     pub struct ShowNodeOnCanvas {

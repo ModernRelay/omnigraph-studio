@@ -37,6 +37,11 @@ pub struct Changed {
     pub views_created: Vec<ViewRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub views_changed: Vec<ViewRef>,
+    /// What the call did without, of what it was given, by the names of the view's fields: a
+    /// view opened in a shape that cannot show all of it (cards show no grouping) leaves it out
+    /// and says so here (spec 055).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -70,6 +75,25 @@ pub struct Moment<'a> {
     pub tabs: &'a Tabs,
 }
 
+/// The work still to land in the tabs a call opened or changed, in words, each naming its tab:
+/// what each describes as pending
+/// (`studio_workspace::workspace_snapshot::TabShows::pending`), as `after` holds it.
+pub fn pending(after: &WorkspaceSnapshot, changed: &Changed) -> Vec<String> {
+    after
+        .windows
+        .iter()
+        .flat_map(|window| &window.panes)
+        .flat_map(|pane| &pane.tabs)
+        .filter(|tab| {
+            changed.tabs_opened.contains(&tab.id) || changed.tabs_changed.contains(&tab.id)
+        })
+        .filter_map(|tab| {
+            let work = tab.shows.as_ref()?.pending()?;
+            Some(format!("{}: {work}", tab.id))
+        })
+        .collect()
+}
+
 /// What changed between `before` and `after`, for a call that acted in the window `acted`.
 pub fn changed(before: Moment<'_>, after: Moment<'_>, acted: &str) -> Changed {
     let was: BTreeSet<&String> = before.tabs.iter().map(|(id, _)| id).collect();
@@ -91,6 +115,7 @@ pub fn changed(before: Moment<'_>, after: Moment<'_>, acted: &str) -> Changed {
         focus: None,
         views_created: Vec::new(),
         views_changed: Vec::new(),
+        left_out: Vec::new(),
         truncated: false,
     };
     let front_after = front(after.snapshot, acted);

@@ -13,7 +13,7 @@ use studio_actions::canvas::{
 };
 use studio_workspace::ToastKind;
 use studio_workspace::workspace_snapshot::{
-    CanvasShows, NodeRelationship, RelationshipLimit, TabShows,
+    CanvasPending, CanvasShows, NodeCap, NodeRelationship, RelationshipLimit, TabShows,
 };
 
 use super::*;
@@ -52,11 +52,11 @@ impl GraphCanvas {
     /// Says why an action does nothing: an error toast in the canvas's window, which is the
     /// action's decline for a program that ran it (spec 055); without a workspace, as a canvas
     /// drawn alone in a test, the decline alone.
-    fn refuse(&self, reason: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refuse(&self, reason: String, window: &mut Window, cx: &mut Context<Self>) {
         match studio_workspace::workspace_for(window) {
-            Some(workspace) => workspace.update(cx, |workspace, cx| {
-                workspace.show_toast(ToastKind::Error, reason, cx)
-            }),
+            Some(workspace) => {
+                studio_workspace::toast_from(&workspace.downgrade(), ToastKind::Error, reason, cx)
+            }
             None => studio_actions::registry::decline(reason, cx),
         }
     }
@@ -148,6 +148,10 @@ impl GraphCanvas {
             return;
         }
         let expansion = &action.expansion;
+        if let Some(reason) = expansion.depth_refusal() {
+            self.refuse(reason, window, cx);
+            return;
+        }
         if self.refused_undrawn(&expansion.nodes, window, cx) {
             return;
         }
@@ -162,12 +166,15 @@ impl GraphCanvas {
         let limit = expansion.limit_per_relationship.unwrap_or(HUB_STEP).max(1);
         let exploration = self.exploration.clone();
         let relationships = expansion.relationships.clone();
-        let (depth, confirm) = (expansion.depth.max(1), expansion.confirm);
+        let (depth, confirm) = (expansion.depth, expansion.confirm);
         let asks = plan.opening.asks() && !confirm;
         let (opening_nodes, opening_reads) = (plan.opening.nodes, plan.opening.reads);
+        // A second level lands once the first is read, after a program's call is answered: the
+        // canvas describes it as pending until then (spec 055).
+        let ask = studio_workspace::second_level_question(window);
         let expand = move |_: &mut Window, cx: &mut App| {
             exploration.update(cx, |e, cx| {
-                e.expand_planned(&plan, relationships, depth, limit, confirm, cx)
+                e.expand_planned(&plan, relationships, depth, limit, confirm, Some(ask), cx)
             });
         };
         if asks {
@@ -438,22 +445,56 @@ impl GraphCanvas {
             })
             .collect()
         };
-        let mut limits: Vec<RelationshipLimit> = self
-            .hub_limits
-            .iter()
-            .filter(|(key, _)| key.within.is_none())
-            .map(|(key, drawn)| RelationshipLimit {
-                node: node_id(&key.node),
-                relationship: graph_store::relationship_key(&key.group),
-                drawn: *drawn,
-            })
-            .collect();
+        // The numbers the canvas draws: each relationship's "+K more", and the banner's.
+        let mut limits: Vec<RelationshipLimit> = Vec::new();
+        for short in &self.scene.undrawn {
+            let node = node_id(&short.key.node);
+            let relationship = graph_store::relationship_key(&short.key.group);
+            match limits
+                .iter_mut()
+                .find(|limit| limit.node == node && limit.relationship == relationship)
+            {
+                // A relationship grouped by a value is drawn as its parts: counted together.
+                Some(limit) => {
+                    limit.count += short.count;
+                    limit.drawn += short.drawn;
+                    limit.not_shown = limit.count.saturating_sub(limit.drawn);
+                }
+                None => limits.push(RelationshipLimit {
+                    node,
+                    relationship,
+                    count: short.count,
+                    drawn: short.drawn,
+                    not_shown: short.count.saturating_sub(short.drawn),
+                }),
+            }
+        }
         limits.sort_by(|a, b| {
             (&a.node.type_name, &a.node.id, &a.relationship).cmp(&(
                 &b.node.type_name,
                 &b.node.id,
                 &b.relationship,
             ))
+        });
+        let capped = self.scene.capped.as_ref().map(|(not_shown, _)| NodeCap {
+            not_shown: *not_shown,
+            limit: self.scene.cap,
+        });
+        let exploration = self.exploration.read(cx);
+        let mut second_level: Vec<NodeRelationship> = exploration
+            .second_level()
+            .iter()
+            .map(|key| NodeRelationship {
+                node: node_id(&key.node),
+                relationship: graph_store::relationship_key(&key.group),
+            })
+            .collect();
+        second_level.sort();
+        second_level.dedup();
+        let reading = self.draws_exploration() && exploration.reading();
+        let pending = (reading || !second_level.is_empty()).then_some(CanvasPending {
+            reading,
+            second_level,
         });
         // A pin's key names a node as `node:<type>/<id>`; a relationship's pill is not a node.
         let pinned = self
@@ -470,6 +511,7 @@ impl GraphCanvas {
             expanded: CanvasShows::ordered(expanded),
             relationships,
             limits,
+            capped,
             selected: nodes(&mut self.selected.iter()).into_iter().next(),
             marked: CanvasShows::ordered(nodes(&mut self.marked.iter())),
             hidden: CanvasShows::ordered(self.hidden.iter().map(node_id).collect()),
@@ -478,6 +520,7 @@ impl GraphCanvas {
             fitted: !self.camera_touched || self.fit_pending,
             center: [self.center.x.round() as i64, self.center.y.round() as i64],
             zoom: self.zoom,
+            pending,
         }))
     }
 

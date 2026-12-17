@@ -14,7 +14,10 @@ pub struct SavedView {
     /// before views had ids, which goes by [`SavedView::key`] until it is next changed.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub id: String,
-    pub name: String,
+    /// What the person named the view; none for a view that is not saved (a tab's view, which
+    /// `view` and a link write without it), never an empty name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The shape it opens in: the one last shown.
     #[serde(skip_serializing_if = "ViewShape::is_table")]
     pub shape: ViewShape,
@@ -114,11 +117,17 @@ impl ViewShape {
 }
 
 impl SavedView {
+    /// What the person named the view, or nothing for a view that is not saved: as a title,
+    /// tooltip or name check reads it.
+    pub fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or_default()
+    }
+
     /// The view's id: its own, or for one saved before views had ids, one made from its type
     /// and name, which stay unique per graph until it is changed and given its own.
     pub fn key(&self) -> String {
         if self.id.is_empty() {
-            format!("{}/{}", self.type_name, self.name)
+            format!("{}/{}", self.type_name, self.name())
         } else {
             self.id.clone()
         }
@@ -149,6 +158,62 @@ impl SavedView {
             )
         };
         format!("type:{}{shape}{at}{rows}", self.type_name)
+    }
+
+    /// This view as a view of `shape` shows it (spec 055): a table all of it; cards its rows and
+    /// their order; a tree its rows. A canvas walks from one node, so it shows none of a set.
+    /// What it is named, and the saved view it is, go only with a table.
+    pub fn in_shape(&self, shape: ViewShape) -> SavedView {
+        let rows = SavedView {
+            shape,
+            type_name: self.type_name.clone(),
+            query: self.query.clone(),
+            filters: self.filters.clone(),
+            ..SavedView::default()
+        };
+        match shape {
+            ViewShape::Table => SavedView {
+                shape,
+                ..self.clone()
+            },
+            ViewShape::Cards => SavedView {
+                sort: self.sort.clone(),
+                ..rows
+            },
+            ViewShape::Tree => rows,
+            ViewShape::Canvas => SavedView {
+                shape,
+                ..SavedView::default()
+            },
+        }
+    }
+
+    /// The fields of this view that `shown` does not show alike, by the names this view is
+    /// written with: what showing this view as `shown` leaves out. A shape change says these
+    /// rather than dropping them unsaid (spec 055).
+    pub fn left_out_in(&self, shown: &SavedView) -> Vec<&'static str> {
+        let hidden = |view: &SavedView| {
+            let mut hidden = view.hidden.clone();
+            hidden.sort();
+            hidden
+        };
+        [
+            ("id", !self.id.is_empty() && self.id != shown.id),
+            ("filters", self.filters != shown.filters),
+            ("sort", self.sort.is_some() && self.sort != shown.sort),
+            (
+                "group_by",
+                self.group_by.is_some() && self.group_by != shown.group_by,
+            ),
+            (
+                "hidden",
+                !self.hidden.is_empty() && hidden(self) != hidden(shown),
+            ),
+            ("order", !self.order.is_empty() && self.order != shown.order),
+        ]
+        .into_iter()
+        .filter_map(|(field, left)| left.then_some(field))
+        .collect()
     }
 
     /// Whether `other` shows the same rows the same way: the same filters, order, grouping and

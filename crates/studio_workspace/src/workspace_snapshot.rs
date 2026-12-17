@@ -122,6 +122,23 @@ pub struct SetShows {
     pub ids: Option<Vec<String>>,
 }
 
+impl SetShows {
+    /// What a view of `kind` opened from this set leaves out of it, by the names of its fields:
+    /// cards show its rows and their order, a tree its rows ([`SavedView::in_shape`]), and a pick
+    /// of rows listed by id has no table of its own, so the type's table leaves the pick out. A
+    /// view of one node (a canvas, a page) is no view of the set, and leaves nothing out.
+    pub fn left_out_as(&self, kind: ViewKind) -> Vec<&'static str> {
+        let Some(shape) = ViewShape::of(kind).filter(|shape| *shape != ViewShape::Canvas) else {
+            return Vec::new();
+        };
+        let mut left = self.view.left_out_in(&self.view.in_shape(shape));
+        if self.ids.is_some() && shape == ViewShape::Table {
+            left.push("ids");
+        }
+        left
+    }
+}
+
 /// A canvas as the snapshot describes it: its walk by node ids, and its view.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CanvasShows {
@@ -133,9 +150,13 @@ pub struct CanvasShows {
     /// The relationships the walk opened, each once, ordered by node and relationship: their
     /// neighbours show.
     pub relationships: Vec<NodeRelationship>,
-    /// How many of a relationship's neighbours are drawn, where more were asked for than the
-    /// canvas's own step ("+K more", `ShowMore`), ordered by node and relationship.
+    /// Every open relationship whose neighbours are not all drawn, by the numbers its "+K more"
+    /// shows: how many it has and how many are drawn, ordered by node and relationship. A
+    /// relationship left out whole over the node cap is here too, with none drawn.
     pub limits: Vec<RelationshipLimit>,
+    /// Nodes the walk reaches that the canvas leaves out over its node cap, as its banner says
+    /// ("212 not shown (limit 2000)"); none when it draws the whole walk.
+    pub capped: Option<NodeCap>,
     /// The node selected; none when nothing is, or a relationship is.
     pub selected: Option<NodeId>,
     /// The nodes marked together, ordered by type and id.
@@ -153,6 +174,51 @@ pub struct CanvasShows {
     pub center: [i64; 2],
     /// The zoom the view is at, or gliding to: 1 draws chips at their own size.
     pub zoom: f32,
+    /// What the canvas has yet to draw of what it was asked, which lands after a call's answer;
+    /// none once it has drawn it all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<CanvasPending>,
+}
+
+/// The nodes a canvas leaves out over its node cap ([`CanvasShows::capped`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NodeCap {
+    /// How many nodes are not shown.
+    pub not_shown: usize,
+    /// The most nodes the canvas draws (`canvas_max_nodes`).
+    pub limit: usize,
+}
+
+/// What a canvas has yet to draw ([`CanvasShows::pending`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CanvasPending {
+    /// Reads are out (the root, or the neighbours of relationships open): `drawn` grows, and the
+    /// limits change, as they land.
+    pub reading: bool,
+    /// An expansion's second level (`depth` 2): once these relationships' neighbours are read,
+    /// each neighbour's relationships open in turn. Ordered by node and relationship.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub second_level: Vec<NodeRelationship>,
+}
+
+impl TabShows {
+    /// The work the tab has yet to do of what it was asked, in words; none when it has done it
+    /// all. A call's answer lists it as `pending` (spec 055).
+    pub fn pending(&self) -> Option<String> {
+        match self {
+            TabShows::Set(_) => None,
+            TabShows::Canvas(canvas) => {
+                let pending = canvas.pending.as_ref()?;
+                Some(match (pending.reading, pending.second_level.len()) {
+                    (_, 0) => "the canvas is reading; it draws more as the reads land".to_owned(),
+                    (_, n) => format!(
+                        "the canvas opens an expansion's second level from {n} relationship{} once their neighbours are read",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                })
+            }
+        }
+    }
 }
 
 /// One node's relationship on a canvas ([`CanvasShows::relationships`]).
@@ -163,13 +229,19 @@ pub struct NodeRelationship {
     pub relationship: String,
 }
 
-/// One relationship's limit on a canvas ([`CanvasShows::limits`]).
+/// One relationship on a canvas whose neighbours are not all drawn ([`CanvasShows::limits`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RelationshipLimit {
     pub node: NodeId,
     /// The relationship with its direction from the node: `out:WorksAt`.
     pub relationship: String,
-    pub drawn: usize,
+    /// How many neighbours it has, as its pill counts them.
+    pub count: u64,
+    /// How many of them are drawn.
+    pub drawn: u64,
+    /// How many are not shown: its "+K more", or all of them when it is left out over the node
+    /// cap.
+    pub not_shown: u64,
 }
 
 impl CanvasShows {
@@ -360,7 +432,7 @@ pub fn describe(cx: &App) -> WorkspaceSnapshot {
                 .iter()
                 .map(|view| ViewSnapshot {
                     id: view.key(),
-                    name: view.name.clone(),
+                    name: view.name().to_owned(),
                     type_name: (!view.type_name.is_empty()).then(|| view.type_name.clone()),
                     query: view.query.as_ref().map(|query| query.label()),
                     shape: view.shape,
@@ -708,7 +780,7 @@ mod tests {
         save_view(
             &graph,
             SavedView {
-                name: "No owner".into(),
+                name: Some("No owner".into()),
                 type_name: "Project".into(),
                 filters: vec![SavedFilter {
                     property: "owner".into(),
@@ -765,9 +837,9 @@ mod tests {
         assert_eq!(
             value["windows"][0]["panes"][0]["tabs"][1]["shows"],
             serde_json::json!({"set": {
-                "view": {"name": "", "type": "Person", "filters": [{"property": "name", "op": "eq", "value": "Grace"}]},
+                "view": {"type": "Person", "filters": [{"property": "name", "op": "eq", "value": "Grace"}]},
             }}),
-            "the view the table shows, as CreateView takes one"
+            "the view the table shows, as CreateView takes one, with no name, which only a saved view has"
         );
         assert_eq!(
             value["windows"][0]["panes"][0]["tabs"][0]["shows"],
@@ -834,6 +906,7 @@ mod tests {
                 expanded: Vec::new(),
                 relationships: Vec::new(),
                 limits: Vec::new(),
+                capped: None,
                 selected: None,
                 marked: Vec::new(),
                 hidden: Vec::new(),
@@ -842,6 +915,7 @@ mod tests {
                 fitted: true,
                 center: [0, 0],
                 zoom: 1.,
+                pending: None,
             }));
             cx.notify();
         });
@@ -855,7 +929,7 @@ mod tests {
         save_view(
             &graph,
             SavedView {
-                name: "Founders".into(),
+                name: Some("Founders".into()),
                 type_name: "Person".into(),
                 ..SavedView::default()
             },

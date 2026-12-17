@@ -637,6 +637,9 @@ pub struct TypeTable {
     kind: TableKind,
     schema: Option<Arc<SchemaModel>>,
     missing: bool,
+    /// The view the table showed when it last looked ([`Self::note_view`]): a change from it,
+    /// the person's or a program's, keeps a preview tab (spec 055).
+    noted_view: Option<studio_settings::SavedView>,
     /// Refresh asking after the branch's head before it reads again: it wants the newest,
     /// which the session may not hold yet (a write refused because the branch moved is the
     /// case).
@@ -1181,11 +1184,19 @@ impl Item for TypeTable {
         true
     }
 
+    /// A saved view's name, or the rows the tab shows in words, as a Cards tab names them:
+    /// its type, then what its filters keep (`Project, active`), so two tabs of one type are
+    /// told apart (spec 055).
     fn tab_title(&self, cx: &App) -> SharedString {
         let name = self
             .saved_self(cx)
-            .map(|view| view.name)
-            .unwrap_or_else(|| self.type_name.clone());
+            .map(|view| view.name().to_owned())
+            .unwrap_or_else(|| {
+                crate::model::set_title(
+                    &self.type_name,
+                    &crate::model::filters_summary(&self.filters),
+                )
+            });
         match &self.at_commit {
             Some(commit) => format!("{name} @ {}", studio_ui::short_commit_id(commit)).into(),
             None => name.into(),
@@ -1346,6 +1357,7 @@ impl TypeTable {
             kind: TableKind::Node,
             schema: None,
             missing: false,
+            noted_view: None,
             _refresh: None,
             all_columns: Vec::new(),
             layout: opening.layout,
@@ -1637,6 +1649,8 @@ impl TypeTable {
         self.filters
             .retain(|f| crate::filter_bar::filter_stands(&schema, &type_name, &names, f));
         self.all_columns = columns;
+        // A schema read is not a change of the view (the baseline is noted below).
+        self.noted_view = None;
         self.show_columns(cx);
         self.schema = Some(schema);
         self.build_menu_choices();
@@ -1656,6 +1670,8 @@ impl TypeTable {
         {
             self.grouping = None;
         }
+        // What the schema left of the view is what the table shows from the start, not a change.
+        self.noted_view = Some(self.current_view());
         self.owe_reload(cx);
     }
 
@@ -1708,8 +1724,27 @@ impl TypeTable {
                 .and_then(|key| self.columns.iter().position(|c| c.key == key))
                 .unwrap_or(0);
         }
+        self.note_view(cx);
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
+    }
+
+    /// Notes the view the table shows: one that differs from the view noted before, which the
+    /// person or a program changed (filters, order, grouping, columns), keeps the tab when it is
+    /// its pane's preview, so the next preview opens beside it (spec 055). Every change to what
+    /// the table shows reads its rows again or shows its columns again, and both note it.
+    fn note_view(&mut self, cx: &mut Context<Self>) {
+        let now = self.current_view();
+        match &self.noted_view {
+            Some(noted) if noted.shows_as(&now) => {}
+            Some(_) => {
+                self.noted_view = Some(now);
+                // The title says the filters, and a preview is kept.
+                cx.emit(ItemEvent::UpdateTab);
+                cx.emit(ItemEvent::Keep);
+            }
+            None => self.noted_view = Some(now),
+        }
     }
 
     /// Changes which columns show or their order, then shows them.
@@ -1879,7 +1914,7 @@ impl TypeTable {
     /// The table's filters and order as a view, without a name.
     fn current_view(&self) -> studio_settings::SavedView {
         studio_settings::SavedView {
-            name: String::new(),
+            name: None,
             type_name: self.type_name.clone(),
             filters: crate::saved_filters(&self.filters),
             sort: self.sort.as_ref().map(crate::saved_sort),
@@ -1915,7 +1950,7 @@ impl TypeTable {
                     && hidden(view) == hidden(&current)
                     && view.order == current.order
             })
-            .map(|view| view.name.clone())
+            .map(|view| view.name().to_owned())
     }
 
     /// Shows a saved view: its filters and order, read again at the same commit. Filters on
@@ -1984,24 +2019,22 @@ impl TypeTable {
         if view.id.is_empty() {
             view.id = self.view_id.clone().unwrap_or_default();
         }
-        self.show_whole(&view, cx);
-    }
-
-    /// Shows `view` when it differs from what the table shows: what `OpenView` does with the tab
-    /// that shows its rows.
-    pub(crate) fn show_if_other(
-        &mut self,
-        view: &studio_settings::SavedView,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.current_view().shows_as(view) {
-            self.show_whole(view, cx);
+        match self.refusal(&view, cx) {
+            Some(reason) => {
+                studio_workspace::toast_from(&self.workspace, ToastKind::Error, reason, cx)
+            }
+            None => self.show(&view, cx),
         }
     }
 
-    /// Shows `view` whole, or refuses it with why.
-    fn show_whole(&mut self, view: &studio_settings::SavedView, cx: &mut Context<Self>) {
+    /// Why the table cannot show `view` whole, if it cannot; none when it shows it already. It
+    /// changes nothing, so the workspace asks it of a tab before the tab opens or changes
+    /// (spec 055).
+    pub(crate) fn refusal(&self, view: &studio_settings::SavedView, cx: &App) -> Option<String> {
         let shown = self.state(cx);
+        if shown.shows_as(view) {
+            return None;
+        }
         let choices = self.filter_choices();
         let groups = |key: &str| self.can_group_by(key);
         let fit = crate::tab_view::Fit {
@@ -2011,14 +2044,13 @@ impl TypeTable {
             schema_read: self.schema.is_some(),
             groups: Some(&groups),
         };
-        match crate::tab_view::misfit(view, &fit) {
-            Some(reason) => match self.workspace.upgrade() {
-                Some(workspace) => workspace.update(cx, |workspace, cx| {
-                    workspace.show_toast(ToastKind::Error, reason, cx)
-                }),
-                None => studio_actions::registry::decline(reason, cx),
-            },
-            None => self.apply_view(view, cx),
+        crate::tab_view::misfit(view, &fit)
+    }
+
+    /// Shows `view`, which [`Self::refusal`] passed, when it differs from what the table shows.
+    pub(crate) fn show(&mut self, view: &studio_settings::SavedView, cx: &mut Context<Self>) {
+        if !self.current_view().shows_as(view) {
+            self.apply_view(view, cx);
         }
     }
 
@@ -2037,7 +2069,7 @@ impl TypeTable {
         let taken = self
             .saved_views(cx)
             .into_iter()
-            .map(|view| view.name)
+            .filter_map(|view| view.name)
             .collect();
         // A view's tab saved as a new view becomes that view; the one it was stays as saved.
         let table = self.view_id.is_some().then(|| self.dialog_link(cx));
@@ -3401,7 +3433,7 @@ impl TypeTable {
         let active = self.active_view(&views);
         let active_id = active
             .as_ref()
-            .and_then(|name| views.iter().find(|view| &view.name == name))
+            .and_then(|name| views.iter().find(|view| view.name() == name))
             .map(|view| view.key());
         let can_save = !self.filters.is_empty()
             || self.sort.is_some()
@@ -3449,11 +3481,11 @@ impl TypeTable {
                         menu = menu.header("Views");
                     }
                     for view in views {
-                        let checked = active.as_deref() == Some(view.name.as_str());
+                        let checked = active.as_deref() == Some(view.name());
                         let table = table.clone();
                         let shown = view.clone();
                         menu = menu.toggleable_entry(
-                            view.name.clone(),
+                            view.name().to_owned(),
                             checked,
                             IconPosition::Start,
                             None,
@@ -3564,6 +3596,7 @@ impl TypeTable {
         if self.view_id.is_some() {
             cx.emit(ItemEvent::UpdateTab);
         }
+        self.note_view(cx);
         if self.forget_rows(keep_pin, cx) {
             self.rows_owed = false;
             self.read_rows(cx);
@@ -8116,10 +8149,7 @@ impl TypeTable {
     }
 
     fn toast(&self, kind: ToastKind, message: &str, cx: &mut Context<Self>) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            let message = message.to_owned();
-            workspace.update(cx, |workspace, cx| workspace.show_toast(kind, message, cx));
-        }
+        studio_workspace::toast_from(&self.workspace, kind, message.to_owned(), cx);
     }
 
     // ---- filters ----
@@ -14083,7 +14113,7 @@ mod tests {
         table.update(cx, |table, cx| {
             table.layout.set_width("name", Some(300.));
             let view = studio_settings::SavedView {
-                name: "v".into(),
+                name: Some("v".into()),
                 type_name: "Person".into(),
                 hidden: vec!["slug".into()],
                 ..Default::default()
@@ -17110,7 +17140,7 @@ mod tests {
         let graph = session.read_with(cx, |session, _| session.overrides_key());
         let saved = studio_settings::SavedView {
             id: "v1".into(),
-            name: "Founders".into(),
+            name: Some("Founders".into()),
             type_name: "Person".into(),
             filters: vec![studio_settings::SavedFilter {
                 property: "name".into(),
@@ -17163,7 +17193,7 @@ mod tests {
                 .view(&graph, "v1")
                 .unwrap();
             assert_eq!(view.sort.as_ref().map(|s| s.descending), Some(true));
-            assert_eq!(view.name, "Founders", "the name stays");
+            assert_eq!(view.name(), "Founders", "the name stays");
             assert_eq!(view.filters.len(), 1, "and its filter");
         });
 
@@ -17177,7 +17207,8 @@ mod tests {
             assert!(!table.is_dirty(cx));
         });
 
-        // Renamed in the sidebar, the tab follows; deleted, it is the type's table again.
+        // Renamed in the sidebar, the tab follows; deleted, it is a table of the type's rows
+        // again, titled by what its filters keep (spec 055).
         table_cx.update(|_, cx| {
             let graph = graph.clone();
             studio_settings::update(cx, move |settings| {
@@ -17194,7 +17225,7 @@ mod tests {
             });
         });
         table.read_with(table_cx, |table, cx| {
-            assert_eq!(table.tab_title(cx), "Person");
+            assert_eq!(table.tab_title(cx), "Person, Ada");
             assert!(!table.is_dirty(cx), "nothing to save into");
         });
     }

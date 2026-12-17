@@ -637,24 +637,27 @@ impl TypeCards {
         if view.type_name.is_empty() {
             view.type_name = self.type_name.clone();
         }
-        self.show_whole(&view, cx);
-    }
-
-    /// Shows `view` when it differs from what the cards show: what `OpenView` does with the tab
-    /// that shows its rows.
-    pub(crate) fn show_if_other(
-        &mut self,
-        view: &studio_settings::SavedView,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.state().shows_as(view) {
-            self.show_whole(view, cx);
+        match self.refusal(&view, cx) {
+            Some(reason) => {
+                studio_workspace::toast_from(&self.workspace, ToastKind::Error, reason, cx)
+            }
+            None => self.show(&view, cx),
         }
     }
 
-    /// Shows `view` whole, or refuses it with why.
-    fn show_whole(&mut self, view: &studio_settings::SavedView, cx: &mut Context<Self>) {
+    /// Why the cards cannot show `view` whole, if they cannot; none when they show it already.
+    /// It changes nothing, so the workspace asks it of a tab before the tab opens or changes
+    /// (spec 055).
+    pub(crate) fn refusal(&self, view: &studio_settings::SavedView, _cx: &App) -> Option<String> {
         let shown = self.state();
+        if shown.shows_as(view) {
+            return None;
+        }
+        if self.ids.is_some() {
+            return Some(
+                "These cards hold rows listed by id, which filters do not select: studio_graph::OpenView shows a view's rows as cards.".to_owned(),
+            );
+        }
         let choices = self.filter_choices();
         let fit = crate::tab_view::Fit {
             shown: &shown,
@@ -663,20 +666,13 @@ impl TypeCards {
             schema_read: self.schema.is_some(),
             groups: None,
         };
-        let reason = if self.ids.is_some() {
-            Some(
-                "These cards hold rows listed by id, which filters do not select: studio_graph::OpenView shows a view's rows as cards.".to_owned(),
-            )
-        } else {
-            crate::tab_view::misfit(view, &fit)
-        };
-        if let Some(reason) = reason {
-            match self.workspace.upgrade() {
-                Some(workspace) => workspace.update(cx, |workspace, cx| {
-                    workspace.show_toast(ToastKind::Error, reason, cx)
-                }),
-                None => studio_actions::registry::decline(reason, cx),
-            }
+        crate::tab_view::misfit(view, &fit)
+    }
+
+    /// Shows the filters and order of `view`, which [`Self::refusal`] passed, when they differ
+    /// from what the cards show.
+    pub(crate) fn show(&mut self, view: &studio_settings::SavedView, cx: &mut Context<Self>) {
+        if self.state().shows_as(view) {
             return;
         }
         self.filters = crate::filters_from(&view.filters);
@@ -2505,12 +2501,9 @@ impl TypeCards {
     }
 
     /// Keeps this tab when it is its pane's preview: a view opened from it must not take its
-    /// place (spec 020).
+    /// place (spec 020). An event, so it is said safely from inside the workspace's update.
     fn keep_tab(&self, cx: &mut Context<Self>) {
-        let id = cx.entity_id();
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |workspace, _| workspace.keep_tab(id));
-        }
+        cx.emit(ItemEvent::Keep);
     }
 
     // ---- the format ----
@@ -3915,12 +3908,8 @@ impl FilterHost for TypeCards {
     }
 
     fn nothing_to_filter(&self, cx: &mut Context<Self>) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            let message = format!("{} has no property to filter by.", self.type_name);
-            workspace.update(cx, |workspace, cx| {
-                workspace.show_toast(ToastKind::Info, message, cx)
-            });
-        }
+        let message = format!("{} has no property to filter by.", self.type_name);
+        studio_workspace::toast_from(&self.workspace, ToastKind::Info, message, cx);
     }
 }
 

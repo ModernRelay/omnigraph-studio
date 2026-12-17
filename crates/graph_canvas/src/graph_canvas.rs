@@ -132,7 +132,7 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, action: &ShowNodeOnCanvas, window, cx| {
             let node = NodeRef::new(action.type_name.clone(), action.id.clone());
-            open_canvas(
+            show_node_on_canvas(
                 workspace,
                 node,
                 action.at_commit.clone(),
@@ -156,6 +156,69 @@ fn open_ontology(
     workspace.open_item_with::<ontology::OntologyPage>(key, preview, window, cx, |_window, cx| {
         ontology::OntologyPage::new(session, cx)
     })
+}
+
+/// `ShowNodeOnCanvas`: a canvas walking from `root`, which opens once the node is read, so a
+/// canvas never opens on a node that does not exist: that one is refused with the read's words
+/// ("No Topic with key … at this commit"), and nothing opens. The walk the read starts is the
+/// one the canvas draws (`Exploration::for_walk`), so the node is read once; a program's call
+/// waits for it (spec 055).
+fn show_node_on_canvas(
+    workspace: &mut Workspace,
+    root: NodeRef,
+    at_commit: Option<String>,
+    preview: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(session) = workspace.session().cloned() else {
+        return;
+    };
+    let exploration = Exploration::for_walk(&session, root.clone(), at_commit.clone(), cx);
+    let read = exploration.read(cx).state().root_status.clone();
+    match read {
+        Loadable::Failed(message) => {
+            workspace.show_toast(studio_workspace::ToastKind::Error, message, cx)
+        }
+        Loadable::Loaded(()) => {
+            open_canvas(workspace, root, at_commit, preview, window, cx);
+        }
+        Loadable::NotLoaded | Loadable::Loading => {
+            let hold = studio_actions::registry::hold(
+                format!(
+                    "reading {} {} before its canvas opens",
+                    root.type_name, root.id
+                ),
+                cx,
+            );
+            // The observer keeps the walk, and itself, until the read lands.
+            let observer: Rc<RefCell<Option<Subscription>>> = Rc::default();
+            let slot = observer.clone();
+            let mut waiting = Some((hold, root, at_commit));
+            let walk = exploration.clone();
+            let subscription =
+                cx.observe_in(&exploration, window, move |workspace, _, window, cx| {
+                    let read = walk.read(cx).state().root_status.clone();
+                    if matches!(read, Loadable::NotLoaded | Loadable::Loading) {
+                        return;
+                    }
+                    let Some((_hold, root, at_commit)) = waiting.take() else {
+                        return;
+                    };
+                    match read {
+                        Loadable::Failed(message) => {
+                            workspace.show_toast(studio_workspace::ToastKind::Error, message, cx)
+                        }
+                        _ => {
+                            open_canvas(workspace, root, at_commit, preview, window, cx);
+                        }
+                    }
+                    let slot = slot.clone();
+                    cx.defer(move |_| drop(slot.borrow_mut().take()));
+                });
+            *observer.borrow_mut() = Some(subscription);
+        }
+    }
 }
 
 fn open_canvas(
@@ -3892,6 +3955,7 @@ mod tests {
                     .collect(),
                 edges: Vec::new(),
                 capped: None,
+                undrawn: Vec::new(),
                 cap: 0,
             })
         };
@@ -4025,6 +4089,7 @@ mod tests {
                 .collect(),
             edges: Vec::new(),
             capped: None,
+            undrawn: Vec::new(),
             cap: 0,
         }
     }
@@ -4811,6 +4876,83 @@ mod tests {
                 "nobody past the end"
             );
         });
+    }
+
+    /// The canvas describes what it does not draw by the numbers it draws (spec 055): each
+    /// relationship short of its count, as its "+K more" says, and the nodes its cap leaves out,
+    /// as its banner says. Before, a walk drawn capped described no limits at all.
+    #[gpui::test]
+    async fn the_canvas_says_what_it_leaves_undrawn(cx: &mut gpui::TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (session, _served) = graph_store::test_server::followed_session(
+            "node Person {\n  slug: String @key\n  name: String\n}\nedge Knows: Person -> Person\n",
+            |asked| {
+                let id = asked["params"]["id"].as_str().unwrap_or("p0").to_owned();
+                match asked["name"].as_str() {
+                    Some("studio_node") => serde_json::json!([{ "id": id, "label": id }]),
+                    Some("studio_page_degrees") => serde_json::json!([{ "id": "p0", "n": 20 }]),
+                    Some("studio_neighbour_count") if id == "p0" => {
+                        serde_json::json!([{ "n": 20 }])
+                    }
+                    Some("studio_neighbours") if id == "p0" => serde_json::Value::Array(
+                        (1..=20)
+                            .map(|n| serde_json::json!({ "id": format!("p{n}"), "label": format!("p{n}") }))
+                            .collect(),
+                    ),
+                    _ => serde_json::json!([]),
+                }
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        let (canvas, cx) = cx.add_window_view(|_, cx| {
+            GraphCanvas::new(session, NodeRef::new("Person", "p0"), None, cx)
+        });
+        let drawn = |cx: &mut gpui::VisualTestContext| {
+            settle(cx);
+            canvas.update_in(cx, |canvas, _, cx| canvas.lay_out_owed(cx));
+            settle(cx);
+            canvas.read_with(cx, |canvas, cx| {
+                let shows = serde_json::to_value(canvas.described(cx)).unwrap();
+                (
+                    shows["canvas"].clone(),
+                    canvas.scene.capped.clone(),
+                    canvas.scene.cap,
+                )
+            })
+        };
+        settle(cx);
+        canvas.update_in(cx, |canvas, window, cx| {
+            let expand = studio_actions::canvas::ExpandNeighbourhood::default();
+            canvas.expand_neighbourhood(&expand, window, cx);
+        });
+        let (open, _, _) = drawn(cx);
+        assert_eq!(
+            open["limits"],
+            serde_json::json!(
+                ["in:Knows", "out:Knows"].map(|relationship| serde_json::json!({
+                    "node": {"type_name": "Person", "id": "p0"}, "relationship": relationship,
+                    "count": 20, "drawn": 8, "not_shown": 12,
+                }))
+            ),
+            "{open}"
+        );
+        assert_eq!(open["capped"], serde_json::Value::Null);
+
+        // Under a cap of five, the banner's numbers are the description's.
+        cx.update(|_, cx| {
+            let mut settings = StudioSettings::default();
+            settings.studio.canvas_max_nodes = 5;
+            cx.set_global(settings);
+        });
+        let (capped, banner, cap) = drawn(cx);
+        let (not_shown, _) = banner.expect("the cap leaves nodes out");
+        assert_eq!(cap, 5);
+        assert_eq!(
+            capped["capped"],
+            serde_json::json!({"not_shown": not_shown, "limit": 5}),
+            "{capped}"
+        );
     }
 
     /// The canvas's actions offered to agents (spec 055), run by name as the control socket runs
