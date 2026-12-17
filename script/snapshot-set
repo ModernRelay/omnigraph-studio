@@ -117,6 +117,9 @@ views=(
   # The design gallery's last section (agent work): the composer's pills in a control strip,
   # whose outlines a clip at their box would cut (spec 002, "Shadows, not borders").
   "design-agent-work|key:escape|studio::OpenDesignSystem|key:escape|scroll:0,-30000,at=600:500|scroll:0,-30000,at=600:500|scroll:0,-30000,at=600:500"
+  # The agent panel named for a long first message: its title ends in an ellipsis and the
+  # dock's buttons stay in view (spec 056, stress test of 2026-12-17, finding 15).
+  "agent-panel-long-title|key:escape|studio_agent_chat::OpenAgentChat|type:Which London companies own the most projects, and who works on them?|studio_agent_chat::Send"
 )
 
 failed=0
