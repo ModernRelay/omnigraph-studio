@@ -4740,6 +4740,129 @@ fn last_chip(
     })
 }
 
+/// Spec 056, "The agent knows it's in Studio", the graph's CLI target: a graph the operator file
+/// gave Studio is described with the target and graph the agent passes `omnigraph --target
+/// <target> --graph <graph>`; a graph added by its address with `"cli":null`, and the agent is
+/// told to ask the person before `omnigraph target add` (the command graph_store names). In
+/// both, no credential reaches the agent: not the server's token in what it is told, nor in what
+/// it is started with.
+#[gpui::test]
+fn the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token(cx: &mut TestAppContext) {
+    use graph_store::graph_list::{Address, Entry, GraphList, Origin};
+    use graph_store::operator_file::{OperatorFile, TARGET_ADD};
+
+    const TOKEN: &str = "og-secret-token-of-the-server";
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = started.clone();
+    let file = std::path::PathBuf::from("/home/ada/.omnigraph/config.yaml");
+    let mut list = GraphList::new();
+    list.add(Entry::new(
+        Address::server("https://studio.test", "notes").unwrap(),
+        Origin::Config {
+            key: "studio-test".into(),
+            file: file.clone(),
+        },
+    ));
+    list.add(Entry::new(
+        Address::server("https://studio.test", "scratch").unwrap(),
+        Origin::Manual,
+    ));
+    let operator = OperatorFile::parse(
+        file,
+        "version: 1\ntargets:\n  studio-test:\n    kind: server\n    endpoint: \
+         https://studio.test/\n    auth: {provider: anonymous}\n",
+    );
+    cx.update(|_, cx| {
+        graph_store::ConnectionRegistry::init_with_for_tests(
+            http_client::FakeHttpClient::with_404_response(),
+            std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+            list,
+            operator,
+            cx,
+        );
+        cx.set_global(crate::live::TestPrograms(Box::new(move || {
+            Box::new(Capturing(
+                Box::new(
+                    agent_provider::DemoProvider {
+                        clock: std::sync::Arc::new(agent_provider::SystemClock),
+                    }
+                    .replay(std::time::Duration::ZERO),
+                ),
+                kept.clone(),
+            ))
+        })));
+        studio_settings::update(cx, |settings| settings.control.enabled = true);
+    });
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let handle = cx.update(|window, _| window.window_handle());
+    let given = |cx: &mut VisualTestContext| live.read_with(cx, |live, _| live.given.clone());
+    let server = graph_store::ServerEntry {
+        name: "test".into(),
+        url: "https://studio.test".into(),
+        source: graph_store::ServerSource::Environment,
+        cluster: None,
+        known_graphs: Vec::new(),
+    };
+    let connection = cx.new(|_| {
+        graph_store::Connection::new(
+            server,
+            Some(TOKEN.into()),
+            http_client::FakeHttpClient::with_404_response(),
+        )
+        .unwrap()
+    });
+    let show_and_say = |graph: &str, text: &str, cx: &mut VisualTestContext| {
+        let session =
+            cx.new(|cx| GraphSession::new(connection.clone(), graph.into(), "main".into(), cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_session(session, window, cx)
+        });
+        cx.run_until_parked();
+        let text = text.to_owned();
+        live.update(cx, |live, cx| live.say(text, Some(handle), cx));
+        cx.run_until_parked();
+    };
+
+    show_and_say("notes", "Read the notes.", cx);
+    until(cx, |cx| given(cx).len() == 1);
+    let named = given(cx)[0].context.clone().expect("the window");
+    assert!(
+        named.contains(r#""cli":{"target":"studio-test","graph":"notes"}"#),
+        "{named}"
+    );
+
+    show_and_say("scratch", "And the scratch graph?", cx);
+    until(cx, |cx| given(cx).len() == 2);
+    let none = given(cx)[1].context.clone().expect("the window changed");
+    assert!(
+        none.contains(r#""graph":"server:https://studio.test/scratch""#),
+        "{none}"
+    );
+    assert!(none.contains(r#""cli":null"#), "{none}");
+
+    let launched = live
+        .read_with(cx, |live, _| live.launched().cloned())
+        .unwrap();
+    let told = launched.context.instructions();
+    assert!(told.contains(TARGET_ADD), "{told}");
+    assert!(told.contains("`omnigraph --target <target> --graph <graph>`"));
+    for said in [
+        &named,
+        &none,
+        &told,
+        &format!("{:?}", started.lock().unwrap()),
+    ] {
+        assert!(
+            !said.contains(TOKEN),
+            "no credential reaches the agent: {said}"
+        );
+    }
+}
+
 /// Spec 056, "The agent knows it's in Studio": while the person lets programs control Studio, a
 /// live agent starts told so, with the window its first message came from, Studio's data
 /// directory and the folder of Studio's own command. Each message carries the window's

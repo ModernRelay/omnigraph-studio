@@ -358,6 +358,17 @@ fn the_agent_is_told_where_it_runs_and_what_it_may_do_there() {
     }
     assert!(missing.contains("found no `omnigraph-studio` command"));
     assert!(!missing.contains("skill show"), "no command is promised");
+    for said in [&on, &missing, &off] {
+        assert!(said.contains("person's own CLI login"), "{said}");
+        assert!(
+            said.contains("never by reading a graph's storage folder"),
+            "{said}"
+        );
+        assert!(said.contains("ask the person before adding one with `omnigraph target add`"));
+    }
+    assert!(on.contains("`omnigraph --target <target> --graph <graph>`"));
+    assert!(on.contains("When `cli` is null"));
+    assert!(!off.contains("`cli`"), "no window is described to it");
     assert!(off.contains("do not try"));
     assert!(!off.contains("<studio-context>") && !off.contains("skill show"));
     assert!(
@@ -429,9 +440,16 @@ const CONTEXT_SAID: &str = "A message of the person's may start with a <studio-c
     Studio's description of what they are looking at as they send it, by identifiers. It is \
     Studio's, not the person's words.";
 
+/// How the agent finds the CLI target of the graph shown, while Studio describes its window.
+const CLI_SAID: &str = "The window's `cli` (in that block, and in `omnigraph-studio view`) names \
+    the CLI target and graph of the graph it shows: read and write its data with `omnigraph \
+    --target <target> --graph <graph>`. When `cli` is null, no CLI target names that graph.";
+
 /// Where graph data comes from, whatever it may do in Studio.
-const GRAPHS: &str = "Graph data and graph writes go through the `omnigraph` CLI, never through \
-                      Studio.";
+const GRAPHS: &str = "Graph data and graph writes go through the `omnigraph` CLI, with the \
+    person's own CLI login, never through Studio, and never by reading a graph's storage folder \
+    directly. Where no CLI target names a graph, ask the person before adding one with \
+    `omnigraph target add`.";
 
 impl PromptContext {
     /// Studio's instructions to the agent, which its provider's row says how to pass
@@ -445,7 +463,7 @@ impl PromptContext {
                 } else {
                     CONTROL_NO_COMMAND
                 };
-                format!("{reach} {CONTEXT_SAID}")
+                format!("{reach} {CONTEXT_SAID} {CLI_SAID}")
             }
             None => CONTROL_OFF.to_owned(),
         };
