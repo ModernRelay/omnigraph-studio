@@ -5097,15 +5097,17 @@ fn the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out(cx: &mut
     );
     assert!(context.contains(r#""panes":[{"#), "{context}");
     assert!(
-        context.contains(
-            r#""left_out":[{"path":"/others","count":1},{"path":"/windows/0/schema/nodes","count":"#
-        ),
+        context.contains(r#""left_out":[{"path":"/windows/0/schema/nodes","count":"#),
         "{context}"
+    );
+    assert!(
+        context.contains(r#""others":[{"id":"#),
+        "the other window stays named while the window's long lists give way: {context}"
     );
     let chip = last_chip(&live, cx).unwrap();
     assert!(
         chip.starts_with("Looking at: knowledge, main · ")
-            && chip.ends_with(" node types, 1 other window left out"),
+            && chip.ends_with(" node types left out"),
         "{chip}"
     );
 

@@ -552,15 +552,16 @@ type Place = &'static [&'static str];
 /// before the next step's are touched ([`WorkspaceSnapshot::within`]).
 ///
 /// Saved views first: they describe graphs, not what a window shows, and `view` lists them.
-/// Then the other windows, a pointer list for a reader that can ask `view --window` for any.
 /// Then every list in the windows, whatever it holds (the schema's types and properties, the
 /// graphs behind, and any list a tab's description holds), the longest first: no list is worth
-/// more than another before it is read, and a list of a thousand is the one in the way. Tabs
-/// last, and only when the windows' identities and tabs alone pass the bound.
+/// more than another before it is read, and a list of a thousand is the one in the way. Then the
+/// other windows: a few short lines that tell the reader which graphs are open elsewhere (stress
+/// test of 2026-12-17, finding 22), worth more than the last items of a long list. Tabs last,
+/// and only when the windows' identities and tabs alone pass the bound.
 const GIVE_WAY: [GivesWay; 4] = [
     GivesWay::At(&[&["views", "*"]]),
-    GivesWay::At(&[&["others"]]),
     GivesWay::Rest,
+    GivesWay::At(&[&["others"]]),
     GivesWay::At(&[TABS]),
 ];
 
@@ -1504,10 +1505,12 @@ mod tests {
         );
     }
 
-    /// The other windows and the saved views give way before anything in the window described;
-    /// tabs, last, only when the window's tabs alone pass the bound, and still within it.
+    /// The saved views give way first; then the window's long lists (here its schema), while the
+    /// other windows stay named (stress test of 2026-12-17, finding 22: they are a few short lines
+    /// that say which graphs are open elsewhere); tabs, last, only when the window's tabs alone
+    /// pass the bound, and still within it.
     #[test]
-    fn what_gives_way_first_is_outside_the_window() {
+    fn the_window_s_long_lists_give_way_before_the_other_windows() {
         let mut first = window(1, true, 2);
         first.schema = Some(schema(20, 8));
         let snapshot = WorkspaceSnapshot {
@@ -1539,19 +1542,42 @@ mod tests {
         })
         .unwrap()
         .len();
-        let within = one.within(window_alone + 600);
-        assert!(whole > window_alone + 600);
-        assert!(written_bytes(&within) <= window_alone + 600);
+        let others = serde_json::to_vec(&one.others).unwrap().len();
+        let bound = window_alone + others - 1000;
+        let within = one.within(bound);
+        assert!(whole > bound);
+        assert!(written_bytes(&within) <= bound);
         assert_eq!(
-            within.json["windows"][0],
-            serde_json::to_value(&one.windows[0]).unwrap(),
-            "nothing in the window gives way"
+            within.json["others"].as_array().map(Vec::len),
+            Some(38),
+            "every other window stays named"
+        );
+        assert_eq!(
+            within.json["windows"][0]["panes"],
+            serde_json::to_value(&one.windows[0].panes).unwrap(),
+            "the window's tabs stay whole"
         );
         assert!(
             within
                 .left_out
                 .iter()
-                .all(|left_out| left_out.path == "/others" || left_out.path.starts_with("/views/")),
+                .any(|left_out| left_out.path.starts_with("/views/")),
+            "the saved views gave way: {:?}",
+            within.left_out
+        );
+        assert!(
+            within
+                .left_out
+                .iter()
+                .any(|left_out| left_out.path.starts_with("/windows/0/schema/")),
+            "then the window's long lists: {:?}",
+            within.left_out
+        );
+        assert!(
+            within
+                .left_out
+                .iter()
+                .all(|left_out| left_out.path != "/others"),
             "{:?}",
             within.left_out
         );

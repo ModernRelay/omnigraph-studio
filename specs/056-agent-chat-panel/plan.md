@@ -903,10 +903,10 @@ tested and failed at their edges. Each change below closes the class it names:
   and add a list of other windows to the panel's message. General form: the snapshot stays
   whole and is bounded only as it is written (`WorkspaceSnapshot::within`), on its JSON, so a
   list any field holds, a later PR's tab state included, gives way with no code of its own:
-  lists give way in a table's order (`GIVE_WAY`): saved views, then `others`, the other
-  windows by id, graph and branch (`of_window`, which `view --window` gives too), then every
-  other list in the windows, each cut to the same most items that fit, so the longest go first
-  and a list of six only when every list is that short; tabs last, only when the tabs alone
+  lists give way in a table's order (`GIVE_WAY`): saved views, then every list in the windows,
+  each cut to the same most items that fit, so the longest go first and a list of six only when
+  every list is that short, then `others`, the other windows by id, graph and branch
+  (`of_window`, which `view --window` gives too); tabs last, only when the tabs alone
   pass the bound; windows, panes and a window's id, graph, branch and `cli` never. `left_out`
   lists each list cut by JSON Pointer `path` and `count`, replacing `truncated` (the paragraph
   above that says "saying `truncated`" is superseded), and the chip says it in words, from the
@@ -916,9 +916,9 @@ tested and failed at their edges. Each change below closes the class it names:
   readers (`do`'s `changed`, the resolver, the chip) read it whole, never a copy with tabs
   gone. Against it: a table of JSON paths instead of typed fields, a binary search over
   serialisations (a dozen per step), and a schema of thousands of properties cut by a level
-  rather than by meaning. Saved views and other windows giving way before the window's own
-  lists means a dense window loses the pointer to the other windows first, though it is a
-  hundred bytes; `view --window` still names them. What it trades away: a description cut to
+  rather than by meaning. The other windows give way after the window's own lists: they are a
+  few short lines, and they are what tells the agent another window has the graph it is asked
+  about (finding 22), worth more than the last items of a long list. What it trades away: a description cut to
   exactly its bound (a level of items leaves up to one item per list unused), the old
   `truncated` field, and, last, tabs past the bound in a window of hundreds of tabs, since a
   context past 32 KiB is refused outright (`Session::say`).

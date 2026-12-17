@@ -251,9 +251,10 @@ The snapshot holds identifiers, never row values or text: no tab title, no filte
 link for a query's tab, whose link carries its text. An agent reads graph data with the CLI. It
 is capped at 64 windows, the focused one always among them, and written within 256 KiB
 (`WorkspaceSnapshot::within`, which reads the JSON, so a list any later field holds gives way
-with no code of its own): saved views give way first, then `others`, then every other list in
+with no code of its own): saved views give way first, then every list in
 the windows (the schema's, `behind`, any a tab's description holds), each cut to the same most
-items that fit, so the longest go first, each keeping its head; tabs last, only when the
+items that fit, so the longest go first, each keeping its head; then `others` (in one window's
+description); tabs last, only when the
 windows' tabs alone pass the bound; a window, a pane, and a window's id, graph, branch and `cli`
 never. `left_out` lists each list cut, by its JSON Pointer `path` and the `count` left out from
 its end (windows past 64 as `/windows`), and replaces `"truncated": true`, which said only that
@@ -634,7 +635,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-15 | The Windows ends check each other's token user, and an `events` stream asks `PeekNamedPipe` whether its caller is there | `endpoint.rs` checked and linted alone for `x86_64-pc-windows-msvc`; the transport's tests now run on Windows in CI | Built and linted; not run with two Windows accounts, which the box cannot do |
 | 2026-12-14 | An agent's filter in a saved view's shape reads as one, and a wrong shape or operator is refused at its field before anything runs | `gq_language` `a_filter_reads_its_operator_by_key_or_name`, `type_table` `a_filters_schema_lists_every_operator`, `studio_control` `arguments_are_checked_field_by_field` (`filters[0].op` of `"equals"`); drawn offscreen with the live run's arguments: "17 rows", "status is active" | Pass |
 | 2026-12-17 | Past its bound, a snapshot's longest lists give way inside the windows, any list by where it is, and never a tab while another list can; `left_out` says each list cut, by path and count (the agents' stress test, finding 13) | `studio_workspace` `the_snapshot_keeps_within_its_caps` (70 windows with schemas and 50 views: 64 kept, `/windows` 6 left out, every tab kept, views cut first, then the schemas' lists, within 16 KiB of 256 KiB), `a_long_list_in_a_tab_gives_way_and_no_tab_does` (a canvas's 1,208 relationships written into a tab's JSON: cut to fit 32 KiB, its head kept, the three tabs, graph, branch and `cli` kept, a type's 6 properties whole), `what_gives_way_first_is_outside_the_window` (tabs alone past the bound give way last, and the bound holds); each fails with tabs before the windows' other lists in `GIVE_WAY`, the old order | Pass |
-| 2026-12-17 | One window of the snapshot (`view --window`, the panel's context) names the other windows by id, graph and branch, and they give way before anything in the window (the agents' stress test, finding 22) | `studio_workspace` `one_window_is_that_window_its_graphs_views_and_the_others_named`, `what_gives_way_first_is_outside_the_window`; `agent_chat` `the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out`; each fails with no other window named | Pass |
+| 2026-12-17 | One window of the snapshot (`view --window`, the panel's context) names the other windows by id, graph and branch, and they give way after the window's long lists, before its tabs (the agents' stress test, finding 22) | `studio_workspace` `one_window_is_that_window_its_graphs_views_and_the_others_named`, `the_window_s_long_lists_give_way_before_the_other_windows`; `agent_chat` `the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out`; each fails with no other window named | Pass |
 
 ## Steps
 
