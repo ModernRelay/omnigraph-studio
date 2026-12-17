@@ -40,6 +40,7 @@ studio_settings = { workspace = true, features = ["test-support"] }
 studio_theme = { workspace = true, features = ["test-support"] }
 studio_workspace = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
+ui = { workspace = true }
 
 [lints]
 workspace = true

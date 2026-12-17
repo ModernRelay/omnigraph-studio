@@ -1166,6 +1166,39 @@ row tooltips hang, over the composer the open menu already covers.
   `ask_first_allows_studio_and_cli_reads_only_while_control_is_on` (per gate and access) and
   `no_write_is_allowed_without_asking`; `ask_first_says_what_runs_without_asking` (per provider).
 
+- **Decided (2026-12-17): another program's action leaves the person's keyboard where it was
+  (stress test, finding 2).** An agent's `do` of `studio_graph::OpenType` moved the keyboard into
+  the tab it opened, out of the agent panel: while an approval card waited, Allow (⌘Y) did
+  nothing, and what the person typed went to the tab and was lost. Every action that opens or
+  activates a tab did it, through every path that focuses (the workspace's `activate_in`, a
+  view's own `window.focus`, a dock, a tab that opens after a read). Specific form, not chosen: a
+  flag around the dispatch that the workspace's `activate_in` reads, and the same in each place
+  that focuses: a dozen crates, and every continuation that lands later would have to carry it.
+  General form, chosen: the keyboard is the person's, held as state. Before the control socket
+  dispatches, the window holds the keyboard where it is (`Workspace::hold_keyboard`: a weak
+  handle to what is focused). Once the call's effects flushed, before anything is drawn, the
+  control socket puts it back (`Workspace::keep_keyboard`), so no move it made is ever drawn;
+  and at each draw the window undoes a move no key or click of the person's made
+  (`check_held_keyboard`), so one that lands later (a tab opened after a read, a focus a view
+  takes when its rows arrive) is undone too, whatever code made it. The hold ends when the
+  person moves the keyboard themselves: a key or a click of theirs marks the next draw
+  (`person_acted`, which draws the window again), and a move that draw finds is theirs. A key
+  that moves nothing (typing in the composer) keeps the hold. What the person had that is no
+  longer drawn (a tab the program put another in front of, or closed) ends the hold, and the
+  tab in front takes the keyboard. A question the action asks (a modal) takes the keyboard while
+  it shows, as a modal must, and gives it back where the person had it. The control socket
+  dispatches at what the window shows in front (`Workspace::front_focus`: the active pane's tab,
+  else the window), not at the keyboard (`registry::dispatch_at`), and asks whether the action
+  is available there (`is_action_available_in`): an action only a tab handles reached it before
+  only because the previous action had moved the keyboard there. For: one mechanism covers
+  every action offered to agents and every focus a crate takes, now or later, with no code in
+  any feature crate; the person's own keys and palette are unchanged. Against: a move made by
+  something else than a program while a hold stands (a view that focuses itself when its data
+  arrives, opened by the person's own earlier action) is undone too, until the person's next
+  key or click that moves the keyboard; and a later move that lands in the same frame as a key
+  of the person's counts as theirs. What it trades away: an agent cannot put the person's
+  keyboard anywhere, which `AgentEffect::Window` named as one of the things it may change (its
+  "focus" stays the tab in front).
 - A streamed word rebuilds every row on screen. That is bounded by the screen, not by the
   history, and measured (Decisions).
 - Keeping a change takes, on the main thread, the kept form of each entry it changed, whole: a
@@ -1626,6 +1659,17 @@ blocking that is now shipped as a known gap, each still open:
   table opened. "Now create a branch named try-cards in this graph with the omnigraph CLI" asked:
   the card "Run this command?" for `omnigraph --target studio-dev --graph knowledge branch create
   try-cards`, not allowed.
+- 2026-12-17: the person's keyboard stays theirs (the decision above, finding 2). Tests:
+  `studio_control` `an_agents_action_leaves_the_persons_keyboard_where_it_was` (a composer in a
+  dock has the keyboard; `do` of a link that opens a tab brings the tab to the front and leaves
+  the keyboard in the composer; `studio_node::EditText`, which only the tab handles, reaches the
+  tab in front with the keyboard in the composer; a tab that opens a second after its call, while
+  the person types, leaves it there too) and
+  `the_persons_own_action_still_takes_the_keyboard_to_its_tab` (the person's own key opens a tab
+  that takes the keyboard, before any program acted and while a hold stands, and keeps it).
+  Without the hold and the dispatch at the front, both fail; without the check at each draw, the
+  first fails on the late tab only. `do_runs_the_action_and_says_what_changed` and `studio`'s
+  `an_agents_call_acts_only_in_the_window_it_names` pass unchanged.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and

@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 
-use gpui::{Action, AnyWindowHandle, App, AsyncApp, Global, Subscription};
+use gpui::{Action, AnyWindowHandle, App, AsyncApp, Entity, Global, Subscription};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use studio_actions::registry::{self, Reach};
 use studio_settings::StudioSettings;
+use studio_workspace::Workspace;
 use studio_workspace::workspace_snapshot::{
     RevisionChanged, SnapshotRevision, WorkspaceSnapshot, tab_id, window_id,
 };
@@ -202,6 +203,9 @@ struct DoParams {
 /// What a `do` checked and ran, and Studio before it.
 struct Ran {
     window: String,
+    /// The window it ran in, whose keyboard is the person's.
+    workspace: Entity<Workspace>,
+    handle: AnyWindowHandle,
     before: (WorkspaceSnapshot, Views, Tabs),
 }
 
@@ -236,9 +240,19 @@ fn live_tabs(cx: &App) -> Tabs {
 /// the next update, with nothing awaited between, so no input and no other task runs between
 /// the dispatch and the answer. What an action starts that lands later (a read's rows) is not
 /// in the answer; `events` says when the revision rises again.
+///
+/// The person's keyboard stays where it was (spec 056, finding 2): the action is dispatched at
+/// what the window shows in front, not at the keyboard, and the window holds the keyboard
+/// before it runs, so a move it makes is undone once its effects flushed, before anything is
+/// drawn, and one it makes later is undone as it is drawn, until the person moves the keyboard
+/// themselves ([`Workspace::hold_keyboard`]).
 async fn run(raw: &Value, cx: &mut AsyncApp) -> Answer {
     let ran = cx.update(|cx| check_and_dispatch(raw, cx))?;
     cx.update(|cx| {
+        let _ = ran.handle.update(cx, |_, window, cx| {
+            ran.workspace
+                .update(cx, |workspace, cx| workspace.keep_keyboard(window, cx))
+        });
         if let Some(reason) = registry::declined(cx) {
             return Err(CallError::new(Code::Declined, reason));
         }
@@ -279,10 +293,9 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
     check(&args, &schema).map_err(|mismatch| bad_args(&mismatch.field, mismatch.to_string()))?;
     let before = (snapshot(cx), views(cx), live_tabs(cx));
     let window = resolve(&before.0, window.as_deref())?;
-    let handle = studio_workspace::workspaces(cx)
+    let (workspace, handle) = studio_workspace::workspaces(cx)
         .into_iter()
-        .map(|(_, handle)| handle)
-        .find(|handle| window_id(*handle) == window)
+        .find(|(_, handle)| window_id(*handle) == window)
         .ok_or_else(|| CallError::new(Code::WindowNotFound, format!("{window} closed.")))?;
     let action = cx
         .build_action(&name, Some(args.clone()))
@@ -290,18 +303,22 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
     if let Some(reason) = registry::unavailable(action.as_ref(), cx) {
         return Err(CallError::new(Code::NotAvailable, reason));
     }
-    if !reaches(handle, action.as_ref(), cx) {
+    if !reaches(&workspace, handle, action.as_ref(), cx) {
         return Err(CallError::new(
             Code::NotAvailable,
             format!(
-                "Nothing in {window} handles {name} where its keyboard is now. Bring the tab that offers it to the front first."
+                "Nothing in {window} handles {name} at the tab in front. Bring the tab that offers it to the front first."
             ),
         ));
     }
     // A handler that declines in the window says why, and the call answers with it.
     registry::listen(cx);
     let dispatched = handle.update(cx, |_, window, cx| {
-        registry::dispatch(&name, Some(args), window, cx)
+        let front = workspace.update(cx, |workspace, cx| {
+            workspace.hold_keyboard(window, cx);
+            workspace.front_focus(window, cx)
+        });
+        registry::dispatch_at(&name, Some(args), &front, window, cx)
     });
     let dispatched = dispatched.map_err(|_| {
         registry::declined(cx);
@@ -317,7 +334,12 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
         registry::Refused::Arguments(message) => bad_args("", message),
         registry::Refused::Unavailable(reason) => CallError::new(Code::NotAvailable, reason),
     })?;
-    Ok(Ran { window, before })
+    Ok(Ran {
+        window,
+        workspace,
+        handle,
+        before,
+    })
 }
 
 fn bad_args(field: &str, message: impl Into<String>) -> CallError {
@@ -327,13 +349,22 @@ fn bad_args(field: &str, message: impl Into<String>) -> CallError {
     }
 }
 
-/// Whether GPUI's dispatch in `window` reaches a handler of `action`: one on the way from the
-/// window's focused element to its root. An action offered to agents has no handler the app
-/// registers for every window, which would act wherever it liked; `studio`'s registry test
-/// holds every offered action to that, so the window's own path is the whole answer.
-fn reaches(window: AnyWindowHandle, action: &dyn Action, cx: &mut App) -> bool {
+/// Whether GPUI's dispatch in `window` reaches a handler of `action`: one on the way from what
+/// the window shows in front ([`Workspace::front_focus`]) to its root, wherever the person's
+/// keyboard is. An action offered to agents has no handler the app registers for every window,
+/// which would act wherever it liked; `studio`'s registry test holds every offered action to
+/// that, so the window's own path is the whole answer.
+fn reaches(
+    workspace: &Entity<Workspace>,
+    window: AnyWindowHandle,
+    action: &dyn Action,
+    cx: &mut App,
+) -> bool {
     window
-        .update(cx, |_, window, cx| window.is_action_available(action, cx))
+        .update(cx, |_, window, cx| {
+            let front = workspace.read(cx).front_focus(window, cx);
+            window.is_action_available_in(action, &front, cx)
+        })
         .unwrap_or(false)
 }
 
@@ -361,12 +392,14 @@ fn mark_opened_by_program(opened: &[String], cx: &mut App) {
 mod tests {
     use gpui::{
         AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-        InteractiveElement as _, IntoElement, Render, SharedString, TestAppContext,
+        InteractiveElement as _, IntoElement, Render, SharedString, Styled as _, TestAppContext,
         VisualTestContext, Window, div,
     };
     use graph_store::GraphSession;
+    use studio_actions::node::EditText;
     use studio_actions::workspace::ShowLink;
     use studio_actions::{Thing, ViewKind};
+    use studio_workspace::PanelPosition;
     use studio_workspace::{Item, ItemEvent, Workspace};
 
     use super::*;
@@ -378,6 +411,8 @@ mod tests {
         /// Its view strip offers its cards.
         cards: bool,
         focus_handle: FocusHandle,
+        /// How many `EditText`s reached it: an action handled by the tab alone.
+        edited: usize,
     }
 
     impl EventEmitter<ItemEvent> for Shown {}
@@ -389,8 +424,10 @@ mod tests {
     }
 
     impl Render for Shown {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().track_focus(&self.focus_handle)
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|this, _: &EditText, _, _| this.edited += 1))
         }
     }
 
@@ -485,6 +522,7 @@ mod tests {
                     thing,
                     cards,
                     focus_handle: cx.focus_handle(),
+                    edited: 0,
                 })
                 .expect("opened")
         });
@@ -677,6 +715,7 @@ mod tests {
                     thing: Thing::Type(key),
                     cards: false,
                     focus_handle: cx.focus_handle(),
+                    edited: 0,
                 });
             });
         });
@@ -792,5 +831,201 @@ mod tests {
         assert_eq!(watch.revision_for_test(), now);
         cx.update(|_, cx| set_enabled(false, cx));
         assert!(!watch.enabled());
+    }
+
+    /// A stand-in for the agent panel's composer: where the person types, in a dock.
+    struct Composer {
+        focus_handle: FocusHandle,
+    }
+
+    impl Render for Composer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle).size_full()
+        }
+    }
+
+    /// A composer in the right dock, with the person's keyboard in it.
+    fn composer(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> FocusHandle {
+        let field = workspace.update_in(cx, |workspace, _, cx| {
+            let field = cx.focus_handle();
+            let view = cx.new(|_| Composer {
+                focus_handle: field.clone(),
+            });
+            workspace.add_panel(
+                PanelPosition::Right,
+                "agent",
+                "Agent",
+                ui::IconName::Table,
+                view.into(),
+                cx,
+            );
+            workspace.activate_panel("agent", cx);
+            field
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus(&field, cx));
+        cx.run_until_parked();
+        field
+    }
+
+    /// `ShowLink`, as a stand-in handler: opens a tab of the type the link names, now, or, for
+    /// a link that starts `later:`, once a second has passed, as a tab opens after a read.
+    fn open_on_show_link(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        workspace.update(cx, |workspace, cx| {
+            cx.notify();
+            workspace.register_action(|this, action: &ShowLink, window, cx| {
+                let (key, later) = match action.url.strip_prefix("later:") {
+                    Some(key) => (key.to_owned(), true),
+                    None => (action.url.clone(), false),
+                };
+                let open = move |workspace: &mut Workspace,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workspace>| {
+                    workspace.open_item_with(key.clone(), false, window, cx, |_, cx| Shown {
+                        thing: Thing::Type(key),
+                        cards: false,
+                        focus_handle: cx.focus_handle(),
+                        edited: 0,
+                    });
+                };
+                if later {
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(1))
+                            .await;
+                        this.update_in(cx, open).ok();
+                    })
+                    .detach();
+                } else {
+                    open(this, window, cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    fn front(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+        workspace.read_with(cx, |workspace, _| {
+            workspace.active_item().map(|item| tab_id(item.item_id()))
+        })
+    }
+
+    fn holds(field: &FocusHandle, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, _| field.is_focused(window))
+    }
+
+    /// Finding 2: another program's action leaves the person's keyboard where it was, though
+    /// the tab it opens comes to the front: at once, and when the tab opens a second later; a
+    /// key the person types meanwhile is theirs and changes nothing. The action is dispatched at
+    /// the tab in front, so one only a tab handles reaches it with the keyboard elsewhere.
+    #[gpui::test]
+    fn an_agents_action_leaves_the_persons_keyboard_where_it_was(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        open_tab(&workspace, "Person", cx);
+        open_on_show_link(&workspace, cx);
+        let field = composer(&workspace, cx);
+
+        let opened = call(
+            "do",
+            json!({"name": "studio::ShowLink", "args": {"url": "Project"}}),
+            cx,
+        )
+        .unwrap();
+        let project = opened["changed"]["tabs_opened"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(front(&workspace, cx).as_deref(), Some(project.as_str()));
+        assert!(holds(&field, cx), "the keyboard stayed in the composer");
+
+        // An action only the tab in front handles reaches it, with the keyboard in the composer.
+        call(
+            "do",
+            json!({"name": "studio_node::EditText", "args":
+                {"type_name": "Project", "id": "p1", "property": "notes", "edits": []}}),
+            cx,
+        )
+        .expect("the tab in front handles it");
+        let edited = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item()
+                .and_then(|item| item.to_any().downcast::<Shown>().ok())
+                .map(|tab| tab.read(cx).edited)
+        });
+        assert_eq!(edited, Some(1));
+        assert!(holds(&field, cx));
+
+        // A tab that opens after the call answered, while the person types.
+        call(
+            "do",
+            json!({"name": "studio::ShowLink", "args": {"url": "later:Team"}}),
+            cx,
+        )
+        .unwrap();
+        cx.simulate_keystrokes("a");
+        cx.run_until_parked();
+        assert!(holds(&field, cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let team = front(&workspace, cx).unwrap();
+        assert_ne!(team, project, "the late tab opened and came to the front");
+        assert!(holds(&field, cx), "and the keyboard stayed in the composer");
+    }
+
+    /// The person's own action still moves the keyboard as it always has, with no program
+    /// acting and after one has: the tab it opens takes it, and keeps it.
+    #[gpui::test]
+    fn the_persons_own_action_still_takes_the_keyboard_to_its_tab(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        open_tab(&workspace, "Person", cx);
+        open_on_show_link(&workspace, cx);
+        let field = composer(&workspace, cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new(
+                    "ctrl-1",
+                    ShowLink {
+                        url: "Project".into(),
+                    },
+                    None,
+                ),
+                gpui::KeyBinding::new("ctrl-2", ShowLink { url: "Team".into() }, None),
+            ])
+        });
+        let focused_tab = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace
+                    .active_item()
+                    .is_some_and(|item| item.focus_handle(cx).is_focused(window))
+            })
+        };
+
+        cx.simulate_keystrokes("ctrl-1");
+        cx.run_until_parked();
+        assert!(
+            focused_tab(cx),
+            "the person's key took the keyboard to the tab"
+        );
+
+        cx.update(|window, cx| window.focus(&field, cx));
+        cx.run_until_parked();
+        call(
+            "do",
+            json!({"name": "studio::ShowLink", "args": {"url": "Topic"}}),
+            cx,
+        )
+        .unwrap();
+        assert!(holds(&field, cx), "the program's did not");
+        cx.simulate_keystrokes("ctrl-2");
+        cx.run_until_parked();
+        assert!(
+            focused_tab(cx),
+            "the person's key still does, and it stays there"
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(focused_tab(cx));
     }
 }

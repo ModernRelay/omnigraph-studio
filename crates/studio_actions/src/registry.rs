@@ -625,6 +625,35 @@ pub fn dispatch(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), Refused> {
+    let action = runnable(name, args, cx)?;
+    window.dispatch_action(action, cx);
+    Ok(())
+}
+
+/// As [`dispatch`], but at `at`, the element that drew that focus handle, rather than at the
+/// window's keyboard: where another program's action acts, so the person's keyboard is not
+/// where it must be (spec 056, finding 2). Deferred as GPUI's own dispatch is.
+pub fn dispatch_at(
+    name: &str,
+    args: Option<serde_json::Value>,
+    at: &gpui::FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), Refused> {
+    let action = runnable(name, args, cx)?;
+    let at = at.clone();
+    window.defer(cx, move |window, cx| {
+        at.dispatch_action(action.as_ref(), window, cx)
+    });
+    Ok(())
+}
+
+/// The action `name` with `args`, while it is available.
+fn runnable(
+    name: &str,
+    args: Option<serde_json::Value>,
+    cx: &App,
+) -> Result<Box<dyn Action>, Refused> {
     let action = cx.build_action(name, args).map_err(|error| match error {
         gpui::ActionBuildError::NotFound { name } => Refused::Unknown(name.into()),
         error => Refused::Arguments(error.to_string()),
@@ -632,8 +661,7 @@ pub fn dispatch(
     if let Some(reason) = unavailable(action.as_ref(), cx) {
         return Err(Refused::Unavailable(reason));
     }
-    window.dispatch_action(action, cx);
-    Ok(())
+    Ok(action)
 }
 
 #[cfg(test)]
