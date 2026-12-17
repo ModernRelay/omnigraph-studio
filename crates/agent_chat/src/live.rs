@@ -1397,10 +1397,11 @@ impl LiveSession {
         {
             return (text.into(), None);
         }
-        let Ok(described) = serde_json::to_string(&now) else {
+        let within = crate::looking::within(&now);
+        let Ok(described) = serde_json::to_string(&within.json) else {
             return (text.into(), None);
         };
-        let chip = crate::looking::chip(&now);
+        let chip = crate::looking::chip(&now, &within.left_out);
         self.shared = Some(now);
         (Message::looking_at(text, &described), Some(chip))
     }

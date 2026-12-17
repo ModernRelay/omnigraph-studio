@@ -11,7 +11,7 @@ use studio_actions::registry::{self, Reach};
 use studio_settings::StudioSettings;
 use studio_workspace::Workspace;
 use studio_workspace::workspace_snapshot::{
-    RevisionChanged, SnapshotRevision, WorkspaceSnapshot, tab_id, window_id,
+    MAX_BYTES, RevisionChanged, SnapshotRevision, WorkspaceSnapshot, tab_id, window_id,
 };
 
 use crate::changes::{self, Tabs, Views};
@@ -137,7 +137,7 @@ struct ViewParams {
     window: Option<String>,
 }
 
-/// The workspace snapshot, or one window of it.
+/// The workspace snapshot, or one window of it, within [`MAX_BYTES`].
 fn view(raw: &Value, cx: &mut App) -> Answer {
     gate(cx)?;
     let ViewParams { window } = params(raw)?;
@@ -146,7 +146,7 @@ fn view(raw: &Value, cx: &mut App) -> Answer {
         let id = resolve(&snapshot, window.as_deref())?;
         snapshot.windows.retain(|window| window.id == id);
     }
-    Ok(serde_json::to_value(snapshot).unwrap_or_default())
+    Ok(snapshot.within(MAX_BYTES).json)
 }
 
 fn snapshot(cx: &mut App) -> WorkspaceSnapshot {

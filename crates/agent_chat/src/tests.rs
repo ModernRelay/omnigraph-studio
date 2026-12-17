@@ -5013,3 +5013,66 @@ fn the_agent_is_told_of_studio_and_what_the_person_looks_at_while_control_is_on(
     assert_eq!(given(cx)[3].context, None);
     assert_eq!(last_chip(&live, cx), None);
 }
+
+/// Findings 3 and 13 of the agents' stress test (2026-12-17): the context of a message names the
+/// shown graph's schema by its identifiers. A window whose description passes the context's
+/// bound is cut inside, its longest lists first, never past the bound, `left_out` says what
+/// went, and the chip says it in words.
+#[gpui::test]
+fn the_agent_is_told_the_schema_and_what_was_left_out(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.control.enabled = true));
+    // A schema far past the context's 32 KiB.
+    let dense: String = (0..400)
+        .map(|t| {
+            let properties: String = (0..8)
+                .map(|p| format!("  property_{p}: String?\n"))
+                .collect();
+            format!("node Type{t:03} {{\n  slug: String @key\n{properties}}}\n")
+        })
+        .collect();
+    let (shown, _served) =
+        graph_store::test_server::followed_session(&dense, |_| serde_json::json!([]), cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_session(shown, window, cx)
+    });
+    cx.run_until_parked();
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let handle = cx.update(|window, _| window.window_handle());
+    let given = |cx: &mut VisualTestContext| live.read_with(cx, |live, _| live.given.clone());
+    let say = |text: &str, cx: &mut VisualTestContext| {
+        let text = text.to_owned();
+        live.update(cx, |live, cx| live.say(text, Some(handle), cx));
+        cx.run_until_parked();
+    };
+
+    // The dense window: cut inside.
+    say("What am I looking at?", cx);
+    until(cx, |cx| given(cx).len() == 1);
+    let context = given(cx)[0].context.clone().expect("the window");
+    assert!(
+        context.len() <= agent_provider::BUDGET.context_bytes,
+        "{}",
+        context.len()
+    );
+    assert!(
+        context.contains(
+            r#""schema":{"state":"loaded","nodes":[{"type":"Type000","key":"slug","properties":[{"name":"slug","type":"String"},"#
+        ),
+        "{context}"
+    );
+    assert!(context.contains(r#""panes":[{"#), "{context}");
+    assert!(
+        context.contains(r#""left_out":[{"path":"/windows/0/schema/nodes","count":"#),
+        "{context}"
+    );
+    let chip = last_chip(&live, cx).unwrap();
+    assert!(
+        chip.starts_with("Looking at: knowledge, main · ")
+            && chip.ends_with(" node types left out"),
+        "{chip}"
+    );
+}

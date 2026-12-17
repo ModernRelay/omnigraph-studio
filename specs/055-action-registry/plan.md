@@ -216,7 +216,8 @@ alone (Corrections).
   }],
   "views": {"cluster:acme/main-graph": [
     {"id": "…", "name": "No owner", "type": "Project", "query": null, "shape": "table"}
-  ]}
+  ]},
+  "left_out": [{"path": "/windows/0/schema/nodes/0/properties", "count": 40}]
 }
 ```
 
@@ -239,8 +240,15 @@ for a change to no window.
 
 The snapshot holds identifiers, never row values or text: no tab title, no filter value, and no
 link for a query's tab, whose link carries its text. An agent reads graph data with the CLI. It
-is capped at 256 KiB and 64 windows: the focused window always stays, then saved views and then
-tabs are left out from the end, and `"truncated": true` says so. `revision` rises by one on every
+is capped at 64 windows, the focused one always among them, and written within 256 KiB
+(`WorkspaceSnapshot::within`, which reads the JSON, so a list any later field holds gives way
+with no code of its own): saved views give way first, then every other list in the windows
+(the schema's, `behind`, any a tab's description holds), each cut to the same most items that
+fit, so the longest go first, each keeping its head; tabs last, only when the windows' tabs
+alone pass the bound; a window, a pane, and a window's id, graph, branch and `cli`
+never. `left_out` lists each list cut, by its JSON Pointer `path` and the `count` left out from
+its end (windows past 64 as `/windows`), and replaces `"truncated": true`, which said only that
+something went (2026-12-17, finding 13). `revision` rises by one on every
 change to what the snapshot describes. Window and tab IDs last as long as the process.
 `SnapshotRevision` emits `RevisionChanged` in Studio after each change (step 2). `events`
 streams one line, `{"revision": n}`, for each (step 3), and a caller reads `view` again when the
@@ -616,6 +624,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-15 | A stream ends at the gate's closing even when it opens again first; the control socket's folder is private and its own user's; each end reads the peer's user; answers the client cannot tie to its call are refused; a stored query's view that reads runs when opened, one that writes does not; the Agents section opens from a graph's scope | `closing_the_gate_ends_every_stream_begun_before`, `the_control_folder_is_this_users_alone` (run as root, which can give the folder to another user), `each_end_reads_the_peers_user`, `the_client_refuses_answers_it_cannot_trust`, `a_stored_query_view_that_reads_runs_when_opened`, `the_control_section_opens_from_a_graphs_scope` | Pass |
 | 2026-12-15 | The Windows ends check each other's token user, and an `events` stream asks `PeekNamedPipe` whether its caller is there | `endpoint.rs` checked and linted alone for `x86_64-pc-windows-msvc`; the transport's tests now run on Windows in CI | Built and linted; not run with two Windows accounts, which the box cannot do |
 | 2026-12-14 | An agent's filter in a saved view's shape reads as one, and a wrong shape or operator is refused at its field before anything runs | `gq_language` `a_filter_reads_its_operator_by_key_or_name`, `type_table` `a_filters_schema_lists_every_operator`, `studio_control` `arguments_are_checked_field_by_field` (`filters[0].op` of `"equals"`); drawn offscreen with the live run's arguments: "17 rows", "status is active" | Pass |
+| 2026-12-17 | Past its bound, a snapshot's longest lists give way inside the windows, any list by where it is, and never a tab while another list can; `left_out` says each list cut, by path and count (the agents' stress test, finding 13) | `studio_workspace` `the_snapshot_keeps_within_its_caps` (70 windows with schemas and 50 views: 64 kept, `/windows` 6 left out, every tab kept, views cut first, then the schemas' lists, within 16 KiB of 256 KiB), `a_long_list_in_a_tab_gives_way_and_no_tab_does` (a canvas's 1,208 relationships written into a tab's JSON: cut to fit 32 KiB, its head kept, the three tabs, graph, branch and `cli` kept, a type's 6 properties whole), `what_gives_way_first_is_outside_the_window` (tabs alone past the bound give way last, and the bound holds); each fails with tabs before the windows' other lists in `GIVE_WAY`, the old order | Pass |
 
 ## Steps
 
