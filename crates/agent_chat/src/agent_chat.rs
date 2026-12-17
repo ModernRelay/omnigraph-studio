@@ -112,6 +112,16 @@ pub fn init_with_store(kept: SessionStore, cx: &mut App) {
     // each is kept as it stands, its reply so far, its draft and whether its agent was working;
     // the history is saved and its writes waited for; and only then are the agents ended.
     cx.on_app_quit(|cx| {
+        // An app shut down while a panic unwinds (a headless Studio's context dropped, as the
+        // offscreen tool's is) did not quit: it stopped. What it was doing is not kept as a
+        // quit: the sessions' files and journals, written ahead, say their agents were working,
+        // and read again they end with `CRASH_NOTICE` (stress test of 2026-12-17). Only the
+        // writes already asked for are waited for; nothing is taken from state the panic may
+        // have left half changed.
+        if std::thread::panicking() {
+            studio_settings::writes_done();
+            return live::end_all(&[], cx);
+        }
         let sessions = live::every_session(cx);
         live::persist_all(&sessions, cx);
         // The history read now if it had not been yet, what was put meanwhile merged into it,

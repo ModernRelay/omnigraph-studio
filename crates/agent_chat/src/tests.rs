@@ -2530,3 +2530,72 @@ fn a_long_title_leaves_the_docks_buttons_in_view(cx: &mut TestAppContext) {
         "the title ends before the buttons: {title:?}, {actions:?}"
     );
 }
+
+/// Plays the demo in a window over the history in `path` until its agent waits on an approval,
+/// mid-turn, with its work in the session's journal: the session's id.
+fn demo_waiting_mid_turn(path: &std::path::Path, cx: &mut TestAppContext) -> String {
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.play_demo(&studio_actions::agent_chat::PlayDemo, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    until(cx, |cx| {
+        cx.update(|_, cx| !live.read(cx).conversation.approvals.is_empty())
+    });
+    let journal = crate::history::journal_path(path, &id);
+    until(cx, |_| {
+        std::fs::read(&journal).is_ok_and(|bytes| {
+            crate::journal::records(&bytes)
+                .iter()
+                .any(|record| record.head.working && !record.ops.is_empty())
+        })
+    });
+    studio_settings::writes_done();
+    id
+}
+
+/// Stress test of 2026-12-17: Studio panicked mid-turn, and the session read again said
+/// "Studio quit while the agent was working". The offscreen Studio's app is shut down as the
+/// panic unwinds, which ran the quit path. Shut down while a panic unwinds, Studio stopped: the
+/// session is read again with `CRASH_NOTICE`, never `QUIT_NOTICE`.
+#[gpui::test]
+fn a_session_cut_off_by_a_panic_says_studio_stopped_not_quit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::load(path.clone()), cx);
+    });
+    let id = demo_waiting_mid_turn(&path, cx);
+
+    // A panic, and the app shut down while it unwinds.
+    struct ShutDownOnUnwind(TestAppContext);
+    impl Drop for ShutDownOnUnwind {
+        fn drop(&mut self) {
+            self.0.update(|cx| cx.shutdown());
+        }
+    }
+    let app = cx.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _shut = ShutDownOnUnwind(app);
+        panic!("a view panicked");
+    }));
+    assert!(panicked.is_err());
+    studio_settings::writes_done();
+
+    let mut again = SessionStore::load(path);
+    let read = read_now(&mut again, &id).expect("the session is kept");
+    let notices: Vec<&str> = read
+        .entries
+        .iter()
+        .filter_map(|entry| match &**entry {
+            sessions::SavedEntry::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices, [crate::journal::CRASH_NOTICE]);
+}
