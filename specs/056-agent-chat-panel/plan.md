@@ -112,7 +112,10 @@ What is not particular to a chat is a design-system primitive, shown in the desi
 Radii come from `ds::radii(cx)`, so `studio.corner_radius` (0 included) reaches the panel;
 type from `ds::text`'s roles; colour from the ink ramp, `surface::*` and `Color`. The panel's
 title line is the dock's: `Workspace::set_panel_title` names the session shown, and
-`set_panel_actions` carries Open in tab and New session. Chat-only pieces stay in `agent_chat`: the message
+`set_panel_actions` carries Open in tab and New session. The title line holds only what acts on
+any session: its title is the one part that gives way (it ends in an ellipsis), and nothing
+particular to the demo is there; the demo starts from a new session's empty conversation ("Play
+the demo conversation") and `PlayDemo` (its key, the palette). Chat-only pieces stay in `agent_chat`: the message
 bubble, the markdown tuning, the send button's morph, the shimmer and the pacer.
 
 ### The conversation's look (ported)
@@ -187,7 +190,9 @@ line cut short is passed over, and after a gap (a step written whole whose write
 nothing later is applied, so what is read is always a state the session was in.
 
 **Crash semantics.** Studio quitting ends a turn it cuts off with `QUIT_NOTICE` and keeps the
-session as no longer working. Studio stopping any other way (a crash, a kill, the power) leaves
+session as no longer working. An app shut down while a panic unwinds did not quit: the quit
+handler keeps nothing then, and waits only for the writes already asked for. Studio stopping any
+other way (a crash, a kill, the power) leaves
 the session's file, or its journal's last record, saying its agent was working. Read again,
 such a session ends with "Studio stopped while the agent was working: this turn did not finish,
 and nothing was sent again." (`journal::CRASH_NOTICE`), never a silent stop: its tools still
@@ -198,7 +203,10 @@ work before the stop; a message the person sent and the agent was given is never
 the agent panel does)
 and whose button carries a dot while the agent works or waits on the person; it and the
 agent panel belong to the window, not to a graph or a tab, and show the store; switching sessions keeps the one left and restores the
-other's conversation. A session nothing was said in is not kept. The demo adds
+other's conversation. The dock's view starts on the session last worked in, the newest the
+history keeps (the first of the Sessions list): after a stop mid-turn, the one cut off, read back
+with its notice; while the history is still being read, on a new session that gives way to it
+once the read lands, unless something was said, written or sent in it meanwhile. A session nothing was said in is not kept. The demo adds
 four sessions (dated minutes, a day, three days and twelve days ago) the first time it plays.
 Groups are the days on this computer's calendar: Today, Yesterday, Last 7 days, Older; ages read
 `now`, `15m`, `2h 59m`, `1d`, then the date.
@@ -317,6 +325,19 @@ part. Each fix closes its class and has a regression test that fails without it.
 | 10. With motion reduced, a turn's trace stayed drawn open after it folded | Held. Folds are drawn at their target with motion reduced | `with_motion_reduced_a_turn_that_ends_is_drawn_folded_at_once` |
 | 11. A row's Delete kept whether its session was open from the row's last draw | Held. The menu reads the store as it opens | `a_rows_menu_offers_delete_as_the_session_is_now` |
 
+### Stress test (2026-12-17)
+
+An agent stress test of the stacked branches (`agent-stress-2026-12-17-screenshots`:
+`findings.md` row 15, `trace-analysis.md` "top five changes" 1 and "What the person saw") found
+three defects in this part. Each fix closes its class and has a regression test that fails
+without it.
+
+| Finding | Cause and fix | Regression test |
+|---|---|---|
+| A long session title pushed the dock's buttons (Open in tab, New, zoom, close) off its edge (finding 15) | Zed's `right_click_menu`, which carries the title, lays itself out at its content's width, so the title never gave way. In `Workspace::render_dock_header` the title sits in the header's one flexible box (`flex_1`, `min_w_0`) and ends in an ellipsis; the panel's buttons, zoom and close do not shrink. The other title rows of the panel (a trace's heading, a call's line, a question's title line) already give way; a tab's title and a session's row are Zed's tab and `ds::SidebarRow`, which truncate. The "Demo" toggle the finding also names is #238's: this part never had one, and its title line holds only what acts on any session (Design system, above), so the demo's entry is the empty conversation's button and `PlayDemo`, an action already in `studio_actions` with its key | `a_long_title_leaves_the_docks_buttons_in_view`; offscreen, `agent-panel-long-title` in `script/snapshot-set` |
+| After Studio stopped mid-turn, the panel began a new session, so the next message reached an agent that had lost the conversation (s1/04, s1/05, s1/07) | `AgentChatPanel::new` always made a new session. It now starts on the newest session the history keeps; with the history still being read, on a new session that gives way to the newest once the read lands, unless it was used meanwhile | `started_again_after_a_stop_mid_turn_the_dock_shows_the_interrupted_session` |
+| The session cut off by that stop said "Studio quit while the agent was working" | The run was the offscreen tool, whose headless context shuts the app down as it is dropped, and a panic's unwinding dropped it: the quit handler kept each running session with `QUIT_NOTICE`. Shut down while the thread panics, the handler keeps nothing and waits for the writes already asked for; the files and journals written ahead say the agents were working, and are read back with `CRASH_NOTICE`. A windowed Studio runs no quit handler at a panic; the same rule holds wherever one does | `a_session_cut_off_by_a_panic_says_studio_stopped_not_quit` |
+
 ## Decisions
 
 - **A provider trait over events, not a panel per agent.** The panel never learns which program
@@ -362,6 +383,19 @@ part. Each fix closes its class and has a regression test that fails without it.
   was not made for, and the file and its journal can be written in either order without losing
   or doubling anything. Against it: a diff of the kept form, and a replay. What it trades away:
   the last `journal_every` of a turn, at a crash.
+- **The dock starts on the newest session.** Specific form: the newest session the history
+  keeps, which the list already orders by. General form: remember what each window's dock
+  showed, in a file of its own. For the specific form: no new state, nothing only in the index
+  (which stays derived), the same answer for every window, and the interrupted session by
+  construction, since its message and work were written ahead and so made it the newest. Against
+  it: a session only looked at before quitting, or a new one nothing was said in, is not the
+  one shown again. What it trades away: a window remembering a session of its own; windows are
+  not remembered across runs either.
+- **A panic is a stop, not a quit.** Specific form: choose the notice by how Studio ends. General
+  form: keep nothing at a panic and let what was written ahead say it. For the general form:
+  `CRASH_NOTICE` has one source (reading the history), and nothing is taken from state a panic
+  may have left half changed. Against it: a draft typed since the last keep is lost at a crash,
+  as it is at a kill.
 - **No migration from `agent-sessions.json`.** #235 never shipped, so no person has that file.
 - **Live execution is a step of its own.** This part ships no way to run a program: no
   supervisor, no environment, no launcher, no setting. Three reviews found that the conversation
@@ -443,3 +477,12 @@ listed there. This part's history (`agent-sessions/`) is read by it as a set of 
   (three runs), `agent_provider` 71, `studio_ui` 74, `studio` 74 and `studio_workspace` 111
   tests pass, with the one of `studio_workspace` that fails only as root. Its dispatch test now
   watches the drawn sidebar, since a toggle of a dock with no panel draws nothing either way.
+- 2026-12-17: the stress test's three findings for this part (above). Each regression test was
+  run against the code without its fix and failed there: the dock's buttons out of the header
+  (title laid out at its width), the dock still on its new session after the history was read,
+  and `QUIT_NOTICE` read back after a shutdown during a panic. Offscreen, the panel named for a
+  long message before and after, at 1100 × 760 and at the default 1440 × 900 (in the PR): before,
+  zoom and close are past the dock's edge; after, the title ends in an ellipsis and all four
+  buttons show. Two runs of the new `snapshot-set` view draw the same picture. `agent_chat` 118
+  (three runs), `studio` 81 and `studio_workspace` 114 tests pass, with the one of
+  `studio_workspace` that fails only as root.
