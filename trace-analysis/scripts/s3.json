@@ -1,0 +1,24 @@
+{
+ "kind": "cli",
+ "server": "http://127.0.0.1:8788",
+ "graph": "dense",
+ "tasks": [
+  {
+   "text": "What am I looking at in Omnigraph Studio right now?"
+  },
+  {
+   "text": "Use the omnigraph-studio command to check. What am I looking at, and how big is this graph?"
+  },
+  {
+   "text": "Open the Artifact table with the newest first, and also show the Topics as cards."
+  },
+  {
+   "text": "Artifact has no date field, so sort it by title instead. Then put the topic topic-0000 on a canvas, expand two levels around it, and fit it to the window.",
+   "text_after_crash": "Studio crashed and I restarted it. Artifact has no date field, so sort it by title instead. Then put the topic topic-0000 on a canvas, expand two levels around it, and fit it to the window."
+  },
+  {
+   "text": "Sorry, the id is topic-00331. Put that one on a canvas, expand two levels around it, and fit it to the window. Then tell me how many nodes are drawn."
+  }
+ ],
+ "name": "s3"
+}

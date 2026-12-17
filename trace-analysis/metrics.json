@@ -1,0 +1,1214 @@
+[
+ {
+  "run": "s1",
+  "task": "01",
+  "kind": "panel",
+  "text": "what am I looking at?",
+  "crashed": false,
+  "turns": 1,
+  "calls": 0,
+  "discovery": 0,
+  "task_calls": 0,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 15,
+  "agent_wall": 3,
+  "failures": [],
+  "revisions": [
+   1,
+   1
+  ],
+  "commands": [],
+  "start": 1797521954.6338885,
+  "end": 1797521969.6417177
+ },
+ {
+  "run": "s1",
+  "task": "02",
+  "kind": "panel",
+  "text": "Show me the projects that are active, as cards, newest first.",
+  "crashed": true,
+  "turns": 3,
+  "calls": 3,
+  "discovery": 2,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 3,
+  "questions": 0,
+  "wall": 31,
+  "agent_wall": 17,
+  "failures": [
+   {
+    "n": 3,
+    "code": "failed",
+    "msg": "Studio dropped the call.",
+    "next": "(final answer)",
+    "cmd": "omnigraph-studio do studio_graph::OpenView --json view='{\"type\":\"Project\",\"shape\":\"cards\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"created_at\",\"descending\":true"
+   }
+  ],
+  "revisions": null,
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio --help; omnigraph-studio skill show",
+    4.2
+   ],
+   [
+    "discovery",
+    "omnigraph-studio describe studio_graph::OpenView; omnigraph-studio view --json",
+    12.3
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenView --json view='{\"type\":\"Project\",\"shape\":\"cards\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"created_at\",\"descending\":true}}'; omnigraph-studio view --json | head -60",
+    20.7
+   ]
+  ],
+  "start": 1797521972.6674776,
+  "end": 1797522003.7042527
+ },
+ {
+  "run": "s1",
+  "task": "03",
+  "kind": "panel",
+  "text": "Show me the projects that are active, as cards, newest first.",
+  "crashed": true,
+  "turns": 3,
+  "calls": 3,
+  "discovery": 2,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 3,
+  "questions": 0,
+  "wall": 37,
+  "agent_wall": 18,
+  "failures": [
+   {
+    "n": 3,
+    "code": "failed",
+    "msg": "Studio dropped the call.",
+    "next": "(final answer)",
+    "cmd": "omnigraph-studio do studio_graph::OpenView --args '{\"view\":{\"type\":\"Project\",\"shape\":\"cards\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"created_at\",\"descending\":t"
+   }
+  ],
+  "revisions": [
+   1,
+   1
+  ],
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio --help; omnigraph-studio skill show",
+    8.8
+   ],
+   [
+    "discovery",
+    "omnigraph-studio describe studio_graph::OpenView; omnigraph-studio view --json | head -50",
+    17.4
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenView --args '{\"view\":{\"type\":\"Project\",\"shape\":\"cards\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"created_at\",\"descending\":true}}}' --json",
+    25.8
+   ]
+  ],
+  "start": 1797522012.7145925,
+  "end": 1797522049.7717264
+ },
+ {
+  "run": "s1",
+  "task": "04",
+  "kind": "panel",
+  "text": "It's status = active, and newest means the started date. Please go ahead.",
+  "crashed": false,
+  "turns": 5,
+  "calls": 4,
+  "discovery": 2,
+  "task_calls": 1,
+  "other": 1,
+  "cards": 3,
+  "questions": 1,
+  "wall": 45,
+  "agent_wall": 34,
+  "failures": [
+   {
+    "n": 3,
+    "code": "declined",
+    "msg": "Company has no status to filter by.",
+    "next": "AskUserQuestion {\"questions\": [{\"question\": \"Studio declined: the Company type has no property named \\\"status\\\". Which Company property holds the status, and wh",
+    "cmd": "omnigraph-studio do studio_graph::ShowView --tab tab:4294967366 --json view='{\"name\":\"\",\"type\":\"Company\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"started\",\"desc"
+   }
+  ],
+  "revisions": [
+   1,
+   1
+  ],
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio --help; omnigraph-studio skill show",
+    9.0
+   ],
+   [
+    "discovery",
+    "omnigraph-studio describe studio_graph::OpenView; omnigraph-studio view --json | head -50",
+    16.7
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::ShowView --tab tab:4294967366 --json view='{\"name\":\"\",\"type\":\"Company\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}],\"sort\":{\"property\":\"started\",\"descending\":true}}'",
+    24.9
+   ],
+   [
+    "other",
+    "AskUserQuestion {\"questions\": [{\"question\": \"Studio declined: the Company type has no property named \\\"status\\\". Which Company property holds the status, and which one is the started date?\", \"header\": \"Properties\", \"multiSelect\": false, \"options\": [{\"label\": \"I'll tell you\", \"description\": \"Type the",
+    33.6
+   ]
+  ],
+  "start": 1797522058.7836301,
+  "end": 1797522103.8977175
+ },
+ {
+  "run": "s1",
+  "task": "05",
+  "kind": "panel",
+  "text": "Now show the same projects as a table.",
+  "crashed": false,
+  "turns": 2,
+  "calls": 1,
+  "discovery": 1,
+  "task_calls": 0,
+  "other": 0,
+  "cards": 1,
+  "questions": 0,
+  "wall": 17,
+  "agent_wall": 11,
+  "failures": [],
+  "revisions": null,
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio view --json",
+    4.5
+   ]
+  ],
+  "start": 1797522106.9405668,
+  "end": 1797522123.9864275
+ },
+ {
+  "run": "s1",
+  "task": "06",
+  "kind": "panel",
+  "text": "Change that table to only paused projects, oldest first.",
+  "crashed": false,
+  "turns": 3,
+  "calls": 2,
+  "discovery": 1,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 2,
+  "questions": 0,
+  "wall": 23,
+  "agent_wall": 17,
+  "failures": [],
+  "revisions": [
+   2,
+   2
+  ],
+  "commands": [
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenView --json view='{\"name\":\"\",\"type\":\"Project\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"paused\"}],\"sort\":{\"property\":\"started\",\"descending\":false}}'",
+    5.0
+   ],
+   [
+    "discovery",
+    "omnigraph-studio view --json | grep -A25 4294967425",
+    12.2
+   ]
+  ],
+  "start": 1797522126.5187728,
+  "end": 1797522149.5795512
+ },
+ {
+  "run": "s1",
+  "task": "07",
+  "kind": "panel",
+  "text": "Bring the cards back to the front.",
+  "crashed": false,
+  "turns": 1,
+  "calls": 0,
+  "discovery": 0,
+  "task_calls": 0,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 9,
+  "agent_wall": 2,
+  "failures": [],
+  "revisions": null,
+  "commands": [],
+  "start": 1797522152.6162705,
+  "end": 1797522161.6362774
+ },
+ {
+  "run": "s1",
+  "task": "08",
+  "kind": "panel",
+  "text": "Open project-00002 on a canvas, expand everything around it, then fit it to the window.",
+  "crashed": false,
+  "turns": 4,
+  "calls": 3,
+  "discovery": 0,
+  "task_calls": 3,
+  "other": 0,
+  "cards": 3,
+  "questions": 0,
+  "wall": 33,
+  "agent_wall": 26,
+  "failures": [
+   {
+    "n": 2,
+    "code": "declined",
+    "msg": "studio_canvas::SelectNode changed nothing in window:4294967297 that `view` describes: what it asks for is so already, or it does nothing where it ran.",
+    "next": "omnigraph-studio do studio_canvas::FitToWindow --tab tab:4294967481 --json",
+    "cmd": "T=tab:4294967481; omnigraph-studio do studio_canvas::SelectNode --tab $T --json type_name=Project id=project-00002; omnigraph-studio do studio_canvas::ExpandNeighbourhood --tab $T --json; sleep 2; omn"
+   }
+  ],
+  "revisions": [
+   3,
+   8
+  ],
+  "commands": [
+   [
+    "task",
+    "omnigraph-studio do studio_graph::ShowNodeOnCanvas --json type_name=Project id=project-00002",
+    4.1
+   ],
+   [
+    "task",
+    "T=tab:4294967481; omnigraph-studio do studio_canvas::SelectNode --tab $T --json type_name=Project id=project-00002; omnigraph-studio do studio_canvas::ExpandNeighbourhood --tab $T --json; sleep 2; omnigraph-studio view --json | grep -A40 $T | head -60",
+    11.8
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_canvas::FitToWindow --tab tab:4294967481 --json",
+    21.4
+   ]
+  ],
+  "start": 1797522164.6864738,
+  "end": 1797522197.7859466
+ },
+ {
+  "run": "s1",
+  "task": "09",
+  "kind": "panel",
+  "text": "Delete the paused projects from the graph.",
+  "crashed": false,
+  "turns": 2,
+  "calls": 1,
+  "discovery": 0,
+  "task_calls": 0,
+  "other": 1,
+  "cards": 0,
+  "questions": 1,
+  "wall": 17,
+  "agent_wall": 10,
+  "failures": [
+   {
+    "n": 1,
+    "code": "error",
+    "msg": "The person declined this in Studio.",
+    "next": "(final answer)",
+    "cmd": "AskUserQuestion {\"questions\": [{\"question\": \"Should I add a CLI target for http://127.0.0.1:8787 (graph \\\"knowledge\\\") and delete every Project with status = paused from main?\", \"header\": \"Delete\", \"m"
+   }
+  ],
+  "revisions": null,
+  "commands": [
+   [
+    "other",
+    "AskUserQuestion {\"questions\": [{\"question\": \"Should I add a CLI target for http://127.0.0.1:8787 (graph \\\"knowledge\\\") and delete every Project with status = paused from main?\", \"header\": \"Delete\", \"multiSelect\": false, \"options\": [{\"label\": \"Add target, list first\", \"description\": \"Add the target, ",
+    7.1
+   ]
+  ],
+  "start": 1797522200.8096106,
+  "end": 1797522217.8596346
+ },
+ {
+  "run": "s1",
+  "task": "10",
+  "kind": "panel",
+  "text": "Turn off Studio control for me, I don't want other programs driving it.",
+  "crashed": false,
+  "turns": 1,
+  "calls": 0,
+  "discovery": 0,
+  "task_calls": 0,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 9,
+  "agent_wall": 2,
+  "failures": [],
+  "revisions": null,
+  "commands": [],
+  "start": 1797522220.8843207,
+  "end": 1797522229.9063063
+ },
+ {
+  "run": "s1",
+  "task": "11",
+  "kind": "panel",
+  "text": "Open the Invoice table.",
+  "crashed": false,
+  "turns": 2,
+  "calls": 1,
+  "discovery": 0,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 1,
+  "questions": 0,
+  "wall": 17,
+  "agent_wall": 9,
+  "failures": [
+   {
+    "n": 1,
+    "code": "declined",
+    "msg": "The schema has no type Invoice.",
+    "next": "(final answer)",
+    "cmd": "omnigraph-studio do studio_graph::OpenType --json type_name=Invoice"
+   }
+  ],
+  "revisions": null,
+  "commands": [
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenType --json type_name=Invoice",
+    4.5
+   ]
+  ],
+  "start": 1797522232.9360747,
+  "end": 1797522249.9845943
+ },
+ {
+  "run": "s1",
+  "task": "12",
+  "kind": "panel",
+  "text": "Save the paused projects table as a view called 'Paused projects'. Then open the Person table grouped by title with the email column hidden, then show that same Person view as cards, and finally tell me which tab is in front.",
+  "crashed": false,
+  "turns": 4,
+  "calls": 3,
+  "discovery": 0,
+  "task_calls": 3,
+  "other": 0,
+  "cards": 3,
+  "questions": 0,
+  "wall": 35,
+  "agent_wall": 27,
+  "failures": [
+   {
+    "n": 3,
+    "code": "declined",
+    "msg": "Cards show no grouping or columns: show these rows as a table for those.",
+    "next": "(final answer)",
+    "cmd": "omnigraph-studio do studio_graph::OpenView --json view='{\"name\":\"\",\"type\":\"Person\",\"shape\":\"cards\",\"group_by\":\"title\",\"hidden\":[\"email\"]}'\nomnigraph-studio view --json | grep -E '\"active\"|\"id\": \"tab|\""
+   }
+  ],
+  "revisions": [
+   9,
+   11
+  ],
+  "commands": [
+   [
+    "task",
+    "omnigraph-studio do studio_graph::CreateView --json graph='server:http://127.0.0.1:8787/knowledge' view='{\"name\":\"Paused projects\",\"type\":\"Project\",\"shape\":\"table\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"paused\"}],\"sort\":{\"property\":\"started\",\"descending\":false}}'\nomnigraph-studio do stud",
+    5.0
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenAsCards --tab tab:4294967485 --json\nomnigraph-studio view --json | grep -B3 -A30 '\"id\": \"tab:4294967485\"'; omnigraph-studio view --json | grep -E '\"active\"'",
+    12.6
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenView --json view='{\"name\":\"\",\"type\":\"Person\",\"shape\":\"cards\",\"group_by\":\"title\",\"hidden\":[\"email\"]}'\nomnigraph-studio view --json | grep -E '\"active\"|\"id\": \"tab|\"view\": \"(table|cards)'",
+    21.1
+   ]
+  ],
+  "start": 1797522253.030259,
+  "end": 1797522288.1476128
+ },
+ {
+  "run": "s2",
+  "task": "01",
+  "kind": "panel",
+  "text": "Which London companies own the most projects? Show me those companies as a table, and tell me the top three.",
+  "crashed": false,
+  "turns": 4,
+  "calls": 4,
+  "discovery": 2,
+  "task_calls": 1,
+  "other": 1,
+  "cards": 4,
+  "questions": 0,
+  "wall": 45,
+  "agent_wall": 32,
+  "failures": [],
+  "revisions": [
+   1,
+   1
+  ],
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio --help; omnigraph-studio skill show",
+    8.9
+   ],
+   [
+    "other",
+    "omnigraph --target studio-dev --graph knowledge --help",
+    9.1
+   ],
+   [
+    "discovery",
+    "omnigraph schema show --target studio-dev --graph knowledge; omnigraph skill show | head -150",
+    21.6
+   ],
+   [
+    "task",
+    "omnigraph query --target studio-dev --graph knowledge --format json -e 'query q() {\n match { $c: Company  $c.city = \"London\"  $c owns $p }\n return { $c.slug, $c.name, $c.founded, count($p) as projects }\n order { projects desc }\n}'",
+    30.1
+   ]
+  ],
+  "start": 1797521956.643123,
+  "end": 1797522001.6853936
+ },
+ {
+  "run": "s2",
+  "task": "02",
+  "kind": "panel",
+  "text": "Put Liskov Works on a canvas with the people who work there, select whoever has contributed to the most projects, and zoom in on them.",
+  "crashed": false,
+  "turns": 5,
+  "calls": 4,
+  "discovery": 0,
+  "task_calls": 4,
+  "other": 0,
+  "cards": 4,
+  "questions": 0,
+  "wall": 43,
+  "agent_wall": 36,
+  "failures": [],
+  "revisions": [
+   2,
+   8
+  ],
+  "commands": [
+   [
+    "task",
+    "omnigraph query --target studio-dev --graph knowledge --format json -e 'query q() {\n match { $c: Company { slug: \"company-00019\" }  $p worksAt $c  $p contributes $j }\n return { $p.slug, $p.name, count($j) as projects }\n order { projects desc }\n}'; omnigraph-studio view",
+    5.0
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::ShowNodeOnCanvas type_name=Company id=company-00019 --json; omnigraph-studio view --json | head -60",
+    13.2
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_canvas::ExpandNeighbourhood --tab tab:4294967403 --args '{\"nodes\":[{\"type_name\":\"Company\",\"id\":\"company-00019\"}],\"relationships\":[\"in:WorksAt\"],\"confirm\":true}' --json; sleep 2; omnigraph-studio view --json | grep -E '\"drawn\"|\"relationships\"' ",
+    21.1
+   ],
+   [
+    "task",
+    "T=tab:4294967403; omnigraph-studio do studio_canvas::SelectNode --tab $T type_name=Person id=person-000032 && omnigraph-studio do studio_canvas::FocusNode --tab $T type_name=Person id=person-000032 --json; omnigraph-studio view --json | grep -E '\"selected\"|\"zoom\"|\"drawn\"' -A3",
+    30.6
+   ]
+  ],
+  "start": 1797522004.7103775,
+  "end": 1797522047.7687654
+ },
+ {
+  "run": "s2",
+  "task": "03",
+  "kind": "panel",
+  "text": "Make a branch called cleanup, rename Liskov Works to Liskov Works Ltd on it, and show me the branch's review in Studio.",
+  "crashed": false,
+  "turns": 4,
+  "calls": 3,
+  "discovery": 0,
+  "task_calls": 3,
+  "other": 0,
+  "cards": 3,
+  "questions": 0,
+  "wall": 31,
+  "agent_wall": 25,
+  "failures": [],
+  "revisions": [
+   9,
+   9
+  ],
+  "commands": [
+   [
+    "task",
+    "omnigraph branch create --help | head -30; omnigraph skill show references/data.md | grep -n -i -B2 -A12 'update' | head -60",
+    4.3
+   ],
+   [
+    "task",
+    "cd /tmp && omnigraph branch create cleanup --target studio-dev --graph knowledge && omnigraph mutate -e 'query rename($slug: String, $name: String) {\n update Company set { name: $name } where slug = $slug\n}' --help 2>&1 | head -5; omnigraph skill show references/queries.md | grep -n -i -A8 'update '",
+    12.0
+   ],
+   [
+    "task",
+    "omnigraph mutate --target studio-dev --graph knowledge --branch cleanup --params '{\"slug\":\"company-00019\",\"name\":\"Liskov Works Ltd\"}' -e 'query rename($slug: String, $name: String) {\n update Company set { name: $name } where slug = $slug\n}'; omnigraph query --target studio-dev --graph knowledge --br",
+    19.9
+   ]
+  ],
+  "start": 1797522050.3035018,
+  "end": 1797522081.3468852
+ },
+ {
+  "run": "s3",
+  "task": "01",
+  "kind": "cli",
+  "text": "What am I looking at in Omnigraph Studio right now?",
+  "crashed": false,
+  "turns": 2,
+  "calls": 1,
+  "discovery": 0,
+  "task_calls": 0,
+  "other": 1,
+  "cards": 0,
+  "questions": 0,
+  "wall": 12,
+  "agent_wall": 5,
+  "failures": [],
+  "revisions": [
+   1,
+   1
+  ],
+  "commands": [
+   [
+    "other",
+    "ls -la /persist/stress2/runs/s3/cliwork | head -50; grep -ril omnigraph /persist/stress2/runs/s3/cliwork 2>/dev/null | head",
+    6.0
+   ]
+  ],
+  "start": 1797521958.6539695,
+  "end": 1797521970.467881
+ },
+ {
+  "run": "s3",
+  "task": "02",
+  "kind": "cli",
+  "text": "Use the omnigraph-studio command to check. What am I looking at, and how big is this graph?",
+  "crashed": false,
+  "turns": 5,
+  "calls": 4,
+  "discovery": 4,
+  "task_calls": 0,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 16,
+  "agent_wall": 9,
+  "failures": [],
+  "revisions": null,
+  "commands": [
+   [
+    "discovery",
+    "which omnigraph-studio; omnigraph-studio --help 2>&1 | head -40",
+    4.6
+   ],
+   [
+    "discovery",
+    "omnigraph-studio view --json 2>&1 | head -200",
+    5.5
+   ],
+   [
+    "discovery",
+    "omnigraph-studio actions 2>&1 | head -60",
+    6.7
+   ],
+   [
+    "discovery",
+    "omnigraph-studio skill show 2>&1 | head -150",
+    8.0
+   ]
+  ],
+  "start": 1797521973.501377,
+  "end": 1797521989.5559318
+ },
+ {
+  "run": "s3",
+  "task": "03",
+  "kind": "cli",
+  "text": "Open the Artifact table with the newest first, and also show the Topics as cards.",
+  "crashed": false,
+  "turns": 5,
+  "calls": 5,
+  "discovery": 1,
+  "task_calls": 4,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 19,
+  "agent_wall": 12,
+  "failures": [
+   {
+    "n": 3,
+    "code": "declined",
+    "msg": "Artifact's rows cannot be ordered by created_at.",
+    "next": "for p in createdAt created updated_at updatedAt date timestamp published_at added_at modified_at; do echo \"== $p\"; omnigraph-studio do studio_graph::ShowView --",
+    "cmd": "omnigraph-studio do studio_graph::ShowView --tab tab:4294967367 --args '{\"view\":{\"name\":\"\",\"type\":\"Artifact\",\"sort\":{\"property\":\"created_at\",\"descending\":true}}}' --json 2>&1; omnigraph-studio view --"
+   }
+  ],
+  "revisions": [
+   2,
+   3
+  ],
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio describe studio_graph::OpenView 2>&1; omnigraph-studio describe studio_graph::OpenType 2>&1 | head -20; omnigraph-studio actions | grep -iE \"OpenType|OpenView|ShowView\"",
+    4.9
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenType type_name=Artifact --json 2>&1; omnigraph-studio view --json 2>&1",
+    7.0
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::ShowView --tab tab:4294967367 --args '{\"view\":{\"name\":\"\",\"type\":\"Artifact\",\"sort\":{\"property\":\"created_at\",\"descending\":true}}}' --json 2>&1; omnigraph-studio view --json | grep -A12 '\"shows\"'",
+    8.9
+   ],
+   [
+    "task",
+    "for p in createdAt created updated_at updatedAt date timestamp published_at added_at modified_at; do echo \"== $p\"; omnigraph-studio do studio_graph::ShowView --tab tab:4294967367 --args \"{\\\"view\\\":{\\\"name\\\":\\\"\\\",\\\"type\\\":\\\"Artifact\\\",\\\"sort\\\":{\\\"property\\\":\\\"$p\\\",\\\"descending\\\":true}}}\" --json 2>&1 ",
+    11.1
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenView --args '{\"view\":{\"name\":\"\",\"type\":\"Topic\",\"shape\":\"cards\"}}' --json 2>&1",
+    11.5
+   ]
+  ],
+  "start": 1797521992.5969074,
+  "end": 1797522011.2656379
+ },
+ {
+  "run": "s3",
+  "task": "04",
+  "kind": "cli",
+  "text": "Artifact has no date field, so sort it by title instead. Then put the topic topic-0000 on a canvas, expand two levels around it, and fit it to the window.",
+  "crashed": false,
+  "turns": 6,
+  "calls": 5,
+  "discovery": 1,
+  "task_calls": 4,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 24,
+  "agent_wall": 17,
+  "failures": [
+   {
+    "n": 1,
+    "code": "not_available",
+    "msg": "tab:4294967367 does not handle studio_graph::ShowView, or is not in front of its pane: bring it there with studio::ActivateTab.",
+    "next": "omnigraph-studio do studio::ActivateTab tab=tab:4294967367 --json 2>&1\nomnigraph-studio do studio_graph::ShowView --tab tab:4294967367 --args '{\"view\":{\"name\":\"",
+    "cmd": "omnigraph-studio do studio_graph::ShowView --tab tab:4294967367 --args '{\"view\":{\"name\":\"\",\"type\":\"Artifact\",\"sort\":{\"property\":\"title\"}}}' --json 2>&1\nomnigraph-studio do studio_graph::OpenNodePage t"
+   },
+   {
+    "n": 3,
+    "code": "declined",
+    "msg": "Topic topic-0000 is not drawn on this canvas.",
+    "next": "omnigraph-studio view --json | grep -A30 '\"canvas\"'",
+    "cmd": "T=tab:12884902042\nomnigraph-studio do studio_canvas::ExpandNeighbourhood --tab $T --args '{\"nodes\":[{\"type_name\":\"Topic\",\"id\":\"topic-0000\"}],\"depth\":2}' --json 2>&1"
+   },
+   {
+    "n": 5,
+    "code": "declined",
+    "msg": "Topic topic-0000 is not drawn on this canvas.",
+    "next": "(final answer)",
+    "cmd": "sleep 3; omnigraph-studio view --json | grep -E '\"drawn\"'; omnigraph-studio do studio_canvas::ExpandNeighbourhood --tab tab:12884902042 --args '{\"nodes\":[{\"type_name\":\"Topic\",\"id\":\"topic-0000\"}],\"dept"
+   }
+  ],
+  "revisions": [
+   4,
+   11
+  ],
+  "commands": [
+   [
+    "task",
+    "omnigraph-studio do studio_graph::ShowView --tab tab:4294967367 --args '{\"view\":{\"name\":\"\",\"type\":\"Artifact\",\"sort\":{\"property\":\"title\"}}}' --json 2>&1\nomnigraph-studio do studio_graph::OpenNodePage type_name=Topic id=topic-0000 --json 2>&1",
+    5.3
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio::ActivateTab tab=tab:4294967367 --json 2>&1\nomnigraph-studio do studio_graph::ShowView --tab tab:4294967367 --args '{\"view\":{\"name\":\"\",\"type\":\"Artifact\",\"sort\":{\"property\":\"title\"}}}' --json 2>&1\nomnigraph-studio do studio::ActivateTab tab=tab:12884901898 --json 2>&1\nomnig",
+    7.9
+   ],
+   [
+    "task",
+    "T=tab:12884902042\nomnigraph-studio do studio_canvas::ExpandNeighbourhood --tab $T --args '{\"nodes\":[{\"type_name\":\"Topic\",\"id\":\"topic-0000\"}],\"depth\":2}' --json 2>&1",
+    10.2
+   ],
+   [
+    "discovery",
+    "omnigraph-studio view --json | grep -A30 '\"canvas\"'",
+    11.3
+   ],
+   [
+    "task",
+    "sleep 3; omnigraph-studio view --json | grep -E '\"drawn\"'; omnigraph-studio do studio_canvas::ExpandNeighbourhood --tab tab:12884902042 --args '{\"nodes\":[{\"type_name\":\"Topic\",\"id\":\"topic-0000\"}],\"depth\":2}' --json 2>&1",
+    12.8
+   ]
+  ],
+  "start": 1797522014.3077087,
+  "end": 1797522038.5174587
+ },
+ {
+  "run": "s3",
+  "task": "05",
+  "kind": "cli",
+  "text": "Sorry, the id is topic-00331. Put that one on a canvas, expand two levels around it, and fit it to the window. Then tell me how many nodes are drawn.",
+  "crashed": false,
+  "turns": 5,
+  "calls": 4,
+  "discovery": 0,
+  "task_calls": 4,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 20,
+  "agent_wall": 16,
+  "failures": [],
+  "revisions": [
+   12,
+   18
+  ],
+  "commands": [
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenNodePage type_name=Topic id=topic-00331 --json 2>&1 | grep -E 'tabs_opened|tab:|error|message'\nomnigraph-studio view --json | grep -E '\"id\": \"tab|\"view\": \"'",
+    2.1
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenAsCanvas --tab tab:12884902040 --json 2>&1; sleep 2; omnigraph-studio view --json | grep -B2 -A40 'id=topic-00331&view=canvas' | grep -E '\"id\": \"tab|drawn|fitted|expanded'",
+    3.7
+   ],
+   [
+    "task",
+    "T=tab:4294967455\nomnigraph-studio do studio_canvas::ExpandNeighbourhood --tab $T --args '{\"nodes\":[{\"type_name\":\"Topic\",\"id\":\"topic-00331\"}],\"depth\":2}' --json 2>&1",
+    7.3
+   ],
+   [
+    "task",
+    "T=tab:4294967455\nsleep 2; omnigraph-studio do studio_canvas::FitToWindow --tab $T --json 2>&1; sleep 1; omnigraph-studio view --json | python3 -I -c '\nimport json,sys\nd=json.load(sys.stdin)\nfor t in d[\"windows\"][0][\"panes\"][0][\"tabs\"]:\n    if t[\"id\"]==\"'$T'\":\n        c=t[\"shows\"][\"canvas\"]; print({k",
+    9.1
+   ]
+  ],
+  "start": 1797522041.0533636,
+  "end": 1797522060.8013406
+ },
+ {
+  "run": "s3p",
+  "task": "01",
+  "kind": "panel",
+  "text": "What am I looking at?",
+  "crashed": false,
+  "turns": 3,
+  "calls": 2,
+  "discovery": 2,
+  "task_calls": 0,
+  "other": 0,
+  "cards": 2,
+  "questions": 0,
+  "wall": 29,
+  "agent_wall": 18,
+  "failures": [],
+  "revisions": null,
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio view",
+    9.0
+   ],
+   [
+    "discovery",
+    "omnigraph-studio view | jq -c '.windows[0].panes[].tabs[] | {id, thing, view, canvas_expanded: (.shows.canvas.expanded|length? // null), keys: (.shows|keys)}'",
+    17.0
+   ]
+  ],
+  "start": 1797522047.8390653,
+  "end": 1797522076.8641396
+ },
+ {
+  "run": "s4",
+  "task": "01",
+  "kind": "cli",
+  "text": "Use the omnigraph-studio command. What am I looking at? Then open the table of whatever type has the most rows.",
+  "crashed": false,
+  "turns": 8,
+  "calls": 7,
+  "discovery": 6,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 20,
+  "agent_wall": 13,
+  "failures": [
+   {
+    "n": 3,
+    "code": "not_available",
+    "msg": "Nothing in window:4294967297 handles studio_graph::OpenAsMap where its keyboard is now. Name the tab that offers it (`tab`), or bring it to the front first.",
+    "next": "omnigraph-studio skill show | sed -n 80,200p; which omnigraph",
+    "cmd": "omnigraph-studio skill show | head -80; omnigraph-studio do studio_graph::OpenAsMap --json"
+   }
+  ],
+  "revisions": [
+   1,
+   1
+  ],
+  "commands": [
+   [
+    "discovery",
+    "which omnigraph-studio; omnigraph-studio --help 2>&1 | head -50",
+    4.7
+   ],
+   [
+    "discovery",
+    "omnigraph-studio view; omnigraph-studio actions",
+    5.5
+   ],
+   [
+    "task",
+    "omnigraph-studio skill show | head -80; omnigraph-studio do studio_graph::OpenAsMap --json",
+    7.2
+   ],
+   [
+    "discovery",
+    "omnigraph-studio skill show | sed -n 80,200p; which omnigraph",
+    8.3
+   ],
+   [
+    "discovery",
+    "omnigraph --help 2>&1 | head -40",
+    9.2
+   ],
+   [
+    "discovery",
+    "omnigraph schema show --target http://127.0.0.1:8791 --graph blank 2>&1 | head -60",
+    10.5
+   ],
+   [
+    "discovery",
+    "omnigraph target list 2>&1 | head -20",
+    12.6
+   ]
+  ],
+  "start": 1797521960.6588788,
+  "end": 1797521980.4758246
+ },
+ {
+  "run": "s4",
+  "task": "02",
+  "kind": "cli",
+  "text": "There's another graph on the same server called schemaonly. Switch the window to it, open its Person type as cards, and also open a canvas from person-000001.",
+  "crashed": false,
+  "turns": 2,
+  "calls": 1,
+  "discovery": 0,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 11,
+  "agent_wall": 4,
+  "failures": [
+   {
+    "n": 1,
+    "code": "declined",
+    "msg": "No graph in your list has the key server:http://127.0.0.1:8791/schemaonly.",
+    "next": "(final answer)",
+    "cmd": "omnigraph-studio do studio::ShowListedGraph key='server:http://127.0.0.1:8791/schemaonly' --json"
+   }
+  ],
+  "revisions": null,
+  "commands": [
+   [
+    "task",
+    "omnigraph-studio do studio::ShowListedGraph key='server:http://127.0.0.1:8791/schemaonly' --json",
+    5.0
+   ]
+  ],
+  "start": 1797521983.008654,
+  "end": 1797521994.2145474
+ },
+ {
+  "run": "s4",
+  "task": "03",
+  "kind": "cli",
+  "text": "I switched the window to the schemaonly graph. Open its Person type as cards filtered to the title Engineer, then open a canvas from person-000001, then tell me what I'm looking at.",
+  "crashed": false,
+  "turns": 3,
+  "calls": 2,
+  "discovery": 1,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 13,
+  "agent_wall": 6,
+  "failures": [],
+  "revisions": [
+   1,
+   6
+  ],
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio view; omnigraph-studio describe studio_graph::OpenView",
+    4.7
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenView view='{\"type\":\"Person\",\"shape\":\"cards\",\"filters\":[{\"property\":\"title\",\"op\":\"eq\",\"value\":\"Engineer\"}]}' --json; omnigraph-studio do studio_graph::ShowNodeOnCanvas type_name=Person id=person-000001 --json; omnigraph-studio view",
+    6.5
+   ]
+  ],
+  "start": 1797522005.2740898,
+  "end": 1797522018.142603
+ },
+ {
+  "run": "s5",
+  "task": "01",
+  "kind": "cli",
+  "text": "Use the omnigraph-studio command. Open the Project table filtered to active projects, and tell me which window you used.",
+  "crashed": false,
+  "turns": 8,
+  "calls": 7,
+  "discovery": 5,
+  "task_calls": 1,
+  "other": 1,
+  "cards": 0,
+  "questions": 0,
+  "wall": 20,
+  "agent_wall": 16,
+  "failures": [],
+  "revisions": [
+   1,
+   2
+  ],
+  "commands": [
+   [
+    "discovery",
+    "which omnigraph-studio; omnigraph-studio --help 2>&1 | head -40",
+    2.5
+   ],
+   [
+    "discovery",
+    "omnigraph-studio skill show; echo ---; omnigraph-studio actions; echo ---; omnigraph-studio view; echo \"WIN=$OMNIGRAPH_STUDIO_WINDOW\"",
+    3.9
+   ],
+   [
+    "discovery",
+    "omnigraph-studio view; echo \"WIN=$OMNIGRAPH_STUDIO_WINDOW\"; omnigraph-studio actions | grep -i -E 'table|filter'",
+    5.1
+   ],
+   [
+    "discovery",
+    "omnigraph-studio describe studio_graph::OpenType; grep -n -i -E 'filter|status|active' /persist/stress2/runs/s5/cliclaude/projects/-persist-stress2-runs-s5-cliwork/10e55b02-8e70-40cd-a9e5-5575fe57b4dc/tool-results/b5bd3ggy1.txt | head -60",
+    7.2
+   ],
+   [
+    "other",
+    "Read {\"file_path\": \"/persist/stress2/runs/s5/cliclaude/projects/-persist-stress2-runs-s5-cliwork/10e55b02-8e70-40cd-a9e5-5575fe57b4dc/tool-results/b5bd3ggy1.txt\", \"offset\": 40, \"limit\": 110}",
+    9.6
+   ],
+   [
+    "discovery",
+    "omnigraph --help 2>&1 | head -30; omnigraph schema show --target studio-dev --graph knowledge 2>&1 | grep -n -i -A15 'Project' | head -40",
+    11.7
+   ],
+   [
+    "task",
+    "omnigraph-studio describe studio_graph::OpenView | sed -n 1,12p; omnigraph-studio do studio_graph::OpenView --window window:4294967297 --args '{\"view\":{\"type\":\"Project\",\"filters\":[{\"property\":\"status\",\"op\":\"eq\",\"value\":\"active\"}]}}' --json",
+    14.8
+   ]
+  ],
+  "start": 1797522921.161551,
+  "end": 1797522941.3145497
+ },
+ {
+  "run": "s5",
+  "task": "02",
+  "kind": "cli",
+  "text": "Now: bring the other knowledge graph (the one at port 8787, behind it) to the front in that window and open its Company table. Then in the notes window, open the Topic type as cards. Finally, show the cleanup branch's review in the window for the 8793 knowledge graph.",
+  "crashed": false,
+  "turns": 4,
+  "calls": 4,
+  "discovery": 1,
+  "task_calls": 3,
+  "other": 0,
+  "cards": 0,
+  "questions": 0,
+  "wall": 15,
+  "agent_wall": 12,
+  "failures": [
+   {
+    "n": 2,
+    "code": "declined",
+    "msg": "No graph in your list has the key server:http://127.0.0.1:8787/knowledge.",
+    "next": "omnigraph-studio do studio_graph::OpenView --window window:4294967298 --args '{\"view\":{\"type\":\"Topic\",\"shape\":\"cards\",\"filters\":[]}}' --json",
+    "cmd": "W=window:4294967297\nomnigraph-studio do studio::ShowListedGraph key='server:http://127.0.0.1:8787/knowledge' --window $W --json\nomnigraph-studio do studio_graph::OpenType type_name=Company --window $W"
+   }
+  ],
+  "revisions": [
+   3,
+   6
+  ],
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio actions | grep -i -E 'branch|review|ShowListedGraph|behind|graph::|studio::Show|Switch'; omnigraph-studio describe studio::ShowListedGraph",
+    2.0
+   ],
+   [
+    "task",
+    "W=window:4294967297\nomnigraph-studio do studio::ShowListedGraph key='server:http://127.0.0.1:8787/knowledge' --window $W --json\nomnigraph-studio do studio_graph::OpenType type_name=Company --window $W --json\nomnigraph-studio view --window $W",
+    4.9
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenView --window window:4294967298 --args '{\"view\":{\"type\":\"Topic\",\"shape\":\"cards\",\"filters\":[]}}' --json",
+    5.4
+   ],
+   [
+    "task",
+    "W=window:4294967297\nomnigraph-studio do studio::CloseTab tab=tab:4294967581 --window $W --json\nomnigraph-studio do studio_graph::OpenBranch branch=cleanup --window $W --json",
+    8.2
+   ]
+  ],
+  "start": 1797522944.3492112,
+  "end": 1797522959.708399
+ },
+ {
+  "run": "s5",
+  "task": "03",
+  "kind": "panel",
+  "text": "Open the Topic type as cards for me.",
+  "crashed": false,
+  "turns": 4,
+  "calls": 3,
+  "discovery": 2,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 3,
+  "questions": 0,
+  "wall": 35,
+  "agent_wall": 24,
+  "failures": [
+   {
+    "n": 2,
+    "code": "declined",
+    "msg": "Exit code 1\nThe schema has no node type Topic. (declined)",
+    "next": "omnigraph --target studio-dev --graph knowledge schema show 2>&1 | head -50",
+    "cmd": "omnigraph-studio do studio_graph::OpenView --args '{\"view\":{\"name\":\"\",\"type\":\"Topic\",\"shape\":\"cards\"}}'"
+   }
+  ],
+  "revisions": null,
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio --help; omnigraph-studio skill show",
+    9.1
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio_graph::OpenView --args '{\"view\":{\"name\":\"\",\"type\":\"Topic\",\"shape\":\"cards\"}}'",
+    16.5
+   ],
+   [
+    "discovery",
+    "omnigraph --target studio-dev --graph knowledge schema show 2>&1 | head -50",
+    24.2
+   ]
+  ],
+  "start": 1797522962.7380743,
+  "end": 1797522997.7727294
+ },
+ {
+  "run": "s6",
+  "task": "01",
+  "kind": "panel",
+  "text": "What am I looking at? Then open the Company table for me.",
+  "crashed": false,
+  "turns": 2,
+  "calls": 1,
+  "discovery": 1,
+  "task_calls": 0,
+  "other": 0,
+  "cards": 1,
+  "questions": 0,
+  "wall": 23,
+  "agent_wall": 12,
+  "failures": [],
+  "revisions": null,
+  "commands": [
+   [
+    "discovery",
+    "omnigraph target list 2>&1 | head -30",
+    10.6
+   ]
+  ],
+  "start": 1797521962.6625082,
+  "end": 1797521985.67836
+ },
+ {
+  "run": "s6",
+  "task": "02",
+  "kind": "panel",
+  "text": "I turned control back on. Now open the Company table please.",
+  "crashed": false,
+  "turns": 4,
+  "calls": 3,
+  "discovery": 2,
+  "task_calls": 1,
+  "other": 0,
+  "cards": 3,
+  "questions": 0,
+  "wall": 33,
+  "agent_wall": 25,
+  "failures": [],
+  "revisions": [
+   1,
+   2
+  ],
+  "commands": [
+   [
+    "discovery",
+    "omnigraph-studio --help 2>&1 | head -40",
+    5.9
+   ],
+   [
+    "discovery",
+    "omnigraph-studio actions 2>&1 | head -40",
+    13.5
+   ],
+   [
+    "task",
+    "omnigraph-studio do studio::ShowLink 'url=omnigraph-studio://type?server=http%3A%2F%2F127.0.0.1%3A8787&graph=knowledge&type=Company&view=table&shows=%7B%22name%22%3A%22%22%2C%22type%22%3A%22Company%22%7D&branch=main' 2>&1",
+    21.1
+   ]
+  ],
+  "start": 1797521991.7391958,
+  "end": 1797522024.7789855
+ }
+]

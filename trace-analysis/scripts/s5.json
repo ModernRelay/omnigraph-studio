@@ -1,0 +1,53 @@
+{
+ "kind": "cli",
+ "server": "http://127.0.0.1:8787",
+ "graph": "knowledge",
+ "data_files": {
+  "graphs.json": {
+   "version": 1,
+   "graphs": [
+    {
+     "address": {
+      "server": "http://127.0.0.1:8793",
+      "graph": "knowledge"
+     },
+     "origin": {
+      "source": "config",
+      "key": "studio-dev",
+      "file": "/root/.omnigraph/config.yaml"
+     }
+    },
+    {
+     "address": {
+      "server": "http://127.0.0.1:8793",
+      "graph": "notes"
+     },
+     "origin": {
+      "source": "config",
+      "key": "studio-notes",
+      "file": "/root/.omnigraph/config.yaml"
+     }
+    }
+   ]
+  }
+ },
+ "init_steps": [
+  "studio_graph::OpenType={\"type_name\":\"Company\"}",
+  "studio::ShowListedGraph={\"key\":\"server:http://127.0.0.1:8793/knowledge\"}",
+  "studio_graph::OpenType={\"type_name\":\"Project\"}",
+  "studio::OpenListedGraph={\"key\":\"server:http://127.0.0.1:8793/notes\",\"new_window\":true}"
+ ],
+ "tasks": [
+  {
+   "text": "Use the omnigraph-studio command. Open the Project table filtered to active projects, and tell me which window you used."
+  },
+  {
+   "text": "Now: bring the other knowledge graph (the one at port 8787, behind it) to the front in that window and open its Company table. Then in the notes window, open the Topic type as cards. Finally, show the cleanup branch's review in the window for the 8793 knowledge graph."
+  },
+  {
+   "kind": "panel",
+   "text": "Open the Topic type as cards for me."
+  }
+ ],
+ "name": "s5"
+}

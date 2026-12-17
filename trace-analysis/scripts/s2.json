@@ -1,0 +1,36 @@
+{
+ "kind": "panel",
+ "data_files": {
+  "graphs.json": {
+   "version": 1,
+   "graphs": [
+    {
+     "address": {
+      "server": "http://127.0.0.1:8793",
+      "graph": "knowledge"
+     },
+     "origin": {
+      "source": "config",
+      "key": "studio-dev",
+      "file": "/root/.omnigraph/config.yaml"
+     }
+    }
+   ]
+  }
+ },
+ "init_steps": [
+  "studio::ShowListedGraph={\"key\":\"server:http://127.0.0.1:8793/knowledge\"}"
+ ],
+ "tasks": [
+  {
+   "text": "Which London companies own the most projects? Show me those companies as a table, and tell me the top three."
+  },
+  {
+   "text": "Put Liskov Works on a canvas with the people who work there, select whoever has contributed to the most projects, and zoom in on them."
+  },
+  {
+   "text": "Make a branch called cleanup, rename Liskov Works to Liskov Works Ltd on it, and show me the branch's review in Studio."
+  }
+ ],
+ "name": "s2"
+}

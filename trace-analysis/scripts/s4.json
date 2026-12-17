@@ -1,0 +1,18 @@
+{
+ "kind": "cli",
+ "server": "http://127.0.0.1:8791",
+ "graph": "blank",
+ "tasks": [
+  {
+   "text": "Use the omnigraph-studio command. What am I looking at? Then open the table of whatever type has the most rows."
+  },
+  {
+   "text": "There's another graph on the same server called schemaonly. Switch the window to it, open its Person type as cards, and also open a canvas from person-000001."
+  },
+  {
+   "relaunch_graph": "schemaonly",
+   "text": "I switched the window to the schemaonly graph. Open its Person type as cards filtered to the title Engineer, then open a canvas from person-000001, then tell me what I'm looking at."
+  }
+ ],
+ "name": "s4"
+}

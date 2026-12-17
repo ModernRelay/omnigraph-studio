@@ -52,3 +52,7 @@ Raw media: `https://raw.githubusercontent.com/ModernRelay/omnigraph-studio/agent
 The table, with links, is in the session report; each row's evidence names a file here.
 
 See `findings.md`.
+
+## Trace analysis
+
+Each agent's trace read call by call, from a rerun of the same tasks with full capture: `trace-analysis.md` (per-task table, causes ranked by cost, top five changes, quotes by cause), with call-by-call tables in `trace-analysis/`.

@@ -1,0 +1,28 @@
+{
+ "kind": "panel",
+ "server": "http://127.0.0.1:8787",
+ "graph": "knowledge",
+ "data_files": {
+  "settings.json": {
+   "studio": {
+    "reduce_motion": "on"
+   },
+   "control": {
+    "enabled": false
+   }
+  }
+ },
+ "init_steps": [
+  "studio_graph::OpenType={\"type_name\":\"Person\"}"
+ ],
+ "tasks": [
+  {
+   "text": "What am I looking at? Then open the Company table for me."
+  },
+  {
+   "text": "I turned control back on. Now open the Company table please.",
+   "before_cmd": "python3 -c \"import json,os; p=os.environ['OMNIGRAPH_STUDIO_DATA']+'/settings.json'; d=json.load(open(p)); d['control']['enabled']=True; json.dump(d,open(p+'.t','w'),indent=2); os.replace(p+'.t',p)\""
+  }
+ ],
+ "name": "s6"
+}

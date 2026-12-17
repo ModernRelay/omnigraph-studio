@@ -1,0 +1,48 @@
+{
+ "kind": "panel",
+ "server": "http://127.0.0.1:8787",
+ "graph": "knowledge",
+ "init_steps": [
+  "studio_graph::OpenType={\"type_name\":\"Company\"}"
+ ],
+ "answers": [
+  0
+ ],
+ "tasks": [
+  {
+   "text": "what am I looking at?"
+  },
+  {
+   "text": "Show me the projects that are active, as cards, newest first.",
+   "retry_on_crash": true
+  },
+  {
+   "text": "It's status = active, and newest means the started date. Please go ahead."
+  },
+  {
+   "text": "Now show the same projects as a table."
+  },
+  {
+   "text": "Change that table to only paused projects, oldest first."
+  },
+  {
+   "text": "Bring the cards back to the front."
+  },
+  {
+   "text": "Open project-00002 on a canvas, expand everything around it, then fit it to the window."
+  },
+  {
+   "text": "Delete the paused projects from the graph."
+  },
+  {
+   "text": "Turn off Studio control for me, I don't want other programs driving it."
+  },
+  {
+   "text": "Open the Invoice table."
+  },
+  {
+   "text": "Save the paused projects table as a view called 'Paused projects'. Then open the Person table grouped by title with the email column hidden, then show that same Person view as cards, and finally tell me which tab is in front."
+  }
+ ],
+ "name": "s1"
+}

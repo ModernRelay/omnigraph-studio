@@ -1,0 +1,13 @@
+{
+ "kind": "panel",
+ "server": "http://127.0.0.1:8788",
+ "graph": "dense",
+ "tasks": [
+  {
+   "text": "What am I looking at?",
+   "before_wait": 20,
+   "before_cmd": "S=/src/omnigraph-studio/target/debug/omnigraph-studio; T=$($S do studio_graph::ShowNodeOnCanvas type_name=Topic id=topic-01084 --json | python3 -c 'import json,sys;print(json.load(sys.stdin)[\"changed\"][\"tabs_opened\"][0])'); sleep 3; $S do studio_canvas::ExpandNeighbourhood --tab $T --args '{\"nodes\":[{\"type_name\":\"Topic\",\"id\":\"topic-01084\"}],\"depth\":2,\"confirm\":true}' --json"
+  }
+ ],
+ "name": "s3p"
+}
