@@ -21,6 +21,8 @@ use studio_actions::views::ViewShape;
 use studio_actions::{Link, Thing, ViewKind};
 use studio_settings::StudioSettings;
 
+use graph_store::ConnectionRegistry;
+
 use crate::link::{Target, link_to};
 use crate::{ItemHandle, Workspace, workspaces};
 
@@ -54,12 +56,24 @@ pub struct WindowSnapshot {
     /// branch; none in a window that shows no graph.
     pub graph: Option<String>,
     pub branch: Option<String>,
+    /// How the `omnigraph` CLI reaches the shown graph: the operator file's target it came from,
+    /// and the graph's name; `null` when no target names it (an address typed in, the
+    /// environment's server) or the window shows no graph.
+    pub cli: Option<CliTarget>,
     /// The other graphs open in the window, in the switcher's order.
     pub behind: Vec<GraphSnapshot>,
     /// The pane with the keyboard, by its place in `panes`.
     pub active_pane: usize,
     /// The shown graph's panes, top-left first.
     pub panes: Vec<PaneSnapshot>,
+}
+
+/// What to pass the `omnigraph` CLI for a graph: `omnigraph --target <target> --graph <graph>`.
+/// Derived from the graph list's entry and the operator file each time, never kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CliTarget {
+    pub target: String,
+    pub graph: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -150,12 +164,17 @@ impl SnapshotRevision {
             this.update(cx, |this, cx| this.owe(cx)).ok();
         });
         let settings = cx.observe_global::<StudioSettings>(|this, cx| this.owe(cx));
+        let mut subscriptions = vec![new_workspace, window_closed, settings];
+        // The graph list and the operator file name each graph's CLI target.
+        if let Some(registry) = ConnectionRegistry::try_global(cx) {
+            subscriptions.push(cx.observe(&registry, |this, _, cx| this.owe(cx)));
+        }
         Self {
             revision: 0,
             last: None,
             owed: false,
             watched: HashMap::new(),
-            _subscriptions: vec![new_workspace, window_closed, settings],
+            _subscriptions: subscriptions,
         }
     }
 
@@ -227,6 +246,21 @@ impl SnapshotRevision {
         }
         self.watched.retain(|id, _| seen.contains(id));
     }
+}
+
+/// The CLI target of the graph filed under `key`: its graph list entry's, while the operator file
+/// it came from still has that target there ([`graph_store::operator_file::OperatorFile::target_of`]).
+fn cli_target(key: &str, cx: &App) -> Option<CliTarget> {
+    let registry = ConnectionRegistry::try_global(cx)?;
+    let registry = registry.read(cx);
+    let entry = registry
+        .entries()
+        .iter()
+        .find(|entry| entry.address.key() == key)?;
+    Some(CliTarget {
+        target: registry.operator().target_of(entry)?.to_owned(),
+        graph: entry.address.graph.clone(),
+    })
 }
 
 /// Studio's windows and saved views as they are now, within the caps, with revision 0.
@@ -397,6 +431,7 @@ impl Workspace {
             focused,
             graph: shown.map(|session| session.overrides_key()),
             branch: shown.map(|session| session.branch.clone()),
+            cli: shown.and_then(|session| cli_target(&session.overrides_key(), cx)),
             behind: self
                 .open_graphs()
                 .into_iter()
@@ -581,6 +616,94 @@ mod tests {
     fn save_view(graph: &str, view: SavedView, cx: &mut VisualTestContext) {
         let graph = graph.to_owned();
         cx.update(|_, cx| studio_settings::update(cx, |settings| settings.save_view(&graph, view)));
+    }
+
+    /// The shown graph's CLI target is named while its graph list entry came from the operator
+    /// file and the file still has that target there, with the graph's name: what an agent passes
+    /// `omnigraph --target <target> --graph <graph>`. An entry added by its address names none,
+    /// and says so (`"cli": null`). It follows the file: a target that goes is no longer named.
+    #[gpui::test]
+    fn the_shown_graph_names_its_cli_target_when_the_operator_file_gave_it(
+        cx: &mut TestAppContext,
+    ) {
+        use graph_store::graph_list::{Address, Entry, GraphList, Origin};
+        use graph_store::operator_file::OperatorFile;
+
+        let file = std::path::PathBuf::from("/home/ada/.omnigraph/config.yaml");
+        let text = "version: 1\ntargets:\n  local-dev:\n    kind: server\n    endpoint: \
+                    http://127.0.0.1:8787/\n    auth: {provider: anonymous}\n";
+        let address = Address::server("http://127.0.0.1:8787", "dev").unwrap();
+        let registry = |origin: Origin, cx: &mut TestAppContext| {
+            let mut list = GraphList::new();
+            list.add(Entry::new(address.clone(), origin));
+            let operator = OperatorFile::parse(file.clone(), text);
+            cx.update(|cx| {
+                graph_store::ConnectionRegistry::init_with_for_tests(
+                    http_client::FakeHttpClient::with_404_response(),
+                    std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                    list,
+                    operator,
+                    cx,
+                )
+            })
+        };
+        let from_file = Origin::Config {
+            key: "local-dev".into(),
+            file: file.clone(),
+        };
+        let registry = registry(from_file, cx);
+        let (_, _, cx) = window_with_graph(cx);
+        let window = snapshot(cx).windows.remove(0);
+        assert_eq!(
+            window.cli,
+            Some(CliTarget {
+                target: "local-dev".into(),
+                graph: "dev".into(),
+            })
+        );
+        let before = revision(cx);
+        registry.update(cx, |registry, cx| {
+            registry.set_operator_for_tests(
+                OperatorFile::parse(file.clone(), &text.replace("local-dev:", "elsewhere:")),
+                cx,
+            )
+        });
+        assert!(
+            revision(cx) > before,
+            "the file's change is a change of the snapshot"
+        );
+        assert_eq!(snapshot(cx).windows[0].cli, None, "the target is gone");
+    }
+
+    /// A graph added by its address (here the server Studio was started with) has no CLI target,
+    /// and the snapshot says so rather than leaving it out.
+    #[gpui::test]
+    fn a_graph_added_by_its_address_names_no_cli_target(cx: &mut TestAppContext) {
+        use graph_store::graph_list::{Address, Entry, GraphList, Origin};
+
+        let mut list = GraphList::new();
+        list.add(Entry::new(
+            Address::server("http://127.0.0.1:8787", "dev").unwrap(),
+            Origin::Manual,
+        ));
+        cx.update(|cx| {
+            graph_store::ConnectionRegistry::init_with_for_tests(
+                http_client::FakeHttpClient::with_404_response(),
+                std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                list,
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            )
+        });
+        let (_, _, cx) = window_with_graph(cx);
+        let snapshot = snapshot(cx);
+        assert_eq!(snapshot.windows[0].cli, None);
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["windows"][0]["cli"], serde_json::Value::Null);
+        assert!(
+            json["windows"][0].as_object().unwrap().contains_key("cli"),
+            "it says there is none"
+        );
     }
 
     /// The snapshot names the window's graph and branch, its panes and tabs by what they show
@@ -771,6 +894,7 @@ mod tests {
             focused,
             graph: Some("server:http://127.0.0.1:8787/dev".into()),
             branch: Some("main".into()),
+            cli: None,
             behind: Vec::new(),
             active_pane: 0,
             panes: vec![PaneSnapshot {

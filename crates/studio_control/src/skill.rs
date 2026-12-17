@@ -53,13 +53,16 @@ running, or its control socket cannot be reached.
 ## What `view` says
 
 Each window: its `id` (`window:3`), whether it is `focused`, the `graph` it shows by its key
-(`server:<url>/<graph>`, or a cluster's) and `branch`, the graphs open `behind` it, and its
+(`server:<url>/<graph>`, or a cluster's) and `branch`, its `cli` (the `--target` and `--graph`
+to pass the `omnigraph` CLI for it, or null when no CLI target names it: ask the person before
+`omnigraph target add`), the graphs open `behind` it, and its
 `panes`, each with its `tabs`. A tab has an `id` (`tab:12`), the `thing` it shows (`"schema"`,
 `{"type": …}`, `{"node": {"type": …, "id": …}}`, `{"branch": …}`, `{"commit": …}`, or null), the
 `view` it shows it as (`table`, `cards`, `page`, `tree`, `canvas`, …), a `link` that opens it
 again, the commit it is held `at_commit`, and whether it holds `unsaved` work. `views` lists
 each graph's saved views. `revision` rises by one at every change to any of it. It holds no
-row values and no text: read those with the `omnigraph` CLI.
+row values and no text: read those with the `omnigraph` CLI, never from a graph's storage
+folder.
 
 `do` answers with the `window` it acted in, the new `revision`, and what `changed`: tabs opened
 and closed, the tab in front, views created and changed. An action acts only in that window.

@@ -98,6 +98,7 @@ mod tests {
                 focused: true,
                 graph: Some("server:http://127.0.0.1:8787/people".into()),
                 branch: Some("main".into()),
+                cli: None,
                 behind: Vec::new(),
                 active_pane: 0,
                 panes: vec![PaneSnapshot { active, tabs }],
