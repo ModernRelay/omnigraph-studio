@@ -40,6 +40,11 @@ pub const EXIT_UNREACHABLE: i32 = 4;
 /// `window_not_found`, never the window in front.
 pub const WINDOW_VAR: &str = "OMNIGRAPH_STUDIO_WINDOW";
 
+/// The variable that says who is calling, so Studio can name who acted: Studio sets it for the
+/// agent its agent panel runs ("Agent panel"; spec 056). Named here, beside the command's other
+/// variable; the client that reads it is PR #239's (`caller::ENV`, which takes this name).
+pub const CALLER_VAR: &str = "OMNIGRAPH_STUDIO_CALLER";
+
 const SUBCOMMANDS: [&str; 8] = [
     "actions", "describe", "view", "do", "events", "skill", "help", "--help",
 ];

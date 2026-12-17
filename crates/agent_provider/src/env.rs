@@ -89,10 +89,17 @@ pub(crate) const BASE: &[&str] = &[
     "OS",
 ];
 
+/// Who the agent the panel runs is, by the name Studio gives whoever acted through its control
+/// socket (`OMNIGRAPH_STUDIO_CALLER`). Not a secret, and not proof: any program of the person's
+/// can say it, so it names, and authorizes nothing.
+pub(crate) const PANEL_CALLER: &str = "Agent panel";
+
 /// The variables Studio itself gives an agent that may control it, and what each is
 /// ([`crate::PromptContext::given`]): its value is Studio's, set for the agent, and never read
 /// from Studio's own environment, which passes no `OMNIGRAPH` variable. None names a secret (a
-/// test checks): the window the agent's command acts in, and where Studio's control socket is.
+/// test checks): the window the agent's command acts in, where Studio's control socket is, and
+/// who the caller is, so Studio can say who acted (the command's caller variable, which PR #239's
+/// `caller::ENV` reads).
 #[allow(clippy::type_complexity)]
 pub(crate) const GIVEN: &[(&str, fn(&crate::StudioControl) -> Option<OsString>)] = &[
     ("OMNIGRAPH_STUDIO_WINDOW", |control| {
@@ -100,6 +107,9 @@ pub(crate) const GIVEN: &[(&str, fn(&crate::StudioControl) -> Option<OsString>)]
     }),
     ("OMNIGRAPH_STUDIO_DATA", |control| {
         Some(control.data_dir.clone().into_os_string())
+    }),
+    ("OMNIGRAPH_STUDIO_CALLER", |_| {
+        Some(OsString::from(PANEL_CALLER))
     }),
 ];
 
@@ -296,6 +306,7 @@ mod tests {
             ("OMNIGRAPH_STUDIO_TOKEN", "sentinel-studio"),
             ("OMNIGRAPH_STUDIO_WINDOW", "window:inherited"),
             ("OMNIGRAPH_STUDIO_DATA", "/inherited"),
+            ("OMNIGRAPH_STUDIO_CALLER", "inherited"),
         ]);
         let claude = crate::ProviderId::ClaudeCode.info().env;
         fn given<'a>(pairs: &[(&'a str, &str)]) -> Vec<(&'a str, OsString)> {
@@ -310,6 +321,7 @@ mod tests {
             &given(&[
                 ("OMNIGRAPH_STUDIO_WINDOW", "window:3"),
                 ("OMNIGRAPH_STUDIO_DATA", "/data"),
+                ("OMNIGRAPH_STUDIO_CALLER", PANEL_CALLER),
                 ("OMNIGRAPH_STUDIO_TOKEN", "sentinel-given"),
                 ("OMNIGRAPH_STUDIO_OTHER", "x"),
             ]),
@@ -322,6 +334,7 @@ mod tests {
             pairs,
             [
                 ("HOME", "/home/a"),
+                ("OMNIGRAPH_STUDIO_CALLER", "Agent panel"),
                 ("OMNIGRAPH_STUDIO_DATA", "/data"),
                 ("OMNIGRAPH_STUDIO_WINDOW", "window:3"),
             ]

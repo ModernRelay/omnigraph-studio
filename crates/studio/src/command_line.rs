@@ -440,14 +440,15 @@ mod tests {
     use super::*;
 
     /// The variables the agent panel gives its agent (spec 056) are the ones the command reads:
-    /// the window it acts in, and the data directory whose control socket it calls.
+    /// the window it acts in, the data directory whose control socket it calls, and who calls.
     #[test]
     fn the_agent_is_given_the_variables_the_command_reads() {
         assert_eq!(
             agent_provider::given_names().collect::<Vec<_>>(),
             [
                 studio_control::client::WINDOW_VAR,
-                studio_settings::DATA_VAR
+                studio_settings::DATA_VAR,
+                studio_control::client::CALLER_VAR,
             ]
         );
     }

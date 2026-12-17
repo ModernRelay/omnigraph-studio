@@ -880,8 +880,8 @@ tested and failed at their edges. Each change below closes the class it names:
     read-only); Full access does not ask.
   - **The same gate tells the agent where it is (2026-12-16, extended).** `control.enabled` also
     decides everything "The agent knows it's in Studio" gives: on, the folder of Studio's
-    command first on the agent's PATH, `OMNIGRAPH_STUDIO_WINDOW` and `OMNIGRAPH_STUDIO_DATA`
-    in its environment, instructions saying it may show the person things with
+    command first on the agent's PATH, `OMNIGRAPH_STUDIO_WINDOW`, `OMNIGRAPH_STUDIO_DATA` and
+    `OMNIGRAPH_STUDIO_CALLER` in its environment, instructions saying it may show the person things with
     `omnigraph-studio`, and what the person is looking at with each message whose window
     changed, with its chip; off, none of it, and instructions saying Studio control is off, so
     the agent does not try. No second opt-in. A change of `control.enabled` is a change of a
@@ -942,8 +942,14 @@ matches the binary; nothing is exported or copied into a prompt.
     from; Studio's environment still passes no `OMNIGRAPH` name, and a given name that is not
     on the list or reads as a secret is dropped, so `OMNIGRAPH_STUDIO_TOKEN` never passes. The
     table test checks the list; `studio`'s test holds its names to the ones the command reads
-    (`studio_control::client::WINDOW_VAR`, `studio_settings::DATA_VAR`). The client takes
-    `OMNIGRAPH_STUDIO_WINDOW` as `--window`'s default (spec 055, The client).
+    (`studio_control::client::WINDOW_VAR`, `studio_settings::DATA_VAR`,
+    `studio_control::client::CALLER_VAR`). The client takes `OMNIGRAPH_STUDIO_WINDOW` as
+    `--window`'s default (spec 055, The client).
+  - **Who acted (2026-12-17).** `OMNIGRAPH_STUDIO_CALLER` is `Agent panel` (`env::PANEL_CALLER`),
+    given on the same list, only while control is on, so Studio can name who acted through its
+    control socket. The name is `studio_control::client::CALLER_VAR`; the client that reads it is
+    PR #239's (`caller::ENV`), not in this change. It is not a secret and proves nothing: any
+    program of the person's can set it, so it names and authorizes nothing.
   - **The window is the generation's.** A session can be shown in several windows (the dock,
     a tab elsewhere). The window is the one the message that starts a generation came from,
     fixed for that generation; the next generation takes the window of the message that starts
@@ -1702,6 +1708,12 @@ blocking that is now shipped as a known gap, each still open:
   actions are still not copied (`!on.contains("studio::")`). Test:
   `the_agent_is_told_where_it_runs_and_what_it_may_do_there`, which fails with the earlier
   words.
+- 2026-12-17: who acted. `OMNIGRAPH_STUDIO_CALLER=Agent panel` on `env::GIVEN`. Tests:
+  `process.rs` `an_agent_that_may_control_studio_is_given_its_command_and_window` (given with
+  Studio's value, not an inherited one; none with control off), `env.rs`
+  `studio_gives_only_what_it_lists_and_never_its_token` (`OMNIGRAPH_STUDIO_TOKEN` still never
+  passes), `studio` `the_agent_is_given_the_variables_the_command_reads`
+  (`studio_control::client::CALLER_VAR`). The first fails without the row.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and

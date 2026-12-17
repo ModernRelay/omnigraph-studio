@@ -889,6 +889,7 @@ pub(crate) mod tests {
             ("HOME", "/home/a"),
             ("OMNIGRAPH_STUDIO_TOKEN", "sentinel-studio"),
             ("OMNIGRAPH_STUDIO_WINDOW", "sentinel-window"),
+            ("OMNIGRAPH_STUDIO_CALLER", "sentinel-caller"),
         ]
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
         let claude = crate::ProviderId::ClaudeCode.info();
@@ -939,6 +940,12 @@ pub(crate) mod tests {
         assert!(
             said.lines()
                 .any(|line| line == "OMNIGRAPH_STUDIO_DATA=/data/studio"),
+            "{said}"
+        );
+        // Who acted, as Studio names the panel's agent (PR #239 reads it).
+        assert!(
+            said.lines()
+                .any(|line| line == "OMNIGRAPH_STUDIO_CALLER=Agent panel"),
             "{said}"
         );
         assert!(!said.contains("sentinel"), "{said}");
