@@ -4757,7 +4757,10 @@ fn the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token(cx: &mut Tes
     live_agents(folder.path(), cx);
     let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let kept = started.clone();
-    let file = std::path::PathBuf::from("/home/ada/.omnigraph/config.yaml");
+    // Absolute on every platform: the file is read relative to its folder.
+    let file = std::env::temp_dir()
+        .join("omnigraph-home")
+        .join("config.yaml");
     let mut list = GraphList::new();
     list.add(Entry::new(
         Address::server("https://studio.test", "notes").unwrap(),

@@ -629,7 +629,10 @@ mod tests {
         use graph_store::graph_list::{Address, Entry, GraphList, Origin};
         use graph_store::operator_file::OperatorFile;
 
-        let file = std::path::PathBuf::from("/home/ada/.omnigraph/config.yaml");
+        // Absolute on every platform: the file is read relative to its folder.
+        let file = std::env::temp_dir()
+            .join("omnigraph-home")
+            .join("config.yaml");
         let text = "version: 1\ntargets:\n  local-dev:\n    kind: server\n    endpoint: \
                     http://127.0.0.1:8787/\n    auth: {provider: anonymous}\n";
         let address = Address::server("http://127.0.0.1:8787", "dev").unwrap();
