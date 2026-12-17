@@ -3098,6 +3098,69 @@ mod tests {
         );
     }
 
+    /// Graphs lists the graphs Studio's environment server serves, which are in no list, and ↵
+    /// opens one without adding it (spec 053, rule 6; agent stress test, 2026-12-17: a server
+    /// started on `blank` offered no way to its `schemaonly`).
+    #[gpui::test]
+    async fn graphs_lists_the_environment_servers_graphs_and_adds_none(cx: &mut TestAppContext) {
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_owned();
+            async move {
+                let (status, body) = if path.ends_with("/healthz") {
+                    let health =
+                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16});
+                    (200, health.to_string())
+                } else if path.ends_with("/graphs") {
+                    let graphs = [graph_info("blank"), graph_info("schemaonly")];
+                    (200, json!({ "graphs": graphs }).to_string())
+                } else {
+                    (404, json!({"error": "not found", "code": "not_found"}).to_string())
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+            registry.update(cx, |registry, cx| {
+                let connection =
+                    registry.add_server_for_tests("environment", "https://env.test", None, cx);
+                connection.update(cx, |c, cx| c.connect(cx));
+            });
+        });
+        cx.run_until_parked();
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let rows = listed(&palette, cx);
+        for graph in ["blank", "schemaonly"] {
+            let key = format!("graph:server:https://env.test/{graph}");
+            assert!(rows.contains(&key), "{key} in {rows:?}");
+        }
+        type_text(&palette, "schemaonly", cx);
+        let served = palette.read_with(cx, |palette, _| {
+            matches!(
+                palette.selected_graph_row(),
+                Some(graphs::GraphRow::Served { address, .. }) if address.graph == "schemaonly"
+            )
+        });
+        assert!(served, "the environment's graph is selected, to open");
+        palette.update_in(cx, |palette, window, cx| {
+            palette.run_selected(false, window, cx)
+        });
+        cx.run_until_parked();
+        let entries = cx.update(|_, cx| ConnectionRegistry::global(cx).read(cx).entries().len());
+        assert_eq!(entries, 0, "nothing is added to the list");
+    }
+
     /// A server that asks for a token before it lists its graphs is a row of Add, under its
     /// source, marked so; its panel holds the token field and Connect, as a listed graph's does.
     #[gpui::test]

@@ -448,6 +448,11 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
 6. **The development server stays.** `OMNIGRAPH_STUDIO_SERVER` and `OMNIGRAPH_STUDIO_TOKEN`,
    which Studio's scripts and snapshots use, open a server that is in no list and adds nothing to
    it. "Never reads a token from a variable" is about the operator file's token sources.
+   Its graphs, those it lists and the one `OMNIGRAPH_STUDIO_GRAPH` names, are rows of the Open
+   dialog's Graphs view ("Not in your graphs"; `ConnectionRegistry::environment_graphs`), and
+   `OpenListedGraph` and the agents' `ShowListedGraph` open them by their keys, adding nothing
+   (since 2026-12-17; before, a Studio started on one of the server's graphs offered no way to
+   its others: agent stress test, findings row 23).
 7. **Add by address without a graph id** tells a server from a control plane by what each says
    of itself: one whose `/healthz` answers with the contract header is a server, whose graphs are
    listed; one whose protected-resource metadata (`/.well-known/oauth-protected-resource`) names

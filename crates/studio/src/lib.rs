@@ -2857,6 +2857,31 @@ mod start_tests {
         assert_eq!(elsewhere.code, studio_control::protocol::Code::Declined);
         assert!(elsewhere.message.contains(&id), "{}", elsewhere.message);
         assert_eq!(shown(&windows, cx), ["notes", "extra"]);
+
+        // A graph the environment's server serves that no window has open, and no list holds
+        // (the one OMNIGRAPH_STUDIO_GRAPH names, say), is shown by its key too, and stays out of
+        // the list, as the Open dialog opens it (spec 053, rule 6).
+        let server = registry.read_with(cx, |registry, cx| {
+            registry
+                .connections
+                .iter()
+                .find(|connection| people.key().contains(&connection.read(cx).server.url))
+                .cloned()
+                .expect("the environment's server")
+        });
+        server.update(cx, |server, _| server.server.known_graphs.push("served".into()));
+        let served = people.key().replace("/people", "/served");
+        let before = registry.read_with(cx, |registry, _| registry.entries().len());
+        socket_do(
+            "studio::ShowListedGraph",
+            serde_json::json!({"key": served}),
+            &id,
+            cx,
+        )
+        .expect("the environment's graph is shown");
+        assert_eq!(shown(&windows, cx), ["notes", "served"]);
+        let after = registry.read_with(cx, |registry, _| registry.entries().len());
+        assert_eq!(after, before, "nothing is added to the list");
     }
 
     /// A tab the person opened, for the tests of what an agent's call opened.
