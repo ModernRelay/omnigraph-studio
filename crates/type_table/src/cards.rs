@@ -2774,16 +2774,18 @@ impl TypeCards {
             .gap(px(space::CONTROLS))
             .items_center()
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
-            .child(studio_ui::kind_swatch(
-                &self.type_name,
-                false,
-                self.session.read(cx).type_tints(),
-                cx,
-            ))
             .child(
-                studio_ui::ds::toolbar_title("cards-title", self.type_name.clone(), cx)
-                    .debug_selector(|| "cards-title".into()),
+                div()
+                    .debug_selector(|| "cards-swatch".into())
+                    .flex_none()
+                    .child(studio_ui::kind_swatch(
+                        &self.type_name,
+                        false,
+                        self.session.read(cx).type_tints(),
+                        cx,
+                    )),
             )
+            .child(studio_ui::ds::toolbar_title(self.type_name.clone(), cx))
             .child(
                 div()
                     .debug_selector(|| "cards-count".into())

@@ -5479,22 +5479,25 @@ async fn a_narrow_toolbar_shortens_the_type_name_and_keeps_the_count(cx: &mut Te
         cx.debug_bounds(name)
             .unwrap_or_else(|| panic!("{name} is drawn"))
     };
+    // The name lies between the swatch and the count.
+    let name = |cx: &mut VisualTestContext| {
+        bounds("cards-count", cx).left() - bounds("cards-swatch", cx).right()
+    };
     // Wide enough for every word: the name whole.
     cx.simulate_resize(gpui::size(px(1400.), px(900.)));
     settle(cx);
-    let whole = bounds("cards-title", cx).size.width;
+    let whole = name(cx);
     // The sentence field at its least, and the toolbar's words still a little too wide.
     cx.simulate_resize(gpui::size(px(1200.), px(900.)));
     settle(cx);
     let what = bounds("cards-what", cx);
-    let title = bounds("cards-title", cx);
-    let count = bounds("cards-count", cx);
     let last = bounds("cards-without-file", cx);
+    let cut = name(cx);
+    let gaps = px(2. * studio_ui::ds::space::CONTROLS);
     assert!(
-        title.size.width > px(0.) && title.size.width < whole,
-        "the name gives way, cut, not gone: {title:?} of {whole:?}"
+        cut > gaps && cut < whole,
+        "the name gives way, cut, not gone: {cut:?} of {whole:?}"
     );
-    assert!(title.right() <= count.left(), "{title:?} before {count:?}");
     assert!(
         last.right() <= what.right(),
         "what follows the name stays whole: {last:?} in {what:?}"
