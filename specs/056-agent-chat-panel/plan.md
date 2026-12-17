@@ -1800,6 +1800,25 @@ blocking that is now shipped as a known gap, each still open:
   contexts as given, captured from these tests: `/persist/split/fix236-snapshot/`. No offscreen
   snapshot: the chip's look is unchanged, only its words, and a window past 32 KiB needs #237's
   tab state or a schema of hundreds of types on a live server.
+- 2026-12-17: the stress test's #236 findings, together, live (signed-in Claude Code 2.1.328,
+  Ask first, control on, the dev server's `knowledge` graph as the environment's server, so
+  `cli` is null; a throwaway HOME with an empty CLI configuration). "Show me the projects that
+  are active, as cards, newest first": the agent ran `omnigraph-studio actions`, `describe
+  studio_graph::ShowSetInCards` and `do studio_graph::ShowSetInCards … filters=[status eq active]
+  sort=started descending`: the property names from `schema`, nothing guessed, three calls where
+  the stress test's first run took six and crashed. The `do` still asked: Claude Code 2.1.328
+  asks for any command whose argument looks like a brace expansion (its reason, "Brace
+  expansion"), and a `do` with a JSON filter or sort has `{…,…}` in it even inside single quotes.
+  So a `do` carrying a JSON argument keeps its card under Claude Code until the client takes those
+  arguments in a form without braces; a `do` with plain `key=value` arguments, `view`, `actions`
+  and `describe` do not ask. The person's Allow, pressed as a key after the agent's action had
+  opened the cards tab, answered the card, and the next message, typed then, reached the
+  composer: the keyboard stayed in the panel. "How many active projects are there? Count them in
+  the graph": no command; the agent said `cli` is null, so it cannot read the graph's data from
+  the command line, would not guess, and asked which CLI target to use, saying it cannot change
+  the person's CLI configuration. "Make a file called notes.txt …": Claude Code's Write card; the
+  person's Deny, pressed as a key with the agent's cards tab in front, declined it, and nothing
+  was written. Screenshots in the PR.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
