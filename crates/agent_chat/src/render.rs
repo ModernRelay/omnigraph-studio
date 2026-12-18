@@ -374,35 +374,41 @@ impl AgentChatPanel {
             .size_full()
             .justify_end()
             .child(
-                div().relative().w_full().flex_none().child(content).child(
-                    canvas(
-                        move |bounds, window, _| {
-                            let measured = bounds.size.height;
-                            // What bounds the interactions by the view's height (fourth review
-                            // of #235, finding 5), next frame when it changed: how far under the
-                            // composer's foot the part ends, and how tall it is beside an
-                            // approval's details.
-                            let under_composer = composer_foot
-                                .get()
-                                .map(|foot: Pixels| bounds.bottom() - foot);
-                            let rest = details.get().map(|details: Pixels| measured - details);
-                            for (held, now) in [(&below, under_composer), (&beside, rest)] {
-                                if now.is_some() && held.get() != now {
-                                    held.set(now);
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_none()
+                    .child(content)
+                    .child(self.foot.element())
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let measured = bounds.size.height;
+                                // What bounds the interactions by the view's height (fourth review
+                                // of #235, finding 5), next frame when it changed: how far under the
+                                // composer's foot the part ends, and how tall it is beside an
+                                // approval's details.
+                                let under_composer = composer_foot
+                                    .get()
+                                    .map(|foot: Pixels| bounds.bottom() - foot);
+                                let rest = details.get().map(|details: Pixels| measured - details);
+                                for (held, now) in [(&below, under_composer), (&beside, rest)] {
+                                    if now.is_some() && held.get() != now {
+                                        held.set(now);
+                                        window.request_animation_frame();
+                                    }
+                                }
+                                if height.get() != Some(measured) {
+                                    height.set(Some(measured));
+                                    // The shell lays the part out at its new height next frame.
                                     window.request_animation_frame();
                                 }
-                            }
-                            if height.get() != Some(measured) {
-                                height.set(Some(measured));
-                                // The shell lays the part out at its new height next frame.
-                                window.request_animation_frame();
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                ),
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
             )
             .child(frames)
             .into_any_element()
@@ -994,7 +1000,7 @@ impl AgentChatPanel {
             .child(
                 ds::icon_button("agent-jump", IconName::ArrowDown)
                     .variant(Variant::Outline)
-                    .tip(ds::tooltip("Scroll to the end"))
+                    .tip(ds::tooltip("Scroll to the end").clear_of(&self.foot))
                     .on_click(cx.listener(|this, _, _, cx| this.jump_to_end(cx))),
             )
     }
@@ -1097,14 +1103,14 @@ impl AgentChatPanel {
             .child(
                 ds::button("agent-deny", "Deny")
                     .variant(Variant::Ghost)
-                    .tip(ds::tooltip_for_action("Deny", &Deny))
+                    .tip(ds::tooltip_for_action("Deny", &Deny).clear_of(&self.foot))
                     .on_click(decide(Decision::Deny)),
             )
             .child(
                 div().debug_selector(|| "agent-allow".into()).child(
                     ds::button("agent-allow", "Allow once")
                         .variant(Variant::Primary)
-                        .tip(ds::tooltip_for_action("Allow once", &Allow))
+                        .tip(ds::tooltip_for_action("Allow once", &Allow).clear_of(&self.foot))
                         .on_click(decide(Decision::Allow)),
                 ),
             );
@@ -1177,6 +1183,7 @@ impl AgentChatPanel {
             approval.title.clone(),
         )
         .details_open(details_open, toggle)
+        .tips_clear_of(&self.foot)
         .details_tip(ds::tooltip_for_action(
             if details_open {
                 "Hide details"
@@ -1234,6 +1241,7 @@ impl AgentChatPanel {
         let send = self.render_send(running, has_value, window, cx);
         let measured = self.composer_width.clone();
         ds::floating_card(focused, cx)
+            .debug_selector(|| "agent-composer".into())
             .relative()
             .child(
                 canvas(
@@ -1258,9 +1266,10 @@ impl AgentChatPanel {
                     .px(px(space::SM))
                     .pb(px(space::SM))
                     .child(
-                        ds::icon_button("agent-add", IconName::Plus).tip(ds::tooltip(
-                            "Attach files and context (not in this prototype)",
-                        )),
+                        ds::icon_button("agent-add", IconName::Plus).tip(
+                            ds::tooltip("Attach files and context (not in this prototype)")
+                                .clear_of(&self.foot),
+                        ),
                     )
                     .child(div().flex_1())
                     .child(send),
@@ -1398,11 +1407,14 @@ impl AgentChatPanel {
                     .on_click(press)
             })
             .children(lines)
-            .tip(if busy {
-                ds::tooltip_for_action("Stop", &Stop)
-            } else {
-                ds::tooltip_for_action("Send", &Send)
-            })
+            .tip(
+                if busy {
+                    ds::tooltip_for_action("Stop", &Stop)
+                } else {
+                    ds::tooltip_for_action("Send", &Send)
+                }
+                .clear_of(&self.foot),
+            )
             .into_any_element()
     }
 
@@ -1432,18 +1444,22 @@ impl AgentChatPanel {
             .child(
                 div()
                     .id("agent-demo")
+                    .debug_selector(|| "agent-demo".into())
                     .child(ds::meta(IconName::Folder, "Demo"))
-                    .tip(ds::tooltip(DEMO_NOTE)),
+                    .tip(ds::tooltip(DEMO_NOTE).clear_of(&self.foot)),
             )
             .child(div().flex_1())
             .child(
                 div()
                     .id("agent-context")
                     .child(ds::gauge_ring(ratio.unwrap_or(0.), color.color(cx)))
-                    .tip(ds::tooltip(match detail {
-                        Some(detail) => format!("{headline} · {detail}"),
-                        None => headline,
-                    })),
+                    .tip(
+                        ds::tooltip(match detail {
+                            Some(detail) => format!("{headline} · {detail}"),
+                            None => headline,
+                        })
+                        .clear_of(&self.foot),
+                    ),
             )
     }
 
@@ -1508,7 +1524,10 @@ impl AgentChatPanel {
                         )
                         .child(
                             ds::row_icon_button("agent-question-close", IconName::Close)
-                                .tip(ds::tooltip_for_action("Dismiss", &SkipQuestion))
+                                .tip(
+                                    ds::tooltip_for_action("Dismiss", &SkipQuestion)
+                                        .clear_of(&self.foot),
+                                )
                                 .on_click({
                                     // The card it was drawn on (round 2, finding 2).
                                     let id = question.id.clone();

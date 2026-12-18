@@ -234,6 +234,7 @@ impl Render for Tip {
             self.at,
             Point::default(),
             ds::menu_surface(v_flex(), cx)
+                .debug_selector(|| "tooltip".into())
                 .max_w(px(size::TOOLTIP_WIDTH))
                 // A hover card takes the tooltip's whole width, so its footer's counts and
                 // "Open" sit at its two ends.
