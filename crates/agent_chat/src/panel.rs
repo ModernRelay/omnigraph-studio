@@ -23,6 +23,7 @@ use gpui::{
 };
 use studio_actions::agent_chat::{
     Allow, ChooseOption, Deny, NewConversation, PlayDemo, Send, SkipQuestion, Stop,
+    ToggleApprovalDetails,
 };
 use studio_ui::motion as studio_motion;
 
@@ -183,6 +184,8 @@ pub struct AgentChatPanel {
     pub(crate) question_focus: FocusHandle,
     /// The approval whose every line this view shows, when the person opened it whole.
     pub(crate) approval_open: Option<InteractionId>,
+    /// The approval whose details this view shows; every card's are closed until opened.
+    pub(crate) details_open: Option<InteractionId>,
     /// The question this view last drew, so it takes the focus only when a new one is asked.
     pub(crate) question_seen: Option<InteractionId>,
     /// The question card crossfading with the composer: shown or not, and since when.
@@ -352,6 +355,7 @@ impl AgentChatPanel {
             pulse: None,
             question_focus: cx.focus_handle(),
             approval_open: None,
+            details_open: None,
             question_seen: None,
             #[cfg(test)]
             built: std::cell::Cell::new((0, 0)),
@@ -649,6 +653,28 @@ impl AgentChatPanel {
     pub(crate) fn deny(&mut self, _: &Deny, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.drawn_approval() {
             self.decide(&id, Decision::Deny, cx);
+        }
+    }
+
+    /// Opens approval `id`'s details, or closes them.
+    pub(crate) fn toggle_details(&mut self, id: &InteractionId, cx: &mut Context<Self>) {
+        self.details_open = if self.details_open.as_ref() == Some(id) {
+            None
+        } else {
+            Some(id.clone())
+        };
+        // The card is in the part under the transcript, which is cached.
+        self.under.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(crate) fn toggle_approval_details(
+        &mut self,
+        _: &ToggleApprovalDetails,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.drawn_approval() {
+            self.toggle_details(&id, cx);
         }
     }
 

@@ -1974,6 +1974,9 @@ pub mod agent_chat {
             Allow: person(Outside),
             /// Deny what the agent is waiting on.
             Deny: person(Outside),
+            /// Show or hide the details of what the agent is waiting on: where it acts and
+            /// what it runs or changes.
+            ToggleApprovalDetails: person(Window),
             /// Skip the agent's question.
             SkipQuestion: person(Outside),
             /// Open the agent panel's session in a tab of its own, or bring its tab to the

@@ -959,20 +959,36 @@ fn agent_work(cx: &App) -> impl IntoElement {
         .child(mark(IconName::ToolPencil, Tile::Edit))
         .child(mark(IconName::MagnifyingGlass, Tile::Search))
         .child(mark(IconName::ZedAgent, Tile::Delegate));
-    let request = ds::request_card(
-        IconName::Lock,
-        Color::Warning,
-        "Edit cards.rs",
-        Some(
-            h_flex()
-                .gap(px(space::XS))
-                .child(ds::button("g-deny", "Deny").variant(ds::Variant::Ghost))
-                .child(ds::button("g-allow", "Allow").variant(ds::Variant::Primary))
-                .into_any_element(),
-        ),
-        cx,
-    )
-    .w(px(size::MODAL_WIDTH));
+    let answers = |id: &str| {
+        h_flex()
+            .gap(px(space::XS))
+            .child(ds::button(format!("{id}-deny"), "Deny").variant(ds::Variant::Ghost))
+            .child(ds::button(format!("{id}-allow"), "Allow once").variant(ds::Variant::Primary))
+    };
+    // A request card's title wraps to two lines and then ends in an ellipsis; its details are
+    // closed until opened.
+    let request = h_flex()
+        .items_start()
+        .gap(px(space::LG))
+        .child(
+            div().w(px(size::MODAL_WIDTH)).child(
+                ds::request_card("g-request", IconName::Lock, Color::Warning, "Edit cards.rs")
+                    .detail_row("Changes", "crates/type_table/src/cards.rs")
+                    .actions(answers("g-request")),
+            ),
+        )
+        .child(
+            div().w(px(size::SIDEBAR_WIDTH)).child(
+                ds::request_card(
+                    "g-request-long",
+                    IconName::Lock,
+                    Color::Warning,
+                    "Show the Project type in the table, then open each row and read the name of every person who contributes to it",
+                )
+                .detail_row("Runs in", "~/work/omnigraph-studio")
+                .actions(answers("g-request-long")),
+            ),
+        );
     let composer = div()
         .relative()
         .w(px(size::MODAL_WIDTH))

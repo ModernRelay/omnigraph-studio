@@ -24,7 +24,9 @@ use gpui::{
     TextRun, Window, canvas, div, list, prelude::*, px, relative,
 };
 use markdown::{MarkdownElement, MarkdownFont, MarkdownStyle};
-use studio_actions::agent_chat::{Allow, Deny, PlayDemo, Send, SkipQuestion, Stop};
+use studio_actions::agent_chat::{
+    Allow, Deny, PlayDemo, Send, SkipQuestion, Stop, ToggleApprovalDetails,
+};
 use studio_theme::agent::{Ink, Tile, code_font, ink};
 use studio_ui::ds::{self, Tipped as _, Variant, radii, size, space, surface, text, timeline};
 use studio_ui::motion as studio_motion;
@@ -224,6 +226,7 @@ impl Render for AgentChatPanel {
             .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(Self::allow))
             .on_action(cx.listener(Self::deny))
+            .on_action(cx.listener(Self::toggle_approval_details))
             .on_action(cx.listener(Self::choose_option))
             .on_action(cx.listener(Self::skip_question))
             .size_full()
@@ -1106,30 +1109,10 @@ impl AgentChatPanel {
                 ),
             );
         let code = code_font(cx);
-        // Everything it authorizes, whole (finding 3, rounds 1 and 2): where it acts, then every
-        // line of what it runs or changes. Lines wrap rather than end in an ellipsis; a long
-        // change folds after its first lines and says how many more there are, and the whole
-        // scrolls within the card.
-        let rows = (!inspection.rows.is_empty()).then(|| {
-            v_flex()
-                .px(px(space::LG))
-                .pt(px(space::SM))
-                .gap(px(space::XS))
-                .children(inspection.rows.iter().map(|(label, value)| {
-                    h_flex()
-                        .items_start()
-                        .gap(px(space::SM))
-                        .child(text::meta(*label))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .font_family(code.clone())
-                                .text_size(text::meta_size(cx))
-                                .child(value.clone()),
-                        )
-                }))
-        });
+        // Everything it authorizes, whole (finding 3, rounds 1 and 2), behind its Details:
+        // why it asks, where it acts, then every line of what it runs or changes. Lines wrap
+        // rather than end in an ellipsis; a long change folds after its first lines and says
+        // how many more there are, and the whole scrolls within the card.
         let open = self.approval_open.as_ref() == Some(&approval.id);
         let lines = &inspection.lines;
         let detail = (!lines.is_empty()).then(|| {
@@ -1141,8 +1124,8 @@ impl AgentChatPanel {
             let hidden = lines.len() - shown;
             let id = approval.id.clone();
             v_flex()
-                .px(px(space::LG))
-                .py(px(space::MD))
+                .debug_selector(|| "agent-approval-lines".into())
+                .pt(px(space::XS))
                 .font_family(code.clone())
                 .text_size(text::meta_size(cx))
                 .children(lines.iter().take(shown).map(|line| {
@@ -1162,62 +1145,61 @@ impl AgentChatPanel {
                 }))
                 .when(hidden > 0, |lines| {
                     lines.child(
-                        ds::button(
-                            "agent-approval-all",
-                            format!("Show all {} more lines", hidden),
-                        )
-                        .variant(Variant::Ghost)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.approval_open = Some(id.clone());
-                            // The card is in the part under the transcript, which is cached.
-                            this.under.update(cx, |_, cx| cx.notify());
-                        })),
+                        ds::button("agent-approval-all", format!("Show {hidden} more lines"))
+                            .variant(Variant::Ghost)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.approval_open = Some(id.clone());
+                                // The card is in the part under the transcript, which is cached.
+                                this.under.update(cx, |_, cx| cx.notify());
+                            })),
                     )
                 })
         });
-        // Its title line and its controls keep their height; its details take what the view's
-        // height leaves beside everything else under the transcript, between three lines and
-        // a bound, and scroll (fourth review of #235, finding 5).
+        // Its title line and its controls keep their height; its open details take what the
+        // view's height leaves beside everything else under the transcript, between three lines
+        // and a bound, and scroll (fourth review of #235, finding 5).
         let details_height = match (self.room.get(), self.beside_details.get()) {
             (Some(room), Some(beside)) => (room - beside).clamp(px(LINE * 3.), px(SHELF_HEIGHT)),
             _ => px(SHELF_HEIGHT),
         };
+        let details_open = self.details_open.as_ref() == Some(&approval.id);
+        let toggle = {
+            let (id, view) = (approval.id.clone(), cx.entity().downgrade());
+            move |_: &mut Window, cx: &mut App| {
+                view.update(cx, |this, cx| this.toggle_details(&id, cx))
+                    .ok();
+            }
+        };
         let card = ds::request_card(
+            "agent-approval-card",
             IconName::Lock,
             Color::Warning,
             approval.title.clone(),
-            Some(actions.into_any_element()),
-            cx,
         )
-        .child(
-            // Everything it authorizes, rows and lines alike, within one bound that scrolls:
-            // no part of it can push the card past the window (third review, finding 11).
-            div()
-                .relative()
-                .child(
-                    v_flex()
-                        .id("agent-approval-body")
-                        .debug_selector(|| "agent-approval-body".into())
-                        .max_h(details_height)
-                        .overflow_y_scroll()
-                        .children(approval.reason.clone().map(|reason| {
-                            div()
-                                .px(px(space::LG))
-                                .pt(px(space::SM))
-                                .child(text::meta(reason))
-                        }))
-                        .children(rows)
-                        .children(detail),
-                )
-                .child(
-                    canvas(
-                        move |bounds, _, _| measured.set(Some(bounds.size.height)),
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                ),
-        );
+        .details_open(details_open, toggle)
+        .details_tip(ds::tooltip_for_action(
+            if details_open {
+                "Hide details"
+            } else {
+                "Show details"
+            },
+            &ToggleApprovalDetails,
+        ))
+        .details_max_h(details_height)
+        .on_details_bounds(move |bounds| measured.set(Some(bounds.size.height)))
+        .actions(actions);
+        let card = approval
+            .reason
+            .clone()
+            .into_iter()
+            .fold(card, |card, reason| card.detail_text(reason));
+        let card = inspection.rows.iter().fold(card, |card, (label, value)| {
+            card.detail_row(*label, value.clone())
+        });
+        let card = match detail {
+            Some(detail) => card.detail(detail),
+            None => card,
+        };
         let shown = self.shelf_progress(&approval.id, now, studio_motion::enabled(cx));
         Some(
             div()
