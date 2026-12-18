@@ -28,8 +28,8 @@ use gpui::{
     Action, AnimationExt as _, AnyView, AnyWindowHandle, App, Bounds, ClickEvent, Context,
     DismissEvent, Div, DragMoveEvent, ElementId, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, KeyContext, MouseButton, Pixels, Point, Render, ScrollHandle, SharedString,
-    Stateful, Subscription, Task, WeakEntity, Window, WindowControlArea, WindowHandle, deferred,
-    div, point,
+    Stateful, Subscription, Task, WeakEntity, WeakFocusHandle, Window, WindowControlArea,
+    WindowHandle, deferred, div, point,
 };
 use graph_store::{
     AccessAction, AccessScope, ConnectionRegistry, ConnectionState, ControlPlane, GraphEndpoint,
@@ -105,6 +105,15 @@ pub enum ModalPlacement {
 
 /// Asks the open modal [`ModalView::on_before_dismiss`].
 type BeforeDismiss = Box<dyn Fn(&mut Window, &mut App) -> bool>;
+
+/// The person's keyboard while another program acts in a window ([`Workspace::hold_keyboard`]).
+struct HeldKeyboard {
+    /// Where it was: weak, so a hold keeps nothing alive.
+    focus: WeakFocusHandle,
+    /// A key or a click of the person's landed since the window was last drawn: a move of the
+    /// keyboard drawn next is the person's.
+    person_input: bool,
+}
 
 struct ActiveModal {
     view: AnyView,
@@ -405,6 +414,9 @@ pub struct Workspace {
     /// tooltip until the person gives one of them a key or a click
     /// ([`Workspace::mark_opened_by_program`]).
     opened_by_program: HashSet<EntityId>,
+    /// The person's keyboard, held where it was when another program first acted in this window
+    /// through the control socket, until the person moves it ([`Workspace::hold_keyboard`]).
+    held_keyboard: Option<HeldKeyboard>,
     /// The tabs reopened from a graph's saved state: the person's, though new items.
     restored_items: HashSet<EntityId>,
     modal: Option<ActiveModal>,
@@ -485,6 +497,9 @@ pub struct Workspace {
     _bounds_subscription: Subscription,
     _quit_subscription: Subscription,
     _activation_subscription: Subscription,
+    /// The person's keys in this window, bound ones too, which reach no key listener once an
+    /// action takes them: one marks the next draw as the person's ([`Workspace::hold_keyboard`]).
+    _keystrokes: Subscription,
     _registry_subscription: Option<Subscription>,
     /// Each open graph's session, shown or parked: a write's outcome is toasted whichever
     /// graph is shown when it lands.
@@ -721,6 +736,12 @@ impl Workspace {
         });
         // The window's graphs ask after their branch heads at once when it becomes active and a
         // poll came while no window was.
+        let this_window = window.window_handle();
+        let keystrokes = cx.observe_keystrokes(move |this, _, window, cx| {
+            if this.held_keyboard.is_some() && window.window_handle() == this_window {
+                this.person_acted(window, cx);
+            }
+        });
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             // Which window is in front is part of the workspace snapshot (spec 055).
@@ -762,6 +783,7 @@ impl Workspace {
             drop_target: None,
             press_on_tab: false,
             opened_by_program: HashSet::new(),
+            held_keyboard: None,
             restored_items: HashSet::new(),
             modal: None,
             dock_hosts: HashMap::new(),
@@ -814,6 +836,7 @@ impl Workspace {
                 async {}
             }),
             _activation_subscription: activation_subscription,
+            _keystrokes: keystrokes,
             _registry_subscription: registry_subscription,
             _graph_subscriptions: HashMap::new(),
             _attention_sources: HashMap::new(),
@@ -2005,9 +2028,114 @@ impl Workspace {
         self.opened_by_program.contains(&id)
     }
 
+    /// Where an action another program runs in this window is dispatched (spec 056, finding 2):
+    /// what the window shows in front, the active pane's tab, or the window itself with no tab
+    /// drawn; never where the person's keyboard is, which stays the person's.
+    pub fn front_focus(&self, window: &Window, cx: &App) -> FocusHandle {
+        self.active_item()
+            .map(|item| item.focus_handle(cx))
+            .filter(|tab| tab.is_rendered(window))
+            .unwrap_or_else(|| self.focus_handle.clone())
+    }
+
+    /// Holds the person's keyboard where it is, as another program starts to act in this window
+    /// (spec 056, finding 2): whatever the program's action, and whatever it starts that lands
+    /// later, moves the keyboard elsewhere, it goes back, until the person moves it themselves
+    /// with a key or a click. A hold already taken is kept: it holds where the person had it.
+    /// Nothing is held while the window's own focus has it, which it places itself.
+    pub fn hold_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.held_keyboard.is_some() {
+            return;
+        }
+        let Some(focus) = window.focused(cx) else {
+            return;
+        };
+        if focus == self.focus_handle {
+            return;
+        }
+        self.held_keyboard = Some(HeldKeyboard {
+            focus: focus.downgrade(),
+            person_input: false,
+        });
+        // Drawn again, so the window listens for the person's keys and clicks.
+        cx.notify();
+    }
+
+    /// Where the person's keyboard is held, while it is.
+    fn held_focus(&self) -> Option<FocusHandle> {
+        self.held_keyboard.as_ref()?.focus.upgrade()
+    }
+
+    /// Puts the keyboard back where the person had it, if another program moved it: now, so the
+    /// move is never drawn. A question shown to the person (a modal) keeps it until it closes,
+    /// and gives it back there. Where the person had it that is no longer drawn (gone, or a tab
+    /// the program put another in front of) ends the hold, and the tab in front takes the
+    /// keyboard, as when the person closes what has it.
+    pub fn keep_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            return;
+        }
+        let drawn = self
+            .held_focus()
+            .filter(|held| held.is_rendered(window) && !self.in_hidden_tab(held, window, cx));
+        let Some(held) = drawn else {
+            let stranded = self
+                .held_focus()
+                .is_some_and(|held| held.is_focused(window));
+            self.held_keyboard = None;
+            if stranded {
+                self.focus_active_tab(window, cx);
+            }
+            return;
+        };
+        if !held.contains_focused(window, cx) {
+            window.focus(&held, cx);
+        }
+    }
+
+    /// Whether `focus` is in a tab that is not in front of its pane, so not drawn next.
+    fn in_hidden_tab(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+        self.panes.iter().any(|pane| {
+            pane.items.iter().enumerate().any(|(index, item)| {
+                index != pane.active && item.focus_handle(cx).contains(focus, window)
+            })
+        })
+    }
+
+    /// At each draw, what moved the keyboard since the last: a key or a click of the person's
+    /// ends the hold if the keyboard moved (it was theirs); otherwise a move is another
+    /// program's, and is undone.
+    fn check_held_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            return;
+        }
+        let Some(held) = &mut self.held_keyboard else {
+            return;
+        };
+        let person = std::mem::take(&mut held.person_input);
+        let moved = !held
+            .focus
+            .upgrade()
+            .is_some_and(|focus| focus.contains_focused(window, cx));
+        if !moved {
+            return;
+        }
+        if person {
+            self.held_keyboard = None;
+        } else {
+            cx.defer_in(window, |this, window, cx| this.keep_keyboard(window, cx));
+        }
+    }
+
     /// A key or a click from the person: once it has landed, a tab another program opened that has
     /// the keyboard is the person's.
     fn person_acted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(held) = &mut self.held_keyboard {
+            // Drawn after the input's effects, whether or not they draw anything: that draw
+            // says whether the keyboard moved with it, and a later move is not theirs.
+            held.person_input = true;
+            cx.notify();
+        }
         cx.defer_in(window, |this, window, cx| {
             let before = this.opened_by_program.len();
             let panes = &this.panes;
@@ -3156,6 +3284,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A question another program's action asks takes the keyboard while it shows, and gives it
+        // back where the person had it, not where the action moved it first.
+        let previous_focus = self.held_focus().or(previous_focus);
         let subscription =
             cx.subscribe_in(&view, window, |this, _, _: &DismissEvent, window, cx| {
                 this.hide_modal(window, cx);
@@ -6221,6 +6352,7 @@ impl Render for Workspace {
             });
         }
         self.keep_focus_drawn(window, cx);
+        self.check_held_keyboard(window, cx);
         // A tab another program opened that has gone (closed, replaced as a preview, its graph
         // closed) takes its mark with it, so the window stops listening for the person's keys.
         if !self.opened_by_program.is_empty() {
@@ -6271,12 +6403,19 @@ impl Render for Workspace {
                 this.close_tab(&action.tab, window, cx);
             }))
             // The person's key or click on a tab another program opened: the tab no longer says so.
-            .when(!self.opened_by_program.is_empty(), |root| {
-                root.capture_any_mouse_down(
-                    cx.listener(|this, _, window, cx| this.person_acted(window, cx)),
-                )
-                .capture_key_down(cx.listener(|this, _, window, cx| this.person_acted(window, cx)))
-            })
+            // And with the keyboard held, a key or a click is the person's: a move it makes is
+            // theirs.
+            .when(
+                !self.opened_by_program.is_empty() || self.held_keyboard.is_some(),
+                |root| {
+                    root.capture_any_mouse_down(
+                        cx.listener(|this, _, window, cx| this.person_acted(window, cx)),
+                    )
+                    .capture_key_down(
+                        cx.listener(|this, _, window, cx| this.person_acted(window, cx)),
+                    )
+                },
+            )
             .on_action(cx.listener(|this, _: &ActivateNextItem, window, cx| {
                 let (len, active) = this
                     .pane(this.active_pane)

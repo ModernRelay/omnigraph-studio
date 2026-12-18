@@ -133,7 +133,7 @@ pub fn diff(at: u64, old: Option<&SavedEntry>, new: &SavedEntry, ops: &mut Vec<O
         return;
     }
     match (old, new) {
-        (SavedEntry::User { text: was }, SavedEntry::User { text })
+        (SavedEntry::User { text: was, .. }, SavedEntry::User { text, .. })
         | (SavedEntry::Reply { text: was }, SavedEntry::Reply { text })
         | (
             SavedEntry::Notice {
@@ -321,7 +321,7 @@ fn apply(session: &mut SavedSession, op: Op) -> bool {
     match (op, entry) {
         (
             Op::Text { from, text, .. },
-            SavedEntry::User { text: kept }
+            SavedEntry::User { text: kept, .. }
             | SavedEntry::Reply { text: kept }
             | SavedEntry::Notice { text: kept, .. },
         ) => {
@@ -469,6 +469,7 @@ mod tests {
     fn a_turns_changes_are_small_and_replay_to_what_was_made() {
         let user = SavedEntry::User {
             text: "Run it".to_owned(),
+            shared: None,
         };
         let reply = |text: &str| SavedEntry::Reply {
             text: text.to_owned(),

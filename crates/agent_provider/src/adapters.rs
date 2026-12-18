@@ -193,6 +193,73 @@ mod codex {
         assert!(start["params"].get("effort").is_none());
     }
 
+    /// Studio's instructions go with the thread Codex makes or resumes, as its row says
+    /// (`developerInstructions`); a message's Studio context is an input of its own before the
+    /// person's words, and a message without one is the words alone.
+    #[test]
+    fn codex_is_told_it_runs_in_studio_and_given_its_context() {
+        let control = crate::PromptContext {
+            control: Some(crate::StudioControl {
+                window: Some("window:3".to_owned()),
+                data_dir: std::path::PathBuf::from("/data"),
+                command: Some(std::path::PathBuf::from("/studio/bin")),
+            }),
+        };
+        for (resume, method) in [(None, "thread/start"), (Some("th_kept"), "thread/resume")] {
+            for context in [crate::PromptContext::default(), control.clone()] {
+                let config = crate::SessionConfig {
+                    access: crate::Access::Ask,
+                    resume: resume.map(str::to_owned),
+                    model: None,
+                    effort: None,
+                    cwd: std::env::temp_dir(),
+                    make_cwd: false,
+                    context: context.clone(),
+                };
+                let program = fake(AppServer::new(&config));
+                program.reads();
+                program.reads();
+                let thread = program.reads();
+                assert_eq!(thread["method"], method);
+                assert_eq!(
+                    thread["params"]["developerInstructions"],
+                    context.instructions()
+                );
+            }
+        }
+
+        let program = started();
+        program.session.say(crate::Message::looking_at(
+            "What am I looking at?".to_owned(),
+            r#"{"revision":4}"#,
+        ));
+        let start = turn_start(&program);
+        let input = start["params"]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert!(
+            input[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("<studio-context>")
+        );
+        assert!(
+            input[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(r#"{"revision":4}"#)
+        );
+        assert_eq!(input[1]["text"], "What am I looking at?");
+        program.says(json!({"id": start["id"], "result": {"turn": {"id": "t1"}}}));
+        program.says(completed("t1", "completed"));
+        program.until(ended);
+        program.session.say("And now?".to_owned());
+        let start = turn_start(&program);
+        assert_eq!(
+            start["params"]["input"],
+            json!([{"type": "text", "text": "And now?", "text_elements": []}])
+        );
+    }
+
     /// Finding 6: a second message is given to the server only once the first turn ends.
     #[test]
     fn a_second_message_waits_for_the_first_turn_to_end() {
@@ -1035,6 +1102,36 @@ mod claude {
     fn echo(said: &Value) -> Value {
         json!({"type": "user", "message": said["message"], "session_id": "s",
             "parent_tool_use_id": null, "uuid": "u1", "isReplay": true})
+    }
+
+    /// A message's Studio context is a content block of its own before the person's words; a
+    /// message without one is the words alone.
+    #[test]
+    fn claude_code_is_given_a_messages_context_before_its_words() {
+        let program = fake(claude());
+        program.session.say(crate::Message::looking_at(
+            "Show me the Person table".to_owned(),
+            r#"{"revision":4}"#,
+        ));
+        let said = user(&program);
+        let content = said["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        let context = content[0]["text"].as_str().unwrap();
+        assert!(context.starts_with("<studio-context>\n"), "{context}");
+        assert!(context.ends_with("\n</studio-context>"), "{context}");
+        assert!(context.contains(r#"{"revision":4}"#));
+        assert_eq!(
+            content[1],
+            json!({"type": "text", "text": "Show me the Person table"})
+        );
+        program.says(result());
+        program.until(ended);
+        program.session.say("Thanks".to_owned());
+        let said = written(&program);
+        assert_eq!(
+            said["message"]["content"],
+            json!([{"type": "text", "text": "Thanks"}])
+        );
     }
 
     /// A message is dispatched only when Claude Code echoes it, never on writing it: what it

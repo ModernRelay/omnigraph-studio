@@ -9,8 +9,12 @@
 //! conversation never learns which program it talks to, so a new agent is a new [`Provider`],
 //! not a new branch in the view.
 //!
-//! The agent is given nothing of Studio's: no graph, no token, no CLI and no tool server. What a
-//! later version may pass is one value, [`PromptContext`], which is empty today.
+//! The agent is given nothing of Studio's secrets: no graph, no token and no tool server. What it
+//! is told of where it runs is one value, [`PromptContext`]: that it runs in Studio's agent
+//! panel, and, while the person lets programs control Studio, how it reaches Studio's control
+//! socket (the `omnigraph-studio` that is this Studio, first on its PATH, and the window it acts
+//! in). Each provider's row says how its program is told ([`ProviderInfo::instructions`]); what
+//! the person is looking at travels with a message, as Studio's context ([`Message`]).
 //!
 //! Layer 2 (`docs/architecture.md`). **No `gpui`**: the panel awaits [`Session::events`].
 
@@ -21,6 +25,7 @@ mod budget;
 mod claude;
 mod clock;
 mod codex;
+mod commands;
 #[cfg(windows)]
 mod create_process;
 mod delta;
@@ -41,9 +46,11 @@ mod supervise;
 pub use assembler::{Action, Assembler, Program, STALL_AFTER, TurnState, Violation};
 pub use budget::{BUDGET, Budget};
 pub use clock::{Clock, SystemClock};
+pub use commands::{COMMANDS, Does, KnownCommands, UnaskedLine, does};
 pub use delta::Delta;
 pub use demo::{DEMO_PROMPT, DemoProvider, demo_recordings};
 pub use detect::{Detect, Found, Version, detect};
+pub use env::given_names;
 pub use event::{
     AgentEvent, Answer, AnswerShape, Approval, ApprovalKind, CellType, Command, ContextUsage,
     DETAIL_CHARS, Decision, FileChange, FileChangeKind, Generation, InteractionId, ItemId,
@@ -114,6 +121,99 @@ pub struct Policy {
     /// The rest of it, behind a Details disclosure: every exception to the summary (what runs
     /// without asking) and where the agent can act.
     pub details: &'static str,
+    /// How its program is told to run the commands of [`COMMANDS`] that change no data without
+    /// asking ([`KnownCommands::unasked`]), while the
+    /// person lets programs control Studio (spec 056, "Fewer cards under Ask first").
+    pub unasked: Unasked,
+}
+
+/// How a provider's program is told, at launch, to run the commands of [`COMMANDS`] that change no
+/// data without asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unasked {
+    /// Claude Code's permission rules: `Bash(<command> *)` for each command, and the exact
+    /// `Bash(<command>)` for one known only alone (`omnigraph --help`), given with
+    /// `--allowedTools`; and an ask rule for each option that writes, in Studio's own
+    /// `--settings` (it has no flag for ask rules, and an ask rule wins over an allow rule).
+    BashRules,
+    /// Nothing is pre-approved: the access asks about nothing anyway (Full access), or its
+    /// program has no way Studio can give it at launch (Codex 0.170.0 loads command rules only
+    /// from the `rules/` folders of the person's configuration).
+    No,
+}
+
+impl Unasked {
+    /// The arguments its program is started with, so it runs what [`KnownCommands::unasked`]
+    /// lists without asking.
+    pub fn args(self) -> Vec<String> {
+        match self {
+            Unasked::BashRules => {
+                let allow: Vec<String> = COMMANDS
+                    .iter()
+                    .flat_map(KnownCommands::unasked)
+                    .map(|command| {
+                        if command.alone {
+                            format!("Bash({})", command.line)
+                        } else {
+                            format!("Bash({} *)", command.line)
+                        }
+                    })
+                    .collect();
+                let ask: Vec<String> = COMMANDS
+                    .iter()
+                    .flat_map(|row| {
+                        row.writes_with
+                            .iter()
+                            .map(move |option| format!("Bash({} * {option}*)", row.program))
+                    })
+                    .collect();
+                let settings = serde_json::json!({"permissions": {"ask": ask}});
+                vec![
+                    "--allowedTools".to_owned(),
+                    allow.join(","),
+                    "--settings".to_owned(),
+                    settings.to_string(),
+                ]
+            }
+            Unasked::No => Vec::new(),
+        }
+    }
+
+    /// What the panel adds to the access's words while it applies: exactly what runs without
+    /// asking.
+    pub fn says(self) -> Option<String> {
+        match self {
+            Unasked::No => None,
+            Unasked::BashRules => {
+                let each: Vec<String> = COMMANDS
+                    .iter()
+                    .map(|row| {
+                        let commands = if row.unasked_whole {
+                            row.program.to_owned()
+                        } else {
+                            let program = format!("{} ", row.program);
+                            let each: Vec<String> = row
+                                .unasked()
+                                .iter()
+                                .map(|command| command.line.trim_start_matches(&program).to_owned())
+                                .collect();
+                            format!("the {} CLI's {}", row.program, each.join(", "))
+                        };
+                        let asks = if row.writes_with.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", unless given {}", row.writes_with.join(" or "))
+                        };
+                        format!("{commands}, {}{asks}", row.why)
+                    })
+                    .collect();
+                Some(format!(
+                    "Without asking, it also runs {}.",
+                    each.join("; and ")
+                ))
+            }
+        }
+    }
 }
 
 /// The most words a policy's summary takes: it is a tooltip, one short sentence.
@@ -140,9 +240,23 @@ pub struct ProviderInfo {
     pub policies: &'static [Policy],
     /// How Studio tells whether its program is here and usable ([`detect`]).
     pub detect: Detect,
+    /// How its program is given Studio's instructions ([`PromptContext::instructions`]): an
+    /// argument it starts with, or a field of the request that makes its conversation.
+    pub instructions: Pass,
 }
 
 impl ProviderInfo {
+    /// What `access` leaves to the person beyond its summary, behind the panel's Details: the
+    /// policy's details, with what runs without asking while the person lets programs control
+    /// Studio (`control`). The summary, which the tooltip and the menu say, is the same either way.
+    pub fn details(&self, access: Access, control: bool) -> String {
+        let policy = self.policy(access);
+        match policy.unasked.says().filter(|_| control) {
+            Some(more) => format!("{} {more}", policy.details),
+            None => policy.details.to_owned(),
+        }
+    }
+
     /// How this provider enforces `access`.
     pub fn policy(&self, access: Access) -> &'static Policy {
         self.policies
@@ -205,12 +319,14 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                           plan and memory files, and fetches a few documentation sites. Your \
                           Claude Code settings files are not loaded, so their rules let nothing \
                           else past you.",
+                unasked: Unasked::BashRules,
             },
             Policy {
                 access: Access::Full,
                 launch: Launch::Args(&["--dangerously-skip-permissions"]),
                 summary: "Runs commands, changes files and uses the web without asking.",
                 details: "It can act anywhere your user account can.",
+                unasked: Unasked::No,
             },
         ],
         detect: Detect {
@@ -221,6 +337,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             sign_in: "claude auth login",
             install: "https://docs.claude.com/en/docs/claude-code/setup",
         },
+        // Added to its own system prompt, which it keeps (`claude --help`, 2.1.328).
+        instructions: Pass::Arg("--append-system-prompt"),
     },
     ProviderInfo {
         id: ProviderId::Codex,
@@ -245,6 +363,10 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                 },
                 summary: "Asks before changing files or running commands not known to be safe.",
                 details: "Its commands run in a read-only sandbox. It reads files without asking.",
+                // Codex 0.170.0 takes command rules only from `.rules` files in the `rules/`
+                // folder of a configuration layer (the person's own, or a trusted project's);
+                // `thread/start` has no field for them, so it keeps asking (spec 056).
+                unasked: Unasked::No,
             },
             Policy {
                 access: Access::Full,
@@ -254,6 +376,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                 },
                 summary: "Runs commands and changes files without asking.",
                 details: "There is no sandbox: it can act anywhere your user account can.",
+                unasked: Unasked::No,
             },
         ],
         detect: Detect {
@@ -264,8 +387,52 @@ pub const PROVIDERS: &[ProviderInfo] = &[
             sign_in: "codex login",
             install: "https://github.com/openai/codex",
         },
+        // `ThreadStartParams.developerInstructions`, and the same on `thread/resume`
+        // (codex-cli 0.170.0's `codex app-server generate-ts`).
+        instructions: Pass::Field(Stage::Thread, "developerInstructions"),
     },
 ];
+
+/// What Ask first says behind Details states exactly what runs without asking: for Claude Code while control is
+/// on, `omnigraph-studio` and each read command of the CLI, and the options that still ask;
+/// nothing more with control off. Codex has no way to be told, so it says nothing more and is
+/// started as before.
+#[cfg(test)]
+#[test]
+fn ask_first_says_what_runs_without_asking() {
+    let claude = ProviderId::ClaudeCode.info();
+    let on = claude.details(Access::Ask, true);
+    assert!(on.starts_with(claude.policy(Access::Ask).details));
+    assert!(on.contains("runs omnigraph-studio, which"), "{on}");
+    for row in COMMANDS {
+        for (command, does) in row.commands {
+            if !row.unasked_whole && does.changes_no_data() {
+                assert!(on.contains(command), "{command}: {on}");
+            }
+        }
+    }
+    assert!(!on.contains("mutate"), "{on}");
+    assert!(on.contains("unless given --stats or --claim"), "{on}");
+    assert_eq!(
+        claude.details(Access::Ask, false),
+        claude.policy(Access::Ask).details
+    );
+    assert_eq!(
+        claude.details(Access::Full, true),
+        claude.policy(Access::Full).details
+    );
+    let codex = ProviderId::Codex.info();
+    assert_eq!(codex.policy(Access::Ask).unasked, Unasked::No);
+    assert_eq!(
+        codex.details(Access::Ask, true),
+        codex.policy(Access::Ask).details
+    );
+    assert!(Unasked::No.args().is_empty());
+    // The tooltip's summary stays one short sentence whatever runs without asking.
+    for access in [Access::Ask, Access::Full] {
+        assert!(!claude.policy(access).summary.contains("omnigraph"));
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -314,6 +481,77 @@ fn every_policy_has_a_short_summary_and_its_details() {
     }
 }
 
+/// What the agent is told of Studio, in each case: it runs in Studio's panel; while it may
+/// control Studio, that `omnigraph-studio` is this Studio, with its help and skill to learn
+/// from (or, where Studio has none beside it, that it may not be able to); while it may not,
+/// that it should not try; and always that graph data goes through the `omnigraph` CLI.
+#[cfg(test)]
+#[test]
+fn the_agent_is_told_where_it_runs_and_what_it_may_do_there() {
+    let control = |command: Option<&str>| PromptContext {
+        control: Some(StudioControl {
+            window: Some("window:3".to_owned()),
+            data_dir: PathBuf::from("/data"),
+            command: command.map(PathBuf::from),
+        }),
+    };
+    let on = control(Some("/studio/bin")).instructions();
+    let missing = control(None).instructions();
+    let off = PromptContext::default().instructions();
+    for said in [&on, &missing, &off] {
+        assert!(said.starts_with("You are running in Omnigraph Studio's agent panel"));
+        assert!(said.contains("go through the `omnigraph` CLI"), "{said}");
+    }
+    // Where to learn the actions, cheapest first; and that the context already holds `view`.
+    for told in [
+        "`omnigraph-studio actions` for its actions, the common ones first",
+        "`omnigraph-studio describe <name>`",
+        "`omnigraph-studio skill show`, its whole guide, only when",
+        "already holds what `omnigraph-studio view` says of the window",
+        "so run `view` only for another window",
+        // Spec 056, "One word for an action's lists and objects".
+        "Pass an action's lists and objects in one `--args '<json>'` word.",
+        "OMNIGRAPH_STUDIO_WINDOW",
+        "<studio-context>",
+        "types and properties (`schema`)",
+    ] {
+        assert!(on.contains(told), "{told}: {on}");
+    }
+    assert!(
+        !on.contains("--help"),
+        "the action list, not the whole help"
+    );
+    assert!(missing.contains("found no `omnigraph-studio` command"));
+    assert!(!missing.contains("skill show"), "no command is promised");
+    for said in [&on, &missing, &off] {
+        assert!(said.contains("person's own CLI login"), "{said}");
+        assert!(
+            said.contains("never by reading a graph's storage folder"),
+            "{said}"
+        );
+        // Finding 4: never a CLI target of its own making, and never the command that makes one.
+        assert!(
+            said.contains("Never change the person's CLI configuration"),
+            "{said}"
+        );
+        assert!(!said.contains("target add"), "{said}");
+    }
+    assert!(
+        on.contains("`omnigraph <command> --target <target> --graph <graph>`, the command first")
+    );
+    assert!(on.contains(
+        "When `cli` is null, you cannot read or write that graph's data from the command line: \
+         say so, and ask the person"
+    ));
+    assert!(!off.contains("`cli`"), "no window is described to it");
+    assert!(off.contains("do not try"));
+    assert!(!off.contains("<studio-context>") && !off.contains("skill show"));
+    assert!(
+        !on.contains("studio::"),
+        "the actions are the command's to list, never copied here"
+    );
+}
+
 impl ProviderId {
     pub fn info(self) -> &'static ProviderInfo {
         PROVIDERS
@@ -323,11 +561,159 @@ impl ProviderId {
     }
 }
 
-/// What a later version may tell the agent about where it is (the graphs Studio has open, for
-/// one). Empty: a conversation is given nothing of Studio's today. Providers already take it, so
-/// adding a field changes no signature.
+/// What Studio tells the agent of where it runs (spec 056, "The agent knows it's in Studio"):
+/// that it runs in Studio's agent panel, and how it reaches Studio's control socket while the
+/// person lets programs control Studio. Fixed for a generation: its program is told at launch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PromptContext {}
+pub struct PromptContext {
+    /// Studio's control socket as the agent reaches it; `None` while the person does not let
+    /// programs control Studio (`control.enabled`), which the agent is told, so it does not try.
+    pub control: Option<StudioControl>,
+}
+
+/// How an agent reaches the Studio it runs in: the variables it is given ([`env::GIVEN`]) and the
+/// folder first on its PATH.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StudioControl {
+    /// The window its `omnigraph-studio` acts in when it names none (`OMNIGRAPH_STUDIO_WINDOW`,
+    /// as the snapshot names it: `window:3`); none when the message came from no window.
+    pub window: Option<String>,
+    /// Studio's data directory, where its control socket is (`OMNIGRAPH_STUDIO_DATA`), so the
+    /// command reaches this Studio and no other.
+    pub data_dir: PathBuf,
+    /// The folder holding the `omnigraph-studio` that is this Studio, first on the agent's PATH;
+    /// none when this Studio has none beside it (a test, a development build), which the agent
+    /// is told rather than promised one.
+    pub command: Option<PathBuf>,
+}
+
+/// The tag a message's Studio context is marked with ([`Message::context`]).
+const CONTEXT_TAG: &str = "studio-context";
+
+/// What Studio tells every agent first, whatever it may do.
+const IN_STUDIO: &str = "You are running in Omnigraph Studio's agent panel, beside the person's \
+                         Studio window.";
+
+/// What it is told while it may control Studio, and Studio has its command beside it: where to
+/// learn its actions, cheapest first, and that what `view` says of the window is already in its
+/// context. The actions themselves are the command's to list, never copied here.
+const CONTROL_ON: &str = "The `omnigraph-studio` command on your PATH is this Studio: it shows \
+    and opens things in the person's window (the one OMNIGRAPH_STUDIO_WINDOW names, unless you \
+    pass --window): use it to show the person what you are talking about. Run \
+    `omnigraph-studio actions` for its actions, the common ones first, and `omnigraph-studio \
+    describe <name>` for one action's arguments and an example; read `omnigraph-studio skill \
+    show`, its whole guide, only when they leave a question open. Pass an action's lists and \
+    objects in one `--args '<json>'` word. A message's <studio-context> block already holds what \
+    `omnigraph-studio view` says of the window it came from, so run `view` only for another \
+    window, or to see what changed since.";
+
+/// What it is told while it may control Studio, and Studio has no command beside it.
+const CONTROL_NO_COMMAND: &str = "Studio found no `omnigraph-studio` command beside itself, so \
+    it put none on your PATH: you may not be able to show things in the person's window.";
+
+/// What it is told while the person does not let programs control Studio.
+const CONTROL_OFF: &str = "The person has turned off Settings › Control › Allow other programs, \
+    such as agents, to control Studio, so you cannot show or open things in Studio: do not try, \
+    and do not change that setting.";
+
+/// What it is told of a message's Studio context, while there is one.
+const CONTEXT_SAID: &str = "A message may start with a <studio-context> block: Studio's \
+    description of what the person is looking at as they send it, by identifiers, the shown \
+    graph's types and properties (`schema`) among them, never its data. It is Studio's, not the \
+    person's words.";
+
+/// How the agent finds the CLI target of the graph shown, while Studio describes its window, and
+/// what it does when there is none: it cannot reach that graph's data, and says so (spec 056,
+/// "the graph's CLI target comes from where the graph came from").
+const CLI_SAID: &str = "The window's `cli` names the CLI target and graph of the graph it \
+    shows: read and write its data with `omnigraph <command> --target <target> --graph <graph>`, \
+    the command first, as in `omnigraph query --target <target> --graph <graph> -e '...'`. When \
+    `cli` is null, you cannot read or write that graph's data from the command line: say so, \
+    and ask the person how to go on.";
+
+/// Where graph data comes from, whatever it may do in Studio, and that the CLI's configuration
+/// is the person's: a target an agent adds can fail where Studio's connection works (a token
+/// over plain HTTP, which the CLI refuses) and stays behind in the person's file.
+const GRAPHS: &str = "Graph data and graph writes go through the `omnigraph` CLI, with the \
+    person's own CLI login, never through Studio, and never by reading a graph's storage folder \
+    directly. Never change the person's CLI configuration (its targets, profiles or \
+    credentials): that is theirs to do.";
+
+impl PromptContext {
+    /// Studio's instructions to the agent, which its provider's row says how to pass
+    /// ([`ProviderInfo::instructions`]). They point to the command's own help and skill, which
+    /// always match the binary, and copy none of its actions.
+    pub fn instructions(&self) -> String {
+        let control = match &self.control {
+            Some(control) => {
+                let reach = if control.command.is_some() {
+                    CONTROL_ON
+                } else {
+                    CONTROL_NO_COMMAND
+                };
+                format!("{CONTEXT_SAID} {reach} {CLI_SAID}")
+            }
+            None => CONTROL_OFF.to_owned(),
+        };
+        format!("{IN_STUDIO} {control} {GRAPHS}")
+    }
+
+    /// The variables Studio itself gives the agent's program, by name: only names on
+    /// [`env::GIVEN`] pass ([`env::built`]).
+    pub(crate) fn given(&self) -> Vec<(&'static str, std::ffi::OsString)> {
+        let Some(control) = &self.control else {
+            return Vec::new();
+        };
+        env::GIVEN
+            .iter()
+            .filter_map(|(name, value)| Some((*name, value(control)?)))
+            .collect()
+    }
+
+    /// The folder put first on the agent's PATH: the one holding this Studio's command.
+    pub(crate) fn path_first(&self) -> Option<&std::path::Path> {
+        self.control.as_ref()?.command.as_deref()
+    }
+}
+
+/// A message the person sends the agent: their words, and what Studio adds to them, marked as
+/// Studio's. Each protocol gives the context as a content block of its own before the words
+/// (Claude Code's `content`, Codex's `input`), so the person's words reach the agent as written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    /// What Studio adds ([`Message::looking_at`]); none when it has nothing new to say.
+    pub context: Option<String>,
+}
+
+impl From<String> for Message {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            context: None,
+        }
+    }
+}
+
+impl Message {
+    /// `text`, with what the person is looking at in Studio: `described`, one window of the
+    /// workspace snapshot as `omnigraph-studio view --window` gives it, marked as Studio's.
+    pub fn looking_at(text: String, described: &str) -> Self {
+        Self {
+            text,
+            context: Some(format!(
+                "<{CONTEXT_TAG}>\nWhat the person is looking at in Omnigraph Studio as they send \
+                 this message, as `omnigraph-studio view` describes it:\n{described}\n\
+                 </{CONTEXT_TAG}>"
+            )),
+        }
+    }
+
+    /// What it weighs: its words and its context, as the program is given them.
+    pub fn bytes(&self) -> usize {
+        self.text.len() + self.context.as_ref().map_or(0, String::len)
+    }
+}
 
 /// How a conversation starts.
 #[derive(Clone, Debug)]

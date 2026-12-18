@@ -666,7 +666,7 @@ fn a_new_session_asks_first_and_no_agent_starts_until_turned_on(cx: &mut TestApp
     );
 
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
-    live.update(cx, |live, cx| live.say("Hi".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Hi".to_owned(), None, cx));
     cx.run_until_parked();
     live.read_with(cx, |live, _| {
         assert!(!live.conversation.is_running(), "no program started");
@@ -718,7 +718,7 @@ fn quitting_keeps_each_session_as_it_stands_with_its_draft(cx: &mut TestAppConte
     assert_eq!(saved.draft, "Half a thought");
     assert!(matches!(
         saved.entries.last().map(|entry| &**entry),
-        Some(sessions::SavedEntry::User { text }) if text == "And the tests?"
+        Some(sessions::SavedEntry::User { text, .. }) if text == "And the tests?"
     ));
 }
 
@@ -1476,6 +1476,7 @@ fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppConte
         updated_ms: 1,
         entries: vec![std::sync::Arc::new(sessions::SavedEntry::User {
             text: "earlier".into(),
+            shared: None,
         })],
         ..sessions::SavedSession::empty("kept-before")
     });
@@ -1492,7 +1493,7 @@ fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppConte
     let id = cx.update(|_, cx| panel.read(cx).session().read(cx).id.clone());
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
     live.update(cx, |live, cx| {
-        live.say("Written while loading".to_owned(), cx)
+        live.say("Written while loading".to_owned(), None, cx)
     });
     cx.run_until_parked();
     cx.cx.update(|cx| cx.shutdown());
@@ -1503,7 +1504,7 @@ fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppConte
     let new = read_now(&mut again, &id).expect("the one written while loading");
     assert!(matches!(
         &*new.entries[0],
-        sessions::SavedEntry::User { text } if text == "Written while loading"
+        sessions::SavedEntry::User { text, .. } if text == "Written while loading"
     ));
 }
 
@@ -1581,7 +1582,7 @@ fn a_generation_keeps_its_launch_and_ends_when_the_folder_changes(cx: &mut TestA
     live.update(cx, |live, cx| {
         live.set_access(agent_provider::Access::Full, cx)
     });
-    live.update(cx, |live, cx| live.say("Hello".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Hello".to_owned(), None, cx));
     let launched = live
         .read_with(cx, |live, _| live.launched().cloned())
         .unwrap();
@@ -1624,7 +1625,7 @@ fn a_generation_keeps_its_launch_and_ends_when_the_folder_changes(cx: &mut TestA
                 })
         })
     });
-    live.update(cx, |live, cx| live.say("And now?".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("And now?".to_owned(), None, cx));
     let launched = live
         .read_with(cx, |live, _| live.launched().cloned())
         .unwrap();
@@ -1640,7 +1641,7 @@ fn turning_local_agents_off_stops_them_and_refuses_messages(cx: &mut TestAppCont
     live_agents(folder.path(), cx);
     let panel = panel(&workspace, cx);
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
-    live.update(cx, |live, cx| live.say("Hello".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Hello".to_owned(), None, cx));
     until(cx, |cx| {
         live.read_with(cx, |live, _| live.conversation.is_running())
     });
@@ -1652,7 +1653,7 @@ fn turning_local_agents_off_stops_them_and_refuses_messages(cx: &mut TestAppCont
         })
     });
     let entries = live.read_with(cx, |live, _| live.conversation.entries.len());
-    live.update(cx, |live, cx| live.say("Still there?".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Still there?".to_owned(), None, cx));
     live.read_with(cx, |live, _| {
         assert!(live.launched().is_none(), "nothing started");
         assert!(!live.conversation.is_running());
@@ -1719,7 +1720,9 @@ fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppConte
         panel.switch_session(&id, window, cx)
     });
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
-    live.update(cx, |live, cx| live.say("Where were we?".to_owned(), cx));
+    live.update(cx, |live, cx| {
+        live.say("Where were we?".to_owned(), None, cx)
+    });
     live.read_with(cx, |live, _| {
         let entries = &live.conversation.entries;
         assert!(matches!(
@@ -1736,7 +1739,7 @@ fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppConte
         panel.switch_session(&id, window, cx)
     });
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
-    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), None, cx));
     assert_eq!(
         live.read_with(cx, |live, _| live.launched().unwrap().resume.clone()),
         Some("s_kept".to_owned())
@@ -1767,7 +1770,7 @@ fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppConte
             panel.switch_session(&id, window, cx)
         });
         let live = cx.update(|_, cx| panel.read(cx).session().clone());
-        live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+        live.update(cx, |live, cx| live.say("Go on".to_owned(), None, cx));
         live.read_with(cx, |live, _| {
             let entries = &live.conversation.entries;
             assert!(matches!(
@@ -1800,7 +1803,7 @@ fn the_demo_conversation_is_never_resumed_by_a_live_agent(cx: &mut TestAppContex
     });
     live.update(cx, |live, cx| {
         live.attach();
-        live.say(agent_provider::DEMO_PROMPT.to_owned(), cx);
+        live.say(agent_provider::DEMO_PROMPT.to_owned(), None, cx);
     });
     until(cx, |cx| {
         live.read_with(cx, |live, _| live.conversation.entries.len() > 2)
@@ -1877,7 +1880,7 @@ fn a_refused_resume_sends_nothing_and_the_next_message_starts_fresh(cx: &mut Tes
         panel.switch_session(&id, window, cx)
     });
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
-    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), None, cx));
     assert_eq!(
         live.read_with(cx, |live, _| live.launched().unwrap().resume.clone()),
         Some("th_kept".to_owned())
@@ -1907,7 +1910,7 @@ fn a_refused_resume_sends_nothing_and_the_next_message_starts_fresh(cx: &mut Tes
         let entries = &live.conversation.entries;
         let asked = entries
             .iter()
-            .rposition(|entry| matches!(entry.kind, crate::conversation::EntryKind::User(_)))
+            .rposition(|entry| matches!(entry.kind, crate::conversation::EntryKind::User { .. }))
             .unwrap();
         assert!(
             !entries[asked..].iter().any(|entry| matches!(
@@ -1920,7 +1923,7 @@ fn a_refused_resume_sends_nothing_and_the_next_message_starts_fresh(cx: &mut Tes
     });
 
     until(cx, |cx| live.read_with(cx, |live, _| !live.busy()));
-    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), None, cx));
     live.read_with(cx, |live, _| {
         let entries = &live.conversation.entries;
         assert!(matches!(
@@ -1982,7 +1985,7 @@ fn a_conversation_open_in_another_studio_is_not_resumed(cx: &mut TestAppContext)
         panel.switch_session(&id, window, cx)
     });
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
-    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), None, cx));
     let refused = format!("Not sent: {}", crate::conversation_lock::HELD_ELSEWHERE);
     assert!(says(&live, &refused, cx));
     assert!(!says(&live, crate::live::FRESH, cx), "no fresh context");
@@ -1997,7 +2000,7 @@ fn a_conversation_open_in_another_studio_is_not_resumed(cx: &mut TestAppContext)
 
     // The other Studio lets it go: the next message resumes it.
     drop(held);
-    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), None, cx));
     assert_eq!(
         live.read_with(cx, |live, _| live.launched().unwrap().resume.clone()),
         Some("s_shared".to_owned())
@@ -2030,7 +2033,7 @@ fn a_fresh_conversation_is_held_while_its_generation_runs(cx: &mut TestAppContex
         let live = cx.update(|_, cx| crate::live::fresh(&store, claude, None, None, false, cx));
         live.update(cx, |live, cx| {
             live.attach();
-            live.say(agent_provider::DEMO_PROMPT.to_owned(), cx);
+            live.say(agent_provider::DEMO_PROMPT.to_owned(), None, cx);
         });
         live
     };
@@ -2084,7 +2087,7 @@ fn accepted_work_holds_its_session_from_the_same_update(cx: &mut TestAppContext)
     let id = live.read_with(cx, |live, _| live.id.clone());
     live.update(cx, |live, cx| {
         live.attach();
-        live.say("Hi".to_owned(), cx);
+        live.say("Hi".to_owned(), None, cx);
         // In the same update: another model, and the last view goes.
         live.choose(
             agent_provider::ProviderId::ClaudeCode,
@@ -2367,7 +2370,7 @@ fn a_turn_that_fails_before_its_first_event_is_still_shown_after_a_switch(cx: &m
     let panel = panel(&workspace, cx);
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
     let id = live.read_with(cx, |live, _| live.id.clone());
-    live.update(cx, |live, cx| live.say("Hi".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Hi".to_owned(), None, cx));
     // The program fails the message at once, on its own threads; Studio takes nothing yet.
     std::thread::sleep(std::time::Duration::from_millis(300));
     drop(live);
@@ -2567,7 +2570,7 @@ fn a_session_read_after_studio_was_killed_mid_turn_keeps_its_work_and_says_so(
     let read = read_now(&mut again, &id).expect("the session is kept");
     assert!(matches!(
         &*read.entries[0],
-        sessions::SavedEntry::User { text } if text == agent_provider::DEMO_PROMPT
+        sessions::SavedEntry::User { text, .. } if text == agent_provider::DEMO_PROMPT
     ));
     assert!(
         read.entries
@@ -2620,7 +2623,7 @@ fn a_live_session_read_after_studio_was_killed_mid_turn_resumes_its_agent(cx: &m
     let panel = panel(&workspace, cx);
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
     let id = live.read_with(cx, |live, _| live.id.clone());
-    live.update(cx, |live, cx| live.say("Hello".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Hello".to_owned(), None, cx));
     // Written ahead: until its save lands no program has it.
     live.read_with(cx, |live, _| {
         assert!(live.busy(), "the message holds the session");
@@ -2807,6 +2810,7 @@ fn a_failed_save_and_its_retry_are_told_to_the_sessions_panel(cx: &mut TestAppCo
         updated_ms: at,
         entries: vec![std::sync::Arc::new(sessions::SavedEntry::User {
             text: text.into(),
+            shared: None,
         })],
         ..sessions::SavedSession::empty("a")
     };
@@ -3339,6 +3343,61 @@ fn the_panels_tooltips_cover_neither_the_card_nor_the_composer(cx: &mut TestAppC
     }
 }
 
+/// The chip under a message, "Looking at: …", hangs its tooltip clear of the approval card and
+/// the composer (spec 056, #236's text pass): the message just above the card put it over the
+/// card, which it hid. The tooltip is one short sentence.
+#[gpui::test]
+fn the_looking_at_chips_tooltip_covers_neither_the_card_nor_the_composer(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        for n in 0..12 {
+            live.conversation.push_user(format!("Message {n}"), now);
+        }
+        live.conversation.push_user_sharing(
+            "What am I looking at?".to_owned(),
+            Some("Looking at: Project table, main".to_owned()),
+            now,
+        );
+        live.after_change(cx);
+    });
+    asks_long(&live, 3, cx);
+    settle(cx);
+    let card = cx.debug_bounds("request-card").expect("the approval");
+    let composer = cx.debug_bounds("agent-composer").expect("the composer");
+    let chip = cx.debug_bounds("agent-shared").expect("the chip");
+    assert!(chip.bottom() <= card.top(), "the chip is above the card");
+    cx.simulate_mouse_move(chip.center(), None, gpui::Modifiers::none());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let tip = cx
+        .debug_bounds("tooltip")
+        .expect("the chip shows its tooltip");
+    assert!(
+        !tip.intersects(&card) && !tip.intersects(&composer),
+        "the chip's tooltip {tip:?} covers the card {card:?} or the composer {composer:?}"
+    );
+    let words = crate::looking::SHARED_ABOUT.split_whitespace().count();
+    assert!(
+        words <= agent_provider::SUMMARY_WORDS + 2,
+        "one short sentence: {words} words"
+    );
+}
+
 /// The access pill's tooltip is its policy's summary and nothing more (spec 056, text pass of
 /// 2026-12-18): it was a paragraph of some ninety words, "Running as told at its start: ...",
 /// that lay over the approval card. One short sentence takes a line or two of the tooltip.
@@ -3422,6 +3481,7 @@ fn the_empty_conversation_keeps_the_agents_reach_behind_details(cx: &mut TestApp
         agent_provider::ProviderId::ClaudeCode,
         agent_provider::Access::Ask,
         false,
+        true,
     );
     let policy = agent_provider::ProviderId::ClaudeCode
         .info()
@@ -3436,12 +3496,41 @@ fn the_empty_conversation_keeps_the_agents_reach_behind_details(cx: &mut TestApp
         crate::launch::reach(
             agent_provider::ProviderId::ClaudeCode,
             agent_provider::Access::Ask,
+            true,
             true
         )
         .details,
         None,
         "the demo says all it needs in its lead"
     );
+
+    // While other programs may control Studio, the details say what the agent can do in this
+    // window and what runs without asking; while they may not, only what you type. The lead is
+    // the same either way: what runs without asking is never in the summary.
+    let (on, off) = (
+        crate::launch::reach(
+            agent_provider::ProviderId::ClaudeCode,
+            agent_provider::Access::Ask,
+            false,
+            true,
+        ),
+        crate::launch::reach(
+            agent_provider::ProviderId::ClaudeCode,
+            agent_provider::Access::Ask,
+            false,
+            false,
+        ),
+    );
+    assert_eq!(on.lead, off.lead);
+    let (on, off) = (on.details.unwrap(), off.details.unwrap());
+    assert!(
+        on.contains("It can show you things in this window")
+            && on.contains("Without asking, it also runs omnigraph-studio"),
+        "{on}"
+    );
+    assert!(!on.contains("only what you type"), "{on}");
+    assert!(off.ends_with("only what you type."), "{off}");
+    assert!(!off.contains("omnigraph-studio"), "{off}");
 }
 
 /// Fourth review of #235, finding 4: only a session's saved copy was bounded; an open session
@@ -3550,7 +3639,7 @@ fn an_allow_after_the_agent_is_turned_off_is_refused_and_never_written(cx: &mut 
     let verdicts = programs_play(ASKS_AND_IS_STOPPED, cx);
     let panel = panel(&workspace, cx);
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
-    live.update(cx, |live, cx| live.say("Hi".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Hi".to_owned(), None, cx));
     until(cx, |cx| {
         live.read_with(cx, |live, _| !live.conversation.approvals.is_empty())
     });
@@ -3593,7 +3682,7 @@ fn a_generation_reconciled_as_it_accepts_a_message_ends_after_it(cx: &mut TestAp
     let panel = panel(&workspace, cx);
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
     live.update(cx, |live, cx| {
-        live.say("Hello".to_owned(), cx);
+        live.say("Hello".to_owned(), None, cx);
         assert!(live.busy(), "the message is work from its acceptance");
         // What it runs with changes before any of its events is taken.
         live.access = agent_provider::Access::Full;
@@ -3611,7 +3700,7 @@ fn a_generation_reconciled_as_it_accepts_a_message_ends_after_it(cx: &mut TestAp
         assert!(!live.busy());
         assert!(!live.conversation.is_running());
     });
-    live.update(cx, |live, cx| live.say("Again".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Again".to_owned(), None, cx));
     assert_eq!(
         live.read_with(cx, |live, _| live
             .launched()
@@ -3894,7 +3983,7 @@ fn a_question_that_takes_several_is_answered_with_every_option_picked(cx: &mut T
     let focus = panel.read_with(cx, |panel, cx| panel.composer_focus(cx));
     cx.update(|window, cx| window.focus(&focus, cx));
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
-    live.update(cx, |live, cx| live.say("Ask me".to_owned(), cx));
+    live.update(cx, |live, cx| live.say("Ask me".to_owned(), None, cx));
     until(cx, |cx| {
         live.read_with(cx, |live, _| live.conversation.question.is_some())
     });
@@ -4008,7 +4097,7 @@ fn a_plan_is_approved_or_kept_planning_from_its_card(cx: &mut TestAppContext) {
             workspace.show_panel(crate::PANEL_ID, window, cx)
         });
         let live = cx.update(|_, cx| panel.read(cx).session().clone());
-        live.update(cx, |live, cx| live.say("Plan it".to_owned(), cx));
+        live.update(cx, |live, cx| live.say("Plan it".to_owned(), None, cx));
         until(cx, |cx| {
             live.read_with(cx, |live, _| !live.conversation.approvals.is_empty())
         });
@@ -4693,5 +4782,450 @@ fn the_agent_panels_title_line_holds_only_open_in_tab_and_new(cx: &mut TestAppCo
     assert!(
         new.left() - open.right() <= gpui::px(studio_ui::ds::space::XXS) + gpui::px(0.5),
         "nothing between them: {open:?} {new:?}"
+    );
+}
+
+/// A provider whose every start is kept, as it was asked.
+struct Capturing(
+    Box<dyn agent_provider::Provider>,
+    std::sync::Arc<std::sync::Mutex<Vec<agent_provider::SessionConfig>>>,
+);
+
+impl agent_provider::Provider for Capturing {
+    fn id(&self) -> agent_provider::ProviderId {
+        self.0.id()
+    }
+
+    fn start(
+        &self,
+        config: agent_provider::SessionConfig,
+    ) -> Result<agent_provider::Session, agent_provider::StartError> {
+        self.1.lock().unwrap().push(config.clone());
+        self.0.start(config)
+    }
+}
+
+/// The chip on the last message of the person's.
+fn last_chip(
+    live: &Entity<crate::live::LiveSession>,
+    cx: &mut VisualTestContext,
+) -> Option<String> {
+    live.read_with(cx, |live, _| {
+        live.conversation
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                crate::conversation::EntryKind::User { shared, .. } => Some(shared.clone()),
+                _ => None,
+            })
+            .flatten()
+    })
+}
+
+/// Spec 056, "The agent knows it's in Studio", the graph's CLI target: a graph the operator file
+/// gave Studio is described with the target and graph the agent passes `omnigraph --target
+/// <target> --graph <graph>`; a graph added by its address with `"cli":null`, and the agent is
+/// told it cannot read that graph's data from the command line, and never to add a target
+/// (`omnigraph target add`, the command graph_store names, is nowhere in what it is told). In
+/// both, no credential reaches the agent: not the server's token in what it is told, nor in what
+/// it is started with.
+#[gpui::test]
+fn the_agent_is_told_the_cli_target_of_the_graph_shown_and_no_token(cx: &mut TestAppContext) {
+    use graph_store::graph_list::{Address, Entry, GraphList, Origin};
+    use graph_store::operator_file::{OperatorFile, TARGET_ADD};
+
+    const TOKEN: &str = "og-secret-token-of-the-server";
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = started.clone();
+    // Absolute on every platform: the file is read relative to its folder.
+    let file = std::env::temp_dir()
+        .join("omnigraph-home")
+        .join("config.yaml");
+    let mut list = GraphList::new();
+    list.add(Entry::new(
+        Address::server("https://studio.test", "notes").unwrap(),
+        Origin::Config {
+            key: "studio-test".into(),
+            file: file.clone(),
+        },
+    ));
+    list.add(Entry::new(
+        Address::server("https://studio.test", "scratch").unwrap(),
+        Origin::Manual,
+    ));
+    let operator = OperatorFile::parse(
+        file,
+        "version: 1\ntargets:\n  studio-test:\n    kind: server\n    endpoint: \
+         https://studio.test/\n    auth: {provider: anonymous}\n",
+    );
+    cx.update(|_, cx| {
+        graph_store::ConnectionRegistry::init_with_for_tests(
+            http_client::FakeHttpClient::with_404_response(),
+            std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+            list,
+            operator,
+            cx,
+        );
+        cx.set_global(crate::live::TestPrograms(Box::new(move || {
+            Box::new(Capturing(
+                Box::new(
+                    agent_provider::DemoProvider {
+                        clock: std::sync::Arc::new(agent_provider::SystemClock),
+                    }
+                    .replay(std::time::Duration::ZERO),
+                ),
+                kept.clone(),
+            ))
+        })));
+        studio_settings::update(cx, |settings| settings.control.enabled = true);
+    });
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let handle = cx.update(|window, _| window.window_handle());
+    let given = |cx: &mut VisualTestContext| live.read_with(cx, |live, _| live.given.clone());
+    let server = graph_store::ServerEntry {
+        name: "test".into(),
+        url: "https://studio.test".into(),
+        source: graph_store::ServerSource::Environment,
+        cluster: None,
+        known_graphs: Vec::new(),
+    };
+    let connection = cx.new(|_| {
+        graph_store::Connection::new(
+            server,
+            Some(TOKEN.into()),
+            http_client::FakeHttpClient::with_404_response(),
+        )
+        .unwrap()
+    });
+    let show_and_say = |graph: &str, text: &str, cx: &mut VisualTestContext| {
+        let session =
+            cx.new(|cx| GraphSession::new(connection.clone(), graph.into(), "main".into(), cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_session(session, window, cx)
+        });
+        cx.run_until_parked();
+        let text = text.to_owned();
+        live.update(cx, |live, cx| live.say(text, Some(handle), cx));
+        cx.run_until_parked();
+    };
+
+    show_and_say("notes", "Read the notes.", cx);
+    until(cx, |cx| given(cx).len() == 1);
+    let named = given(cx)[0].context.clone().expect("the window");
+    assert!(
+        named.contains(r#""cli":{"target":"studio-test","graph":"notes"}"#),
+        "{named}"
+    );
+
+    show_and_say("scratch", "And the scratch graph?", cx);
+    until(cx, |cx| given(cx).len() == 2);
+    let none = given(cx)[1].context.clone().expect("the window changed");
+    assert!(
+        none.contains(r#""graph":"server:https://studio.test/scratch""#),
+        "{none}"
+    );
+    assert!(none.contains(r#""cli":null"#), "{none}");
+
+    let launched = live
+        .read_with(cx, |live, _| live.launched().cloned())
+        .unwrap();
+    let told = launched.context.instructions();
+    // Finding 4: never told to add a target, which fails for a token over plain HTTP and is left
+    // behind in the person's file; with no target, it says it cannot read the graph and asks.
+    assert!(!told.contains(TARGET_ADD), "{told}");
+    assert!(told.contains("When `cli` is null, you cannot read or write that graph's data"));
+    assert!(told.contains("`omnigraph <command> --target <target> --graph <graph>`"));
+    for said in [
+        &named,
+        &none,
+        &told,
+        &format!("{:?}", started.lock().unwrap()),
+    ] {
+        assert!(
+            !said.contains(TOKEN),
+            "no credential reaches the agent: {said}"
+        );
+    }
+}
+
+/// Spec 056, "The agent knows it's in Studio": while the person lets programs control Studio, a
+/// live agent starts told so, with the window its first message came from, Studio's data
+/// directory and the folder of Studio's own command. Each message carries the window's
+/// description, as `omnigraph-studio view --window` gives it, only when it changed since the
+/// generation was last told, and its chip says what was shared. Turning control off is a change
+/// of scope: the running generation ends, the next is told it may not control Studio, and no
+/// description goes with a message, nor does a chip show.
+#[gpui::test]
+fn the_agent_is_told_of_studio_and_what_the_person_looks_at_while_control_is_on(
+    cx: &mut TestAppContext,
+) {
+    let folder = tempfile::tempdir().unwrap();
+    let command = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = started.clone();
+    cx.update(|_, cx| {
+        cx.set_global(crate::live::TestPrograms(Box::new(move || {
+            Box::new(Capturing(
+                Box::new(
+                    agent_provider::DemoProvider {
+                        clock: std::sync::Arc::new(agent_provider::SystemClock),
+                    }
+                    .replay(std::time::Duration::ZERO),
+                ),
+                kept.clone(),
+            ))
+        })));
+        studio_settings::update(cx, |settings| settings.control.enabled = true);
+        crate::set_studio_command(Some(command.path().to_owned()), cx);
+    });
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let handle = cx.update(|window, _| window.window_handle());
+    let id = studio_workspace::workspace_snapshot::window_id(handle);
+    let say = |text: &str, cx: &mut VisualTestContext| {
+        let text = text.to_owned();
+        live.update(cx, |live, cx| live.say(text, Some(handle), cx));
+        cx.run_until_parked();
+    };
+    let given = |cx: &mut VisualTestContext| live.read_with(cx, |live, _| live.given.clone());
+
+    say("What am I looking at?", cx);
+    until(cx, |cx| given(cx).len() == 1);
+    let control = agent_provider::StudioControl {
+        window: Some(id.clone()),
+        data_dir: studio_settings::data_dir(),
+        command: Some(command.path().to_owned()),
+    };
+    let launched = live
+        .read_with(cx, |live, _| live.launched().cloned())
+        .unwrap();
+    assert_eq!(launched.context.control, Some(control.clone()));
+    assert_eq!(
+        started.lock().unwrap()[0].context,
+        launched.context,
+        "the program was started with it"
+    );
+    let first = &given(cx)[0];
+    assert_eq!(first.text, "What am I looking at?");
+    let context = first.context.as_deref().expect("what the window shows");
+    assert!(context.starts_with("<studio-context>"), "{context}");
+    assert!(context.contains(&format!("\"id\":\"{id}\"")), "{context}");
+    assert_eq!(
+        last_chip(&live, cx).as_deref(),
+        Some("Looking at: a window with no graph")
+    );
+
+    say("And now?", cx);
+    until(cx, |cx| given(cx).len() == 2);
+    assert_eq!(
+        given(cx)[1].context,
+        None,
+        "nothing changed, nothing is said"
+    );
+    assert_eq!(last_chip(&live, cx), None);
+
+    // The window shows a graph now: the next message says so.
+    let http = http_client::FakeHttpClient::create(|_| async {
+        Ok(http_client::http::Response::builder()
+            .status(404)
+            .body(http_client::AsyncBody::default())
+            .unwrap())
+    });
+    let server = graph_store::ServerEntry {
+        name: "test".into(),
+        url: "https://studio.test".into(),
+        source: graph_store::ServerSource::Environment,
+        cluster: None,
+        known_graphs: Vec::new(),
+    };
+    let connection = cx.new(|_| graph_store::Connection::new(server, None, http).unwrap());
+    let notes = cx.new(|cx| GraphSession::new(connection, "notes".into(), "main".into(), cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_session(notes, window, cx)
+    });
+    cx.run_until_parked();
+    say("And here?", cx);
+    until(cx, |cx| given(cx).len() == 3);
+    let third = given(cx)[2].context.clone().expect("the window changed");
+    assert!(third.contains("notes"), "{third}");
+    assert_eq!(
+        last_chip(&live, cx).as_deref(),
+        Some("Looking at: notes, main")
+    );
+    // The chip is kept with the message, and read back with it.
+    let saved = live.read_with(cx, |live, _| {
+        sessions::snapshot(&live.conversation, std::time::Instant::now())
+    });
+    let user = saved
+        .iter()
+        .rev()
+        .find(|entry| matches!(&***entry, sessions::SavedEntry::User { .. }))
+        .unwrap();
+    let json = serde_json::to_string(&**user).unwrap();
+    assert!(
+        json.contains("\"shared\":\"Looking at: notes, main\""),
+        "{json}"
+    );
+    let read: sessions::SavedEntry = serde_json::from_str(&json).unwrap();
+    assert_eq!(&read, &**user);
+
+    // Control off: the generation it was started for ends, and the next is told it may not.
+    cx.update(|_, cx| studio_settings::update(cx, |s| s.control.enabled = false));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| {
+            live.launched().is_none() && !live.conversation.is_running()
+        })
+    });
+    say("Still there?", cx);
+    until(cx, |cx| given(cx).len() == 4);
+    let launched = live
+        .read_with(cx, |live, _| live.launched().cloned())
+        .unwrap();
+    assert_eq!(launched.context.control, None);
+    assert_eq!(
+        started.lock().unwrap().last().unwrap().context.control,
+        None
+    );
+    assert_eq!(given(cx)[3].context, None);
+    assert_eq!(last_chip(&live, cx), None);
+}
+
+/// Findings 3, 13 and 22 of the agents' stress test (2026-12-17): the context of a message names
+/// the shown graph's schema by its identifiers, and the other windows by their ids, graphs and
+/// branches, so the agent can pass `--window` for a graph its own window does not show. A
+/// window whose description passes the context's bound is cut inside, its longest lists first,
+/// never past the bound, `left_out` says what went, and the chip says it in words.
+#[gpui::test]
+fn the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.control.enabled = true));
+    // A schema far past the context's 32 KiB.
+    let dense: String = (0..400)
+        .map(|t| {
+            let properties: String = (0..8)
+                .map(|p| format!("  property_{p}: String?\n"))
+                .collect();
+            format!("node Type{t:03} {{\n  slug: String @key\n{properties}}}\n")
+        })
+        .collect();
+    let (shown, _served) =
+        graph_store::test_server::followed_session(&dense, |_| serde_json::json!([]), cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_session(shown, window, cx)
+    });
+    let server = graph_store::ServerEntry {
+        name: "test".into(),
+        url: "https://studio.test".into(),
+        source: graph_store::ServerSource::Environment,
+        cluster: None,
+        known_graphs: Vec::new(),
+    };
+    let connection = cx.new(|_| {
+        graph_store::Connection::new(
+            server,
+            None,
+            http_client::FakeHttpClient::with_404_response(),
+        )
+        .unwrap()
+    });
+    let topics = cx.new(|cx| GraphSession::new(connection, "topics".into(), "main".into(), cx));
+    let opening = cx.update(|_, cx| {
+        cx.open_window(Default::default(), |window, cx| {
+            cx.new(|cx| Workspace::new(window, cx))
+        })
+    });
+    cx.run_until_parked();
+    let other = gpui::block_on(opening).unwrap();
+    other
+        .update(cx, |workspace, window, cx| {
+            workspace.set_session(topics, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let other_id = studio_workspace::workspace_snapshot::window_id(other.into());
+
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let handle = cx.update(|window, _| window.window_handle());
+    let given = |cx: &mut VisualTestContext| live.read_with(cx, |live, _| live.given.clone());
+    let say = |text: &str, cx: &mut VisualTestContext| {
+        let text = text.to_owned();
+        live.update(cx, |live, cx| live.say(text, Some(handle), cx));
+        cx.run_until_parked();
+    };
+
+    // The dense window: cut inside, the other windows first.
+    say("What am I looking at?", cx);
+    until(cx, |cx| given(cx).len() == 1);
+    let context = given(cx)[0].context.clone().expect("the window");
+    assert!(
+        context.len() <= agent_provider::BUDGET.context_bytes,
+        "{}",
+        context.len()
+    );
+    assert!(
+        context.contains(
+            r#""schema":{"state":"loaded","nodes":[{"type":"Type000","key":"slug","properties":[{"name":"slug","type":"String"},"#
+        ),
+        "{context}"
+    );
+    assert!(context.contains(r#""panes":[{"#), "{context}");
+    assert!(
+        context.contains(r#""left_out":[{"path":"/windows/0/schema/nodes","count":"#),
+        "{context}"
+    );
+    assert!(
+        context.contains(r#""others":[{"id":"#),
+        "the other window stays named while the window's long lists give way: {context}"
+    );
+    let chip = last_chip(&live, cx).unwrap();
+    assert!(
+        chip.starts_with("Looking at: knowledge, main · ") && chip.ends_with(" items left out"),
+        "{chip}"
+    );
+
+    // A window within the bound names the others.
+    let server = graph_store::ServerEntry {
+        name: "test".into(),
+        url: "https://studio.test".into(),
+        source: graph_store::ServerSource::Environment,
+        cluster: None,
+        known_graphs: Vec::new(),
+    };
+    let connection = cx.new(|_| {
+        graph_store::Connection::new(
+            server,
+            None,
+            http_client::FakeHttpClient::with_404_response(),
+        )
+        .unwrap()
+    });
+    let scratch = cx.new(|cx| GraphSession::new(connection, "scratch".into(), "main".into(), cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_session(scratch, window, cx)
+    });
+    cx.run_until_parked();
+    say("Open the Topic cards.", cx);
+    until(cx, |cx| given(cx).len() == 2);
+    let context = given(cx)[1].context.clone().expect("the window changed");
+    let others = format!(r#""others":[{{"id":"{other_id}","focused":"#);
+    assert!(context.contains(&others), "{context}");
+    assert!(
+        context.contains(r#""graph":"server:https://studio.test/topics","branch":"main"}]"#),
+        "{context}"
+    );
+    assert!(!context.contains("left_out"), "{context}");
+    assert_eq!(
+        last_chip(&live, cx).as_deref(),
+        Some("Looking at: scratch, main")
     );
 }

@@ -1,7 +1,7 @@
 {"recording": 1, "program": "codex", "origin": "authored", "note": "authored in codex-cli 0.170.0's app-server dialect: interleaved streams, streamed output, a recorded interrupt"}
 {"seq": 1, "ms": 0, "dir": "in", "line": "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"omnigraph-studio\",\"title\":\"Omnigraph Studio\",\"version\":\"<varies>\"},\"capabilities\":null}}"}
 {"seq": 2, "ms": 0, "dir": "in", "line": "{\"method\":\"initialized\"}"}
-{"seq": 3, "ms": 0, "dir": "in", "line": "{\"id\":2,\"method\":\"thread/start\",\"params\":{\"cwd\":\"<varies>\",\"approvalPolicy\":\"untrusted\",\"sandbox\":\"read-only\",\"approvalsReviewer\":\"user\"}}"}
+{"seq": 3, "ms": 0, "dir": "in", "line": "{\"id\":2,\"method\":\"thread/start\",\"params\":{\"cwd\":\"<varies>\",\"approvalPolicy\":\"untrusted\",\"sandbox\":\"read-only\",\"approvalsReviewer\":\"user\",\"developerInstructions\":\"<varies>\"}}"}
 {"seq": 4, "ms": 120, "dir": "out", "line": "{\"id\":1,\"result\":{\"userAgent\":\"codex_cli_rs/0.170.0\"}}"}
 {"seq": 5, "ms": 180, "dir": "out", "line": "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_rec\"},\"model\":\"gpt-5.5-codex\",\"modelProvider\":\"openai\",\"cwd\":\"<varies>\",\"approvalPolicy\":\"untrusted\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"readOnly\",\"networkAccess\":false}}}"}
 {"seq": 6, "ms": 180, "dir": "in", "line": "{\"id\":3,\"method\":\"turn/start\",\"params\":{\"threadId\":\"thr_rec\",\"input\":[{\"type\":\"text\",\"text\":\"Why is the build slow?\",\"text_elements\":[]}]}}"}

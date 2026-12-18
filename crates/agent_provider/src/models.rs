@@ -116,6 +116,25 @@ pub enum Pass {
     Field(Stage, &'static str),
 }
 
+impl Pass {
+    /// `value` as the arguments that pass it at launch; none for a field, or for no value.
+    pub(crate) fn args(self, value: Option<&str>) -> Vec<String> {
+        match (self, value) {
+            (Pass::Arg(flag), Some(value)) => vec![flag.to_owned(), value.to_owned()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Puts `value` into the parameters of a request at `stage`, when it is passed there.
+    pub(crate) fn field(self, stage: Stage, value: Option<&str>, params: &mut Value) {
+        if let (Pass::Field(at, field), Some(value)) = (self, value)
+            && at == stage
+        {
+            params[field] = Value::from(value);
+        }
+    }
+}
+
 /// How a provider's program is asked which models it has: the arguments that start it for the
 /// access a launch would have, and its dialect.
 pub(crate) struct Query {
@@ -154,13 +173,10 @@ pub struct Models {
 impl Models {
     /// The arguments that pass `model` and `effort` at launch, as the row says.
     pub(crate) fn args(&self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
-        let mut args = Vec::new();
-        for (pass, value) in [(self.model, model), (self.effort, effort)] {
-            if let (Pass::Arg(flag), Some(value)) = (pass, value) {
-                args.extend([flag.to_owned(), value.to_owned()]);
-            }
-        }
-        args
+        [(self.model, model), (self.effort, effort)]
+            .into_iter()
+            .flat_map(|(pass, value)| pass.args(value))
+            .collect()
     }
 
     /// Puts `model` and `effort` into the parameters of a request at `stage`, as the row says.
@@ -172,11 +188,7 @@ impl Models {
         params: &mut Value,
     ) {
         for (pass, value) in [(self.model, model), (self.effort, effort)] {
-            if let (Pass::Field(at, field), Some(value)) = (pass, value)
-                && at == stage
-            {
-                params[field] = Value::from(value);
-            }
+            pass.field(stage, value, params);
         }
     }
 }
@@ -208,7 +220,7 @@ pub fn ask(
     }
     let search = path::agent_path(stopped).ok_or(if stopped() { STOPPED } else { UNREAD_PATH })?;
     let program = path::locate(provider.program, &search).ok_or(NOT_FOUND)?;
-    let mut env = crate::env::built(provider.env, std::env::vars_os());
+    let mut env = crate::env::built(provider.env, std::env::vars_os(), &[]);
     env.insert(OsString::from("PATH"), search);
     let cwd = folder
         .filter(|folder| folder.is_dir())

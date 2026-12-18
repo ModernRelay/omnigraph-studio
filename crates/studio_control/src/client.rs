@@ -34,6 +34,17 @@ pub const EXIT_WINDOW: i32 = 3;
 /// Studio is not running, or its control socket cannot be reached.
 pub const EXIT_UNREACHABLE: i32 = 4;
 
+/// The variable that names the window `view` and `do` act in when no `--window` is given: Studio
+/// sets it for the agent its agent panel runs, to the panel's window (spec 056, "The agent knows
+/// it's in Studio"). An explicit `--window` wins; a window it names that Studio does not have is
+/// `window_not_found`, never the window in front.
+pub const WINDOW_VAR: &str = "OMNIGRAPH_STUDIO_WINDOW";
+
+/// The variable that says who is calling, so Studio can name who acted: Studio sets it for the
+/// agent its agent panel runs ("Agent panel"; spec 056). Named here, beside the command's other
+/// variable; the client that reads it is PR #239's (`caller::ENV`, which takes this name).
+pub const CALLER_VAR: &str = "OMNIGRAPH_STUDIO_CALLER";
+
 const SUBCOMMANDS: [&str; 8] = [
     "actions", "describe", "view", "do", "events", "skill", "help", "--help",
 ];
@@ -54,6 +65,10 @@ Commands that need no running Studio:
   actions [--json]                 The actions offered to agents
   describe <name> [--json]         One action: what it does, its arguments
   skill show                       The guide for agents
+
+--window takes a window's id or the graph key it shows. Without it, `view` and
+`do` act in the window $OMNIGRAPH_STUDIO_WINDOW names when it is set (Studio's
+agent panel sets it for its agent), else in the window in front.
 
 Studio's palette command \"Studio: install command\" puts omnigraph-studio on PATH.
 
@@ -104,8 +119,11 @@ pub fn run(args: &[String], launches_app: impl Fn(&str) -> bool) -> Option<i32> 
         )),
         Launch::Client => {
             let place = Place::of(&studio_settings::data_dir());
+            let window = std::env::var(WINDOW_VAR)
+                .ok()
+                .filter(|window| !window.is_empty());
             let mut out = std::io::stdout().lock();
-            Some(command(args, &place, &mut out, &mut err))
+            Some(command(args, &place, window.as_deref(), &mut out, &mut err))
         }
     }
 }
@@ -116,9 +134,16 @@ pub fn run(args: &[String], launches_app: impl Fn(&str) -> bool) -> Option<i32> 
 /// it for ever.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() + 5);
 
-/// One subcommand, writing to `out` and `err`; its exit code.
-pub fn command(args: &[String], place: &Place, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    command_within(args, place, ANSWER_WAIT, out, err)
+/// One subcommand, writing to `out` and `err`; its exit code. `window` is the window `view` and
+/// `do` act in when the command line names none ([`WINDOW_VAR`]).
+pub fn command(
+    args: &[String],
+    place: &Place,
+    window: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    command_within(args, place, window, ANSWER_WAIT, out, err)
 }
 
 /// [`command`], waiting at most `wait` for each answer, but for the events after a stream's
@@ -126,14 +151,20 @@ pub fn command(args: &[String], place: &Place, out: &mut dyn Write, err: &mut dy
 pub fn command_within(
     args: &[String],
     place: &Place,
+    window: Option<&str>,
     wait: Duration,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let parsed = match Parsed::from(args) {
+    let mut parsed = match Parsed::from(args) {
         Ok(parsed) => parsed,
         Err(message) => return usage(err, &message),
     };
+    // The window named on the command line wins; else the one the caller was given. Only the
+    // commands that take a window use it, so it never makes another command a usage error.
+    if parsed.window.is_none() && matches!(parsed.command.as_str(), "view" | "do") {
+        parsed.window = window.map(str::to_owned);
+    }
     let result = match parsed.command.as_str() {
         "help" | "--help" => write!(out, "{USAGE}").map(|()| EXIT_DONE),
         "actions" => actions(&parsed, out, err),
@@ -343,7 +374,10 @@ pub(crate) fn first_sentence(text: &str) -> String {
 }
 
 /// `tab=<string> [beside=<boolean>]`: each argument, required ones first, optional in
-/// brackets.
+/// brackets. Those whose values are lists or objects go together in one `--args` word
+/// (`[--args '{"filters": <array>, "sort": <SavedSort>}']`), never as `key='{…}'`: a quote that
+/// begins inside a word and holds `{…,…}` reads as a brace expansion to some agents' permission
+/// checks, which then ask the person (spec 056, "One word for an action's lists and objects").
 pub(crate) fn arguments_line(schema: &Value) -> String {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return String::new();
@@ -353,15 +387,40 @@ pub(crate) fn arguments_line(schema: &Value) -> String {
         .and_then(Value::as_array)
         .map(|names| names.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let mut parts: Vec<(bool, String)> = properties
-        .iter()
-        .map(|(name, property)| {
-            let kind = kind_label(property, schema);
-            let needed = required.contains(&name.as_str());
-            let part = format!("{name}=<{kind}>");
-            (!needed, if needed { part } else { format!("[{part}]") })
-        })
-        .collect();
+    let mut parts: Vec<(bool, String)> = Vec::new();
+    let mut structured: Vec<(bool, String)> = Vec::new();
+    for (name, property) in properties {
+        let kind = kind(property, schema);
+        let needed = required.contains(&name.as_str());
+        if kind.structured {
+            structured.push((needed, format!("\"{name}\": <{}>", kind.label)));
+        } else {
+            let part = format!("{name}=<{}>", kind.label);
+            parts.push((!needed, if needed { part } else { format!("[{part}]") }));
+        }
+    }
+    if !structured.is_empty() {
+        let any_needed = structured.iter().any(|(needed, _)| *needed);
+        let keys: Vec<String> = structured
+            .into_iter()
+            .map(|(needed, key)| {
+                if needed || !any_needed {
+                    key
+                } else {
+                    format!("[{key}]")
+                }
+            })
+            .collect();
+        let part = format!("--args '{{{}}}'", keys.join(", "));
+        parts.push((
+            !any_needed,
+            if any_needed {
+                part
+            } else {
+                format!("[{part}]")
+            },
+        ));
+    }
     parts.sort_by_key(|(optional, _)| *optional);
     parts
         .into_iter()
@@ -370,20 +429,34 @@ pub(crate) fn arguments_line(schema: &Value) -> String {
         .join(" ")
 }
 
-fn kind_label(property: &Value, root: &Value) -> String {
+/// What an argument holds, as the client says it.
+struct Kind {
+    /// `string`, `boolean`, `a|b` for an enumeration, `array`, or a definition's name.
+    label: String,
+    /// Whether its values are lists or objects, so it goes in the `--args` word.
+    structured: bool,
+}
+
+fn kind(property: &Value, root: &Value) -> Kind {
     if let Some(reference) = property.get("$ref").and_then(Value::as_str) {
         let name = reference.rsplit('/').next().unwrap_or("object");
         let defined = root.get("$defs").and_then(|defs| defs.get(name));
-        return match defined
+        if let Some(values) = defined
             .and_then(|d| d.get("enum"))
             .and_then(Value::as_array)
         {
-            Some(values) => values
-                .iter()
-                .map(|value| value.as_str().map_or(value.to_string(), str::to_owned))
-                .collect::<Vec<_>>()
-                .join("|"),
-            None => format!("{name} as JSON"),
+            return Kind {
+                label: values
+                    .iter()
+                    .map(|value| value.as_str().map_or(value.to_string(), str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                structured: false,
+            };
+        }
+        return Kind {
+            label: name.to_owned(),
+            structured: defined.is_none_or(|defined| kind(defined, root).structured),
         };
     }
     for key in ["anyOf", "oneOf"] {
@@ -392,10 +465,10 @@ fn kind_label(property: &Value, root: &Value) -> String {
                 .iter()
                 .find(|choice| choice.get("type") != Some(&json!("null")))
         {
-            return kind_label(choice, root);
+            return kind(choice, root);
         }
     }
-    let kind = match property.get("type") {
+    let label = match property.get("type") {
         Some(Value::String(kind)) => kind.clone(),
         Some(Value::Array(kinds)) => kinds
             .iter()
@@ -403,27 +476,74 @@ fn kind_label(property: &Value, root: &Value) -> String {
             .find(|kind| *kind != "null")
             .unwrap_or("value")
             .to_owned(),
+        _ if property.get("properties").is_some() => "object".to_owned(),
         _ => "value".to_owned(),
     };
-    match kind.as_str() {
-        "array" | "object" => format!("{kind} as JSON"),
-        _ => kind,
+    Kind {
+        structured: matches!(label.as_str(), "array" | "object"),
+        label,
     }
 }
 
-/// An example command line, from the registry's example arguments.
+/// An example command line, a call that makes sense as it is: the registry's example arguments
+/// (the required ones), text, numbers and booleans as `key=value`, and those whose values are
+/// lists or objects in one `--args` word. When none of those is required, the first optional
+/// one, in the schema's order, shows the form, and no other: two optional ones may be
+/// alternatives (`ShowSetInCards`' `filters` and `ids`). A list gets one item.
 pub(crate) fn example_line(description: &Description) -> String {
     let mut line = format!("omnigraph-studio do {}", description.name);
     if let Some(example) = description.example.as_object() {
         for (key, value) in example {
-            let value = match value {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            };
-            line.push_str(&format!(" {key}={}", shell_quoted(&value)));
+            match value {
+                Value::Array(_) | Value::Object(_) => {}
+                Value::String(text) => line.push_str(&format!(" {key}={}", shell_quoted(text))),
+                other => line.push_str(&format!(" {key}={other}")),
+            }
         }
     }
+    let root = &description.args;
+    let mut structured = serde_json::Map::new();
+    if let Some(properties) = root.get("properties").and_then(Value::as_object) {
+        let lists_and_objects: Vec<(&String, &Value)> = properties
+            .iter()
+            .filter(|(_, property)| kind(property, root).structured)
+            .collect();
+        let required = |key: &String| description.example.get(key).is_some();
+        let shown: Vec<&(&String, &Value)> =
+            if lists_and_objects.iter().any(|(key, _)| required(key)) {
+                lists_and_objects
+                    .iter()
+                    .filter(|(key, _)| required(key))
+                    .collect()
+            } else {
+                lists_and_objects.iter().take(1).collect()
+            };
+        for (key, property) in shown {
+            let value = match items(property) {
+                Some(items) => json!([registry::example(items, root)]),
+                None => registry::example(property, root),
+            };
+            structured.insert((*key).clone(), value);
+        }
+    }
+    if !structured.is_empty() {
+        let json = Value::Object(structured).to_string();
+        line.push_str(&format!(" --args {}", shell_quoted(&json)));
+    }
     line
+}
+
+/// The schema of an array argument's items, through an optional one's `anyOf`.
+fn items(property: &Value) -> Option<&Value> {
+    property.get("items").or_else(|| {
+        ["anyOf", "oneOf"].iter().find_map(|key| {
+            property
+                .get(key)?
+                .as_array()?
+                .iter()
+                .find_map(|choice| choice.get("items"))
+        })
+    })
 }
 
 fn shell_quoted(text: &str) -> String {
@@ -474,8 +594,8 @@ fn arguments(parsed: &Parsed, description: &Description) -> Result<Value, String
         } else {
             serde_json::from_str(text).map_err(|_| {
                 format!(
-                    "`{key}` is {}, so its value is JSON: {text}",
-                    kind_label(property, &description.args)
+                    "`{key}` takes {}, so its value is JSON: {text}",
+                    kind(property, &description.args).label
                 )
             })?
         };
@@ -855,7 +975,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let place = Place::of(dir.path());
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = command(&line(args), &place, &mut out, &mut err);
+        let code = command(&line(args), &place, None, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -995,7 +1115,7 @@ mod tests {
         });
         let run = |args: &[&str]| {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = command(&line(args), &place, &mut out, &mut err);
+            let code = command(&line(args), &place, None, &mut out, &mut err);
             (
                 code,
                 String::from_utf8(out).unwrap(),
@@ -1034,6 +1154,87 @@ mod tests {
         assert!(out.contains("\"refused\""));
     }
 
+    /// The window the caller was given ([`WINDOW_VAR`], which Studio's agent panel sets for its
+    /// agent) is the one `view` and `do` name when the command line names none; `--window` wins
+    /// over it; one Studio does not have is `window_not_found` (exit 3), never the window in
+    /// front, which only a call naming no window at all gets. Commands that take no window are
+    /// not refused for it.
+    #[cfg(unix)]
+    #[test]
+    fn the_window_the_caller_was_given_is_the_default() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::transport::{Limits, Watch, serve};
+
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place::of(dir.path());
+        let listener = endpoint::listen(&place).unwrap();
+        let (sender, calls) = smol::channel::bounded(8);
+        serve(
+            Arc::new(listener),
+            Limits::default(),
+            sender,
+            Arc::new(Watch::new(true)),
+            |_| json!({"registry": crate::registry_revision()}),
+        );
+        // What each call named, as Studio received it: `null` for none.
+        let named = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let naming = named.clone();
+        std::thread::spawn(move || {
+            while let Ok(pending) = calls.recv_blocking() {
+                let window = pending.call.params["window"].clone();
+                naming.lock().unwrap().push(window.clone());
+                let answer = match window.as_str() {
+                    // Studio's own rule (`resolve`): an id it does not have is not found.
+                    Some("window:9") => Err(CallError::new(
+                        Code::WindowNotFound,
+                        "Studio has no window window:9.",
+                    )),
+                    Some(id) => Ok(json!({"window": id, "revision": 7, "changed": {}})),
+                    None => Ok(json!({"window": "window:1", "revision": 7, "changed": {}})),
+                };
+                pending.answer(answer);
+            }
+        });
+        let run = |args: &[&str], given: Option<&str>| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command(&line(args), &place, given, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let last = || named.lock().unwrap().last().cloned().unwrap();
+        let close = ["do", "studio::CloseTab", "tab=tab:3"];
+
+        let (code, out) = run(&close, Some("window:4"));
+        assert_eq!(code, EXIT_DONE);
+        assert_eq!(
+            last(),
+            json!("window:4"),
+            "the given window, with no --window"
+        );
+        assert!(out.contains("in window:4"), "{out}");
+        assert_eq!(run(&["view", "--json"], Some("window:4")).0, EXIT_DONE);
+        assert_eq!(last(), json!("window:4"));
+
+        let mut explicit = close.to_vec();
+        explicit.extend(["--window", "window:2"]);
+        assert_eq!(run(&explicit, Some("window:4")).0, EXIT_DONE);
+        assert_eq!(last(), json!("window:2"), "--window wins");
+
+        assert_eq!(run(&close, Some("window:9")).0, EXIT_WINDOW);
+        assert_eq!(last(), json!("window:9"), "never the window in front");
+
+        assert_eq!(run(&close, None).0, EXIT_DONE);
+        assert_eq!(last(), Value::Null, "Studio picks only when none is named");
+
+        let calls = named.lock().unwrap().len();
+        assert_eq!(run(&["actions"], Some("window:4")).0, EXIT_DONE);
+        assert_eq!(
+            named.lock().unwrap().len(),
+            calls,
+            "`actions` asks Studio nothing"
+        );
+    }
+
     /// The client waits a bounded time for each answer: a Studio that took the connection and
     /// then answers nothing (stopped, or no longer serving it) gives `timeout` at the deadline,
     /// for a call, the `help` before a `do`, and an `events` stream's first answer, rather than a
@@ -1059,7 +1260,7 @@ mod tests {
             std::thread::spawn(move || {
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let wait = Duration::from_millis(300);
-                let code = command_within(&called, &place, wait, &mut out, &mut err);
+                let code = command_within(&called, &place, None, wait, &mut out, &mut err);
                 sender.send((code, String::from_utf8(err).unwrap())).ok();
             });
             let (code, err) = done
@@ -1118,7 +1319,7 @@ mod tests {
         }
         let run = |place: &Place, args: &[&str]| {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = command(&line(args), place, &mut out, &mut err);
+            let code = command(&line(args), place, None, &mut out, &mut err);
             (code, String::from_utf8(err).unwrap())
         };
         let view = ["view"];
@@ -1199,6 +1400,104 @@ mod tests {
             arguments(&parsed, &description).unwrap(),
             json!({"index": 2, "beside": true})
         );
+    }
+
+    /// Spec 056, "One word for an action's lists and objects": an action's lists and objects
+    /// are shown, and given in its example, in one whole `--args` word, never as `key='{…}'`,
+    /// a quote begun inside a word that some agents' permission checks take for a brace
+    /// expansion; text, numbers and booleans stay `key=value`. Every example line, split as a
+    /// shell splits it, is arguments the client reads and the schema takes.
+    #[test]
+    fn lists_and_objects_are_given_in_one_args_word() {
+        let (_, out, _) = alone(&["describe", "studio_graph::ShowSetInCards"]);
+        assert!(
+            out.contains(
+                "Arguments: title=<string> type_name=<string> [at_commit=<string>] \
+                 [snapshot=<string>] [select=<string>] [preview=<boolean>] \
+                 [--args '{\"filters\": <array>, \"sort\": <SavedSort>, \"ids\": <array>}']\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "Example: omnigraph-studio do studio_graph::ShowSetInCards title='<title>' \
+                 type_name='<type_name>' --args '{\"filters\":[{\"property\":\"<property>\",\
+                 \"op\":\"eq\",\"value\":\"<value>\"}]}'\n"
+            ),
+            "{out}"
+        );
+        let (_, out, _) = alone(&["describe", "studio_graph::CreateView"]);
+        assert!(
+            out.contains(
+                "Arguments: graph=<string> --args '{\"view\": <SavedView>}' \
+                 [idempotency_key=<string>]\n"
+            ),
+            "{out}"
+        );
+        // Text, numbers and booleans alone: as they were.
+        let (_, out, _) = alone(&["describe", "studio::OpenViewAt"]);
+        assert!(
+            out.contains("Arguments: index=<integer> [beside=<boolean>]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Example: omnigraph-studio do studio::OpenViewAt index=0\n"),
+            "{out}"
+        );
+
+        for description in registry::offered() {
+            let example = example_line(&description);
+            let arguments_said = arguments_line(&description.args);
+            for said in [&example, &arguments_said] {
+                assert!(
+                    !said.contains("='{") && !said.contains("='["),
+                    "{}: {said}",
+                    description.name
+                );
+            }
+            // At most one optional list or object: two may be alternatives.
+            let args_word = example.split_once(" --args ").map(|(_, json)| json);
+            if let Some(json) = args_word {
+                let given: Value = serde_json::from_str(json.trim_matches('\'')).unwrap();
+                let optional = given
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .filter(|key| description.example.get(key.as_str()).is_none())
+                    .count();
+                assert!(optional <= 1, "{example}");
+            }
+            let words = shell_words(&example);
+            assert_eq!(&words[..3], ["omnigraph-studio", "do", description.name]);
+            let parsed = Parsed::from(&words[1..]).unwrap();
+            let args = arguments(&parsed, &description).unwrap();
+            assert_eq!(check(&args, &description.args), Ok(()), "{example}");
+        }
+    }
+
+    /// A line's words as a POSIX shell splits them, for lines of single-quoted words.
+    fn shell_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word: Option<String> = None;
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' => words.extend(word.take()),
+                '\'' => {
+                    let text = word.get_or_insert_with(String::new);
+                    for c in chars.by_ref() {
+                        if c == '\'' {
+                            break;
+                        }
+                        text.push(c);
+                    }
+                }
+                '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
+                c => word.get_or_insert_with(String::new).push(c),
+            }
+        }
+        words.extend(word);
+        words
     }
 
     /// A `do` answer reads as a line.

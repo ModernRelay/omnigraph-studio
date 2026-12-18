@@ -17,11 +17,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_provider::{
-    Access, AgentEvent, Answer, Command, Decision, DemoProvider, InteractionId, PromptContext,
-    Provider, ProviderId, Session, SessionConfig,
+    Access, AgentEvent, Answer, Command, Decision, DemoProvider, InteractionId, Message,
+    PromptContext, Provider, ProviderId, Session, SessionConfig,
 };
 use editor::MultiBuffer;
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task, WeakEntity};
+use gpui::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, Global, Task, WeakEntity,
+};
 use markdown::Markdown;
 use studio_ui::motion as studio_motion;
 
@@ -115,6 +117,16 @@ pub struct LiveSession {
     /// The running generation's launch configuration: what its program was started with,
     /// fixed until it ends. `None` while no program runs.
     launched: Option<LaunchConfig>,
+    /// The window the person last wrote from: the window the next generation's command acts
+    /// in, and the one whose description goes with each message (spec 056).
+    window: Option<AnyWindowHandle>,
+    /// What the running generation was last told the person is looking at: one window of the
+    /// workspace snapshot. A message carries it again only once it has changed; a new
+    /// generation is told afresh.
+    shared: Option<studio_workspace::workspace_snapshot::WorkspaceSnapshot>,
+    /// Each message given to a program, as it was given, for tests.
+    #[cfg(test)]
+    pub(crate) given: Vec<Message>,
     /// The running generation as its session's assembler names it, which every interaction it
     /// asks carries (`InteractionId::generation`).
     generation: Option<agent_provider::Generation>,
@@ -153,8 +165,8 @@ pub struct LiveSession {
     outbox: VecDeque<Outgoing>,
     tickets: u64,
     /// While a session the list showed from its index is read in full: the messages written
-    /// meanwhile, sent once it is.
-    opening: Option<Vec<String>>,
+    /// meanwhile, and the window each came from, sent once it is.
+    opening: Option<Vec<(String, Option<AnyWindowHandle>)>>,
     /// The kept form of each of its entries from `lead` on, as last taken: what the store is
     /// given, shared, and what its journal's records are made from.
     kept: Vec<Arc<SavedEntry>>,
@@ -179,7 +191,7 @@ pub struct LiveSession {
 
 /// A message the person sent, waiting for the save that holds it to land.
 struct Outgoing {
-    text: String,
+    message: Message,
     ticket: u64,
     landed: Option<Result<(), String>>,
 }
@@ -398,6 +410,10 @@ impl LiveSession {
             resuming: false,
             lock: None,
             launched: None,
+            window: None,
+            shared: None,
+            #[cfg(test)]
+            given: Vec::new(),
             generation: None,
             ending: None,
             store,
@@ -490,8 +506,8 @@ impl LiveSession {
             rows,
         });
         self.after_change(cx);
-        for text in waiting {
-            self.say(text, cx);
+        for (text, from) in waiting {
+            self.say(text, from, cx);
         }
         self.release_if_idle(cx);
     }
@@ -647,6 +663,15 @@ impl LiveSession {
             .as_ref()
             .filter(|kept| kept.resumable(self.provider, self.demo, &folder))
             .map(|kept| kept.id.clone());
+        // The demo is told nothing; a live agent what the person lets it reach of Studio.
+        let context = if self.demo {
+            PromptContext::default()
+        } else {
+            cx.try_global::<LocalAgents>()
+                .cloned()
+                .unwrap_or_default()
+                .context(self.window)
+        };
         Ok(LaunchConfig {
             provider: self.provider,
             model: self.model.clone(),
@@ -658,6 +683,7 @@ impl LiveSession {
             // The demo is a replay, which records nothing.
             recording: !self.demo && agent_provider::recording_dir().is_some(),
             resume,
+            context,
         })
     }
 
@@ -671,6 +697,17 @@ impl LiveSession {
         self.launched
             .as_ref()
             .map_or(self.access, |launched| launched.access)
+    }
+
+    /// Whether the agent the panel shows may control Studio: the running generation's
+    /// launch says, else the setting, as the next one would start.
+    pub(crate) fn shown_control(&self, cx: &App) -> bool {
+        match &self.launched {
+            Some(launched) => launched.context.control.is_some(),
+            None => cx
+                .try_global::<LocalAgents>()
+                .is_some_and(|agents| agents.control),
+        }
     }
 
     /// The model the panel shows: the running generation's, else the next one's.
@@ -818,8 +855,7 @@ impl LiveSession {
             make_cwd: next.make_folder,
             access: next.access,
             resume: next.resume.clone(),
-            // The seam for what a later version tells the agent (the graphs open, for one).
-            context: PromptContext::default(),
+            context: next.context.clone(),
         };
         match self.provider_for(cx).start(config) {
             Ok(session) => {
@@ -1266,13 +1302,22 @@ impl LiveSession {
         }
     }
 
-    /// The person writes `text` to the agent, starting it if it is not running. The message is
-    /// written ahead: the agent is given it once the session's file holds it.
-    pub(crate) fn say(&mut self, text: String, cx: &mut Context<Self>) {
+    /// The person writes `text` to the agent from the window `from`, starting it if it is not
+    /// running. The message is written ahead: the agent is given it once the session's file
+    /// holds it, with what the person is looking at when that changed ([`Self::message`]).
+    pub(crate) fn say(
+        &mut self,
+        text: String,
+        from: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(waiting) = &mut self.opening {
-            waiting.push(text);
+            waiting.push((text, from));
             cx.notify();
             return;
+        }
+        if from.is_some() {
+            self.window = from;
         }
         let now = studio_motion::now(cx);
         // A message over the budget is refused here, where the person is, and not sent; the
@@ -1295,17 +1340,18 @@ impl LiveSession {
                 .conversation
                 .entries
                 .iter()
-                .any(|entry| matches!(entry.kind, EntryKind::User(_)))
+                .any(|entry| matches!(entry.kind, EntryKind::User { .. }))
             && self.next_launch(cx).is_ok_and(|next| next.resume.is_none())
         {
             self.conversation
                 .apply(AgentEvent::Notice(FRESH.to_owned()), now);
         }
-        self.conversation.push_user(text.clone(), now);
+        let (message, shared) = self.message(text.clone(), cx);
+        self.conversation.push_user_sharing(text, shared, now);
         self.tickets += 1;
         let ticket = self.tickets;
         self.outbox.push_back(Outgoing {
-            text,
+            message,
             ticket,
             landed: None,
         });
@@ -1330,6 +1376,36 @@ impl LiveSession {
         }
     }
 
+    /// `text` as the agent is given it, and what its chip says was shared: while the person lets
+    /// programs control Studio, a live agent is told what the window it was written from shows,
+    /// as the snapshot describes it, whenever that changed since the running generation was
+    /// last told (spec 056). Nothing while they do not, for the demo, or with no window.
+    fn message(&mut self, text: String, cx: &mut Context<Self>) -> (Message, Option<String>) {
+        let control = cx
+            .try_global::<LocalAgents>()
+            .is_some_and(|agents| agents.control);
+        let Some(window) = self.window.filter(|_| control && !self.demo) else {
+            return (text.into(), None);
+        };
+        let Some(now) = crate::looking::window_now(window, cx) else {
+            return (text.into(), None);
+        };
+        if self
+            .shared
+            .as_ref()
+            .is_some_and(|was| crate::looking::same(was, &now))
+        {
+            return (text.into(), None);
+        }
+        let within = crate::looking::within(&now);
+        let Ok(described) = serde_json::to_string(&within.json) else {
+            return (text.into(), None);
+        };
+        let chip = crate::looking::chip(&now, &within.left_out);
+        self.shared = Some(now);
+        (Message::looking_at(text, &described), Some(chip))
+    }
+
     /// Message `ticket`'s save landed, or failed: the messages at the front of the outbox
     /// whose saves landed are given to the agent, in the order sent; one that could not be
     /// kept is not sent, and the conversation says so.
@@ -1349,9 +1425,11 @@ impl LiveSession {
                 Some(Ok(())) => {
                     if self.ensure_session(cx)
                         && let Some(session) = &self.session
-                        && session.say(out.text)
+                        && session.say(out.message.clone())
                     {
                         self.accepted += 1;
+                        #[cfg(test)]
+                        self.given.push(out.message);
                     }
                 }
                 Some(Err(why)) => {
@@ -1542,6 +1620,8 @@ impl LiveSession {
         self.session = None;
         self.lock = None;
         self.launched = None;
+        // The next generation is told afresh what the person is looking at.
+        self.shared = None;
         self.generation = None;
         self.ending = None;
         self._events = None;

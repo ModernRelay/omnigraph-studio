@@ -433,9 +433,10 @@ pub fn offered() -> Vec<Description> {
 }
 
 /// A value of `schema`'s shape: an object with each required property, a placeholder string
-/// naming what it holds, the first of an enumeration, and the least of a number. `root` holds
-/// the definitions a `$ref` names.
-fn example(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::Value {
+/// naming what it holds (for text, or a property that takes any value), the first of an enumeration, and the least of a number. `root` holds
+/// the definitions a `$ref` names. The client (`studio_control`) writes its example command
+/// lines with it.
+pub fn example(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::Value {
     use serde_json::{Value, json};
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         let found = reference
@@ -483,7 +484,13 @@ fn example(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::
             for name in required {
                 let property = properties.and_then(|properties| properties.get(name));
                 let value = match property {
-                    Some(property) if property.get("type") == Some(&json!("string")) => {
+                    // Text, or any value (`true`, `{}`): a placeholder naming it.
+                    Some(property)
+                        if (property.get("type") == Some(&json!("string"))
+                            && property.get("enum").is_none())
+                            || property == &json!(true)
+                            || property == &json!({}) =>
+                    {
                         json!(format!("<{name}>"))
                     }
                     Some(property) => example(property, root),
@@ -625,6 +632,35 @@ pub fn dispatch(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), Refused> {
+    let action = runnable(name, args, cx)?;
+    window.dispatch_action(action, cx);
+    Ok(())
+}
+
+/// As [`dispatch`], but at `at`, the element that drew that focus handle, rather than at the
+/// window's keyboard: where another program's action acts, so the person's keyboard is not
+/// where it must be (spec 056, finding 2). Deferred as GPUI's own dispatch is.
+pub fn dispatch_at(
+    name: &str,
+    args: Option<serde_json::Value>,
+    at: &gpui::FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), Refused> {
+    let action = runnable(name, args, cx)?;
+    let at = at.clone();
+    window.defer(cx, move |window, cx| {
+        at.dispatch_action(action.as_ref(), window, cx)
+    });
+    Ok(())
+}
+
+/// The action `name` with `args`, while it is available.
+fn runnable(
+    name: &str,
+    args: Option<serde_json::Value>,
+    cx: &App,
+) -> Result<Box<dyn Action>, Refused> {
     let action = cx.build_action(name, args).map_err(|error| match error {
         gpui::ActionBuildError::NotFound { name } => Refused::Unknown(name.into()),
         error => Refused::Arguments(error.to_string()),
@@ -632,8 +668,7 @@ pub fn dispatch(
     if let Some(reason) = unavailable(action.as_ref(), cx) {
         return Err(Refused::Unavailable(reason));
     }
-    window.dispatch_action(action, cx);
-    Ok(())
+    Ok(action)
 }
 
 #[cfg(test)]

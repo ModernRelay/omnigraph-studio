@@ -2,7 +2,13 @@
 //! window's graph and branch, the other graphs it has open, its panes and their tabs, and every
 //! graph's saved views, by identifiers only: a tab is its thing, its view, its link and the
 //! commit it holds, never its title, rows or text, which can hold the graph's values. An agent
-//! reads those with the `omnigraph` CLI, under the server's policy.
+//! reads those with the `omnigraph` CLI, under the server's policy. The shown graph's schema is
+//! described by its identifiers too (type, property and edge names, and each property's type),
+//! so an agent with no CLI target for the graph still names what the graph holds.
+//!
+//! What is described is bounded only as it is written ([`WorkspaceSnapshot::within`]): past the
+//! bound, the longest lists give way, by where they are ([`GIVE_WAY`]), never a window or a tab
+//! before every other list is cut, and `left_out` says what went and from where.
 //!
 //! [`SnapshotRevision`] holds the last snapshot and its revision, which rises by one on every
 //! change to what the snapshot describes. It compares a new snapshot with the last after each
@@ -21,13 +27,14 @@ use studio_actions::views::ViewShape;
 use studio_actions::{Link, Thing, ViewKind};
 use studio_settings::StudioSettings;
 
+use graph_store::ConnectionRegistry;
+
 use crate::link::{Target, link_to};
 use crate::{ItemHandle, Workspace, workspaces};
 
 /// The most windows a snapshot describes; the focused one is always among them.
 pub const MAX_WINDOWS: usize = 64;
-/// The most bytes a snapshot takes as JSON. Past it, saved views and then tabs are left out
-/// from the end, and `truncated` says so.
+/// The most bytes a snapshot takes as JSON, as `view` writes it ([`WorkspaceSnapshot::within`]).
 pub const MAX_BYTES: usize = 256 * 1024;
 
 /// What Studio's windows show, by identifiers only.
@@ -39,9 +46,32 @@ pub struct WorkspaceSnapshot {
     pub windows: Vec<WindowSnapshot>,
     /// Each graph's saved views, by the graph's key, in the order they were made.
     pub views: BTreeMap<String, Vec<ViewSnapshot>>,
-    /// Windows, views or tabs were left out to keep within [`MAX_WINDOWS`] and [`MAX_BYTES`].
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub truncated: bool,
+    /// The windows a description of one window leaves out ([`WorkspaceSnapshot::of_window`]),
+    /// by their identifiers only: so its reader knows the other graphs open, and the window to
+    /// pass `--window` for one. Empty, and not written, where every window is described.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<OtherWindow>,
+    /// What was left out to keep within the bounds: windows past [`MAX_WINDOWS`] here, and the
+    /// rest of each list cut as it is written within its bytes ([`WorkspaceSnapshot::within`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+}
+
+/// A list cut short: where it is, as a JSON Pointer into what was written (`/windows/0/schema/nodes`),
+/// and how many of its items, from its end, were left out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LeftOut {
+    pub path: String,
+    pub count: usize,
+}
+
+/// Another window, beside the one described: its id, its graph and branch.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OtherWindow {
+    pub id: String,
+    pub focused: bool,
+    pub graph: Option<String>,
+    pub branch: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -54,12 +84,108 @@ pub struct WindowSnapshot {
     /// branch; none in a window that shows no graph.
     pub graph: Option<String>,
     pub branch: Option<String>,
+    /// How the `omnigraph` CLI reaches the shown graph: the operator file's target it came from,
+    /// and the graph's name; `null` when no target names it (an address typed in, the
+    /// environment's server) or the window shows no graph.
+    pub cli: Option<CliTarget>,
+    /// The shown graph's schema, by its identifiers; none in a window that shows no graph.
+    pub schema: Option<SchemaSnapshot>,
     /// The other graphs open in the window, in the switcher's order.
     pub behind: Vec<GraphSnapshot>,
     /// The pane with the keyboard, by its place in `panes`.
     pub active_pane: usize,
     /// The shown graph's panes, top-left first.
     pub panes: Vec<PaneSnapshot>,
+}
+
+/// What to pass the `omnigraph` CLI for a graph: `omnigraph <command> --target <target> --graph <graph>`.
+/// Derived from the graph list's entry and the operator file each time, never kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CliTarget {
+    pub target: String,
+    pub graph: String,
+}
+
+/// A graph's schema as the snapshot describes it: its node and edge types and their properties,
+/// by name and type, never a row, a count or a value; or that Studio has not read it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SchemaSnapshot {
+    /// Studio is reading it, or has yet to.
+    Loading,
+    /// Studio could not read it; the window says why.
+    Failed,
+    Loaded {
+        nodes: Vec<TypeSnapshot>,
+        edges: Vec<EdgeSnapshot>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TypeSnapshot {
+    #[serde(rename = "type")]
+    pub name: String,
+    /// The `@key` property, whose value is a node's id, when the type declares one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub properties: Vec<PropertySnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EdgeSnapshot {
+    #[serde(rename = "type")]
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub properties: Vec<PropertySnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PropertySnapshot {
+    pub name: String,
+    /// As the schema states it: `String`, `I32?`, `[String]`, `enum(a, b)`.
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+impl SchemaSnapshot {
+    fn of(schema: &graph_store::Loadable<std::sync::Arc<gq_language::SchemaModel>>) -> Self {
+        use graph_store::Loadable;
+        let properties = |properties: &[gq_language::Property]| {
+            properties
+                .iter()
+                .map(|property| PropertySnapshot {
+                    name: property.name.clone(),
+                    type_name: property.display_type(),
+                })
+                .collect()
+        };
+        match schema {
+            Loadable::NotLoaded | Loadable::Loading => Self::Loading,
+            Loadable::Failed(_) => Self::Failed,
+            Loadable::Loaded(model) => Self::Loaded {
+                nodes: model
+                    .nodes
+                    .iter()
+                    .map(|node| TypeSnapshot {
+                        name: node.name.clone(),
+                        key: node.key.clone(),
+                        properties: properties(&node.properties),
+                    })
+                    .collect(),
+                edges: model
+                    .edges
+                    .iter()
+                    .map(|edge| EdgeSnapshot {
+                        name: edge.name.clone(),
+                        from: edge.from.clone(),
+                        to: edge.to.clone(),
+                        properties: properties(&edge.properties),
+                    })
+                    .collect(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -150,12 +276,17 @@ impl SnapshotRevision {
             this.update(cx, |this, cx| this.owe(cx)).ok();
         });
         let settings = cx.observe_global::<StudioSettings>(|this, cx| this.owe(cx));
+        let mut subscriptions = vec![new_workspace, window_closed, settings];
+        // The graph list and the operator file name each graph's CLI target.
+        if let Some(registry) = ConnectionRegistry::try_global(cx) {
+            subscriptions.push(cx.observe(&registry, |this, _, cx| this.owe(cx)));
+        }
         Self {
             revision: 0,
             last: None,
             owed: false,
             watched: HashMap::new(),
-            _subscriptions: vec![new_workspace, window_closed, settings],
+            _subscriptions: subscriptions,
         }
     }
 
@@ -229,7 +360,22 @@ impl SnapshotRevision {
     }
 }
 
-/// Studio's windows and saved views as they are now, within the caps, with revision 0.
+/// The CLI target of the graph filed under `key`: its graph list entry's, while the operator file
+/// it came from still has that target there ([`graph_store::operator_file::OperatorFile::target_of`]).
+fn cli_target(key: &str, cx: &App) -> Option<CliTarget> {
+    let registry = ConnectionRegistry::try_global(cx)?;
+    let registry = registry.read(cx);
+    let entry = registry
+        .entries()
+        .iter()
+        .find(|entry| entry.address.key() == key)?;
+    Some(CliTarget {
+        target: registry.operator().target_of(entry)?.to_owned(),
+        graph: entry.address.graph.clone(),
+    })
+}
+
+/// Studio's windows and saved views as they are now, within [`MAX_WINDOWS`], with revision 0.
 pub fn describe(cx: &App) -> WorkspaceSnapshot {
     let open = cx.windows();
     let front = cx.active_window();
@@ -266,14 +412,13 @@ pub fn describe(cx: &App) -> WorkspaceSnapshot {
         revision: 0,
         windows,
         views,
-        truncated: false,
+        ..WorkspaceSnapshot::default()
     };
     within_caps(&mut snapshot);
     snapshot
 }
 
-/// Keeps the snapshot within [`MAX_WINDOWS`] and [`MAX_BYTES`], and says when it left anything
-/// out.
+/// Keeps the snapshot within [`MAX_WINDOWS`], and says how many it left out.
 fn within_caps(snapshot: &mut WorkspaceSnapshot) {
     let windows = &mut snapshot.windows;
     if windows.len() > MAX_WINDOWS {
@@ -282,63 +427,268 @@ fn within_caps(snapshot: &mut WorkspaceSnapshot) {
         if let Some(at) = focused.filter(|at| *at >= MAX_WINDOWS) {
             windows.swap(at, MAX_WINDOWS - 1);
         }
+        let count = windows.len() - MAX_WINDOWS;
         windows.truncate(MAX_WINDOWS);
-        snapshot.truncated = true;
+        snapshot.left_out.push(LeftOut {
+            path: "/windows".into(),
+            count,
+        });
     }
-    within_bytes(snapshot);
 }
 
-/// Leaves saved views, then tabs, out from the end until the snapshot takes at most
-/// [`MAX_BYTES`], counting its revision at its widest.
-fn within_bytes(snapshot: &mut WorkspaceSnapshot) {
-    let size = |snapshot: &WorkspaceSnapshot| {
-        serde_json::to_vec(&WorkspaceSnapshot {
-            revision: u64::MAX,
-            truncated: true,
-            ..snapshot.clone()
+impl WorkspaceSnapshot {
+    /// The window `id` of it, as `omnigraph-studio view --window` gives it: that window, with
+    /// only the saved views of the graphs it has open (shown or behind), and the other windows
+    /// by their ids, graphs and branches. Studio's agent panel tells its agent this, within its
+    /// bytes, as what the person is looking at (spec 056). `None` when it describes no such
+    /// window.
+    pub fn of_window(&self, id: &str) -> Option<WorkspaceSnapshot> {
+        let window = self.windows.iter().find(|window| window.id == id)?.clone();
+        let graphs: HashSet<&str> = window
+            .graph
+            .iter()
+            .map(String::as_str)
+            .chain(window.behind.iter().map(|behind| behind.graph.as_str()))
+            .collect();
+        let views = self
+            .views
+            .iter()
+            .filter(|(graph, _)| graphs.contains(graph.as_str()))
+            .map(|(graph, views)| (graph.clone(), views.clone()))
+            .collect();
+        let others = self
+            .windows
+            .iter()
+            .filter(|other| other.id != id)
+            .map(|other| OtherWindow {
+                id: other.id.clone(),
+                focused: other.focused,
+                graph: other.graph.clone(),
+                branch: other.branch.clone(),
+            })
+            .collect();
+        // Windows past the cap are other windows here.
+        let left_out = self
+            .left_out
+            .iter()
+            .filter(|left_out| left_out.path == "/windows")
+            .map(|left_out| LeftOut {
+                path: "/others".into(),
+                count: left_out.count,
+            })
+            .collect();
+        Some(WorkspaceSnapshot {
+            revision: self.revision,
+            windows: vec![window],
+            views,
+            others,
+            left_out,
         })
-        .map_or(0, |json| json.len())
-    };
-    let mut over = size(snapshot).saturating_sub(MAX_BYTES);
-    while over > 0 {
-        let left_out = left_out_last(snapshot);
-        let Some(bytes) = left_out else { break };
-        snapshot.truncated = true;
-        over = over.saturating_sub(bytes);
-        // What one element takes is its JSON and a comma; an exact count settles the rest.
-        if over == 0 {
-            over = size(snapshot).saturating_sub(MAX_BYTES);
-        }
+    }
+
+    /// The snapshot as JSON within `max_bytes`, and what was left out to fit. Lists give way in
+    /// [`GIVE_WAY`]'s order: in each step, every list it names is cut to the most items that
+    /// fit, the same for all, so the longest lists go first and a short one only when every
+    /// list is as short; each keeps its head. A window, a pane, the window's identity, graph,
+    /// branch and `cli` are never left out, and tabs only when nothing else is left to cut.
+    /// `left_out` in the JSON says what went, by where it was.
+    pub fn within(&self, max_bytes: usize) -> Within {
+        within(
+            serde_json::to_value(self).unwrap_or_default(),
+            self.left_out.clone(),
+            max_bytes,
+        )
     }
 }
 
-/// Leaves out the last saved view, or the last tab when no view is left, and says how many bytes
-/// it took; none when there is nothing left to leave out.
-fn left_out_last(snapshot: &mut WorkspaceSnapshot) -> Option<usize> {
-    if let Some(graph) = snapshot.views.keys().next_back().cloned() {
-        let views = snapshot.views.get_mut(&graph)?;
-        let view = views.pop()?;
-        if views.is_empty() {
-            snapshot.views.remove(&graph);
+/// `json`, a snapshot written, within `max_bytes` ([`WorkspaceSnapshot::within`]): it reads the
+/// JSON, not the snapshot's fields, so a list any part of the snapshot comes to hold gives way
+/// with no code of its own.
+fn within(mut json: serde_json::Value, mut left_out: Vec<LeftOut>, max_bytes: usize) -> Within {
+    for step in &GIVE_WAY {
+        if written(&mut json, &left_out) <= max_bytes {
+            break;
         }
-        return Some(json_bytes(&view));
+        let lists = lists_in(&json, step);
+        let Some(longest) = lists.iter().map(|(_, len)| *len).max() else {
+            continue;
+        };
+        let fits = |cap: usize| {
+            let mut json = json.clone();
+            let mut left_out = left_out.clone();
+            left_out.extend(cut(&mut json, &lists, cap));
+            written(&mut json, &left_out) <= max_bytes
+        };
+        // The most items each list keeps: none when even that does not fit, else the
+        // highest that fits, by halves (`longest` itself did not).
+        let cap = if fits(0) {
+            let (mut fit, mut over) = (0, longest);
+            while over - fit > 1 {
+                let mid = fit + (over - fit) / 2;
+                if fits(mid) { fit = mid } else { over = mid }
+            }
+            fit
+        } else {
+            0
+        };
+        left_out.extend(cut(&mut json, &lists, cap));
     }
-    for window in snapshot.windows.iter_mut().rev() {
-        for pane in window.panes.iter_mut().rev() {
-            if let Some(tab) = pane.tabs.pop() {
-                if pane.active.is_some_and(|active| active >= pane.tabs.len()) {
-                    pane.active = pane.tabs.len().checked_sub(1);
+    set_left_out(&mut json, &left_out);
+    Within { json, left_out }
+}
+
+/// A snapshot as written within its bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Within {
+    /// The JSON, `left_out` in it.
+    pub json: serde_json::Value,
+    pub left_out: Vec<LeftOut>,
+}
+
+/// Where a list is, by its JSON Pointer's steps: `*` is any one step.
+type Place = &'static [&'static str];
+
+/// Which lists give way when a snapshot passes its bound, in order: each step's lists are cut
+/// before the next step's are touched ([`WorkspaceSnapshot::within`]).
+///
+/// Saved views first: they describe graphs, not what a window shows, and `view` lists them.
+/// Then every list in the windows, whatever it holds (the schema's types and properties, the
+/// graphs behind, and any list a tab's description holds), the longest first: no list is worth
+/// more than another before it is read, and a list of a thousand is the one in the way. Then the
+/// other windows: a few short lines that tell the reader which graphs are open elsewhere (stress
+/// test of 2026-12-17, finding 22), worth more than the last items of a long list. Tabs last,
+/// and only when the windows' identities and tabs alone pass the bound.
+const GIVE_WAY: [GivesWay; 4] = [
+    GivesWay::At(&[&["views", "*"]]),
+    GivesWay::Rest,
+    GivesWay::At(&[&["others"]]),
+    GivesWay::At(&[TABS]),
+];
+
+/// The lists of one step of [`GIVE_WAY`].
+enum GivesWay {
+    At(&'static [Place]),
+    /// Every list no other step names, but the ones [`KEPT`].
+    Rest,
+}
+
+const TABS: Place = &["windows", "*", "panes", "*", "tabs"];
+
+/// The lists never cut: the windows (bounded by [`MAX_WINDOWS`]), their panes, and what was
+/// left out.
+const KEPT: [Place; 3] = [&["windows"], &["windows", "*", "panes"], &["left_out"]];
+
+/// A JSON Pointer's step, escaped.
+fn escaped(step: &str) -> String {
+    step.replace('~', "~0").replace('/', "~1")
+}
+
+fn matches(place: Place, steps: &[String]) -> bool {
+    place.len() == steps.len()
+        && place
+            .iter()
+            .zip(steps)
+            .all(|(place, step)| *place == "*" || place == step)
+}
+
+/// The lists of `step` in `json`, outermost first, by pointer, each with its length.
+fn lists_in(json: &serde_json::Value, step: &GivesWay) -> Vec<(String, usize)> {
+    struct Walk<'a> {
+        step: &'a GivesWay,
+        pointer: String,
+        steps: Vec<String>,
+        found: Vec<(String, usize)>,
+    }
+    impl Walk<'_> {
+        fn value(&mut self, value: &serde_json::Value) {
+            match value {
+                serde_json::Value::Array(items) => {
+                    if !items.is_empty() && self.cuts_here() {
+                        self.found.push((self.pointer.clone(), items.len()));
+                    }
+                    for (at, item) in items.iter().enumerate() {
+                        self.child(at.to_string(), item);
+                    }
                 }
-                return Some(json_bytes(&tab));
+                serde_json::Value::Object(fields) => {
+                    for (key, item) in fields {
+                        self.child(key.clone(), item);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn child(&mut self, key: String, value: &serde_json::Value) {
+            let at = self.pointer.len();
+            self.pointer.push('/');
+            self.pointer.push_str(&escaped(&key));
+            self.steps.push(key);
+            self.value(value);
+            self.steps.pop();
+            self.pointer.truncate(at);
+        }
+
+        /// Whether the list here is one of the step's.
+        fn cuts_here(&self) -> bool {
+            let named = |places: &[Place]| places.iter().any(|place| matches(place, &self.steps));
+            if KEPT.iter().any(|place| matches(place, &self.steps)) {
+                return false;
+            }
+            match self.step {
+                GivesWay::At(places) => named(places),
+                GivesWay::Rest => GIVE_WAY.iter().all(|other| match other {
+                    GivesWay::At(places) => !named(places),
+                    GivesWay::Rest => true,
+                }),
             }
         }
     }
-    None
+    let mut walk = Walk {
+        step,
+        pointer: String::new(),
+        steps: Vec::new(),
+        found: Vec::new(),
+    };
+    walk.value(json);
+    walk.found
 }
 
-/// What one element of a list takes as JSON: itself and a comma.
-fn json_bytes(value: &impl Serialize) -> usize {
-    serde_json::to_vec(value).map_or(0, |json| json.len()) + 1
+/// Cuts each of `lists` in `json` to its first `cap` items, outermost first, and says what each
+/// left out; a list inside an item already left out is gone with it.
+fn cut(json: &mut serde_json::Value, lists: &[(String, usize)], cap: usize) -> Vec<LeftOut> {
+    let mut left_out = Vec::new();
+    for (pointer, _) in lists {
+        if let Some(serde_json::Value::Array(items)) = json.pointer_mut(pointer)
+            && items.len() > cap
+        {
+            left_out.push(LeftOut {
+                path: pointer.clone(),
+                count: items.len() - cap,
+            });
+            items.truncate(cap);
+        }
+    }
+    left_out
+}
+
+fn set_left_out(json: &mut serde_json::Value, left_out: &[LeftOut]) {
+    if let serde_json::Value::Object(fields) = json {
+        if left_out.is_empty() {
+            fields.remove("left_out");
+        } else {
+            fields.insert(
+                "left_out".into(),
+                serde_json::to_value(left_out).unwrap_or_default(),
+            );
+        }
+    }
+}
+
+/// How many bytes `json` takes written, with `left_out` set in it.
+fn written(json: &mut serde_json::Value, left_out: &[LeftOut]) -> usize {
+    set_left_out(json, left_out);
+    serde_json::to_vec(json).map_or(0, |json| json.len())
 }
 
 impl Workspace {
@@ -367,6 +717,8 @@ impl Workspace {
             focused,
             graph: shown.map(|session| session.overrides_key()),
             branch: shown.map(|session| session.branch.clone()),
+            cli: shown.and_then(|session| cli_target(&session.overrides_key(), cx)),
+            schema: shown.map(|session| SchemaSnapshot::of(&session.schema)),
             behind: self
                 .open_graphs()
                 .into_iter()
@@ -553,6 +905,177 @@ mod tests {
         cx.update(|_, cx| studio_settings::update(cx, |settings| settings.save_view(&graph, view)));
     }
 
+    /// The shown graph's CLI target is named while its graph list entry came from the operator
+    /// file and the file still has that target there, with the graph's name: what an agent passes
+    /// `omnigraph <command> --target <target> --graph <graph>`. An entry added by its address names none,
+    /// and says so (`"cli": null`). It follows the file: a target that goes is no longer named.
+    #[gpui::test]
+    fn the_shown_graph_names_its_cli_target_when_the_operator_file_gave_it(
+        cx: &mut TestAppContext,
+    ) {
+        use graph_store::graph_list::{Address, Entry, GraphList, Origin};
+        use graph_store::operator_file::OperatorFile;
+
+        // Absolute on every platform: the file is read relative to its folder.
+        let file = std::env::temp_dir()
+            .join("omnigraph-home")
+            .join("config.yaml");
+        let text = "version: 1\ntargets:\n  local-dev:\n    kind: server\n    endpoint: \
+                    http://127.0.0.1:8787/\n    auth: {provider: anonymous}\n";
+        let address = Address::server("http://127.0.0.1:8787", "dev").unwrap();
+        let registry = |origin: Origin, cx: &mut TestAppContext| {
+            let mut list = GraphList::new();
+            list.add(Entry::new(address.clone(), origin));
+            let operator = OperatorFile::parse(file.clone(), text);
+            cx.update(|cx| {
+                graph_store::ConnectionRegistry::init_with_for_tests(
+                    http_client::FakeHttpClient::with_404_response(),
+                    std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                    list,
+                    operator,
+                    cx,
+                )
+            })
+        };
+        let from_file = Origin::Config {
+            key: "local-dev".into(),
+            file: file.clone(),
+        };
+        let registry = registry(from_file, cx);
+        let (_, _, cx) = window_with_graph(cx);
+        let window = snapshot(cx).windows.remove(0);
+        assert_eq!(
+            window.cli,
+            Some(CliTarget {
+                target: "local-dev".into(),
+                graph: "dev".into(),
+            })
+        );
+        let before = revision(cx);
+        registry.update(cx, |registry, cx| {
+            registry.set_operator_for_tests(
+                OperatorFile::parse(file.clone(), &text.replace("local-dev:", "elsewhere:")),
+                cx,
+            )
+        });
+        assert!(
+            revision(cx) > before,
+            "the file's change is a change of the snapshot"
+        );
+        assert_eq!(snapshot(cx).windows[0].cli, None, "the target is gone");
+    }
+
+    /// A graph added by its address (here the server Studio was started with) has no CLI target,
+    /// and the snapshot says so rather than leaving it out.
+    #[gpui::test]
+    fn a_graph_added_by_its_address_names_no_cli_target(cx: &mut TestAppContext) {
+        use graph_store::graph_list::{Address, Entry, GraphList, Origin};
+
+        let mut list = GraphList::new();
+        list.add(Entry::new(
+            Address::server("http://127.0.0.1:8787", "dev").unwrap(),
+            Origin::Manual,
+        ));
+        cx.update(|cx| {
+            graph_store::ConnectionRegistry::init_with_for_tests(
+                http_client::FakeHttpClient::with_404_response(),
+                std::sync::Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                list,
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            )
+        });
+        let (_, _, cx) = window_with_graph(cx);
+        let snapshot = snapshot(cx);
+        assert_eq!(snapshot.windows[0].cli, None);
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["windows"][0]["cli"], serde_json::Value::Null);
+        assert!(
+            json["windows"][0].as_object().unwrap().contains_key("cli"),
+            "it says there is none"
+        );
+    }
+
+    /// Finding 3 of the agents' stress test (2026-12-17): the shown graph's schema is named by
+    /// its identifiers, each type with its key and its properties' names and types as the
+    /// schema states them, each edge type with its ends; never a row or a count. Until Studio
+    /// has read it, the snapshot says so, and its arrival, or a change of it, raises the
+    /// revision.
+    #[gpui::test]
+    fn the_shown_graphs_schema_is_named_by_its_identifiers(cx: &mut TestAppContext) {
+        const SCHEMA: &str = "node Person {\n  slug: String @key\n  name: String\n  \
+                              born: Date?\n  tags: [String]?\n  level: enum(junior, senior)\n}\n\
+                              node Company {\n  slug: String @key\n  founded: I32?\n}\n\
+                              edge WorksAt: Person -> Company {\n  since: Date?\n}\n";
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            studio_settings::keep_changes_in_memory(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.run_until_parked();
+        // Made with nothing run since, so its schema is still being read.
+        let (session, served) = graph_store::test_server::followed_session(
+            SCHEMA,
+            |_| serde_json::json!([{"slug": "ada", "name": "Ada Lovelace"}]),
+            cx,
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.start_with_no_saved_tabs();
+            workspace.set_session(session.clone(), window, cx);
+        });
+        let loading = snapshot(cx);
+        assert_eq!(loading.windows[0].schema, Some(SchemaSnapshot::Loading));
+        assert_eq!(
+            serde_json::to_value(&loading).unwrap()["windows"][0]["schema"],
+            serde_json::json!({"state": "loading"}),
+            "said, not left out"
+        );
+        let before = loading.revision;
+
+        cx.run_until_parked();
+        let loaded = snapshot(cx);
+        assert!(loaded.revision > before, "its arrival is a change");
+        let json = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(
+            json["windows"][0]["schema"],
+            serde_json::json!({
+                "state": "loaded",
+                "nodes": [
+                    {"type": "Company", "key": "slug", "properties": [
+                        {"name": "slug", "type": "String"},
+                        {"name": "founded", "type": "I32?"},
+                    ]},
+                    {"type": "Person", "key": "slug", "properties": [
+                        {"name": "slug", "type": "String"},
+                        {"name": "name", "type": "String"},
+                        {"name": "born", "type": "Date?"},
+                        {"name": "tags", "type": "[String]?"},
+                        {"name": "level", "type": "enum(junior, senior)"},
+                    ]},
+                ],
+                "edges": [
+                    {"type": "WorksAt", "from": "Person", "to": "Company", "properties": [
+                        {"name": "since", "type": "Date?"},
+                    ]},
+                ],
+            })
+        );
+        let text = json.to_string();
+        assert!(!text.contains("Ada"), "no row: {text}");
+
+        let before = loaded.revision;
+        served.lock().unwrap().schema = format!("{SCHEMA}node Topic {{\n  slug: String @key\n}}\n");
+        session.update(cx, |session, cx| session.reload_schema(cx));
+        cx.run_until_parked();
+        let changed = snapshot(cx);
+        assert!(changed.revision > before, "a change of it is a change");
+        let Some(SchemaSnapshot::Loaded { nodes, .. }) = &changed.windows[0].schema else {
+            panic!("{:?}", changed.windows[0].schema);
+        };
+        assert!(nodes.iter().any(|node| node.name == "Topic"), "{nodes:?}");
+    }
+
     /// The snapshot names the window's graph and branch, its panes and tabs by what they show
     /// and how, with a link that opens each again, and the graph's saved views; never a tab's
     /// title or a view's filter values, which hold the graph's data.
@@ -619,12 +1142,12 @@ mod tests {
         assert_eq!(views[0].name, "No owner");
         assert_eq!(views[0].type_name.as_deref(), Some("Project"));
         assert!(!views[0].id.is_empty());
-        assert!(!snapshot.truncated);
+        assert!(snapshot.left_out.is_empty());
 
         let json = serde_json::to_string(&snapshot).unwrap();
         assert!(!json.contains("Ada Lovelace"), "no tab title: {json}");
         assert!(!json.contains("Acme"), "no filter value: {json}");
-        assert!(!json.contains("truncated"), "said only when true");
+        assert!(!json.contains("left_out"), "said only when so");
         let value = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(
             value["windows"][0]["panes"][0]["tabs"][0]["thing"],
@@ -741,6 +1264,8 @@ mod tests {
             focused,
             graph: Some("server:http://127.0.0.1:8787/dev".into()),
             branch: Some("main".into()),
+            cli: None,
+            schema: None,
             behind: Vec::new(),
             active_pane: 0,
             panes: vec![PaneSnapshot {
@@ -750,11 +1275,44 @@ mod tests {
         }
     }
 
-    /// At most 64 windows, the focused one among them, and at most 256 KiB: saved views go
-    /// first, then tabs from the end, and the snapshot says it left something out.
+    /// A schema of `types` node types, each with `properties` properties, and one edge type.
+    fn schema(types: usize, properties: usize) -> SchemaSnapshot {
+        let property = |p: usize| PropertySnapshot {
+            name: format!("property_{p}"),
+            type_name: "String?".into(),
+        };
+        SchemaSnapshot::Loaded {
+            nodes: (0..types)
+                .map(|t| TypeSnapshot {
+                    name: format!("Type{t}"),
+                    key: Some("property_0".into()),
+                    properties: (0..properties).map(property).collect(),
+                })
+                .collect(),
+            edges: vec![EdgeSnapshot {
+                name: "Knows".into(),
+                from: "Type0".into(),
+                to: "Type1".into(),
+                properties: Vec::new(),
+            }],
+        }
+    }
+
+    fn written_bytes(within: &Within) -> usize {
+        serde_json::to_vec(&within.json).unwrap().len()
+    }
+
+    /// `view`'s bound: at most 64 windows, the focused one among them, said in `left_out`; at
+    /// most 256 KiB, saved views first, then the windows' longest lists, here their schemas;
+    /// every tab stays, and no more is left out than needed.
     #[test]
     fn the_snapshot_keeps_within_its_caps() {
-        let mut windows: Vec<_> = (0..70).map(|n| window(n, n == 69, 10)).collect();
+        let mut windows: Vec<_> = (0..70)
+            .map(|n| WindowSnapshot {
+                schema: Some(schema(40, 12)),
+                ..window(n, n == 69, 3)
+            })
+            .collect();
         windows[0].panes[0].tabs.truncate(1);
         let views = (0..50)
             .map(|n| {
@@ -772,31 +1330,297 @@ mod tests {
             revision: 7,
             windows,
             views,
-            truncated: false,
+            ..WorkspaceSnapshot::default()
         };
         within_caps(&mut snapshot);
         assert_eq!(snapshot.windows.len(), MAX_WINDOWS);
         assert!(snapshot.windows.iter().any(|window| window.focused));
-        assert!(snapshot.truncated);
-        assert!(snapshot.views.is_empty(), "views go before tabs");
-        let json = serde_json::to_vec(&snapshot).unwrap();
-        assert!(json.len() <= MAX_BYTES, "{} bytes", json.len());
-        assert!(
-            json.len() > MAX_BYTES - 1024,
-            "no more is left out than needed"
-        );
         assert_eq!(
-            snapshot.windows[0].panes[0].tabs.len(),
-            1,
-            "the first tabs stay"
+            snapshot.left_out,
+            [LeftOut {
+                path: "/windows".into(),
+                count: 6
+            }]
         );
+        let within = snapshot.within(MAX_BYTES);
+        let json = &within.json;
+        assert!(
+            written_bytes(&within) <= MAX_BYTES,
+            "{}",
+            written_bytes(&within)
+        );
+        assert!(
+            written_bytes(&within) > MAX_BYTES - 16 * 1024,
+            "no more is left out than needed: {}",
+            written_bytes(&within)
+        );
+        let windows = json["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), MAX_WINDOWS);
+        assert_eq!(windows[0]["panes"][0]["tabs"].as_array().unwrap().len(), 1);
+        for window in &windows[1..] {
+            assert_eq!(
+                window["panes"][0]["tabs"].as_array().unwrap().len(),
+                3,
+                "every tab stays"
+            );
+            assert_eq!(window["branch"], "main");
+        }
+        assert!(
+            json["views"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|views| views.as_array().unwrap().is_empty()),
+            "saved views go first"
+        );
+        assert!(
+            within
+                .left_out
+                .iter()
+                .any(|left_out| left_out.path == "/views/graph7" && left_out.count == 1)
+        );
+        assert!(
+            within
+                .left_out
+                .iter()
+                .any(|left_out| left_out.path.ends_with("/schema/nodes/0/properties")),
+            "the schemas' longest lists: {:?}",
+            within.left_out
+        );
+        assert_eq!(json["left_out"][0]["path"], "/windows");
+        assert_eq!(json["left_out"][0]["count"], 6);
 
-        let mut small = WorkspaceSnapshot {
+        let small = WorkspaceSnapshot {
             windows: vec![window(1, true, 3)],
             ..WorkspaceSnapshot::default()
         };
-        let before = small.clone();
-        within_caps(&mut small);
-        assert_eq!(small, before, "nothing left out under the caps");
+        let within = small.within(MAX_BYTES);
+        assert_eq!(within.json, serde_json::to_value(&small).unwrap());
+        assert!(
+            within.left_out.is_empty(),
+            "nothing left out under the caps"
+        );
+        assert!(within.json.get("left_out").is_none(), "said only when so");
+    }
+
+    /// Finding 13 of the agents' stress test (2026-12-17): a window whose description passes its
+    /// bound keeps every tab, its graph, branch and `cli`; a long list inside a tab gives way,
+    /// any list, by where it is and not by its name (`shows` is what a later change adds to a
+    /// tab), its head kept and what went said by its path and count; a short list in the same
+    /// window, here a type's properties, stays whole.
+    #[test]
+    fn a_long_list_in_a_tab_gives_way_and_no_tab_does() {
+        let mut one = window(1, true, 3);
+        one.cli = Some(CliTarget {
+            target: "dense".into(),
+            graph: "dense".into(),
+        });
+        one.schema = Some(schema(5, 6));
+        let mut json = serde_json::to_value(WorkspaceSnapshot {
+            windows: vec![one],
+            ..WorkspaceSnapshot::default()
+        })
+        .unwrap();
+        let relationships: Vec<_> = (0..1208)
+            .map(|n| serde_json::json!({"edge": "Mentions", "from": format!("topic-{n:05}"), "to": format!("artifact-{n:05}")}))
+            .collect();
+        let expanded: Vec<_> = (0..89)
+            .map(|n| serde_json::json!({"type_name": "Topic", "id": format!("topic-{n:05}")}))
+            .collect();
+        json["windows"][0]["panes"][0]["tabs"][1]["shows"] = serde_json::json!({
+            "canvas": {"root": {"type_name": "Topic", "id": "topic-01084"}, "expanded": expanded,
+                       "relationships": relationships}
+        });
+        let max = 32 * 1024 - 512;
+        let within = within(json, Vec::new(), max);
+        let written = written_bytes(&within);
+        assert!(written <= max, "{written}");
+        assert!(
+            written > max - 2048,
+            "no more is left out than needed: {written}"
+        );
+        let window = &within.json["windows"][0];
+        assert_eq!(window["panes"][0]["tabs"].as_array().unwrap().len(), 3);
+        assert_eq!(window["panes"][0]["active"], 0);
+        assert_eq!(window["graph"], "server:http://127.0.0.1:8787/dev");
+        assert_eq!(window["branch"], "main");
+        assert_eq!(window["cli"]["target"], "dense");
+        let canvas = &window["panes"][0]["tabs"][1]["shows"]["canvas"];
+        let kept = canvas["relationships"].as_array().unwrap();
+        assert!(!kept.is_empty() && kept.len() < 1208, "{}", kept.len());
+        assert_eq!(kept[0]["from"], "topic-00000", "its head stays");
+        assert_eq!(canvas["root"]["id"], "topic-01084");
+        let path = "/windows/0/panes/0/tabs/1/shows/canvas/relationships";
+        let said = within
+            .left_out
+            .iter()
+            .find(|left_out| left_out.path == path)
+            .expect("said where");
+        assert_eq!(said.count, 1208 - kept.len());
+        assert_eq!(
+            within.json["left_out"],
+            serde_json::to_value(&within.left_out).unwrap()
+        );
+        assert_eq!(
+            window["schema"]["nodes"][4]["properties"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6,
+            "a short list stays whole"
+        );
+    }
+
+    /// The saved views give way first; then the window's long lists (here its schema), while the
+    /// other windows stay named (stress test of 2026-12-17, finding 22: they are a few short lines
+    /// that say which graphs are open elsewhere); tabs, last, only when the window's tabs alone
+    /// pass the bound, and still within it.
+    #[test]
+    fn the_window_s_long_lists_give_way_before_the_other_windows() {
+        let mut first = window(1, true, 2);
+        first.schema = Some(schema(20, 8));
+        let snapshot = WorkspaceSnapshot {
+            revision: 3,
+            windows: (2..40)
+                .map(|n| window(n, false, 1))
+                .chain([first])
+                .collect(),
+            views: BTreeMap::from([(
+                "server:http://127.0.0.1:8787/dev".to_owned(),
+                (0..30)
+                    .map(|n| ViewSnapshot {
+                        id: format!("v{n}"),
+                        name: "y".repeat(200),
+                        type_name: Some("Person".into()),
+                        query: None,
+                        shape: ViewShape::Table,
+                    })
+                    .collect(),
+            )]),
+            ..WorkspaceSnapshot::default()
+        };
+        let one = snapshot.of_window("window:1").unwrap();
+        assert_eq!(one.others.len(), 38);
+        let whole = written_bytes(&one.within(usize::MAX));
+        let window_alone = serde_json::to_vec(&WorkspaceSnapshot {
+            windows: one.windows.clone(),
+            ..WorkspaceSnapshot::default()
+        })
+        .unwrap()
+        .len();
+        let others = serde_json::to_vec(&one.others).unwrap().len();
+        let bound = window_alone + others - 1000;
+        let within = one.within(bound);
+        assert!(whole > bound);
+        assert!(written_bytes(&within) <= bound);
+        assert_eq!(
+            within.json["others"].as_array().map(Vec::len),
+            Some(38),
+            "every other window stays named"
+        );
+        assert_eq!(
+            within.json["windows"][0]["panes"],
+            serde_json::to_value(&one.windows[0].panes).unwrap(),
+            "the window's tabs stay whole"
+        );
+        assert!(
+            within
+                .left_out
+                .iter()
+                .any(|left_out| left_out.path.starts_with("/views/")),
+            "the saved views gave way: {:?}",
+            within.left_out
+        );
+        assert!(
+            within
+                .left_out
+                .iter()
+                .any(|left_out| left_out.path.starts_with("/windows/0/schema/")),
+            "then the window's long lists: {:?}",
+            within.left_out
+        );
+        assert!(
+            within
+                .left_out
+                .iter()
+                .all(|left_out| left_out.path != "/others"),
+            "{:?}",
+            within.left_out
+        );
+
+        // Tabs alone past the bound: they give way last, and the bound holds.
+        let crowded = WorkspaceSnapshot {
+            windows: vec![window(1, true, 60)],
+            ..WorkspaceSnapshot::default()
+        };
+        let within = crowded.within(8 * 1024);
+        assert!(written_bytes(&within) <= 8 * 1024);
+        assert_eq!(within.left_out[0].path, "/windows/0/panes/0/tabs");
+    }
+
+    /// Finding 22 of the agents' stress test: one window of the snapshot is that window as
+    /// `view --window` describes it, with the saved views of the graphs it has open and no
+    /// others, and the other windows named by their ids, graphs and branches, never their tabs.
+    #[test]
+    fn one_window_is_that_window_its_graphs_views_and_the_others_named() {
+        let view = |n: usize| ViewSnapshot {
+            id: format!("v{n}"),
+            name: format!("View {n}"),
+            type_name: Some("Person".into()),
+            query: None,
+            shape: ViewShape::Table,
+        };
+        let mut first = window(1, true, 2);
+        first.behind = vec![GraphSnapshot {
+            graph: "server:http://127.0.0.1:8787/notes".into(),
+            branch: "main".into(),
+        }];
+        let mut second = window(2, false, 1);
+        second.graph = Some("server:http://127.0.0.1:8787/topics".into());
+        second.branch = Some("review".into());
+        let snapshot = WorkspaceSnapshot {
+            revision: 41,
+            windows: vec![first.clone(), second],
+            views: BTreeMap::from([
+                ("server:http://127.0.0.1:8787/dev".to_owned(), vec![view(1)]),
+                (
+                    "server:http://127.0.0.1:8787/notes".to_owned(),
+                    vec![view(2)],
+                ),
+                (
+                    "server:http://127.0.0.1:8787/other".to_owned(),
+                    vec![view(3)],
+                ),
+            ]),
+            ..WorkspaceSnapshot::default()
+        };
+        let one = snapshot.of_window("window:1").unwrap();
+        assert_eq!(one.revision, 41);
+        assert_eq!(one.windows, vec![first]);
+        assert_eq!(
+            one.views.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "server:http://127.0.0.1:8787/dev",
+                "server:http://127.0.0.1:8787/notes"
+            ],
+            "only the graphs it has open"
+        );
+        assert_eq!(
+            serde_json::to_value(&one).unwrap()["others"],
+            serde_json::json!([{
+                "id": "window:2",
+                "focused": false,
+                "graph": "server:http://127.0.0.1:8787/topics",
+                "branch": "review",
+            }])
+        );
+        assert!(one.left_out.is_empty());
+        assert_eq!(snapshot.of_window("window:9"), None);
+        let whole = serde_json::to_value(&snapshot).unwrap();
+        assert!(whole.get("others").is_none(), "every window is described");
+
+        let small = one.within(1024);
+        assert!(written_bytes(&small) <= 1024);
+        assert!(!small.left_out.is_empty(), "it says it left something out");
     }
 }

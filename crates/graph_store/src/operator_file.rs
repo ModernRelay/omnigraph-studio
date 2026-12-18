@@ -234,6 +234,22 @@ impl OperatorFile {
             .cloned()
     }
 
+    /// The CLI target that reaches `entry`'s graph now: the target of this file it came from
+    /// ([`Origin::Config`]), while this file, as read, still has that target at the entry's
+    /// address. Nothing for an entry from anywhere else (an address typed in, the environment's
+    /// server, a control plane), nor while the file cannot be read or has moved the target: the
+    /// CLI would then reach another graph, or none. What an agent is told to pass the `omnigraph`
+    /// CLI as `--target` (spec 056, "The agent knows it's in Studio").
+    pub fn target_of<'a>(&self, entry: &'a Entry) -> Option<&'a str> {
+        let Origin::Config { key, file } = &entry.origin else {
+            return None;
+        };
+        (self.path.as_deref() == Some(file.as_path())
+            && self.read.config().is_some()
+            && self.at(key).as_ref() == Some(&entry.address.at))
+        .then_some(key.as_str())
+    }
+
     /// What changed at this source for `entry`, when it came from this file (spec 053, When a
     /// source changes): its target at another address, or gone. Nothing while the file cannot
     /// be read, which says nothing of its targets.
@@ -389,6 +405,51 @@ targets:
         assert_eq!(
             gone.drift(&entry).unwrap().says(),
             "No longer in the operator file."
+        );
+    }
+
+    /// The CLI target of an entry is the file's target it came from, only while the file still
+    /// has it at the entry's address (kept or not); an entry added by its address has none.
+    #[test]
+    fn an_entry_from_the_file_names_its_cli_target_while_the_file_has_it_there() {
+        let (_dir, operator) = file(FILE);
+        let path = operator.path.clone().unwrap();
+        let address = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
+        let mut entry = Entry::new(
+            address.clone(),
+            Origin::Config {
+                key: "local".into(),
+                file: path.clone(),
+            },
+        );
+        assert_eq!(operator.target_of(&entry), Some("local"));
+        assert_eq!(
+            operator.target_of(&Entry::new(address, Origin::Manual)),
+            None,
+            "an address typed in names no target"
+        );
+        let (_moved_dir, moved) = file(&FILE.replace("127.0.0.1:8787", "127.0.0.1:9797"));
+        let moved = OperatorFile {
+            path: Some(path.clone()),
+            ..moved
+        };
+        entry.kept = moved.drift(&entry).map(|drift| drift.kept());
+        assert_eq!(
+            moved.target_of(&entry),
+            None,
+            "kept, it still reaches another"
+        );
+        let (_gone_dir, gone) = file(&FILE.replace("  local:", "  elsewhere:"));
+        let gone = OperatorFile {
+            path: Some(path),
+            ..gone
+        };
+        assert_eq!(gone.target_of(&entry), None);
+        let (_other_dir, other) = file(FILE);
+        assert_eq!(
+            other.target_of(&entry),
+            None,
+            "another file is not the CLI's"
         );
     }
 }

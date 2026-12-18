@@ -191,6 +191,15 @@ alone (Corrections).
     "focused": true,
     "graph": "cluster:acme/main-graph",
     "branch": "main",
+    "cli": {"target": "acme", "graph": "main-graph"},
+    "schema": {
+      "state": "loaded",
+      "nodes": [{"type": "Project", "key": "slug", "properties": [
+        {"name": "slug", "type": "String"}, {"name": "tags", "type": "[String]?"},
+        {"name": "status", "type": "enum(active, done)"}
+      ]}],
+      "edges": [{"type": "OwnedBy", "from": "Project", "to": "Person", "properties": []}]
+    },
     "behind": [{"graph": "server:http://127.0.0.1:8787/notes", "branch": "main"}],
     "active_pane": 0,
     "panes": [{
@@ -207,20 +216,49 @@ alone (Corrections).
   }],
   "views": {"cluster:acme/main-graph": [
     {"id": "…", "name": "No owner", "type": "Project", "query": null, "shape": "table"}
-  ]}
+  ]},
+  "left_out": [{"path": "/windows/0/schema/nodes/0/properties", "count": 40}]
 }
 ```
 
 `studio_workspace::workspace_snapshot` builds it. `thing` is `"schema"`, `{"type": …}`,
 `{"node": {"type": …, "id": …}}`, `{"branch": …}` or `{"commit": …}`, or `null` for a tab that
 shows no thing (a query, the settings); `view` is the view's slug. `behind` lists the other
-graphs open in the window. `unsaved` is the tab's own answer to "is there work here that closing
-would lose" (`Item::is_dirty`).
+graphs open in the window. `cli` is what to pass the `omnigraph` CLI for the shown graph
+(`omnigraph <command> --target <target> --graph <graph>`): the operator file's target its graph list
+entry came from, while the file still has that target at the graph's address
+(`OperatorFile::target_of`), derived each time and never kept; `null` when no target names it
+(an address typed in, the environment's server) or the window shows no graph (spec 056,
+2026-12-17). `unsaved` is the tab's own answer to "is there work here that closing
+would lose" (`Item::is_dirty`). `schema` is the shown graph's, by its identifiers (2026-12-17,
+the agents' stress test, finding 3): each node type with its `key` and its properties' names and
+types as the schema states them (`Property::display_type`), each edge type with its ends and
+properties; `{"state": "loading"}` or `{"state": "failed"}` until Studio has read it, said rather
+than left out; `null` in a window that shows no graph. No row counts: they change with every
+write to the graph, anyone's, so the revision would rise, and the panel's context be sent again,
+for a change to no window.
+
+`view --window W` (and Studio's agent panel, which gives its agent the same, spec 056) describes
+that one window, with only the saved views of the graphs it has open, and names the other
+windows by identifiers only (`WorkspaceSnapshot::of_window`), never their tabs or schemas
+(2026-12-17, finding 22):
+
+```json
+"others": [{"id": "window:4", "focused": false, "graph": "server:http://127.0.0.1:8787/notes", "branch": "main"}]
+```
 
 The snapshot holds identifiers, never row values or text: no tab title, no filter value, and no
 link for a query's tab, whose link carries its text. An agent reads graph data with the CLI. It
-is capped at 256 KiB and 64 windows: the focused window always stays, then saved views and then
-tabs are left out from the end, and `"truncated": true` says so. `revision` rises by one on every
+is capped at 64 windows, the focused one always among them, and written within 256 KiB
+(`WorkspaceSnapshot::within`, which reads the JSON, so a list any later field holds gives way
+with no code of its own): saved views give way first, then every list in
+the windows (the schema's, `behind`, any a tab's description holds), each cut to the same most
+items that fit, so the longest go first, each keeping its head; then `others` (in one window's
+description); tabs last, only when the
+windows' tabs alone pass the bound; a window, a pane, and a window's id, graph, branch and `cli`
+never. `left_out` lists each list cut, by its JSON Pointer `path` and the `count` left out from
+its end (windows past 64 as `/windows`), and replaces `"truncated": true`, which said only that
+something went (2026-12-17, finding 13). `revision` rises by one on every
 change to what the snapshot describes. Window and tab IDs last as long as the process.
 `SnapshotRevision` emits `RevisionChanged` in Studio after each change (step 2). `events`
 streams one line, `{"revision": n}`, for each (step 3), and a caller reads `view` again when the
@@ -328,9 +366,17 @@ arguments, 3 window not found or ambiguous (nothing done), 4 Studio not running 
 unreachable. By code: `bad_args` and `not_offered` are 2 (the client finds both itself first),
 `window_not_found` and `ambiguous` 3, `busy` 4, and every other 1.
 
+Without `--window`, `view` and `do` name the window `OMNIGRAPH_STUDIO_WINDOW` names, when it is
+set and not empty: Studio's agent panel sets it for its agent, to the panel's window (spec 056,
+"The agent knows it's in Studio"). `--window` wins over it, and an id Studio does not have is
+`window_not_found`, as any named window is, never the window in front.
+
 `omnigraph-studio help` prints the commands. The client reads `key=value` by the type the
 action's schema gives the key, text as it is and anything else as JSON, over `--args`, and checks
-the arguments against the schema before it calls. It reads the running Studio's registry
+the arguments against the schema before it calls. `actions`, `describe` and the skill show text,
+numbers and booleans as `key=<kind>`, and arguments whose values are lists or objects together
+in one `--args '{…}'` word, which their example lines use too (spec 056, "One word for an
+action's lists and objects"). It reads the running Studio's registry
 revision from `help`, says so when it is another build's, and sends no `do` when `help`
 fails. It trusts only an answer it can tie to its call: one line within the control socket's cap, under
 the call's id (or `busy`, under none), with exactly one of a result and an error. It waits for
@@ -591,6 +637,8 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-15 | A stream ends at the gate's closing even when it opens again first; the control socket's folder is private and its own user's; each end reads the peer's user; answers the client cannot tie to its call are refused; a stored query's view that reads runs when opened, one that writes does not; the Agents section opens from a graph's scope | `closing_the_gate_ends_every_stream_begun_before`, `the_control_folder_is_this_users_alone` (run as root, which can give the folder to another user), `each_end_reads_the_peers_user`, `the_client_refuses_answers_it_cannot_trust`, `a_stored_query_view_that_reads_runs_when_opened`, `the_control_section_opens_from_a_graphs_scope` | Pass |
 | 2026-12-15 | The Windows ends check each other's token user, and an `events` stream asks `PeekNamedPipe` whether its caller is there | `endpoint.rs` checked and linted alone for `x86_64-pc-windows-msvc`; the transport's tests now run on Windows in CI | Built and linted; not run with two Windows accounts, which the box cannot do |
 | 2026-12-14 | An agent's filter in a saved view's shape reads as one, and a wrong shape or operator is refused at its field before anything runs | `gq_language` `a_filter_reads_its_operator_by_key_or_name`, `type_table` `a_filters_schema_lists_every_operator`, `studio_control` `arguments_are_checked_field_by_field` (`filters[0].op` of `"equals"`); drawn offscreen with the live run's arguments: "17 rows", "status is active" | Pass |
+| 2026-12-17 | Past its bound, a snapshot's longest lists give way inside the windows, any list by where it is, and never a tab while another list can; `left_out` says each list cut, by path and count (the agents' stress test, finding 13) | `studio_workspace` `the_snapshot_keeps_within_its_caps` (70 windows with schemas and 50 views: 64 kept, `/windows` 6 left out, every tab kept, views cut first, then the schemas' lists, within 16 KiB of 256 KiB), `a_long_list_in_a_tab_gives_way_and_no_tab_does` (a canvas's 1,208 relationships written into a tab's JSON: cut to fit 32 KiB, its head kept, the three tabs, graph, branch and `cli` kept, a type's 6 properties whole), `what_gives_way_first_is_outside_the_window` (tabs alone past the bound give way last, and the bound holds); each fails with tabs before the windows' other lists in `GIVE_WAY`, the old order | Pass |
+| 2026-12-17 | One window of the snapshot (`view --window`, the panel's context) names the other windows by id, graph and branch, and they give way after the window's long lists, before its tabs (the agents' stress test, finding 22) | `studio_workspace` `one_window_is_that_window_its_graphs_views_and_the_others_named`, `the_window_s_long_lists_give_way_before_the_other_windows`; `agent_chat` `the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out`; each fails with no other window named | Pass |
 
 ## Steps
 

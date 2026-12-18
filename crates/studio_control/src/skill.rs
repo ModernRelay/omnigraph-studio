@@ -42,9 +42,10 @@ omnigraph-studio describe <name> [--json]         one action, its arguments and 
 omnigraph-studio skill show                       this guide
 ```
 
-`key=value` takes text as it is, and numbers, true or false, lists and objects as JSON
-(`view='{"name": "No owner", "type": "Project"}'`). `--args` gives them all as one JSON
-object.
+`key=value` takes text as it is, and numbers and true or false as JSON. Give lists and objects
+in one `--args` word, a JSON object quoted whole (`--args '{"view": {"name": "No owner",
+"type": "Project"}}'`), as some agents' permission checks ask about a quote that begins inside a
+word. `--args` and `key=value` go together.
 
 Exit codes: 0 done; 1 refused or failed (`--json` gives the code); 2 a bad command line or
 arguments; 3 the window was not found or is ambiguous, and nothing was done; 4 Studio is not
@@ -53,13 +54,28 @@ running, or its control socket cannot be reached.
 ## What `view` says
 
 Each window: its `id` (`window:3`), whether it is `focused`, the `graph` it shows by its key
-(`server:<url>/<graph>`, or a cluster's) and `branch`, the graphs open `behind` it, and its
+(`server:<url>/<graph>`, or a cluster's) and `branch`, its `cli` (the `--target` and `--graph`
+to pass the `omnigraph` CLI for it, or null when no CLI target names it: then you cannot read
+its data from the command line, so say so and ask the person, and never change their CLI
+configuration yourself), the shown graph's `schema` by its identifiers, never rows (`"state":
+"loaded"` with its `nodes`, each a `type` with its `key` and `properties`, and its `edges`, each
+a `type` `from` one node type `to` another with its `properties`; a property is a `name` and a
+`type` as the schema states it, such as `String?`, `[String]` or `enum(a, b)`; or `"state":
+"loading"` or `"failed"` while Studio has not read it),
+the graphs open `behind` it, and its
 `panes`, each with its `tabs`. A tab has an `id` (`tab:12`), the `thing` it shows (`"schema"`,
 `{"type": …}`, `{"node": {"type": …, "id": …}}`, `{"branch": …}`, `{"commit": …}`, or null), the
 `view` it shows it as (`table`, `cards`, `page`, `tree`, `canvas`, …), a `link` that opens it
 again, the commit it is held `at_commit`, and whether it holds `unsaved` work. `views` lists
-each graph's saved views. `revision` rises by one at every change to any of it. It holds no
-row values and no text: read those with the `omnigraph` CLI.
+each graph's saved views. With `--window` (as Studio's agent panel gives it), `others` names the
+other windows by `id`, `graph` and `branch`: pass one's `id` as `--window` to read or act on a
+graph that window shows. Where the answer would pass its bound, the longest lists are cut from
+their ends, never a window or a tab while another list can be, and `left_out` lists each list
+cut, by its `path` (a JSON Pointer) and the `count` of items left out. The
+`<studio-context>` block Studio's agent panel adds to a message is bounded tighter than `view`:
+read `view` for more. `revision` rises by one at every change to any of it. It holds no
+row values and no text: read those with the `omnigraph` CLI, never from a graph's storage
+folder.
 
 `do` answers with the `window` it acted in, the new `revision`, and what `changed`: tabs opened
 and closed, the tab in front, views created and changed. An action acts only in that window.
@@ -74,9 +90,10 @@ who opens the link themselves.
 ## Rules
 
 - Act in the window the person names (`--window` takes a window's id or the graph key it
-  shows). Otherwise act in the focused one, and say which window you acted in. When Studio
-  answers `ambiguous`, ask the person which of the candidates they mean. A graph another window
-  has open is that window's: act there.
+  shows). Otherwise act in the window `OMNIGRAPH_STUDIO_WINDOW` names when it is set (Studio's
+  agent panel sets it to its own window), else in the focused one, and
+  say which window you acted in. When Studio answers `ambiguous`, ask the person which of the
+  candidates they mean. A graph another window has open is that window's: act there.
 - Read `view` before acting. After a call that timed out, read `view` and compare the revision
   before you call again: the call may have run.
 - Close only tabs you opened, with `studio::CloseTab`. A tab you opened says so to the person
@@ -146,9 +163,22 @@ mod tests {
             "Read `view` before acting",
             "say which window you acted in",
             "Studio: install command",
+            "never change their CLI\nconfiguration yourself",
+            "the shown graph's `schema`",
+            "`others` names the\nother windows",
+            "`left_out` lists each list",
         ] {
             assert!(skill.contains(rule), "{rule}");
         }
         assert!(skill.starts_with("---\nname: omnigraph-studio\n"));
+        // Lists and objects in one `--args` word, never `key='{…}'` (spec 056, "One word for an
+        // action's lists and objects"), in its advice and in every action's lines.
+        assert!(skill.contains("in one `--args` word"));
+        assert!(skill.contains("`--args '{\"view\": {"));
+        assert!(!skill.contains("='{") && !skill.contains("='["));
+        assert!(
+            !skill.contains("target add"),
+            "finding 4: never a CLI target of an agent's"
+        );
     }
 }

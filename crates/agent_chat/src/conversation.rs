@@ -288,10 +288,19 @@ impl Reply {
 
 #[derive(Debug)]
 pub enum EntryKind {
-    User(String),
+    /// The person's message, and what Studio shared of what they were looking at as they sent
+    /// it, as its chip says it (spec 056, "The agent knows it's in Studio"); none when Studio
+    /// shared nothing new.
+    User {
+        text: String,
+        shared: Option<String>,
+    },
     Trace(Trace),
     Reply(Reply),
-    Notice { text: String, error: bool },
+    Notice {
+        text: String,
+        error: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -506,7 +515,12 @@ impl Conversation {
     /// The person's message. What a turn writes after it starts below it; a turn that still
     /// writes keeps writing into its own reply.
     pub fn push_user(&mut self, text: String, now: Instant) {
-        self.push(EntryKind::User(text), now);
+        self.push_user_sharing(text, None, now);
+    }
+
+    /// The person's message, with what Studio shared with it (its chip's words), if anything.
+    pub fn push_user_sharing(&mut self, text: String, shared: Option<String>, now: Instant) {
+        self.push(EntryKind::User { text, shared }, now);
     }
 
     fn trace_mut(&mut self, turn: TurnId) -> Option<(usize, &mut Trace)> {
@@ -1586,7 +1600,7 @@ mod tests {
             .entries
             .iter()
             .map(|entry| match &entry.kind {
-                EntryKind::User(_) => "user",
+                EntryKind::User { .. } => "user",
                 EntryKind::Trace(_) => "trace",
                 EntryKind::Reply(_) => "reply",
                 EntryKind::Notice { .. } => "notice",
@@ -1778,7 +1792,7 @@ mod tests {
             .entries
             .iter()
             .map(|entry| match &entry.kind {
-                EntryKind::User(said) => format!("user {said}"),
+                EntryKind::User { text: said, .. } => format!("user {said}"),
                 EntryKind::Reply(reply) => format!("reply {}", reply.shown),
                 EntryKind::Trace(_) => "trace".to_owned(),
                 EntryKind::Notice { text, .. } => format!("notice {text}"),
@@ -1994,7 +2008,7 @@ mod tests {
             .entries
             .iter()
             .map(|entry| match &entry.kind {
-                EntryKind::User(_) => "user",
+                EntryKind::User { .. } => "user",
                 EntryKind::Trace(_) => "trace",
                 EntryKind::Reply(_) => "reply",
                 EntryKind::Notice { .. } => "notice",
@@ -2048,9 +2062,13 @@ mod tests {
         let mut script = Script::new();
         let long_ago = script.now - Duration::from_secs(3600);
         for n in 0..500 {
-            script
-                .conversation
-                .push(EntryKind::User(format!("message {n}")), long_ago);
+            script.conversation.push(
+                EntryKind::User {
+                    text: format!("message {n}"),
+                    shared: None,
+                },
+                long_ago,
+            );
         }
         script.start(1, ItemKind::Message);
         script.write(1, "Streaming");

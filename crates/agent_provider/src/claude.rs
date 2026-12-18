@@ -30,21 +30,26 @@ impl Provider for ClaudeCode {
             &args(&config),
             &config.cwd,
             config.make_cwd,
+            &config.context,
             Claude::new(&config),
         )
     }
 }
 
-/// The arguments Claude Code starts with: its streaming mode, the model and effort, and what it
-/// may do without asking ([`crate::Policy`]).
+/// The arguments Claude Code starts with: its streaming mode, the model and effort, what it
+/// may do without asking ([`crate::Policy`]), and Studio's instructions, where its row says.
 fn args(config: &SessionConfig) -> Vec<String> {
+    let info = ProviderId::ClaudeCode.info();
     let mut args = launch(config.access);
+    // What runs without asking, only while the person lets programs control Studio (spec 056).
+    if config.context.control.is_some() {
+        args.extend(info.policy(config.access).unasked.args());
+    }
     args.extend(
-        ProviderId::ClaudeCode
-            .info()
-            .models
+        info.models
             .args(config.model.as_deref(), config.effort.as_deref()),
     );
+    args.extend(info.instructions.args(Some(&config.context.instructions())));
     // Its own session, continued, so it remembers the conversation so far.
     if let Some(session) = &config.resume {
         args.extend(["--resume".to_owned(), session.clone()]);
@@ -398,10 +403,17 @@ impl Protocol for Claude {
         }
     }
 
-    fn say(&mut self, request: RequestId, message: String, out: &Out) {
+    fn say(&mut self, request: RequestId, message: crate::Message, out: &Out) {
+        // Studio's context is a content block of its own, before the person's words.
+        let content: Vec<Value> = message
+            .context
+            .iter()
+            .chain([&message.text])
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect();
         out.write(&json!({
             "type": "user",
-            "message": {"role": "user", "content": [{"type": "text", "text": message}]},
+            "message": {"role": "user", "content": content},
         }));
         // Written, not yet read: it is dispatched when it echoes it.
         self.given = Some(Given::Written(request));
@@ -1002,9 +1014,10 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
                 return Err("Studio does not know the folder its shell started in".to_owned());
             }
             // A few words, never the agent's description, which can run to a sentence: that is
-            // the card's first detail ([`purpose`]).
+            // the card's first detail ([`purpose`]). What the command does, as Studio's table of
+            // commands tells it ("Run a command" for one it cannot tell).
             Ok((
-                "Run a command".to_owned(),
+                crate::does(command).title().to_owned(),
                 Operation::Command {
                     command: command.to_owned(),
                     cwd: cwd.to_owned(),
@@ -1263,6 +1276,146 @@ mod tests {
         assert!(!full.contains(&"manual".to_owned()));
     }
 
+    /// Spec 056, "Fewer cards under Ask first": while the person lets programs control Studio,
+    /// Ask first starts Claude Code allowing `omnigraph-studio` and the `omnigraph` CLI's read
+    /// commands, its help among them (`--help` exactly), with an ask rule for each option that makes one write; with control off, or with
+    /// Full access, none of it.
+    #[test]
+    fn ask_first_allows_studio_and_cli_reads_only_while_control_is_on() {
+        let config = |access, control: bool| SessionConfig {
+            model: None,
+            effort: None,
+            cwd: std::env::temp_dir(),
+            make_cwd: false,
+            access,
+            resume: None,
+            context: crate::PromptContext {
+                control: control.then(|| crate::StudioControl {
+                    window: Some("window:3".to_owned()),
+                    data_dir: std::path::PathBuf::from("/data"),
+                    command: Some(std::path::PathBuf::from("/studio/bin")),
+                }),
+            },
+        };
+        let value = |args: &[String], flag: &str| {
+            let at = args.iter().position(|arg| arg == flag)?;
+            Some(args[at + 1].clone())
+        };
+        let on = args(&config(crate::Access::Ask, true));
+        let allowed = value(&on, "--allowedTools").expect("allowed while control is on");
+        let rules: Vec<&str> = allowed.split(',').collect();
+        for rule in [
+            "Bash(omnigraph-studio *)",
+            "Bash(omnigraph query *)",
+            "Bash(omnigraph schema show *)",
+            "Bash(omnigraph branch list *)",
+            "Bash(omnigraph help *)",
+            // Exact: `omnigraph --help` and nothing after it.
+            "Bash(omnigraph --help)",
+        ] {
+            assert!(rules.contains(&rule), "{rule} in {allowed}");
+        }
+        assert!(!allowed.contains("--help *"), "{allowed}");
+        let settings: serde_json::Value =
+            serde_json::from_str(&value(&on, "--settings").expect("its ask rules")).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({"permissions": {"ask": [
+                "Bash(omnigraph * --stats*)",
+                "Bash(omnigraph * --claim*)",
+            ]}})
+        );
+        assert_eq!(value(&on, "--permission-mode").as_deref(), Some("manual"));
+        assert_eq!(value(&on, "--setting-sources").as_deref(), Some(""));
+        for off in [
+            args(&config(crate::Access::Ask, false)),
+            args(&config(crate::Access::Full, true)),
+        ] {
+            assert!(
+                !off.iter()
+                    .any(|arg| arg == "--allowedTools" || arg == "--settings")
+            );
+        }
+    }
+
+    /// No command that writes is on the list: each of the `omnigraph` CLI's writes (0.18.1), and
+    /// a rule for one of them, matches none of the commands allowed.
+    #[test]
+    fn no_write_is_allowed_without_asking() {
+        let allowed: Vec<crate::UnaskedLine> = crate::COMMANDS
+            .iter()
+            .flat_map(crate::KnownCommands::unasked)
+            .collect();
+        for write in [
+            "omnigraph mutate",
+            "omnigraph load",
+            "omnigraph export",
+            "omnigraph blob put",
+            "omnigraph blob get",
+            "omnigraph branch create",
+            "omnigraph branch delete",
+            "omnigraph branch merge",
+            "omnigraph commit publish",
+            "omnigraph commit drop",
+            "omnigraph schema apply",
+            "omnigraph schema plan",
+            "omnigraph target add",
+            "omnigraph target remove",
+            "omnigraph skill export",
+            "omnigraph login",
+            "omnigraph cleanup",
+            "omnigraph init",
+            "omnigraph graphs",
+            "omnigraph cluster",
+            "omnigraph changes",
+            "omnigraph credentials",
+            "omnigraph mutate --help",
+            "omnigraph --help mutate",
+        ] {
+            assert!(
+                !allowed.iter().any(|command| write == command.line
+                    || !command.alone && write.starts_with(&format!("{} ", command.line))),
+                "{write} would run without asking"
+            );
+        }
+        let omnigraph = crate::COMMANDS
+            .iter()
+            .find(|row| row.program == "omnigraph")
+            .unwrap();
+        assert_eq!(omnigraph.writes_with, ["--stats", "--claim"]);
+    }
+
+    /// Studio's instructions reach Claude Code as its row says, added to its system prompt
+    /// (`--append-system-prompt`), whether or not it may control Studio, each time in the words
+    /// for that.
+    #[test]
+    fn claude_code_is_told_it_runs_in_studio() {
+        let off = crate::PromptContext::default();
+        let on = crate::PromptContext {
+            control: Some(crate::StudioControl {
+                window: Some("window:3".to_owned()),
+                data_dir: std::path::PathBuf::from("/data"),
+                command: Some(std::path::PathBuf::from("/studio/bin")),
+            }),
+        };
+        for context in [off, on] {
+            let started = args(&SessionConfig {
+                model: None,
+                effort: None,
+                cwd: std::env::temp_dir(),
+                make_cwd: false,
+                access: crate::Access::Ask,
+                resume: None,
+                context: context.clone(),
+            });
+            let at = started
+                .iter()
+                .position(|arg| arg == "--append-system-prompt")
+                .unwrap();
+            assert_eq!(started[at + 1], context.instructions());
+        }
+    }
+
     /// A chosen model and effort reach Claude Code as its row says: as arguments it starts
     /// with; none chosen, neither is passed and it runs its own defaults.
     #[test]
@@ -1406,13 +1559,36 @@ mod tests {
     }
 
     /// An approval's title says what will happen in a few words (spec 056, text pass of
-    /// 2026-12-18): a command is "Run a command", whatever the agent wrote of it, which is the
-    /// card's first detail instead; an edit names its file; a fetch names its host.
+    /// 2026-12-18): a command by what it does, from Studio's table of commands ("Read with the
+    /// omnigraph CLI"; "Run a command" for one Studio cannot tell), whatever the agent wrote of
+    /// it, which is the card's first detail instead; an edit names its file; a fetch its host.
     #[test]
     fn an_approvals_title_is_a_few_words_and_the_agents_description_a_detail() {
         let title = |name: &str, input: Value| operation(name, &input, "/work").unwrap().0;
         let bash = json!({"command": "omnigraph query", "description": "Filter projects by status with the Omnigraph CLI"});
-        assert_eq!(title("Bash", bash.clone()), "Run a command");
+        assert_eq!(title("Bash", bash.clone()), "Read with the omnigraph CLI");
+        for (command, titled) in [
+            (
+                "omnigraph-studio do studio_graph::OpenType type_name=Person",
+                "Show something in Studio",
+            ),
+            ("omnigraph-studio view", "Read from Studio"),
+            (
+                "omnigraph branch create --target dev --graph notes fix",
+                "Write with the omnigraph CLI",
+            ),
+            (
+                "omnigraph query -e 'x' --stats out.json",
+                "Write with the omnigraph CLI",
+            ),
+            ("omnigraph query -e 'x' && rm -rf build", "Run a command"),
+        ] {
+            assert_eq!(
+                title("Bash", json!({"command": command})),
+                titled,
+                "{command}"
+            );
+        }
         assert_eq!(
             purpose("Bash", &bash),
             Some("Filter projects by status with the Omnigraph CLI")

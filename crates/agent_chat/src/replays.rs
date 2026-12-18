@@ -245,7 +245,7 @@ fn the_demo_streams_runs_tools_and_waits_for_the_person() {
         .entries
         .iter()
         .map(|entry| match &entry.kind {
-            EntryKind::User(_) => "user",
+            EntryKind::User { .. } => "user",
             EntryKind::Trace(_) => "trace",
             EntryKind::Reply(_) => "reply",
             EntryKind::Notice { .. } => "notice",
@@ -282,7 +282,7 @@ fn the_demo_streams_runs_tools_and_waits_for_the_person() {
     );
     assert!(matches!(
         &conversation.entries[3].kind,
-        EntryKind::User(said) if said == &answered.options[1].label
+        EntryKind::User { text: said, .. } if said == &answered.options[1].label
     ));
     assert_eq!(
         played.reply(4),

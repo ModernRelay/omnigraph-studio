@@ -142,7 +142,7 @@ pub fn detect(id: ProviderId, fresh: bool, stopped: &dyn Fn() -> bool) -> Option
         return (!stopped()).then_some(Found::Missing);
     };
     let provider = id.info();
-    let mut env = crate::env::built(provider.env, std::env::vars_os());
+    let mut env = crate::env::built(provider.env, std::env::vars_os(), &[]);
     env.insert(OsString::from("PATH"), search.clone());
     detect_on(provider, &search, &env, stopped)
 }

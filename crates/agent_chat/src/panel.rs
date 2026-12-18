@@ -609,12 +609,16 @@ impl AgentChatPanel {
             self.composer
                 .update(cx, |composer, cx| composer.clear(window, cx));
         }
-        self.say(text, cx);
+        self.say(text, window, cx);
     }
 
-    fn say(&mut self, text: String, cx: &mut Context<Self>) {
+    /// The person's `text`, written from this view's window: the window an agent that may
+    /// control Studio acts in, and whose description goes with it (spec 056).
+    fn say(&mut self, text: String, window: &Window, cx: &mut Context<Self>) {
         self.list.set_follow_mode(gpui::FollowMode::Tail);
-        self.live.update(cx, |live, cx| live.say(text, cx));
+        let from = window.window_handle();
+        self.live
+            .update(cx, |live, cx| live.say(text, Some(from), cx));
     }
 
     /// Keeps the session shown in the store, as it is now.
@@ -697,7 +701,7 @@ impl AgentChatPanel {
         self.seed_demo(cx);
         self.new_session_with(ProviderId::ClaudeCode, None, None, true, window, cx);
         self.live.update(cx, |live, cx| live.rename(DEMO_TITLE, cx));
-        self.say(DEMO_PROMPT.to_owned(), cx);
+        self.say(DEMO_PROMPT.to_owned(), window, cx);
     }
 
     /// Talks to another agent: in this conversation if nothing was said in it, else in a new

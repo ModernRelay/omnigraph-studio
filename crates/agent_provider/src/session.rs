@@ -147,7 +147,7 @@ impl Pipeline {
     /// thread, or the program ended.
     fn act(&self, action: Action) {
         let input = match action {
-            Action::Dispatch { request, text } => Input::Say { request, text },
+            Action::Dispatch { request, message } => Input::Say { request, message },
             Action::Interrupt => Input::Command(Command::Interrupt),
             Action::Decline { id, question: true } => Input::Command(Command::Answer {
                 question: id,
@@ -171,10 +171,10 @@ impl Pipeline {
     }
 
     /// Accepts a message of the person's, and gives it to the program if it is free.
-    fn accept(&self, text: String) -> Option<RequestId> {
+    fn accept(&self, message: crate::Message) -> Option<RequestId> {
         let now = self.clock.now();
         let mut assembler = self.assembler.lock().ok()?;
-        let (request, events) = assembler.accept(text, now);
+        let (request, events) = assembler.accept(message, now);
         self.send(events);
         self.pump(&mut assembler, now);
         self.due.notify_all();
@@ -278,7 +278,10 @@ impl Pipeline {
 
 /// What the session hands its protocol.
 pub(crate) enum Input {
-    Say { request: RequestId, text: String },
+    Say {
+        request: RequestId,
+        message: crate::Message,
+    },
     Command(Command),
 }
 
@@ -400,13 +403,20 @@ impl Session {
 
     /// Hands a message of the person's to the agent: the session accepts a turn for it, and
     /// the program is given it once it is free. False when the agent has gone.
-    pub fn say(&self, text: String) -> bool {
+    pub fn say(&self, message: impl Into<crate::Message>) -> bool {
+        let message = message.into();
         // Over the budget, a message is the caller's to refuse, in the person's words; one that
-        // reaches here anyway is not taken (round 2, finding 9).
-        if self.input.is_closed() || crate::BUDGET.refuse_message(&text).is_some() {
+        // reaches here anyway is not taken (round 2, finding 9). What Studio adds has its own.
+        if self.input.is_closed()
+            || crate::BUDGET.refuse_message(&message.text).is_some()
+            || message
+                .context
+                .as_ref()
+                .is_some_and(|context| context.len() > crate::BUDGET.context_bytes)
+        {
             return false;
         }
-        self.pipeline.accept(text).is_some()
+        self.pipeline.accept(message).is_some()
     }
 
     /// Hands a command to the agent; false when it has gone. Stop goes by the assembler, which

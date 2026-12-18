@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use agent_provider::{Access, ProviderId};
+use agent_provider::{Access, PromptContext, ProviderId, StudioControl};
 use gpui::{App, AppContext as _, Global};
 use studio_settings::StudioSettings;
 
@@ -48,12 +48,18 @@ pub(crate) struct LaunchConfig {
     pub recording: bool,
     /// The provider's own conversation it resumes, if any.
     pub resume: Option<String>,
+    /// What its program is told of Studio (spec 056, "The agent knows it's in Studio"):
+    /// whether it may control Studio, the window its command acts in, and where that command
+    /// is.
+    pub context: PromptContext,
 }
 
 impl LaunchConfig {
     /// Whether a generation started from `self` runs what `next` would: the same agent, model,
-    /// effort, program, folder, access and recording. Which conversation it resumes does not
-    /// matter.
+    /// effort, program, folder, access and recording, and the same reach into Studio (whether
+    /// it may control it, and with which command). Which conversation it resumes does not
+    /// matter, nor which window it acts in: a generation keeps the window it started in, and
+    /// the next one takes the window its first message comes from.
     pub fn same_scope(&self, next: &LaunchConfig) -> bool {
         (
             self.provider,
@@ -63,6 +69,7 @@ impl LaunchConfig {
             &self.folder,
             self.access,
             self.recording,
+            studio_reach(&self.context),
         ) == (
             next.provider,
             &next.model,
@@ -71,8 +78,18 @@ impl LaunchConfig {
             &next.folder,
             next.access,
             next.recording,
+            studio_reach(&next.context),
         )
     }
+}
+
+/// What of `context` decides what an agent may do in Studio: whether it may control it, and
+/// the command it is given to.
+fn studio_reach(context: &PromptContext) -> Option<Option<&Path>> {
+    context
+        .control
+        .as_ref()
+        .map(|control| control.command.as_deref())
 }
 
 /// The provider's own conversation (Claude Code's session, Codex's thread) and the context it
@@ -142,6 +159,14 @@ pub(crate) enum Folder {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LocalAgents {
     pub enabled: bool,
+    /// Whether the person lets other programs, such as agents, control Studio
+    /// (`control.enabled`, spec 055): the one gate for what an agent is told of Studio and can
+    /// reach of it (spec 056).
+    pub control: bool,
+    /// The folder of the `omnigraph-studio` that is this Studio, put first on an agent's PATH
+    /// while it may control Studio; none when this Studio has none beside it
+    /// ([`crate::set_studio_command`]).
+    pub command: Option<PathBuf>,
     /// The setting's folder: where a session that picked none works.
     setting: Option<PathBuf>,
     /// Studio's own folder ([`studio_folder`]), once found off the main thread.
@@ -154,6 +179,8 @@ impl Default for LocalAgents {
     fn default() -> Self {
         Self {
             enabled: true,
+            control: false,
+            command: None,
             setting: None,
             studio: None,
             found: HashMap::new(),
@@ -175,6 +202,20 @@ impl LocalAgents {
     /// What Studio found of the folder a session whose own is `own` works in.
     pub fn found(&self, own: Option<&Path>) -> Option<&Folder> {
         self.found.get(&self.asked(own)?)
+    }
+
+    /// What a live agent is told of Studio when it starts with its first message from `window`
+    /// ([`PromptContext`]): while the person lets programs control Studio, the window its
+    /// command acts in, Studio's data directory, where its control socket is, and the folder of
+    /// Studio's own command; else nothing but that it may not.
+    pub fn context(&self, window: Option<gpui::AnyWindowHandle>) -> PromptContext {
+        PromptContext {
+            control: self.control.then(|| StudioControl {
+                window: window.map(studio_workspace::workspace_snapshot::window_id),
+                data_dir: studio_settings::data_dir(),
+                command: self.command.clone(),
+            }),
+        }
     }
 
     /// Where a live agent of a session whose own folder is `own` would start, and whether that
@@ -230,10 +271,12 @@ pub(crate) fn init(cx: &mut App) {
 /// Takes the agents' settings, and every running session is reconciled with what changed.
 /// Nothing is looked at while local agents are off, not even a folder.
 fn take_settings(cx: &mut App) {
-    let agents = StudioSettings::get(cx).agents.clone();
+    let settings = StudioSettings::get(cx);
+    let (agents, control) = (settings.agents.clone(), settings.control.enabled);
     let mut state = cx.global::<LocalAgents>().clone();
     let was = state.clone();
     state.enabled = agents.live;
+    state.control = control;
     state.setting = agents.folder;
     if state != was {
         changed(state, cx);
@@ -334,11 +377,15 @@ pub(crate) fn checked(asked: &Path, owned: bool, home: Option<&Path>) -> Folder 
 }
 
 /// Keeps `state` and reconciles every running session with it.
-fn changed(state: LocalAgents, cx: &mut App) {
+pub(crate) fn changed(state: LocalAgents, cx: &mut App) {
     let was = cx.global::<LocalAgents>().clone();
-    // An elevated access was granted for what would run then; when local agents or the
-    // setting's folder change, it is not what would run now.
-    let scope_changed = was.enabled != state.enabled || was.setting != state.setting;
+    // An elevated access was granted for what would run then; when local agents, the
+    // setting's folder or what an agent may reach of Studio change, it is not what would run
+    // now.
+    let scope_changed = was.enabled != state.enabled
+        || was.setting != state.setting
+        || was.control != state.control
+        || was.command != state.command;
     // Turned off: no probe of local agents goes on (fourth review of PR #232, finding 4).
     if was.enabled && !state.enabled {
         crate::found::stop_probes(cx);
@@ -482,7 +529,8 @@ pub(crate) fn folder_chip(session: &LiveSession, cx: &App) -> FolderChip {
 
 /// What the empty conversation says of the agent: a lead of a sentence or two, with what its
 /// access leaves to the person in its provider's summary, and the rest behind Details: the
-/// policy's details, when it starts, and what Studio gives it, which is nothing of its own.
+/// policy's details, when it starts, and what Studio gives it: none of its own secrets, and,
+/// while the person lets programs control Studio (`control`), its window and what it shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reach {
     pub lead: String,
@@ -492,24 +540,29 @@ pub(crate) struct Reach {
 /// What the agent can reach, for the empty conversation, in its provider's words for the
 /// access it would run with: never more reassuring than its policy row (second review of PR
 /// #232), whose summary leads and whose details are behind the disclosure.
-pub(crate) fn reach(provider: ProviderId, access: Access, demo: bool) -> Reach {
+pub(crate) fn reach(provider: ProviderId, access: Access, demo: bool, control: bool) -> Reach {
     if demo {
         return Reach {
             lead: DEMO_NOTE.to_owned(),
             details: None,
         };
     }
-    let policy = provider.info().policy(access);
+    let info = provider.info();
+    let studio = if control {
+        "Studio gives it no graph, no Studio token, no Studio setting. It can show you things \
+         in this window, and each message tells it what the window shows."
+    } else {
+        "Studio gives it nothing of its own: no graph, no Studio token, no Studio setting; only \
+         what you type."
+    };
     Reach {
         lead: format!(
             "Runs on this computer in the folder below. {}",
-            policy.summary
+            info.policy(access).summary
         ),
         details: Some(format!(
-            "{} It starts when you send a message, with its own sign-in. Studio gives it \
-             nothing of its own: no graph, no Studio token, no Studio setting; only what you \
-             type.",
-            policy.details
+            "{} It starts when you send a message, with its own sign-in. {studio}",
+            info.details(access, control)
         )),
     }
 }

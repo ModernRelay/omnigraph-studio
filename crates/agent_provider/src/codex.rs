@@ -25,11 +25,16 @@ impl Provider for Codex {
 
     fn start(&self, config: SessionConfig) -> Result<Session, StartError> {
         let protocol = AppServer::new(&config);
+        let info = ProviderId::Codex.info();
+        // Studio's instructions, where its row says they go: at launch or on the thread.
+        let mut args = vec!["app-server".to_owned()];
+        args.extend(info.instructions.args(Some(&config.context.instructions())));
         process::run(
-            ProviderId::Codex.info(),
-            &["app-server".to_owned()],
+            info,
+            &args,
             &config.cwd,
             config.make_cwd,
+            &config.context,
             protocol,
         )
     }
@@ -66,6 +71,9 @@ fn title(operation: &Operation) -> String {
                 (paths, _) => format!("Change {} files", paths.len()),
             }
         }
+        // What the command does, as Studio's table of commands tells it; "Run a command" for
+        // one it cannot tell.
+        Operation::Command { command, .. } => crate::does(command).title().to_owned(),
         _ => "Run a command".to_owned(),
     }
 }
@@ -240,6 +248,8 @@ enum Stop {
 
 #[derive(Default)]
 pub(crate) struct AppServer {
+    /// Studio's instructions ([`crate::PromptContext::instructions`]).
+    instructions: String,
     model: Option<String>,
     effort: Option<String>,
     cwd: String,
@@ -256,6 +266,7 @@ pub(crate) struct AppServer {
 impl AppServer {
     pub(crate) fn new(config: &SessionConfig) -> Self {
         Self {
+            instructions: config.context.instructions(),
             model: config.model.clone(),
             effort: config.effort.clone(),
             cwd: config.cwd.to_string_lossy().into_owned(),
@@ -277,8 +288,13 @@ impl AppServer {
             params["sandbox"] = json!(sandbox);
         }
         params["approvalsReviewer"] = json!(REVIEWER);
-        // The model and effort chosen, where the row says they go.
+        // The model and effort chosen, and Studio's instructions, where the row says they go.
         self.pass(Stage::Thread, &mut params);
+        ProviderId::Codex.info().instructions.field(
+            Stage::Thread,
+            Some(&self.instructions),
+            &mut params,
+        );
         let method = match &self.resuming {
             Some(thread) => {
                 params["threadId"] = json!(thread);
@@ -306,7 +322,7 @@ impl AppServer {
         self.next_id
     }
 
-    fn start_turn(&mut self, out: &Out, request: RequestId, message: String) {
+    fn start_turn(&mut self, out: &Out, request: RequestId, message: crate::Message) {
         let Some(thread) = self.thread.clone() else {
             // The session gives a message only once the thread is made.
             out.emit(Delta::DispatchFailed {
@@ -315,7 +331,14 @@ impl AppServer {
             });
             return;
         };
-        let mut params = json!({"threadId": thread, "input": [{"type": "text", "text": message, "text_elements": []}]});
+        // Studio's context is an input of its own, before the person's words.
+        let input: Vec<Value> = message
+            .context
+            .iter()
+            .chain([&message.text])
+            .map(|text| json!({"type": "text", "text": text, "text_elements": []}))
+            .collect();
+        let mut params = json!({"threadId": thread, "input": input});
         self.pass(Stage::Turn, &mut params);
         let rpc = self.request(out, "turn/start", params);
         self.given = Some(Given {
@@ -1314,7 +1337,7 @@ impl Protocol for AppServer {
         }
     }
 
-    fn say(&mut self, request: RequestId, message: String, out: &Out) {
+    fn say(&mut self, request: RequestId, message: crate::Message, out: &Out) {
         self.start_turn(out, request, message);
     }
 
@@ -1444,6 +1467,16 @@ mod tests {
                 environment: None,
             }),
             "Run a command"
+        );
+        // A command Studio's table knows is titled by what it does.
+        assert_eq!(
+            title(&Operation::Command {
+                command: "omnigraph branch list --target dev --graph notes".to_owned(),
+                cwd: "/w".to_owned(),
+                may_move: false,
+                environment: None,
+            }),
+            "Read with the omnigraph CLI"
         );
     }
 }
