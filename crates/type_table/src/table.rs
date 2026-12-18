@@ -36,8 +36,8 @@ use studio_actions::blob::{ChooseFile, ClearValue};
 use studio_actions::table::{
     AddFilter, Cancel, ClearFilters, ConfirmEdit, CopyAsStoredQuery, CopyCell, DeleteRow, EditCell,
     ExpandCell, FillColumn, FilterBySelection, FilterInWords, InsertRow, MoveDown, MoveLeft,
-    MoveRight, MoveUp, OpenRowPage, PickAllRows, PickRow, PickRowsToHere, RefreshTable, RevertView,
-    SaveDrafts, SaveView, SaveViewAsNew, ShowRowOnCanvas, StageEdit,
+    MoveRight, MoveUp, OpenCellLink, OpenRowPage, PickAllRows, PickRow, PickRowsToHere,
+    RefreshTable, RevertView, SaveDrafts, SaveView, SaveViewAsNew, ShowRowOnCanvas, StageEdit,
 };
 use studio_actions::workspace::ToggleInspector;
 use studio_actions::{ViewKind, ViewLink};
@@ -576,13 +576,17 @@ const COMPACT_TOOLBAR_BELOW: f32 = 1000.;
 use studio_workspace::property_icon;
 
 /// What a cell shows, made the first time it is drawn ([`TypeTable::cell_text`]): its text,
-/// and a date's or time's exact value, its tooltip. A date or a time reads relative to now, so
-/// it is made again in a later minute than the one it was made in (`minute`).
+/// and its tooltip (`exact`): a date's or time's exact value, or where a link goes. A date or a
+/// time reads relative to now, so it is made again in a later minute than the one it was made
+/// in (`minute`). A text whose first line holds a link keeps that link's destination (`link`):
+/// the one source for whether the cell reads as a link, what ⌥-click and ⌥↵ open, and its
+/// tooltip, so no frame parses a value again.
 #[derive(Clone)]
 struct CellText {
     shown: SharedString,
     exact: Option<SharedString>,
     minute: Option<i64>,
+    link: Option<SharedString>,
 }
 
 /// What the Group menu offers for a table's columns, built once with them
@@ -5821,6 +5825,16 @@ impl TypeTable {
             return;
         }
         let cursor = Cursor { row, col };
+        // ⌥-click opens the link a text cell shows, as its page opens it (spec 014).
+        if modifiers.alt
+            && !modifiers.secondary(cx)
+            && !modifiers.shift
+            && let Some(url) = self.cell_link(cursor)
+        {
+            self.set_cursor(cursor, cx);
+            cx.open_url(&url);
+            return;
+        }
         // ⌘-click picks a row for a bulk set; ⇧-click picks the rows from the last one picked.
         if modifiers.secondary(cx) || modifiers.shift {
             self.pick_rows(row, modifiers.shift, cx);
@@ -7780,6 +7794,26 @@ impl TypeTable {
             self.cells.get(&(row.id.clone(), column.key.clone()))
         };
         self.cell_expands(row, column, state)
+    }
+
+    /// The link a cell opens with ⌥-click or ⌥↵: the first link in the first line of a text
+    /// that reads as markdown, the line the cell shows (spec 014), as its text was made
+    /// ([`CellText::link`]).
+    fn cell_link(&self, cursor: Cursor) -> Option<SharedString> {
+        let (row, column) = (self.rows.get(cursor.row)?, self.columns.get(cursor.col)?);
+        self.cell_text_of(row, column, row.value(&column.key)).link
+    }
+
+    /// The link the cursor's cell opens ([`Self::cell_link`]).
+    fn cursor_link(&self) -> Option<SharedString> {
+        self.cursor.and_then(|cursor| self.cell_link(cursor))
+    }
+
+    /// ⌥↵: the cursor's cell's link, opened with the system as a page opens it.
+    fn on_open_cell_link(&mut self, _: &OpenCellLink, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(url) = self.cursor_link() {
+            cx.open_url(&url);
+        }
     }
 
     fn on_expand_cell(&mut self, _: &ExpandCell, window: &mut Window, cx: &mut Context<Self>) {
@@ -10092,12 +10126,22 @@ impl TypeTable {
                 shown: shown.into(),
                 exact: Some(exact.into()),
                 minute: self.clock.stamp(true),
+                link: None,
             },
-            None => CellText {
-                shown: display_value(property, value).into(),
-                exact: None,
-                minute: self.clock.stamp(temporal),
-            },
+            None => {
+                let link: Option<SharedString> = property
+                    .filter(|property| reads_as_markdown(property))
+                    .and_then(|_| value.as_str())
+                    .and_then(studio_ui::text::link_in_first_line)
+                    .map(Into::into);
+                CellText {
+                    shown: display_value(property, value).into(),
+                    // A link's tooltip says where it goes, since its text may not.
+                    exact: link.clone(),
+                    minute: self.clock.stamp(temporal),
+                    link,
+                }
+            }
         };
         self.cell_text
             .borrow_mut()
@@ -10188,6 +10232,7 @@ impl TypeTable {
         let CellText {
             shown,
             exact: relative,
+            link,
             ..
         } = self.cell_text_of(row, column, value);
         let place = (ix * self.columns.len() + col) as u64;
@@ -10276,8 +10321,14 @@ impl TypeTable {
                 studio_ui::ds::chip(shown, cx).into_any_element()
             }
             _ => {
-                // One line in the cell's room, never measured: most cells are this.
-                let mut text = studio_ui::cell_text(shown, cx).color(text_color.color(cx));
+                // One line in the cell's room, never measured: most cells are this. A link reads
+                // in the accent, as a page draws it, since ⌥-click opens it.
+                let color = if link.is_some() && !removed {
+                    Color::Accent
+                } else {
+                    text_color
+                };
+                let mut text = studio_ui::cell_text(shown, cx).color(color.color(cx));
                 if removed {
                     text = text.struck();
                 }
@@ -10562,6 +10613,7 @@ impl TypeTable {
         // they are not registered.
         let refused = self.change_refusal(cx).is_some();
         let expands = self.at_commit.is_none() && self.cursor_expands();
+        let opens_link = self.editing.is_none() && self.cursor_link().is_some();
         let mut keys = match (self.editing.is_some(), self.kind) {
             (true, _) => {
                 let mut keys = vec![
@@ -10616,6 +10668,10 @@ impl TypeTable {
         };
         if refused {
             keys.retain(|hint| !writes(hint.action.as_ref()));
+        }
+        // A link the cursor's cell shows opens from any table, at a commit or not.
+        if opens_link {
+            keys.insert(0, key("Open link", &OpenCellLink));
         }
         ItemStatus {
             start,
@@ -10728,6 +10784,10 @@ impl Render for TypeTable {
             .when(
                 writable && self.at_commit.is_none() && self.cursor_expands(),
                 |table| table.on_action(cx.listener(Self::on_expand_cell)),
+            )
+            .when(
+                self.editing.is_none() && self.cursor_link().is_some(),
+                |table| table.on_action(cx.listener(Self::on_open_cell_link)),
             )
             .on_action(cx.listener(Self::on_cancel))
             .on_action(cx.listener(Self::on_open_row_page))
@@ -12626,6 +12686,94 @@ mod tests {
                 ("p1", "name")
             );
         });
+    }
+
+    /// People with a `contact`: Ada's a markdown link, Grace's a plain number.
+    const CONTACTS: &str =
+        "node Person {\n  slug: String @key\n  name: String\n  contact: String?\n}\n";
+
+    /// Ada's contact links to a chat; Grace's is plain text.
+    fn contact_rows() -> Value {
+        serde_json::json!([
+            {"n": {"@id": "p1", "slug": "p1", "name": "Ada",
+                   "contact": "[WhatsApp +92 333 1524862](whatsapp://send?phone=923331524862)"}},
+            {"n": {"@id": "p2", "slug": "p2", "name": "Grace", "contact": "+92 21 35372020"}},
+        ])
+    }
+
+    /// ⌥-click on a text cell whose first line holds a link opens it with the system, as its
+    /// page opens it, and puts the cursor there; a plain click opens nothing, and ⌥-click on
+    /// plain text is a plain click (spec 014).
+    #[gpui::test]
+    async fn alt_click_opens_the_link_a_text_cell_shows(cx: &mut TestAppContext) {
+        let session = crate::test_support::session_reading(CONTACTS, contact_rows(), cx);
+        let (table, cx) = people_table(&session, cx);
+        let col = table.read_with(cx, |table, _| table.column_index("contact").unwrap());
+        let link = cell_bounds(0, col, cx);
+        let at = gpui::point(link.left() + px(24.), link.center().y);
+        click_at(cx, at, 1);
+        assert_eq!(cx.opened_url(), None, "a click opens nothing");
+        cx.simulate_click(at, gpui::Modifiers::alt());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("whatsapp://send?phone=923331524862")
+        );
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.cursor, Some(Cursor { row: 0, col }));
+            assert!(table.editing.is_none(), "opening a link edits nothing");
+            assert!(table.selection.is_empty(), "⌥-click picks no row");
+            // The cell was made once, with its link: its tooltip says where the link goes,
+            // since its text ("WhatsApp …") need not.
+            let cells = table.cell_text.borrow();
+            let made = &cells["p1"]["contact"];
+            assert_eq!(
+                made.link.as_deref(),
+                Some("whatsapp://send?phone=923331524862")
+            );
+            assert_eq!(made.exact, made.link, "the tooltip is the destination");
+        });
+        let plain = cell_bounds(1, col, cx);
+        cx.simulate_click(
+            gpui::point(plain.left() + px(24.), plain.center().y),
+            gpui::Modifiers::alt(),
+        );
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(
+                table.cursor,
+                Some(Cursor { row: 1, col }),
+                "a plain click's cursor"
+            );
+        });
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("whatsapp://send?phone=923331524862"),
+            "plain text opens nothing"
+        );
+    }
+
+    /// ⌥↵ opens the link of the cursor's cell, and is offered only on a cell that shows one.
+    #[gpui::test]
+    async fn open_link_is_offered_on_a_cell_that_shows_one(cx: &mut TestAppContext) {
+        let session = crate::test_support::session_reading(CONTACTS, contact_rows(), cx);
+        let (table, cx) = people_table(&session, cx);
+        let col = table.read_with(cx, |table, _| table.column_index("contact").unwrap());
+        table.update_in(cx, |table, window, cx| {
+            window.focus(&table.focus_handle, cx);
+            table.set_cursor(Cursor { row: 1, col }, cx);
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.is_action_available(&OpenCellLink, cx)));
+        table.update(cx, |table, cx| table.set_cursor(Cursor { row: 0, col }, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.is_action_available(&OpenCellLink, cx)));
+        cx.dispatch_action(OpenCellLink);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("whatsapp://send?phone=923331524862")
+        );
     }
 
     /// The table's keys for an open select, as the keymaps bind them.
