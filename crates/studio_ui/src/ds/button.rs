@@ -354,6 +354,11 @@ pub struct Button {
     key_visible: bool,
     value: Option<SharedString>,
     label_hidden: bool,
+    /// The label cut short with "…" when the button is narrower than it, the end icon kept.
+    truncate: bool,
+    /// Muted text after the label that is never cut short: what a person chooses by, where
+    /// the label may be cut (a model's price after its name).
+    detail: Option<SharedString>,
 }
 
 impl Button {
@@ -371,7 +376,24 @@ impl Button {
             key_visible: true,
             value: None,
             label_hidden: false,
+            truncate: false,
+            detail: None,
         }
+    }
+
+    /// Cuts the label short with "…" when the button is narrower than it, keeping the end
+    /// icon: for a button whose width its place sets (`full_width`), as a menu's trigger in a
+    /// setting's control column ([`ds::select_trigger`]). The label is laid out at the start
+    /// and the end icon at the end, as a select box's.
+    pub fn truncate(mut self) -> Self {
+        self.truncate = true;
+        self
+    }
+
+    /// Muted text after the label, kept whole however short the label is cut ([`Self::truncate`]).
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 
     /// The look, directly; `.style(ButtonStyle::…)` picks it from Zed's styles.
@@ -559,18 +581,21 @@ impl RenderOnce for Button {
         let pad = inset(size);
         // A full-width button with keys reads as a launcher: its label at the start, its keys
         // at the end. Without keys its content stays centred.
-        let spread = self.base.width.is_some() && self.key_binding.is_some();
+        let spread = self.base.width.is_some() && (self.key_binding.is_some() || self.truncate);
+        let truncate = self.truncate;
         let label = (!(self.label_hidden && self.start_icon.is_some())).then(|| {
             Label::new(self.label)
                 .color(ink)
                 .weight(ds::text::weight::BODY)
                 .size(label_size(size))
+                .when(truncate, |label| label.single_line().truncate())
         });
         // With its label left out and nothing set, the button is its icon alone.
         let says = label.is_some() || self.value.is_some() || self.key_binding.is_some();
         self.base.frame(paint, cx).child(
             h_flex()
                 .when(spread, |content| content.w_full())
+                .when(truncate, |content| content.min_w_0())
                 .px(px(pad - 1.))
                 .gap(px(match size {
                     ButtonSize::Large | ButtonSize::Medium => ds::space::SM,
@@ -582,6 +607,7 @@ impl RenderOnce for Button {
                         h_flex()
                             .debug_selector(|| "button-label".into())
                             .when(spread, |label| label.flex_1())
+                            .when(truncate, |label| label.min_w_0().overflow_hidden())
                             .gap(px(ds::space::SM))
                             .justify_between()
                             .children(label)
@@ -615,6 +641,15 @@ impl RenderOnce for Button {
                             })),
                     )
                 })
+                .children(self.detail.map(|detail| {
+                    div().flex_none().child(
+                        Label::new(detail)
+                            .color(Color::Muted)
+                            .weight(ds::text::weight::BODY)
+                            .size(label_size(size))
+                            .single_line(),
+                    )
+                }))
                 .children(self.end_icon.map(end_icon)),
         )
     }

@@ -138,23 +138,20 @@ pub const DEFAULT_UI_FONT: &str = "Inter";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct StudioOptions {
-    /// Columns on solid panels, or the document as a sheet over a faint wash.
+    /// Solid panels, or the document as a sheet over a faint wash.
     #[schemars(title = "Window style", extend("x-section" = "Appearance"))]
     pub window_style: WindowStyle,
-    /// The corners of cards and menus, in pixels; every other corner follows from it, and
-    /// buttons with a label stay round at their ends. 0 is square.
+    /// The corners of cards and menus; every other corner follows from them.
     #[schemars(
         title = "Corner radius",
         range(min = 0, max = 20),
         extend("x-section" = "Appearance", "x-step" = 1)
     )]
     pub corner_radius: u32,
-    /// Where the bottom panel spans: under the document, across the window, or with the
-    /// sidebar or the inspector beside it.
+    /// Which columns the bottom panel spans, from the document alone to the whole window.
     #[schemars(title = "Bottom panel", extend("x-section" = "Appearance"))]
     pub bottom_dock_layout: BottomDockLayout,
-    /// Move nothing on screen: the canvas's chips and view land at once, and dialogs and toasts
-    /// fade in place. System follows the system's accessibility setting.
+    /// Keep things still: the canvas lands at once and dialogs fade in place.
     #[schemars(title = "Reduce motion", extend("x-section" = "Appearance"))]
     pub reduce_motion: ReduceMotion,
     /// Rows read per page in type tables.
@@ -185,12 +182,10 @@ pub struct StudioOptions {
         extend("x-section" = "Connection", "x-step" = 5)
     )]
     pub health_check_seconds: u64,
-    /// Show Studio's memory and CPU use at the end of the window's footer, read every two
-    /// seconds while the window is in front.
+    /// Show Studio's memory and CPU use at the end of the footer.
     #[schemars(title = "Show memory and CPU", extend("x-section" = "Appearance"))]
     pub show_performance: bool,
-    /// Check for a newer Studio half a minute after launch and every hour, and install it on
-    /// macOS, ready at the next restart. Off, Studio checks only when asked.
+    /// Check for a newer Studio every hour and install it on macOS, ready at the next restart.
     #[schemars(title = "Update automatically", extend("x-section" = "Updates"))]
     pub auto_update: bool,
 }
@@ -438,25 +433,17 @@ pub fn overrides_key(target: &str, graph: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ModelSettings {
-    /// The model for quick answers of a line or two: a cell's value when a column is filled,
-    /// and the key's test. Claude Haiku 5.5 answers in one to three seconds.
+    /// Gives short answers, such as a filled column's cells; Claude Haiku 5.5 takes 1 to 3 s.
     #[schemars(title = "Fast model", extend("x-control" = "model"))]
     pub fast: String,
-    /// The model that reads a sentence as a table filter. Of 73 sentences tried, Gemini 3.8
-    /// Flash was right on 70, Claude Sonnet 5.5 on 68 and Claude Haiku 5.5 on 63. It takes about
-    /// 3 s and now and then 6 s or more, where the other two take 1 to 2 s.
+    /// Turns a sentence into a table filter; in tests Gemini 3.8 Flash was right most often, in
+    /// about 3 s.
     #[schemars(title = "Filter model", extend("x-control" = "model"))]
     pub filter: String,
-    /// The model for careful answers: a branch summary. Claude Sonnet 5.5 wrote the best one
-    /// tried, in about 10 s.
+    /// Writes branch summaries; in tests Claude Sonnet 5.5 wrote the best, in about 10 s.
     #[schemars(title = "Careful model", extend("x-control" = "model"))]
     pub careful: String,
-    /// Studio sends a task's input to OpenRouter and the model named above, with your key,
-    /// which the system keychain holds: a table filter sends the type's property names and
-    /// your sentence, a branch summary the changed records' titles and property names, a
-    /// column fill the row's values in the columns you pick. Nothing is sent without a key.
-    /// Your own Anthropic, OpenAI or Google key, set in your OpenRouter workspace, is used for
-    /// that provider's models and billed to that account.
+    /// Kept in the system keychain; without it, Studio sends nothing to OpenRouter.
     #[schemars(title = "OpenRouter key", extend("x-control" = "openrouter-key"))]
     pub key_stored: bool,
 }
@@ -476,11 +463,8 @@ impl Default for ModelSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ControlSettings {
-    /// Lets a program you run, such as a coding agent in a terminal or a script, read what
-    /// Studio's windows show, open and show things in them and save views, through
-    /// `omnigraph-studio do`. It cannot write a graph or change a setting. Off, a program can
-    /// only ask what Studio offers. On, the status bar says so, and a tab a program opened says
-    /// so until you focus it.
+    /// Lets programs you run, such as coding agents, read and drive Studio's windows, but never
+    /// write a graph.
     #[schemars(title = "Allow other programs, such as agents, to control Studio")]
     pub enabled: bool,
 }
@@ -520,8 +504,7 @@ pub const OMNIGRAPH_CLOUD_WAITLIST: &str = "https://www.omnigraph.dev/cloud";
 pub struct StudioSettings {
     #[schemars(extend("x-section" = "Appearance"))]
     pub theme: ThemeChoice,
-    /// The font for menus, tables and panels. Default is Inter, Tower's face, which Studio
-    /// bundles.
+    /// The font for menus, tables and panels, Inter by default.
     #[schemars(
         title = "Interface font",
         extend("x-section" = "Appearance", "x-control" = "font")
@@ -556,8 +539,7 @@ pub struct StudioSettings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-hidden" = true))]
     pub servers: BTreeMap<String, ServerOverrides>,
-    /// The control plane Studio offers to sign in to and lists the clusters of, besides any
-    /// other it holds. Its default is Omnigraph Cloud. Empty turns it off.
+    /// The control plane Studio offers to sign in to; empty turns it off.
     #[schemars(title = "Address", extend("x-section" = "Omnigraph Cloud"))]
     pub default_control_plane: String,
     #[schemars(extend("x-section" = "Models"))]

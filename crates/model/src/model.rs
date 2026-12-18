@@ -233,12 +233,30 @@ pub struct ModelChoice {
 }
 
 impl ModelChoice {
-    /// "Claude Haiku 5.5 · $0.10/$0.50 per million".
+    /// "Anthropic: Claude Haiku 5.5 · $0.10/$0.50 per million".
     pub fn label(&self) -> String {
+        format!("{} · {} per million", self.name, self.price())
+    }
+
+    /// The price per million tokens in and out, what a person chooses by: "$0.10/$0.50".
+    pub fn price(&self) -> String {
         format!(
-            "{} · ${:.2}/${:.2} per million",
-            self.name, self.prompt_per_million, self.completion_per_million
+            "${:.2}/${:.2}",
+            self.prompt_per_million, self.completion_per_million
         )
+    }
+
+    /// The name without its provider: OpenRouter names a model "Anthropic: Claude Haiku 5.5",
+    /// and a model known by its id alone ("anthropic/claude-haiku-5.5") is named by the part
+    /// after its provider.
+    pub fn short_name(&self) -> &str {
+        match self.name.split_once(": ") {
+            Some((_, name)) if !name.is_empty() => name,
+            _ => self
+                .name
+                .rsplit_once('/')
+                .map_or(self.name.as_str(), |(_, name)| name),
+        }
     }
 }
 
@@ -773,6 +791,30 @@ mod tests {
             "Anthropic: Claude Haiku 5.5 · $0.10/$0.50 per million"
         );
         assert_eq!(models[0].reasoning, Reasoning::Optional, "none is said");
+        assert_eq!(models[0].short_name(), "Claude Haiku 5.5");
+        assert_eq!(models[0].price(), "$0.10/$0.50");
+    }
+
+    /// A menu names a model without its provider, whether OpenRouter named it or only its id
+    /// is known (the defaults before the list is read).
+    #[test]
+    fn a_models_short_name_leaves_out_its_provider() {
+        let choice = |name: &str| ModelChoice {
+            id: "anthropic/claude-haiku-5.5".into(),
+            name: name.into(),
+            prompt_per_million: 0.,
+            completion_per_million: 0.,
+            reasoning: Reasoning::default(),
+        };
+        assert_eq!(
+            choice("Google: Gemini 3.8 Flash").short_name(),
+            "Gemini 3.8 Flash"
+        );
+        assert_eq!(
+            choice("anthropic/claude-haiku-5.5").short_name(),
+            "claude-haiku-5.5"
+        );
+        assert_eq!(choice("Chat only").short_name(), "Chat only");
     }
 
     /// The list says which models cannot turn reasoning off and the efforts each takes; the

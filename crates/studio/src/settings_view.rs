@@ -70,6 +70,16 @@ pub fn graph_scope(session: &Entity<GraphSession>, cx: &App) -> (String, String)
     (session.overrides_key(), session.graph_id.clone())
 }
 
+/// The most choices a setting shows side by side as a segmented control: three fit the
+/// narrowest control column ([`ds::size::SETTING_CONTROL_MIN`]), four do not.
+const SEGMENTED_CHOICES: usize = 3;
+
+/// What storing an OpenRouter key lets Studio send, said on Store (spec 019, "What is sent is
+/// said once, in Settings"): each task's input, and nothing without a key.
+const KEY_SENDS: &str = "Lets Studio send a task's input to OpenRouter: a filter's sentence and \
+                         the type's property names, a summary's changed titles and property \
+                         names, a fill's chosen cells. Nothing is sent without a key.";
+
 /// A dropdown's choices: each label and the value it sets.
 type Options = Rc<[(SharedString, Value)]>;
 
@@ -144,11 +154,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Search settings", window, cx);
-            editor
-        });
+        let search = cx.new(|cx| field_editor("Search settings", window, cx));
         let mut subscriptions = vec![
             cx.subscribe(&search, |_, _, event: &EditorEvent, cx| {
                 if let EditorEvent::BufferEdited = event {
@@ -177,12 +183,7 @@ impl SettingsView {
             if !matches!(field.kind, FieldKind::Text { .. }) {
                 continue;
             }
-            let editor = cx.new(|cx| {
-                let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Not set", window, cx);
-                editor.set_text_style_refinement(ds::field_text(cx));
-                editor
-            });
+            let editor = cx.new(|cx| field_editor("Not set", window, cx));
             let index = text_inputs.len();
             subscriptions.push(cx.subscribe_in(
                 &editor,
@@ -202,9 +203,7 @@ impl SettingsView {
             });
         }
         let key_editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("sk-or-…", window, cx);
-            editor.set_text_style_refinement(ds::field_text(cx));
+            let mut editor = field_editor("sk-or-…", window, cx);
             editor.set_masked(true, cx);
             editor
         });
@@ -380,7 +379,7 @@ impl SettingsView {
                     reset,
                 );
                 if index + 1 < count {
-                    row.border_b_1().dotted(cx).into_any_element()
+                    div().child(row).border_b_1().dotted(cx).into_any_element()
                 } else {
                     row.into_any_element()
                 }
@@ -436,75 +435,83 @@ impl SettingsView {
         self.text_inputs[index].shown = typed;
     }
 
-    /// The OpenRouter key row (spec 019): whether the keychain holds one, a field to store
-    /// one, Remove, and where provider keys are set.
+    /// The OpenRouter key row's control (spec 019): a field to store a key, which fills the
+    /// control column and says at its end whether the keychain holds one; under it one line of
+    /// buttons of one size, a dialog's ([`ds::button`]): Store, Test and Remove, and where
+    /// provider keys are set; then what the last Store, Remove or Test said. Store's tooltip
+    /// says what a key lets Studio send, where the person gives it.
     fn key_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = Models::try_global(cx).map(|models| models.read(cx).key_state());
         let (status, color) = match state {
             Some(KeyState::Stored) => ("Stored", Color::Success),
             Some(KeyState::Reading) => ("Reading the keychain…", Color::Muted),
-            Some(KeyState::None) | None => ("None", Color::Muted),
+            Some(KeyState::None) | None => ("None stored", Color::Muted),
         };
         let stored = state == Some(KeyState::Stored);
         let typing = !self.key_editor.read(cx).text(cx).trim().is_empty();
+        let button = |id: &'static str, label: &'static str| {
+            ds::button(id, label).style(ButtonStyle::Outlined)
+        };
         v_flex()
-            .items_end()
-            .gap(px(space::XS))
+            .w_full()
+            .gap(px(space::SM))
             .child(
-                h_flex()
-                    .gap(px(space::SM))
-                    .items_center()
-                    .child(ds::text::muted(status).color(color))
-                    .child({
-                        // The field and what acts on its key, one row of one height
-                        // (`ds::field_row`).
-                        let mut buttons =
-                            vec![ds::button("store-key", "Store").disabled(!typing).on_click(
-                                cx.listener(|this, _, window, cx| this.store_key(window, cx)),
-                            )];
-                        if stored {
-                            buttons.push(
-                                ds::button("test-key", "Test")
-                                    .disabled(self.key_test.is_some())
-                                    .tip(studio_ui::ds::tooltip(
-                                        "Ask the fast model for one word, with this key",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| this.test_key(cx))),
-                            );
-                            buttons.push(
-                                ds::button("remove-key", "Remove")
-                                    .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
-                            );
-                        }
-                        ds::field_row(
-                            ds::field_frame(false, cx)
-                                .key_context("SettingsField")
-                                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                                    this.store_key(window, cx)
-                                }))
-                                .child(ds::field_input(self.key_editor.clone())),
-                            buttons,
-                        )
-                        .w(px(ds::size::FIELD * 2.))
-                    }),
+                ds::field_frame(false, cx)
+                    .w_full()
+                    .key_context("SettingsField")
+                    .on_action(
+                        cx.listener(|this, _: &menu::Confirm, window, cx| {
+                            this.store_key(window, cx)
+                        }),
+                    )
+                    .child(ds::field_input(self.key_editor.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(ds::text::muted(status).color(color).single_line()),
+                    ),
             )
             .child(
                 h_flex()
+                    .debug_selector(|| "key-actions".into())
+                    .flex_wrap()
                     .gap(px(space::SM))
                     .items_center()
-                    .children(self.key_notice.clone().map(ds::text::muted))
                     .child(
-                        ds::button("provider-keys", "Provider keys…")
-                            .style(ButtonStyle::Subtle)
+                        button("store-key", "Store")
+                            .disabled(!typing)
+                            .tip(studio_ui::ds::tooltip(KEY_SENDS))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.store_key(window, cx)),
+                            ),
+                    )
+                    .when(stored, |row| {
+                        row.child(
+                            button("test-key", "Test")
+                                .disabled(self.key_test.is_some())
+                                .tip(studio_ui::ds::tooltip(
+                                    "Ask the fast model for one word, with this key",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.test_key(cx))),
+                        )
+                        .child(
+                            button("remove-key", "Remove")
+                                .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
+                        )
+                    })
+                    .child(
+                        button("provider-keys", "Provider keys…")
                             .tip(studio_ui::ds::tooltip(
-                                "Your own provider keys live in your OpenRouter workspace, \
-                                 never in Studio",
+                                "Your own Anthropic, OpenAI or Google key, set in your OpenRouter \
+                                 workspace, is used for that provider's models and billed to that \
+                                 account. Studio never holds one.",
                             ))
                             .on_click(|_, _, cx| {
                                 cx.open_url("https://openrouter.ai/settings/integrations")
                             }),
                     ),
             )
+            .children(self.key_notice.clone().map(ds::text::muted))
             .into_any_element()
     }
 
@@ -579,7 +586,7 @@ impl SettingsView {
     fn text_control(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         ds::field_frame(false, cx)
             .key_context("SettingsField")
-            .w(px(ds::size::FIELD))
+            .w_full()
             .on_action(cx.listener(move |this, _: &menu::Confirm, window, cx| {
                 this.write_text(index, window, cx)
             }))
@@ -659,16 +666,30 @@ fn stepper(
         .into_any_element()
 }
 
-/// A menu of named values; the current one is checked.
+/// A menu of named values, its trigger showing the current one's name; the current one is
+/// checked.
 fn dropdown(target: &Target, current: Value, options: Options) -> AnyElement {
     let shown = options
         .iter()
         .find(|(_, value)| *value == current)
         .map(|(label, _)| label.clone())
         .unwrap_or_else(|| current.as_str().unwrap_or_default().to_owned().into());
+    let trigger = studio_ui::ds::select_trigger(target.id("trigger"), shown, None);
+    menu_of(target, current, options, trigger)
+}
+
+/// A menu of named values under `trigger`, filling the control column; the current one is
+/// checked.
+fn menu_of(
+    target: &Target,
+    current: Value,
+    options: Options,
+    trigger: studio_ui::ds::Button,
+) -> AnyElement {
     let target = target.clone();
     PopoverMenu::new(target.id("menu"))
-        .trigger(studio_ui::ds::control_select(target.id("trigger"), shown))
+        .full_width(true)
+        .trigger(trigger)
         .menu(move |window, cx| {
             let options = options.clone();
             let current = current.clone();
@@ -691,35 +712,74 @@ fn dropdown(target: &Target, current: Value, options: Options) -> AnyElement {
 }
 
 /// A model picker (spec 019): the models OpenRouter lists that take a schema, with their
-/// prices, and the one set when the list does not hold it.
+/// prices, and the one set when the list does not hold it. Its trigger shows the model's name
+/// without its provider, cut short where the column is narrow, and its price whole after it,
+/// since the price is what a person chooses by; the full name, id and price are its tooltip.
 fn model_control(target: &Target, values: &SettingsValues, cx: &App) -> AnyElement {
     let current = values.value_in(&target.scope, target.field).clone();
-    let mut options: Vec<(SharedString, Value)> = Models::try_global(cx)
+    let choices = Models::try_global(cx)
         .map(|models| models.read(cx).choices())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|choice| (SharedString::from(choice.label()), Value::from(choice.id)))
+        .unwrap_or_default();
+    let mut options: Vec<(SharedString, Value)> = choices
+        .iter()
+        .map(|choice| {
+            (
+                SharedString::from(choice.label()),
+                Value::from(choice.id.clone()),
+            )
+        })
         .collect();
     if let Some(id) = current.as_str()
         && !options.iter().any(|(_, value)| value == &current)
     {
         options.insert(0, (SharedString::from(id.to_owned()), current.clone()));
     }
-    dropdown(target, current, Rc::from(options))
+    let id = target.id("trigger");
+    let trigger = match choices
+        .iter()
+        .find(|choice| current.as_str() == Some(choice.id.as_str()))
+    {
+        Some(choice) => studio_ui::ds::select_trigger(
+            id,
+            choice.short_name().to_owned(),
+            Some(
+                format!(
+                    "{} ({}) · {} per million tokens",
+                    choice.name,
+                    choice.id,
+                    choice.price()
+                )
+                .into(),
+            ),
+        )
+        .detail(choice.price()),
+        None => {
+            studio_ui::ds::select_trigger(id, current.as_str().unwrap_or_default().to_owned(), None)
+        }
+    };
+    menu_of(target, current, Rc::from(options), trigger)
+}
+
+/// A single-line field's editor at the field text's size (`ds::field_text`), as every field in
+/// Studio has it: Settings makes each of its fields here, so none is left at the editor's own,
+/// larger size.
+fn field_editor(placeholder: &str, window: &mut Window, cx: &mut Context<Editor>) -> Editor {
+    let mut editor = Editor::single_line(window, cx);
+    editor.set_placeholder_text(placeholder, window, cx);
+    editor.set_text_style_refinement(ds::field_text(cx));
+    editor
 }
 
 /// The choice of the property that names a type's nodes, as the canvas and the table offer it.
 fn node_name_dropdown(names: TypeNaming) -> AnyElement {
     let id = names.type_name.clone();
     PopoverMenu::new(SharedString::from(format!("node-name-menu-{id}")))
-        .trigger(
-            studio_ui::ds::button(
-                SharedString::from(format!("node-name-trigger-{id}")),
-                studio_ui::node_names::shown(&names),
-            )
-            .style(ButtonStyle::Outlined)
-            .end_icon(Icon::new(IconName::ChevronDown)),
-        )
+        .full_width(true)
+        .trigger(studio_ui::ds::select_trigger(
+            SharedString::from(format!("node-name-trigger-{id}")),
+            studio_ui::node_names::shown(&names),
+            None,
+        ))
         .menu(move |window, cx| {
             let names = names.clone();
             Some(ContextMenu::build(window, cx, move |menu, _, _| {
@@ -796,7 +856,9 @@ fn control(
 ) -> AnyElement {
     let current = values.value_in(&target.scope, target.field).clone();
     match &target.field.kind {
-        FieldKind::Choice(choices) if choices.len() <= 4 => {
+        // Up to three choices side by side, which the narrowest control column holds
+        // (`ds::size::SETTING_CONTROL_MIN`); more are a menu.
+        FieldKind::Choice(choices) if choices.len() <= SEGMENTED_CHOICES => {
             let mut segments = ds::segmented_track(cx);
             for choice in choices {
                 let choice_target = target.clone();
@@ -1270,6 +1332,63 @@ mod tests {
         assert!(
             scope_applies("Browsing", false, &Scope::Graph("k".into())),
             "a graph's scope keeps the switch to leave it"
+        );
+    }
+
+    /// Settings draws the design system's controls at the heights the rest of Studio draws
+    /// them: a menu or a button at a button's height, as the inspector's menus and a dialog's
+    /// buttons are; a field, a segmented choice and a stepper at a control's, as a dialog's
+    /// fields and the table toolbar's view switch are. The key row's actions are one line of
+    /// buttons that height.
+    #[gpui::test]
+    fn every_setting_control_takes_its_kinds_height(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            studio_settings::init_test(cx);
+        });
+        let (view, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| SettingsView::new(None, crate::tell, window, cx));
+        let menu = ds::size::BAR_BUTTON;
+        let control = ds::size::CONTROL;
+        let mut measured = 0;
+        for section in studio_settings::sections() {
+            view.update_in(cx, |view, window, cx| {
+                view.show_section(section, window, cx)
+            });
+            cx.run_until_parked();
+            for field in studio_settings::fields()
+                .iter()
+                .filter(|f| f.section == section)
+            {
+                let expected = match &field.kind {
+                    FieldKind::Choice(choices) if choices.len() <= SEGMENTED_CHOICES => control,
+                    FieldKind::Choice(_) => menu,
+                    FieldKind::Number { .. } | FieldKind::Text { .. } => control,
+                    FieldKind::Custom(kind) if kind == "openrouter-key" => continue,
+                    FieldKind::Custom(_) => menu,
+                    FieldKind::Toggle => continue,
+                };
+                let id = format!("setting-control {}-row", field.path.join("."));
+                let bounds = cx
+                    .debug_bounds(Box::leak(id.clone().into_boxed_str()))
+                    .unwrap_or_else(|| panic!("{id} was not drawn"));
+                assert_eq!(bounds.size.height, px(expected), "{id}");
+                measured += 1;
+            }
+        }
+        assert!(measured > 15, "{measured} controls measured");
+        view.update_in(cx, |view, window, cx| {
+            view.show_section("Models", window, cx)
+        });
+        cx.run_until_parked();
+        let actions = cx
+            .debug_bounds("key-actions")
+            .expect("the key row's actions");
+        assert_eq!(
+            actions.size.height,
+            px(menu),
+            "one line of buttons at a button's height"
         );
     }
 
