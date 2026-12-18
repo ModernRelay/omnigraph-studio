@@ -42,9 +42,10 @@ omnigraph-studio describe <name> [--json]         one action, its arguments and 
 omnigraph-studio skill show                       this guide
 ```
 
-`key=value` takes text as it is, and numbers, true or false, lists and objects as JSON
-(`view='{"name": "No owner", "type": "Project"}'`). `--args` gives them all as one JSON
-object.
+`key=value` takes text as it is, and numbers and true or false as JSON. Give lists and objects
+in one `--args` word, a JSON object quoted whole (`--args '{"view": {"name": "No owner",
+"type": "Project"}}'`), as some agents' permission checks ask about a quote that begins inside a
+word. `--args` and `key=value` go together.
 
 Exit codes: 0 done; 1 refused or failed (`--json` gives the code); 2 a bad command line or
 arguments; 3 the window was not found or is ambiguous, and nothing was done; 4 Studio is not
@@ -170,6 +171,11 @@ mod tests {
             assert!(skill.contains(rule), "{rule}");
         }
         assert!(skill.starts_with("---\nname: omnigraph-studio\n"));
+        // Lists and objects in one `--args` word, never `key='{…}'` (spec 056, "One word for an
+        // action's lists and objects"), in its advice and in every action's lines.
+        assert!(skill.contains("in one `--args` word"));
+        assert!(skill.contains("`--args '{\"view\": {"));
+        assert!(!skill.contains("='{") && !skill.contains("='["));
         assert!(
             !skill.contains("target add"),
             "finding 4: never a CLI target of an agent's"
