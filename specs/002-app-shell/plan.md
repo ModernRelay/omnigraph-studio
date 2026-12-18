@@ -459,21 +459,21 @@ Its action is not registered, so the palette and the keyboard button's list leav
     `settings.json` alone. The nav counts changed settings per section;
     search spans every section; the search box has focus when the tab opens.
   - A row is two columns with the same widths in every row of a page (`ds::setting_row`,
-    since 2026-12-18): the title and description at least `size::SETTING_LABEL` wide, the
-    control in a column from `size::SETTING_CONTROL_MIN` to `size::SETTING_CONTROL`. Neither
-    column is sized by its content, so descriptions wrap at one width and no control narrows
-    them: a menu or a field fills the control column and cuts its value short with "…", whole
-    in its tooltip (`ds::select_trigger`). The controls are the ones the rest of Studio draws,
-    at their heights (since 2026-12-18, owner's report that Settings' were bigger): a menu is
-    the inspector's `ds::value_select` and a button a dialog's `ds::button`, both
-    `size::BAR_BUTTON`; a field is a dialog's `ds::field_frame`, a choice of up to three and a
-    stepper the table toolbar's view switch (`ds::segmented_track`), all `size::CONTROL`;
-    every label and field text at the body size (each field editor takes `ds::field_text`).
-    Settings had drawn its menus and buttons at the control height (`ds::control_pill`,
-    removed) and its search at the editor's own size. A model's menu shows its name without
-    the provider and its price after it, never cut (`Button::detail`). The key row's actions
-    are one line of dialog buttons. A control starts at the column's leading edge. Where
-    the two least widths do not fit, the control wraps under its description. The narrowest
+    since 2026-12-18): each row measures the width it is drawn at and lays itself out from
+    that alone (`ds::SettingColumns::for_width`), so every row of a page, all one width, has
+    the same columns, whatever its content. The title and description are at least
+    `size::SETTING_LABEL` wide; the control column runs from `size::SETTING_CONTROL_MIN` to
+    `size::SETTING_CONTROL`, and the label column takes the rest, so a wider card gives the
+    text more room. Neither is sized by its content, so descriptions wrap at one width and no
+    control narrows them: a menu or a field fills the control column and cuts its value short
+    with "…", whole in its tooltip (`ds::select_trigger`). Every control ends on the row's
+    trailing edge, so the controls line up down the page at any width. Where the two least
+    widths do not fit, or a word of the row's text is wider than the label column, the
+    control goes under its description, at the leading edge: a word is never broken, and a
+    hyphen between letters is a non-breaking one (`ds::keep_compounds`), so "sign-in" stays on
+    one line. Until a row has been measured, its first frame, it is drawn beside with the
+    widest control column. Settings keeps its reading width (`size::READING_WIDTH`), so a card
+    is at most 720 px wide however wide the window. The narrowest
     column holds a three-way segmented control, so four choices or more are a menu. A
     description is one sentence that says what the setting does, with a measurement only
     where it helps choose; what a choice was measured on lives in its spec (019 for the
@@ -1154,6 +1154,7 @@ link carries and no more, so it opens in a Studio that knows the server (since 2
 ## Validation log
 
 | Date | Claim | Check | Result |
+| 2026-12-18 | Controls end on the row's trailing edge and the label column takes the room the control column leaves; text never breaks inside a word or a compound (owner's report: Omnigraph Cloud → Account, "weird alignment", Sign out mid-card and "sign-in" split across lines) | `studio_ui` `ds::tests::the_label_column_has_one_width_and_the_controls_end_on_the_trailing_edge` (at 1400, 720 and 480 px: one label width, each control column ending on the row's edge, a switch-sized control too, and the label column 1104 px at 1400, wider than at 720), `too_narrow_for_two_columns_the_control_goes_under_its_description`, `a_word_too_wide_for_the_label_column_stacks_its_row`, `compounds_stay_whole_on_a_line`; snapshots of Omnigraph Cloud signed in and of Models at 1800 and 1100 px, before and after | Pass. Before: the Account row's controls began where the label column ended, with the card's end empty past them |
 | 2026-12-18 | Settings draws Studio's controls at their heights (owner's report: Settings' buttons and fields bigger than the rest of Studio's) | Each control measured offscreen (`#[gpui::test]`, its bounds): the inspector's menu, a dialog's button, the toolbar's chips, pill field and pill segments 22 px; a dialog's field and History's search 28 px; the view switch's track 28 px; Settings' menus (`control_select`) and Store (`control_button`) 28 px, its search's text at the editor's size rather than the body size. Then `studio` `every_setting_control_takes_its_kinds_height`, which fails on a 28 px menu; snapshots of Models (with a sample model list), Appearance, Omnigraph Cloud and Person's toolbar | Menus and buttons 22 px, fields, choices and steppers 28 px, as elsewhere; a model's price shows whole |
 | 2026-12-18 | Settings rows share one label column and stack when narrow; no control narrows a description (owner's report: Models "inconsistent styling", the OpenRouter key's description one letter per line) | `studio_ui` `ds::tests::the_label_column_has_one_width_and_no_control_narrows_it` (a switch-sized control, a menu whose value is longer than any column and a control four reading widths wide, at 720 and 480 px: one label width, at least `SETTING_LABEL`, each control beside its label within its column, the menu's value inside it), `too_narrow_for_two_columns_the_control_goes_under_its_description`; both fail on the layout before (labels 672, 0 and 0 px wide); offscreen snapshots of Settings → Models and Appearance at 1100 px and of Models at 760 px, before and after | Pass. Before: Fast, Filter and Careful model wrapped at three widths, and the key's description at one letter. After: one width per page, and at 760 px each control under its description |
 | 2026-12-15 | One endpoint gets one window whichever address asks; Remove and Update wait for a window opening with the graph; a reopened window keeps its saved panel (second Codex review of #221) | `studio` `one_endpoint_gets_one_window_whichever_address_asks` (a cluster's notes and notes listed by hand at the cluster's endpoint, both opened in new windows in one turn), `remove_waits_for_a_window_opening_with_the_graph` and `update_waits_for_a_window_opening_with_the_graph` (Open in a new window, then Remove or Update, in one turn), `a_reopened_window_keeps_its_saved_panel` (a saved state with Branches in the sidebar, reopened, then past the save delay; then the person's own choice); `studio_workspace` `panels::tests::a_panel_chosen_before_it_is_added_is_applied_when_it_is` | Pass. Each failed with its fix taken out: two windows (`[["notes"], ["notes"]]`) with opening windows keyed by address; the entry removed and the entry moved with Remove and Update asking for built windows alone; the sidebar on `types` (Data), and `types` saved over `branches`, with the dock not holding the choice |

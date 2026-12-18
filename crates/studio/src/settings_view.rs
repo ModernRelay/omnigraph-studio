@@ -355,7 +355,7 @@ impl SettingsView {
                     reset,
                 );
                 if index + 1 < count {
-                    row.border_b_1().dotted(cx).into_any_element()
+                    div().child(row).border_b_1().dotted(cx).into_any_element()
                 } else {
                     row.into_any_element()
                 }
