@@ -3244,6 +3244,70 @@ impl Workspace {
         self.server_notices = notices;
     }
 
+    /// Runs `open` once the shown graph is known to have `branch`: at once when the branch list
+    /// Studio holds has it, else once the server says so ([`GraphSession::read_branch`]), since a
+    /// branch made a moment ago elsewhere (by the CLI, an agent) is not in that list yet. Until
+    /// the server answers, a program's call that ran the action is held
+    /// ([`studio_actions::registry::hold`]), so it hears what the read decided. A branch the
+    /// graph does not have declines, with the branches it has, as an error toast, which is the
+    /// call's decline: rather than a tab opening to say it could not be read (agent stress test,
+    /// 2026-12-17).
+    pub fn open_with_branch(
+        &mut self,
+        branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let held = session
+            .read(cx)
+            .branches
+            .loaded()
+            .is_some_and(|branches| branches.contains(&branch));
+        if held {
+            open(self, window, cx);
+            return;
+        }
+        let graph = session.read(cx).graph_id.clone();
+        let hold = studio_actions::registry::hold(
+            format!("reading whether {graph} has the branch {branch}"),
+            cx,
+        );
+        let read = session.update(cx, |session, cx| session.read_branch(&branch, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let reason = match read.await {
+                Ok((true, _)) => {
+                    this.update_in(cx, |this, window, cx| open(this, window, cx))
+                        .ok();
+                    drop(hold);
+                    return;
+                }
+                Ok((false, branches)) => {
+                    const NAMED: usize = 10;
+                    let mut named = branches.iter().take(NAMED).cloned().collect::<Vec<_>>();
+                    if branches.len() > NAMED {
+                        named.push(format!("and {} more", branches.len() - NAMED));
+                    }
+                    format!(
+                        "{graph} has no branch {branch}. Its branches: {}.",
+                        named.join(", ")
+                    )
+                }
+                Err(error) => {
+                    format!("Studio could not read {graph}'s branches to open {branch}: {error}")
+                }
+            };
+            this.update(cx, |this, cx| this.show_toast(ToastKind::Error, reason, cx))
+                .ok();
+            // Let go once the decline is the call's.
+            drop(hold);
+        })
+        .detach();
+    }
+
     /// Shows a toast, about `graph` when it is about one.
     fn push_toast(
         &mut self,

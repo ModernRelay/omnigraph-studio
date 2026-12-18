@@ -1946,6 +1946,39 @@ impl GraphSession {
         self.read_branches(None, cx);
     }
 
+    /// Whether the graph has `branch` now, asked of the server rather than of the list held, which
+    /// a branch made a moment ago elsewhere (by the CLI, an agent) is not in until its next read;
+    /// with the branches it has, in the list's order, for a reason that names them. A branch the
+    /// list held lacks has the list read again.
+    pub fn read_branch(
+        &mut self,
+        branch: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(bool, Vec<String>), ReadError>> {
+        let client = self.client(cx);
+        let graph = self.graph_id.clone();
+        let read = cx.background_spawn(async move { client.branches(&graph).await });
+        let read = self.ledgered("branches", Target::Route, read, cx);
+        let branch = branch.to_owned();
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            this.update(cx, |this, cx| this.note_read(&read, cx)).ok();
+            let branches = branch_order(read?.branches);
+            let has = branches.contains(&branch);
+            this.update(cx, |this, cx| {
+                let held = this
+                    .branches
+                    .loaded()
+                    .is_some_and(|held| held.contains(&branch));
+                if has && !held {
+                    this.read_branches(None, cx);
+                }
+            })
+            .ok();
+            Ok((has, branches))
+        })
+    }
+
     /// Reads the branch list. `changed` is a branch Studio just made or deleted: its head commit
     /// is read again when next asked for, whatever the lists show, since a branch deleted and
     /// made again under its name has another history.

@@ -350,7 +350,12 @@ revision is higher than the last one it read.
   call gave that the view it opened cannot show (`registry::leave_out`). Only the tabs opened are marked "Opened by another program".
 
   An action whose outcome a read decides holds the answer until the read lands
-  (`registry::hold`): `ShowNodeOnCanvas` reads the node before its canvas opens. The answer then waits, polling every
+  (`registry::hold`): `ShowNodeOnCanvas` reads the node before its canvas opens, and
+  `OpenBranch` and `OpenBranchHistory` open at once when the branch list Studio holds has the
+  branch, else ask the server (`GraphSession::read_branch`, as a branch made a moment ago with
+  the CLI is not in that list yet) and decline a branch the graph does not have, naming the
+  branches it has, rather than open a tab that cannot be read (agent stress test, 2026-12-17,
+  findings row 10; `Workspace::open_with_branch`). The answer then waits, polling every
   10 ms, until no hold is out, for at most 3 s and never past one second before the caller's
   deadline. An expansion's second level is not held: in the live check, holding for one of 89
   nodes on the dense graph kept the main thread laying out 1,334 nodes past the caller's 10 s,

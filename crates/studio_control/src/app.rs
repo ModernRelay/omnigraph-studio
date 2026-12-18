@@ -610,7 +610,7 @@ mod tests {
     use graph_store::GraphSession;
     use studio_actions::workspace::ShowLink;
     use studio_actions::{Thing, ViewKind};
-    use studio_workspace::{Item, ItemEvent, Workspace};
+    use studio_workspace::{Item, ItemEvent, ToastKind, Workspace};
 
     use super::*;
     use crate::protocol::GATE_CLOSED;
@@ -1249,6 +1249,77 @@ mod tests {
         // whose work is still out does (#239's outcome).
         let last = records(cx).last().cloned().expect("a record");
         assert_eq!(last.outcome, Some(activity::Outcome::Pending));
+    }
+
+    /// An action that can decide only after a read (whether the branch it names exists) holds the
+    /// call ([`registry::hold`]) and declines with an error toast once the read lands: the call is
+    /// answered with that decline, or with what the action then opened (agent stress test,
+    /// 2026-12-17: `OpenBranch` to a missing branch answered as done and opened a tab to say 404).
+    #[gpui::test]
+    fn a_call_is_answered_once_its_actions_late_decision_lands(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        // A stand-in for the branch actions' handler (`Workspace::open_with_branch`), to test the
+        // control socket alone; theirs is `review`'s `a_branch_the_graph_does_not_have_declines`.
+        workspace.update(cx, |workspace, cx| {
+            // Drawn again, so its root carries the handler.
+            cx.notify();
+            workspace.register_action(
+                |_, action: &studio_actions::graph::OpenBranch, window, cx| {
+                    let branch = action.branch.clone();
+                    let hold = registry::hold(format!("reading whether dev has {branch}"), cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        this.update_in(cx, |workspace, window, cx| {
+                            if branch == "nope" {
+                                workspace.show_toast(
+                                    ToastKind::Error,
+                                    "dev has no branch nope.",
+                                    cx,
+                                );
+                            } else {
+                                workspace.open_item_with(
+                                    branch.clone(),
+                                    false,
+                                    window,
+                                    cx,
+                                    |_, cx| Shown {
+                                        thing: Thing::Branch(branch),
+                                        cards: false,
+                                        focus_handle: cx.focus_handle(),
+                                    },
+                                );
+                            }
+                        })
+                        .ok();
+                        drop(hold);
+                    })
+                    .detach();
+                },
+            );
+        });
+        cx.run_until_parked();
+        let declined = call(
+            "do",
+            json!({"name": "studio_graph::OpenBranch", "args": {"branch": "nope"}}),
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(declined.code, Code::Declined);
+        assert_eq!(declined.message, "dev has no branch nope.");
+        let went = call(
+            "do",
+            json!({"name": "studio_graph::OpenBranch", "args": {"branch": "feature"}}),
+            cx,
+        )
+        .expect("went ahead");
+        assert_eq!(
+            went["changed"]["tabs_opened"].as_array().map(Vec::len),
+            Some(1),
+            "{went}"
+        );
+        assert!(went.get("pending").is_none(), "{went}");
     }
 
     /// `view`, every `do` answer and `events` name this Studio by its epoch, one for the process:

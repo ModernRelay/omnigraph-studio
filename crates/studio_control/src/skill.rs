@@ -105,7 +105,9 @@ after the answer is listed in `pending`, in words: a question put to the person 
 still reading, laying out, or opening an expansion's second level; wait for `events` to see it land.
 An answer with no `pending` is final. A window whose graph's server is not `ready` cannot read: a
 `do` there answers with its `server` too, and what it opened shows its rows only once the server
-answers.
+answers. An action that names a branch the graph does not have declines with the branches it has;
+Studio asks the server first, so a branch made a moment ago with the CLI is found, and the call
+answers once it has.
 
 A tab's own actions (`studio_graph::ShowView`, `studio_canvas::…`) run on the tab `--tab` names
 wherever it is, in front of its pane or behind another, without bringing it forward or moving
