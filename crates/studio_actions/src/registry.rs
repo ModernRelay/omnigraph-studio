@@ -433,9 +433,10 @@ pub fn offered() -> Vec<Description> {
 }
 
 /// A value of `schema`'s shape: an object with each required property, a placeholder string
-/// naming what it holds, the first of an enumeration, and the least of a number. `root` holds
-/// the definitions a `$ref` names.
-fn example(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::Value {
+/// naming what it holds (for text, or a property that takes any value), the first of an enumeration, and the least of a number. `root` holds
+/// the definitions a `$ref` names. The client (`studio_control`) writes its example command
+/// lines with it.
+pub fn example(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::Value {
     use serde_json::{Value, json};
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         let found = reference
@@ -483,7 +484,13 @@ fn example(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::
             for name in required {
                 let property = properties.and_then(|properties| properties.get(name));
                 let value = match property {
-                    Some(property) if property.get("type") == Some(&json!("string")) => {
+                    // Text, or any value (`true`, `{}`): a placeholder naming it.
+                    Some(property)
+                        if (property.get("type") == Some(&json!("string"))
+                            && property.get("enum").is_none())
+                            || property == &json!(true)
+                            || property == &json!({}) =>
+                    {
                         json!(format!("<{name}>"))
                     }
                     Some(property) => example(property, root),

@@ -374,7 +374,10 @@ pub(crate) fn first_sentence(text: &str) -> String {
 }
 
 /// `tab=<string> [beside=<boolean>]`: each argument, required ones first, optional in
-/// brackets.
+/// brackets. Those whose values are lists or objects go together in one `--args` word
+/// (`[--args '{"filters": <array>, "sort": <SavedSort>}']`), never as `key='{…}'`: a quote that
+/// begins inside a word and holds `{…,…}` reads as a brace expansion to some agents' permission
+/// checks, which then ask the person (spec 056, "One word for an action's lists and objects").
 pub(crate) fn arguments_line(schema: &Value) -> String {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return String::new();
@@ -384,15 +387,40 @@ pub(crate) fn arguments_line(schema: &Value) -> String {
         .and_then(Value::as_array)
         .map(|names| names.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let mut parts: Vec<(bool, String)> = properties
-        .iter()
-        .map(|(name, property)| {
-            let kind = kind_label(property, schema);
-            let needed = required.contains(&name.as_str());
-            let part = format!("{name}=<{kind}>");
-            (!needed, if needed { part } else { format!("[{part}]") })
-        })
-        .collect();
+    let mut parts: Vec<(bool, String)> = Vec::new();
+    let mut structured: Vec<(bool, String)> = Vec::new();
+    for (name, property) in properties {
+        let kind = kind(property, schema);
+        let needed = required.contains(&name.as_str());
+        if kind.structured {
+            structured.push((needed, format!("\"{name}\": <{}>", kind.label)));
+        } else {
+            let part = format!("{name}=<{}>", kind.label);
+            parts.push((!needed, if needed { part } else { format!("[{part}]") }));
+        }
+    }
+    if !structured.is_empty() {
+        let any_needed = structured.iter().any(|(needed, _)| *needed);
+        let keys: Vec<String> = structured
+            .into_iter()
+            .map(|(needed, key)| {
+                if needed || !any_needed {
+                    key
+                } else {
+                    format!("[{key}]")
+                }
+            })
+            .collect();
+        let part = format!("--args '{{{}}}'", keys.join(", "));
+        parts.push((
+            !any_needed,
+            if any_needed {
+                part
+            } else {
+                format!("[{part}]")
+            },
+        ));
+    }
     parts.sort_by_key(|(optional, _)| *optional);
     parts
         .into_iter()
@@ -401,20 +429,34 @@ pub(crate) fn arguments_line(schema: &Value) -> String {
         .join(" ")
 }
 
-fn kind_label(property: &Value, root: &Value) -> String {
+/// What an argument holds, as the client says it.
+struct Kind {
+    /// `string`, `boolean`, `a|b` for an enumeration, `array`, or a definition's name.
+    label: String,
+    /// Whether its values are lists or objects, so it goes in the `--args` word.
+    structured: bool,
+}
+
+fn kind(property: &Value, root: &Value) -> Kind {
     if let Some(reference) = property.get("$ref").and_then(Value::as_str) {
         let name = reference.rsplit('/').next().unwrap_or("object");
         let defined = root.get("$defs").and_then(|defs| defs.get(name));
-        return match defined
+        if let Some(values) = defined
             .and_then(|d| d.get("enum"))
             .and_then(Value::as_array)
         {
-            Some(values) => values
-                .iter()
-                .map(|value| value.as_str().map_or(value.to_string(), str::to_owned))
-                .collect::<Vec<_>>()
-                .join("|"),
-            None => format!("{name} as JSON"),
+            return Kind {
+                label: values
+                    .iter()
+                    .map(|value| value.as_str().map_or(value.to_string(), str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                structured: false,
+            };
+        }
+        return Kind {
+            label: name.to_owned(),
+            structured: defined.is_none_or(|defined| kind(defined, root).structured),
         };
     }
     for key in ["anyOf", "oneOf"] {
@@ -423,10 +465,10 @@ fn kind_label(property: &Value, root: &Value) -> String {
                 .iter()
                 .find(|choice| choice.get("type") != Some(&json!("null")))
         {
-            return kind_label(choice, root);
+            return kind(choice, root);
         }
     }
-    let kind = match property.get("type") {
+    let label = match property.get("type") {
         Some(Value::String(kind)) => kind.clone(),
         Some(Value::Array(kinds)) => kinds
             .iter()
@@ -434,27 +476,74 @@ fn kind_label(property: &Value, root: &Value) -> String {
             .find(|kind| *kind != "null")
             .unwrap_or("value")
             .to_owned(),
+        _ if property.get("properties").is_some() => "object".to_owned(),
         _ => "value".to_owned(),
     };
-    match kind.as_str() {
-        "array" | "object" => format!("{kind} as JSON"),
-        _ => kind,
+    Kind {
+        structured: matches!(label.as_str(), "array" | "object"),
+        label,
     }
 }
 
-/// An example command line, from the registry's example arguments.
+/// An example command line, a call that makes sense as it is: the registry's example arguments
+/// (the required ones), text, numbers and booleans as `key=value`, and those whose values are
+/// lists or objects in one `--args` word. When none of those is required, the first optional
+/// one, in the schema's order, shows the form, and no other: two optional ones may be
+/// alternatives (`ShowSetInCards`' `filters` and `ids`). A list gets one item.
 pub(crate) fn example_line(description: &Description) -> String {
     let mut line = format!("omnigraph-studio do {}", description.name);
     if let Some(example) = description.example.as_object() {
         for (key, value) in example {
-            let value = match value {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            };
-            line.push_str(&format!(" {key}={}", shell_quoted(&value)));
+            match value {
+                Value::Array(_) | Value::Object(_) => {}
+                Value::String(text) => line.push_str(&format!(" {key}={}", shell_quoted(text))),
+                other => line.push_str(&format!(" {key}={other}")),
+            }
         }
     }
+    let root = &description.args;
+    let mut structured = serde_json::Map::new();
+    if let Some(properties) = root.get("properties").and_then(Value::as_object) {
+        let lists_and_objects: Vec<(&String, &Value)> = properties
+            .iter()
+            .filter(|(_, property)| kind(property, root).structured)
+            .collect();
+        let required = |key: &String| description.example.get(key).is_some();
+        let shown: Vec<&(&String, &Value)> =
+            if lists_and_objects.iter().any(|(key, _)| required(key)) {
+                lists_and_objects
+                    .iter()
+                    .filter(|(key, _)| required(key))
+                    .collect()
+            } else {
+                lists_and_objects.iter().take(1).collect()
+            };
+        for (key, property) in shown {
+            let value = match items(property) {
+                Some(items) => json!([registry::example(items, root)]),
+                None => registry::example(property, root),
+            };
+            structured.insert((*key).clone(), value);
+        }
+    }
+    if !structured.is_empty() {
+        let json = Value::Object(structured).to_string();
+        line.push_str(&format!(" --args {}", shell_quoted(&json)));
+    }
     line
+}
+
+/// The schema of an array argument's items, through an optional one's `anyOf`.
+fn items(property: &Value) -> Option<&Value> {
+    property.get("items").or_else(|| {
+        ["anyOf", "oneOf"].iter().find_map(|key| {
+            property
+                .get(key)?
+                .as_array()?
+                .iter()
+                .find_map(|choice| choice.get("items"))
+        })
+    })
 }
 
 fn shell_quoted(text: &str) -> String {
@@ -505,8 +594,8 @@ fn arguments(parsed: &Parsed, description: &Description) -> Result<Value, String
         } else {
             serde_json::from_str(text).map_err(|_| {
                 format!(
-                    "`{key}` is {}, so its value is JSON: {text}",
-                    kind_label(property, &description.args)
+                    "`{key}` takes {}, so its value is JSON: {text}",
+                    kind(property, &description.args).label
                 )
             })?
         };
@@ -1311,6 +1400,104 @@ mod tests {
             arguments(&parsed, &description).unwrap(),
             json!({"index": 2, "beside": true})
         );
+    }
+
+    /// Spec 056, "One word for an action's lists and objects": an action's lists and objects
+    /// are shown, and given in its example, in one whole `--args` word, never as `key='{…}'`,
+    /// a quote begun inside a word that some agents' permission checks take for a brace
+    /// expansion; text, numbers and booleans stay `key=value`. Every example line, split as a
+    /// shell splits it, is arguments the client reads and the schema takes.
+    #[test]
+    fn lists_and_objects_are_given_in_one_args_word() {
+        let (_, out, _) = alone(&["describe", "studio_graph::ShowSetInCards"]);
+        assert!(
+            out.contains(
+                "Arguments: title=<string> type_name=<string> [at_commit=<string>] \
+                 [snapshot=<string>] [select=<string>] [preview=<boolean>] \
+                 [--args '{\"filters\": <array>, \"sort\": <SavedSort>, \"ids\": <array>}']\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "Example: omnigraph-studio do studio_graph::ShowSetInCards title='<title>' \
+                 type_name='<type_name>' --args '{\"filters\":[{\"property\":\"<property>\",\
+                 \"op\":\"eq\",\"value\":\"<value>\"}]}'\n"
+            ),
+            "{out}"
+        );
+        let (_, out, _) = alone(&["describe", "studio_graph::CreateView"]);
+        assert!(
+            out.contains(
+                "Arguments: graph=<string> --args '{\"view\": <SavedView>}' \
+                 [idempotency_key=<string>]\n"
+            ),
+            "{out}"
+        );
+        // Text, numbers and booleans alone: as they were.
+        let (_, out, _) = alone(&["describe", "studio::OpenViewAt"]);
+        assert!(
+            out.contains("Arguments: index=<integer> [beside=<boolean>]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Example: omnigraph-studio do studio::OpenViewAt index=0\n"),
+            "{out}"
+        );
+
+        for description in registry::offered() {
+            let example = example_line(&description);
+            let arguments_said = arguments_line(&description.args);
+            for said in [&example, &arguments_said] {
+                assert!(
+                    !said.contains("='{") && !said.contains("='["),
+                    "{}: {said}",
+                    description.name
+                );
+            }
+            // At most one optional list or object: two may be alternatives.
+            let args_word = example.split_once(" --args ").map(|(_, json)| json);
+            if let Some(json) = args_word {
+                let given: Value = serde_json::from_str(json.trim_matches('\'')).unwrap();
+                let optional = given
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .filter(|key| description.example.get(key.as_str()).is_none())
+                    .count();
+                assert!(optional <= 1, "{example}");
+            }
+            let words = shell_words(&example);
+            assert_eq!(&words[..3], ["omnigraph-studio", "do", description.name]);
+            let parsed = Parsed::from(&words[1..]).unwrap();
+            let args = arguments(&parsed, &description).unwrap();
+            assert_eq!(check(&args, &description.args), Ok(()), "{example}");
+        }
+    }
+
+    /// A line's words as a POSIX shell splits them, for lines of single-quoted words.
+    fn shell_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word: Option<String> = None;
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' => words.extend(word.take()),
+                '\'' => {
+                    let text = word.get_or_insert_with(String::new);
+                    for c in chars.by_ref() {
+                        if c == '\'' {
+                            break;
+                        }
+                        text.push(c);
+                    }
+                }
+                '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
+                c => word.get_or_insert_with(String::new).push(c),
+            }
+        }
+        words.extend(word);
+        words
     }
 
     /// A `do` answer reads as a line.
