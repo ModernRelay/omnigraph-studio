@@ -189,7 +189,7 @@ impl LocalAgents {
         match self.found.get(&asked) {
             Some(Folder::Ready { path, make }) => Ok((path.clone(), *make)),
             Some(Folder::Missing) => Err(format!(
-                "{} is not a folder Studio can find. Pick another under the composer.",
+                "Studio cannot find {}. Pick another folder under the composer.",
                 asked.display()
             )),
             Some(Folder::Refused(why)) => Err((*why).to_owned()),
@@ -198,18 +198,17 @@ impl LocalAgents {
     }
 }
 
-pub(crate) const OFF: &str = "Local agents are off. Turn on Run local agents in Settings, under \
-                              Agents, to start Claude Code or Codex on this computer, or play \
-                              the demo.";
-const CHECKING: &str = "Studio is still checking the working folder. Send again in a moment.";
-const HOME_REFUSED: &str = "No agent works in your home folder as a whole: it holds everything \
-                            of yours. Pick a folder inside it under the composer.";
+pub(crate) const OFF: &str =
+    "Local agents are off. Turn on Run local agents in Settings, or play the demo.";
+const CHECKING: &str = "Still checking the working folder. Send again in a moment.";
+const HOME_REFUSED: &str =
+    "An agent cannot work in your whole home folder. Pick a folder inside it.";
 /// Why a folder whose path is not text is refused: the session keeps its folder as JSON, which
 /// holds only text (fourth review of PR #232, finding 3).
-pub(crate) const NOT_TEXT: &str = "Studio can work only in a folder whose path is text \
-                                   (UTF-8), which this one's is not. Pick another, or rename it.";
-const ROOT_REFUSED: &str = "No agent works at the top of the file system: it holds everything on \
-                            this computer. Pick a folder inside it under the composer.";
+pub(crate) const NOT_TEXT: &str =
+    "This folder's path is not text (UTF-8), which Studio needs. Pick another, or rename it.";
+const ROOT_REFUSED: &str =
+    "An agent cannot work at the top of the file system. Pick a folder inside it.";
 
 /// The name of Studio's own working folder.
 const STUDIO_FOLDER: &str = "Omnigraph Studio";
@@ -359,12 +358,35 @@ fn changed(state: LocalAgents, cx: &mut App) {
 pub(crate) struct FolderChip {
     /// Its name: the folder's, or what keeps an agent from starting.
     pub label: String,
-    /// What it says when pointed at.
+    /// Its tooltip's line: the folder whole, or why no agent starts there.
     pub about: String,
-    /// Whether it is a folder no agent may work in, which the chip marks.
-    pub refused: bool,
+    /// What it is, which its icon says.
+    pub kind: ChipKind,
     /// Whether clicking it picks another folder for the session.
     pub picks: bool,
+}
+
+/// What the folder chip shows, which its icon says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChipKind {
+    /// A folder an agent works in.
+    Folder,
+    /// A folder no agent may work in, or none at all.
+    Refused,
+    /// The demo, which works in none.
+    Demo,
+}
+
+/// The demo, in one sentence: under the agent's name in its empty conversation, and on its chip.
+pub(crate) const DEMO_NOTE: &str = "A recording: nothing runs or is sent.";
+
+/// A path as a person reads it: the home folder as `~`.
+fn shown(path: &Path) -> String {
+    match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
+        Some(inside) if inside.as_os_str().is_empty() => "~".to_owned(),
+        Some(inside) => format!("~/{}", inside.display()),
+        None => path.display().to_string(),
+    }
 }
 
 /// The session's working folder as its chip shows it: the running generation's, else the next
@@ -376,17 +398,17 @@ pub(crate) fn folder_chip(session: &LiveSession, cx: &App) -> FolderChip {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| folder.display().to_string())
     };
-    let chip = |label: String, about: String, refused: bool, picks: bool| FolderChip {
+    let chip = |label: String, about: String, kind: ChipKind, picks: bool| FolderChip {
         label,
         about,
-        refused,
+        kind,
         picks,
     };
     let demo = || {
         chip(
             "Demo".to_owned(),
-            "The demo runs nothing.".to_owned(),
-            false,
+            DEMO_NOTE.to_owned(),
+            ChipKind::Demo,
             false,
         )
     };
@@ -398,11 +420,8 @@ pub(crate) fn folder_chip(session: &LiveSession, cx: &App) -> FolderChip {
         }
         return chip(
             name(&launched.folder),
-            format!(
-                "The agent runs in {}. Click to pick another folder for its next start.",
-                launched.folder.display()
-            ),
-            false,
+            shown(&launched.folder),
+            ChipKind::Folder,
             picks,
         );
     }
@@ -414,73 +433,85 @@ pub(crate) fn folder_chip(session: &LiveSession, cx: &App) -> FolderChip {
         return chip(
             "Local agents unavailable".to_owned(),
             why.to_owned(),
-            false,
+            ChipKind::Refused,
             false,
         );
     }
     if !agents.enabled {
-        return chip("Local agents off".to_owned(), OFF.to_owned(), false, false);
+        return chip(
+            "Local agents off".to_owned(),
+            "Turn on Run local agents in Settings.".to_owned(),
+            ChipKind::Refused,
+            false,
+        );
     }
     let own = session.folder.as_deref();
     match agents.found(own) {
         Some(Folder::Ready { path, make: true }) => chip(
             name(path),
-            format!(
-                "Studio makes {} when the agent first starts, and the agent works there. Click \
-                 to pick another folder.",
-                path.display()
-            ),
-            false,
+            format!("{}, made when the agent first starts", shown(path)),
+            ChipKind::Folder,
             picks,
         ),
-        Some(Folder::Ready { path, make: false }) => chip(
-            name(path),
-            format!(
-                "With your next message the agent starts in {}. Click to pick another folder.",
-                path.display()
-            ),
-            false,
-            picks,
-        ),
+        Some(Folder::Ready { path, make: false }) => {
+            chip(name(path), shown(path), ChipKind::Folder, picks)
+        }
         Some(Folder::Missing) => chip(
             "Folder not found".to_owned(),
             format!(
-                "{} is not a folder Studio can find. Click to pick another.",
-                agents.asked(own).unwrap_or_default().display()
+                "{} was not found",
+                shown(&agents.asked(own).unwrap_or_default())
             ),
-            true,
+            ChipKind::Refused,
             picks,
         ),
         Some(Folder::Refused(why)) => chip(
             "Pick another folder".to_owned(),
             (*why).to_owned(),
-            true,
+            ChipKind::Refused,
             picks,
         ),
         Some(Folder::Checking) | None => chip(
             "Checking folder".to_owned(),
-            CHECKING.to_owned(),
+            "Checking the working folder".to_owned(),
+            ChipKind::Folder,
             false,
-            picks,
         ),
     }
 }
 
-/// What the agent can reach, for the empty conversation: in its provider's words for the
-/// access it would run with, and what Studio gives it, which is nothing of its own.
-pub(crate) fn reach(provider: ProviderId, access: Access, demo: bool) -> String {
+/// What the empty conversation says of the agent: a lead of a sentence or two, with what its
+/// access leaves to the person in its provider's summary, and the rest behind Details: the
+/// policy's details, when it starts, and what Studio gives it, which is nothing of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reach {
+    pub lead: String,
+    pub details: Option<String>,
+}
+
+/// What the agent can reach, for the empty conversation, in its provider's words for the
+/// access it would run with: never more reassuring than its policy row (second review of PR
+/// #232), whose summary leads and whose details are behind the disclosure.
+pub(crate) fn reach(provider: ProviderId, access: Access, demo: bool) -> Reach {
     if demo {
-        return "The demo plays a scripted conversation. Nothing runs and nothing is sent."
-            .to_owned();
+        return Reach {
+            lead: DEMO_NOTE.to_owned(),
+            details: None,
+        };
     }
-    let info = provider.info();
-    format!(
-        "{} runs on this computer with its own sign-in, in this session's working folder, shown \
-         under the composer. It starts when you send a message. {} Studio gives it nothing of \
-         its own: no graph, no Studio token, no Studio setting; only what you type.",
-        info.label,
-        info.policy(access).says,
-    )
+    let policy = provider.info().policy(access);
+    Reach {
+        lead: format!(
+            "Runs on this computer in the folder below. {}",
+            policy.summary
+        ),
+        details: Some(format!(
+            "{} It starts when you send a message, with its own sign-in. Studio gives it \
+             nothing of its own: no graph, no Studio token, no Studio setting; only what you \
+             type.",
+            policy.details
+        )),
+    }
 }
 
 #[cfg(test)]

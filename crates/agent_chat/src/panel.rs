@@ -204,6 +204,8 @@ pub struct AgentChatPanel {
     pub(crate) approval_open: Option<InteractionId>,
     /// The approval whose details this view shows; every card's are closed until opened.
     pub(crate) details_open: Option<InteractionId>,
+    /// Whether the empty conversation's Details (what the agent can reach) are open.
+    pub(crate) reach_open: bool,
     /// The question this view last drew, so it takes the focus only when a new one is asked.
     pub(crate) question_seen: Option<InteractionId>,
     /// The options this view's person has picked so far of the question in front, where it
@@ -387,6 +389,7 @@ impl AgentChatPanel {
             question_focus: cx.focus_handle(),
             approval_open: None,
             details_open: None,
+            reach_open: false,
             question_seen: None,
             picked: None,
             #[cfg(test)]

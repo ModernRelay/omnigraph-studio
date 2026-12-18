@@ -108,8 +108,16 @@ pub enum Launch {
 pub struct Policy {
     pub access: Access,
     pub launch: Launch,
-    pub says: &'static str,
+    /// What the access leaves to the person, in one short sentence: the access pill's tooltip
+    /// and the access menu's row say it. Never more reassuring than [`Self::details`].
+    pub summary: &'static str,
+    /// The rest of it, behind a Details disclosure: every exception to the summary (what runs
+    /// without asking) and where the agent can act.
+    pub details: &'static str,
 }
+
+/// The most words a policy's summary takes: it is a tooltip, one short sentence.
+pub const SUMMARY_WORDS: usize = 12;
 
 /// What a provider is, as data: its name, its program, and how it offers models.
 pub struct ProviderInfo {
@@ -191,19 +199,18 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                 // Claude Code's own table for its manual mode (code.claude.com/docs/en/
                 // permissions, 2026-12): reads, a built-in set of read-only commands, its plan
                 // and memory files and preapproved documentation sites need no approval.
-                says: "Claude Code asks you before it changes a file, runs a command that is \
-                       not on its own list of read-only ones, searches the web or fetches a \
-                       page. Without asking, it reads files and runs read-only commands (ls, \
-                       cat, grep, git status and the like) in the working folder, writes its \
-                       own plan and memory files, and fetches a few documentation sites. Your \
-                       Claude Code settings files are not loaded, so none of their rules let \
-                       anything else past you.",
+                summary: "Asks before changing files, running most commands or using the web.",
+                details: "Without asking, it reads files and runs read-only commands (ls, cat, \
+                          grep, git status and the like) in the working folder, writes its own \
+                          plan and memory files, and fetches a few documentation sites. Your \
+                          Claude Code settings files are not loaded, so their rules let nothing \
+                          else past you.",
             },
             Policy {
                 access: Access::Full,
                 launch: Launch::Args(&["--dangerously-skip-permissions"]),
-                says: "Claude Code runs commands, changes files and fetches pages without \
-                       asking, wherever your account can.",
+                summary: "Runs commands, changes files and uses the web without asking.",
+                details: "It can act anywhere your user account can.",
             },
         ],
         detect: Detect {
@@ -236,9 +243,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                     approval: "untrusted",
                     sandbox: "read-only",
                 },
-                says: "Codex asks you before it runs a command it does not know to be safe, and \
-                       before any change to a file. Its commands run in a read-only sandbox. It \
-                       reads files without asking.",
+                summary: "Asks before changing files or running commands not known to be safe.",
+                details: "Its commands run in a read-only sandbox. It reads files without asking.",
             },
             Policy {
                 access: Access::Full,
@@ -246,7 +252,8 @@ pub const PROVIDERS: &[ProviderInfo] = &[
                     approval: "never",
                     sandbox: "danger-full-access",
                 },
-                says: "Codex runs commands and changes files without asking, with no sandbox.",
+                summary: "Runs commands and changes files without asking.",
+                details: "There is no sandbox: it can act anywhere your user account can.",
             },
         ],
         detect: Detect {
@@ -271,7 +278,38 @@ fn every_provider_says_how_it_enforces_every_access() {
                 .filter(|policy| policy.access == access)
                 .count();
             assert_eq!(rows, 1, "{} {access:?}", provider.label);
-            assert!(!provider.policy(access).says.is_empty());
+        }
+    }
+}
+
+/// Every access of every provider has a summary and its details (spec 056, text pass of
+/// 2026-12-18): the summary one short sentence, which a tooltip can hold, and the details
+/// saying more than it, never repeating it.
+#[cfg(test)]
+#[test]
+fn every_policy_has_a_short_summary_and_its_details() {
+    for provider in PROVIDERS {
+        for policy in provider.policies {
+            let at = format!("{} {:?}", provider.label, policy.access);
+            let summary = policy.summary;
+            let words = summary.split_whitespace().count();
+            assert!(
+                (1..=SUMMARY_WORDS).contains(&words),
+                "{at}: the summary takes {words} words, more than {SUMMARY_WORDS}: {summary}"
+            );
+            let sentences = summary
+                .trim_end_matches('.')
+                .split(['.', '!', '?', ':', ';'])
+                .count();
+            assert!(
+                summary.ends_with('.') && sentences == 1,
+                "{at}: the summary is one sentence: {summary}"
+            );
+            assert!(!policy.details.trim().is_empty(), "{at}: it has details");
+            assert!(
+                !policy.details.contains(summary.trim_end_matches('.')),
+                "{at}: the details do not repeat the summary"
+            );
         }
     }
 }

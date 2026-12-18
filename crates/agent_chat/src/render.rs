@@ -35,6 +35,7 @@ use ui::Disableable as _;
 use ui::{Clickable as _, Color, Icon, IconName, LabelCommon as _, PopoverMenu, h_flex, v_flex};
 
 use crate::conversation::{EntryKind, Fold, Item, Phase, Step, ToolCall, ToolStatus, Trace};
+use crate::launch::ChipKind;
 use crate::motion::{self, Disclosure, LINE, arrival};
 use crate::panel::{AgentChatPanel, DETAIL_LINES, Face, TileKey};
 use gpui::Focusable as _;
@@ -445,19 +446,42 @@ impl AgentChatPanel {
                         .on_click(|_, _, cx| crate::found::look(true, cx)),
                 )
                 .child(
-                    ds::button("agent-play-demo", "Play the demo conversation")
+                    ds::button("agent-play-demo", "Play the demo")
                         .variant(Variant::Outline)
                         .start_icon(Icon::new(IconName::PlayFilled))
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(PlayDemo), cx)),
                 );
         }
-        let note = crate::launch::reach(provider, live.shown_access(), live.demo);
+        let reach = crate::launch::reach(provider, live.shown_access(), live.demo);
+        let open = self.reach_open;
         ds::empty_state(provider_icon(provider), info.label)
             .child(
-                div()
+                v_flex()
                     .max_w(px(size::FIELD_WIDE))
+                    .items_center()
+                    .gap(px(space::XS))
                     .text_center()
-                    .child(text::muted(note)),
+                    .child(text::muted(reach.lead))
+                    // The rest of what it can reach, behind the one Details disclosure Studio
+                    // draws (spec 056, text pass of 2026-12-18).
+                    .when_some(reach.details, |lead, details| {
+                        lead.child(
+                            ds::details_toggle("agent-reach-details-toggle", open, cx).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.reach_open = !this.reach_open;
+                                    // The empty state is in the transcript, which is cached.
+                                    this.transcript.update(cx, |_, cx| cx.notify());
+                                }),
+                            ),
+                        )
+                        .when(open, |lead| {
+                            lead.child(
+                                div()
+                                    .debug_selector(|| "agent-reach-details".into())
+                                    .child(text::muted(details)),
+                            )
+                        })
+                    }),
             )
             .child(
                 ds::button("agent-play-demo", "Play the demo")
@@ -1324,7 +1348,6 @@ impl AgentChatPanel {
             live.shown_model(),
             live.shown_access(),
         );
-        let running_generation = live.launched().is_some();
         let spoken = live.conversation.model.clone();
         let has_value = !self.composer.read(cx).text(cx).trim().is_empty();
         let info = provider.info();
@@ -1378,11 +1401,14 @@ impl AgentChatPanel {
                     // A tooltip over its own open menu would hide it (found by the signed-in
                     // acceptance run, where the access menu's covered its choices).
                     .when(!self.model_menu.is_deployed(), |select| {
-                        select.tip(ds::tooltip(if may_switch {
-                            "Choose the agent and its model"
-                        } else {
-                            "Stop the agent, or let it finish, to change its model"
-                        }))
+                        select.tip(
+                            ds::tooltip(if may_switch {
+                                "Agent and model"
+                            } else {
+                                "Stop the agent, or let it finish, to change this"
+                            })
+                            .clear_of(&self.foot),
+                        )
                     }),
             )
             .menu(move |window, cx| {
@@ -1478,11 +1504,14 @@ impl AgentChatPanel {
                         .start_icon(Icon::new(IconName::ToolThink))
                         .disabled(!may_switch)
                         .when(!self.effort_menu.is_deployed(), |select| {
-                            select.tip(ds::tooltip(if may_switch {
-                                "Choose how much the model reasons before it answers"
-                            } else {
-                                "Stop the agent, or let it finish, to change its effort"
-                            }))
+                            select.tip(
+                                ds::tooltip(if may_switch {
+                                    "How much the model reasons"
+                                } else {
+                                    "Stop the agent, or let it finish, to change this"
+                                })
+                                .clear_of(&self.foot),
+                            )
                         }),
                 )
                 .menu(move |window, cx| {
@@ -1514,14 +1543,10 @@ impl AgentChatPanel {
                 })
         });
         let entity = cx.entity().downgrade();
-        // What the program was told at launch, and so what is left to the person (finding 2):
-        // in the agent's own words, as its row in the provider table says them. Not while a
-        // turn runs: its program starts again with the new access.
-        let says = if running_generation {
-            format!("Running as told at its start: {}", info.policy(access).says)
-        } else {
-            format!("From your next message: {}", info.policy(access).says)
-        };
+        // What the program is told at launch, and so what is left to the person (finding 2):
+        // its row's summary, one sentence, in the tooltip and beside each choice; the rest of
+        // it is behind the empty conversation's Details (spec 056, text pass of 2026-12-18).
+        let summary = info.policy(access).summary;
         let access_select = PopoverMenu::new("agent-access-menu")
             .with_handle(self.permission_menu.clone())
             .anchor(gpui::Anchor::BottomLeft)
@@ -1533,7 +1558,7 @@ impl AgentChatPanel {
                     }))
                     .disabled(!may_switch)
                     .when(!self.permission_menu.is_deployed(), |select| {
-                        select.tip(ds::tooltip(says))
+                        select.tip(ds::tooltip(summary).clear_of(&self.foot))
                     }),
             )
             .menu(move |window, cx| {
@@ -1545,17 +1570,16 @@ impl AgentChatPanel {
                         menu = menu.header("Access");
                         for choice in Access::ALL {
                             let entity = entity.clone();
-                            menu = menu.toggleable_entry(
-                                choice.label(),
+                            menu = menu.item(choice_row(
+                                choice.label().to_owned(),
+                                Some(info.policy(choice).summary.to_owned()),
                                 access == choice,
-                                ui::IconPosition::Start,
-                                None,
                                 move |_, cx| {
                                     entity
                                         .update(cx, |this, cx| this.set_access(choice, cx))
                                         .ok();
                                 },
-                            );
+                            ));
                         }
                         menu
                     },
@@ -1791,21 +1815,26 @@ impl AgentChatPanel {
                     .id("agent-folder")
                     .debug_selector(|| "agent-folder".into())
                     .child(ds::meta(
-                        if chip.refused {
-                            IconName::Warning
-                        } else {
-                            IconName::Folder
+                        match chip.kind {
+                            ChipKind::Folder => IconName::Folder,
+                            ChipKind::Refused => IconName::Warning,
+                            ChipKind::Demo => IconName::PlayFilled,
                         },
                         chip.label,
                     ))
                     // The folder under the composer is where the session's agent works: clicking
                     // it picks another, with the system's own folder picker, as its key does
-                    // (constitution VIII): one action, which the tooltip names.
+                    // (constitution VIII): one action, which the tooltip names, with the folder
+                    // or what is wrong with it on the line under.
                     .when(chip.picks, |element| {
                         element
                             .tip(
-                                ds::tooltip_for_action(chip.about.clone(), &PickWorkingFolder)
-                                    .clear_of(&self.foot),
+                                ds::tooltip_for_action(
+                                    "Pick the working folder",
+                                    &PickWorkingFolder,
+                                )
+                                .meta(chip.about.clone())
+                                .clear_of(&self.foot),
                             )
                             .cursor_pointer()
                             .on_click(|_, window, cx| {
@@ -1813,7 +1842,15 @@ impl AgentChatPanel {
                             })
                     })
                     .when(!chip.picks, |element| {
-                        element.tip(ds::tooltip(chip.about).clear_of(&self.foot))
+                        element.tip(
+                            match chip.kind {
+                                ChipKind::Folder => {
+                                    ds::tooltip("Working folder").meta(chip.about.clone())
+                                }
+                                ChipKind::Refused | ChipKind::Demo => ds::tooltip(chip.about),
+                            }
+                            .clear_of(&self.foot),
+                        )
                     })
             })
             // Recording keeps every line a session's program and Studio exchange, so the panel
@@ -1824,7 +1861,7 @@ impl AgentChatPanel {
                     agent_provider::RecordingState::Writing(file) => (
                         IconName::Eye,
                         "Recording",
-                        format!("This session is recorded in full to {}", file.display()),
+                        format!("Every line goes to {}", file.display()),
                     ),
                     agent_provider::RecordingState::Failed(why) => {
                         (IconName::Warning, "Not recording", why)
@@ -1832,8 +1869,7 @@ impl AgentChatPanel {
                     agent_provider::RecordingState::Starting => (
                         IconName::Eye,
                         "Recording",
-                        "This session's recording is being set up; every line will be kept"
-                            .to_owned(),
+                        "Starting the recording of every line".to_owned(),
                     ),
                 };
                 row.child(
@@ -2037,7 +2073,7 @@ fn agent_status(
     let Some(found) = crate::found::of(info.id, cx) else {
         let looking = crate::found::looking(cx);
         let row = looking.then(|| {
-            ContextMenuEntry::new("Looking for it on this computer")
+            ContextMenuEntry::new("Looking for it")
                 .icon(IconName::Clock)
                 .disabled(true)
         });
@@ -2052,20 +2088,19 @@ fn agent_status(
         .icon(IconName::Check)
         .disabled(true)
         .aside(format!("{}", path.display())),
-        Found::TooOld { path, version } => ContextMenuEntry::new(format!(
-            "Version {version} is too old: Studio needs {}",
-            detect.minimum
-        ))
-        .icon(IconName::Warning)
-        .disabled(true)
-        .aside(format!("{}", path.display())),
+        Found::TooOld { path, version } => {
+            ContextMenuEntry::new(format!("Too old ({version}): update to {}", detect.minimum))
+                .icon(IconName::Warning)
+                .disabled(true)
+                .aside(format!("{}", path.display()))
+        }
         Found::SignedOut { path, .. } => {
             ContextMenuEntry::new(format!("Not signed in: run {}", detect.sign_in))
                 .icon(IconName::Warning)
                 .disabled(true)
                 .aside(format!("{}", path.display()))
         }
-        Found::Unanswered { path } => ContextMenuEntry::new("Did not answer: look again")
+        Found::Unanswered { path } => ContextMenuEntry::new("No answer: look again")
             .icon(IconName::Warning)
             .disabled(true)
             .aside(format!("{}", path.display())),
@@ -2085,9 +2120,8 @@ fn agent_status(
 fn none_found() -> String {
     let agents: Vec<&str> = PROVIDERS.iter().map(|info| info.label).collect();
     format!(
-        "Studio looked for {} on this computer and found none it can start. Install one, then \
-         look again, or play the demo: it needs nothing installed.",
-        agents.join(" and ")
+        "Install {}, then look again. The demo needs neither.",
+        agents.join(" or ")
     )
 }
 

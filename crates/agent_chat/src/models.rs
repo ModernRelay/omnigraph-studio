@@ -153,11 +153,8 @@ impl Shown {
     pub(crate) fn note(&self, agent: &str) -> Option<(String, Option<String>)> {
         match &self.source {
             Source::Program => None,
-            Source::Asking => Some((format!("Asking {agent} which models it has"), None)),
-            Source::Studio(why) => Some((
-                format!("Studio's list: {agent} did not say which models it has"),
-                why.clone(),
-            )),
+            Source::Asking => Some((format!("Asking {agent} for its models"), None)),
+            Source::Studio(why) => Some((format!("Studio's list: {agent} gave none"), why.clone())),
         }
     }
 }

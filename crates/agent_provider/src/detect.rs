@@ -104,8 +104,8 @@ impl Found {
         match self {
             Found::Ready { .. } => None,
             Found::TooOld { version, .. } => Some(format!(
-                "{} {version} is older than {}, the oldest release Studio works with. Update it, \
-                 then look again from the agent menu.",
+                "{} {version} is too old: Studio needs {} or later. Update it, then look again \
+                 from the agent menu.",
                 provider.label, detect.minimum
             )),
             Found::SignedOut { .. } => Some(format!(
@@ -113,17 +113,15 @@ impl Found {
                 provider.label, detect.sign_in
             )),
             Found::Unanswered { .. } => Some(format!(
-                "{} did not answer Studio's checks within {} seconds, so Studio cannot tell \
-                 whether it works. Run `{} {}` in a terminal to see what it says, then look \
-                 again from the agent menu.",
+                "{} did not answer within {} seconds. Run `{} {}` in a terminal to see why, then \
+                 look again from the agent menu.",
                 provider.label,
                 PROBE_WITHIN.as_secs(),
                 provider.program,
                 detect.version.join(" "),
             )),
             Found::Missing => Some(format!(
-                "Studio did not find {} on this computer. Install it from {}, then look again from \
-                 the agent menu.",
+                "Studio did not find {}. Install it from {}, then look again from the agent menu.",
                 provider.label, detect.install
             )),
         }

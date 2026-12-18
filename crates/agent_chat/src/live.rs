@@ -63,12 +63,11 @@ pub(crate) const FRESH: &str =
 /// message waiting for it was not sent, and is not sent again into a fresh context on the
 /// person's behalf: it was written to the conversation they had (third review of PR #232,
 /// finding 10).
-pub(crate) const NOT_RESUMED: &str = "The agent could not continue the earlier conversation, \
-    so your message was not sent. Send it again to start a fresh context.";
+pub(crate) const NOT_RESUMED: &str = "The agent could not resume this conversation, so your \
+    message was not sent. Send it again to start fresh.";
 
 /// Why a generation started with what is no longer chosen ends.
-const CHANGED: &str = "What the agent runs with changed: it stops, and your next message starts it again as it is \
-     set now.";
+const CHANGED: &str = "Settings changed: the agent restarts with your next message.";
 
 /// The title of a session nothing was said in yet.
 pub(crate) const NEW_TITLE: &str = "New session";
