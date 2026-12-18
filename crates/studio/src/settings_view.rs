@@ -70,6 +70,16 @@ pub fn graph_scope(session: &Entity<GraphSession>, cx: &App) -> (String, String)
     (session.overrides_key(), session.graph_id.clone())
 }
 
+/// The most choices a setting shows side by side as a segmented control: three fit the
+/// narrowest control column ([`ds::size::SETTING_CONTROL_MIN`]), four do not.
+const SEGMENTED_CHOICES: usize = 3;
+
+/// What storing an OpenRouter key lets Studio send, said on Store (spec 019, "What is sent is
+/// said once, in Settings"): each task's input, and nothing without a key.
+const KEY_SENDS: &str = "Lets Studio send a task's input to OpenRouter: a filter's sentence and \
+                         the type's property names, a summary's changed titles and property \
+                         names, a fill's chosen cells. Nothing is sent without a key.";
+
 /// A dropdown's choices: each label and the value it sets.
 type Options = Rc<[(SharedString, Value)]>;
 
@@ -436,8 +446,10 @@ impl SettingsView {
         self.text_inputs[index].shown = typed;
     }
 
-    /// The OpenRouter key row (spec 019): whether the keychain holds one, a field to store
-    /// one, Remove, and where provider keys are set.
+    /// The OpenRouter key row's control (spec 019): a field to store a key, which fills the
+    /// control column; under it whether the keychain holds one, Test, Remove and where
+    /// provider keys are set; then what the last Store, Remove or Test said. Store's tooltip
+    /// says what a key lets Studio send, where the person gives it.
     fn key_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = Models::try_global(cx).map(|models| models.read(cx).key_state());
         let (status, color) = match state {
@@ -448,63 +460,56 @@ impl SettingsView {
         let stored = state == Some(KeyState::Stored);
         let typing = !self.key_editor.read(cx).text(cx).trim().is_empty();
         v_flex()
-            .items_end()
+            .w_full()
             .gap(px(space::XS))
+            .child(ds::field_row(
+                ds::field_frame(false, cx)
+                    .key_context("SettingsField")
+                    .on_action(
+                        cx.listener(|this, _: &menu::Confirm, window, cx| {
+                            this.store_key(window, cx)
+                        }),
+                    )
+                    .child(ds::field_input(self.key_editor.clone())),
+                [ds::button("store-key", "Store")
+                    .disabled(!typing)
+                    .tip(studio_ui::ds::tooltip(KEY_SENDS))
+                    .on_click(cx.listener(|this, _, window, cx| this.store_key(window, cx)))],
+            ))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap(px(space::SM))
                     .items_center()
                     .child(ds::text::muted(status).color(color))
-                    .child({
-                        // The field and what acts on its key, one row of one height
-                        // (`ds::field_row`).
-                        let mut buttons =
-                            vec![ds::button("store-key", "Store").disabled(!typing).on_click(
-                                cx.listener(|this, _, window, cx| this.store_key(window, cx)),
-                            )];
-                        if stored {
-                            buttons.push(
-                                ds::button("test-key", "Test")
-                                    .disabled(self.key_test.is_some())
-                                    .tip(studio_ui::ds::tooltip(
-                                        "Ask the fast model for one word, with this key",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| this.test_key(cx))),
-                            );
-                            buttons.push(
-                                ds::button("remove-key", "Remove")
-                                    .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
-                            );
-                        }
-                        ds::field_row(
-                            ds::field_frame(false, cx)
-                                .key_context("SettingsField")
-                                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                                    this.store_key(window, cx)
-                                }))
-                                .child(ds::field_input(self.key_editor.clone())),
-                            buttons,
+                    .when(stored, |row| {
+                        row.child(
+                            ds::button("test-key", "Test")
+                                .disabled(self.key_test.is_some())
+                                .tip(studio_ui::ds::tooltip(
+                                    "Ask the fast model for one word, with this key",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.test_key(cx))),
                         )
-                        .w(px(ds::size::FIELD * 2.))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap(px(space::SM))
-                    .items_center()
-                    .children(self.key_notice.clone().map(ds::text::muted))
+                        .child(
+                            ds::button("remove-key", "Remove")
+                                .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx))),
+                        )
+                    })
                     .child(
                         ds::button("provider-keys", "Provider keys…")
                             .style(ButtonStyle::Subtle)
                             .tip(studio_ui::ds::tooltip(
-                                "Your own provider keys live in your OpenRouter workspace, \
-                                 never in Studio",
+                                "Your own Anthropic, OpenAI or Google key, set in your OpenRouter \
+                                 workspace, is used for that provider's models and billed to that \
+                                 account. Studio never holds one.",
                             ))
                             .on_click(|_, _, cx| {
                                 cx.open_url("https://openrouter.ai/settings/integrations")
                             }),
                     ),
             )
+            .children(self.key_notice.clone().map(ds::text::muted))
             .into_any_element()
     }
 
@@ -579,7 +584,7 @@ impl SettingsView {
     fn text_control(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         ds::field_frame(false, cx)
             .key_context("SettingsField")
-            .w(px(ds::size::FIELD))
+            .w_full()
             .on_action(cx.listener(move |this, _: &menu::Confirm, window, cx| {
                 this.write_text(index, window, cx)
             }))
@@ -668,7 +673,8 @@ fn dropdown(target: &Target, current: Value, options: Options) -> AnyElement {
         .unwrap_or_else(|| current.as_str().unwrap_or_default().to_owned().into());
     let target = target.clone();
     PopoverMenu::new(target.id("menu"))
-        .trigger(studio_ui::ds::control_select(target.id("trigger"), shown))
+        .full_width(true)
+        .trigger(studio_ui::ds::select_trigger(target.id("trigger"), shown))
         .menu(move |window, cx| {
             let options = options.clone();
             let current = current.clone();
@@ -712,14 +718,11 @@ fn model_control(target: &Target, values: &SettingsValues, cx: &App) -> AnyEleme
 fn node_name_dropdown(names: TypeNaming) -> AnyElement {
     let id = names.type_name.clone();
     PopoverMenu::new(SharedString::from(format!("node-name-menu-{id}")))
-        .trigger(
-            studio_ui::ds::button(
-                SharedString::from(format!("node-name-trigger-{id}")),
-                studio_ui::node_names::shown(&names),
-            )
-            .style(ButtonStyle::Outlined)
-            .end_icon(Icon::new(IconName::ChevronDown)),
-        )
+        .full_width(true)
+        .trigger(studio_ui::ds::select_trigger(
+            SharedString::from(format!("node-name-trigger-{id}")),
+            studio_ui::node_names::shown(&names),
+        ))
         .menu(move |window, cx| {
             let names = names.clone();
             Some(ContextMenu::build(window, cx, move |menu, _, _| {
@@ -796,7 +799,9 @@ fn control(
 ) -> AnyElement {
     let current = values.value_in(&target.scope, target.field).clone();
     match &target.field.kind {
-        FieldKind::Choice(choices) if choices.len() <= 4 => {
+        // Up to three choices side by side, which the narrowest control column holds
+        // (`ds::size::SETTING_CONTROL_MIN`); more are a menu.
+        FieldKind::Choice(choices) if choices.len() <= SEGMENTED_CHOICES => {
             let mut segments = ds::segmented_track(cx);
             for choice in choices {
                 let choice_target = target.clone();
