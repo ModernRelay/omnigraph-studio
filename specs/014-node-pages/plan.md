@@ -272,8 +272,9 @@ draws what differs).
   or ⌥↵ (`studio_table::OpenCellLink`) opens the first such link with the system, as a click on
   it opens it on the page (Zed's `markdown` calls `cx.open_url`). The table keeps one click
   handler for the grid: ⌥-click is decided in `click_cell` from the cell's value, and whether a
-  cell is a link is made once with its text (`CellText::link`), so no frame parses a value
-  twice. A plain click still only moves the cursor, and ⌘-click and ⇧-click still pick rows.
+  cell is a link is made once with its text (`CellText::link`, the link's destination), so no
+  frame parses a value again: the accent, ⌥-click, ⌥↵ and the status bar's "Open link" all read
+  it. The cell's tooltip is that destination, since a link's text need not say where it goes. A plain click still only moves the cursor, and ⌘-click and ⇧-click still pick rows.
   Contact links such as `[WhatsApp +92 …](whatsapp://send?phone=92…)` or `[Call …](tel:+…)` open
   in the app the system names for them.
 - **On the page** a value renders (Zed's `markdown`, as agent replies render). A click on it or

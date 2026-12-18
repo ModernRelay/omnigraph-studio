@@ -576,15 +576,17 @@ const COMPACT_TOOLBAR_BELOW: f32 = 1000.;
 use studio_workspace::property_icon;
 
 /// What a cell shows, made the first time it is drawn ([`TypeTable::cell_text`]): its text,
-/// and a date's or time's exact value, its tooltip. A date or a time reads relative to now, so
-/// it is made again in a later minute than the one it was made in (`minute`). A text whose
-/// first line holds a link reads as one (`link`), since ⌥-click opens it.
+/// and its tooltip (`exact`): a date's or time's exact value, or where a link goes. A date or a
+/// time reads relative to now, so it is made again in a later minute than the one it was made
+/// in (`minute`). A text whose first line holds a link keeps that link's destination (`link`):
+/// the one source for whether the cell reads as a link, what ⌥-click and ⌥↵ open, and its
+/// tooltip, so no frame parses a value again.
 #[derive(Clone)]
 struct CellText {
     shown: SharedString,
     exact: Option<SharedString>,
     minute: Option<i64>,
-    link: bool,
+    link: Option<SharedString>,
 }
 
 /// What the Group menu offers for a table's columns, built once with them
@@ -7795,17 +7797,15 @@ impl TypeTable {
     }
 
     /// The link a cell opens with ⌥-click or ⌥↵: the first link in the first line of a text
-    /// that reads as markdown, the line the cell shows (spec 014).
-    fn cell_link(&self, cursor: Cursor) -> Option<String> {
+    /// that reads as markdown, the line the cell shows (spec 014), as its text was made
+    /// ([`CellText::link`]).
+    fn cell_link(&self, cursor: Cursor) -> Option<SharedString> {
         let (row, column) = (self.rows.get(cursor.row)?, self.columns.get(cursor.col)?);
-        if !column.property().is_some_and(reads_as_markdown) {
-            return None;
-        }
-        studio_ui::text::link_in_first_line(row.value(&column.key).as_str()?)
+        self.cell_text_of(row, column, row.value(&column.key)).link
     }
 
     /// The link the cursor's cell opens ([`Self::cell_link`]).
-    fn cursor_link(&self) -> Option<String> {
+    fn cursor_link(&self) -> Option<SharedString> {
         self.cursor.and_then(|cursor| self.cell_link(cursor))
     }
 
@@ -10126,17 +10126,22 @@ impl TypeTable {
                 shown: shown.into(),
                 exact: Some(exact.into()),
                 minute: self.clock.stamp(true),
-                link: false,
+                link: None,
             },
-            None => CellText {
-                shown: display_value(property, value).into(),
-                exact: None,
-                minute: self.clock.stamp(temporal),
-                link: property.is_some_and(reads_as_markdown)
-                    && value
-                        .as_str()
-                        .is_some_and(|text| studio_ui::text::link_in_first_line(text).is_some()),
-            },
+            None => {
+                let link: Option<SharedString> = property
+                    .filter(|property| reads_as_markdown(property))
+                    .and_then(|_| value.as_str())
+                    .and_then(studio_ui::text::link_in_first_line)
+                    .map(Into::into);
+                CellText {
+                    shown: display_value(property, value).into(),
+                    // A link's tooltip says where it goes, since its text may not.
+                    exact: link.clone(),
+                    minute: self.clock.stamp(temporal),
+                    link,
+                }
+            }
         };
         self.cell_text
             .borrow_mut()
@@ -10318,7 +10323,7 @@ impl TypeTable {
             _ => {
                 // One line in the cell's room, never measured: most cells are this. A link reads
                 // in the accent, as a page draws it, since ⌥-click opens it.
-                let color = if link && !removed {
+                let color = if link.is_some() && !removed {
                     Color::Accent
                 } else {
                     text_color
@@ -12718,6 +12723,15 @@ mod tests {
             assert_eq!(table.cursor, Some(Cursor { row: 0, col }));
             assert!(table.editing.is_none(), "opening a link edits nothing");
             assert!(table.selection.is_empty(), "⌥-click picks no row");
+            // The cell was made once, with its link: its tooltip says where the link goes,
+            // since its text ("WhatsApp …") need not.
+            let cells = table.cell_text.borrow();
+            let made = &cells["p1"]["contact"];
+            assert_eq!(
+                made.link.as_deref(),
+                Some("whatsapp://send?phone=923331524862")
+            );
+            assert_eq!(made.exact, made.link, "the tooltip is the destination");
         });
         let plain = cell_bounds(1, col, cx);
         cx.simulate_click(
