@@ -1304,6 +1304,10 @@ impl AgentChatPanel {
             inspection: Rc::new(inspection),
             document,
         };
+        // A card whose details arrive open (a plan) is drawn with them open until closed.
+        if inspected.inspection.arrives_open {
+            self.details_open = Some(id.clone());
+        }
         self.inspection = Some((id.clone(), inspected.clone()));
         inspected
     }
@@ -1785,6 +1789,7 @@ impl AgentChatPanel {
                 let chip = crate::launch::folder_chip(self.live.read(cx), cx);
                 div()
                     .id("agent-folder")
+                    .debug_selector(|| "agent-folder".into())
                     .child(ds::meta(
                         if chip.refused {
                             IconName::Warning
@@ -1838,7 +1843,6 @@ impl AgentChatPanel {
                         .tip(ds::tooltip(tip).clear_of(&self.foot)),
                 )
             })
-
             .child(div().flex_1())
             .child(
                 div()

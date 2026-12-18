@@ -3310,7 +3310,7 @@ fn the_panels_tooltips_cover_neither_the_card_nor_the_composer(cx: &mut TestAppC
     settle(cx);
     let card = cx.debug_bounds("request-card").expect("the approval");
     let composer = cx.debug_bounds("agent-composer").expect("the composer");
-    for control in ["agent-allow", "request-card-details-toggle", "agent-demo"] {
+    for control in ["agent-allow", "request-card-details-toggle", "agent-folder"] {
         let at = cx.debug_bounds(control).expect(control).center();
         cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
         cx.executor()
@@ -4349,8 +4349,8 @@ fn a_plan_and_a_question_of_several_options_keep_their_controls_in_a_short_dock(
     settle(cx);
     let allow = cx.debug_bounds("agent-allow").expect("Approve is drawn");
     let body = cx
-        .debug_bounds("agent-approval-body")
-        .expect("the plan is drawn");
+        .debug_bounds("request-card-details")
+        .expect("the plan is drawn, its details open as it arrives");
     assert!(
         cx.debug_bounds("agent-approval-document").is_some(),
         "as a document"
