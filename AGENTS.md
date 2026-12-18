@@ -55,7 +55,7 @@ python3 script/check-direct-writes.py   # every Omnigraph write in script/ names
 python3 script/test_release_files.py   # a release's version-free copies and latest.json
 python3 script/test_measure_expand_all.py   # script/measure-expand-all runs with BSD tools, as on macOS
 python3 script/test_measure_cards.py   # script/measure-cards's parsers and the stress graph's load files
-python3 script/test_dev_servers.py   # the dev and stress servers write as an actor, and check their Python modules first
+python3 script/test_dev_servers.py   # the dev and stress servers check their Python modules before they write
 script/check-bench-features      # studio_bench builds without any crate's test-support
 ```
 
