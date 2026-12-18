@@ -3,7 +3,9 @@
 //! follows wherever the pointer was. Studio's tooltips are anchored instead: the control
 //! records its bounds as it is laid out ([`Anchor`]), and the tooltip hangs under the
 //! control's left edge, a gap below it, or over the control when the window ends first, and
-//! is measured where it draws so it stays inside the window.
+//! is measured where it draws so it stays inside the window. A tooltip given a region to keep
+//! clear of ([`TipContent::clear_of`]: the card or the composer its control sits on) hangs over
+//! that region or under it, never on it.
 //!
 //! Views take [`Tipped::tip`] with [`tooltip`], [`tooltip_for_action`] and
 //! [`tooltip_for_action_in`] (`script/check-design-tokens.py` refuses `ui::Tooltip` and a bare
@@ -36,6 +38,8 @@ pub struct TipContent {
     /// A row of detail under a rule, built when the tooltip shows (a commit's counts and
     /// where it opens).
     detail: Option<Rc<Detail>>,
+    /// What the tooltip never covers ([`TipContent::clear_of`]).
+    clear: Option<Anchor>,
 }
 
 /// What builds a tooltip's detail row when it shows.
@@ -55,6 +59,7 @@ pub fn tooltip(title: impl Into<SharedString>) -> TipContent {
         meta: None,
         key: None,
         detail: None,
+        clear: None,
     }
 }
 
@@ -133,6 +138,13 @@ impl TipContent {
     /// A row of detail under a rule, built when the tooltip shows.
     pub fn detail(mut self, build: impl Fn(&mut App) -> AnyElement + 'static) -> Self {
         self.detail = Some(Rc::new(build));
+        self
+    }
+
+    /// Hangs the tooltip clear of the region `region` records (the card or the composer its
+    /// control sits on, or one beside it): over the region or under it, never on it.
+    pub fn clear_of(mut self, region: &Anchor) -> Self {
+        self.clear = Some(region.clone());
         self
     }
 
@@ -356,9 +368,15 @@ impl Anchor {
     /// Where the tooltip hangs: under the control's left edge, a gap below it, or over the
     /// control when `lines` of it would not fit under. `None` before the control was laid out,
     /// when GPUI's place stands.
-    fn placement(&self, lines: usize, window: &Window) -> Option<Placement> {
+    fn placement(
+        &self,
+        lines: usize,
+        clear: Option<&Anchor>,
+        window: &Window,
+    ) -> Option<Placement> {
         let bounds = self.0.get()?;
-        Some(place(bounds, lines, window.viewport_size()))
+        let clear = clear.and_then(|region| region.0.get());
+        Some(place(bounds, lines, clear, window.viewport_size()))
     }
 
     /// The builder GPUI calls when the control is hovered: `content` at the anchor.
@@ -368,7 +386,7 @@ impl Anchor {
     ) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
         let anchor = self.clone();
         move |window, cx| {
-            let at = anchor.placement(content.lines(), window);
+            let at = anchor.placement(content.lines(), content.clear.as_ref(), window);
             let content = content.clone();
             cx.new(|_| Tip {
                 content,
@@ -393,14 +411,16 @@ impl Anchor {
             // window.
             let inner = match inner.downcast::<Tip>() {
                 Ok(tip) => {
-                    let lines = tip.read(cx).content.lines();
-                    let at = anchor.placement(lines, window);
+                    let at = {
+                        let content = &tip.read(cx).content;
+                        anchor.placement(content.lines(), content.clear.as_ref(), window)
+                    };
                     tip.update(cx, |tip, _| tip.at = at);
                     return tip.into();
                 }
                 Err(inner) => inner,
             };
-            let Some(at) = anchor.placement(1, window) else {
+            let Some(at) = anchor.placement(1, None, window) else {
                 return inner;
             };
             let pull = if inner.entity_type() == TypeId::of::<ZedTooltip>() {
@@ -420,15 +440,29 @@ impl Anchor {
 
 /// Where a tooltip of `lines` hangs for a control at `bounds` in a window of `viewport`: its
 /// top-left corner a gap under the control's left edge, or its bottom-left corner a gap over
-/// the control when that many lines would run past the window's bottom. Its width is measured
-/// where it draws, and kept inside the window there.
-fn place(bounds: Bounds<Pixels>, lines: usize, viewport: Size<Pixels>) -> Placement {
+/// the control when that many lines would run past the window's bottom. Given a region to keep
+/// clear of (`clear`), it hangs from the region instead when the control is in it, and goes
+/// over the control when under it would reach into the region. Its width is measured where it
+/// draws, and kept inside the window there.
+fn place(
+    bounds: Bounds<Pixels>,
+    lines: usize,
+    clear: Option<Bounds<Pixels>>,
+    viewport: Size<Pixels>,
+) -> Placement {
     let gap = px(space::SM);
-    let below = bounds.bottom() + gap;
     let height = px(size::TOOLTIP_HEIGHT * lines.max(1) as f32);
-    if below + height > viewport.height {
+    // What it hangs from: the region its control is in, or the control.
+    let from = match clear {
+        Some(region) if region.intersects(&bounds) => region,
+        _ => bounds,
+    };
+    let below = from.bottom() + gap;
+    let reaches_region =
+        clear.is_some_and(|region| below < region.bottom() && below + height > region.top());
+    if below + height > viewport.height || reaches_region {
         Placement {
-            origin: point(bounds.left(), bounds.top() - gap),
+            origin: point(bounds.left(), from.top() - gap),
             corner: gpui::Anchor::BottomLeft,
         }
     } else {
@@ -586,7 +620,7 @@ mod tests {
         let viewport = cx.update(|window, _| window.viewport_size());
         assert_eq!(
             tip.read_with(cx, |tip, _| tip.at),
-            Some(place(control, 1, viewport))
+            Some(place(control, 1, None, viewport))
         );
     }
 
@@ -598,7 +632,7 @@ mod tests {
         let gap = px(space::SM);
         let control = Bounds::new(point(px(200.), px(100.)), size(px(60.), px(22.)));
         assert_eq!(
-            place(control, 1, viewport),
+            place(control, 1, None, viewport),
             Placement {
                 origin: point(px(200.), px(122.) + gap),
                 corner: gpui::Anchor::TopLeft,
@@ -606,7 +640,7 @@ mod tests {
         );
         let at_bottom = Bounds::new(point(px(200.), px(580.)), size(px(60.), px(20.)));
         assert_eq!(
-            place(at_bottom, 1, viewport),
+            place(at_bottom, 1, None, viewport),
             Placement {
                 origin: point(px(200.), px(580.) - gap),
                 corner: gpui::Anchor::BottomLeft,
@@ -615,12 +649,48 @@ mod tests {
         // Under a control 50 px from the bottom one line fits; two do not.
         let near_bottom = Bounds::new(point(px(200.), px(530.)), size(px(60.), px(20.)));
         assert_eq!(
-            place(near_bottom, 1, viewport).corner,
+            place(near_bottom, 1, None, viewport).corner,
             gpui::Anchor::TopLeft
         );
         assert_eq!(
-            place(near_bottom, 2, viewport).corner,
+            place(near_bottom, 2, None, viewport).corner,
             gpui::Anchor::BottomLeft
+        );
+    }
+
+    /// A tooltip given a region to keep clear of never lands on it: a control in the region
+    /// (a card's button) hangs its tooltip over the whole region, and a control just above it
+    /// (the transcript's jump button over the composer) hangs its own over itself.
+    #[test]
+    fn a_tooltip_hangs_clear_of_its_region() {
+        let viewport = size(px(1000.), px(900.));
+        let gap = px(space::SM);
+        // A card and composer, 300 px tall, with room under it for a line: the tooltip of a
+        // button in it hangs under the whole region.
+        let region = Bounds::new(point(px(600.), px(500.)), size(px(340.), px(300.)));
+        let button = Bounds::new(point(px(800.), px(520.)), size(px(60.), px(22.)));
+        let placed = place(button, 1, Some(region), viewport);
+        assert_eq!(placed.origin, point(px(800.), px(800.) + gap));
+        assert_eq!(placed.corner, gpui::Anchor::TopLeft);
+        // At the window's foot, over the whole region.
+        let foot = size(px(1000.), px(810.));
+        let placed = place(button, 1, Some(region), foot);
+        assert_eq!(placed.origin, point(px(800.), px(500.) - gap));
+        assert_eq!(placed.corner, gpui::Anchor::BottomLeft);
+        // Without the region, it would hang under the button, over the card.
+        assert_eq!(
+            place(button, 1, None, foot).origin,
+            point(px(800.), px(542.) + gap)
+        );
+        let above = Bounds::new(point(px(760.), px(470.)), size(px(22.), px(22.)));
+        let placed = place(above, 1, Some(region), viewport);
+        assert_eq!(placed.origin, point(px(760.), px(470.) - gap));
+        assert_eq!(placed.corner, gpui::Anchor::BottomLeft);
+        // A control far from the region keeps its place under itself.
+        let far = Bounds::new(point(px(600.), px(40.)), size(px(22.), px(22.)));
+        assert_eq!(
+            place(far, 1, Some(region), viewport),
+            place(far, 1, None, viewport)
         );
     }
 }
