@@ -50,8 +50,25 @@ struct FilesAsked {
     reason: Option<String>,
 }
 
-/// How an approval of a file change is titled, whenever it is asked.
-const FILES_TITLE: &str = "Apply these changes?";
+/// How an approval is titled, in a few words: what it runs, reaches or changes. Every line of
+/// it is in the card's details.
+fn title(operation: &Operation) -> String {
+    let name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+    match operation {
+        Operation::Network { host, .. } => format!("Reach {host}"),
+        Operation::Files { changes } => {
+            let mut paths: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+            paths.dedup();
+            match (paths.as_slice(), changes.first().map(|change| &change.kind)) {
+                ([path], Some(crate::FileChangeKind::Add)) => format!("Create {}", name(path)),
+                ([path], Some(crate::FileChangeKind::Delete)) => format!("Delete {}", name(path)),
+                ([path], _) => format!("Edit {}", name(path)),
+                (paths, _) => format!("Change {} files", paths.len()),
+            }
+        }
+        _ => "Run a command".to_owned(),
+    }
+}
 
 /// The message the server was given, from Studio's `turn/start` to the turn's end: Studio's
 /// request, the JSON-RPC id that asked, the server's turn once the answer to that request names
@@ -477,17 +494,14 @@ impl AppServer {
         let asked = match method {
             "item/commandExecution/requestApproval" => {
                 command_operation(params).map(|operation| Asked::Approval {
-                    title: match operation {
-                        Operation::Network { .. } => "Reach the network?",
-                        _ => "Run this command?",
-                    },
+                    title: title(&operation),
                     operation,
                 })
             }
             "item/fileChange/requestApproval" => self
                 .file_operation(tool_id.as_deref(), params)
                 .map(|operation| Asked::Approval {
-                    title: FILES_TITLE,
+                    title: title(&operation),
                     operation,
                 }),
             "item/tool/requestUserInput" => questions(&request, params).map(Asked::Questions),
@@ -614,15 +628,13 @@ impl AppServer {
                         .and_then(|pending| pending.files.as_ref())
                         .and_then(|files| files.reason.clone());
                     out.emit(Delta::Notice(
-                        "Codex changed what it proposes while you were asked; Studio asks again \
-                         about the changes as they are now."
-                            .to_owned(),
+                        "Codex changed its proposed changes, so Studio asks again.".to_owned(),
                     ));
                     out.emit(Delta::Approval {
                         approval: Approval {
                             id: InteractionId::of_program(request, 0),
                             item: None,
-                            title: FILES_TITLE.to_owned(),
+                            title: title(&operation),
                             reason,
                             operation,
                         },
@@ -646,10 +658,7 @@ impl AppServer {
 
 /// What a server request asks of the person, decoded.
 enum Asked {
-    Approval {
-        title: &'static str,
-        operation: Operation,
-    },
+    Approval { title: String, operation: Operation },
     Questions(Questions),
 }
 
@@ -1382,4 +1391,59 @@ pub(crate) fn interrupted(written: &Value) -> Option<Vec<Value>> {
             "turn": {"id": text(params, "turnId"), "status": "interrupted"},
         }}),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FileChange, FileChangeKind};
+
+    /// An approval's title says what will happen in a few words (spec 056, text pass of
+    /// 2026-12-18): what it runs, the host it reaches, the file it changes or how many.
+    #[test]
+    fn an_approvals_title_is_a_few_words() {
+        let change = |path: &str, kind| FileChange {
+            path: path.to_owned(),
+            kind,
+            diff: String::new(),
+            every_match: false,
+        };
+        let files = |changes| title(&Operation::Files { changes });
+        let update = || FileChangeKind::Update { move_to: None };
+        assert_eq!(
+            files(vec![change("/w/cards.rs", update())]),
+            "Edit cards.rs"
+        );
+        assert_eq!(
+            files(vec![
+                change("/w/cards.rs", update()),
+                change("/w/cards.rs", update())
+            ]),
+            "Edit cards.rs"
+        );
+        assert_eq!(
+            files(vec![change("/w/new.rs", FileChangeKind::Add)]),
+            "Create new.rs"
+        );
+        assert_eq!(
+            files(vec![change("/w/old.rs", FileChangeKind::Delete)]),
+            "Delete old.rs"
+        );
+        assert_eq!(
+            files(vec![
+                change("/w/a.rs", update()),
+                change("/w/b.rs", update())
+            ]),
+            "Change 2 files"
+        );
+        assert_eq!(
+            title(&Operation::Command {
+                command: "rm -rf build".to_owned(),
+                cwd: "/w".to_owned(),
+                may_move: false,
+                environment: None,
+            }),
+            "Run a command"
+        );
+    }
 }

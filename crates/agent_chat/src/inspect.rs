@@ -61,9 +61,7 @@ pub fn inspect(operation: &Operation) -> Inspection {
                 rows.push(("Starts in", cwd.clone()));
                 rows.push((
                     "Note",
-                    "Its shell keeps its folder between commands, so it may run where an \
-                     earlier command moved."
-                        .to_owned(),
+                    "An earlier command may have moved its shell elsewhere.".to_owned(),
                 ));
             } else {
                 rows.push(("Runs in", cwd.clone()));
