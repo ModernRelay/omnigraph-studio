@@ -2,6 +2,12 @@
 //! "method", "params"}`; its answer is `{"id", "result"}` or `{"id", "error": {"code",
 //! "message"}}`, on one line each. `events` answers its call again, with the same id, at every new
 //! revision.
+//!
+//! `do` takes `name`, `args`, `window`, `tab` and `caller`: who asks, by its own name, which Studio's
+//! status bar shows beside the action and uses for nothing else (at most
+//! `activity::CALLER_MAX_CHARS` characters are shown). The client sends the program that ran it,
+//! or `--caller`, or `OMNIGRAPH_STUDIO_CALLER` ([`crate::caller`]); a program that calls the socket
+//! itself sets it as it likes, as Studio's agent panel names itself "Agent panel".
 
 use std::time::Duration;
 
@@ -10,6 +16,23 @@ use serde_json::Value;
 
 /// The methods, in the order `help` lists them.
 pub const METHODS: [&str; 4] = ["help", "view", "do", "events"];
+
+/// The parameters `do` takes, each with whether it only labels the call: `help` lists their names
+/// as `do` ([`do_params`]), so a client sends a parameter only to a Studio that takes it, since
+/// an older one refuses a call with a parameter it does not know. A label is left out for such a
+/// Studio; any other refuses the call, which without it would run something else.
+pub const DO_PARAMS: [(&str, bool); 5] = [
+    ("name", false),
+    ("args", false),
+    ("window", false),
+    ("tab", false),
+    ("caller", true),
+];
+
+/// The names of [`DO_PARAMS`], as `help` lists them.
+pub fn do_params() -> Vec<&'static str> {
+    DO_PARAMS.iter().map(|(name, _)| *name).collect()
+}
 
 /// How many connections the control socket holds at once; one more is refused with [`Code::Busy`].
 pub const MAX_CONNECTIONS: usize = 8;

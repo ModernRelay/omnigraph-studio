@@ -14,6 +14,7 @@ use studio_workspace::workspace_snapshot::{
     RevisionChanged, SnapshotRevision, WorkspaceSnapshot, tab_id, window_id,
 };
 
+use crate::activity::{self, Activity, Outcome};
 use crate::changes::{self, Tabs, Views};
 use crate::check::check;
 use crate::endpoint::{self, Listener, Place};
@@ -206,6 +207,10 @@ struct DoParams {
     /// The tab to run the action in, as its keyboard would, wherever the window's keyboard is.
     #[serde(default)]
     tab: Option<String>,
+    /// Who asks, by its own name: an untrusted label the status bar shows, and nothing else reads
+    /// (`activity::caller_label`).
+    #[serde(default)]
+    caller: Option<String>,
 }
 
 /// What a `do` checked and ran, and Studio before it.
@@ -259,9 +264,83 @@ const HOLD_AT_MOST: Duration = Duration::from_secs(3);
 /// the dispatch and the answer. An action whose outcome a read decides (whether a node exists)
 /// holds the answer until the read lands ([`registry::hold`]), within the caller's time; other
 /// work an action starts that lands later (a read's rows, an expansion's second level) is
-/// `pending` in the answer, and `events` says when the revision rises again.
+/// `pending` in the answer, and `events` says when the revision rises again. The call's activity
+/// record begins before it is checked and ends with its answer ([`record_outcome`]).
 async fn run(raw: &Value, deadline: Instant, cx: &mut AsyncApp) -> Answer {
-    let ran = cx.update(|cx| check_and_dispatch(raw, cx))?;
+    let record = cx.update(|cx| begin(raw, cx));
+    let (answer, held) = match cx.update(|cx| check_and_dispatch(raw, record, cx)) {
+        Ok(ran) => answered(ran, deadline, cx).await,
+        Err(refused) => (Err(refused), registry::HeldWork::default()),
+    };
+    if let Some(id) = record {
+        record_outcome(id, &answer, held, cx);
+    }
+    answer
+}
+
+/// Begins the activity record of a `do` the gate lets through, for an action the registry has:
+/// a name it does not have is the caller's text, which the status bar never shows.
+fn begin(raw: &Value, cx: &mut App) -> Option<u64> {
+    if !enabled(cx) {
+        return None;
+    }
+    let call: DoParams = serde_json::from_value(raw.clone()).ok()?;
+    let (action, _) = registry::entries().find(|(name, _)| *name == call.name)?;
+    let caller = activity::caller_label(call.caller.as_deref());
+    let now = cx.background_executor().now();
+    Some(Activity::global(cx).update(cx, |activity, cx| activity.begin(caller, action, now, cx)))
+}
+
+/// How long a call's activity record waits for the work it held past its answer to land before
+/// it stays pending: as long as a caller's whole call may take.
+const LAND_AT_MOST: Duration = crate::protocol::CALL_TIMEOUT;
+
+/// Records how a call ended in its activity record: the one place an answer becomes the record's
+/// outcome (spec 055, The activity record). A `pending` answer leaves the outcome open: it closes
+/// as done when the work the action held lands, within [`LAND_AT_MOST`], and is shown as pending
+/// when what is pending is not held work (the person is asked first) or it does not land.
+fn record_outcome(id: u64, answer: &Answer, held: registry::HeldWork, cx: &mut AsyncApp) {
+    let outcome = Outcome::of(answer);
+    // It closes by itself only when all that is pending is work the action held.
+    let pending: Vec<&str> = answer
+        .as_ref()
+        .ok()
+        .and_then(|answer| answer.get("pending"))
+        .and_then(Value::as_array)
+        .map(|why| why.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let out = held.out();
+    let closes = outcome == Outcome::Pending
+        && !out.is_empty()
+        && pending.iter().all(|why| out.iter().any(|held| held == why));
+    let activity = cx.update(|cx| {
+        let now = cx.background_executor().now();
+        let activity = Activity::global(cx);
+        activity.update(cx, |activity, cx| activity.end(id, outcome, now, cx));
+        activity
+    });
+    if !closes {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mut polls = LAND_AT_MOST.as_millis() / HOLD_POLL.as_millis();
+        while polls > 0 && !held.out().is_empty() {
+            cx.background_executor().timer(HOLD_POLL).await;
+            polls -= 1;
+        }
+        if held.out().is_empty() {
+            cx.update(|cx| {
+                let now = cx.background_executor().now();
+                activity.update(cx, |activity, cx| activity.land(id, now, cx));
+            });
+        }
+    })
+    .detach();
+}
+
+/// Holds the answer while the action holds it, within the caller's time, then answers: with the
+/// work still held, which [`record_outcome`] watches land.
+async fn answered(ran: Ran, deadline: Instant, cx: &mut AsyncApp) -> (Answer, registry::HeldWork) {
     let time = deadline
         .saturating_duration_since(Instant::now())
         .saturating_sub(ANSWER_MARGIN)
@@ -272,52 +351,60 @@ async fn run(raw: &Value, deadline: Instant, cx: &mut AsyncApp) -> Answer {
         polls -= 1;
     }
     cx.update(|cx| {
-        // Work still held past the caller's time lands later, as a question to the person does.
-        let mut pending = registry::held(cx);
-        pending.extend(registry::take_pending(cx));
-        let left_out = registry::left_out(cx);
-        if let Some(reason) = registry::declined(cx)
-            && pending.is_empty()
-        {
-            return Err(CallError::new(Code::Declined, reason));
-        }
-        let after = (snapshot(cx), views(cx), live_tabs(cx));
-        // An action that changed nothing an agent can read, and has nothing still to land, says
-        // so, whatever the action: one rule here, for every action, rather than a decline in
-        // each handler that might be forgotten (spec 055, Tab state).
-        let (before, now) = (&ran.before, &after);
-        if before.0.revision == now.0.revision
-            && before.1 == now.1
-            && before.2 == now.2
-            && pending.is_empty()
-        {
-            return Err(CallError::new(
-                Code::Declined,
-                format!(
-                    "{} changed nothing in {} that `view` describes: what it asks for is so already, or it does nothing where it ran.",
-                    ran.name, ran.window
-                ),
-            ));
-        }
-        let mut changed = changes::changed(moment(&ran.before), moment(&after), &ran.window);
-        changed.left_out = left_out;
-        mark_opened_by_program(&changed.tabs_opened, cx);
-        pending.extend(changes::pending(&after.0, &changed));
-        let mut answer = json!({"window": ran.window, "revision": after.0.revision, "changed": changed});
-        if !pending.is_empty() {
-            answer["pending"] = json!(pending);
-        }
-        Ok(answer)
+        let held = registry::held_work(cx);
+        (answer_of(&ran, cx), held)
     })
 }
 
-fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
+/// The answer to a call that ran, once its effects flushed.
+fn answer_of(ran: &Ran, cx: &mut App) -> Answer {
+    // Work still held past the caller's time lands later, as a question to the person does.
+    let mut pending = registry::held(cx);
+    pending.extend(registry::take_pending(cx));
+    let left_out = registry::left_out(cx);
+    if let Some(reason) = registry::declined(cx)
+        && pending.is_empty()
+    {
+        return Err(CallError::new(Code::Declined, reason));
+    }
+    let after = (snapshot(cx), views(cx), live_tabs(cx));
+    // An action that changed nothing an agent can read, and has nothing still to land, says
+    // so, whatever the action: one rule here, for every action, rather than a decline in
+    // each handler that might be forgotten (spec 055, Tab state).
+    let (before, now) = (&ran.before, &after);
+    if before.0.revision == now.0.revision
+        && before.1 == now.1
+        && before.2 == now.2
+        && pending.is_empty()
+    {
+        return Err(CallError::new(
+            Code::Declined,
+            format!(
+                "{} changed nothing in {} that `view` describes: what it asks for is so already, or it does nothing where it ran.",
+                ran.name, ran.window
+            ),
+        ));
+    }
+    let mut changed = changes::changed(moment(&ran.before), moment(&after), &ran.window);
+    changed.left_out = left_out;
+    mark_opened_by_program(&changed.tabs_opened, cx);
+    pending.extend(changes::pending(&after.0, &changed));
+    let mut answer =
+        json!({"window": ran.window, "revision": after.0.revision, "changed": changed});
+    if !pending.is_empty() {
+        answer["pending"] = json!(pending);
+    }
+    Ok(answer)
+}
+
+fn check_and_dispatch(raw: &Value, record: Option<u64>, cx: &mut App) -> Result<Ran, CallError> {
     gate(cx)?;
     let DoParams {
         name,
         args,
         window,
         tab,
+        ..
     } = params(raw)?;
     let offered = registry::entry(&name).map(|entry| entry.reach());
     match offered {
@@ -346,6 +433,16 @@ fn check_and_dispatch(raw: &Value, cx: &mut App) -> Result<Ran, CallError> {
     check(&args, &schema).map_err(|mismatch| bad_args(&mismatch.field, mismatch.to_string()))?;
     let before = (snapshot(cx), views(cx), live_tabs(cx));
     let window = resolve(&before.0, window.as_deref())?;
+    if let Some(id) = record {
+        let graph = before
+            .0
+            .windows
+            .iter()
+            .find(|shown| shown.id == window)
+            .and_then(|shown| shown.graph.clone());
+        let place = window.clone();
+        Activity::global(cx).update(cx, |activity, cx| activity.place(id, place, graph, cx));
+    }
     let handle = studio_workspace::workspaces(cx)
         .into_iter()
         .map(|(_, handle)| handle)
@@ -910,6 +1007,180 @@ mod tests {
         let blank = call("do", json!({"name": "studio::GoBack", "window": ""}), cx)
             .expect_err("a blank window");
         assert_eq!(blank.code, Code::WindowNotFound);
+    }
+
+    /// The records of `do` calls so far, oldest first.
+    fn records(cx: &mut VisualTestContext) -> Vec<activity::Record> {
+        cx.update(|_, cx| {
+            let activity = Activity::global(cx);
+            activity.read(cx).records().iter().cloned().collect()
+        })
+    }
+
+    /// Every `do` the gate lets through, for an action the registry has, is one record: who
+    /// asked, by its own name, the action, the window and how it ended. A decline keeps the words
+    /// the window gave the person; a refusal before the action ran, fixed words. A name the
+    /// registry lacks is the caller's own text, and makes no record; nor does a call the gate
+    /// refuses.
+    #[gpui::test]
+    fn each_call_is_a_record_of_who_did_what_and_how_it_ended(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        let tab = open_tab(&workspace, "Person", cx);
+        let run = |params: Value, cx: &mut VisualTestContext| call("do", params, cx);
+        run(
+            json!({"name": "studio::CloseTab", "args": {"tab": tab}, "caller": "Agent panel"}),
+            cx,
+        )
+        .unwrap();
+        run(
+            json!({"name": "studio::CloseTab", "args": {"tab": "tab:404"}, "caller": "claude"}),
+            cx,
+        )
+        .unwrap_err();
+        run(json!({"name": "studio::Quit", "caller": "claude"}), cx).unwrap_err();
+        run(
+            json!({"name": "studio::NoSuchAction", "caller": "claude"}),
+            cx,
+        )
+        .unwrap_err();
+        cx.update(|_, cx| set_enabled(false, cx));
+        run(
+            json!({"name": "studio::CloseTab", "args": {"tab": tab}}),
+            cx,
+        )
+        .unwrap_err();
+
+        let window = cx.update(|window, _| window_id(window.window_handle()));
+        let shown: Vec<_> = records(cx)
+            .into_iter()
+            .map(|record| (record.caller, record.action, record.window, record.outcome))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "Agent panel".to_owned(),
+                    "studio::CloseTab",
+                    Some(window.clone()),
+                    Some(activity::Outcome::Done)
+                ),
+                (
+                    "claude".to_owned(),
+                    "studio::CloseTab",
+                    Some(window),
+                    Some(activity::Outcome::Declined(
+                        "This window has no tab tab:404. `view` lists the tabs it shows.".into()
+                    ))
+                ),
+                (
+                    "claude".to_owned(),
+                    "studio::Quit",
+                    None,
+                    Some(activity::Outcome::Declined(
+                        "it is the person's alone".into()
+                    ))
+                ),
+            ]
+        );
+    }
+
+    /// A call answered `pending` leaves its record open: it closes as done when the work the
+    /// action held lands, and stays pending when what is pending is not held work (the person is
+    /// asked first). `record_outcome` is the one place an answer becomes an outcome.
+    #[gpui::test]
+    fn a_pending_call_closes_when_its_held_work_lands(cx: &mut TestAppContext) {
+        let (_, cx, _dir) = studio(true, cx);
+        let reading = "reading whether Person p9 exists";
+        let begin = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let now = cx.background_executor().now();
+                Activity::global(cx).update(cx, |activity, cx| {
+                    activity.begin("claude".into(), "studio_graph::ShowNodeOnCanvas", now, cx)
+                })
+            })
+        };
+        let outcome = |id: u64, cx: &mut VisualTestContext| {
+            records(cx)
+                .into_iter()
+                .find(|record| record.id == id)
+                .and_then(|record| record.outcome)
+        };
+        let record =
+            |id: u64, answer: Answer, held: registry::HeldWork, cx: &mut VisualTestContext| {
+                cx.update(|_, cx| {
+                    cx.spawn(async move |cx| record_outcome(id, &answer, held, cx))
+                        .detach()
+                });
+                cx.run_until_parked();
+            };
+
+        // Held work, still out when the call was answered.
+        let held_read = begin(cx);
+        let (hold, held) = cx.update(|_, cx| {
+            registry::listen(cx);
+            let hold = registry::hold(reading, cx);
+            let held = registry::held_work(cx);
+            registry::declined(cx);
+            (hold, held)
+        });
+        record(held_read, Ok(json!({"pending": [reading]})), held, cx);
+        assert_eq!(outcome(held_read, cx), Some(activity::Outcome::Pending));
+        drop(hold);
+        cx.executor().advance_clock(HOLD_POLL * 2);
+        cx.run_until_parked();
+        assert_eq!(
+            outcome(held_read, cx),
+            Some(activity::Outcome::Done),
+            "it landed"
+        );
+
+        // A question to the person is pending, and is not work the action holds.
+        let asked = begin(cx);
+        record(
+            asked,
+            Ok(json!({"pending": ["Studio asks the person first"]})),
+            registry::HeldWork::default(),
+            cx,
+        );
+        cx.executor().advance_clock(LAND_AT_MOST * 2);
+        cx.run_until_parked();
+        assert_eq!(outcome(asked, cx), Some(activity::Outcome::Pending));
+    }
+
+    /// No row value and no query text a call carries reaches what the status bar and its list
+    /// show: the record holds the caller's label, the action's registry name, the window and the
+    /// outcome, and a refusal before the action ran is said in fixed words.
+    #[gpui::test]
+    fn no_row_or_query_text_reaches_the_activity(cx: &mut TestAppContext) {
+        let (_, cx, _dir) = studio(true, cx);
+        let secrets = ["Acme Holdings", "secret_rows", "Ada Lovelace"];
+        for params in [
+            json!({"name": "studio_graph::NewQueryWithText",
+                   "args": {"text": "query secret_rows() { match { $p: Person } return { $p } }"}}),
+            json!({"name": "studio_graph::CreateView", "args": {
+                "graph": "server:http://127.0.0.1:8787/dev",
+                "view": {"name": "Ada Lovelace", "type": "Person",
+                         "filters": [{"property": "owner", "op": "eq", "value": "Acme Holdings"}]}}}),
+            json!({"name": "studio_graph::OpenType",
+                   "args": {"type_name": "Person", "filter_id": 7, "via": "Acme Holdings"}}),
+        ] {
+            call("do", params, cx).unwrap_err();
+        }
+        let now = cx.update(|_, cx| cx.background_executor().now());
+        let records = records(cx);
+        assert_eq!(records.len(), 3, "each call is recorded");
+        let mut said = format!("{records:?}");
+        let glance = activity::glance(records.iter(), now);
+        said.push_str(&format!("{:?}", activity::words(&glance)));
+        for record in &records {
+            said.push_str(&format!("{:?}", activity::row(record, now, "window:1")));
+        }
+        for secret in secrets {
+            assert!(
+                !said.contains(secret),
+                "{secret} reached the activity: {said}"
+            );
+        }
     }
 
     /// `events` answers with the revision now, and the control socket's watch follows every rise.

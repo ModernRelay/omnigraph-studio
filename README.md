@@ -49,9 +49,11 @@ with the actions you run yourself, through Studio's control socket: a local sock
 user account can open. It reads what the windows show with `omnigraph-studio view` and runs an
 action with `omnigraph-studio do`: it opens a type's nodes as a table or as cards, a node, a
 query or a branch's review, saves a view, or proposes text that you save. It cannot write a
-graph or change a setting. This is on as Studio comes, and the status bar says "Other programs
-can control Studio" while it is. Turn off Settings › Control › Allow other programs, such as
-agents, to control Studio, and a program can only ask what Studio offers.
+graph or change a setting. This is on as Studio comes, and the status bar says "Control on"
+while it is. While a program runs an action, the same place says which program and which action,
+then whether it was done or declined and why; a click lists the recent ones. Turn off
+Settings › Control › Allow other programs, such as agents, to control Studio, and a program can
+only ask what Studio offers.
 `omnigraph-studio skill show` prints the guide to give an agent, and `omnigraph-studio actions`
 lists what it may run.
 
