@@ -148,6 +148,14 @@ impl TipContent {
         self
     }
 
+    /// [`Self::clear_of`] `region`, unless it was given one already.
+    pub(crate) fn or_clear_of(self, region: &Anchor) -> Self {
+        match self.clear {
+            Some(_) => self,
+            None => self.clear_of(region),
+        }
+    }
+
     /// How many lines it takes: the title, the line under it, and the detail row.
     fn lines(&self) -> usize {
         1 + usize::from(self.meta.is_some()) + 2 * usize::from(self.detail.is_some())
@@ -244,10 +252,13 @@ impl Render for Tip {
                                         .min_w_0()
                                         .gap(px(space::SM))
                                         .child(
-                                            div().min_w_0().child(
-                                                ds::text::plain(self.content.title.clone())
-                                                    .when(card, |l| l.single_line().truncate()),
-                                            ),
+                                            div()
+                                                .debug_selector(|| "tooltip-title".into())
+                                                .min_w_0()
+                                                .child(
+                                                    ds::text::plain(self.content.title.clone())
+                                                        .when(card, |l| l.single_line().truncate()),
+                                                ),
                                         )
                                         .when_some(self.content.aside.clone(), |row, aside| {
                                             row.child(

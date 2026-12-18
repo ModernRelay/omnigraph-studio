@@ -23,6 +23,7 @@ mod button;
 pub(crate) mod cell_text;
 pub mod menu;
 mod modal;
+mod request_card;
 /// A timeline of work: tiles, and the rail their steps hang from.
 pub mod timeline;
 mod tooltip;
@@ -32,6 +33,7 @@ pub use menu::{MenuRow, menu_header, menu_separator, menu_surface};
 pub use modal::{
     ModalHeader, action_button, cancel_button, modal, modal_body, modal_footer, write_target,
 };
+pub use request_card::{RequestCard, TITLE_LINES, request_card};
 pub use tooltip::{
     Anchor, TipContent, Tipped, tooltip, tooltip_following, tooltip_for_action,
     tooltip_for_action_in, tooltip_for_action_in_view, tooltip_for_action_view, tooltip_view,
@@ -2011,24 +2013,6 @@ pub fn bottom_fade(cx: &App) -> Div {
             gpui::linear_color_stop(page.opacity(0.), 0.),
             gpui::linear_color_stop(page, 1.),
         ))
-}
-
-/// A request that waits on the person, inline beside what it concerns (an agent asking to run
-/// a command, or asking a question): a [`card`] led by a header of an icon in its tone, the
-/// request, and its answers on the right. Add the request's detail as children.
-pub fn request_card(
-    icon: IconName,
-    tone: Color,
-    title: impl Into<SharedString>,
-    actions: Option<AnyElement>,
-    cx: &App,
-) -> Div {
-    card(cx).child(
-        card_header(cx)
-            .child(icon::lead(icon).color(tone))
-            .child(div().flex_1().min_w_0().child(text::body(title)))
-            .children(actions),
-    )
 }
 
 /// [`button`] inside a [`float_bar`]: the same size, with the scale's corner (spec 002, "Round

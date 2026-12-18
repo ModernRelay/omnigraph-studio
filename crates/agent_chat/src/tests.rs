@@ -2372,9 +2372,15 @@ fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext
 
     asks_long(&live, 60, cx);
     settle(cx);
+    assert!(
+        cx.debug_bounds("request-card-details").is_none(),
+        "the details are closed until opened"
+    );
+    cx.dispatch_action(studio_actions::agent_chat::ToggleApprovalDetails);
+    settle(cx);
     let allow = cx.debug_bounds("agent-allow").expect("Allow is drawn");
     let body = cx
-        .debug_bounds("agent-approval-body")
+        .debug_bounds("request-card-details")
         .expect("the details are drawn");
     assert!(
         view.contains(&allow.origin) && view.contains(&allow.bottom_right()),
@@ -2413,6 +2419,62 @@ fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext
     assert!(
         view.contains(&skip.origin) && view.contains(&skip.bottom_right()),
         "Skip is in the panel: {skip:?} in {view:?}"
+    );
+}
+
+/// An approval's card says what will happen in its title and keeps the rest behind one
+/// Details disclosure (spec 056, text pass of 2026-12-18): closed when the card arrives, opened
+/// by its button or its key, and then holding where the command runs and every line of it.
+#[gpui::test]
+fn an_approvals_details_are_closed_until_opened_and_hold_its_command(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    asks_long(&live, 3, cx);
+    settle(cx);
+    assert!(
+        cx.debug_bounds("agent-allow").is_some(),
+        "the card is drawn"
+    );
+    assert!(
+        cx.debug_bounds("request-card-details").is_none()
+            && cx.debug_bounds("agent-approval-lines").is_none(),
+        "its details are closed when it arrives"
+    );
+
+    let toggle = cx
+        .debug_bounds("request-card-details-toggle")
+        .expect("the card has its Details");
+    cx.simulate_click(toggle.center(), gpui::Modifiers::none());
+    settle(cx);
+    let lines = cx
+        .debug_bounds("agent-approval-lines")
+        .expect("opened, the details hold the command");
+    let details = cx
+        .debug_bounds("request-card-details")
+        .expect("the details");
+    assert!(details.contains(&lines.origin), "{lines:?} in {details:?}");
+
+    // The card grew upward from the composer: its Details moved with it.
+    let toggle = cx
+        .debug_bounds("request-card-details-toggle")
+        .expect("the card has its Details");
+    cx.simulate_click(toggle.center(), gpui::Modifiers::none());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("agent-approval-lines").is_none(),
+        "pressed again, they close"
     );
 }
 
