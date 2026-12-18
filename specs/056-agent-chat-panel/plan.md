@@ -781,7 +781,8 @@ tested and failed at their edges. Each change below closes the class it names:
   Code (Acceptance matrix).
 - **The empty state says exactly what the agent can reach**, built from the provider's policy row:
   its own sign-in, the session's working folder, that it starts when a message is sent, what it
-  does with and without asking, and that Studio gives it nothing of its own.
+  does with and without asking, and that Studio gives it nothing of its own. Since the text pass
+  of 2026-12-18 the row's summary leads and the rest is behind the empty state's Details.
 - **Recording is refused on Windows** rather than written with unchecked access rights. The
   history's files there are private from their creation (an owner-only access list); recordings could
   use the same writer, but are still refused until a native run checks them.
@@ -903,6 +904,91 @@ tested and failed at their edges. Each change below closes the class it names:
   child's pipe ends are inheritable can inherit them too, as with std's own spawn. Tests that run
   only on Windows CI: the program is in its job as it is created (`IsProcessInJob`), and an
   inheritable file of the test's is written by a child std starts and not by one Studio starts.
+
+### Text and layout pass, live agents (2026-12-18)
+
+The owner's "in many places too much text" held for the live panel too: the access pill's
+tooltip was one paragraph of some ninety words ("Running as told at its start: Claude Code asks
+you before it changes a file, runs a command that is not on its own list of read-only ones, …")
+that lay over the approval card, and a command's card was titled with the agent's own sentence
+and stacked "Starts in", "Note", the command and its URL. #235's rules apply unchanged; this
+part fits the live surfaces to them.
+
+- **Each access is a summary and its details, as data.** `Policy::says` is now
+  `Policy::summary`, one sentence of at most `SUMMARY_WORDS` (12) words, and `Policy::details`,
+  the rest: every exception to the summary (what runs without asking) and where the agent can
+  act. The summary is what the access pill's tooltip and the access menu's rows say (a row's
+  summary is its aside, as a model's description is); the details are behind the empty
+  conversation's Details, the one place that introduces the agent, with when it starts and what
+  Studio gives it. "Running as told at its start" and "From your next message" are gone: the
+  pill shows the running program's access or the next one's, and either way the summary is
+  the same words. Never more reassuring than the details (second review of PR #232): "most
+  commands" says there are exceptions, and the details list them.
+
+  | Provider | Access | Summary | Details |
+  |---|---|---|---|
+  | Claude Code | Ask first | Asks before changing files, running most commands or using the web. | Without asking, it reads files and runs read-only commands (ls, cat, grep, git status and the like) in the working folder, writes its own plan and memory files, and fetches a few documentation sites. Your Claude Code settings files are not loaded, so their rules let nothing else past you. |
+  | Claude Code | Full access | Runs commands, changes files and uses the web without asking. | It can act anywhere your user account can. |
+  | Codex | Ask first | Asks before changing files or running commands not known to be safe. | Its commands run in a read-only sandbox. It reads files without asking. |
+  | Codex | Full access | Runs commands and changes files without asking. | There is no sandbox: it can act anywhere your user account can. |
+
+- **An approval's title is a few words, from the operation.** Claude Code's command is "Run a
+  command"; the description the agent wrote ("Filter projects by status with the Omnigraph
+  CLI") is the card's first detail (`reason`, with Claude Code's own decision reason after it).
+  An edit is "Edit cards.rs" (a MultiEdit too), a fetch "Fetch docs.omnigraph.dev" (else "Fetch
+  a page"), a search "Search the web". Codex's are "Run a command", "Reach <host>", "Edit
+  cards.rs", "Create new.rs", "Delete old.rs" or "Change N files" (`codex::title`). A plan's
+  card is the exception to closed details: the plan is what it approves, so its inspection
+  arrives open (`Inspection::arrives_open`).
+- **The empty conversation leads with a sentence or two** ("Runs on this computer in the folder
+  below." and the access's summary) and keeps the rest behind Details (`ds::details_toggle`,
+  the request card's disclosure made one component, so Studio draws one Details).
+- **The folder chip's tooltip names its action, with the folder on the line under it**
+  (`~` for the home folder), and a demo session's chip is "Demo" with the play icon, not a
+  folder's.
+
+| Surface | Before | After |
+|---|---|---|
+| Access pill's tooltip | "Running as told at its start: " or "From your next message: " and the whole policy (to ~90 words) | The policy's summary (one sentence), clear of the card and the composer |
+| Access menu | "Ask first", "Full access" | The same, each with its summary under the pointer |
+| Empty conversation | "{Agent} runs on this computer with its own sign-in, in this session's working folder, shown under the composer. It starts when you send a message. {policy} Studio gives it nothing of its own: …" | "Runs on this computer in the folder below. {summary}", then Details: "{details} It starts when you send a message, with its own sign-in. Studio gives it nothing of its own: …" |
+| Empty conversation, none found | "Studio looked for Claude Code and Codex on this computer and found none it can start. Install one, then look again, or play the demo: it needs nothing installed." | "Install Claude Code or Codex, then look again. The demo needs neither." |
+| Demo's empty conversation | "The demo plays a scripted conversation. Nothing runs and nothing is sent." | "A recording: nothing runs or is sent." (#235's) |
+| Play button | "Play the demo conversation" (none found) | "Play the demo" |
+| Model pill's tooltip | "Choose the agent and its model"; "Stop the agent, or let it finish, to change its model" | "Agent and model"; "Stop the agent, or let it finish, to change this" |
+| Effort pill's tooltip | "Choose how much the model reasons before it answers"; "… to change its effort" | "How much the model reasons"; "… to change this" |
+| Agent menu: looking | "Looking for it on this computer" | "Looking for it" |
+| Agent menu: too old | "Version 2.0.1 is too old: Studio needs 2.1.328" | "Too old (2.0.1): update to 2.1.328" |
+| Agent menu: no answer | "Did not answer: look again" | "No answer: look again" |
+| Agent menu: models | "Asking {agent} which models it has"; "Studio's list: {agent} did not say which models it has" | "Asking {agent} for its models"; "Studio's list: {agent} gave none" |
+| Folder chip's tooltip | "Studio makes /…/Omnigraph Studio when the agent first starts, and the agent works there. Click to pick another folder." (and like sentences) | "Pick the working folder" and its key, over "~/Documents/Omnigraph Studio, made when the agent first starts" (or the folder, or what is wrong with it) |
+| Folder chip, demo | "Demo" with a folder icon; "The demo runs nothing." | "Demo" with the play icon; "A recording: nothing runs or is sent." |
+| Folder chip, agents off | "Local agents are off. Turn on Run local agents in Settings, under Agents, to start …, or play the demo." | "Turn on Run local agents in Settings." |
+| Recording chip | "This session is recorded in full to {file}"; "This session's recording is being set up; every line will be kept" | "Every line goes to {file}"; "Starting the recording of every line" |
+| Launch: agents off | as the chip's | "Local agents are off. Turn on Run local agents in Settings, or play the demo." |
+| Launch: checking | "Studio is still checking the working folder. Send again in a moment." | "Still checking the working folder. Send again in a moment." |
+| Launch: home, root | "No agent works in your home folder as a whole: it holds everything of yours. Pick a folder inside it under the composer." | "An agent cannot work in your whole home folder. Pick a folder inside it." (the root alike) |
+| Launch: path not text | "Studio can work only in a folder whose path is text (UTF-8), which this one's is not. …" | "This folder's path is not text (UTF-8), which Studio needs. Pick another, or rename it." |
+| Launch: missing folder | "{path} is not a folder Studio can find. Pick another under the composer." | "Studio cannot find {path}. Pick another folder under the composer." |
+| Agent not usable | "… is older than {min}, the oldest release Studio works with …"; "… did not answer Studio's checks within N seconds, so Studio cannot tell whether it works …"; "Studio did not find {agent} on this computer …" | "… is too old: Studio needs {min} or later …"; "… did not answer within N seconds. Run `…` in a terminal to see why …"; "Studio did not find {agent}. …" |
+| Not resumed | "The agent could not continue the earlier conversation, so your message was not sent. Send it again to start a fresh context." | "The agent could not resume this conversation, so your message was not sent. Send it again to start fresh." |
+| Settings changed mid-session | "What the agent runs with changed: it stops, and your next message starts it again as it is set now." | "Settings changed: the agent restarts with your next message." |
+| Folder moved under it | "… now leads to {path}, not to the folder Studio checked, so Studio started nothing. …" | "… now leads to {path}, so Studio started nothing. …" |
+| Codex revised a patch | "Codex changed what it proposes while you were asked; Studio asks again about the changes as they are now." | "Codex changed its proposed changes, so Studio asks again." |
+| Approval titles | The agent's description, "Run this command?", "MultiEdit cards.rs", "WebFetch", "Reach the network?", "Apply these changes?" | "Run a command", "Edit cards.rs", "Fetch docs.omnigraph.dev", "Search the web", "Reach <host>", "Edit/Create/Delete <file>", "Change N files" |
+| Approval row "Note" | "Its shell keeps its folder between commands, so it may run where an earlier command moved." | "An earlier command may have moved its shell elsewhere." |
+| Deleting a session | (#235's) and "The agent's own files, and anything it changed, are not touched." | "Its conversation and unsent text are deleted; the agent's own files and its changes are not. This cannot be undone." |
+| Settings: Run local agents | "Lets the agent panel start Claude Code or Codex … They read files and, when you allow it, run commands and change files in the session's working folder. Off, …" | "Start Claude Code or Codex on this computer when you send a message. Off, the agent panel only plays its demo." |
+| Settings: Working folder | "The folder a new session's agent works in, until you pick another for the session under its composer. Unset, Studio's own folder: …, made when an agent first starts there." | "Where a new session's agent works. Unset: Omnigraph Studio in your Documents." |
+
+Facts no longer said in the panel, kept here: the access pill shows what the running program was
+told at its start, or, with none running, what the next message starts it with (changing access
+ends the running program, `CHANGED`); a picked folder applies from the agent's next start; Studio's
+own folder is made only when an agent first starts there; the settings' working folder is
+overridden per session from the chip.
+
+Left: an access row's summary in the open menu is the row's tooltip, which hangs where a menu's
+row tooltips hang, over the composer the open menu already covers.
 
 ## Deferred
 
@@ -1320,3 +1406,17 @@ blocking that is now shipped as a known gap, each still open:
   opens the details with `ToggleApprovalDetails` before measuring them. Offscreen before and
   after, on the Project table with the demo running, at the default width and with the dock
   narrowed to 240 px, and the design gallery's narrow card with a long title (in the PR).
+- 2026-12-18: the text and layout pass for live agents (above), on #238 rebased onto #235's
+  pass at `76a57d2c`. New tests, each run against the code without its change and failing there:
+  `every_policy_has_a_short_summary_and_its_details` (`agent_provider`: a summary of 15 words
+  fails), `the_access_tooltip_says_only_its_summary` (`agent_chat`: the old "Running as told at
+  its start" paragraph is many lines), `the_empty_conversation_keeps_the_agents_reach_behind_details`
+  (`agent_chat`), `an_approvals_title_is_a_few_words_and_the_agents_description_a_detail`
+  (`agent_provider`, Claude Code) and `an_approvals_title_is_a_few_words` (`agent_provider`,
+  Codex). `the_panels_tooltips_cover_neither_the_card_nor_the_composer` now hovers the model and
+  access pills too, and fails with their `clear_of` taken out.
+  `a_plan_is_approved_or_kept_planning_from_its_card` and
+  `a_plan_and_a_question_of_several_options_keep_their_controls_in_a_short_dock` hold the plan's
+  card arriving open. Offscreen before (`703da445`) and after, with a stand-in `claude` speaking
+  its stream-json dialect, a stand-in login shell and the box's own Codex (signed out), on the
+  dev server's Project table.
