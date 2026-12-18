@@ -19,15 +19,18 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # How the scripts run the CLI: their wrappers, the binary by name, or a variable that holds it
 # (`$CLI`, `"${CLI}"`, `"${OMNIGRAPH_BIN:-omnigraph}"`), quoted or not.
 CALLERS = r'(?:\bquietly|\bog|\bomnigraph|"?\$\{?(?:CLI|OMNIGRAPH_BIN)\b\S*)'
-# The direct commands a cluster graph's policy judges, as Omnigraph v0.17.1 does: the writes,
-# which are `change` and the branch and commit actions, and the maintenance, which is `maintain`
-# and `reclaim` (Omnigraph's docs/user/operations/policy.md, "Actor identity"). A policy denies
-# each of them when it names no actor.
+# The direct commands a cluster graph's policy judges, as Omnigraph v0.18.1 does: the writes,
+# which are `change`, `schema_apply` (a schema apply, the system-column upgrade and a storage
+# upgrade) and the branch and commit actions, and the maintenance, which is `maintain` and
+# `reclaim` (Omnigraph's docs/user/operations/policy.md, "Actions" and "Actor identity"). A
+# policy denies each of them when it names no actor. A verb is whole: `upgrade` does not match
+# `cluster upgrade-ledger`, nor `load` `loader`.
 WRITES = (
     r"(?:cluster\s+apply|load|mutate|branch\s+(?:create|delete|merge)|commit\s+(?:publish|drop)"
-    r"|blob\s+(?:put|clear)|optimize|index\s+(?:build|rebuild)|cleanup)"
+    r"|blob\s+(?:put|clear)|schema\s+(?:apply|upgrade-system-columns)|upgrade|optimize"
+    r"|index\s+(?:build|rebuild)|cleanup)"
 )
-WRITE = re.compile(rf"{CALLERS}\s+{WRITES}\b")
+WRITE = re.compile(rf"{CALLERS}\s+{WRITES}(?![\w-])")
 ACTOR = re.compile(r"(?:^|\s)--as(?:\s|=)")
 
 
