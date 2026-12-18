@@ -2478,6 +2478,52 @@ fn an_approvals_details_are_closed_until_opened_and_hold_its_command(cx: &mut Te
     );
 }
 
+/// No tooltip of the panel covers the card it belongs to or the composer (spec 056, text pass
+/// of 2026-12-18): GPUI hangs Studio's tooltips under their control, which put Allow's over the
+/// approval's details and the footer's over the composer. Each hangs clear of the part under
+/// the transcript instead.
+#[gpui::test]
+fn the_panels_tooltips_cover_neither_the_card_nor_the_composer(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    asks_long(&live, 3, cx);
+    settle(cx);
+    let card = cx.debug_bounds("request-card").expect("the approval");
+    let composer = cx.debug_bounds("agent-composer").expect("the composer");
+    for control in ["agent-allow", "request-card-details-toggle", "agent-demo"] {
+        let at = cx.debug_bounds(control).expect(control).center();
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let tip = cx
+            .debug_bounds("tooltip")
+            .unwrap_or_else(|| panic!("{control} shows its tooltip"));
+        assert!(
+            !tip.intersects(&card) && !tip.intersects(&composer),
+            "{control}'s tooltip {tip:?} covers the card {card:?} or the composer {composer:?}"
+        );
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(1.), gpui::px(1.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+    }
+}
+
 /// Fourth review of #235, finding 4: only a session's saved copy was bounded; an open session
 /// kept every message, reply, trace, item place and markdown entity for as long as it was
 /// open. Past `live_session_bytes` its earliest entries go, whole, with what was made from

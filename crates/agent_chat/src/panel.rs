@@ -196,6 +196,9 @@ pub struct AgentChatPanel {
     pub(crate) inspection: Option<(InteractionId, Rc<crate::inspect::Inspection>)>,
     pub(crate) list_width: Rc<Cell<Option<Pixels>>>,
     pub(crate) composer_width: Rc<Cell<Option<Pixels>>>,
+    /// Where the part under the transcript (the approval, the composer or the question, the
+    /// footer) was laid out: every tooltip of the panel hangs clear of it.
+    pub(crate) foot: studio_ui::ds::Anchor,
     /// The transcript, a cached view of its own.
     pub(crate) transcript: Entity<Part>,
     /// What is under the transcript (the approval, the composer, the question, the footer), a
@@ -364,6 +367,7 @@ impl AgentChatPanel {
             inspection: None,
             list_width: Rc::new(Cell::new(None)),
             composer_width: Rc::new(Cell::new(None)),
+            foot: studio_ui::ds::Anchor::new(),
             transcript,
             under,
             under_height: Rc::new(Cell::new(None)),

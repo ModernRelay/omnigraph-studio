@@ -48,6 +48,7 @@ pub struct RequestCard {
     on_details_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>>,
     actions: Option<AnyElement>,
     details_tip: Option<TipContent>,
+    clear: Option<Anchor>,
 }
 
 /// A request card named `id` (every control in it is named under it), led by `icon` in
@@ -70,6 +71,7 @@ pub fn request_card(
         on_details_bounds: None,
         actions: None,
         details_tip: None,
+        clear: None,
     }
 }
 
@@ -115,6 +117,14 @@ impl RequestCard {
         self
     }
 
+    /// Hangs the card's own tooltips (its title's, its Details') clear of `region`, the
+    /// surface the card is part of (a panel's foot, with the composer under the card), rather
+    /// than of the card alone.
+    pub fn tips_clear_of(mut self, region: &Anchor) -> Self {
+        self.clear = Some(region.clone());
+        self
+    }
+
     /// The tallest the open details grow before they scroll.
     pub fn details_max_h(mut self, height: Pixels) -> Self {
         self.details_max_h = Some(height);
@@ -136,7 +146,9 @@ impl RequestCard {
 
 impl RenderOnce for RequestCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let region = Anchor::new();
+        let card_region = Anchor::new();
+        // What its tooltips keep clear of: the card, or what it is part of.
+        let region = self.clear.clone().unwrap_or_else(|| card_region.clone());
         let code = studio_theme::agent::code_font(cx);
 
         // The title: two lines, then an ellipsis; the whole of it on hover once it is cut.
@@ -260,7 +272,7 @@ impl RenderOnce for RequestCard {
             .id(self.id)
             .debug_selector(|| "request-card".into())
             .relative()
-            .child(region.element())
+            .child(card_region.element())
             .child(header)
             .when_some(disclosure, |card, disclosure| {
                 card.child(div().pt(px(space::XS)).child(disclosure))
