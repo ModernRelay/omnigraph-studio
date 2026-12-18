@@ -1084,6 +1084,69 @@ mod tests {
         );
     }
 
+    /// A call answered `pending` leaves its record open: it closes as done when the work the
+    /// action held lands, and stays pending when what is pending is not held work (the person is
+    /// asked first). `record_outcome` is the one place an answer becomes an outcome.
+    #[gpui::test]
+    fn a_pending_call_closes_when_its_held_work_lands(cx: &mut TestAppContext) {
+        let (_, cx, _dir) = studio(true, cx);
+        let reading = "reading whether Person p9 exists";
+        let begin = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let now = cx.background_executor().now();
+                Activity::global(cx).update(cx, |activity, cx| {
+                    activity.begin("claude".into(), "studio_graph::ShowNodeOnCanvas", now, cx)
+                })
+            })
+        };
+        let outcome = |id: u64, cx: &mut VisualTestContext| {
+            records(cx)
+                .into_iter()
+                .find(|record| record.id == id)
+                .and_then(|record| record.outcome)
+        };
+        let record =
+            |id: u64, answer: Answer, held: registry::HeldWork, cx: &mut VisualTestContext| {
+                cx.update(|_, cx| {
+                    cx.spawn(async move |cx| record_outcome(id, &answer, held, cx))
+                        .detach()
+                });
+                cx.run_until_parked();
+            };
+
+        // Held work, still out when the call was answered.
+        let held_read = begin(cx);
+        let (hold, held) = cx.update(|_, cx| {
+            registry::listen(cx);
+            let hold = registry::hold(reading, cx);
+            let held = registry::held_work(cx);
+            registry::declined(cx);
+            (hold, held)
+        });
+        record(held_read, Ok(json!({"pending": [reading]})), held, cx);
+        assert_eq!(outcome(held_read, cx), Some(activity::Outcome::Pending));
+        drop(hold);
+        cx.executor().advance_clock(HOLD_POLL * 2);
+        cx.run_until_parked();
+        assert_eq!(
+            outcome(held_read, cx),
+            Some(activity::Outcome::Done),
+            "it landed"
+        );
+
+        // A question to the person is pending, and is not work the action holds.
+        let asked = begin(cx);
+        record(
+            asked,
+            Ok(json!({"pending": ["Studio asks the person first"]})),
+            registry::HeldWork::default(),
+            cx,
+        );
+        cx.executor().advance_clock(LAND_AT_MOST * 2);
+        cx.run_until_parked();
+        assert_eq!(outcome(asked, cx), Some(activity::Outcome::Pending));
+    }
+
     /// No row value and no query text a call carries reaches what the status bar and its list
     /// show: the record holds the caller's label, the action's registry name, the window and the
     /// outcome, and a refusal before the action ran is said in fixed words.

@@ -1267,6 +1267,15 @@ mod tests {
             None,
             "an older Studio is sent none"
         );
+        // A parameter that changes what runs is never left out: the call is refused instead.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let named = ["do", "studio::CloseTab", "tab=tab:3", "--tab", "tab:3"];
+        assert_eq!(
+            command(&line(&named), &place, &mut out, &mut err),
+            Code::BadRequest.exit_code()
+        );
+        let said = String::from_utf8(err).unwrap();
+        assert!(said.contains("takes no `tab`"), "{said}");
     }
 
     /// `key=value` reads each value by its argument's type, over `--args`.
