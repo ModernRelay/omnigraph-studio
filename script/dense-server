@@ -20,6 +20,9 @@ BIND=${DENSE_BIND:-127.0.0.1:8788}
 CLI=${OMNIGRAPH_BIN:-omnigraph}
 SERVER=${OMNIGRAPH_SERVER_BIN:-omnigraph-server}
 TOKEN=dev-token
+# The actor dev/cluster's policies allow everything, which every direct write here acts as
+# (`--as`): Omnigraph 0.16 and later deny a direct write to a cluster graph that names none.
+ACTOR=act-dev
 
 if [[ "${1:-}" == "--reset" ]]; then
   rm -rf "$DATA"
@@ -81,19 +84,19 @@ policies:
     file: server.policy.yaml
     applies_to: [cluster]
 EOF
-  quietly cluster apply --config "$DATA" --target dense
+  quietly cluster apply --config "$DATA" --target dense --as "$ACTOR"
 fi
 release_exited_lock
 
 if [[ -f "$pending" ]]; then
   python3 "$ROOT/script/dense-graph.py" > "$DATA/dense.jsonl"
-  quietly load --target dense --graph dense --data "$DATA/dense.jsonl" --mode overwrite
+  quietly load --target dense --graph dense --data "$DATA/dense.jsonl" --mode overwrite --as "$ACTOR"
   release_exited_lock
   rm -f "$pending"
   echo "Loaded $(wc -l < "$DATA/dense.jsonl") rows into dense."
 fi
 
-OMNIGRAPH_SERVER_BEARER_TOKENS_JSON="{\"act-dev\":\"$TOKEN\"}" \
+OMNIGRAPH_SERVER_BEARER_TOKENS_JSON="{\"$ACTOR\":\"$TOKEN\"}" \
   "$SERVER" --cluster "$DATA" --bind "$BIND" &
 server=$!
 trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; rm -rf "$home"' EXIT

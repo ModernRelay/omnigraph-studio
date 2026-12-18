@@ -79,10 +79,34 @@ fn show_link_here(workspace: Entity<Workspace>, here: AnyWindowHandle, url: &str
     show_here(workspace, here, connection, shown, cx);
 }
 
-/// `ShowListedGraph`: the list's graph, in `workspace`'s window, `here`, alone ([`show_here`]).
+/// `ShowListedGraph`: the graph whose key is `key`, in `workspace`'s window, `here`, alone. A
+/// graph open in this window behind the one it shows is brought to the front, the environment's
+/// server's included, which is in no list: what the workspace snapshot lists `behind` a window
+/// can be shown there. Else the list's graph, as [`show_here`] shows one.
 fn show_listed_here(workspace: Entity<Workspace>, here: AnyWindowHandle, key: &str, cx: &mut App) {
-    let Some(address) = listed(key, cx) else {
-        let message = format!("No graph in your list has the key {key}.");
+    let open_here = workspace
+        .read(cx)
+        .open_graphs()
+        .into_iter()
+        .find(|(session, _)| session.read(cx).overrides_key() == key);
+    if let Some((session, shown)) = open_here {
+        if !shown {
+            let id = session.entity_id();
+            here.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.show_graph(id, window, cx))
+            })
+            .ok();
+        }
+        return;
+    }
+    let Some(address) = listed(key, cx).or_else(|| served(key, cx)) else {
+        let message = match open_in_another_window(key, here, cx) {
+            Some(elsewhere) => format!("{key} is open in {elsewhere}. Act in that window."),
+            None => format!(
+                "No graph in your list, open in this window or served by Studio's environment \
+                 server has the key {key}."
+            ),
+        };
         return refuse(&workspace, message, cx);
     };
     let registry = ConnectionRegistry::global(cx);
@@ -157,6 +181,22 @@ fn show_here(
     );
 }
 
+/// The window, as the snapshot names it, other than `here` that has the graph whose key is `key`
+/// open, shown or behind: one the list does not have, such as the environment's server's.
+fn open_in_another_window(key: &str, here: AnyWindowHandle, cx: &App) -> Option<String> {
+    studio_workspace::workspaces(cx)
+        .into_iter()
+        .filter(|(_, handle)| *handle != here)
+        .find(|(workspace, _)| {
+            workspace
+                .read(cx)
+                .open_graphs()
+                .iter()
+                .any(|(session, _)| session.read(cx).overrides_key() == key)
+        })
+        .map(|(_, handle)| studio_workspace::workspace_snapshot::window_id(handle))
+}
+
 /// The address of the list's graph whose key is `key`.
 fn listed(key: &str, cx: &App) -> Option<Address> {
     ConnectionRegistry::global(cx)
@@ -167,16 +207,27 @@ fn listed(key: &str, cx: &App) -> Option<Address> {
         .map(|entry| entry.address.clone())
 }
 
-/// Opens the list's graph `action` names: shown where a window has it open or is opening with
-/// it, else opened in `workspace`'s window, `here`, or with `new_window` in a window of its own
-/// ([`crate::graph_windows::with_graph_window`]).
+/// The address of the graph whose key is `key` that the environment's server serves, which is
+/// in no list (spec 053, rule 6): opened by its key as the list's graphs are, and never added.
+fn served(key: &str, cx: &App) -> Option<Address> {
+    ConnectionRegistry::global(cx)
+        .read(cx)
+        .environment_graphs(cx)
+        .into_iter()
+        .map(|(address, _)| address)
+        .find(|address| address.key() == key)
+}
+
+/// Opens the list's graph `action` names, or one the environment's server serves: shown where a
+/// window has it open or is opening with it, else opened in `workspace`'s window, `here`, or with
+/// `new_window` in a window of its own ([`crate::graph_windows::with_graph_window`]).
 fn open_listed(
     workspace: Entity<Workspace>,
     here: AnyWindowHandle,
     action: &OpenListedGraph,
     cx: &mut App,
 ) {
-    let Some(address) = listed(&action.key, cx) else {
+    let Some(address) = listed(&action.key, cx).or_else(|| served(&action.key, cx)) else {
         return;
     };
     let registry = ConnectionRegistry::global(cx);

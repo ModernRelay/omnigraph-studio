@@ -86,11 +86,13 @@ if [[ ! -d "$DATA/__cluster" ]]; then
     "$DATA"/server.policy.yaml "$DATA"/graph.policy.yaml
   rm -f "$DATA"/*.orig
   [[ -f "$ROOT/dev/seed.jsonl" ]] || python3 "$ROOT/script/dev-seed.py" > "$ROOT/dev/seed.jsonl"
-  quietly cluster apply --config "$DATA" --target dev
+  # Each direct write acts as act-dev, whom the dev policy allows everything: Omnigraph 0.16
+  # and later deny a direct write to a cluster graph that names no actor.
+  quietly cluster apply --config "$DATA" --target dev --as act-dev
   unlock
-  quietly load --target dev --graph knowledge --data "$ROOT/dev/seed.jsonl" --mode overwrite
+  quietly load --target dev --graph knowledge --data "$ROOT/dev/seed.jsonl" --mode overwrite --as act-dev
   unlock
-  quietly load --target dev --graph notes --data "$ROOT/dev/notes-seed.jsonl" --mode overwrite
+  quietly load --target dev --graph notes --data "$ROOT/dev/notes-seed.jsonl" --mode overwrite --as act-dev
 fi
 unlock
 

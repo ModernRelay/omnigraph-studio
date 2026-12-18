@@ -32,11 +32,32 @@ pub const MAX_WINDOWS: usize = 64;
 /// from the end, and `truncated` says so.
 pub const MAX_BYTES: usize = 256 * 1024;
 
+/// This Studio process, as an agent tells one Studio from the next: made once, the first time
+/// it is asked for, from when that was and the process's id. The revision, window ids and tab ids
+/// start again in a Studio that restarted, so they compare only under the same epoch.
+pub fn epoch() -> &'static str {
+    static EPOCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(|| {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        epoch_of(since.as_millis(), std::process::id())
+    })
+}
+
+/// The epoch of a process started at `millis` (since 1970) with the id `pid`.
+fn epoch_of(millis: u128, pid: u32) -> String {
+    format!("{millis:x}-{pid:x}")
+}
+
 /// What Studio's windows show, by identifiers only.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct WorkspaceSnapshot {
     /// Rises by one on every change to what the rest describes.
     pub revision: u64,
+    /// This Studio process ([`epoch`]): another epoch is another Studio, whose revisions and ids
+    /// start again.
+    pub epoch: String,
     /// Every window with a workspace, in the order they were opened.
     pub windows: Vec<WindowSnapshot>,
     /// Each graph's saved views, by the graph's key, in the order they were made.
@@ -56,6 +77,9 @@ pub struct WindowSnapshot {
     /// branch; none in a window that shows no graph.
     pub graph: Option<String>,
     pub branch: Option<String>,
+    /// Whether Studio reaches the server of the graph the window shows; none in a window that
+    /// shows no graph.
+    pub server: Option<ServerSnapshot>,
     /// The other graphs open in the window, in the switcher's order.
     pub behind: Vec<GraphSnapshot>,
     /// The pane with the keyboard, by its place in `panes`.
@@ -64,10 +88,51 @@ pub struct WindowSnapshot {
     pub panes: Vec<PaneSnapshot>,
 }
 
+/// A graph open in a window behind the one it shows: its key and branch, and its panes and
+/// tabs as the shown graph's are described, so its tabs can be named (`studio::CloseTab`) and the
+/// graph shown again (`studio::ShowListedGraph` with its key). A graph reopened behind at a start
+/// has no tabs until it is first shown, as its tabs are opened then.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GraphSnapshot {
     pub graph: String,
     pub branch: String,
+    pub server: ServerSnapshot,
+    /// The pane that had the keyboard when the graph was last shown, by its place in `panes`.
+    pub active_pane: usize,
+    pub panes: Vec<PaneSnapshot>,
+}
+
+/// Whether Studio reaches a graph's server, as the window's header dot says it: `ready`,
+/// `connecting`, `unreachable` (with `why`, in Studio's words, never a request's address),
+/// `unauthorized` (its credential refused or missing), `incompatible` or `contract_mismatch`
+/// (this Studio and the server disagree), or `not_connected`. A graph whose server is not
+/// `ready` cannot be read: what a call opens there says it could not read.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ServerSnapshot {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl ServerSnapshot {
+    pub fn of(state: &graph_store::ConnectionState) -> Self {
+        use graph_store::ConnectionState as S;
+        let (state, why) = match state {
+            S::Ready => ("ready", None),
+            S::Idle => ("not_connected", None),
+            S::Connecting => ("connecting", None),
+            S::Unreachable(why) => ("unreachable", Some(why.clone())),
+            S::Unauthorized => ("unauthorized", None),
+            S::Incompatible { .. } => ("incompatible", Some(state.label())),
+            S::ContractMismatch { .. } => ("contract_mismatch", Some(state.label())),
+        };
+        Self { state, why }
+    }
+
+    /// Studio can read the graph's server.
+    pub fn ready(&self) -> bool {
+        self.state == "ready"
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -411,13 +476,20 @@ impl SnapshotRevision {
                 self.watched
                     .entry(session.entity_id())
                     .or_insert_with(|| cx.observe(&session, |this, _, cx| this.owe(cx)));
+                // Its server: what the snapshot says of reaching it.
+                let connection = session.read(cx).connection.clone();
+                seen.insert(connection.entity_id());
+                self.watched
+                    .entry(connection.entity_id())
+                    .or_insert_with(|| cx.observe(&connection, |this, _, cx| this.owe(cx)));
             }
         }
         self.watched.retain(|id, _| seen.contains(id));
     }
 }
 
-/// Studio's windows and saved views as they are now, within the caps, with revision 0.
+/// Studio's windows and saved views as they are now, within the caps, with revision 0 and this
+/// process's [`epoch`].
 pub fn describe(cx: &App) -> WorkspaceSnapshot {
     let open = cx.windows();
     let front = cx.active_window();
@@ -452,6 +524,7 @@ pub fn describe(cx: &App) -> WorkspaceSnapshot {
     }
     let mut snapshot = WorkspaceSnapshot {
         revision: 0,
+        epoch: epoch().to_owned(),
         windows,
         views,
         truncated: false,
@@ -493,8 +566,10 @@ fn within_bytes(snapshot: &mut WorkspaceSnapshot) {
         let Some(bytes) = left_out else { break };
         snapshot.truncated = true;
         over = over.saturating_sub(bytes);
-        // What one element takes is its JSON and a comma; an exact count settles the rest.
-        if over == 0 {
+        // What one element takes is its JSON and a comma, an estimate: a graph's last view takes
+        // its key with it, and an emptied pane's `active` grows. Within one element of the cap
+        // an exact count settles the rest, so no more is left out than needed.
+        if over <= bytes {
             over = size(snapshot).saturating_sub(MAX_BYTES);
         }
     }
@@ -511,8 +586,14 @@ fn left_out_last(snapshot: &mut WorkspaceSnapshot) -> Option<usize> {
         }
         return Some(json_bytes(&view));
     }
+    // A window's graphs behind go before the graph it shows.
     for window in snapshot.windows.iter_mut().rev() {
-        for pane in window.panes.iter_mut().rev() {
+        let behind = window
+            .behind
+            .iter_mut()
+            .rev()
+            .flat_map(|graph| graph.panes.iter_mut().rev());
+        for pane in behind.chain(window.panes.iter_mut().rev()) {
             if let Some(tab) = pane.tabs.pop() {
                 if pane.active.is_some_and(|active| active >= pane.tabs.len()) {
                     pane.active = pane.tabs.len().checked_sub(1);
@@ -541,29 +622,42 @@ impl Workspace {
         let panes = order
             .iter()
             .filter_map(|id| self.pane(*id))
-            .map(|pane| PaneSnapshot {
-                active: (!pane.items.is_empty()).then_some(pane.active),
-                tabs: pane
-                    .items
-                    .iter()
-                    .map(|item| describe_tab(item.as_ref(), target.as_ref(), cx))
-                    .collect(),
-            })
+            .map(|pane| describe_pane(pane, target.as_ref(), cx))
             .collect();
         WindowSnapshot {
             id: window_id(handle),
             focused,
             graph: shown.map(|session| session.overrides_key()),
             branch: shown.map(|session| session.branch.clone()),
+            server: shown.map(|session| ServerSnapshot::of(&session.connection.read(cx).state)),
             behind: self
-                .open_graphs()
-                .into_iter()
-                .filter(|(_, shown)| !shown)
-                .map(|(session, _)| {
-                    let session = session.read(cx);
+                .graph_order
+                .iter()
+                .filter_map(|id| {
+                    self.parked
+                        .iter()
+                        .find(|parked| parked.session.entity_id() == *id)
+                })
+                .map(|parked| {
+                    let session = parked.session.read(cx);
+                    let target = Target {
+                        address: session.address.clone(),
+                        branch: Some(session.branch.clone()),
+                    };
+                    let order = parked.center.panes();
                     GraphSnapshot {
                         graph: session.overrides_key(),
                         branch: session.branch.clone(),
+                        server: ServerSnapshot::of(&session.connection.read(cx).state),
+                        active_pane: order
+                            .iter()
+                            .position(|id| *id == parked.active_pane)
+                            .unwrap_or_default(),
+                        panes: order
+                            .iter()
+                            .filter_map(|id| parked.panes.iter().find(|pane| pane.id == *id))
+                            .map(|pane| describe_pane(pane, Some(&target), cx))
+                            .collect(),
                     }
                 })
                 .collect(),
@@ -584,6 +678,22 @@ pub fn window_id(window: AnyWindowHandle) -> String {
 /// A tab's id in the snapshot, `tab:<n>`, for as long as Studio runs.
 pub fn tab_id(item: EntityId) -> String {
     format!("tab:{}", item.as_u64())
+}
+
+/// A pane as the snapshot describes it: its tabs, and the one in front.
+fn describe_pane(
+    pane: &crate::pane::Pane<Box<dyn ItemHandle>>,
+    target: Option<&Target>,
+    cx: &App,
+) -> PaneSnapshot {
+    PaneSnapshot {
+        active: (!pane.items.is_empty()).then_some(pane.active),
+        tabs: pane
+            .items
+            .iter()
+            .map(|item| describe_tab(item.as_ref(), target, cx))
+            .collect(),
+    }
 }
 
 /// A tab as the snapshot describes it: what it shows and how, never what it reads.
@@ -746,6 +856,30 @@ mod tests {
     fn save_view(graph: &str, view: SavedView, cx: &mut VisualTestContext) {
         let graph = graph.to_owned();
         cx.update(|_, cx| studio_settings::update(cx, |settings| settings.save_view(&graph, view)));
+    }
+
+    /// The snapshot names the Studio it describes by an epoch: the same for every snapshot of
+    /// this process, and another for a process started at another time or with another id, under
+    /// which the revision and the ids start again.
+    #[gpui::test]
+    fn the_snapshot_names_its_studio_by_an_epoch(cx: &mut TestAppContext) {
+        let (workspace, _session, cx) = window_with_graph(cx);
+        let first = snapshot(cx);
+        assert_eq!(first.epoch, epoch());
+        open(
+            &workspace,
+            "table",
+            Thing::Type("Person".into()),
+            ViewKind::Table,
+            cx,
+        );
+        let second = snapshot(cx);
+        assert!(second.revision > first.revision);
+        assert_eq!(second.epoch, first.epoch, "one epoch for the process");
+        let json = serde_json::to_value(&second).unwrap();
+        assert_eq!(json["epoch"], epoch());
+        assert_ne!(epoch_of(1_000, 7), epoch_of(1_001, 7), "a later start");
+        assert_ne!(epoch_of(1_000, 7), epoch_of(1_000, 8), "another process");
     }
 
     /// The snapshot names the window's graph and branch, its panes and tabs by what they show
@@ -989,6 +1123,7 @@ mod tests {
             focused,
             graph: Some("server:http://127.0.0.1:8787/dev".into()),
             branch: Some("main".into()),
+            server: None,
             behind: Vec::new(),
             active_pane: 0,
             panes: vec![PaneSnapshot {
@@ -1018,6 +1153,7 @@ mod tests {
             .collect();
         let mut snapshot = WorkspaceSnapshot {
             revision: 7,
+            epoch: epoch().to_owned(),
             windows,
             views,
             truncated: false,

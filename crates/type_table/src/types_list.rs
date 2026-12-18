@@ -54,6 +54,8 @@ enum Row {
         name: String,
         is_edge: bool,
     },
+    /// A schema with no types: said so, where its types would be.
+    NoTypes,
 }
 
 pub struct TypesList {
@@ -287,6 +289,12 @@ fn rows_of(schema: &SchemaModel, views: &[ViewEntry]) -> Vec<Row> {
         rows.push(Row::ViewsSection);
         rows.extend(views.iter().cloned().map(Row::View));
     }
+    // A graph whose schema has no types yet says so, rather than a heading with nothing under
+    // it (agent stress test, 2026-12-17).
+    if schema.nodes.is_empty() && schema.edges.is_empty() {
+        rows.push(Row::NoTypes);
+        return rows;
+    }
     rows.push(Row::Section("Node types"));
     rows.extend(schema.nodes.iter().map(|node| Row::Type {
         name: node.name.clone(),
@@ -405,6 +413,20 @@ impl TypesList {
                 .into_any_element(),
             Row::Section(title) => studio_ui::ds::section_label(*title)
                 .pt(px(studio_ui::ds::space::LG))
+                .into_any_element(),
+            Row::NoTypes => v_flex()
+                .pt(px(studio_ui::ds::space::LG))
+                .child(studio_ui::ds::section_label("Types"))
+                .child(
+                    studio_ui::ds::sidebar_placeholder(
+                        "no-types",
+                        IconName::Table,
+                        "No types yet",
+                        "This graph's schema has no types. Open the schema to write some; \
+                         its rows can be loaded once they exist.",
+                    )
+                    .debug_selector(|| "no-types".into()),
+                )
                 .into_any_element(),
             Row::ViewsSection => {
                 let table = self.active_table(cx);
@@ -631,6 +653,15 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A graph whose schema has no types says so where they would be, under one heading,
+    /// rather than a "Node types" heading with nothing under it (agent stress test,
+    /// 2026-12-17).
+    #[test]
+    fn a_schema_with_no_types_says_so() {
+        let schema = SchemaModel::parse("").expect("an empty schema parses");
+        assert_eq!(rows_of(&schema, &[]), vec![Row::Schema, Row::NoTypes]);
     }
 
     /// Every row names a thing: the schema, or a type. Table, Tree and Canvas

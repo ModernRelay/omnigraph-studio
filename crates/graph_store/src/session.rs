@@ -1478,6 +1478,9 @@ impl GraphSession {
                 if self.unavailable.is_some() && self._recheck.is_none() {
                     self.recheck_later(cx);
                 }
+                // The server may be gone: its connection checks now, not at its next interval.
+                self.connection
+                    .update(cx, |connection, cx| connection.read_failed(cx));
             }
             Err(ReadError::Refused(error)) if error.status == 401 => {
                 self.read_refused = true;
@@ -1941,6 +1944,39 @@ impl GraphSession {
         // The next list's heads are read together again.
         self.details_answered = false;
         self.read_branches(None, cx);
+    }
+
+    /// Whether the graph has `branch` now, asked of the server rather than of the list held, which
+    /// a branch made a moment ago elsewhere (by the CLI, an agent) is not in until its next read;
+    /// with the branches it has, in the list's order, for a reason that names them. A branch the
+    /// list held lacks has the list read again.
+    pub fn read_branch(
+        &mut self,
+        branch: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(bool, Vec<String>), ReadError>> {
+        let client = self.client(cx);
+        let graph = self.graph_id.clone();
+        let read = cx.background_spawn(async move { client.branches(&graph).await });
+        let read = self.ledgered("branches", Target::Route, read, cx);
+        let branch = branch.to_owned();
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            this.update(cx, |this, cx| this.note_read(&read, cx)).ok();
+            let branches = branch_order(read?.branches);
+            let has = branches.contains(&branch);
+            this.update(cx, |this, cx| {
+                let held = this
+                    .branches
+                    .loaded()
+                    .is_some_and(|held| held.contains(&branch));
+                if has && !held {
+                    this.read_branches(None, cx);
+                }
+            })
+            .ok();
+            Ok((has, branches))
+        })
     }
 
     /// Reads the branch list. `changed` is a branch Studio just made or deleted: its head commit
@@ -5837,6 +5873,65 @@ mod tests {
         cx.run_until_parked();
         connection.read_with(cx, |connection, _| {
             assert_eq!(connection.state, ConnectionState::Ready)
+        });
+    }
+
+    /// A read of a ready server that fails for its transport (the server stopped) has the
+    /// connection check the server at once, which shows it unreachable with no time passing,
+    /// rather than at the next check's interval (agent stress test, 2026-12-17).
+    #[gpui::test]
+    async fn a_read_the_server_does_not_answer_shows_it_unreachable_at_once(
+        cx: &mut TestAppContext,
+    ) {
+        let up = Arc::new(AtomicBool::new(true));
+        let answering = up.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let up = answering.load(Ordering::SeqCst);
+            let health = request.uri().path().ends_with("/healthz");
+            async move {
+                if !up {
+                    anyhow::bail!("connection refused");
+                }
+                let body = if health {
+                    r#"{"status":"ok","version":"0.14.0","internal_schema_version":16}"#
+                } else {
+                    r#"{"branches":["main"]}"#
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        let server = ServerEntry {
+            name: "dev".into(),
+            url: "http://127.0.0.1:8787".into(),
+            source: ServerSource::Environment,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
+        let _watch = connection.update(cx, |connection, cx| {
+            connection.connect(cx);
+            connection.watch(cx)
+        });
+        let session = cx
+            .new(|cx| GraphSession::new(connection.clone(), "knowledge".into(), "main".into(), cx));
+        cx.run_until_parked();
+        connection.read_with(cx, |connection, _| {
+            assert_eq!(connection.state, ConnectionState::Ready)
+        });
+
+        up.store(false, Ordering::SeqCst);
+        session.update(cx, |session, cx| session.check_heads(cx));
+        cx.run_until_parked();
+        connection.read_with(cx, |connection, _| {
+            assert!(
+                matches!(connection.state, ConnectionState::Unreachable(_)),
+                "{:?}",
+                connection.state
+            )
         });
     }
 

@@ -33,6 +33,9 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_WINDOW: i32 = 3;
 /// Studio is not running, or its control socket cannot be reached.
 pub const EXIT_UNREACHABLE: i32 = 4;
+/// Studio is running and answered, but holds as many connections from other programs as it
+/// takes ([`crate::protocol::MAX_CONNECTIONS`]): nothing was done; try again when one closes.
+pub const EXIT_BUSY: i32 = 5;
 
 const SUBCOMMANDS: [&str; 8] = [
     "actions", "describe", "view", "do", "events", "skill", "help", "--help",
@@ -62,7 +65,8 @@ Studio's palette command \"Studio: install command\" puts omnigraph-studio on PA
 
 Exit codes: 0 done, 1 refused or failed, 2 bad command line or arguments,
 3 window not found or ambiguous (nothing done), 4 Studio not running or its
-control socket unreachable.
+control socket unreachable, 5 Studio busy: it holds as many connections from
+other programs as it takes (nothing done; try again when one closes).
 ";
 
 /// Whether `first`, the first argument after the program, is one of the client's subcommands.
@@ -138,7 +142,7 @@ pub fn command_within(
         Err(message) => return usage(err, &message),
     };
     let result = match parsed.command.as_str() {
-        "help" | "--help" => write!(out, "{USAGE}").map(|()| EXIT_DONE),
+        "help" | "--help" => write!(out, "{}", help()).map(|()| EXIT_DONE),
         "actions" => actions(&parsed, out, err),
         "describe" => describe(&parsed, out, err),
         "skill" => match parsed.positional.first().map(String::as_str) {
@@ -153,6 +157,25 @@ pub fn command_within(
         _ => return usage(err, "Unknown command."),
     };
     result.unwrap_or(EXIT_FAILED)
+}
+
+/// `--help`: the commands, then the actions an agent needs most, each with an example, from the
+/// registry's common entries ([`registry::Entry::common`]), so the first screen is enough to
+/// act (agent stress test, 2026-12-17: an agent that read the first 40 lines of `actions` never
+/// met `studio_graph::OpenType`, and built a link by hand).
+pub fn help() -> String {
+    let mut text = format!(
+        "{USAGE}\nThe actions agents need most (`actions` lists every one, by what it is for):\n"
+    );
+    for description in registry::offered().iter().filter(|d| d.common.is_some()) {
+        text.push_str(&format!(
+            "  {}  {}\n      {}\n",
+            description.name,
+            first_sentence(description.description),
+            example_line(description)
+        ));
+    }
+    text
 }
 
 fn usage(err: &mut dyn Write, message: &str) -> i32 {
@@ -281,7 +304,23 @@ fn actions(parsed: &Parsed, out: &mut dyn Write, _: &mut dyn Write) -> std::io::
         )?;
         return Ok(EXIT_DONE);
     }
+    // The common ones first, then the rest under what they are for, in the registry's order.
+    let mut heading = None;
     for description in &offered {
+        let group = if description.common.is_some() {
+            "Needed most"
+        } else {
+            description
+                .purpose
+                .map_or("Other", |purpose| purpose.heading())
+        };
+        if heading != Some(group) {
+            if heading.is_some() {
+                writeln!(out)?;
+            }
+            writeln!(out, "{group}:")?;
+            heading = Some(group);
+        }
         writeln!(
             out,
             "{}  ({})  {}",
@@ -354,7 +393,14 @@ fn available_label(description: &Description) -> String {
 }
 
 pub(crate) fn first_sentence(text: &str) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A spec's number is Studio's own reference, nothing an agent acts on.
+    while let Some(start) = text.find(" (spec ") {
+        let Some(len) = text[start..].find(')') else {
+            break;
+        };
+        text.replace_range(start..=start + len, "");
+    }
     match text.find(". ") {
         Some(end) => text[..=end].to_owned(),
         None => text,
@@ -877,7 +923,7 @@ fn summary(name: &str, result: &Value) -> String {
     if let Some(tab) = changed["focus"]["tab"].as_str() {
         said.push(format!("{tab} in front"));
     }
-    if said.is_empty() {
+    let ran = if said.is_empty() {
         format!(
             "Ran {name} in {window}; nothing `view` describes changed (revision {revision}). If Studio refused it, it says why in that window."
         )
@@ -886,6 +932,20 @@ fn summary(name: &str, result: &Value) -> String {
             "Ran {name} in {window}, now at revision {revision}: {}.",
             said.join("; ")
         )
+    };
+    // A window whose graph's server Studio cannot reach: what the call showed cannot read.
+    match result["server"]["state"].as_str() {
+        Some(state) => {
+            let why = result["server"]["why"]
+                .as_str()
+                .map(|why| format!(": {why}"))
+                .unwrap_or_default();
+            format!(
+                "{ran}\nStudio cannot read this window's graph now (its server is {state}{why}): \
+                 what the call showed reads once the server answers."
+            )
+        }
+        None => ran,
     }
 }
 
@@ -1204,6 +1264,20 @@ mod tests {
         assert_eq!(code, EXIT_FAILED);
         assert!(err.contains("answered call 99"), "{err}");
 
+        // A Studio that holds all its connections answers `busy`, under no id, and closes: it is
+        // running, so the caller is told so by an exit code of its own, never "not running" (4).
+        let (_dir, place, _) = scripted(|_| {
+            json!({"id": null, "error": {"code": "busy", "message": "Studio holds 8 connections from other programs already; try again when one closes."}}).to_string()
+        });
+        let (code, err) = run(&place, &view);
+        assert_eq!(code, EXIT_BUSY);
+        assert_ne!(EXIT_BUSY, EXIT_UNREACHABLE);
+        assert!(err.contains("try again when one closes. (busy)"), "{err}");
+        assert!(
+            USAGE.contains("5 Studio busy"),
+            "--help names the busy exit code"
+        );
+
         let (_dir, place, _) = scripted(|call| json!({"id": call["id"]}).to_string());
         let (code, err) = run(&place, &view);
         assert_eq!(code, EXIT_FAILED);
@@ -1288,6 +1362,41 @@ mod tests {
         assert!(said.contains("takes no `tab`"), "{said}");
     }
 
+    /// The actions an agent needs most come first, where an agent that reads one screen meets
+    /// them: at the head of `actions`, in `--help` with an example, and on the skill's first
+    /// screen (agent stress test, 2026-12-17: in name order `actions | head -40` stopped before
+    /// `studio_graph::OpenType`, and the agent built a link by hand instead).
+    #[test]
+    fn the_actions_needed_most_come_first() {
+        let (code, out, _) = alone(&["actions"]);
+        assert_eq!(code, EXIT_DONE);
+        let first: Vec<&str> = out.lines().take(8).collect();
+        assert!(
+            first
+                .iter()
+                .any(|line| line.starts_with("studio_graph::OpenType ")),
+            "the head of `actions`: {first:#?}"
+        );
+        let (code, help, _) = alone(&["--help"]);
+        assert_eq!(code, EXIT_DONE);
+        assert!(
+            help.contains("omnigraph-studio do studio_graph::OpenType type_name='<type_name>'"),
+            "{help}"
+        );
+        let skill = crate::skill::skill();
+        let screen: String = skill.lines().take(50).collect::<Vec<_>>().join("\n");
+        for example in [
+            "omnigraph-studio do studio_graph::OpenType",
+            "omnigraph-studio do studio_graph::ShowNodeOnCanvas",
+            "omnigraph-studio view",
+        ] {
+            assert!(
+                screen.contains(example),
+                "{example} on the skill's first screen"
+            );
+        }
+    }
+
     /// `key=value` reads each value by its argument's type, over `--args`.
     #[test]
     fn arguments_are_read_by_their_schema() {
@@ -1340,5 +1449,15 @@ mod tests {
         );
         let nothing = json!({"window": "window:3", "revision": 42, "changed": {}});
         assert!(summary("studio::GoBack", &nothing).contains("nothing `view` describes changed"));
+        // On a server Studio cannot reach, the call says it could not read.
+        let unread = json!({"window": "window:3", "revision": 43,
+            "changed": {"tabs_opened": ["tab:16"]},
+            "server": {"state": "unreachable", "why": "the connection was refused"}});
+        assert!(
+            summary("studio_graph::OpenType", &unread)
+                .ends_with("its server is unreachable: the connection was refused): what the call showed reads once the server answers."),
+            "{}",
+            summary("studio_graph::OpenType", &unread)
+        );
     }
 }

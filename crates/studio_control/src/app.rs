@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use studio_actions::registry::{self, Reach};
 use studio_settings::StudioSettings;
 use studio_workspace::workspace_snapshot::{
-    RevisionChanged, SnapshotRevision, WorkspaceSnapshot, tab_id, window_id,
+    self, RevisionChanged, SnapshotRevision, WorkspaceSnapshot, tab_id, window_id,
 };
 
 use crate::activity::{self, Activity, Outcome};
@@ -193,7 +193,7 @@ fn events(cx: &mut App) -> Answer {
             cx.global_mut::<ControlSocket>().feeding = Some(subscription);
         }
     }
-    Ok(json!({"revision": revision}))
+    Ok(json!({"revision": revision, "epoch": workspace_snapshot::epoch()}))
 }
 
 #[derive(Deserialize)]
@@ -389,8 +389,20 @@ fn answer_of(ran: &Ran, cx: &mut App) -> Answer {
     changed.left_out = left_out;
     mark_opened_by_program(&changed.tabs_opened, cx);
     pending.extend(changes::pending(&after.0, &changed));
-    let mut answer =
-        json!({"window": ran.window, "revision": after.0.revision, "changed": changed});
+    let mut answer = json!({"window": ran.window, "revision": after.0.revision,
+                            "epoch": after.0.epoch, "changed": changed});
+    // A window whose graph's server Studio cannot reach now: what the call opened or changed
+    // there cannot read, which the answer says rather than leave it to look done.
+    let server = after
+        .0
+        .windows
+        .iter()
+        .find(|window| window.id == ran.window)
+        .and_then(|window| window.server.clone())
+        .filter(|server| !server.ready());
+    if let Some(server) = server {
+        answer["server"] = serde_json::to_value(server).unwrap_or_default();
+    }
     if !pending.is_empty() {
         answer["pending"] = json!(pending);
     }
@@ -598,7 +610,7 @@ mod tests {
     use graph_store::GraphSession;
     use studio_actions::workspace::ShowLink;
     use studio_actions::{Thing, ViewKind};
-    use studio_workspace::{Item, ItemEvent, Workspace};
+    use studio_workspace::{Item, ItemEvent, ToastKind, Workspace};
 
     use super::*;
     use crate::protocol::GATE_CLOSED;
@@ -721,6 +733,22 @@ mod tests {
         });
         cx.run_until_parked();
         tab_id(tab.entity_id())
+    }
+
+    /// Puts the window's server in `state`, as the window's connection says it.
+    fn set_server(
+        workspace: &Entity<Workspace>,
+        state: graph_store::ConnectionState,
+        cx: &mut VisualTestContext,
+    ) {
+        let connection = workspace.read_with(cx, |workspace, cx| {
+            workspace.session().unwrap().read(cx).connection.clone()
+        });
+        connection.update(cx, |connection, cx| {
+            connection.state = state;
+            cx.notify();
+        });
+        cx.run_until_parked();
     }
 
     fn call(method: &str, params: Value, cx: &mut VisualTestContext) -> Answer {
@@ -1025,6 +1053,8 @@ mod tests {
     #[gpui::test]
     fn each_call_is_a_record_of_who_did_what_and_how_it_ended(cx: &mut TestAppContext) {
         let (workspace, cx, _dir) = studio(true, cx);
+        // A call in a window that reads its server is done; one that cannot read is pending.
+        set_server(&workspace, graph_store::ConnectionState::Ready, cx);
         let tab = open_tab(&workspace, "Person", cx);
         let run = |params: Value, cx: &mut VisualTestContext| call("do", params, cx);
         run(
@@ -1181,6 +1211,149 @@ mod tests {
                 "{secret} reached the activity: {said}"
             );
         }
+    }
+
+    /// A window whose graph's server Studio cannot reach says so in `view`, why included, and a
+    /// call there says the window cannot read; `events` hears the server go (agent stress test,
+    /// 2026-12-17: with the server stopped, calls answered as done and `view` said nothing).
+    #[gpui::test]
+    fn a_server_studio_cannot_reach_is_said_in_view_and_answers(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        let tab = open_tab(&workspace, "Person", cx);
+        set_server(&workspace, graph_store::ConnectionState::Ready, cx);
+        let view = call("view", json!({}), cx).unwrap();
+        assert_eq!(view["windows"][0]["server"]["state"], "ready");
+        let before = view["revision"].as_u64().unwrap();
+        set_server(
+            &workspace,
+            graph_store::ConnectionState::Unreachable("the connection was refused".into()),
+            cx,
+        );
+        let view = call("view", json!({}), cx).unwrap();
+        assert!(
+            view["revision"].as_u64().unwrap() > before,
+            "the revision rises"
+        );
+        assert_eq!(
+            view["windows"][0]["server"],
+            json!({"state": "unreachable", "why": "the connection was refused"})
+        );
+        let done = call(
+            "do",
+            json!({"name": "studio::CloseTab", "args": {"tab": tab}}),
+            cx,
+        )
+        .unwrap();
+        assert_eq!(done["server"]["state"], "unreachable", "{done}");
+        // Nor does the status bar's record say it is done: it waits on the server, as a call
+        // whose work is still out does (#239's outcome).
+        let last = records(cx).last().cloned().expect("a record");
+        assert_eq!(last.outcome, Some(activity::Outcome::Pending));
+    }
+
+    /// An action that can decide only after a read (whether the branch it names exists) holds the
+    /// call ([`registry::hold`]) and declines with an error toast once the read lands: the call is
+    /// answered with that decline, or with what the action then opened (agent stress test,
+    /// 2026-12-17: `OpenBranch` to a missing branch answered as done and opened a tab to say 404).
+    #[gpui::test]
+    fn a_call_is_answered_once_its_actions_late_decision_lands(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        // A stand-in for the branch actions' handler (`Workspace::open_with_branch`), to test the
+        // control socket alone; theirs is `review`'s `a_branch_the_graph_does_not_have_declines`.
+        workspace.update(cx, |workspace, cx| {
+            // Drawn again, so its root carries the handler.
+            cx.notify();
+            workspace.register_action(
+                |_, action: &studio_actions::graph::OpenBranch, window, cx| {
+                    let branch = action.branch.clone();
+                    let hold = registry::hold(format!("reading whether dev has {branch}"), cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        this.update_in(cx, |workspace, window, cx| {
+                            if branch == "nope" {
+                                workspace.show_toast(
+                                    ToastKind::Error,
+                                    "dev has no branch nope.",
+                                    cx,
+                                );
+                            } else {
+                                workspace.open_item_with(
+                                    branch.clone(),
+                                    false,
+                                    window,
+                                    cx,
+                                    |_, cx| Shown {
+                                        thing: Thing::Branch(branch),
+                                        cards: false,
+                                        focus_handle: cx.focus_handle(),
+                                    },
+                                );
+                            }
+                        })
+                        .ok();
+                        drop(hold);
+                    })
+                    .detach();
+                },
+            );
+        });
+        cx.run_until_parked();
+        let declined = call(
+            "do",
+            json!({"name": "studio_graph::OpenBranch", "args": {"branch": "nope"}}),
+            cx,
+        )
+        .expect_err("declined");
+        assert_eq!(declined.code, Code::Declined);
+        assert_eq!(declined.message, "dev has no branch nope.");
+        // The activity record (#239) ends with the late decision, as the status bar says it.
+        let last = records(cx).last().cloned().expect("a record");
+        assert_eq!(
+            last.outcome,
+            Some(activity::Outcome::Declined(
+                "dev has no branch nope.".into()
+            ))
+        );
+        let went = call(
+            "do",
+            json!({"name": "studio_graph::OpenBranch", "args": {"branch": "feature"}}),
+            cx,
+        )
+        .expect("went ahead");
+        assert_eq!(
+            went["changed"]["tabs_opened"].as_array().map(Vec::len),
+            Some(1),
+            "{went}"
+        );
+        assert!(went.get("pending").is_none(), "{went}");
+    }
+
+    /// `view`, every `do` answer and `events` name this Studio by its epoch, one for the process:
+    /// the revision and the window and tab ids start again in a Studio that restarted, so an agent
+    /// compares a revision only under the epoch it read it with (agent stress test, 2026-12-17).
+    #[gpui::test]
+    fn every_answer_names_its_studio_by_an_epoch(cx: &mut TestAppContext) {
+        let (workspace, cx, _dir) = studio(true, cx);
+        let epoch = workspace_snapshot::epoch();
+        assert!(!epoch.is_empty());
+        let view = call("view", json!({}), cx).unwrap();
+        assert_eq!(view["epoch"], epoch);
+        let tab = open_tab(&workspace, "Person", cx);
+        let done = call(
+            "do",
+            json!({"name": "studio::CloseTab", "args": {"tab": tab}}),
+            cx,
+        )
+        .unwrap();
+        assert_eq!(done["epoch"], epoch);
+        assert_eq!(call("events", json!(null), cx).unwrap()["epoch"], epoch);
+        assert_eq!(
+            call("view", json!({}), cx).unwrap()["epoch"],
+            epoch,
+            "the same while the process runs"
+        );
     }
 
     /// `events` answers with the revision now, and the control socket's watch follows every rise.

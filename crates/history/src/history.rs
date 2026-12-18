@@ -90,17 +90,21 @@ pub fn init(cx: &mut App) {
             });
         });
         workspace.register_action(|workspace, action: &OpenBranchHistory, window, cx| {
-            let Some(session) = workspace.session().cloned() else {
-                return;
-            };
-            let branch = action.branch.clone();
-            workspace.open_item_with::<HistoryView>(
-                history_key(&branch),
-                action.preview,
-                window,
-                cx,
-                |window, cx| HistoryView::new(session, branch, window, cx),
-            );
+            // A branch the graph does not have declines, rather than opening a history that
+            // cannot be read (agent stress test, 2026-12-17).
+            let (branch, preview) = (action.branch.clone(), action.preview);
+            workspace.open_with_branch(branch.clone(), window, cx, move |workspace, window, cx| {
+                let Some(session) = workspace.session().cloned() else {
+                    return;
+                };
+                workspace.open_item_with::<HistoryView>(
+                    history_key(&branch),
+                    preview,
+                    window,
+                    cx,
+                    |window, cx| HistoryView::new(session, branch, window, cx),
+                );
+            });
         });
         // A node's history (spec 046), its fourth view beside its page, tree and canvas.
         workspace.register_action(|workspace, action: &ShowNodeHistory, window, cx| {

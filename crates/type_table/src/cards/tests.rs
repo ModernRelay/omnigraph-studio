@@ -5466,6 +5466,44 @@ async fn a_relationship_fields_tags_are_drawn(cx: &mut TestAppContext) {
     }
 }
 
+/// In a tab too narrow for the toolbar's words, the type's name gives way first, cut with an
+/// ellipsis, and the count after it stays whole and inside the toolbar: the name is never cut
+/// off behind what follows it (agent stress test, 2026-12-17: "Projec" behind the sentence
+/// field, and no count).
+#[gpui::test]
+async fn a_narrow_toolbar_shortens_the_type_name_and_keeps_the_count(cx: &mut TestAppContext) {
+    init(cx);
+    let (session, _writer, _) = session_served(NOTES, notes_under(12), cx);
+    let (_cards, cx) = open_fixed(session.clone(), opening("Note"), cx);
+    let bounds = |name: &'static str, cx: &mut VisualTestContext| {
+        cx.debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is drawn"))
+    };
+    // The name lies between the swatch and the count.
+    let name = |cx: &mut VisualTestContext| {
+        bounds("cards-count", cx).left() - bounds("cards-swatch", cx).right()
+    };
+    // Wide enough for every word: the name whole.
+    cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+    settle(cx);
+    let whole = name(cx);
+    // The sentence field at its least, and the toolbar's words still a little too wide.
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    settle(cx);
+    let what = bounds("cards-what", cx);
+    let last = bounds("cards-without-file", cx);
+    let cut = name(cx);
+    let gaps = px(2. * studio_ui::ds::space::CONTROLS);
+    assert!(
+        cut > gaps && cut < whole,
+        "the name gives way, cut, not gone: {cut:?} of {whole:?}"
+    );
+    assert!(
+        last.right() <= what.right(),
+        "what follows the name stays whole: {last:?} in {what:?}"
+    );
+}
+
 /// Codex review of #175: in a tab as narrow as one beside the inspector in a window of the
 /// default size, with "Newer data · Refresh" and a sort's label showing, the toolbar's last
 /// control is drawn inside the tab, not cut off.

@@ -318,6 +318,11 @@ fn converse(connection: Connection, shared: &Shared) {
                     .as_ref()
                     .ok()
                     .and_then(|result| result.get("revision")?.as_u64());
+                // The Studio the stream follows, which each of its lines names as the first did.
+                let epoch = answer
+                    .as_ref()
+                    .ok()
+                    .and_then(|result| result.get("epoch").cloned());
                 if write_line(&mut writer, &id, &answer).is_err() {
                     return;
                 }
@@ -329,6 +334,7 @@ fn converse(connection: Connection, shared: &Shared) {
                     let stream = Stream {
                         id: &id,
                         first,
+                        epoch,
                         closed,
                         alive: &*alive,
                     };
@@ -466,6 +472,8 @@ fn ask(call: Call, shared: &Shared) -> Answer {
 struct Stream<'a> {
     id: &'a Value,
     first: u64,
+    /// The epoch of the Studio that answered the call, given with each revision.
+    epoch: Option<Value>,
     closed: u64,
     alive: &'a (dyn Fn() -> bool + Send),
 }
@@ -482,6 +490,7 @@ fn stream_events(
     let Stream {
         id,
         first,
+        epoch,
         closed,
         alive,
     } = stream;
@@ -514,7 +523,11 @@ fn stream_events(
             continue;
         }
         last = state.revision;
-        if write_line(&mut writer, id, &Ok(json!({"revision": last}))).is_err() {
+        let mut line = json!({"revision": last});
+        if let Some(epoch) = &epoch {
+            line["epoch"] = epoch.clone();
+        }
+        if write_line(&mut writer, id, &Ok(line)).is_err() {
             return;
         }
     }
