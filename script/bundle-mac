@@ -40,6 +40,10 @@ if [[ -n "${STUDIO_NOTARY_PROFILE:-}" && -z "${STUDIO_SIGN_IDENTITY:-}" ]]; then
 fi
 
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+# The build within the version: the time of the commit it is made from, which Studio's build.rs
+# compiles in and the update manifest names, so the updater can check that a download is the
+# build its manifest says (spec 057). The version again where the source is not a checkout.
+build=$(git log -1 --format=%ct 2>/dev/null || echo "$version")
 bundle_id=${STUDIO_BUNDLE_ID:-com.modernrelay.omnigraph-studio}
 name="Omnigraph Studio"
 arch=$(uname -m)
@@ -92,7 +96,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleShortVersionString</key>
 	<string>$version</string>
 	<key>CFBundleVersion</key>
-	<string>$version</string>
+	<string>$build</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

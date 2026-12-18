@@ -21,6 +21,9 @@
     "show_performance": true,
     "auto_update": true
   },
+  "update": {
+    "channel": "stable"
+  },
   "default_control_plane": "https://platform.omnigraph.dev",
   "models": {
     "fast": "anthropic/claude-haiku-5.5",

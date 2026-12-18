@@ -2,10 +2,10 @@
 //! absent while there is nothing to say.
 
 use gpui::{Action, Context, Entity, Render, Subscription, Window};
-use semver::Version;
 use studio_actions::update::{DownloadUpdate, RestartToUpdate, ViewReleaseNotes};
+use studio_settings::UpdateChannel;
 use studio_ui::ds::Tipped as _;
-use studio_update::{UpdateState, Updater};
+use studio_update::{Build, UpdateState, Updater};
 use ui::prelude::*;
 
 /// What the item shows for a state.
@@ -23,7 +23,12 @@ pub(crate) struct Shown {
     pub error: bool,
 }
 
-pub(crate) fn shown(state: &UpdateState, running: &Version, asked: bool) -> Option<Shown> {
+pub(crate) fn shown(
+    state: &UpdateState,
+    running: &Build,
+    channel: UpdateChannel,
+    asked: bool,
+) -> Option<Shown> {
     let said = |text: String, busy: bool| Shown {
         text,
         button: None,
@@ -32,20 +37,43 @@ pub(crate) fn shown(state: &UpdateState, running: &Version, asked: bool) -> Opti
         busy: busy && asked,
         error: false,
     };
+    // A build is named by its version, and by its commit too beside a build of the running
+    // version, as an edge build is (spec 057).
+    let name = |build: &Build| build.name_beside(running);
+    let channel = channel.name();
     Some(match state {
         UpdateState::Idle => return None,
         UpdateState::Checking => said("Checking for updates…".into(), true),
-        UpdateState::UpToDate => said(format!("Omnigraph Studio {running} is up to date"), false),
+        UpdateState::UpToDate { ahead_of: None } => said(
+            format!("Omnigraph Studio {} is up to date", running.version),
+            false,
+        ),
+        UpdateState::UpToDate {
+            ahead_of: Some(newest),
+        } => said(
+            format!(
+                "This build is newer than the latest {channel} release, {}. Studio will offer \
+                 the next one newer than it.",
+                name(newest)
+            ),
+            false,
+        ),
+        UpdateState::NothingSigned => said(
+            format!("The {channel} channel has no signed build to offer."),
+            false,
+        ),
         UpdateState::Downloading {
-            version,
+            build,
             percent: Some(percent),
-        } => said(format!("Downloading {version} · {percent}%"), true),
-        UpdateState::Downloading { version, .. } => said(format!("Downloading {version}…"), true),
-        UpdateState::Installing { version } => said(format!("Installing {version}…"), true),
-        UpdateState::Ready { version } => Shown {
+        } => said(format!("Downloading {} · {percent}%", name(build)), true),
+        UpdateState::Downloading { build, .. } => {
+            said(format!("Downloading {}…", name(build)), true)
+        }
+        UpdateState::Installing { build } => said(format!("Installing {}…", name(build)), true),
+        UpdateState::Ready { build } => Shown {
             text: String::new(),
             button: Some((
-                format!("Restart to update to {version}"),
+                format!("Restart to update to {}", name(build)),
                 RestartToUpdate.boxed_clone(),
             )),
             tip: None,
@@ -53,12 +81,12 @@ pub(crate) fn shown(state: &UpdateState, running: &Version, asked: bool) -> Opti
             busy: false,
             error: false,
         },
-        UpdateState::Available { version, reason } => Shown {
+        UpdateState::Available { build, reason } => Shown {
             text: reason
                 .clone()
-                .unwrap_or_else(|| format!("{version} is available")),
+                .unwrap_or_else(|| format!("{} is available", name(build))),
             button: Some(("Download".into(), DownloadUpdate.boxed_clone())),
-            tip: Some(format!("Open the {version} download in your browser")),
+            tip: Some(format!("Open the {} download in your browser", name(build))),
             notes: true,
             busy: false,
             error: false,
@@ -95,7 +123,12 @@ impl UpdateStatus {
 impl Render for UpdateStatus {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let updater = self.updater.read(cx);
-        let Some(shown) = shown(updater.state(), updater.running(), updater.asked()) else {
+        let Some(shown) = shown(
+            updater.state(),
+            updater.running(),
+            updater.channel(),
+            updater.asked(),
+        ) else {
             return div().into_any_element();
         };
         let text = shown.text;
@@ -134,19 +167,28 @@ impl Render for UpdateStatus {
 mod tests {
     use super::*;
     use semver::Version;
+    use studio_update::Commit;
+
+    fn running() -> Build {
+        Build::of(Version::new(0, 2, 1))
+    }
+
+    fn v(version: &str) -> Build {
+        Build::of(Version::parse(version).unwrap())
+    }
 
     fn text(state: UpdateState) -> Option<(String, Option<String>, bool)> {
-        shown(&state, &Version::new(0, 2, 1), true)
+        shown(&state, &running(), UpdateChannel::Stable, true)
             .map(|shown| (shown.text, shown.button.map(|(label, _)| label), shown.busy))
     }
 
     #[test]
     fn work_in_the_background_shows_its_progress_without_a_spinner() {
         let downloading = UpdateState::Downloading {
-            version: Version::new(0, 3, 0),
+            build: v("0.3.0"),
             percent: Some(42),
         };
-        let shown = shown(&downloading, &Version::new(0, 2, 1), false).unwrap();
+        let shown = shown(&downloading, &running(), UpdateChannel::Stable, false).unwrap();
         assert_eq!(shown.text, "Downloading 0.3.0 · 42%");
         assert!(!shown.busy);
     }
@@ -156,20 +198,18 @@ mod tests {
     #[test]
     fn an_update_to_download_offers_its_release_notes() {
         let available = UpdateState::Available {
-            version: Version::new(0, 3, 0),
+            build: v("0.3.0"),
             reason: None,
         };
-        let shown = shown(&available, &Version::new(0, 2, 1), false).unwrap();
+        let shown = shown(&available, &running(), UpdateChannel::Stable, false).unwrap();
         assert!(shown.notes);
         assert_eq!(
             shown.tip.as_deref(),
             Some("Open the 0.3.0 download in your browser")
         );
-        let ready = UpdateState::Ready {
-            version: Version::new(0, 3, 0),
-        };
+        let ready = UpdateState::Ready { build: v("0.3.0") };
         assert!(
-            !super::shown(&ready, &Version::new(0, 2, 1), false)
+            !super::shown(&ready, &running(), UpdateChannel::Stable, false)
                 .unwrap()
                 .notes
         );
@@ -177,36 +217,36 @@ mod tests {
 
     #[test]
     fn each_state_says_what_the_spec_says() {
-        let v = || Version::new(0, 3, 0);
+        let v = || v("0.3.0");
         assert_eq!(text(UpdateState::Idle), None);
         assert_eq!(
             text(UpdateState::Checking),
             Some(("Checking for updates…".into(), None, true))
         );
         assert_eq!(
-            text(UpdateState::UpToDate),
+            text(UpdateState::UpToDate { ahead_of: None }),
             Some(("Omnigraph Studio 0.2.1 is up to date".into(), None, false))
         );
         assert_eq!(
             text(UpdateState::Downloading {
-                version: v(),
+                build: v(),
                 percent: Some(42)
             }),
             Some(("Downloading 0.3.0 · 42%".into(), None, true))
         );
         assert_eq!(
             text(UpdateState::Downloading {
-                version: v(),
+                build: v(),
                 percent: None
             }),
             Some(("Downloading 0.3.0…".into(), None, true))
         );
         assert_eq!(
-            text(UpdateState::Installing { version: v() }),
+            text(UpdateState::Installing { build: v() }),
             Some(("Installing 0.3.0…".into(), None, true))
         );
         assert_eq!(
-            text(UpdateState::Ready { version: v() }),
+            text(UpdateState::Ready { build: v() }),
             Some((
                 String::new(),
                 Some("Restart to update to 0.3.0".into()),
@@ -215,14 +255,14 @@ mod tests {
         );
         assert_eq!(
             text(UpdateState::Available {
-                version: v(),
+                build: v(),
                 reason: None
             }),
             Some(("0.3.0 is available".into(), Some("Download".into()), false))
         );
         assert_eq!(
             text(UpdateState::Available {
-                version: v(),
+                build: v(),
                 reason: Some("Move Omnigraph Studio to Applications to update it.".into())
             }),
             Some((
@@ -243,6 +283,85 @@ mod tests {
                 "Updates are off in a development build.".into(),
                 None,
                 false
+            ))
+        );
+    }
+
+    /// On edge the version may be the running one's: the build is named by its commit too, and
+    /// an edge build that chose stable hears that it stays until a newer stable release; a
+    /// channel with no manifest says it has nothing signed (spec 057).
+    #[test]
+    fn channels_say_which_build_and_why_none_is_offered() {
+        let at = |time: u64| Build {
+            version: Version::new(0, 5, 0),
+            commit: Some(Commit {
+                sha: format!("{time:x}{}", "0".repeat(32)),
+                time,
+            }),
+        };
+        let running = at(0x1a2b3c4d);
+        let said = |state: UpdateState, channel| {
+            shown(&state, &running, channel, true).map(|shown| {
+                let label = shown.button.map(|(label, _)| label);
+                (shown.text, label)
+            })
+        };
+        assert_eq!(
+            said(
+                UpdateState::Ready {
+                    build: at(0x2b3c4d5e)
+                },
+                UpdateChannel::Edge
+            ),
+            Some((
+                String::new(),
+                Some("Restart to update to 0.5.0 (2b3c4d5)".into())
+            ))
+        );
+        assert_eq!(
+            said(
+                UpdateState::Downloading {
+                    build: v("0.6.0"),
+                    percent: Some(7)
+                },
+                UpdateChannel::Edge
+            ),
+            Some(("Downloading 0.6.0 · 7%".into(), None)),
+            "a new version is named by its version alone"
+        );
+        assert_eq!(
+            said(
+                UpdateState::UpToDate {
+                    ahead_of: Some(v("0.4.17"))
+                },
+                UpdateChannel::Stable
+            ),
+            Some((
+                "This build is newer than the latest stable release, 0.4.17. Studio will \
+                 offer the next one newer than it."
+                    .into(),
+                None
+            ))
+        );
+        assert_eq!(
+            said(
+                UpdateState::UpToDate {
+                    ahead_of: Some(at(0x0a0b0c0d))
+                },
+                UpdateChannel::Edge
+            ),
+            Some((
+                "This build is newer than the latest edge release, 0.5.0 (a0b0c0d). Studio \
+                 will offer the next one newer than it."
+                    .into(),
+                None
+            ))
+        );
+        assert_eq!(
+            said(UpdateState::NothingSigned, UpdateChannel::Edge),
+            Some((
+                "The edge channel has no signed build to offer.".into(),
+                None
             ))
         );
     }

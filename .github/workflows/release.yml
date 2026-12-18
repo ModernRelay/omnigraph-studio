@@ -9,9 +9,11 @@ name: Release
 #
 # Once a day it builds main's tip and publishes it as the `edge` release, unless `edge` already
 # holds that commit; `gh workflow run release.yml --ref main -f edge=true` does it now. `edge` is
-# a pre-release that is never `latest` and carries no latest.json and no update signature, so
-# no updating Studio and no `omnigraph studio` installs it: it is for people who download it on
-# purpose, at `releases/download/edge/<name>` under the version-free names. Each new edge build
+# a pre-release that is never `latest`, so `omnigraph studio` never installs it. It carries the
+# version-free first-install files, at `releases/download/edge/<name>`, and, when the macOS
+# update is signed with edge's own key, that update, its signature and a latest.json of its own,
+# which Studio's updater reads on the edge channel (spec 057). An edge build that cannot be
+# signed is published without latest.json, so no updater is offered it. Each new edge build
 # replaces the last, release and tag. It is built only once ci.yml's run on that commit of main
 # has passed; the edge job waits for a run still going.
 #
@@ -28,13 +30,23 @@ name: Release
 #   APPLE_NOTARY_KEY_ID          its key ID
 #   APPLE_NOTARY_ISSUER          its issuer ID
 #
-# Studio's updater installs a macOS update only when it is signed with the update key, whose
-# public half is crates/studio_update/update-key.pub. The `sign-update` job signs it, for a tag
-# only, with these secrets of the `update-signing` environment (give that environment required
-# reviewers, so a workflow change alone cannot sign a release). While update-key.pub is empty
-# the release still says which version is newest (latest.json), and Studio offers the download
-# instead; once it holds the key, a release without a signature is refused. The same job signs
-# the Windows installer with the key, for `omnigraph studio` to check (spec 027).
+# Studio's updater installs a macOS update only when it is signed with its channel's key. The
+# `sign-update` job signs it with these secrets of one environment, chosen by what the run
+# publishes (spec 057):
+#
+#   a tag     `update-signing`, the release key, public half crates/studio_update/update-key.pub;
+#             give the environment required reviewers and only `v*` tags, so a workflow change
+#             alone cannot sign a release. While update-key.pub is empty the release still says
+#             which version is newest (latest.json), and Studio offers the download instead; once
+#             it holds the key, a release without a signature is refused.
+#   edge      `edge-signing`, edge's own key, public half crates/studio_update/edge-key.pub; give
+#             the environment only the `main` branch. It has no reviewers, since it signs every
+#             day, which is why its key is not the release key: it can sign no stable release.
+#             While edge-key.pub is empty, or the environment lacks the secrets, the edge build is
+#             published without latest.json.
+#
+# The same job signs the Windows installer with the key, for `omnigraph studio` to check
+# (spec 027).
 #
 #   STUDIO_UPDATER_KEY           the private key `cargo packager signer generate` writes
 #   STUDIO_UPDATER_KEY_PASSWORD  its password
@@ -275,26 +287,35 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Signs the macOS update with the update key, apart from the builds: only for a tag, in the
-  # `update-signing` environment, whose secrets no other job can read. Give that environment
-  # required reviewers, so a workflow change or a dispatched run alone cannot sign a release
-  # (spec 017, open question 2). The key's public half is committed; while it is empty, no
-  # release is signed and Studio offers the download instead.
+  # Signs the macOS update with its channel's key, apart from the builds: for a tag with the
+  # release key, in the `update-signing` environment, whose secrets no other job can read and
+  # whose required reviewers keep a workflow change or a dispatched run alone from signing a
+  # release (spec 017, open question 2); for an edge build with edge's own key, in
+  # `edge-signing`, which takes main alone (spec 057). The channel is a row of data here, as in
+  # Studio: its environment, its committed public key, and what a missing secret does. A key's
+  # public half is committed; while it is empty, nothing is signed for its channel.
   sign-update:
     name: Sign the update
-    needs: build
+    needs: [edge, build]
     # `edge` is skipped on a tag, so each job after it names the results it waits on.
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (github.event_name == 'push' || needs.edge.outputs.publish == 'true') }}
     runs-on: ubuntu-24.04
-    environment: update-signing
+    environment: ${{ github.event_name == 'push' && 'update-signing' || 'edge-signing' }}
+    env:
+      KEY: crates/studio_update/${{ github.event_name == 'push' && 'update-key.pub' || 'edge-key.pub' }}
+      # A tag's release without its signature stops: every Studio would miss it. An edge build
+      # without one is published with no latest.json, which no updater reads.
+      UNSIGNED: ${{ github.event_name == 'push' && 'stop' || 'omit' }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Whether the update key is published
         id: key
         run: |
-          if [[ -s crates/studio_update/update-key.pub ]]; then
+          if [[ -s "$KEY" ]]; then
             echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$KEY is empty: nothing is signed for this channel"
           fi
 
       - uses: actions/download-artifact@v8
@@ -317,13 +338,19 @@ jobs:
       # Writes the .sig beside the update archive and the Windows installer: base64 of each one's
       # minisign signature.
       - name: Sign
+        id: sign
         if: steps.key.outputs.published == 'true'
         env:
           CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.STUDIO_UPDATER_KEY }}
           CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.STUDIO_UPDATER_KEY_PASSWORD }}
+          ENVIRONMENT: ${{ github.event_name == 'push' && 'update-signing' || 'edge-signing' }}
         run: |
           if [[ -z "$CARGO_PACKAGER_SIGN_PRIVATE_KEY" ]]; then
-            echo "update-key.pub is published, but the update-signing environment has no STUDIO_UPDATER_KEY" >&2
+            if [[ "$UNSIGNED" == omit ]]; then
+              echo "::warning::$KEY is published, but the $ENVIRONMENT environment has no STUDIO_UPDATER_KEY: this build is published without latest.json"
+              exit 0
+            fi
+            echo "$KEY is published, but the $ENVIRONMENT environment has no STUDIO_UPDATER_KEY" >&2
             exit 1
           fi
           shopt -s nullglob
@@ -339,21 +366,22 @@ jobs:
             exit 1
           fi
           cargo packager signer sign "${installers[0]}"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
 
-      # Every updating Studio checks the signature against the committed key; a release signed
-      # with any other key would be downloaded and refused by every one of them.
+      # Every updating Studio checks the signature against its channel's committed key; a build
+      # signed with any other key would be downloaded and refused by every one of them.
       - name: The signature verifies with the committed key
-        if: steps.key.outputs.published == 'true'
+        if: steps.sign.outputs.signed == 'true'
         run: |
           sudo apt-get install -y minisign
-          base64 --decode crates/studio_update/update-key.pub > "$RUNNER_TEMP/update.pub"
+          base64 --decode "$KEY" > "$RUNNER_TEMP/update.pub"
           for update in dist/*.app.tar.gz dist/*-setup.exe; do
             base64 --decode "$update.sig" > "$RUNNER_TEMP/update.minisig"
             minisign -V -p "$RUNNER_TEMP/update.pub" -m "$update" -x "$RUNNER_TEMP/update.minisig"
           done
 
       - uses: actions/upload-artifact@v7
-        if: steps.key.outputs.published == 'true'
+        if: steps.sign.outputs.signed == 'true'
         with:
           name: update-signature
           path: dist/*.sig
@@ -431,12 +459,14 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "Omnigraph Studio $version" --notes-file notes.md "${flags[@]}"
 
-  # Replaces the `edge` release with this build of main, under the release's version-free names
-  # only. It never writes latest.json, so the edge build reaches no updater.
+  # Replaces the `edge` release with this build of main: the version-free first-install files
+  # and, when `sign-update` signed the macOS update with edge's key, that update, its signature
+  # and latest.json, which Studio's updater reads on the edge channel (spec 057). Unsigned, it
+  # carries no latest.json, so the edge build reaches no updater.
   publish-edge:
     name: Publish edge
-    needs: [edge, build]
-    if: ${{ !cancelled() && needs.edge.outputs.publish == 'true' && needs.build.result == 'success' }}
+    needs: [edge, build, sign-update]
+    if: ${{ !cancelled() && needs.edge.outputs.publish == 'true' && needs.build.result == 'success' && needs.sign-update.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -448,10 +478,10 @@ jobs:
           path: built
           merge-multiple: true
 
-      - name: Version-free files and checksums
+      - name: Version-free files, the update manifest when signed, and checksums
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          python3 script/release-files.py --edge built "$version" dist
+          python3 script/release-files.py --edge built "$version" dist crates/studio_update/edge-key.pub
           cd dist
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
@@ -462,6 +492,11 @@ jobs:
           SIGNED: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
         run: |
           date=$(git show -s --format=%cs HEAD)
+          if [[ -f dist/latest.json ]]; then
+            updates="Studio follows edge builds when its update channel is edge (Settings → Updates → Channel): on macOS it installs the next one itself, from \`Omnigraph-Studio-*-arm64.app.tar.gz\`, its \`.sig\` and \`latest.json\`, signed with edge's own update key; on Linux and Windows it offers the download. Choosing stable again keeps this build until a stable release newer than it comes out."
+          else
+            updates="This build carries no \`latest.json\`: it was not signed with edge's update key, so no updating Studio is offered it. Download it here."
+          fi
           if [[ "$SIGNED" == "true" ]]; then
             mac="The macOS app is signed with a Developer ID and notarized."
           else
@@ -470,7 +505,7 @@ jobs:
           cat > notes.md <<NOTES
           Omnigraph Studio built from main at ${GITHUB_SHA::7} ($date). The newest edge build replaces this one every day that main has changed.
 
-          An edge build has passed CI on its commit. Studio does not update an edge build to the next edge build: download it again here. Its updater still offers it a full release whose version is newer than its own.
+          An edge build has passed CI on its commit. $updates
 
           | File | Platform |
           |---|---|

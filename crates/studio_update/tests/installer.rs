@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use semver::Version;
 use studio_update::manifest::PlatformUpdate;
-use studio_update::{BundleInstaller, InstallError, Installer as _, Job};
+use studio_update::{Build, BundleInstaller, InstallError, Installer as _, Job};
 
 const UPDATE: &[u8] = include_bytes!("fixtures/update.app.tar.gz");
 const SIGNATURE: &str = include_str!("fixtures/update.app.tar.gz.minisig");
@@ -54,7 +54,7 @@ fn serve(body: Vec<u8>) -> String {
 
 fn job(url: String, bundle: std::path::PathBuf) -> Job {
     Job {
-        version: Version::new(0, 3, 0),
+        build: Build::of(Version::new(0, 3, 0)),
         update: PlatformUpdate {
             url,
             signature: base64(SIGNATURE),

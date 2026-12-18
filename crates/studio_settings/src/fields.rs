@@ -434,6 +434,7 @@ mod tests {
                 "studio.health_check_seconds",
                 "studio.show_performance",
                 "studio.auto_update",
+                "update.channel",
                 "default_control_plane",
                 "models.fast",
                 "models.filter",
@@ -493,6 +494,35 @@ mod tests {
         // A doc comment's lines are one paragraph.
         assert!(!field("default_control_plane").description.contains('\n'));
         assert_eq!(field("studio.auto_update").title, "Update automatically");
+    }
+
+    /// The updater's channel is a row of Updates, beside "Update automatically": stable, the
+    /// default, or edge, each choice saying what it brings (spec 057).
+    #[test]
+    fn the_update_channel_is_a_choice_under_updates() {
+        let channel = field("update.channel");
+        assert_eq!(channel.section, "Updates");
+        assert_eq!(channel.title, "Channel");
+        assert!(
+            channel.description.contains("signed"),
+            "{}",
+            channel.description
+        );
+        let FieldKind::Choice(choices) = &channel.kind else {
+            panic!("the channel is a choice: {:?}", channel.kind);
+        };
+        let values: Vec<_> = choices
+            .iter()
+            .map(|choice| (choice.value.as_str(), choice.label.as_str()))
+            .collect();
+        assert_eq!(values, [("stable", "Stable"), ("edge", "Edge")]);
+        assert!(choices.iter().all(|choice| choice.description.is_some()));
+        let settings = StudioSettings::default();
+        let path = ["update".to_owned(), "channel".to_owned()];
+        assert_eq!(SettingsValues::of(&settings).at(&path), "stable");
+        let edge = settings.with_value(&path, "edge".into()).unwrap();
+        assert_eq!(edge.update.channel, crate::UpdateChannel::Edge);
+        assert!(settings.with_value(&path, "beta".into()).is_err());
     }
 
     #[test]
