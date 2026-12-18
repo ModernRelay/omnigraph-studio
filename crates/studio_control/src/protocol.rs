@@ -55,10 +55,10 @@ pub enum Code {
     WindowNotFound,
     /// More than one window fits, and none was named: `candidates` lists them.
     Ambiguous,
-    /// The action is not available in that window now; the message says why.
+    /// The action is not available in that window, or the tab named, now; the message says why.
     NotAvailable,
-    /// The action ran and declined in its window, which says why to the person too; nothing
-    /// was done.
+    /// The action ran and declined in its window, which says why to the person too, or changed
+    /// nothing the workspace snapshot describes; nothing was done.
     Declined,
     /// Studio did not answer in [`CALL_TIMEOUT`].
     Timeout,

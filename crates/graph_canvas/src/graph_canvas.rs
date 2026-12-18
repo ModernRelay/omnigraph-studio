@@ -132,7 +132,7 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, action: &ShowNodeOnCanvas, window, cx| {
             let node = NodeRef::new(action.type_name.clone(), action.id.clone());
-            open_canvas(
+            show_node_on_canvas(
                 workspace,
                 node,
                 action.at_commit.clone(),
@@ -143,6 +143,31 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// The actions a canvas handles itself, which agents reach (spec 055): its render listens for
+/// them, and a call named to a canvas runs them wherever the canvas is.
+pub(crate) fn tab_actions() -> &'static studio_workspace::TabActions<GraphCanvas> {
+    static ACTIONS: std::sync::OnceLock<studio_workspace::TabActions<GraphCanvas>> =
+        std::sync::OnceLock::new();
+    ACTIONS.get_or_init(|| {
+        studio_workspace::TabActions::default()
+            .with(GraphCanvas::fit_to_window)
+            .with(GraphCanvas::reset_layout)
+            .with(GraphCanvas::zoom_in)
+            .with(GraphCanvas::zoom_out)
+            .with(GraphCanvas::select_node)
+            .with(GraphCanvas::expand_neighbourhood)
+            .with(GraphCanvas::collapse_nodes)
+            .with(GraphCanvas::show_more_of)
+            .with(GraphCanvas::hide_nodes)
+            .with(GraphCanvas::show_hidden)
+            .with(GraphCanvas::pin_nodes)
+            .with(GraphCanvas::unpin_nodes)
+            .with(GraphCanvas::focus_node)
+            .with(GraphCanvas::follow_from)
+            .with(GraphCanvas::zoom_to_level)
+    })
 }
 
 fn open_ontology(
@@ -156,6 +181,106 @@ fn open_ontology(
     workspace.open_item_with::<ontology::OntologyPage>(key, preview, window, cx, |_window, cx| {
         ontology::OntologyPage::new(session, cx)
     })
+}
+
+/// `ShowNodeOnCanvas`: a canvas walking from `root`, which opens once the node is read, so a
+/// canvas never opens on a node that does not exist: that one is refused with the read's words
+/// ("There is no Topic … in this graph."), and nothing opens. The walk the read starts is the
+/// one the canvas draws (`Exploration::for_walk`), so the node is read once; a program's call
+/// waits for it (spec 055).
+fn show_node_on_canvas(
+    workspace: &mut Workspace,
+    root: NodeRef,
+    at_commit: Option<String>,
+    preview: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(session) = workspace.session().cloned() else {
+        return;
+    };
+    let exploration = Exploration::for_walk(&session, root.clone(), at_commit.clone(), cx);
+    let read = exploration.read(cx).state().root_status.clone();
+    match read {
+        Loadable::Failed(message) => {
+            workspace.show_toast(studio_workspace::ToastKind::Error, message, cx)
+        }
+        Loadable::Loaded(()) => {
+            open_canvas(workspace, root, at_commit, preview, window, cx);
+        }
+        Loadable::NotLoaded | Loadable::Loading => {
+            let hold = studio_actions::registry::hold(
+                format!(
+                    "reading {} {} before its canvas opens",
+                    root.type_name, root.id
+                ),
+                cx,
+            );
+            let (workspace, window) = (cx.entity().downgrade(), window.window_handle());
+            let node = root.clone();
+            when_read(&session, node, at_commit.clone(), cx, move |read, cx| {
+                let _hold = hold;
+                match read {
+                    Ok(()) => {
+                        window
+                            .update(cx, |_, window, cx| {
+                                workspace.update(cx, |workspace, cx| {
+                                    open_canvas(workspace, root, at_commit, preview, window, cx);
+                                })
+                            })
+                            .ok();
+                    }
+                    Err(message) => studio_workspace::toast_from(
+                        &workspace,
+                        studio_workspace::ToastKind::Error,
+                        message,
+                        cx,
+                    ),
+                }
+            });
+        }
+    }
+}
+
+/// Calls `then` once `node` is read at `at_commit`: `Ok` when the graph has it, else the read's
+/// words ("There is no Topic topic-0000 in this graph."). The read is the walk from the node
+/// (`Exploration::for_walk`), kept until it lands, so a canvas opened on it reads nothing again;
+/// a walk that read it already answers at once.
+pub(crate) fn when_read(
+    session: &Entity<GraphSession>,
+    node: NodeRef,
+    at_commit: Option<String>,
+    cx: &mut App,
+    then: impl FnOnce(Result<(), String>, &mut App) + 'static,
+) {
+    fn read(walk: &Entity<Exploration>, cx: &App) -> Option<Result<(), String>> {
+        match &walk.read(cx).state().root_status {
+            Loadable::Loaded(()) => Some(Ok(())),
+            Loadable::Failed(message) => Some(Err(message.clone())),
+            Loadable::NotLoaded | Loadable::Loading => None,
+        }
+    }
+    let walk = Exploration::for_walk(session, node, at_commit, cx);
+    if let Some(result) = read(&walk, cx) {
+        then(result, cx);
+        return;
+    }
+    // The observer keeps the walk, and itself, until the read lands.
+    let observer: Rc<RefCell<Option<Subscription>>> = Rc::default();
+    let slot = observer.clone();
+    let mut then = Some(then);
+    let held = walk.clone();
+    let subscription = cx.observe(&walk, move |_, cx| {
+        let Some(result) = read(&held, cx) else {
+            return;
+        };
+        if let Some(then) = then.take() {
+            then(result, cx);
+        }
+        let slot = slot.clone();
+        cx.defer(move |_| drop(slot.borrow_mut().take()));
+    });
+    *observer.borrow_mut() = Some(subscription);
 }
 
 fn open_canvas(
@@ -627,6 +752,19 @@ impl Item for GraphCanvas {
 
     fn held_at(&self, _cx: &App) -> Option<String> {
         GraphCanvas::held_at(self)
+    }
+
+    fn shows(&self, cx: &App) -> Option<studio_workspace::workspace_snapshot::TabShows> {
+        self.described(cx)
+    }
+
+    fn run_named(
+        &mut self,
+        action: &dyn gpui::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        tab_actions().run(self, action, window, cx)
     }
 
     fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
@@ -2867,17 +3005,18 @@ impl GraphCanvas {
     }
 
     fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        let from = self.camera_now(motion::now(cx));
-        self.zoom_around(ZOOM_STEP, None, window);
-        self.camera_touched = true;
-        self.view_moved_by_hand();
-        self.glide_from(from, cx);
-        cx.notify();
+        self.zoom_to(self.zoom * ZOOM_STEP, window, cx);
     }
 
     fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_to(self.zoom / ZOOM_STEP, window, cx);
+    }
+
+    /// Zooms to `zoom` around the middle of the view, within the canvas's reach: what the zoom
+    /// keys and `ZoomTo` do.
+    fn zoom_to(&mut self, zoom: f32, window: &mut Window, cx: &mut Context<Self>) {
         let from = self.camera_now(motion::now(cx));
-        self.zoom_around(1. / ZOOM_STEP, None, window);
+        self.zoom_around(zoom / self.zoom, None, window);
         self.camera_touched = true;
         self.view_moved_by_hand();
         self.glide_from(from, cx);
@@ -2950,9 +3089,13 @@ impl GraphCanvas {
 
     /// F: the selected node in the middle, close enough to read.
     fn focus_selected(&mut self, _: &FocusSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.selected_index() else {
-            return;
-        };
+        if let Some(index) = self.selected_index() {
+            self.focus_at(index, cx);
+        }
+    }
+
+    /// Chip `index` in the middle, close enough to read: what F and `FocusNode` do.
+    fn focus_at(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(position) = self.positions.get(index).copied() {
             let from = self.camera_now(motion::now(cx));
             self.center = position;
@@ -2979,15 +3122,16 @@ impl GraphCanvas {
     }
 
     /// Starts following from chip `index`: a single-target pill, or a node reached through one.
-    fn start_follow(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Whether it started: another chip has nothing to follow.
+    fn start_follow(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         if !self.draws_exploration() {
-            return;
+            return false;
         }
         let Some(node) = self.scene.nodes.get(index) else {
-            return;
+            return false;
         };
         let Some(schema) = self.exploration.read(cx).schema() else {
-            return;
+            return false;
         };
         // The relationship, its field's path, the node it starts from and that node's path.
         let (group, field, last, owner) = match (&node.kind, &node.path) {
@@ -3022,9 +3166,9 @@ impl GraphCanvas {
                         Some(path.clone()),
                     )
                 }
-                _ => return,
+                _ => return false,
             },
-            _ => return,
+            _ => return false,
         };
         let opens: Vec<ExplorePath> = owner.into_iter().chain([field.clone()]).collect();
         self.follow = Some(Follow {
@@ -3038,6 +3182,7 @@ impl GraphCanvas {
         });
         self.open_for_follow(&opens, cx);
         self.advance_follow(cx);
+        true
     }
 
     /// Opens `paths` for the follow under way, and records the walk's open paths it leaves, so
@@ -3776,10 +3921,7 @@ impl Render for GraphCanvas {
             .relative()
             .overflow_hidden()
             .bg(background)
-            .on_action(cx.listener(Self::fit_to_window))
-            .on_action(cx.listener(Self::reset_layout))
-            .on_action(cx.listener(Self::zoom_in))
-            .on_action(cx.listener(Self::zoom_out))
+            .map(|root| tab_actions().listen(root, cx.entity().downgrade()))
             .on_action(cx.listener(Self::expand_node))
             .on_action(cx.listener(Self::collapse_node))
             .on_action(cx.listener(Self::walk_back))
@@ -3789,14 +3931,6 @@ impl Render for GraphCanvas {
             .on_action(cx.listener(Self::follow_relationship))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::clear_selection))
-            .on_action(cx.listener(Self::select_node))
-            .on_action(cx.listener(Self::expand_neighbourhood))
-            .on_action(cx.listener(Self::collapse_nodes))
-            .on_action(cx.listener(Self::show_more_of))
-            .on_action(cx.listener(Self::hide_nodes))
-            .on_action(cx.listener(Self::show_hidden))
-            .on_action(cx.listener(Self::pin_nodes))
-            .on_action(cx.listener(Self::unpin_nodes))
             .on_action(cx.listener(Self::reroot_here))
             // As in the tree: Refresh reads the walk again, and the workspace the session.
             .on_action(cx.listener(|this, _: &Refresh, _, cx| {
@@ -3878,6 +4012,7 @@ mod tests {
                     .collect(),
                 edges: Vec::new(),
                 capped: None,
+                undrawn: Vec::new(),
                 cap: 0,
             })
         };
@@ -4011,6 +4146,7 @@ mod tests {
                 .collect(),
             edges: Vec::new(),
             capped: None,
+            undrawn: Vec::new(),
             cap: 0,
         }
     }
@@ -4797,6 +4933,239 @@ mod tests {
                 "nobody past the end"
             );
         });
+    }
+
+    /// The canvas describes what it does not draw by the numbers it draws (spec 055): each
+    /// relationship short of its count, as its "+K more" says, and the nodes its cap leaves out,
+    /// as its banner says. Before, a walk drawn capped described no limits at all.
+    #[gpui::test]
+    async fn the_canvas_says_what_it_leaves_undrawn(cx: &mut gpui::TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (session, _served) = graph_store::test_server::followed_session(
+            "node Person {\n  slug: String @key\n  name: String\n}\nedge Knows: Person -> Person\n",
+            |asked| {
+                let id = asked["params"]["id"].as_str().unwrap_or("p0").to_owned();
+                match asked["name"].as_str() {
+                    Some("studio_node") => serde_json::json!([{ "id": id, "label": id }]),
+                    Some("studio_page_degrees") => serde_json::json!([{ "id": "p0", "n": 20 }]),
+                    Some("studio_neighbour_count") if id == "p0" => {
+                        serde_json::json!([{ "n": 20 }])
+                    }
+                    Some("studio_neighbours") if id == "p0" => serde_json::Value::Array(
+                        (1..=20)
+                            .map(|n| serde_json::json!({ "id": format!("p{n}"), "label": format!("p{n}") }))
+                            .collect(),
+                    ),
+                    _ => serde_json::json!([]),
+                }
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        let (canvas, cx) = cx.add_window_view(|_, cx| {
+            GraphCanvas::new(session, NodeRef::new("Person", "p0"), None, cx)
+        });
+        let drawn = |cx: &mut gpui::VisualTestContext| {
+            settle(cx);
+            canvas.update_in(cx, |canvas, _, cx| canvas.lay_out_owed(cx));
+            settle(cx);
+            canvas.read_with(cx, |canvas, cx| {
+                let shows = serde_json::to_value(canvas.described(cx)).unwrap();
+                (
+                    shows["canvas"].clone(),
+                    canvas.scene.capped.clone(),
+                    canvas.scene.cap,
+                )
+            })
+        };
+        settle(cx);
+        canvas.update_in(cx, |canvas, window, cx| {
+            let expand = studio_actions::canvas::ExpandNeighbourhood::default();
+            canvas.expand_neighbourhood(&expand, window, cx);
+        });
+        let (open, _, _) = drawn(cx);
+        assert_eq!(
+            open["limits"],
+            serde_json::json!(
+                ["in:Knows", "out:Knows"].map(|relationship| serde_json::json!({
+                    "node": {"type_name": "Person", "id": "p0"}, "relationship": relationship,
+                    "count": 20, "drawn": 8, "not_shown": 12,
+                }))
+            ),
+            "{open}"
+        );
+        assert_eq!(open["capped"], serde_json::Value::Null);
+
+        // Under a cap of five, the banner's numbers are the description's.
+        cx.update(|_, cx| {
+            let mut settings = StudioSettings::default();
+            settings.studio.canvas_max_nodes = 5;
+            cx.set_global(settings);
+        });
+        let (capped, banner, cap) = drawn(cx);
+        let (not_shown, _) = banner.expect("the cap leaves nodes out");
+        assert_eq!(cap, 5);
+        assert_eq!(
+            capped["capped"],
+            serde_json::json!({"not_shown": not_shown, "limit": 5}),
+            "{capped}"
+        );
+    }
+
+    /// The canvas's actions offered to agents (spec 055), run by name as the control socket runs
+    /// them: each names its target and runs the handler its key runs on the selection, and the
+    /// canvas describes what it did in the workspace snapshot's terms. One that names a node the
+    /// canvas does not draw, a relationship its type lacks or no zoom is declined with why, and
+    /// changes nothing.
+    #[gpui::test]
+    async fn the_canvas_runs_its_addressed_actions_by_name(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        use studio_actions::NodeId;
+        use studio_actions::registry;
+        use studio_workspace::workspace_snapshot::{CanvasShows, TabShows};
+
+        let session = chain_session(4, cx);
+        let (canvas, cx) = cx.add_window_view(|_, cx| {
+            GraphCanvas::new(session, NodeRef::new("Person", "p1"), None, cx)
+        });
+        cx.update(|window, cx| window.focus(&canvas.focus_handle(cx), cx));
+        settle(cx);
+        let run =
+            |name: &str, args: Option<serde_json::Value>, cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| {
+                    registry::listen(cx);
+                    registry::dispatch(name, args, window, cx).unwrap();
+                });
+                settle(cx);
+                cx.update(|_, cx| registry::declined(cx))
+            };
+        let shows = |cx: &mut gpui::VisualTestContext| -> CanvasShows {
+            canvas.read_with(cx, |canvas, cx| match canvas.described(cx) {
+                Some(TabShows::Canvas(shows)) => shows,
+                other => panic!("a canvas describes itself: {other:?}"),
+            })
+        };
+        let person = |n: usize| NodeId {
+            type_name: "Person".into(),
+            id: format!("p{n}"),
+        };
+        let at = |n: usize, cx: &mut gpui::VisualTestContext| {
+            canvas.read_with(cx, |canvas, _| {
+                let index = canvas
+                    .index_of(&SceneId::Node(NodeRef::new("Person", format!("p{n}"))))
+                    .unwrap_or_else(|| panic!("p{n} is drawn"));
+                canvas.positions[index]
+            })
+        };
+
+        let start = shows(cx);
+        assert_eq!(start.root, Some(person(1)));
+        assert_eq!(start.expanded, [person(1)], "a walk opens its root");
+
+        // ⌥↵'s addressed form: from p1's manager pill to the end of the chain.
+        let followed = run(
+            "studio_canvas::FollowFrom",
+            Some(json!({"type_name": "Person", "id": "p1", "relationship": "out:ReportsTo"})),
+            cx,
+        );
+        assert_eq!(followed, None);
+        for _ in 0..50 {
+            if canvas.read_with(cx, |canvas, _| canvas.follow.is_none()) {
+                break;
+            }
+            settle(cx);
+        }
+        canvas.update_in(cx, |canvas, _, cx| canvas.lay_out_owed(cx));
+        settle(cx);
+        let walked = shows(cx);
+        assert_eq!(
+            walked.expanded,
+            [1, 2, 3, 4].map(person),
+            "each reached is opened"
+        );
+        assert!(walked.drawn >= 4, "{}", walked.drawn);
+
+        assert_eq!(
+            run(
+                "studio_canvas::SelectNode",
+                Some(json!({"type_name": "Person", "id": "p2"})),
+                cx
+            ),
+            None
+        );
+        assert_eq!(shows(cx).selected, Some(person(2)));
+
+        // F's addressed form: the node named in the middle, close enough to read; F on the
+        // selected node puts the view in the same place.
+        assert_eq!(
+            run(
+                "studio_canvas::FocusNode",
+                Some(json!({"type_name": "Person", "id": "p3"})),
+                cx
+            ),
+            None
+        );
+        let (center, zoom) = canvas.read_with(cx, |canvas, _| (canvas.center, canvas.zoom));
+        assert_eq!(center, at(3, cx));
+        assert!((1.25..=2.).contains(&zoom), "{zoom}");
+        assert_eq!(run("studio_canvas::FocusSelected", None, cx), None);
+        assert_eq!(canvas.read_with(cx, |canvas, _| canvas.center), at(2, cx));
+
+        // The zoom keys and their addressed form, within the canvas's reach.
+        run("studio_canvas::ZoomTo", Some(json!({"zoom": 1.5})), cx);
+        assert_eq!(shows(cx).zoom, 1.5);
+        run("studio_canvas::ZoomIn", None, cx);
+        assert_eq!(shows(cx).zoom, 1.5 * ZOOM_STEP);
+        run("studio_canvas::ZoomTo", Some(json!({"zoom": 50})), cx);
+        assert_eq!(shows(cx).zoom, MAX_ZOOM);
+
+        run(
+            "studio_canvas::CollapseNodes",
+            Some(json!({"nodes": [person(3)]})),
+            cx,
+        );
+        assert!(!shows(cx).expanded.contains(&person(3)), "collapsed");
+        run(
+            "studio_canvas::ExpandNeighbourhood",
+            Some(json!({"nodes": [person(3)]})),
+            cx,
+        );
+        assert!(shows(cx).expanded.contains(&person(3)), "expanded again");
+        run(
+            "studio_canvas::HideNodes",
+            Some(json!({"nodes": [person(4)]})),
+            cx,
+        );
+        assert_eq!(shows(cx).hidden, [person(4)]);
+        run("studio_canvas::ShowHidden", None, cx);
+        assert!(shows(cx).hidden.is_empty());
+
+        let before = shows(cx);
+        for (name, args, reason) in [
+            (
+                "studio_canvas::FocusNode",
+                json!({"type_name": "Person", "id": "p99"}),
+                "Person p99 is in the graph but not drawn on this canvas: expand a node it neighbours, or walk from it with studio_graph::ShowNodeOnCanvas.",
+            ),
+            (
+                "studio_canvas::CollapseNodes",
+                json!({"nodes": [person(98), person(99)]}),
+                "Person p98, Person p99 are in the graph but not drawn on this canvas: expand nodes they neighbour, or walk from one with studio_graph::ShowNodeOnCanvas.",
+            ),
+            (
+                "studio_canvas::FollowFrom",
+                json!({"type_name": "Person", "id": "p2", "relationship": "out:Knows"}),
+                "Person has no relationship out:Knows.",
+            ),
+            (
+                "studio_canvas::ZoomTo",
+                json!({"zoom": -1}),
+                "-1 is not a zoom: 1 draws the chips at their own size.",
+            ),
+        ] {
+            assert_eq!(run(name, Some(args), cx).as_deref(), Some(reason), "{name}");
+        }
+        assert_eq!(shows(cx), before, "nothing declined changed the canvas");
     }
 
     /// Long names wrap and their chips grow: drawn, a chain of file paths and meeting titles

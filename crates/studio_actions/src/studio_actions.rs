@@ -158,12 +158,15 @@ impl Thing {
 /// What Copy Link carries for a tab, and what a link opens (navigation.md, R6): a thing in a
 /// view, held at a commit or not; or a query by its text, since a scratch query has no name to
 /// find it by.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Link {
     Thing {
         thing: Thing,
         view: Option<ViewKind>,
         at_commit: Option<String>,
+        /// What a tab of a type's rows shows of them, its state (spec 055, Tab state): the link
+        /// opens exactly that, with [`graph::OpenView`]. None for any other thing.
+        shows: Option<Box<views::SavedView>>,
     },
     Query {
         text: String,
@@ -179,6 +182,41 @@ impl Link {
             thing,
             view,
             at_commit,
+            shows: None,
+        }
+    }
+
+    /// A link to a tab of a type's rows that shows `view`, in its shape, held at a commit or
+    /// not: what the tab is, as its link round-trips it.
+    pub fn set(view: views::SavedView, at_commit: Option<String>) -> Self {
+        Link::Thing {
+            thing: Thing::Type(view.type_name.clone()),
+            view: Some(view.shape.kind()),
+            at_commit,
+            shows: Some(Box::new(view)),
+        }
+    }
+
+    /// The action that opens what the link names: its tab where it is open, else the pane's
+    /// preview slot. A query's link opens a new query tab with its text.
+    pub fn go_to(&self) -> Box<dyn gpui::Action> {
+        match self {
+            Link::Thing {
+                shows: Some(view),
+                at_commit,
+                ..
+            } => Box::new(graph::OpenView {
+                view: view.as_ref().clone(),
+                at_commit: at_commit.clone(),
+                preview: true,
+            }),
+            Link::Thing {
+                thing,
+                view,
+                at_commit,
+                shows: None,
+            } => thing.go_to(*view, at_commit.as_deref(), false),
+            Link::Query { text } => Box::new(graph::NewQueryWithText { text: text.clone() }),
         }
     }
 }
@@ -290,7 +328,16 @@ impl ViewLink {
 
 /// A node by its type and id, as an action that names nodes takes it.
 #[derive(
-    Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Deserialize,
+    serde::Serialize,
+    schemars::JsonSchema,
 )]
 pub struct NodeId {
     pub type_name: String,
@@ -301,14 +348,15 @@ pub struct NodeId {
 /// the nodes (none: the marked nodes, else the selected one), the relationships to open
 /// (`out:WorksAt`, `in:Knows`; none: every one), how deep, and how many of each relationship's
 /// neighbours a second level opens and a canvas draws.
-#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema)]
 pub struct Expansion {
     #[serde(default)]
     pub nodes: Vec<NodeId>,
     /// Relationship names with their direction from the node: `out:WorksAt`, `in:Knows`.
     #[serde(default)]
     pub relationships: Option<Vec<String>>,
-    /// 1 opens the nodes' relationships; 2 also opens those of the neighbours they read.
+    /// 1 opens the nodes' relationships; 2 also opens those of the neighbours they read, once
+    /// they are read. Any other depth is refused.
     #[serde(default = "one")]
     pub depth: u8,
     /// How many of each relationship's neighbours are drawn and go on to the second level;
@@ -323,6 +371,33 @@ pub struct Expansion {
 
 fn one() -> u8 {
     1
+}
+
+/// One level of the marked or selected nodes' every relationship: what the action does with
+/// no arguments, from the palette.
+impl Default for Expansion {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            relationships: None,
+            depth: one(),
+            limit_per_relationship: None,
+            confirm: false,
+        }
+    }
+}
+
+impl Expansion {
+    /// Why the expansion cannot be done as asked, if it cannot: it opens one level or two, and
+    /// a depth it will not do is refused rather than done otherwise (spec 055).
+    pub fn depth_refusal(&self) -> Option<String> {
+        (!(1..=2).contains(&self.depth)).then(|| {
+            format!(
+                "An expansion opens one level (depth 1) or two (depth 2), not {}.",
+                self.depth
+            )
+        })
+    }
 }
 
 pub mod workspace {
@@ -358,6 +433,16 @@ pub mod workspace {
         pub tab: String,
     }
     entry!(CloseTab: agents(AgentEffect::Window).unbound());
+
+    /// Bring one tab to the front by its id, as the workspace snapshot names it (`tab:12`): the
+    /// tab in front of its pane, and its pane the one with the keyboard. A tab of a graph open
+    /// behind is declined: show its graph first.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio)]
+    pub struct ActivateTab {
+        pub tab: String,
+    }
+    entry!(ActivateTab: agents(AgentEffect::Window).unbound());
 
     actions!(
         studio,
@@ -655,6 +740,39 @@ pub mod graph {
         pub separate: bool,
     }
     entry!(OpenType: agents(AgentEffect::Window).unbound());
+
+    /// Go to a type's rows shown as `view` says, in its shape (`table` or `cards`): the tab that
+    /// shows the rows its filters select is brought to the front and shows the view's order,
+    /// grouping and columns; with none open, a new tab does. A view with an `id` is that saved
+    /// view's tab; with an `id` and no `type`, the saved view as saved. Cards show the rows and
+    /// their order, and leave out the rest of the view, which the answer lists (`left_out`). A
+    /// view no tab can show (an order or filter on a property the type lacks) is declined, and
+    /// nothing opens. As the workspace snapshot describes a tab (`shows.set.view`), and as a
+    /// tab's link opens it.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct OpenView {
+        pub view: crate::views::SavedView,
+        /// Read the rows at this commit, read-only; `None` reads the branch head.
+        #[serde(default)]
+        pub at_commit: Option<String>,
+        /// Open as the pane's preview tab, which the next preview replaces.
+        #[serde(default)]
+        pub preview: bool,
+    }
+    entry!(OpenView: agents(AgentEffect::Window).unbound());
+
+    /// Show a view on this tab of a type's rows, without saving it: its filters, order, grouping
+    /// and columns, as `OpenView` and `CreateView` take one; Revert shows a view's tab as saved
+    /// the same way. Its type and shape are the tab's (empty: the tab's own). What the tab
+    /// cannot show (a property its type lacks, a grouping in cards) refuses the whole view, and
+    /// nothing changes. An empty view shows every row in schema order.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct ShowView {
+        pub view: crate::views::SavedView,
+    }
+    entry!(ShowView: agents(AgentEffect::Window).unbound());
 
     /// Open the schema's map: the graph's types and how they relate, one type at a time.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1014,7 +1132,8 @@ pub mod graph {
     }
     entry!(ShowNodeHistory: agents(AgentEffect::Window).unbound());
 
-    /// Walk a node's relationships on a canvas of its own.
+    /// Walk a node's relationships on a canvas of its own, which opens once the node is read:
+    /// a node that does not exist is declined, and nothing opens.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
     pub struct ShowNodeOnCanvas {
@@ -1621,11 +1740,11 @@ pub mod canvas {
         studio_canvas,
         [
             /// Fit the graph, or an image, to its view.
-            FitToWindow: person(Window),
+            FitToWindow: agents(AgentEffect::Window),
             /// Zoom in.
-            ZoomIn: person(Window),
+            ZoomIn: agents(AgentEffect::Window),
             /// Zoom out.
-            ZoomOut: person(Window),
+            ZoomOut: agents(AgentEffect::Window),
             /// Show an image at its own size, one image pixel to one screen point.
             ActualSize: person(Window),
             /// Expand the selected node.
@@ -1656,11 +1775,11 @@ pub mod canvas {
             /// Unmark the marked chips.
             ClearSelection: person(Window),
             /// Let the layout place every node again, forgetting where nodes were dragged.
-            ResetLayout: person(Window),
+            ResetLayout: agents(AgentEffect::Window),
             /// Start a new canvas walk from the selected node, in a tab of its own.
             RerootHere: person(Window).unbound(),
             /// Draw again the nodes hidden from the canvas.
-            ShowHidden: person(Window).unbound(),
+            ShowHidden: agents(AgentEffect::Window).unbound(),
         ]
     );
 
@@ -1675,7 +1794,7 @@ pub mod canvas {
         pub type_name: String,
         pub id: String,
     }
-    entry!(SelectNode: person(Window).unbound());
+    entry!(SelectNode: agents(AgentEffect::Window).unbound());
 
     /// Expand nodes' neighbourhoods: the marked nodes, or the selected one, every relationship,
     /// one level deep; asked first when it opens more than a canvas can show well.
@@ -1687,7 +1806,7 @@ pub mod canvas {
         #[serde(flatten)]
         pub expansion: crate::Expansion,
     }
-    entry!(ExpandNeighbourhood: person(Window).unbound());
+    entry!(ExpandNeighbourhood: agents(AgentEffect::Window).unbound());
 
     /// Collapse nodes: the marked nodes, or the selected one.
     #[derive(
@@ -1698,7 +1817,7 @@ pub mod canvas {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
-    entry!(CollapseNodes: person(Window).unbound());
+    entry!(CollapseNodes: agents(AgentEffect::Window).unbound());
 
     /// Show more of a relationship's neighbours: the selected relationship or "+K more", or the
     /// one named, of the node named.
@@ -1713,7 +1832,7 @@ pub mod canvas {
         #[serde(default)]
         pub relationship: Option<String>,
     }
-    entry!(ShowMore: person(Window).unbound());
+    entry!(ShowMore: agents(AgentEffect::Window).unbound());
 
     /// Hide nodes from the canvas, with what hangs off them: the marked nodes, or the selected
     /// one. Show hidden draws them again.
@@ -1725,7 +1844,7 @@ pub mod canvas {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
-    entry!(HideNodes: person(Window).unbound());
+    entry!(HideNodes: agents(AgentEffect::Window).unbound());
 
     /// Keep nodes where they are drawn: the marked nodes, or the selected one.
     #[derive(
@@ -1736,7 +1855,7 @@ pub mod canvas {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
-    entry!(PinNodes: person(Window).unbound());
+    entry!(PinNodes: agents(AgentEffect::Window).unbound());
 
     /// Let the layout place nodes again: the marked nodes, or the selected one.
     #[derive(
@@ -1747,7 +1866,40 @@ pub mod canvas {
         #[serde(default)]
         pub nodes: Vec<crate::NodeId>,
     }
-    entry!(UnpinNodes: person(Window).unbound());
+    entry!(UnpinNodes: agents(AgentEffect::Window).unbound());
+
+    /// Center and zoom on a node, close enough to read, as F does on the selected one.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio_canvas)]
+    pub struct FocusNode {
+        pub type_name: String,
+        pub id: String,
+    }
+    entry!(FocusNode: agents(AgentEffect::Window).unbound());
+
+    /// Follow a node's single-target relationship (a manager, a parent folder) hop after hop, to
+    /// the end of its chain, as ⌥↵ does on the selected one: `relationship` with its direction
+    /// from the node (`out:ReportsTo`), whose pill the node shows; none, the relationship the
+    /// node was reached through.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio_canvas)]
+    pub struct FollowFrom {
+        pub type_name: String,
+        pub id: String,
+        #[serde(default)]
+        pub relationship: Option<String>,
+    }
+    entry!(FollowFrom: agents(AgentEffect::Window).unbound());
+
+    /// Zoom the canvas to `zoom` around the middle of its view, as the zoom keys step it: 1 draws
+    /// the chips at their own size and 2 is the closest; the farthest is a little past the zoom
+    /// that fits the whole walk.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = studio_canvas)]
+    pub struct ZoomTo {
+        pub zoom: f32,
+    }
+    entry!(ZoomTo: agents(AgentEffect::Window).unbound());
 }
 
 pub mod ontology {

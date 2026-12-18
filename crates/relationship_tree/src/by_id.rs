@@ -55,6 +55,18 @@ impl RelationshipTree {
         cx: &mut Context<Self>,
     ) {
         let expansion = &action.expansion;
+        if let Some(reason) = expansion.depth_refusal() {
+            match studio_workspace::workspace_for(window) {
+                Some(workspace) => studio_workspace::toast_from(
+                    &workspace.downgrade(),
+                    studio_workspace::ToastKind::Error,
+                    reason,
+                    cx,
+                ),
+                None => studio_actions::registry::decline(reason, cx),
+            }
+            return;
+        }
         let nodes = self.target_nodes(&expansion.nodes);
         if nodes.is_empty() {
             return;
@@ -69,12 +81,13 @@ impl RelationshipTree {
             .max(1);
         let exploration = self.exploration.clone();
         let relationships = expansion.relationships.clone();
-        let (depth, confirm) = (expansion.depth.max(1), expansion.confirm);
+        let (depth, confirm) = (expansion.depth, expansion.confirm);
         let asks = plan.opening.asks() && !confirm;
         let (opening_nodes, opening_reads) = (plan.opening.nodes, plan.opening.reads);
+        let ask = studio_workspace::second_level_question(window);
         let expand = move |_: &mut Window, cx: &mut App| {
             exploration.update(cx, |e, cx| {
-                e.expand_planned(&plan, relationships, depth, limit, confirm, cx)
+                e.expand_planned(&plan, relationships, depth, limit, confirm, Some(ask), cx)
             });
         };
         if asks {

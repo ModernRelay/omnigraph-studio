@@ -8,6 +8,10 @@ use url::Url;
 /// The links' scheme.
 pub const SCHEME: &str = "omnigraph-studio";
 
+/// The parameter of a `type` link that holds what its tab shows: the view, as JSON (spec 055,
+/// Tab state).
+pub const SHOWS: &str = "shows";
+
 /// Where a link points: a graph, by its address, and optionally a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -55,6 +59,7 @@ pub fn link_to(target: &Target, link: Option<&Link>) -> String {
                 thing,
                 view,
                 at_commit,
+                shows,
             }) => {
                 match thing {
                     Thing::Schema => {}
@@ -76,6 +81,12 @@ pub fn link_to(target: &Target, link: Option<&Link>) -> String {
                 }
                 if let Some(commit) = at_commit {
                     query.append_pair("at", commit);
+                }
+                // A tab of a type's rows: what it shows of them, as a saved view is written.
+                if let Some(shows) = shows
+                    && let Ok(json) = serde_json::to_string(shows)
+                {
+                    query.append_pair(SHOWS, &json);
                 }
             }
         }
