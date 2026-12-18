@@ -156,9 +156,19 @@ impl TipContent {
         }
     }
 
-    /// How many lines it takes: the title, the line under it, and the detail row.
+    /// How many lines it takes: the title, as many as it wraps to (a hover card's is one line,
+    /// cut), the line under it, and the detail row.
     fn lines(&self) -> usize {
-        1 + usize::from(self.meta.is_some()) + 2 * usize::from(self.detail.is_some())
+        let title = match self.detail {
+            Some(_) => 1,
+            None => self
+                .title
+                .chars()
+                .count()
+                .div_ceil(size::TOOLTIP_LINE_CHARS)
+                .max(1),
+        };
+        title + usize::from(self.meta.is_some()) + 2 * usize::from(self.detail.is_some())
     }
 
     /// The tooltip as a view at the pointer, for [`Tipped::tip_fn`], which hangs it from the
@@ -704,5 +714,16 @@ mod tests {
             place(far, 1, Some(region), viewport),
             place(far, 1, None, viewport)
         );
+    }
+
+    /// A title longer than a line holds is counted as the lines it wraps to, so a control just
+    /// above a region does not hang a wrapped tooltip over it, counted as one line (spec 056,
+    /// #236's text pass: the "Looking at" chip's tooltip lay on the approval card).
+    #[test]
+    fn a_wrapped_title_counts_its_lines() {
+        assert_eq!(tooltip("Scroll to the end").lines(), 1);
+        let long = "a".repeat(size::TOOLTIP_LINE_CHARS + 1);
+        assert_eq!(tooltip(long.clone()).lines(), 2);
+        assert_eq!(tooltip(long).meta("under").lines(), 3);
     }
 }

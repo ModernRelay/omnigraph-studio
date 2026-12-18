@@ -281,6 +281,9 @@ pub mod size {
     pub const TOOLTIP_WIDTH: f32 = 288.;
     /// A one-line tooltip's height, which decides whether one fits below its control.
     pub const TOOLTIP_HEIGHT: f32 = 28.;
+    /// The fewest characters of a tooltip's title that a line of [`TOOLTIP_WIDTH`] holds,
+    /// counted short: a longer title is taken to wrap, so its height is not undercounted.
+    pub const TOOLTIP_LINE_CHARS: usize = 32;
     /// How far Zed's own tooltip view sets itself from the pointer (`pl_2`, `pt_2p5`), pulled
     /// back when Studio anchors one of them.
     pub const ZED_TOOLTIP_INSET: (f32, f32) = (8., 10.);
