@@ -46,7 +46,7 @@ mod supervise;
 pub use assembler::{Action, Assembler, Program, STALL_AFTER, TurnState, Violation};
 pub use budget::{BUDGET, Budget};
 pub use clock::{Clock, SystemClock};
-pub use commands::{COMMANDS, Does, KnownCommands, does};
+pub use commands::{COMMANDS, Does, KnownCommands, UnaskedLine, does};
 pub use delta::Delta;
 pub use demo::{DEMO_PROMPT, DemoProvider, demo_recordings};
 pub use detect::{Detect, Found, Version, detect};
@@ -131,8 +131,9 @@ pub struct Policy {
 /// data without asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unasked {
-    /// Claude Code's permission rules: `Bash(<command> *)` for each command, given with
-    /// `--allowedTools`, and an ask rule for each option that writes, in Studio's own
+    /// Claude Code's permission rules: `Bash(<command> *)` for each command, and the exact
+    /// `Bash(<command>)` for one known only alone (`omnigraph --help`), given with
+    /// `--allowedTools`; and an ask rule for each option that writes, in Studio's own
     /// `--settings` (it has no flag for ask rules, and an ask rule wins over an allow rule).
     BashRules,
     /// Nothing is pre-approved: the access asks about nothing anyway (Full access), or its
@@ -150,7 +151,13 @@ impl Unasked {
                 let allow: Vec<String> = COMMANDS
                     .iter()
                     .flat_map(KnownCommands::unasked)
-                    .map(|command| format!("Bash({command} *)"))
+                    .map(|command| {
+                        if command.alone {
+                            format!("Bash({})", command.line)
+                        } else {
+                            format!("Bash({} *)", command.line)
+                        }
+                    })
                     .collect();
                 let ask: Vec<String> = COMMANDS
                     .iter()
@@ -188,7 +195,7 @@ impl Unasked {
                             let each: Vec<String> = row
                                 .unasked()
                                 .iter()
-                                .map(|line| line.trim_start_matches(&program).to_owned())
+                                .map(|command| command.line.trim_start_matches(&program).to_owned())
                                 .collect();
                             format!("the {} CLI's {}", row.program, each.join(", "))
                         };

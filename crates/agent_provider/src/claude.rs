@@ -1277,7 +1277,7 @@ mod tests {
 
     /// Spec 056, "Fewer cards under Ask first": while the person lets programs control Studio,
     /// Ask first starts Claude Code allowing `omnigraph-studio` and the `omnigraph` CLI's read
-    /// commands, with an ask rule for each option that makes one write; with control off, or with
+    /// commands, its help among them (`--help` exactly), with an ask rule for each option that makes one write; with control off, or with
     /// Full access, none of it.
     #[test]
     fn ask_first_allows_studio_and_cli_reads_only_while_control_is_on() {
@@ -1308,9 +1308,13 @@ mod tests {
             "Bash(omnigraph query *)",
             "Bash(omnigraph schema show *)",
             "Bash(omnigraph branch list *)",
+            "Bash(omnigraph help *)",
+            // Exact: `omnigraph --help` and nothing after it.
+            "Bash(omnigraph --help)",
         ] {
             assert!(rules.contains(&rule), "{rule} in {allowed}");
         }
+        assert!(!allowed.contains("--help *"), "{allowed}");
         let settings: serde_json::Value =
             serde_json::from_str(&value(&on, "--settings").expect("its ask rules")).unwrap();
         assert_eq!(
@@ -1337,7 +1341,7 @@ mod tests {
     /// a rule for one of them, matches none of the commands allowed.
     #[test]
     fn no_write_is_allowed_without_asking() {
-        let allowed: Vec<String> = crate::COMMANDS
+        let allowed: Vec<crate::UnaskedLine> = crate::COMMANDS
             .iter()
             .flat_map(crate::KnownCommands::unasked)
             .collect();
@@ -1364,11 +1368,12 @@ mod tests {
             "omnigraph cluster",
             "omnigraph changes",
             "omnigraph credentials",
+            "omnigraph mutate --help",
+            "omnigraph --help mutate",
         ] {
             assert!(
-                !allowed
-                    .iter()
-                    .any(|command| write == command || write.starts_with(&format!("{command} "))),
+                !allowed.iter().any(|command| write == command.line
+                    || !command.alone && write.starts_with(&format!("{} ", command.line))),
                 "{write} would run without asking"
             );
         }

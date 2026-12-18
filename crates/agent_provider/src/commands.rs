@@ -46,6 +46,10 @@ pub struct KnownCommands {
     /// Its commands, by their words, each with what it does. One not here does what Studio
     /// cannot tell.
     pub commands: &'static [(&'static str, Does)],
+    /// Commands known only alone, with nothing after them, each with what it does: one with
+    /// more words after it is not this command (`omnigraph --help` reads, `omnigraph --help …`
+    /// is what Studio cannot tell), and its rule matches it exactly.
+    pub alone: &'static [(&'static str, Does)],
     /// Options that make any of its commands write, wherever they are on the line.
     pub writes_with: &'static [&'static str],
     /// Whether all of it runs without asking, its commands listed or not, as all it can do is
@@ -74,6 +78,7 @@ pub const COMMANDS: &[KnownCommands] = &[
             ("help", ReadsStudio),
             ("--help", ReadsStudio),
         ],
+        alone: &[],
         writes_with: &[],
         unasked_whole: true,
         why: "it only shows and opens things in Studio's windows",
@@ -85,7 +90,11 @@ pub const COMMANDS: &[KnownCommands] = &[
     // Its writes, each by its own help. Not here, as what they do depends on their arguments or
     // Studio has not checked it: `export` and `blob get` (stdout or a file), `changes`
     // (streams), `schema plan`, `alias`, `studio`, `mcp`, `organization`, `policy`,
-    // `credentials export|status`, `cluster`'s reads, and the rest.
+    // `credentials export|status`, `cluster`'s reads, and the rest. Its help: `help …` is
+    // clap's help subcommand, which prints the help of the commands it names and runs none
+    // (`omnigraph help mutate` prints `mutate`'s usage); `--help` alone prints the CLI's. A
+    // command's own `--help` is that command here, a write for a write: Studio claims no more
+    // than the table's words show.
     KnownCommands {
         program: "omnigraph",
         commands: &[
@@ -107,6 +116,7 @@ pub const COMMANDS: &[KnownCommands] = &[
             ("catalogue", ReadsGraph),
             ("skill show", ReadsGraph),
             ("version", ReadsGraph),
+            ("help", ReadsGraph),
             ("mutate", Writes),
             ("load", Writes),
             ("init", Writes),
@@ -147,23 +157,43 @@ pub const COMMANDS: &[KnownCommands] = &[
             ("cluster cancel", Writes),
             ("skill export", Writes),
         ],
+        alone: &[("--help", ReadsGraph)],
         writes_with: &["--stats", "--claim"],
         unasked_whole: false,
         why: "they only read",
     },
 ];
 
+/// A command that runs without asking, as typed (`omnigraph query`): with whatever follows it,
+/// or, `alone`, only with nothing after it (`omnigraph --help`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnaskedLine {
+    pub line: String,
+    pub alone: bool,
+}
+
 impl KnownCommands {
-    /// Each command of it that runs without asking, as typed: the program alone when all of it
-    /// does, else each command that changes no data (`omnigraph query`).
-    pub fn unasked(&self) -> Vec<String> {
+    /// Each command of it that runs without asking: the program when all of it does, else
+    /// each command that changes no data, those known only alone among them.
+    pub fn unasked(&self) -> Vec<UnaskedLine> {
         if self.unasked_whole {
-            return vec![self.program.to_owned()];
+            return vec![UnaskedLine {
+                line: self.program.to_owned(),
+                alone: false,
+            }];
         }
+        let line = |alone: bool| {
+            move |(command, _): &(&str, Does)| UnaskedLine {
+                line: format!("{} {command}", self.program),
+                alone,
+            }
+        };
+        let changes_no_data = |(_, does): &&(&str, Does)| does.changes_no_data();
         self.commands
             .iter()
-            .filter(|(_, does)| does.changes_no_data())
-            .map(|(command, _)| format!("{} {command}", self.program))
+            .filter(changes_no_data)
+            .map(line(false))
+            .chain(self.alone.iter().filter(changes_no_data).map(line(true)))
             .collect()
     }
 
@@ -171,16 +201,22 @@ impl KnownCommands {
     /// commands they start with, or what Studio cannot tell; and a write when an option that
     /// writes is among them.
     fn does(&self, words: &[String]) -> Does {
-        let known = self
-            .commands
+        let alone = self
+            .alone
             .iter()
-            .filter(|(command, _)| {
-                let command: Vec<&str> = command.split(' ').collect();
-                words.len() >= command.len()
-                    && command.iter().zip(words).all(|(want, word)| want == word)
-            })
-            .max_by_key(|(command, _)| command.split(' ').count())
+            .find(|(command, _)| command.split(' ').eq(words.iter().map(String::as_str)))
             .map(|(_, does)| *does);
+        let known = alone.or_else(|| {
+            self.commands
+                .iter()
+                .filter(|(command, _)| {
+                    let command: Vec<&str> = command.split(' ').collect();
+                    words.len() >= command.len()
+                        && command.iter().zip(words).all(|(want, word)| want == word)
+                })
+                .max_by_key(|(command, _)| command.split(' ').count())
+                .map(|(_, does)| *does)
+        });
         let Some(does) = known else {
             return Does::Unknown;
         };
@@ -328,6 +364,17 @@ mod tests {
             ("omnigraph branch list", ReadsGraph),
             ("omnigraph branch merge-base a b", ReadsGraph),
             ("omnigraph version", ReadsGraph),
+            // Its help: `help …` names commands and runs none; `--help` alone. A command's own
+            // `--help` is that command, a write for a write.
+            ("omnigraph --help", ReadsGraph),
+            ("omnigraph help", ReadsGraph),
+            ("omnigraph help mutate", ReadsGraph),
+            ("omnigraph help branch create", ReadsGraph),
+            ("omnigraph query --help", ReadsGraph),
+            ("omnigraph mutate --help", Writes),
+            ("omnigraph branch create --help", Writes),
+            ("omnigraph --help mutate", Does::Unknown),
+            ("omnigraph help --stats out.json", Writes),
             ("omnigraph query -e 'x' --stats out.json", Writes),
             ("omnigraph query -e 'x' --stats=out.json", Writes),
             ("omnigraph branch list --claim", Writes),
@@ -402,18 +449,53 @@ mod tests {
             .iter()
             .find(|row| row.program == "omnigraph-studio")
             .unwrap();
-        assert_eq!(studio.unasked(), ["omnigraph-studio"]);
+        assert_eq!(
+            studio.unasked(),
+            [UnaskedLine {
+                line: "omnigraph-studio".to_owned(),
+                alone: false
+            }]
+        );
         let cli = COMMANDS
             .iter()
             .find(|row| row.program == "omnigraph")
             .unwrap();
         let unasked = cli.unasked();
-        for (command, said) in cli.commands {
-            let line = format!("omnigraph {command}");
-            assert_eq!(unasked.contains(&line), said.changes_no_data(), "{line}");
-            assert_eq!(does(&line), *said, "{line}");
+        for (commands, alone) in [(cli.commands, false), (cli.alone, true)] {
+            for (command, said) in commands {
+                let line = format!("omnigraph {command}");
+                let unasked_line = UnaskedLine {
+                    line: line.clone(),
+                    alone,
+                };
+                assert_eq!(
+                    unasked.contains(&unasked_line),
+                    said.changes_no_data(),
+                    "{line}"
+                );
+                assert_eq!(does(&line), *said, "{line}");
+            }
         }
-        assert!(unasked.contains(&"omnigraph query".to_owned()));
-        assert!(!unasked.iter().any(|line| line.contains("target add")));
+        let alone: Vec<&str> = unasked
+            .iter()
+            .filter(|command| command.alone)
+            .map(|command| command.line.as_str())
+            .collect();
+        assert_eq!(alone, ["omnigraph --help"]);
+        assert!(
+            unasked
+                .iter()
+                .any(|command| command.line == "omnigraph query")
+        );
+        assert!(
+            unasked
+                .iter()
+                .any(|command| command.line == "omnigraph help")
+        );
+        assert!(
+            !unasked
+                .iter()
+                .any(|command| command.line.contains("target add"))
+        );
     }
 }
