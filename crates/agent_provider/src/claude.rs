@@ -756,10 +756,17 @@ impl Claude {
             Ok(decoded) => decoded,
             Err(why) => return self.refuse(out, &request_id, tool_id.as_deref(), &tool, &why),
         };
-        let reason = request
-            .get("decision_reason")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        // What the agent said the request is for (a command's description), then why Claude
+        // Code asks, each a line of the card's details; the title stays a few words.
+        let said: Vec<&str> = [
+            purpose(&tool, &input),
+            request.get("decision_reason").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|said| !said.trim().is_empty())
+        .collect();
+        let reason = (!said.is_empty()).then(|| said.join("\n"));
         out.emit(Delta::Approval {
             approval: Approval {
                 id: InteractionId::of_program(request_id.clone(), 0),
@@ -994,14 +1001,10 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
             if cwd.is_empty() {
                 return Err("Studio does not know the folder its shell started in".to_owned());
             }
-            let title = input
-                .get("description")
-                .and_then(Value::as_str)
-                .filter(|title| !title.is_empty())
-                .unwrap_or("Run this command?")
-                .to_owned();
+            // A few words, never the agent's description, which can run to a sentence: that is
+            // the card's first detail ([`purpose`]).
             Ok((
-                title,
+                "Run a command".to_owned(),
                 Operation::Command {
                     command: command.to_owned(),
                     cwd: cwd.to_owned(),
@@ -1040,10 +1043,7 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            Ok((
-                format!("{name} {}", file(path)),
-                Operation::Files { changes },
-            ))
+            Ok((format!("Edit {}", file(path)), Operation::Files { changes }))
         }
         "Write" => {
             let path = required(input, "file_path")?;
@@ -1125,9 +1125,18 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
         "" => Err("it named no tool".to_owned()),
         other => {
             let presentation = describe(other, input).presentation;
+            let title = match other {
+                "WebFetch" => input
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .and_then(host)
+                    .map_or_else(|| "Fetch a page".to_owned(), |host| format!("Fetch {host}")),
+                "WebSearch" => "Search the web".to_owned(),
+                _ => presentation.title.unwrap_or_else(|| other.to_owned()),
+            };
             let input = serde_json::to_string_pretty(input).map_err(|error| error.to_string())?;
             Ok((
-                presentation.title.unwrap_or_else(|| other.to_owned()),
+                title,
                 Operation::Tool {
                     name: other.to_owned(),
                     input,
@@ -1135,6 +1144,24 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
             ))
         }
     }
+}
+
+/// What the agent says a request of tool `name` is for, when it says: a command's description.
+fn purpose<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+    match name {
+        "Bash" => input.get("description").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// The host a URL names, for a title ("Fetch docs.omnigraph.dev"); `None` when it names none.
+fn host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    (!host.is_empty()).then_some(host)
 }
 
 /// Every question `AskUserQuestion` asks, each keyed by its prompt, which its answer names.
@@ -1375,6 +1402,46 @@ mod tests {
                     every_match: false,
                 }]
             }
+        );
+    }
+
+    /// An approval's title says what will happen in a few words (spec 056, text pass of
+    /// 2026-12-18): a command is "Run a command", whatever the agent wrote of it, which is the
+    /// card's first detail instead; an edit names its file; a fetch names its host.
+    #[test]
+    fn an_approvals_title_is_a_few_words_and_the_agents_description_a_detail() {
+        let title = |name: &str, input: Value| operation(name, &input, "/work").unwrap().0;
+        let bash = json!({"command": "omnigraph query", "description": "Filter projects by status with the Omnigraph CLI"});
+        assert_eq!(title("Bash", bash.clone()), "Run a command");
+        assert_eq!(
+            purpose("Bash", &bash),
+            Some("Filter projects by status with the Omnigraph CLI")
+        );
+        assert_eq!(
+            title(
+                "MultiEdit",
+                json!({"file_path": "/src/cards.rs", "edits": [{"old_string": "a", "new_string": "b"}]})
+            ),
+            "Edit cards.rs"
+        );
+        assert_eq!(
+            title(
+                "WebFetch",
+                json!({"url": "https://docs.omnigraph.dev/cli?x=1", "prompt": "?"})
+            ),
+            "Fetch docs.omnigraph.dev"
+        );
+        assert_eq!(
+            title("WebFetch", json!({"url": "", "prompt": "?"})),
+            "Fetch a page"
+        );
+        assert_eq!(
+            title("WebSearch", json!({"query": "omnigraph"})),
+            "Search the web"
+        );
+        assert_eq!(
+            host("http://user@example.com:8080/a"),
+            Some("example.com:8080")
         );
     }
 
