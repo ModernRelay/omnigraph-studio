@@ -1835,7 +1835,7 @@ fn add_view_rows(
     };
     for view in settings.graph_views(&graph) {
         candidates.push(Candidate {
-            label: view.name.clone(),
+            label: view.name().to_owned(),
             key: format!("view:{}", view.key()),
             group: Group::View,
         });
@@ -2743,7 +2743,7 @@ mod tests {
                 &graph,
                 studio_settings::SavedView {
                     id: "v1".into(),
-                    name: "Founders".into(),
+                    name: Some("Founders".into()),
                     type_name: "Person".into(),
                     ..Default::default()
                 },

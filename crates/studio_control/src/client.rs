@@ -7,7 +7,7 @@
 //! omnigraph-studio actions [--json]
 //! omnigraph-studio describe <name> [--json]
 //! omnigraph-studio view [--window W] [--json]
-//! omnigraph-studio do <name> [key=value …] [--args JSON] [--window W] [--json]
+//! omnigraph-studio do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
 //! omnigraph-studio events
 //! omnigraph-studio skill show
 //! ```
@@ -45,7 +45,7 @@ Commands that talk to the running Studio through its control socket, while
 Settings › Control › Allow other programs, such as agents, to control Studio
 is on (as it is unless turned off):
   view [--window W] [--json]       What Studio's windows show, by identifiers
-  do <name> [key=value …] [--args JSON] [--window W] [--json]
+  do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
                                    Run an action offered to agents
   events                           A line {\"revision\": n} each time what `view`
                                    describes changes
@@ -164,6 +164,8 @@ struct Parsed {
     positional: Vec<String>,
     json: bool,
     window: Option<String>,
+    /// The tab a `do` runs its action in, as its keyboard would.
+    tab: Option<String>,
     args: Option<String>,
 }
 
@@ -183,10 +185,13 @@ impl Parsed {
             match arg.as_str() {
                 "--json" => parsed.json = true,
                 "--window" => parsed.window = Some(value("--window")?),
+                "--tab" => parsed.tab = Some(value("--tab")?),
                 "--args" => parsed.args = Some(value("--args")?),
                 option if option.starts_with("--") => {
                     if let Some(window) = option.strip_prefix("--window=") {
                         parsed.window = Some(window.to_owned());
+                    } else if let Some(tab) = option.strip_prefix("--tab=") {
+                        parsed.tab = Some(tab.to_owned());
                     } else if let Some(args) = option.strip_prefix("--args=") {
                         parsed.args = Some(args.to_owned());
                     } else {
@@ -221,6 +226,9 @@ impl Parsed {
                 }
                 Ok(())
             };
+        if parsed.tab.is_some() && parsed.command != "do" {
+            return Err(format!("`{}` takes no --tab.", parsed.command));
+        }
         match parsed.command.as_str() {
             "help" | "--help" => takes(false, false, false, 0..=0)?,
             "actions" => takes(true, false, false, 0..=0)?,
@@ -749,7 +757,7 @@ fn run_action(
             crate::registry_revision()
         )?;
     }
-    let params = json!({"name": name, "args": args, "window": parsed.window});
+    let params = json!({"name": name, "args": args, "window": parsed.window, "tab": parsed.tab});
     match socket.call("do", params) {
         Ok(Ok(result)) => {
             if parsed.json {
@@ -791,6 +799,7 @@ fn summary(name: &str, result: &Value) -> String {
     for (key, verb) in [
         ("tabs_opened", "opened"),
         ("tabs_closed", "closed"),
+        ("tabs_changed", "changed"),
         ("views_created", "created view"),
         ("views_changed", "changed view"),
     ] {

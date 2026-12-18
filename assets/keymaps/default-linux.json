@@ -304,6 +304,12 @@
     }
   },
   {
+    "context": "TypeTable && !editing",
+    "bindings": {
+      "alt-enter": "studio_table::OpenCellLink"
+    }
+  },
+  {
     "context": "Tree",
     "bindings": {
       "up": "studio_tree::SelectPrevious",

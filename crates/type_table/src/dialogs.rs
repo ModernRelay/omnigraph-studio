@@ -1748,7 +1748,7 @@ impl SaveViewModal {
         }
         let graph = self.graph.clone();
         let view = studio_settings::SavedView {
-            name: name.clone(),
+            name: Some(name.clone()),
             ..self.view.clone()
         };
         let type_name = view.type_name.clone();
@@ -1756,7 +1756,7 @@ impl SaveViewModal {
         let saved = studio_settings::StudioSettings::get(cx)
             .graph_views(&self.graph)
             .iter()
-            .find(|view| view.type_name == type_name && view.name == name)
+            .find(|view| view.type_name == type_name && view.name() == name)
             .map(studio_settings::SavedView::key);
         if let (Some(table), Some(id)) = (self.table.as_ref(), saved) {
             table.tell(Told::BecameView(id), cx);
@@ -1769,7 +1769,7 @@ impl SaveViewModal {
         studio_settings::StudioSettings::get(cx)
             .graph_views(&self.graph)
             .iter()
-            .any(|view| view.name == name && view.type_name != self.view.type_name)
+            .any(|view| view.name() == name && view.type_name != self.view.type_name)
     }
 }
 
