@@ -107,6 +107,22 @@ pub fn first_line(text: &str) -> String {
     line
 }
 
+/// The destination of the first link in the value's first line, the line a table cell shows:
+/// an inline link (`[text](url)`) or an autolink (`<url>`), as the markdown renderer opens it
+/// from a node's page. A link further down is not the cell's, since the cell does not show it.
+pub fn link_in_first_line(text: &str) -> Option<String> {
+    let line_end = text.find('\n').unwrap_or(text.len());
+    Parser::new_ext(text, PARSE_OPTIONS)
+        .into_offset_iter()
+        .take_while(|(_, range)| range.start < line_end)
+        .find_map(|(event, _)| match event {
+            Event::Start(Tag::Link { dest_url, .. }) if !dest_url.trim().is_empty() => {
+                Some(dest_url.trim().to_owned())
+            }
+            _ => None,
+        })
+}
+
 /// Whether text held in pieces, `len` bytes in all (an editor's buffer, chunk by chunk), is
 /// `text`: compared where it lies, so a keystroke copies none of it.
 pub fn pieces_are<'a>(len: usize, pieces: impl IntoIterator<Item = &'a str>, text: &str) -> bool {
@@ -157,6 +173,38 @@ mod tests {
         // Strikethrough is markup, as the renderer draws it.
         assert!(!is_plain("~~Acme~~ Initech"));
         assert_eq!(first_line("~~old~~\nnew"), "old…");
+    }
+
+    #[test]
+    fn a_cell_opens_the_first_link_of_its_first_line() {
+        assert_eq!(
+            link_in_first_line("[WhatsApp +92 333 1524862](whatsapp://send?phone=923331524862)")
+                .as_deref(),
+            Some("whatsapp://send?phone=923331524862")
+        );
+        assert_eq!(
+            link_in_first_line("<https://example.com/a>").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            link_in_first_line("see [docs](https://example.com) and [more](https://more.example)")
+                .as_deref(),
+            Some("https://example.com"),
+            "the first link"
+        );
+        assert_eq!(
+            link_in_first_line("**Call** [the office](tel:+922135372020)").as_deref(),
+            Some("tel:+922135372020")
+        );
+        // Plain text, a bare address the parser does not link, and a link the cell does not
+        // show open nothing.
+        assert_eq!(link_in_first_line("Ada Lovelace"), None);
+        assert_eq!(link_in_first_line("https://example.com"), None);
+        assert_eq!(
+            link_in_first_line("Notes\n\nsee [docs](https://example.com)"),
+            None
+        );
+        assert_eq!(link_in_first_line("[empty]()"), None);
     }
 
     #[test]

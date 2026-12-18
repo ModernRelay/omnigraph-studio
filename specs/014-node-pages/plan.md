@@ -267,6 +267,15 @@ draws what differs).
   click edits a one-line value in the cell; a value with a line break or markup opens in the
   editor (below), read at the table's commit, since a one-line cell editor would flatten it.
   The cell's ⤢ or ⌘⇧↵ opens any text there (spec 004, Editing).
+- **A link a cell shows opens from the table.** When the first line a cell shows holds a link
+  (an inline link `[text](url)` or an autolink `<url>`), the cell reads in the accent and ⌥-click
+  or ⌥↵ (`studio_table::OpenCellLink`) opens the first such link with the system, as a click on
+  it opens it on the page (Zed's `markdown` calls `cx.open_url`). The table keeps one click
+  handler for the grid: ⌥-click is decided in `click_cell` from the cell's value, and whether a
+  cell is a link is made once with its text (`CellText::link`), so no frame parses a value
+  twice. A plain click still only moves the cursor, and ⌘-click and ⇧-click still pick rows.
+  Contact links such as `[WhatsApp +92 …](whatsapp://send?phone=92…)` or `[Call …](tel:+…)` open
+  in the app the system names for them.
 - **On the page** a value renders (Zed's `markdown`, as agent replies render). A click on it or
   ↵ edits it in place: Zed's `Editor` in full mode, soft-wrapped, growing with its text,
   highlighted with `tree-sitter-md`; ⌘↵ or leaving it ends the edit into the draft. A segmented
@@ -453,6 +462,7 @@ draws what differs).
 | 2026-10-16 | Plain text keeps its lines when rendered as markdown | `crates/markdown/src/markdown.rs:3292-3295` at Zed `v1.23.2` | `MarkdownStyle::soft_break_as_hard_break` renders a soft break as a line break |
 | 2026-10-16 | `markdown_preview` cannot be used as it is | `crates/markdown_preview/Cargo.toml` at Zed `v1.23.2` | Depends on `workspace` and `project` |
 | 2026-11-09 | A page hides the relationships with none until its eye shows them, and Collapse all closes every group; the peek keeps its Empty row | `type_table` `relationships_with_none_fold_away_until_asked_for`; `only_the_groups_drawn_are_read_and_scrolling_reads_the_rest_once` with them shown | Pass. Not yet checked in the running app |
+| 2026-12-18 | A link a cell shows opens from the table | `studio_ui` `a_cell_opens_the_first_link_of_its_first_line` (also run standalone against `pulldown-cmark` 0.13.6 with Zed's `PARSE_OPTIONS` at `87d09998c570`); `type_table` `alt_click_opens_the_link_a_text_cell_shows` and `open_link_is_offered_on_a_cell_that_shows_one` (`TestPlatform::opened_url`); Zed `crates/markdown/src/markdown.rs` at `87d09998c570` opens a clicked link with `cx.open_url` and filters no scheme | The first link of the first line opens, a link below it does not, a bare address the parser does not link does not; a plain click opens nothing; ⌥-click on plain text is a plain click; ⌥↵ is offered only on a cell that shows a link |
 
 ## Corrections
 
