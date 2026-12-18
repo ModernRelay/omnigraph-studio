@@ -104,16 +104,16 @@ fn account_row(
             (
                 signed_in_line(account.as_deref(), service),
                 h_flex()
-                    .gap(px(space::XS))
+                    .gap(px(space::SM))
                     .child(
-                        ds::row_icon_button(("cloud-refresh", id), IconName::RotateCw)
+                        ds::icon_button(("cloud-refresh", id), IconName::RotateCw)
                             .tip(ds::tooltip("Read the organizations and clusters again"))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 refresh.update(cx, |p, cx| p.read_clusters(cx))
                             })),
                     )
                     .child(
-                        ds::control_pill(ds::button(("cloud-sign-out", id), "Sign out"))
+                        ds::button(("cloud-sign-out", id), "Sign out")
                             .style(ButtonStyle::Outlined)
                             .tip(ds::tooltip(
                                 "Forgets this sign-in for every organization, and its clusters' \
@@ -130,7 +130,7 @@ fn account_row(
         }
         SignIn::Waiting { service } => (
             format!("Finish signing in at {service} in your browser."),
-            ds::control_pill(ds::button(("cloud-cancel", id), "Cancel"))
+            ds::button(("cloud-cancel", id), "Cancel")
                 .style(ButtonStyle::Outlined)
                 .on_click(
                     cx.listener(move |_, _, _, cx| p.update(cx, |p, cx| p.cancel_sign_in(cx))),
@@ -152,7 +152,7 @@ fn account_row(
             div()
                 .debug_selector(|| "cloud-sign-in-again".into())
                 .child(
-                    ds::control_pill(ds::button(("cloud-sign-in-again", id), "Try again"))
+                    ds::button(("cloud-sign-in-again", id), "Try again")
                         .style(ButtonStyle::Outlined)
                         .on_click(
                             cx.listener(move |_, _, _, cx| p.update(cx, |p, cx| p.sign_in(cx))),
@@ -175,18 +175,18 @@ fn account_row(
                     }
                 }),
                 h_flex()
-                    .gap(px(space::XS))
+                    .gap(px(space::SM))
                     .when(waitlist, |row| {
                         row.child(div().debug_selector(|| "waitlist-settings".into()).child(
-                            ds::control_pill(command_palette::waitlist::link(
+                            command_palette::waitlist::link(
                                 ("cloud-waitlist", id),
                                 command_palette::waitlist::Surface::Settings,
                                 false,
-                            )),
+                            ),
                         ))
                     })
                     .child(
-                        ds::control_pill(ds::action_button(("cloud-sign-in", id), "Sign in"))
+                        ds::action_button(("cloud-sign-in", id), "Sign in")
                             .tip(ds::tooltip(format!("Opens {host} in your browser")))
                             .on_click(
                                 cx.listener(move |_, _, _, cx| p.update(cx, |p, cx| p.sign_in(cx))),

@@ -2909,14 +2909,21 @@ pub fn setting_row(
         )
 }
 
-/// A menu's trigger in a column it fills (a setting's control): the chosen value, cut short
-/// with "…" when the column is narrower than it, and in full in its tooltip.
-pub fn select_trigger(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+/// A menu's trigger in a column it fills (a setting's control): a [`value_select`], the
+/// inspector's menu, at its height and text size, its chosen value cut short with "…" when the
+/// column is narrower than it. The tooltip says the value in full, or `tip` where the value
+/// shown is a short form of it (a model's name without its provider).
+pub fn select_trigger(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tip: Option<SharedString>,
+) -> Button {
     let label = label.into();
-    control_select(id, label.clone())
+    let tip = tip.unwrap_or_else(|| label.clone());
+    value_select(id, label)
         .full_width()
         .truncate()
-        .tip(tooltip(label))
+        .tip(tooltip(tip))
 }
 
 /// One key of a shortcut as Studio names it: what text that names the shortcut writes, and
@@ -3352,18 +3359,6 @@ pub fn value_select(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
     button(id, label)
         .variant(button::Variant::Outline)
         .end_icon(Icon::new(IconName::ChevronDown))
-}
-
-/// A labelled button at a control's height, still a pill: among controls that line up on one
-/// edge at one height, as a setting's are (a segmented track, a stepper, a field), where it is
-/// not beside a field ([`control_button`]).
-pub fn control_pill(button: Button) -> Button {
-    button.size(ButtonSize::Medium)
-}
-
-/// A [`value_select`] among controls that line up ([`control_pill`]).
-pub fn control_select(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    control_pill(value_select(id, label))
 }
 
 /// The × that removes a value (a neighbour's relationship): a row's icon button, quiet, shown
@@ -4127,7 +4122,7 @@ mod tests {
                     "A menu whose value is cut short.",
                     gpui::div()
                         .w_full()
-                        .child(select_trigger("menu-trigger", long)),
+                        .child(select_trigger("menu-trigger", long, None)),
                     None,
                 ))
                 .child(setting_row(

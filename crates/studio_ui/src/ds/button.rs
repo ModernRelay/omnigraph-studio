@@ -356,6 +356,9 @@ pub struct Button {
     label_hidden: bool,
     /// The label cut short with "…" when the button is narrower than it, the end icon kept.
     truncate: bool,
+    /// Muted text after the label that is never cut short: what a person chooses by, where
+    /// the label may be cut (a model's price after its name).
+    detail: Option<SharedString>,
 }
 
 impl Button {
@@ -374,6 +377,7 @@ impl Button {
             value: None,
             label_hidden: false,
             truncate: false,
+            detail: None,
         }
     }
 
@@ -383,6 +387,12 @@ impl Button {
     /// and the end icon at the end, as a select box's.
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
+        self
+    }
+
+    /// Muted text after the label, kept whole however short the label is cut ([`Self::truncate`]).
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
         self
     }
 
@@ -631,6 +641,15 @@ impl RenderOnce for Button {
                             })),
                     )
                 })
+                .children(self.detail.map(|detail| {
+                    div().flex_none().child(
+                        Label::new(detail)
+                            .color(Color::Muted)
+                            .weight(ds::text::weight::BODY)
+                            .size(label_size(size))
+                            .single_line(),
+                    )
+                }))
                 .children(self.end_icon.map(end_icon)),
         )
     }
