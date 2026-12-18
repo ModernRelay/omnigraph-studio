@@ -106,8 +106,9 @@ What is not particular to a chat is a design-system primitive, shown in the desi
 - `studio_ui::ds::timeline`: a tile with a mark that trades places with a chevron
   (`tile_morph`), the rail and its painted branch (`step`, `rail_from_heading`).
 - `ds::working_mark`, `ds::gauge_ring` (`size::GAUGE`), `ds::floating_card` over
-  `ds::bottom_fade` (`size::BOTTOM_FADE`), `ds::request_card` (an approval), and
-  `ds::icon::chevron` (a chevron turned by a fold's progress).
+  `ds::bottom_fade` (`size::BOTTOM_FADE`), `ds::request_card` (an approval: its title, one
+  Details disclosure, its answers; Text and layout pass, below), and `ds::icon::chevron` (a
+  chevron turned by a fold's progress).
 
 Radii come from `ds::radii(cx)`, so `studio.corner_radius` (0 included) reaches the panel;
 type from `ds::text`'s roles; colour from the ink ramp, `surface::*` and `Color`. The panel's
@@ -115,7 +116,7 @@ title line is the dock's: `Workspace::set_panel_title` names the session shown, 
 `set_panel_actions` carries Open in tab and New session. The title line holds only what acts on
 any session: its title is the one part that gives way (it ends in an ellipsis), and nothing
 particular to the demo is there; the demo starts from a new session's empty conversation ("Play
-the demo conversation") and `PlayDemo` (its key, the palette). Chat-only pieces stay in `agent_chat`: the message
+the demo") and `PlayDemo` (its key, the palette). Chat-only pieces stay in `agent_chat`: the message
 bubble, the markdown tuning, the send button's morph, the shimmer and the pacer.
 
 ### The conversation's look (ported)
@@ -194,8 +195,8 @@ session as no longer working. An app shut down while a panic unwinds did not qui
 handler keeps nothing then, and waits only for the writes already asked for. Studio stopping any
 other way (a crash, a kill, the power) leaves
 the session's file, or its journal's last record, saying its agent was working. Read again,
-such a session ends with "Studio stopped while the agent was working: this turn did not finish,
-and nothing was sent again." (`journal::CRASH_NOTICE`), never a silent stop: its tools still
+such a session ends with "Studio stopped before this turn finished. Nothing was sent again."
+(`journal::CRASH_NOTICE`), never a silent stop: its tools still
 running show as stopped, nothing of the turn is sent again, and it is written back with its
 journal folded in, so it says so once. Lost is at most the last `journal_every` of the agent's
 work before the stop; a message the person sent and the agent was given is never lost. Each window has a Sessions panel in its left dock
@@ -338,6 +339,57 @@ without it.
 | After Studio stopped mid-turn, the panel began a new session, so the next message reached an agent that had lost the conversation (s1/04, s1/05, s1/07) | `AgentChatPanel::new` always made a new session. It now starts on the newest session the history keeps; with the history still being read, on a new session that gives way to the newest once the read lands, unless it was used meanwhile | `started_again_after_a_stop_mid_turn_the_dock_shows_the_interrupted_session` |
 | The session cut off by that stop said "Studio quit while the agent was working" | The run was the offscreen tool, whose headless context shuts the app down as it is dropped, and a panic's unwinding dropped it: the quit handler kept each running session with `QUIT_NOTICE`. Shut down while the thread panics, the handler keeps nothing and waits for the writes already asked for; the files and journals written ahead say the agents were working, and are read back with `CRASH_NOTICE`. A windowed Studio runs no quit handler at a panic; the same rule holds wherever one does | `a_session_cut_off_by_a_panic_says_studio_stopped_not_quit` |
 
+### Text and layout pass (2026-12-18)
+
+The owner's review of the stacked branches, on the Project table while an agent ran: "in many
+places too much text". An approval card's title was cut to one line ("Show the Project type in
+t…"), a tooltip lay over its buttons, and its body stacked every row and the raw command. Three
+rules came of it, each held by construction:
+
+- **A tooltip is one short sentence**, and it never covers the card or the composer. Studio
+  hangs a tooltip under its control (`ds::Tipped`), which put Allow's over the approval's
+  details and the footer's over the composer. A tooltip may now name a region to keep clear of
+  (`TipContent::clear_of`): a control in the region hangs it over or under the whole region,
+  and a control beside it goes over itself when under would reach in. The panel records the
+  part under the transcript (`AgentChatPanel::foot`) and every tooltip of the panel keeps clear
+  of it; a request card's own tooltips keep clear of the card, or of the region it is given
+  (`RequestCard::tips_clear_of`).
+- **A card's title says what will happen in a few words** ("Edit cards.rs") and is never cut
+  to nothing: it wraps to two lines (`ds::TITLE_LINES`), then ends in an ellipsis, and once it
+  is cut its whole text is its tooltip. Its answers moved from beside the title to the card's
+  foot, so the title has the card's width.
+- **Everything else about a request is behind one Details disclosure, closed by default**:
+  why it asks, where it acts (Runs in, Environment, Reaches), and every line it runs or changes.
+  `ds::request_card(id, icon, tone, title)` is the slot the stack fills: `detail_text` (a
+  sentence), `detail_row(label, value)` (the value in the code font), and `detail(element)`
+  (anything else), drawn in the order added under one disclosure; `details_open(open, toggle)`
+  (the view keeps whether it is open), `details_max_h`, `on_details_bounds`, `details_tip`,
+  `tips_clear_of` and `actions`. A later part adds its own rows to the same disclosure; it adds
+  no second one. The disclosure opens with its button or `ToggleApprovalDetails` (⌘I, Ctrl-I),
+  for this view's card only, as Allow and Deny are.
+
+What moved, and where the facts went:
+
+| Surface | Before | After |
+|---|---|---|
+| Approval card | Title beside Deny and Allow once, cut to a line; reason, rows and every line always shown | Title in two lines, then an ellipsis and a tooltip; Details (closed) holds the reason, rows and lines; Deny and Allow once at the foot; "Show all N more lines" is "Show N more lines" |
+| Question card | × (Dismiss) in its header and Skip in its footer, doing the same; "Choose an option" under a single option | Skip alone, its key in its tooltip; the footer names keys only when there are several options |
+| Empty conversation | "The demo plays a recorded Claude Code conversation. Nothing runs and nothing is sent." and "Play the demo conversation" | "A recording: nothing runs or is sent." under the agent's name, and "Play the demo" |
+| Demo line's tooltip | The same two sentences, wrapping over the composer | "A recording: nothing runs or is sent.", over the panel's foot |
+| Attach button's tooltip | "Attach files and context (not in this prototype)" | "Attaching files is not available yet" |
+| Crash notice | "Studio stopped while the agent was working: this turn did not finish, and nothing was sent again." | "Studio stopped before this turn finished. Nothing was sent again." |
+| Quit notice | "Studio quit while the agent was working: …" | "Studio quit before this turn finished. Nothing was sent again." |
+| A message that could not be kept | "This message was not sent: Studio could not keep it on disk first. {why}" | "Not sent: Studio could not save it first. {why}" |
+| A failed save (Sessions panel) | "… What you see is kept while Studio runs, and saved again with your next change." | "… It tries again at your next change." |
+| An unreadable history | "… They are left as they are, and new ones are not saved until Studio is restarted and can read them." | "… Nothing is saved until Studio restarts and can read them." |
+| Another release's session | "A session was saved by another release of Studio (format N). This one leaves it as it is." | "A session from another release of Studio (format N) is left as it is." |
+| Deleting a session | "Its conversation and unsent text leave Studio's sessions." | "Its conversation and unsent text are deleted. This cannot be undone." (constitution IV) |
+
+Facts no longer said in the panel, kept here: a failed save loses nothing while Studio runs
+(the conversation is in memory, and the next change writes the whole session); a history Studio
+cannot read is never written over; the demo's recording is of Claude Code (the empty state's
+title names the agent); attaching files is not built.
+
 ## Decisions
 
 - **A provider trait over events, not a panel per agent.** The panel never learns which program
@@ -396,6 +448,13 @@ without it.
   `CRASH_NOTICE` has one source (reading the history), and nothing is taken from state a panic
   may have left half changed. Against it: a draft typed since the last keep is lost at a crash,
   as it is at a kill.
+- **One Details disclosure per request card, as a slot.** Specific form: fold the approval's
+  command behind a button in `agent_chat`. General form: `ds::request_card` owns the title rule,
+  one disclosure and the answers, and each part of the stack adds its rows to it. For the general
+  form: the later parts (where a command starts, notes, what a tool does) have their cases today
+  in #238 and #236, and one disclosure cannot grow a second; the rule for a title lives once.
+  Against it: a component with a builder where a function was. What it trades away: a part
+  cannot show one row of its own outside the disclosure; the title is where that goes.
 - **No migration from `agent-sessions.json`.** #235 never shipped, so no person has that file.
 - **Live execution is a step of its own.** This part ships no way to run a program: no
   supervisor, no environment, no launcher, no setting. Three reviews found that the conversation
@@ -486,3 +545,14 @@ listed there. This part's history (`agent-sessions/`) is read by it as a set of 
   buttons show. Two runs of the new `snapshot-set` view draw the same picture. `agent_chat` 118
   (three runs), `studio` 81 and `studio_workspace` 114 tests pass, with the one of
   `studio_workspace` that fails only as root.
+- 2026-12-18: the text and layout pass (above). New tests, each run against the code without
+  its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
+  placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and
+  `the_details_are_closed_until_opened` (`studio_ui`, the card: without the clamp the title is
+  one line, without the tooltip none shows, without `clear_of` it lies on the card, and open by
+  default the details show), `an_approvals_details_are_closed_until_opened_and_hold_its_command`
+  and `the_panels_tooltips_cover_neither_the_card_nor_the_composer` (`agent_chat`: Allow's
+  tooltip lay on the card and the composer without it). `in_a_short_dock_an_interactions_controls_stay_in_view`
+  opens the details with `ToggleApprovalDetails` before measuring them. Offscreen before and
+  after, on the Project table with the demo running, at the default width and with the dock
+  narrowed to 240 px, and the design gallery's narrow card with a long title (in the PR).
