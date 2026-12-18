@@ -222,7 +222,7 @@ pub fn init_with_store(kept: SessionStore, cx: &mut App) {
             let answer = window.prompt(
                 gpui::PromptLevel::Warning,
                 &format!("Delete \u{201c}{title}\u{201d}?"),
-                Some("Its conversation and unsent text leave Studio's sessions."),
+                Some("Its conversation and unsent text are deleted. This cannot be undone."),
                 &["Delete", "Cancel"],
                 cx,
             );

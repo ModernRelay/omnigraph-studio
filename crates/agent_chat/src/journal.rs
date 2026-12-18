@@ -27,7 +27,7 @@ use crate::sessions::{SavedEntry, SavedItem, SavedSession, SavedStep};
 
 /// What a conversation says of the turn Studio stopped in without quitting (it crashed, or was
 /// killed): read again, the session says so plainly, and nothing of the turn is sent again.
-pub const CRASH_NOTICE: &str = "Studio stopped while the agent was working: this turn did not finish, and nothing was sent again.";
+pub const CRASH_NOTICE: &str = "Studio stopped before this turn finished. Nothing was sent again.";
 
 /// A session's head as a record carries it: everything of the session but its entries and
 /// draft.

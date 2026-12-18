@@ -38,9 +38,9 @@ use crate::motion::{self, Disclosure, LINE, arrival};
 use crate::panel::{AgentChatPanel, DETAIL_LINES, Face, TileKey};
 use gpui::Focusable as _;
 
-/// What the demo is, for its empty conversation and the line under the composer.
-const DEMO_NOTE: &str =
-    "The demo plays a recorded Claude Code conversation. Nothing runs and nothing is sent.";
+/// What the demo is, for its empty conversation and the line under the composer: one
+/// sentence, under the agent's name or on the "Demo" it explains.
+const DEMO_NOTE: &str = "A recording: nothing runs or is sent.";
 
 /// A provider's mark, as Zed draws it.
 pub(crate) fn provider_icon(provider: ProviderId) -> IconName {
@@ -423,7 +423,7 @@ impl AgentChatPanel {
                     .child(text::muted(DEMO_NOTE)),
             )
             .child(
-                ds::button("agent-play-demo", "Play the demo conversation")
+                ds::button("agent-play-demo", "Play the demo")
                     .variant(Variant::Outline)
                     .start_icon(Icon::new(IconName::PlayFilled))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(PlayDemo), cx)),
@@ -1265,12 +1265,9 @@ impl AgentChatPanel {
                     .gap(px(space::XS))
                     .px(px(space::SM))
                     .pb(px(space::SM))
-                    .child(
-                        ds::icon_button("agent-add", IconName::Plus).tip(
-                            ds::tooltip("Attach files and context (not in this prototype)")
-                                .clear_of(&self.foot),
-                        ),
-                    )
+                    .child(ds::icon_button("agent-add", IconName::Plus).tip(
+                        ds::tooltip("Attaching files is not available yet").clear_of(&self.foot),
+                    ))
                     .child(div().flex_1())
                     .child(send),
             )
@@ -1501,7 +1498,7 @@ impl AgentChatPanel {
         let count = question.options.len().min(9);
         Some(
             ds::card(cx)
-                // Every control of the card (options, Skip, close) is named by this question's
+                // Every control of the card (its options and Skip) is named by this question's
                 // instance (third review of PR #232, finding 2).
                 .id(interaction_element("agent-question", &question.id))
                 .debug_selector(|| "agent-question-card".into())
@@ -1521,20 +1518,6 @@ impl AgentChatPanel {
                             question
                                 .place
                                 .map(|(at, of)| text::meta(format!("{at} of {of}"))),
-                        )
-                        .child(
-                            ds::row_icon_button("agent-question-close", IconName::Close)
-                                .tip(
-                                    ds::tooltip_for_action("Dismiss", &SkipQuestion)
-                                        .clear_of(&self.foot),
-                                )
-                                .on_click({
-                                    // The card it was drawn on (round 2, finding 2).
-                                    let id = question.id.clone();
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.answer(&id, Answer::Skip, window, cx)
-                                    })
-                                }),
                         ),
                 )
                 .child(
@@ -1556,15 +1539,17 @@ impl AgentChatPanel {
                 )
                 .child(
                     ds::card_footer(cx)
-                        .child(div().flex_1().child(text::meta(if count > 1 {
-                            format!("Press 1–{count} to choose")
-                        } else {
-                            "Choose an option".to_owned()
-                        })))
+                        .child(div().flex_1().children(
+                            (count > 1).then(|| text::meta(format!("Press 1–{count} to choose"))),
+                        ))
                         .child(
                             div().debug_selector(|| "agent-skip".into()).child(
                                 ds::button("agent-skip", "Skip")
                                     .variant(Variant::Outline)
+                                    .tip(
+                                        ds::tooltip_for_action("Skip", &SkipQuestion)
+                                            .clear_of(&self.foot),
+                                    )
                                     .on_click({
                                         // The card it was drawn on (round 2, finding 2).
                                         let id = question.id.clone();
