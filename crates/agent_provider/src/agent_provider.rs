@@ -501,7 +501,9 @@ fn the_agent_is_told_where_it_runs_and_what_it_may_do_there() {
         "`omnigraph-studio describe <name>`",
         "`omnigraph-studio skill show`, its whole guide, only when",
         "already holds what `omnigraph-studio view` says of the window",
-        "do not run `view` for that window",
+        "so run `view` only for another window",
+        // Spec 056, "One word for an action's lists and objects".
+        "Pass an action's lists and objects in one `--args '<json>'` word.",
         "OMNIGRAPH_STUDIO_WINDOW",
         "<studio-context>",
         "types and properties (`schema`)",
@@ -593,9 +595,10 @@ const CONTROL_ON: &str = "The `omnigraph-studio` command on your PATH is this St
     pass --window), so use it to show the person what you are talking about. Run \
     `omnigraph-studio actions` for its actions, the common ones first, and `omnigraph-studio \
     describe <name>` for one action's arguments and an example; read `omnigraph-studio skill \
-    show`, its whole guide, only when they leave a question open. A message's <studio-context> \
-    block already holds what `omnigraph-studio view` says of the window it came from, so do not \
-    run `view` for that window; run it for another window, or to see what changed since.";
+    show`, its whole guide, only when they leave a question open. Pass an action's lists and \
+    objects in one `--args '<json>'` word. A message's <studio-context> block already holds what \
+    `omnigraph-studio view` says of the window it came from, so run `view` only for another \
+    window, or to see what changed since.";
 
 /// What it is told while it may control Studio, and Studio has no command beside it.
 const CONTROL_NO_COMMAND: &str = "Studio found no `omnigraph-studio` command beside itself, so \

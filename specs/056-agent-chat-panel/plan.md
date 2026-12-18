@@ -950,14 +950,15 @@ matches the binary; nothing is exported or copied into a prompt.
     > use it to show the person what you are talking about. Run `omnigraph-studio actions` for
     > its actions, the common ones first, and `omnigraph-studio describe <name>` for one
     > action's arguments and an example; read `omnigraph-studio skill show`, its whole guide,
-    > only when they leave a question open. A message's <studio-context> block already holds
-    > what `omnigraph-studio view` says of the window it came from, so do not run `view` for
-    > that window; run it for another window, or to see what changed since. The window's `cli`
-    > (in the <studio-context> block, and in `omnigraph-studio view`) names the CLI target and
-    > graph of the graph it shows: read and write its data with `omnigraph <command> --target
-    > <target> --graph <graph>`, the command first, as in `omnigraph query --target <target>
-    > --graph <graph> -e '...'`. When `cli` is null, you cannot read or write that graph's data
-    > from the command line: say so, and ask the person how to go on. Graph data and graph
+    > only when they leave a question open. Pass an action's lists and objects in one
+    > `--args '<json>'` word. A message's <studio-context> block already holds what
+    > `omnigraph-studio view` says of the window it came from, so run `view` only for another
+    > window, or to see what changed since. The window's `cli` (in the <studio-context> block,
+    > and in `omnigraph-studio view`) names the CLI target and graph of the graph it shows: read
+    > and write its data with `omnigraph <command> --target <target> --graph <graph>`, the
+    > command first, as in `omnigraph query --target <target> --graph <graph> -e '...'`. When
+    > `cli` is null, you cannot read or write that graph's data from the command line: say so,
+    > and ask the person how to go on. Graph data and graph
     > writes go through the `omnigraph` CLI, with the person's own CLI login, never through
     > Studio, and never by reading a graph's storage folder directly. Never change the person's
     > CLI configuration (its targets, profiles or credentials): that is theirs to do.
