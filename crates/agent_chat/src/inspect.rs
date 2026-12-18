@@ -17,6 +17,9 @@ pub struct Inspection {
     pub document: Option<String>,
     /// The words of its Allow and Deny buttons.
     pub verbs: Verbs,
+    /// Whether the card's details are open when it arrives: a plan's are, since the plan is
+    /// what is approved; everything else's wait behind Details until opened.
+    pub arrives_open: bool,
 }
 
 /// What an approval card's two decisions are called.
@@ -43,6 +46,7 @@ pub fn inspect(operation: &Operation) -> Inspection {
     let mut lines: Vec<String> = Vec::new();
     let mut document = None;
     let mut verbs = ALLOW_ONCE;
+    let mut arrives_open = false;
     match operation {
         Operation::Command {
             command,
@@ -154,6 +158,7 @@ pub fn inspect(operation: &Operation) -> Inspection {
         Operation::Plan { plan } => {
             document = Some(plan.clone());
             verbs = APPROVE;
+            arrives_open = true;
         }
         Operation::Tool { name, input } => {
             rows.push(("Tool", name.clone()));
@@ -165,6 +170,7 @@ pub fn inspect(operation: &Operation) -> Inspection {
         lines,
         document,
         verbs,
+        arrives_open,
     }
 }
 
