@@ -2,7 +2,8 @@
 
 Status: built 2026-10-22 (branch `auto-update`); installing waits on Developer ID signed and
 notarized releases (issue #3) and the update key (open questions 1 and 2) · 2026-10-22 ·
-amended 2026-10-26 (Studio downloads, verifies and installs the update itself; see Corrections)
+amended 2026-10-26 (Studio downloads, verifies and installs the update itself; see Corrections) ·
+amended 2026-12-18 (edge is a channel the updater follows: spec 057)
 
 ## Problem
 
@@ -127,13 +128,13 @@ them by exchanging its bundle with the update's.
 - **Edge builds.** Once a day the release workflow builds main's tip and publishes it as the
   `edge` pre-release, unless `edge` already holds that commit (`gh workflow run release.yml
   --ref main -f edge=true` does it now). Each build replaces the last, release and tag. It
-  carries the four first-install files under their version-free names and `SHA256SUMS`, and no
-  update archive, signature or `latest.json`, and is never `latest`, so no updater and no
-  `omnigraph studio` installs it: it is downloaded on purpose, from
-  `releases/download/edge/<name>`. An edge app's updater still offers it a full release newer
-  than the workspace version it was built at. CI runs on every push to main too, and an edge
-  build is made only once CI passed on its commit; the edge job waits for a run still going
-  (2026-11-05).
+  carries the first-install files under their version-free names and `SHA256SUMS`, and is never
+  `latest`, so `omnigraph studio` never installs it. Since 2026-12-18 it also carries, when
+  signed with edge's own key, its update archive, the signature and a `latest.json` of its own,
+  which the updater reads on the edge channel ([spec 057](../057-update-channels/plan.md));
+  unsigned, it carries none of them and reaches no updater. CI runs on every push to main too,
+  and an edge build is made only once CI passed on its commit; the edge job waits for a run
+  still going (2026-11-05).
 - **Signed, or a pre-release.** With the Apple secrets set, a tag's release fails before
   `gh release create` unless the macOS app passes `codesign --verify --deep --strict` against
   the CLI's requirement with Studio's team, and the disk image passes `xcrun stapler validate`.
@@ -376,9 +377,8 @@ next launch is the new version.
   Setup installer instead (spec 027), and installing its updates in place is that plan's
   step 2.
 - Intel Macs: there is no x86_64 macOS build (issue #3 asks whether to support them).
-- An edge channel in the updater (an edge Studio offered the next edge build), a beta channel,
-  delta updates, and a policy that turns updates off for
-  every person on a machine.
+- A beta channel, delta updates, and a policy that turns updates off for every person on a
+  machine. The edge channel is [spec 057](../057-update-channels/plan.md).
 - Rotating the update key: a new public key ships in a release signed with the old one.
 - No Omnigraph engine change is needed; `docs/deferred-engine-changes.md` is unchanged.
 
@@ -394,6 +394,7 @@ next launch is the new version.
    workflow change alone cannot sign a release. Studio carries the key from 0.4.2; 0.4.1 and
    earlier offer the download.
 3. Whether a beta channel is wanted, which would bring pre-releases back alongside `latest`.
+   Channels are rows of the updater's `Feed` since spec 057; a beta channel would be a third.
 4. ~~The default bindings for the four actions.~~ None: they are palette-only, as Zed's are
    (2026-10-22).
 5. Whether a release may ever require an update (a minimum version beside the manifest), for
