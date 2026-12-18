@@ -71,6 +71,9 @@ fn title(operation: &Operation) -> String {
                 (paths, _) => format!("Change {} files", paths.len()),
             }
         }
+        // What the command does, as Studio's table of commands tells it; "Run a command" for
+        // one it cannot tell.
+        Operation::Command { command, .. } => crate::does(command).title().to_owned(),
         _ => "Run a command".to_owned(),
     }
 }
@@ -1464,6 +1467,16 @@ mod tests {
                 environment: None,
             }),
             "Run a command"
+        );
+        // A command Studio's table knows is titled by what it does.
+        assert_eq!(
+            title(&Operation::Command {
+                command: "omnigraph branch list --target dev --graph notes".to_owned(),
+                cwd: "/w".to_owned(),
+                may_move: false,
+                environment: None,
+            }),
+            "Read with the omnigraph CLI"
         );
     }
 }

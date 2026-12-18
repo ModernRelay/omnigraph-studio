@@ -1014,9 +1014,10 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
                 return Err("Studio does not know the folder its shell started in".to_owned());
             }
             // A few words, never the agent's description, which can run to a sentence: that is
-            // the card's first detail ([`purpose`]).
+            // the card's first detail ([`purpose`]). What the command does, as Studio's table of
+            // commands tells it ("Run a command" for one it cannot tell).
             Ok((
-                "Run a command".to_owned(),
+                crate::does(command).title().to_owned(),
                 Operation::Command {
                     command: command.to_owned(),
                     cwd: cwd.to_owned(),
@@ -1558,13 +1559,36 @@ mod tests {
     }
 
     /// An approval's title says what will happen in a few words (spec 056, text pass of
-    /// 2026-12-18): a command is "Run a command", whatever the agent wrote of it, which is the
-    /// card's first detail instead; an edit names its file; a fetch names its host.
+    /// 2026-12-18): a command by what it does, from Studio's table of commands ("Read with the
+    /// omnigraph CLI"; "Run a command" for one Studio cannot tell), whatever the agent wrote of
+    /// it, which is the card's first detail instead; an edit names its file; a fetch its host.
     #[test]
     fn an_approvals_title_is_a_few_words_and_the_agents_description_a_detail() {
         let title = |name: &str, input: Value| operation(name, &input, "/work").unwrap().0;
         let bash = json!({"command": "omnigraph query", "description": "Filter projects by status with the Omnigraph CLI"});
-        assert_eq!(title("Bash", bash.clone()), "Run a command");
+        assert_eq!(title("Bash", bash.clone()), "Read with the omnigraph CLI");
+        for (command, titled) in [
+            (
+                "omnigraph-studio do studio_graph::OpenType type_name=Person",
+                "Show something in Studio",
+            ),
+            ("omnigraph-studio view", "Read from Studio"),
+            (
+                "omnigraph branch create --target dev --graph notes fix",
+                "Write with the omnigraph CLI",
+            ),
+            (
+                "omnigraph query -e 'x' --stats out.json",
+                "Write with the omnigraph CLI",
+            ),
+            ("omnigraph query -e 'x' && rm -rf build", "Run a command"),
+        ] {
+            assert_eq!(
+                title("Bash", json!({"command": command})),
+                titled,
+                "{command}"
+            );
+        }
         assert_eq!(
             purpose("Bash", &bash),
             Some("Filter projects by status with the Omnigraph CLI")

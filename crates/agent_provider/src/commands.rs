@@ -22,14 +22,25 @@ pub enum Does {
 }
 
 impl Does {
-    /// What an approval card says of it.
+    /// What an approval card of a command that does it is titled: what will happen, in a few
+    /// words. A command Studio cannot tell is only run.
+    pub fn title(self) -> &'static str {
+        match self {
+            Does::ReadsStudio => "Read from Studio",
+            Does::ReadsGraph => "Read with the omnigraph CLI",
+            Does::ShowsInStudio => "Show something in Studio",
+            Does::Writes => "Write with the omnigraph CLI",
+            Does::Unknown => "Run a command",
+        }
+    }
+
+    /// What its card's "Does" row says: what it changes, which its title leaves out.
     pub fn says(self) -> &'static str {
         match self {
-            Does::ReadsStudio => "Only reads what Studio shows",
-            Does::ReadsGraph => "Only reads: a graph, or the omnigraph CLI's settings",
-            Does::ShowsInStudio => "Shows things in your Studio window; changes no graph",
-            Does::Writes => "Writes: it can change a graph, a branch, a file or your CLI settings",
-            Does::Unknown => "Runs a command on this computer; Studio cannot tell what it changes",
+            Does::ReadsStudio | Does::ReadsGraph => "Changes nothing",
+            Does::ShowsInStudio => "Changes only what your window shows",
+            Does::Writes => "Can change a graph, a branch, a file or your CLI settings",
+            Does::Unknown => "Studio cannot tell what it changes",
         }
     }
 
@@ -81,7 +92,7 @@ pub const COMMANDS: &[KnownCommands] = &[
         alone: &[],
         writes_with: &[],
         unasked_whole: true,
-        why: "it only shows and opens things in Studio's windows",
+        why: "which only shows things in Studio",
     },
     // The `omnigraph` CLI, from `omnigraph --help` and each command's own help, checked against
     // omnigraph 0.18.1. Its reads: `query` refuses a mutation or a branch write ("mutation query
@@ -160,7 +171,7 @@ pub const COMMANDS: &[KnownCommands] = &[
         alone: &[("--help", ReadsGraph)],
         writes_with: &["--stats", "--claim"],
         unasked_whole: false,
-        why: "they only read",
+        why: "which only read",
     },
 ];
 

@@ -318,9 +318,10 @@ mod tests {
         );
     }
 
-    /// Finding 14: a command's card says first what it does, from the table of commands Studio
-    /// knows: shows in the window, reads, writes, or a command Studio cannot tell, never "reads"
-    /// for a line of which any part writes or is unknown.
+    /// Finding 14: a command's card says first what it changes, from the table of commands
+    /// Studio knows (its title says what it does): only the window, nothing, a graph or a file,
+    /// or what Studio cannot tell, never "nothing" for a line of which any part writes or is
+    /// unknown.
     #[test]
     fn a_commands_card_says_what_it_does() {
         let does = |command: &str| {
@@ -336,20 +337,20 @@ mod tests {
         for (command, said) in [
             (
                 "omnigraph-studio do studio_graph::OpenType type_name=Person",
-                "Shows things in your Studio window; changes no graph",
+                "Changes only what your window shows",
             ),
-            ("omnigraph-studio view", "Only reads what Studio shows"),
+            ("omnigraph-studio view", "Changes nothing"),
             (
                 "omnigraph query --target dev --graph notes -e 'x'",
-                "Only reads: a graph, or the omnigraph CLI's settings",
+                "Changes nothing",
             ),
             (
                 "omnigraph branch create --target dev --graph notes fix",
-                "Writes: it can change a graph, a branch, a file or your CLI settings",
+                "Can change a graph, a branch, a file or your CLI settings",
             ),
             (
                 "omnigraph query -e 'x' && rm -rf build",
-                "Runs a command on this computer; Studio cannot tell what it changes",
+                "Studio cannot tell what it changes",
             ),
         ] {
             assert_eq!(does(command), ("Does", said.to_owned()), "{command}");
