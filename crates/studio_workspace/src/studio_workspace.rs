@@ -638,6 +638,9 @@ struct DockHost {
     /// The panel scrolls itself (a list that draws only its rows in view), so the host gives
     /// it its size rather than scrolling it.
     scrolls_itself: bool,
+    /// The panel draws its costly parts as cached views of their own, so the host is drawn
+    /// uncached ([`Workspace::set_panel_caches_its_parts`]).
+    caches_its_parts: bool,
     /// Held by the panel's whole body, in whichever dock it is drawn: the keyboard in any of
     /// the panel's elements is in its dock ([`Workspace::dock_has_focus`]).
     focus_handle: FocusHandle,
@@ -2600,6 +2603,29 @@ impl Workspace {
         }
     }
 
+    fn dock(&self, position: PanelPosition) -> &Dock {
+        match position {
+            PanelPosition::Left => &self.left,
+            PanelPosition::Right => &self.right,
+            PanelPosition::Bottom => &self.bottom,
+        }
+    }
+
+    /// Whether a panel can be drawn and offered now: with a graph open any can; with none, only
+    /// one that works without a graph. The one rule for every dock: its buttons, its title line
+    /// and its body all ask it, wherever the panel has been moved.
+    fn panel_usable(&self, panel: &PanelEntry) -> bool {
+        self.session.is_some() || panel.without_graph
+    }
+
+    /// Whether a dock offers any of its panels now: its buttons show while one is usable.
+    fn dock_offers_panels(&self, position: PanelPosition) -> bool {
+        self.dock(position)
+            .panels
+            .iter()
+            .any(|panel| self.panel_usable(panel))
+    }
+
     /// Adds a panel to its dock, or replaces the view of the panel with the same id there.
     /// `position` is its own dock; it goes to another when the person moved it there
     /// (`panels.<id>.dock` in the settings).
@@ -2626,10 +2652,100 @@ impl Workspace {
             actions: None,
             focus: None,
             attention: None,
+            without_graph: false,
         });
         // The view it replaced goes with its host.
         self.drop_stale_hosts();
         cx.notify();
+    }
+
+    /// Lets a panel show while the window has no graph open: its view reads nothing of a
+    /// graph (an agent's sessions, kept for all of Studio).
+    pub fn set_panel_works_without_graph(&mut self, id: &str, cx: &mut Context<Self>) {
+        for dock in [&mut self.left, &mut self.right, &mut self.bottom] {
+            if let Some(index) = dock.position_of(id) {
+                dock.panels[index].without_graph = true;
+                break;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Names a panel in its dock's title line, as what it shows now is called (a conversation's
+    /// title), in place of a second header inside the panel. Draws again only when it changed.
+    pub fn set_panel_title(
+        &mut self,
+        id: &str,
+        title: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = title.into();
+        for dock in [&mut self.left, &mut self.right, &mut self.bottom] {
+            if let Some(index) = dock.position_of(id) {
+                if dock.panels[index].title != title {
+                    dock.panels[index].title = title;
+                    cx.notify();
+                }
+                return;
+            }
+        }
+    }
+
+    /// The panels a dock holds, by id, in their order.
+    pub fn panel_ids(&self, position: PanelPosition) -> Vec<SharedString> {
+        self.dock(position)
+            .panels
+            .iter()
+            .map(|panel| panel.id.clone())
+            .collect()
+    }
+
+    /// What a panel asks attention for now, as its button's dot and tooltip say.
+    pub fn panel_attention(&self, id: &str) -> Option<Attention> {
+        [&self.left, &self.right, &self.bottom]
+            .into_iter()
+            .find_map(|dock| dock.panels.iter().find(|panel| panel.id.as_ref() == id))
+            .and_then(|panel| panel.attention.clone())
+    }
+
+    /// The title a panel shows in its dock's title line.
+    pub fn panel_title(&self, id: &str) -> Option<SharedString> {
+        [&self.left, &self.right, &self.bottom]
+            .into_iter()
+            .find_map(|dock| dock.panels.iter().find(|panel| panel.id.as_ref() == id))
+            .map(|panel| panel.title.clone())
+    }
+
+    /// Whether a dock's panel can be drawn now: with a graph open any can; with none, only one
+    /// that works without a graph.
+    fn dock_usable(&self, position: PanelPosition) -> bool {
+        self.dock(position)
+            .active_panel()
+            .is_some_and(|panel| self.panel_usable(panel))
+    }
+
+    /// Whether a dock is drawn: open, with a panel in front that can be drawn now. What its
+    /// toggle shows and flips, so a dock open over a panel that waits for a graph reads as
+    /// hidden, as it looks.
+    fn dock_shown(&self, position: PanelPosition) -> bool {
+        self.dock(position).visible() && self.dock_usable(position)
+    }
+
+    /// Shows a dock that is not drawn, or hides one that is: its toggle's one rule.
+    fn toggle_dock(
+        &mut self,
+        position: PanelPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.dock_shown(position);
+        self.set_dock_open(position, !shown, window, cx);
+    }
+
+    /// Whether the sidebar (the left dock) is drawn.
+    pub fn sidebar_shown(&self) -> bool {
+        self.dock_shown(PanelPosition::Left)
+            && self.zoomed != Some(Zoomed::Dock(PanelPosition::Left))
     }
 
     /// The dock that holds a panel.
@@ -2710,6 +2826,7 @@ impl Workspace {
             cx.new(|cx| DockHost {
                 view,
                 scrolls_itself: false,
+                caches_its_parts: false,
                 focus_handle: cx.focus_handle(),
             })
         });
@@ -2742,9 +2859,33 @@ impl Workspace {
         }
     }
 
-    /// A dock panel's view, cached inside its scrolling host.
-    fn hosted(&self, view: &AnyView) -> AnyElement {
+    /// Lets a dock panel cache its own parts, as a tab does with `Item::caches_its_parts`: its
+    /// host, and in the bottom dock the panel itself, is drawn uncached. A cached view that
+    /// draws again draws every cached view inside it again too (GPUI's `prepaint_view`), so a
+    /// keystroke in the panel's field would lay out its costly part again if the host were
+    /// cached; uncached, the field draws the panel and the part replays (`docs/drawing.md`).
+    pub fn set_panel_caches_its_parts(&mut self, view: &AnyView, cx: &mut Context<Self>) {
+        if let Some(host) = self.dock_hosts.get(&view.entity_id()) {
+            host.update(cx, |host, cx| {
+                host.caches_its_parts = true;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Whether a dock panel caches its own parts ([`Self::set_panel_caches_its_parts`]).
+    fn panel_caches_its_parts(&self, view: &AnyView, cx: &App) -> bool {
+        self.dock_hosts
+            .get(&view.entity_id())
+            .is_some_and(|host| host.read(cx).caches_its_parts)
+    }
+
+    /// A dock panel's view inside its scrolling host, the host cached unless the panel caches
+    /// its own parts.
+    fn hosted(&self, view: &AnyView, cx: &App) -> AnyElement {
         match self.dock_hosts.get(&view.entity_id()) {
+            Some(host) if self.panel_caches_its_parts(view, cx) => host.clone().into_any_element(),
             Some(host) => host.clone().cached(cached_fill()).into_any_element(),
             None => view.clone().into_any_element(),
         }
@@ -3017,6 +3158,7 @@ impl Workspace {
             actions: None,
             focus: None,
             attention: None,
+            without_graph: false,
         });
         // The view it replaced goes with its host.
         self.drop_stale_hosts();
@@ -3792,26 +3934,31 @@ impl Workspace {
                     .child(self.render_environment(environment, cx))
             }))
             .child(div().flex_1())
-            .when(shown, |bar| {
+            // The bottom dock's buttons follow the rule the sidebar's do: shown while one of its
+            // panels can be drawn, a graph open or not (an agent's sessions moved there).
+            .when(self.dock_offers_panels(PanelPosition::Bottom), |bar| {
                 bar.child(self.render_panel_buttons(PanelPosition::Bottom, cx))
-                    .child(
-                        IconButton::new("toggle-inspector", IconName::Info)
-                            .toggle_state(inspector_lit)
-                            .tip_fn(move |_, cx| {
-                                studio_ui::ds::tooltip_for_action_view(
-                                    if inspector_lit {
-                                        "Hide inspector"
-                                    } else {
-                                        "Show inspector"
-                                    },
-                                    &ToggleInspector,
-                                    cx,
-                                )
-                            })
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ToggleInspector), cx)
-                            }),
-                    )
+            })
+            // The inspector reads the graph's selection.
+            .when(shown, |bar| {
+                bar.child(
+                    IconButton::new("toggle-inspector", IconName::Info)
+                        .toggle_state(inspector_lit)
+                        .tip_fn(move |_, cx| {
+                            studio_ui::ds::tooltip_for_action_view(
+                                if inspector_lit {
+                                    "Hide inspector"
+                                } else {
+                                    "Show inspector"
+                                },
+                                &ToggleInspector,
+                                cx,
+                            )
+                        })
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleInspector), cx)
+                        }),
+                )
             })
             .when(buttons == WindowButtons::Windows, |bar| {
                 bar.child(window_buttons::caption_buttons())
@@ -3899,7 +4046,7 @@ impl Workspace {
     /// The status bar's first button, as Zed's sidebar toggle: shows or hides the sidebar, its
     /// icon drawn as the sidebar is.
     fn render_sidebar_toggle(&self) -> impl IntoElement {
-        let open = self.left.open;
+        let open = self.dock_shown(PanelPosition::Left);
         IconButton::new(
             "toggle-sidebar",
             if open {
@@ -3937,110 +4084,114 @@ impl Workspace {
         // warning amber say something went wrong, and a tab's amber dot is its unsaved work. Its
         // ring is the bar's fill, where the bar has one.
         let ring = (!studio_ui::ds::is_glass(cx)).then(|| studio_ui::ds::surface::status_bar(cx));
-        h_flex()
-            .gap(px(studio_ui::ds::space::XS))
-            .children(dock.panels.iter().enumerate().map(|(index, panel)| {
-                let lit = dock.open && index == dock.active;
-                let id = panel.id.clone();
-                let title = panel.title.clone();
-                let icon = panel.icon;
-                let reason = panel
-                    .attention
-                    .as_ref()
-                    .map(|attention| attention.reason.clone());
-                // What a screen reader names it: what pressing it does, as its tooltip's title.
-                let name: SharedString = if lit {
-                    hide_label(position).into()
-                } else {
-                    panel.title.clone()
-                };
-                let tooltip_id = id.clone();
-                let workspace = workspace.clone();
-                let this = cx.entity().downgrade();
-                // The sidebar's are in the status bar, whose menus open above; the others are in
-                // the top bar, whose menus open below.
-                let (anchor, attach) = match position {
-                    PanelPosition::Left => (gpui::Anchor::BottomLeft, gpui::Anchor::TopLeft),
-                    PanelPosition::Bottom | PanelPosition::Right => {
-                        (gpui::Anchor::TopRight, gpui::Anchor::BottomRight)
-                    }
-                };
-                let button_id = id.clone();
-                // As Zed's panel buttons: the right-click menu moves the panel to another dock,
-                // and no tooltip covers it while it is open.
-                right_click_menu(SharedString::from(format!("panel-menu-{id}")))
-                    .anchor(anchor)
-                    .attach(attach)
-                    .trigger(move |menu_open, _, _| {
-                        let title = title.clone();
-                        let tooltip_id = tooltip_id.clone();
-                        let id = button_id.clone();
-                        let this = this.clone();
-                        let follow = this.clone();
-                        IconButton::new(
-                            SharedString::from(format!("panel-button-{id}-{}", lit as u8)),
-                            icon,
-                        )
-                        .toggle_state(lit)
-                        .aria_label(name)
-                        .when_some(reason, |button, reason| {
-                            button.indicator(Color::Accent, reason)
+        h_flex().gap(px(studio_ui::ds::space::XS)).children(
+            dock.panels
+                .iter()
+                .enumerate()
+                // With no graph open, only a panel that works without one is offered.
+                .filter(|(_, panel)| self.panel_usable(panel))
+                .map(|(index, panel)| {
+                    let lit = dock.open && index == dock.active;
+                    let id = panel.id.clone();
+                    let title = panel.title.clone();
+                    let icon = panel.icon;
+                    let home = panel.home;
+                    let reason = panel
+                        .attention
+                        .as_ref()
+                        .map(|attention| attention.reason.clone());
+                    // What a screen reader names it: what pressing it does, as its tooltip's title.
+                    let name: SharedString = if lit {
+                        hide_label(position).into()
+                    } else {
+                        panel.title.clone()
+                    };
+                    let tooltip_id = id.clone();
+                    let workspace = workspace.clone();
+                    let this = cx.entity().downgrade();
+                    // The sidebar's are in the status bar, whose menus open above; the others are in
+                    // the top bar, whose menus open below.
+                    let (anchor, attach) = match position {
+                        PanelPosition::Left => (gpui::Anchor::BottomLeft, gpui::Anchor::TopLeft),
+                        PanelPosition::Bottom | PanelPosition::Right => {
+                            (gpui::Anchor::TopRight, gpui::Anchor::BottomRight)
+                        }
+                    };
+                    let button_id = id.clone();
+                    // As Zed's panel buttons: the right-click menu moves the panel to another dock,
+                    // and no tooltip covers it while it is open.
+                    right_click_menu(SharedString::from(format!("panel-menu-{id}")))
+                        .anchor(anchor)
+                        .attach(attach)
+                        .trigger(move |menu_open, _, _| {
+                            let title = title.clone();
+                            let tooltip_id = tooltip_id.clone();
+                            let id = button_id.clone();
+                            let this = this.clone();
+                            let follow = this.clone();
+                            IconButton::new(
+                                SharedString::from(format!("panel-button-{id}-{}", lit as u8)),
+                                icon,
+                            )
+                            .toggle_state(lit)
+                            .aria_label(name)
+                            .when_some(reason, |button, reason| {
+                                button.indicator(Color::Accent, reason)
+                            })
+                            .indicator_border_color(ring)
+                            .when(!menu_open, |button| {
+                                button.tip_fn(move |_, cx| {
+                                    // It says what the workspace holds now: a dot that goes or a
+                                    // count that changes while it shows changes it too.
+                                    match follow.upgrade() {
+                                        Some(workspace) => studio_ui::ds::tooltip_following(
+                                            &workspace,
+                                            {
+                                                let (id, title) =
+                                                    (tooltip_id.clone(), title.clone());
+                                                move |workspace, _| {
+                                                    workspace.panel_button_tip(&id, &title, lit)
+                                                }
+                                            },
+                                            cx,
+                                        ),
+                                        None => studio_ui::ds::tooltip_view(title.clone(), cx),
+                                    }
+                                })
+                            })
+                            .on_click(move |_, window, cx| {
+                                this.update(cx, |w, cx| {
+                                    w.press_panel_button(position, &id, window, cx)
+                                })
+                                .ok();
+                            })
                         })
-                        .indicator_border_color(ring)
-                        .when(!menu_open, |button| {
-                            button.tip_fn(move |_, cx| {
-                                // It says what the workspace holds now: a dot that goes or a
-                                // count that changes while it shows changes it too.
-                                match follow.upgrade() {
-                                    Some(workspace) => studio_ui::ds::tooltip_following(
-                                        &workspace,
-                                        {
-                                            let (id, title) = (tooltip_id.clone(), title.clone());
-                                            move |workspace, _| {
-                                                workspace.panel_button_tip(&id, &title, lit)
-                                            }
+                        .menu(move |window, cx| {
+                            let workspace = workspace.clone();
+                            let id = id.clone();
+                            ContextMenu::build(window, cx, move |mut menu, _, _| {
+                                for to in docks_for(home) {
+                                    let workspace = workspace.clone();
+                                    let id = id.clone();
+                                    menu = menu.toggleable_entry(
+                                        to.label(),
+                                        to == position,
+                                        IconPosition::Start,
+                                        None,
+                                        move |_, cx| {
+                                            workspace
+                                                .update(cx, |w, cx| {
+                                                    w.dock_panel(id.clone(), to, cx)
+                                                })
+                                                .ok();
                                         },
-                                        cx,
-                                    ),
-                                    None => studio_ui::ds::tooltip_view(title.clone(), cx),
+                                    );
                                 }
+                                menu
                             })
                         })
-                        .on_click(move |_, window, cx| {
-                            this.update(cx, |w, cx| {
-                                w.press_panel_button(position, &id, window, cx)
-                            })
-                            .ok();
-                        })
-                    })
-                    .menu(move |window, cx| {
-                        let workspace = workspace.clone();
-                        let id = id.clone();
-                        ContextMenu::build(window, cx, move |mut menu, _, _| {
-                            // The right dock is the inspector's: it has no panel buttons, so
-                            // a panel moved there would have no way back.
-                            for to in PanelPosition::ALL
-                                .into_iter()
-                                .filter(|to| *to != PanelPosition::Right)
-                            {
-                                let workspace = workspace.clone();
-                                let id = id.clone();
-                                menu = menu.toggleable_entry(
-                                    to.label(),
-                                    to == position,
-                                    IconPosition::Start,
-                                    None,
-                                    move |_, cx| {
-                                        workspace
-                                            .update(cx, |w, cx| w.dock_panel(id.clone(), to, cx))
-                                            .ok();
-                                    },
-                                );
-                            }
-                            menu
-                        })
-                    })
-            }))
+                }),
+        )
     }
 
     /// What a panel's status-bar button says in its tooltip: what pressing it does, with its
@@ -4090,7 +4241,9 @@ impl Workspace {
         }
     }
 
-    /// Opens or hides a dock; hiding the zoomed one ends the zoom.
+    /// Opens or hides a dock; hiding the zoomed one ends the zoom. A dock opened over a panel
+    /// that cannot be drawn now (one that waits for a graph, with none open) shows the first
+    /// that can, so opening it always shows something.
     fn set_dock_open(
         &mut self,
         position: PanelPosition,
@@ -4100,6 +4253,17 @@ impl Workspace {
     ) {
         if !open && self.dock_has_focus(position, window, cx) {
             self.focus_active_tab(window, cx);
+        }
+        if open && !self.dock_usable(position) {
+            let usable = self
+                .dock(position)
+                .panels
+                .iter()
+                .find(|panel| self.panel_usable(panel))
+                .map(|panel| panel.id.clone());
+            if let Some(id) = usable {
+                self.dock_mut(position).choose(Some(&id));
+            }
         }
         self.dock_mut(position).open = open;
         if !open && self.zoomed == Some(Zoomed::Dock(position)) {
@@ -5289,7 +5453,6 @@ impl Workspace {
         let mut status = status.unwrap_or_default();
         let keys = std::mem::take(&mut status.keys);
         let has_start = !status.start.is_empty();
-        let shown = self.session.is_some();
         let running = self.session.as_ref().and_then(|session| {
             let s = session.read(cx);
             match (s.reads_in_flight, s.writes_in_flight) {
@@ -5306,7 +5469,7 @@ impl Workspace {
             .gap(px(studio_ui::ds::space::XS))
             .items_center()
             .overflow_hidden()
-            .when(shown && !self.left.panels.is_empty(), |bar| {
+            .when(self.dock_offers_panels(PanelPosition::Left), |bar| {
                 bar.child(self.render_sidebar_toggle())
                     .child(studio_ui::ds::divider_v(cx))
                     .child(self.render_panel_buttons(PanelPosition::Left, cx))
@@ -5603,7 +5766,63 @@ impl Workspace {
         .gap(px(studio_ui::ds::space::XS))
         .border_b_1()
         .border_color(hairline)
-        .children(dock.active_panel().map(dock_title))
+        .debug_selector(move || format!("dock-header-{position:?}"))
+        // The title is the one child that gives way: it takes what the buttons leave and ends
+        // in an ellipsis, so a long title never pushes them out of the dock. Zed's
+        // `right_click_menu` lays itself out at its content's width, so the room is a box of
+        // its own around it.
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .children(dock.active_panel().map(|panel| {
+                    // As a panel's status-bar button: its menu moves it to another dock. A panel of
+                    // the right dock has no button, so its title carries the menu.
+                    let (id, home, title) = (panel.id.clone(), panel.home, panel.title.clone());
+                    let workspace = cx.entity().downgrade();
+                    let selector = format!("dock-title-{id}");
+                    right_click_menu(SharedString::from(format!("dock-title-menu-{id}")))
+                        .trigger(move |_, _, _| {
+                            let selector = selector.clone();
+                            div().min_w_0().debug_selector(move || selector).child(
+                                studio_ui::ds::text::body(title.clone())
+                                    .single_line()
+                                    .truncate(),
+                            )
+                        })
+                        .menu(move |window, cx| {
+                            let (workspace, id) = (workspace.clone(), id.clone());
+                            ContextMenu::build(window, cx, move |mut menu, _, _| {
+                                for to in docks_for(home) {
+                                    let (workspace, id) = (workspace.clone(), id.clone());
+                                    menu = menu.toggleable_entry(
+                                        to.label(),
+                                        to == position,
+                                        IconPosition::Start,
+                                        None,
+                                        move |_, cx| {
+                                            workspace
+                                                .update(cx, |w, cx| {
+                                                    w.dock_panel(id.clone(), to, cx)
+                                                })
+                                                .ok();
+                                        },
+                                    );
+                                }
+                                menu
+                            })
+                        })
+                })),
+        )
+        .children(dock.active_panel().and_then(|panel| {
+            panel.actions.clone().map(|actions| {
+                div()
+                    .flex_none()
+                    .debug_selector(move || format!("dock-actions-{position:?}"))
+                    .child(actions)
+            })
+        }))
         .child(
             div()
                 .flex_none()
@@ -5632,20 +5851,25 @@ impl Workspace {
                 ),
         )
         .child(
-            IconButton::new(
-                SharedString::from(format!("hide-dock-{position:?}")),
-                IconName::Close,
-            )
-            .tip_fn(move |_, cx| {
-                studio_ui::ds::tooltip_for_action_view(
-                    hide_label,
-                    toggle_action(position).as_ref(),
-                    cx,
-                )
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.set_dock_open(position, false, window, cx)
-            })),
+            div()
+                .flex_none()
+                .debug_selector(move || format!("hide-dock-{position:?}"))
+                .child(
+                    IconButton::new(
+                        SharedString::from(format!("hide-dock-{position:?}")),
+                        IconName::Close,
+                    )
+                    .tip_fn(move |_, cx| {
+                        studio_ui::ds::tooltip_for_action_view(
+                            hide_label,
+                            toggle_action(position).as_ref(),
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_dock_open(position, false, window, cx)
+                    })),
+                ),
         )
     }
 
@@ -5656,13 +5880,17 @@ impl Workspace {
     /// it is the dock's ([`Self::dock_has_focus`]).
     fn panel_body(&self, panel: &PanelEntry, cx: &App) -> AnyElement {
         let body = match panel.home {
+            PanelPosition::Bottom if self.panel_caches_its_parts(&panel.view, cx) => div()
+                .size_full()
+                .child(panel.view.clone())
+                .into_any_element(),
             PanelPosition::Bottom => panel.view.clone().cached(cached_fill()).into_any_element(),
             PanelPosition::Left => div()
                 .size_full()
                 .pt(px(studio_ui::ds::space::SM))
-                .child(self.hosted(&panel.view))
+                .child(self.hosted(&panel.view, cx))
                 .into_any_element(),
-            PanelPosition::Right => self.hosted(&panel.view),
+            PanelPosition::Right => self.hosted(&panel.view, cx),
         };
         match self.dock_hosts.get(&panel.view.entity_id()) {
             Some(host) => div()
@@ -6263,13 +6491,13 @@ impl Render for Workspace {
             })
             .on_drag_move(cx.listener(Self::resize_dock))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                this.set_dock_open(PanelPosition::Left, !this.left.open, window, cx)
+                this.toggle_dock(PanelPosition::Left, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
                 this.toggle_inspector(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleActivity, window, cx| {
-                this.set_dock_open(PanelPosition::Bottom, !this.bottom.open, window, cx)
+                this.toggle_dock(PanelPosition::Bottom, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleZoom, window, cx| this.toggle_zoom(window, cx)))
             .when(has_tab || self.focus_mode.is_some(), |root| {
@@ -6406,9 +6634,7 @@ impl Render for Workspace {
         // inspector are three sheets with one gap around and between them, over the bar on the
         // wash. Flat: columns split by hairlines.
         let glass = studio_ui::ds::is_glass(cx);
-        let sidebar_shown = self.left.visible()
-            && self.session.is_some()
-            && self.zoomed != Some(Zoomed::Dock(PanelPosition::Left));
+        let sidebar_shown = self.sidebar_shown();
         let gap = px(studio_ui::ds::size::SHEET_GAP);
         self.lights_shown =
             cfg!(target_os = "macos") && !window.is_fullscreen() && !window.is_simple_fullscreen();
@@ -6529,6 +6755,14 @@ fn lights_room(shown: bool) -> Option<f32> {
 }
 
 /// The dock a panel goes in: where the settings place it, else its own.
+/// The docks a panel's menu offers to move it to. The right dock has no panel buttons, so only a
+/// panel at home there (the inspector, the agent) is offered it: one that is can go back.
+fn docks_for(home: PanelPosition) -> impl Iterator<Item = PanelPosition> {
+    PanelPosition::ALL
+        .into_iter()
+        .filter(move |to| *to != PanelPosition::Right || home == PanelPosition::Right)
+}
+
 fn placed(id: &str, home: PanelPosition, cx: &App) -> PanelPosition {
     let saved = cx
         .try_global::<StudioSettings>()
@@ -6536,9 +6770,9 @@ fn placed(id: &str, home: PanelPosition, cx: &App) -> PanelPosition {
         .and_then(|placement| placement.dock)
         .map(PanelPosition::from_side);
     match saved {
-        // The right dock is the inspector's alone: a panel saved there (by an earlier build)
-        // goes home, where it has a button.
-        Some(PanelPosition::Right) if id != INSPECTOR_PANEL => home,
+        // The right dock has no panel buttons: a panel saved there that is not at home there
+        // (by an earlier build) goes home, where it has a button.
+        Some(PanelPosition::Right) if home != PanelPosition::Right => home,
         Some(position) => position,
         None => home,
     }
@@ -7214,6 +7448,19 @@ mod tests {
         for handle in [behind, front] {
             handle
                 .update(cx, |workspace, window, cx| {
+                    // A sidebar the toggle can show: a panel that needs no graph.
+                    let view = cx.new(|cx| Other {
+                        focus_handle: cx.focus_handle(),
+                    });
+                    workspace.add_panel(
+                        PanelPosition::Left,
+                        "kept",
+                        "Kept",
+                        IconName::Table,
+                        view.into(),
+                        cx,
+                    );
+                    workspace.set_panel_works_without_graph("kept", cx);
                     window.focus(&workspace.focus_handle(cx), cx)
                 })
                 .unwrap();
@@ -7224,7 +7471,7 @@ mod tests {
         cx.run_until_parked();
         let open = |handle: WindowHandle<Workspace>, cx: &mut gpui::TestAppContext| {
             handle
-                .read_with(cx, |workspace, _| workspace.left.open)
+                .read_with(cx, |workspace, _| workspace.sidebar_shown())
                 .unwrap()
         };
         let (was_behind, was_front) = (open(behind, cx), open(front, cx));
@@ -7238,7 +7485,11 @@ mod tests {
             .update(cx, |workspace, window, cx| {
                 studio_actions::registry::dispatch("studio::ToggleSidebar", None, window, cx)
                     .unwrap();
-                assert_eq!(workspace.left.open, was_behind, "not before effects flush");
+                assert_eq!(
+                    workspace.sidebar_shown(),
+                    was_behind,
+                    "not before effects flush"
+                );
             })
             .unwrap();
         cx.run_until_parked();
@@ -8985,6 +9236,175 @@ mod tests {
         );
     }
 
+    /// One rule offers a dock's panels: a panel that reads nothing of a graph has its button
+    /// with no graph open in whichever dock it is moved to, and one that reads a graph has none
+    /// until a graph opens. The bottom dock's buttons were shown only with a graph open, so the
+    /// agent's sessions moved there and hidden could not be shown again (review of PR #232,
+    /// finding 16).
+    #[gpui::test]
+    fn every_dock_offers_a_panel_that_needs_no_graph_by_one_rule(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            // The moves are kept, as the settings file would keep them.
+            studio_settings::keep_changes_in_memory(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, _, cx| {
+            for (id, icon) in [("graph-only", IconName::Book), ("kept", IconName::Chat)] {
+                let view = cx.new(|cx| Other {
+                    focus_handle: cx.focus_handle(),
+                });
+                workspace.add_panel(PanelPosition::Left, id, id, icon, view.into(), cx);
+            }
+            workspace.set_panel_works_without_graph("kept", cx);
+            assert!(workspace.session().is_none(), "no graph is open");
+        });
+        cx.run_until_parked();
+        // A panel's button, lit or not.
+        let offered = |cx: &mut gpui::VisualTestContext| {
+            let button = |ids: [&'static str; 2], cx: &mut gpui::VisualTestContext| {
+                ids.into_iter().any(|id| cx.debug_bounds(id).is_some())
+            };
+            (
+                button(["panel-button-kept-0-icon", "panel-button-kept-1-icon"], cx),
+                button(
+                    [
+                        "panel-button-graph-only-0-icon",
+                        "panel-button-graph-only-1-icon",
+                    ],
+                    cx,
+                ),
+            )
+        };
+        assert_eq!(offered(cx), (true, false), "in the sidebar's status bar");
+        for to in [
+            PanelPosition::Bottom,
+            PanelPosition::Left,
+            PanelPosition::Bottom,
+        ] {
+            workspace.update_in(cx, |workspace, _, cx| {
+                workspace.dock_panel("kept".into(), to, cx);
+                workspace.dock_panel("graph-only".into(), to, cx);
+                assert_eq!(workspace.dock_of("kept"), Some(to));
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.dock_of("kept"), Some(to), "the move is kept")
+            });
+            assert_eq!(
+                offered(cx),
+                (true, false),
+                "the same rule in the {to:?} dock"
+            );
+        }
+        // Hidden, its dock is shown again from its button.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_dock_open(PanelPosition::Bottom, false, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            offered(cx),
+            (true, false),
+            "a hidden dock keeps its buttons"
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.press_panel_button(PanelPosition::Bottom, "kept", window, cx);
+            assert!(workspace.bottom.open);
+            assert_eq!(workspace.bottom.active_id().as_deref(), Some("kept"));
+        });
+    }
+
+    /// With no graph open, the sidebar shows only a panel that reads nothing of a graph (an
+    /// agent's sessions); its status-bar button shows too. A panel's title can name what it
+    /// shows now.
+    #[gpui::test]
+    fn a_panel_that_works_without_a_graph_shows_with_none_open(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, _, cx| {
+            for id in ["graph-only", "kept"] {
+                let view = cx.new(|cx| Other {
+                    focus_handle: cx.focus_handle(),
+                });
+                workspace.add_panel(
+                    PanelPosition::Left,
+                    id,
+                    id,
+                    IconName::Table,
+                    view.into(),
+                    cx,
+                );
+            }
+            workspace.activate_panel("graph-only", cx);
+            assert!(workspace.session().is_none());
+            assert!(
+                !workspace.sidebar_shown(),
+                "a graph's panel waits for a graph"
+            );
+            workspace.set_panel_works_without_graph("kept", cx);
+            workspace.activate_panel("kept", cx);
+            assert!(workspace.sidebar_shown(), "one that needs none shows");
+            workspace.set_panel_title("kept", "Sessions", cx);
+            assert_eq!(workspace.panel_title("kept").as_deref(), Some("Sessions"));
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("status-bar").is_some(),
+            "the status bar carries its button"
+        );
+    }
+
+    /// Fourth review of #235, finding 9: with no graph open, a left dock left open over a panel
+    /// that waits for a graph draws nothing, and its toggle read the dock's `open` and closed
+    /// it: the first press hid a sidebar already hidden. The toggle follows what is drawn, and
+    /// opening the dock shows a panel that can be drawn.
+    #[gpui::test]
+    fn the_sidebar_toggle_shows_a_usable_panel_with_no_graph_open(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            for id in ["graph-only", "kept"] {
+                let view = cx.new(|cx| Other {
+                    focus_handle: cx.focus_handle(),
+                });
+                workspace.add_panel(
+                    PanelPosition::Left,
+                    id,
+                    id,
+                    IconName::Table,
+                    view.into(),
+                    cx,
+                );
+            }
+            workspace.set_panel_works_without_graph("kept", cx);
+            workspace.activate_panel("graph-only", cx);
+            window.focus(&workspace.focus_handle(cx), cx);
+            assert!(workspace.left.open && !workspace.sidebar_shown());
+        });
+        cx.dispatch_action(ToggleSidebar);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                workspace.sidebar_shown(),
+                "the first press shows the sidebar"
+            );
+            assert_eq!(
+                workspace.active_panel(PanelPosition::Left).as_deref(),
+                Some("kept")
+            );
+        });
+        cx.dispatch_action(ToggleSidebar);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.sidebar_shown(), "the second hides it");
+        });
+    }
+
     /// Hiding a dock, or zooming a pane over it, gives the keyboard back to the tab from
     /// anywhere in the dock's panel: from a field of a panel that names no focus of its own
     /// too, as the inspector and the activity log are. A side panel
@@ -9348,6 +9768,21 @@ mod tests {
             workspace.dock_panel("inspector".into(), PanelPosition::Left, cx);
             assert_eq!(placed_in(workspace, "inspector"), Some(PanelPosition::Left));
             assert!(workspace.right.panels.is_empty());
+        });
+        // A panel at home in the right dock is offered it back; the others are not.
+        assert_eq!(
+            docks_for(PanelPosition::Right).collect::<Vec<_>>(),
+            PanelPosition::ALL
+        );
+        assert!(!docks_for(PanelPosition::Left).any(|to| to == PanelPosition::Right));
+        workspace.update_in(cx, |workspace, _, cx| {
+            // And back home, from the right dock's own menu.
+            workspace.dock_panel("inspector".into(), PanelPosition::Right, cx);
+            assert_eq!(
+                placed_in(workspace, "inspector"),
+                Some(PanelPosition::Right)
+            );
+            assert!(workspace.left.position_of("inspector").is_none());
         });
     }
 
@@ -11171,6 +11606,66 @@ mod tests {
             !first_tab_in_sheet_corner(true, true, true, false),
             "traffic lights first"
         );
+    }
+
+    /// A keystroke in a dock panel's field draws its cached part again only while its host is
+    /// cached: a panel that caches its parts keeps them, in each dock it can be drawn in.
+    #[gpui::test]
+    fn a_panel_that_caches_its_parts_keeps_them_while_a_field_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+        });
+        let window = cx.add_window(Workspace::new);
+        for position in [
+            PanelPosition::Right,
+            PanelPosition::Bottom,
+            PanelPosition::Left,
+        ] {
+            for caches in [true, false] {
+                let id = format!("split-{position:?}-{caches}");
+                let split = window
+                    .update(cx, |workspace, _, cx| {
+                        let split = cx.new(|cx| Split {
+                            field: cx.new(|_| Field),
+                            part: cx.new(|_| Part { renders: 0 }),
+                            caches,
+                            focus_handle: cx.focus_handle(),
+                        });
+                        let view: AnyView = split.clone().into();
+                        workspace.add_panel(
+                            position,
+                            &id,
+                            "Split",
+                            IconName::Book,
+                            view.clone(),
+                            cx,
+                        );
+                        workspace.set_panel_works_without_graph(&id, cx);
+                        if caches {
+                            workspace.set_panel_caches_its_parts(&view, cx);
+                        }
+                        workspace.activate_panel(&id, cx);
+                        split
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                let renders = |cx: &mut gpui::TestAppContext| {
+                    split.read_with(cx, |split, cx| split.part.read(cx).renders)
+                };
+                let before = renders(cx);
+                assert!(before > 0, "the part was drawn in the {position:?} dock");
+                split.update(cx, |split, cx| split.field.update(cx, |_, cx| cx.notify()));
+                cx.run_until_parked();
+                if caches {
+                    assert_eq!(renders(cx), before, "drawn again in the {position:?} dock");
+                } else {
+                    assert_eq!(renders(cx), before + 1, "{position:?}");
+                }
+            }
+        }
     }
 
     /// A keystroke in a tab's field draws its cached part again only when the pane caches the

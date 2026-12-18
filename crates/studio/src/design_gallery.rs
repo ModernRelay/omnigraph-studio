@@ -879,7 +879,156 @@ impl Render for DesignGallery {
                         .description("Errors are the one place for a sentence."),
                 ),
             ))
+            .child(section("Agent work", agent_work(cx)))
     }
+}
+
+/// An agent's work as the design system draws it (spec 056): the working mark beside the
+/// spinner, a timeline's tiles and rail, the context gauge, a request card, and the floating
+/// card with the fade behind it.
+fn agent_work(cx: &App) -> impl IntoElement {
+    use studio_theme::agent::Tile;
+    use studio_ui::ds::timeline;
+    let mark = |icon: IconName, tile: Tile| {
+        timeline::tile(
+            tile,
+            ds::icon::meta(icon).color(Color::Custom(timeline::tile_ink(tile, cx))),
+            cx,
+        )
+    };
+    let heading = |tile: gpui::Div, title: &'static str| {
+        h_flex()
+            .relative()
+            .gap(px(space::MD))
+            .py(px(space::XS))
+            .child(tile)
+            .child(text::muted(title))
+    };
+    let trace = v_flex()
+        .w(px(size::FIELD_WIDE))
+        .child(
+            heading(
+                mark(IconName::AiClaude, Tile::Claude),
+                "Opus 5.5 worked for 24s",
+            )
+            .child(timeline::rail_from_heading(cx)),
+        )
+        .child(timeline::step(
+            false,
+            true,
+            heading(mark(IconName::Terminal, Tile::Command), "Ran 3 commands"),
+            cx,
+        ))
+        .child(timeline::step(
+            false,
+            false,
+            div()
+                .py(px(space::XS))
+                .child(text::muted("The schema already supports this.")),
+            cx,
+        ))
+        .child(timeline::step(
+            true,
+            true,
+            heading(
+                timeline::tile(Tile::Neutral, ds::working_mark(), cx),
+                "Editing cards.rs",
+            ),
+            cx,
+        ));
+    let marks = h_flex()
+        .gap(px(space::LG))
+        .child(
+            h_flex()
+                .gap(px(space::SM))
+                .child(ds::working_mark())
+                .child(text::muted("Working")),
+        )
+        .child(
+            h_flex()
+                .gap(px(space::SM))
+                .child(ds::spinner())
+                .child(text::muted("Waiting")),
+        )
+        .child(
+            h_flex()
+                .gap(px(space::SM))
+                .child(ds::gauge_ring(0.38, Color::Muted.color(cx)))
+                .child(text::muted("38 % of the context")),
+        )
+        .child(mark(IconName::ToolPencil, Tile::Edit))
+        .child(mark(IconName::MagnifyingGlass, Tile::Search))
+        .child(mark(IconName::ZedAgent, Tile::Delegate));
+    let answers = |id: &str| {
+        h_flex()
+            .gap(px(space::XS))
+            .child(ds::button(format!("{id}-deny"), "Deny").variant(ds::Variant::Ghost))
+            .child(ds::button(format!("{id}-allow"), "Allow once").variant(ds::Variant::Primary))
+    };
+    // A request card's title wraps to two lines and then ends in an ellipsis; its details are
+    // closed until opened.
+    let request = h_flex()
+        .items_start()
+        .gap(px(space::LG))
+        .child(
+            div().w(px(size::MODAL_WIDTH)).child(
+                ds::request_card("g-request", IconName::Lock, Color::Warning, "Edit cards.rs")
+                    .detail_row("Changes", "crates/type_table/src/cards.rs")
+                    .actions(answers("g-request")),
+            ),
+        )
+        .child(
+            div().w(px(size::SIDEBAR_WIDTH)).child(
+                ds::request_card(
+                    "g-request-long",
+                    IconName::Lock,
+                    Color::Warning,
+                    "Show the Project type in the table, then open each row and read the name of every person who contributes to it",
+                )
+                .detail_row("Runs in", "~/work/omnigraph-studio")
+                .actions(answers("g-request-long")),
+            ),
+        );
+    let composer = div()
+        .relative()
+        .w(px(size::MODAL_WIDTH))
+        .h(px(size::PREVIEW_MAX_HEIGHT / 2.))
+        .child(ds::bottom_fade(cx))
+        .child(
+            div().absolute().left_0().right_0().bottom_0().child(
+                ds::floating_card(false, cx)
+                    .p(px(space::LG))
+                    .gap(px(space::MD))
+                    .child(text::state("Ask, build, or describe a change…"))
+                    // The composer's controls: its pills in a strip that may clip them, which
+                    // keeps their outlines inside its clip (`ds::control_strip`).
+                    .child(
+                        h_flex()
+                            .gap(px(space::XS))
+                            .child(ds::icon_button("g-composer-add", IconName::Plus))
+                            .child(
+                                ds::control_strip()
+                                    .flex_1()
+                                    .gap(px(space::XS))
+                                    .child(
+                                        ds::value_select("g-composer-model", "Sonnet 5.5")
+                                            .start_icon(ui::Icon::new(IconName::AiClaude)),
+                                    )
+                                    .child(
+                                        ds::value_select("g-composer-access", "Ask first")
+                                            .start_icon(ui::Icon::new(IconName::Lock)),
+                                    ),
+                            )
+                            .child(ds::icon_button("g-composer-send", IconName::ArrowUp)),
+                    ),
+            ),
+        );
+    v_flex()
+        .gap(px(space::LG))
+        .child(marks)
+        .child(trace)
+        .child(request)
+        .child(composer)
 }
 
 /// The tints of the gallery's sample graph: Company and Person drawn apart, as one graph draws

@@ -132,6 +132,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_chat"
+version = "0.4.17"
+dependencies = [
+ "agent_provider",
+ "chrono",
+ "editor",
+ "gpui",
+ "graph_store",
+ "http_client",
+ "language",
+ "log",
+ "markdown",
+ "serde",
+ "serde_json",
+ "smol",
+ "studio_actions",
+ "studio_settings",
+ "studio_theme",
+ "studio_ui",
+ "studio_workspace",
+ "tempfile",
+ "ui",
+]
+
+[[package]]
+name = "agent_provider"
+version = "0.4.17"
+dependencies = [
+ "log",
+ "serde_json",
+ "smol",
+ "tempfile",
+]
+
+[[package]]
 name = "agent_settings"
 version = "0.1.0"
 source = "git+https://github.com/zed-industries/zed?tag=v1.33.0-pre#87d09998c57084dfd8e6316d350c5e71d17d0204"
@@ -9945,6 +9980,7 @@ name = "studio"
 version = "0.4.17"
 dependencies = [
  "address",
+ "agent_chat",
  "command_palette",
  "control_client",
  "editor",
@@ -10059,6 +10095,7 @@ dependencies = [
  "serde_path_to_error",
  "settings",
  "studio_actions",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

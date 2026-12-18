@@ -1579,4 +1579,78 @@ mod tests {
         assert_eq!(f32::from(ring.right() - icon.right()), ds::size::HAIRLINE);
         assert_eq!(f32::from(ring.bottom() - icon.bottom()), ds::size::HAIRLINE);
     }
+
+    /// A row of pills that clips, as the agent composer's does (model, access): its clip is at
+    /// its own box, so a pill drawing its outline a ring outside its box must sit a ring inside
+    /// the row, top, bottom and ends. A plain clipping row sized to its pills cuts their
+    /// outlines; a control strip does not.
+    struct StripProbe;
+
+    impl gpui::Render for StripProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use ui::prelude::*;
+            let pills = |prefix: &'static str| {
+                [("model", "Sonnet 5.5"), ("access", "Ask first")].map(|(id, label)| {
+                    div()
+                        .debug_selector(move || format!("{prefix}-{id}"))
+                        .child(ds::value_select(format!("{prefix}-{id}"), label))
+                })
+            };
+            let row = |strip: gpui::Div, prefix: &'static str| {
+                h_flex()
+                    .w(px(320.))
+                    .gap(px(ds::space::XS))
+                    .child(ds::icon_button(format!("{prefix}-add"), ui::IconName::Plus))
+                    .child(
+                        strip
+                            .debug_selector(move || format!("{prefix}-strip"))
+                            .flex_1()
+                            .gap(px(ds::space::XS))
+                            .children(pills(prefix)),
+                    )
+            };
+            v_flex()
+                .items_start()
+                .gap(px(ds::space::LG))
+                .child(row(ds::control_strip(), "kept"))
+                .child(row(h_flex().min_w_0().overflow_hidden(), "cut"))
+        }
+    }
+
+    #[gpui::test]
+    fn a_control_strip_never_cuts_its_controls_outlines(cx: &mut TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(|_, _| StripProbe);
+        cx.run_until_parked();
+        let ring = gpui::px(ds::elevation::RING);
+        let outline_shown = |cx: &mut VisualTestContext, [strip, pills @ ..]: [&'static str; 3]| {
+            let strip = cx.debug_bounds(strip).expect("the strip is drawn");
+            pills.iter().all(|pill| {
+                let pill = cx.debug_bounds(pill).expect("the pill is drawn");
+                // The strip's box is its clip.
+                pill.left() - ring >= strip.left()
+                    && pill.top() - ring >= strip.top()
+                    && pill.right() + ring <= strip.right()
+                    && pill.bottom() + ring <= strip.bottom()
+            })
+        };
+        assert!(
+            outline_shown(cx, ["kept-strip", "kept-model", "kept-access"]),
+            "a control strip keeps its pills' outlines inside its clip"
+        );
+        assert!(
+            !outline_shown(cx, ["cut-strip", "cut-model", "cut-access"]),
+            "a plain clipping row cuts them, which this test exists to catch"
+        );
+        let strip = cx.debug_bounds("kept-strip").unwrap();
+        assert_eq!(
+            f32::from(strip.size.height),
+            ds::size::BAR_BUTTON + 2. * ds::elevation::RING,
+            "a strip is its controls' height with their outlines"
+        );
+    }
 }

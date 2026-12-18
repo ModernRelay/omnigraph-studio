@@ -21,6 +21,9 @@ serde_ignored = { workspace = true }
 serde_path_to_error = { workspace = true }
 schemars = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 

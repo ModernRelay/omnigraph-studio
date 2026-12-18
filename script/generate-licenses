@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Writes the third-party notices Studio ships beside its own LICENSE (spec 001, "Shipping"):
-# the licences of the fonts, icons and themes Studio embeds from Zed's assets, then every crate
+# the licences of the fonts, icons and themes Studio embeds from Zed's assets, the source the
+# agent panel ports (crates/agent_chat/NOTICE, crates/agent_provider/NOTICE), then every crate
 # linked into the app, from cargo-about. It accepts the licences deny.toml allows, so cargo-deny
 # stays the one place that says which licences Studio may use; a crate whose licence cannot be
 # read fails the run.
@@ -79,6 +80,18 @@ mkdir -p "$(dirname "$out")"
   echo '```'
   cat assets/icons/nucleo/NOTICE
   echo '```'
+  echo
+  echo "## Source ported into Studio"
+  echo
+  echo "The agent panel's parts ported from other projects, each under its own licence."
+  for file in crates/agent_chat/NOTICE crates/agent_provider/NOTICE; do
+    echo
+    echo "### $file"
+    echo
+    echo '```'
+    cat "$file"
+    echo '```'
+  done
   echo
   cargo about generate --locked --fail -c "$config" \
     --manifest-path crates/studio/Cargo.toml script/licenses/template.md.hbs

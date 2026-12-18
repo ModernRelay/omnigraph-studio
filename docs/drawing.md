@@ -29,7 +29,17 @@ Measured against Zed v1.23.2 (`crates/gpui/src/window.rs`, `view.rs`):
   there from outside.
 - A large part of a tab (a grid, a canvas) is a view of its own, drawn cached, made with the
   tab. The tab answers `Item::caches_its_parts` with `true`, so its pane does not cache the
-  whole tab and draw the part again with it.
+  whole tab and draw the part again with it. A dock panel does the same with
+  `Workspace::set_panel_caches_its_parts`, so its host is drawn uncached.
+- A part as tall as its content, which a cached view cannot be, is cached at the height it
+  measured itself at, and drawn uncached until it has: when its content grows, the next frame
+  gives it the new height (the agent panel's composer and what is over it,
+  `agent_chat::panel::Part`).
+- A view asks for its next animation frame after what moves in it has started: a motion that
+  starts as the view draws it (a card fading in, a row's tile turning as the list builds the
+  row) is looked at once the content is built, from a canvas prepainted after it
+  (`agent_chat`'s `frames_while`), never before. Asked before, the first frame of the motion
+  asks for no next, and a cached view stays at that frame.
 - `notify` only for state the view draws. A handler that runs on every key (`BufferEdited`)
   does not notify a view the field is not inside; the view around the field draws again
   anyway.
@@ -91,6 +101,14 @@ the interaction and asserts the count:
 | `type_table` `a_frame_lays_out_only_the_lines_near_the_view` | With 5,000 rows read, a frame of `CardsGrid` builds the cards of the lines meeting the view and half a screen either side (under 200 in the test's window), at the end, in the middle and at the start; a card is one element id and one click handler |
 | `type_table` `counts_landing_draw_the_inspector_only_as_the_list_changes` | The inspector counts a node's relationship groups before it lists them (spec 014, 2026-12-13), so a count can land for a group with no row yet: it draws the view only when the list changes. Of fifteen groups landing in order, the twelve with none draw it no times, each of the three with neighbours once, as its row shows, and the last once more, as "Counting relationships…" gives way to the empty row; with the first group's count out, the other fourteen land without a draw and the first then lists every row in one. The view is drawn cached, as its dock's host draws it |
 | `studio_workspace` `a_tab_that_caches_its_parts_keeps_them_while_a_field_changes` | A tab that caches its parts keeps them while a field changes; a cached tab draws them again, which is the GPUI behavior the opt-out exists for |
+| `studio_workspace` `a_panel_that_caches_its_parts_keeps_them_while_a_field_changes` | The same for a dock panel, in the right, bottom and left docks: one that caches its parts keeps them while a field changes, and one in a cached host draws them again |
+| `agent_chat` `the_composer_and_the_transcript_draw_apart` | The agent panel's transcript and the part under it (the approval, the composer, the question, the footer) are cached views of their own (`Part`, spec 056), in the dock and in a tab: keys typed in the composer draw the transcript no times (25 times before), and words streaming into a reply draw the composer's part no times once the turn has started |
+| `agent_chat` `streaming_into_the_last_reply_makes_its_markdown_alone` | A change makes the markdown source of the replies it changed and of those drawn with the caret: streaming into the ninth reply of a conversation makes that reply's alone (every reply's, on every tick, before) |
+| `agent_chat` `the_transcript_builds_only_what_is_shown` | Counts work built, not only parts drawn: a folded trace builds none of its steps, items or output lines (each before, open or not); opened it builds them, folded again none; typing builds no transcript row; a streamed word rebuilds at most the rows on screen (GPUI's list builds every row on screen when its part draws), never the history |
+| `agent_chat` `a_streamed_word_builds_the_same_rows_however_long_the_conversation` | A word streamed into a reply builds the rows GPUI's list lays out, on screen and in its overdraw: 40 after 303 entries and 40 after 603, never the history |
+| `agent_chat` `what_starts_to_move_as_it_is_drawn_asks_for_its_frames` | A question's card asked while the keyboard is elsewhere, and a tile turned by the pointer, start to move as they are drawn and ask for frames until they rest (none asked before, the card left at nothing in its cached part) |
+| `agent_chat` `keeps_in_a_row_put_the_newest_once` | A session's keep is bounded and measured off the main thread, and of keeps in a row only the newest is put: three keeps, one put (three serializations of the whole session on the main thread before) |
+| `agent_chat` `keeping_a_change_takes_the_changed_entries_alone` | Keeping a change of a running session takes the kept form of the entries it changed alone and shares the rest with the store: one entry added to a session of 300 takes one, and a keep with nothing changed takes none and keeps nothing (a snapshot of the whole conversation, compared with the last, on the main thread on every change before). The session's file alone is written, off the main thread |
 
 Draw counts are exact, so they run in CI. Times are not: the machine's load moves them several
 times over.
@@ -120,6 +138,25 @@ On 2026-11-11 (load average 35 to 47) the inspector's scroll cost 4.3 ms on a co
 development graph and 1.4 to 6.5 ms on a person of the personal graph, with its 60 relationship
 groups, and read nothing as it scrolled. Turning off the re-measure of the items each draw
 changed nothing beyond the machine's noise.
+
+On 2026-12-15 the agent panel's transcript was measured while a reply streamed, on the demo
+conversation alone and after 100 more turns (300 more entries), with the snapshot example
+(`studio_agent_chat::PlayDemo`, then a message per turn, each answered by the demo's recording).
+A word redraws the transcript part, and GPUI's list builds every row it lays out, so the panel
+does not cache rows one by one: a row is drawn inside the transcript's cached part, and a cached
+view inside one that draws again draws again too (above). The cost of a word is bounded by the
+rows on screen, not by the conversation, as the guard above counts. A debug build under gVisor,
+1440x900, 600 frames each, main-thread wall time and allocations per frame:
+
+| Frame | Demo alone | After 100 more turns |
+|---|---|---|
+| While the reply streams (`measure:600,live`) | median 1.45 ms, p99 2.85 ms; 893 allocations | median 1.26 ms, p99 2.57 ms; 906 allocations |
+| At rest (`measure:600`) | median 0.96 ms; 891 allocations | median 0.99 ms; 910 allocations |
+| Every view drawn again (`measure:600,refresh`) | median 3.47 ms, p99 4.27 ms; 1,876 allocations | median 3.80 ms, p99 5.18 ms; 2,101 allocations |
+
+No frame went over 16.7 ms. The streaming frames' allocations stay at those of a frame at rest,
+so the headless window may draw few of the words as their own frames; the last row bounds a
+word from above, since it builds every row on screen and every other part of the window.
 
 In the running app, `studio.show_performance` puts Studio's memory and CPU at the end of the
 footer, and a build with `--features perf` (GPUI's `profiler`) has GPUI's frame-time overlay on

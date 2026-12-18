@@ -19,6 +19,7 @@ LAYERS = {
     "control_client": 2,
     "oauth_client": 2,
     "model": 2,
+    "agent_provider": 2,
     "gq_language": 2,
     "studio_ui": 2,
     "graph_store": 3,
@@ -34,6 +35,7 @@ LAYERS = {
     "query_editor": 5,
     "review": 5,
     "history": 5,
+    "agent_chat": 5,
     "studio": 6,
     "studio_bench": 6,
 }
@@ -44,11 +46,13 @@ NO_GPUI = {
     "gq_language",
     "oauth_client",
     "model",
+    "agent_provider",
     "filter_words",
 }
 # The crates without GPUI that build for a browser today (wasm32-unknown-unknown), checked by CI
 # so they keep building. The rest of NO_GPUI need work first: `graph_client`, `oauth_client` and
-# `model` reach `async-io` through `smol`, and `filter_words` through `model`.
+# `model` reach `async-io` through `smol`, and `filter_words` through `model`. `agent_provider`
+# never will: each session runs on threads of its own.
 WASM = {
     "address",
     "control_client",
