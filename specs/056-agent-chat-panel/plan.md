@@ -1145,6 +1145,60 @@ overridden per session from the chip.
 Left: an access row's summary in the open menu is the row's tooltip, which hangs where a menu's
 row tooltips hang, over the composer the open menu already covers.
 
+### Text and layout pass, the agent in Studio (2026-12-18)
+
+The same pass over what #236 adds, after its rebase onto #238's pass (`813b3e0d`): the owner's
+"in many places too much text", with #235's rules (a tooltip one short sentence, the rest
+behind Details or here; a card's title says what will happen and is never clipped; no tooltip
+on a card or the composer).
+
+- **What runs without asking is a detail, never the summary.** #236's `ProviderInfo::says`
+  appended it to the access's words, which the tooltip showed whole (some 120 words with the
+  CLI's read commands listed). It is now `ProviderInfo::details(access, control)`: the policy's
+  details and, with control on, `Unasked::says`, behind the empty conversation's Details; the
+  tooltip and the menu say the summary, the same with control on or off. Behind Details its
+  condition goes ("While other programs may control Studio" is the only case it is shown), and
+  so does "(all of it)": "Without asking, it also runs omnigraph-studio, which only shows things
+  in Studio; and the omnigraph CLI's query, …, which only read, unless given --stats or
+  --claim." The list stays whole: it is exactly what Claude Code is started allowing.
+- **What Studio gives it**, in the same Details: control on, "Studio gives it no graph, no
+  Studio token, no Studio setting. It can show you things in this window, and each message tells
+  it what the window shows."; control off, the sentence it had before #236: "Studio gives it
+  nothing of its own: no graph, no Studio token, no Studio setting; only what you type."
+- **A command's card is titled by what it does.** The table that says what a command does
+  (`COMMANDS`, "A card says what its command does") now gives the title too (`Does::title`), for
+  Claude Code's and Codex's command cards alike: "Read with the omnigraph CLI", "Write with the
+  omnigraph CLI", "Show something in Studio", "Read from Studio", and "Run a command" for a line
+  Studio cannot tell. The "Does" row, first behind Details, then says only what the title leaves
+  out, what it changes (`Does::says`): "Changes nothing", "Changes only what your window shows",
+  "Can change a graph, a branch, a file or your CLI settings", "Studio cannot tell what it
+  changes". Specific form, not chosen: "Run a command" for every command, with the row saying
+  the rest. General form, chosen: the one table, read three ways (what runs unasked, the title,
+  the row), so a title never claims a read the row does not.
+- **The chip.** Its tooltip is one line: "Sent to the agent by name, never rows." How to share
+  nothing (Settings › Control › Allow other programs, such as agents, to control Studio, which
+  the status bar's "Other programs can control Studio" leads to) leaves the tooltip. What was left
+  out to fit is one count, "Looking at: Topic topic-01084 canvas, main · 1,218 items left out",
+  in place of each list in words (decided under "The agent knows it's in Studio"); which lists gave
+  way is in the description the agent reads, so `LeftOut::words` goes. The tooltip hangs clear
+  of the approval card and the composer (`clear_of`), and a tooltip's title now counts the lines
+  it wraps to (`TipContent::lines`, `size::TOOLTIP_LINE_CHARS`): counted as one line, a wrapped
+  tooltip under the chip just above the card lay on it.
+- **The instructions** (not UI) say where the window's `cli` is once: `CLI_SAID` drops "(in the
+  <studio-context> block, and in `omnigraph-studio view`)", which the sentences before it say,
+  and `CONTEXT_SAID` is a little shorter. Every rule stays, the example of the command first
+  among them (it is what `Bash(omnigraph query *)` matches).
+
+| Surface | Before (`54205057`) | After |
+|---|---|---|
+| Access pill's tooltip, control on | "Running as told at its start: {policy} While other programs may control Studio, it also runs without asking: omnigraph-studio (all of it), as it only shows and opens things in Studio's windows; the omnigraph CLI's query, …, as they only read, except with --stats or --claim." | The summary: "Asks before changing files, running most commands or using the web." |
+| Empty conversation, control on | "{Agent} runs on this computer with its own sign-in, … {policy and what runs unasked} Studio gives it no graph, no Studio token and no Studio setting. As other programs may control Studio, it can show you things in this window with omnigraph-studio, and each message tells it what the window shows, by name and id." | "Runs on this computer in the folder below. {summary}"; Details: "{details} Without asking, it also runs omnigraph-studio, which only shows things in Studio; and the omnigraph CLI's …, which only read, unless given --stats or --claim. It starts when you send a message, with its own sign-in. Studio gives it no graph, no Studio token, no Studio setting. It can show you things in this window, and each message tells it what the window shows." |
+| Empty conversation, control off | "… Studio gives it no graph, no Studio token and no Studio setting, and, as other programs may not control Studio, nothing of this window: only what you type." | Details end: "Studio gives it nothing of its own: no graph, no Studio token, no Studio setting; only what you type." |
+| Command card's title | The agent's description ("Filter projects by status with the Omnigraph CLI"); "Run a command" after #238 | "Read with the omnigraph CLI" (and the four others) |
+| Command card's "Does" row | "Only reads: a graph, or the omnigraph CLI's settings"; "Writes: it can change a graph, a branch, a file or your CLI settings"; "Shows things in your Studio window; changes no graph"; "Only reads what Studio shows"; "Runs a command on this computer; Studio cannot tell what it changes" | "Changes nothing"; "Can change a graph, a branch, a file or your CLI settings"; "Changes only what your window shows"; "Changes nothing"; "Studio cannot tell what it changes" |
+| Chip's tooltip | "Studio gave the agent what this window showed as you sent this: its graph, branch and tabs by name and id, never their rows or text. Turn off Settings › Control › Allow other programs, such as agents, to control Studio to share nothing." | "Sent to the agent by name, never rows.", clear of the card and the composer |
+| Chip, cut to fit | "Looking at: … · 1,208 relationships, 5 properties, 4 node types, 1 other window left out" | "Looking at: … · 1,218 items left out" |
+
 ## Deferred
 
 - A message sent from another window than the one its generation acts in is not marked as such:
@@ -1893,3 +1947,19 @@ blocking that is now shipped as a known gap, each still open:
   card arriving open. Offscreen before (`703da445`) and after, with a stand-in `claude` speaking
   its stream-json dialect, a stand-in login shell and the box's own Codex (signed out), on the
   dev server's Project table.
+- 2026-12-18: the text and layout pass for #236's surfaces (above), on #236 rebased onto
+  #238's pass (`813b3e0d`) with `work/236-cmd`'s five commits on top. New and changed tests,
+  each run against the code without its change and failing there:
+  `the_looking_at_chips_tooltip_covers_neither_the_card_nor_the_composer` (`agent_chat`: fails
+  with the chip's `clear_of` taken out, and with `TipContent::lines` counting one line),
+  `a_wrapped_title_counts_its_lines` (`studio_ui`), the control on and off details in
+  `the_empty_conversation_keeps_the_agents_reach_behind_details` (fails with #236's sentence),
+  `an_approvals_title_is_a_few_words_and_the_agents_description_a_detail` (Claude Code) and
+  `an_approvals_title_is_a_few_words` (Codex), both failing with "Run a command" for a known
+  command; `ask_first_says_what_runs_without_asking` now reads `ProviderInfo::details` and
+  checks the summary never names a command; `a_commands_card_says_what_it_does`,
+  `the_chip_says_what_was_left_out` and
+  `the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out` hold the new words.
+  Offscreen before (`54205057`) and after, with #238's stand-in `claude` and login shell, on the
+  dev server's Project table: the empty conversation (control on and off, Details open), the
+  chip and its tooltip, the command card (closed and open), the access tooltip and menu.
