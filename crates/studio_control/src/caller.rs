@@ -209,8 +209,11 @@ mod tests {
         );
     }
 
-    /// This test's own process has a parent, which the client can name.
-    #[cfg(unix)]
+    /// This test's own process has a parent, which the client can name. Linux only: elsewhere the
+    /// lookup starts a process (`ps`), and a process started while another test holds the control
+    /// socket's lock (`flock`) shares that lock until it runs, which that test reads as another
+    /// Studio holding it.
+    #[cfg(target_os = "linux")]
     #[test]
     fn this_process_has_a_parent() {
         assert!(parent_of(std::process::id()).is_some());

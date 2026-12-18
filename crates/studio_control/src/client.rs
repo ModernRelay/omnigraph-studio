@@ -768,11 +768,15 @@ fn run_action(
             crate::registry_revision()
         )?;
     }
-    // Who asks, as Studio's status bar names it: the name given, else the program that ran this.
-    let caller = crate::caller::name(
-        parsed.caller.as_deref(),
-        std::env::var(crate::caller::ENV).ok(),
-    );
+    // Who asks, as Studio's status bar names it: the name given, else the program that ran this,
+    // looked up only for a Studio that takes it, since the lookup reads other processes (on macOS,
+    // by running `ps`).
+    let caller = listed_params(&help).contains(&"caller").then(|| {
+        crate::caller::name(
+            parsed.caller.as_deref(),
+            std::env::var(crate::caller::ENV).ok(),
+        )
+    });
     let params = json!({
         "name": name,
         "args": args,
@@ -801,15 +805,21 @@ fn run_action(
     }
 }
 
+/// The parameters the running Studio's `help` lists for `do`; a Studio whose `help` lists none
+/// takes the first protocol's `name`, `args` and `window`.
+fn listed_params(help: &Value) -> Vec<&str> {
+    help["do"]
+        .as_array()
+        .map(|takes| takes.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_else(|| vec!["name", "args", "window"])
+}
+
 /// `params` as the running Studio takes them, by the parameters its `help` lists for `do`
 /// (`protocol::DO_PARAMS`): one it does not take is left out when it only labels the call, and
 /// refuses the call when it would change what runs, since leaving it out would run something
 /// else. A Studio whose `help` lists none takes the first protocol's `name`, `args` and `window`.
 fn taken_by(mut params: Value, help: &Value) -> Result<Value, String> {
-    let listed: Vec<&str> = help["do"]
-        .as_array()
-        .map(|takes| takes.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_else(|| vec!["name", "args", "window"]);
+    let listed = listed_params(help);
     let Some(object) = params.as_object_mut() else {
         return Ok(params);
     };
