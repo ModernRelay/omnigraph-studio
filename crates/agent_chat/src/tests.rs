@@ -3343,6 +3343,61 @@ fn the_panels_tooltips_cover_neither_the_card_nor_the_composer(cx: &mut TestAppC
     }
 }
 
+/// The chip under a message, "Looking at: …", hangs its tooltip clear of the approval card and
+/// the composer (spec 056, #236's text pass): the message just above the card put it over the
+/// card, which it hid. The tooltip is one short sentence.
+#[gpui::test]
+fn the_looking_at_chips_tooltip_covers_neither_the_card_nor_the_composer(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        for n in 0..12 {
+            live.conversation.push_user(format!("Message {n}"), now);
+        }
+        live.conversation.push_user_sharing(
+            "What am I looking at?".to_owned(),
+            Some("Looking at: Project table, main".to_owned()),
+            now,
+        );
+        live.after_change(cx);
+    });
+    asks_long(&live, 3, cx);
+    settle(cx);
+    let card = cx.debug_bounds("request-card").expect("the approval");
+    let composer = cx.debug_bounds("agent-composer").expect("the composer");
+    let chip = cx.debug_bounds("agent-shared").expect("the chip");
+    assert!(chip.bottom() <= card.top(), "the chip is above the card");
+    cx.simulate_mouse_move(chip.center(), None, gpui::Modifiers::none());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let tip = cx
+        .debug_bounds("tooltip")
+        .expect("the chip shows its tooltip");
+    assert!(
+        !tip.intersects(&card) && !tip.intersects(&composer),
+        "the chip's tooltip {tip:?} covers the card {card:?} or the composer {composer:?}"
+    );
+    let words = crate::looking::SHARED_ABOUT.split_whitespace().count();
+    assert!(
+        words <= agent_provider::SUMMARY_WORDS + 2,
+        "one short sentence: {words} words"
+    );
+}
+
 /// The access pill's tooltip is its policy's summary and nothing more (spec 056, text pass of
 /// 2026-12-18): it was a paragraph of some ninety words, "Running as told at its start: ...",
 /// that lay over the approval card. One short sentence takes a line or two of the tooltip.
@@ -5134,8 +5189,7 @@ fn the_agent_is_told_the_schema_the_other_windows_and_what_was_left_out(cx: &mut
     );
     let chip = last_chip(&live, cx).unwrap();
     assert!(
-        chip.starts_with("Looking at: knowledge, main · ")
-            && chip.ends_with(" node types left out"),
+        chip.starts_with("Looking at: knowledge, main · ") && chip.ends_with(" items left out"),
         "{chip}"
     );
 

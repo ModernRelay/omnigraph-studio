@@ -578,39 +578,6 @@ const TABS: Place = &["windows", "*", "panes", "*", "tabs"];
 /// left out.
 const KEPT: [Place; 3] = [&["windows"], &["windows", "*", "panes"], &["left_out"]];
 
-/// What a list left out is called, in words, where its own name does not say it.
-const WORDS: [(Place, &str); 5] = [
-    (&["views", "*"], "saved views"),
-    (&["others"], "other windows"),
-    (&["windows"], "windows"),
-    (&["windows", "*", "schema", "nodes"], "node types"),
-    (&["windows", "*", "schema", "edges"], "edge types"),
-];
-
-impl LeftOut {
-    /// What the list is, in words: "saved views", "node types", or its own name ("relationships").
-    pub fn words(&self) -> String {
-        let steps = steps(&self.path);
-        if let Some((_, words)) = WORDS.iter().find(|(place, _)| matches(place, &steps)) {
-            return (*words).to_owned();
-        }
-        steps
-            .iter()
-            .rev()
-            .find(|step| step.parse::<usize>().is_err())
-            .map_or_else(|| "items".to_owned(), |step| step.replace('_', " "))
-    }
-}
-
-/// A JSON Pointer's steps, unescaped.
-fn steps(pointer: &str) -> Vec<String> {
-    pointer
-        .split('/')
-        .skip(1)
-        .map(|step| step.replace("~1", "/").replace("~0", "~"))
-        .collect()
-}
-
 /// A JSON Pointer's step, escaped.
 fn escaped(step: &str) -> String {
     step.replace('~', "~0").replace('/', "~1")
@@ -1490,7 +1457,6 @@ mod tests {
             .find(|left_out| left_out.path == path)
             .expect("said where");
         assert_eq!(said.count, 1208 - kept.len());
-        assert_eq!(said.words(), "relationships");
         assert_eq!(
             within.json["left_out"],
             serde_json::to_value(&within.left_out).unwrap()
@@ -1590,7 +1556,6 @@ mod tests {
         let within = crowded.within(8 * 1024);
         assert!(written_bytes(&within) <= 8 * 1024);
         assert_eq!(within.left_out[0].path, "/windows/0/panes/0/tabs");
-        assert_eq!(within.left_out[0].words(), "tabs");
     }
 
     /// Finding 22 of the agents' stress test: one window of the snapshot is that window as

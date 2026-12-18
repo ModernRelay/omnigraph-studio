@@ -575,8 +575,9 @@ impl AgentChatPanel {
                     h_flex().w_full().justify_end().pt(px(space::XS)).child(
                         div()
                             .id("agent-shared")
+                            .debug_selector(|| "agent-shared".into())
                             .child(ds::meta(IconName::Eye, shared.to_owned()))
-                            .tip(ds::tooltip(SHARED_ABOUT)),
+                            .tip(ds::tooltip(SHARED_ABOUT).clear_of(&self.foot)),
                     ),
                 )
             })

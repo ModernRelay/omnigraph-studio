@@ -10,11 +10,9 @@ use studio_workspace::workspace_snapshot::{
     LeftOut, SnapshotRevision, WindowSnapshot, Within, WorkspaceSnapshot, window_id,
 };
 
-/// What the chip under a message says when pointed at.
-pub(crate) const SHARED_ABOUT: &str = "Studio gave the agent what this window showed as you \
-    sent this: its graph, branch and tabs by name and id, never their rows or text. Turn off \
-    Settings › Control › Allow other programs, such as agents, to control Studio to share \
-    nothing.";
+/// What the chip under a message says when pointed at: one short sentence. How to share
+/// nothing (turn off Settings › Control) is in spec 056, and the status bar's mark leads there.
+pub(crate) const SHARED_ABOUT: &str = "Sent to the agent by name, never rows.";
 
 /// The most the description of one window takes as JSON, within what a message's context may
 /// add ([`agent_provider::Budget::context_bytes`]) with the words around it.
@@ -51,8 +49,8 @@ pub(crate) fn same(was: &WorkspaceSnapshot, now: &WorkspaceSnapshot) -> bool {
 
 /// What the chip on the person's message says was shared: the tab in front of the window's
 /// active pane, by its thing and view (or the graph's name where no tab shows a thing), and the
-/// branch, as "Looking at: Person table, main"; and what was left out to fit, as " · 1,208
-/// relationships left out".
+/// branch, as "Looking at: Person table, main"; and how much was left out to fit, as
+/// " · 1,213 items left out". Which lists gave way is the agent's to read in the description.
 pub(crate) fn chip(described: &WorkspaceSnapshot, left_out: &[LeftOut]) -> String {
     let Some(window) = described.windows.first() else {
         return "Looking at: nothing Studio could describe".to_owned();
@@ -64,39 +62,13 @@ pub(crate) fn chip(described: &WorkspaceSnapshot, left_out: &[LeftOut]) -> Strin
     } else {
         format!("Looking at: {}", parts.join(", "))
     };
-    match left_out_words(left_out) {
-        Some(words) => format!("{looking} · {words}"),
-        None => looking,
-    }
-}
-
-/// What was left out, in words, the most first: "1,208 relationships, 3 node types left out".
-fn left_out_words(left_out: &[LeftOut]) -> Option<String> {
-    let mut counts: Vec<(String, usize)> = Vec::new();
-    for list in left_out {
-        let words = list.words();
-        match counts.iter_mut().find(|(named, _)| *named == words) {
-            Some((_, count)) => *count += list.count,
-            None => counts.push((words, list.count)),
-        }
-    }
-    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-    let said: Vec<String> = counts
-        .iter()
-        .map(|(words, count)| match count {
-            1 => format!("1 {}", one(words)),
-            _ => format!("{} {words}", studio_ui::group_digits(*count)),
-        })
-        .collect();
-    (!said.is_empty()).then(|| format!("{} left out", said.join(", ")))
-}
-
-/// One of what a list's plural names: "property", "node type".
-fn one(words: &str) -> String {
-    if let Some(stem) = words.strip_suffix("ies") {
-        format!("{stem}y")
-    } else {
-        words.strip_suffix('s').unwrap_or(words).to_owned()
+    match left_out.iter().map(|list| list.count).sum::<usize>() {
+        0 => looking,
+        1 => format!("{looking} · 1 item left out"),
+        count => format!(
+            "{looking} · {} items left out",
+            studio_ui::group_digits(count)
+        ),
     }
 }
 
@@ -194,8 +166,8 @@ mod tests {
         );
     }
 
-    /// What was left out to fit is said after what is in front, in words, the most first, each
-    /// kind of list counted once: a list's own name, or what the snapshot calls it.
+    /// How much was left out to fit is said after what is in front, as one count of items: the
+    /// chip stays one short line, however many kinds of list gave way.
     #[test]
     fn the_chip_says_what_was_left_out() {
         let canvas = tab(
@@ -220,8 +192,14 @@ mod tests {
                     left_out("/others", 1),
                 ]
             ),
-            "Looking at: Topic topic-01084 canvas, main · 1,208 relationships, 5 properties, \
-             4 node types, 1 other window left out"
+            "Looking at: Topic topic-01084 canvas, main · 1,218 items left out"
+        );
+        assert_eq!(
+            chip(
+                &window(Vec::new(), None),
+                &[left_out("/windows/0/schema/nodes", 1)]
+            ),
+            "Looking at: people, main · 1 item left out"
         );
     }
 
