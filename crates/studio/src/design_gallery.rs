@@ -603,17 +603,18 @@ impl Render for DesignGallery {
         let settings_rows = ds::card(cx)
             .px(px(space::XL))
             .child(
-                ds::setting_row(
-                    "g-setting-style",
-                    "Window style",
-                    "Columns on solid panels, or the document as a sheet over a faint wash.",
-                    ds::segmented(cx)
-                        .child(ds::segment("g-flat", "Flat", true, cx))
-                        .child(ds::segment("g-glass", "Glass", false, cx)),
-                    None,
-                )
-                .border_b_1()
-                .dotted(cx),
+                div()
+                    .child(ds::setting_row(
+                        "g-setting-style",
+                        "Window style",
+                        "Solid panels, or the document as a sheet over a faint wash.",
+                        ds::segmented(cx)
+                            .child(ds::segment("g-flat", "Flat", true, cx))
+                            .child(ds::segment("g-glass", "Glass", false, cx)),
+                        None,
+                    ))
+                    .border_b_1()
+                    .dotted(cx),
             )
             .child(ds::setting_row(
                 "g-setting-size",

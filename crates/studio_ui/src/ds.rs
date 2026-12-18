@@ -7,12 +7,13 @@
 //! layout and polish rules: group with space, not lines; concentric radii; shadows for
 //! elevation.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::motion;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, BoxShadow, ClickEvent, Corners, Div,
-    ElementId, Hsla, MouseButton, Pixels, SharedString, Stateful, Transformation, Window,
+    ElementId, Hsla, MouseButton, Pixels, SharedString, Stateful, Transformation, Window, canvas,
     percentage, point,
 };
 use studio_settings::{StudioSettings, WindowStyle};
@@ -2846,67 +2847,231 @@ pub fn segment(
 }
 
 /// A setting: its title (with a reset button once changed) and one-line description in a label
-/// column, and its control in a control column, as Zed's settings rows.
-///
-/// The two columns have the same widths in every row of a page, whatever each row's control:
-/// each starts at its own least width ([`size::SETTING_LABEL`], [`size::SETTING_CONTROL_MIN`])
-/// and they share the room left, the control column up to [`size::SETTING_CONTROL`]. Neither
-/// is sized by its content, so a wide control cannot push the label column narrower: the
-/// control column holds it, and a menu or a field in it fills the column and cuts its text
-/// short ([`select_trigger`], `field_frame(..).w_full()`). Where the row is narrower than the
-/// two least widths, the control wraps under its description. A control starts at the
-/// column's leading edge, beside or under, so every control of a page lines up.
+/// column, and its control in a control column, as Zed's settings rows ([`SettingRow`]).
 pub fn setting_row(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     control: impl IntoElement,
     reset: Option<SettingReset>,
-) -> Stateful<Div> {
-    let id: ElementId = id.into();
-    // Each row's columns by its id, for tests to measure.
-    let (label_id, control_id) = (id.clone(), id.clone());
-    h_flex()
-        .id(id)
-        .w_full()
-        .flex_wrap()
-        .min_h(px(size::ROW + space::XL))
-        .py(px(space::MD))
-        .gap_x(px(space::XL))
-        .gap_y(px(space::SM))
-        .items_center()
-        .child(
-            v_flex()
-                .debug_selector(move || format!("setting-label {label_id}"))
-                .flex_grow_1()
-                .flex_basis(px(size::SETTING_LABEL))
-                // Not its content's width: beside the control the column is never under its
-                // basis, and on a line of its own it may be narrower than it.
-                .min_w_0()
-                .gap(px(space::WITHIN))
-                .child(
-                    h_flex()
-                        .gap(px(space::XS))
-                        .child(Label::new(title.into()))
-                        .when_some(reset, |title, reset| {
-                            title.child(
-                                row_icon_button("reset", IconName::Undo)
-                                    .tip(crate::ds::tooltip("Reset to default"))
-                                    .on_click(reset),
-                            )
-                        }),
+) -> SettingRow {
+    SettingRow {
+        id: id.into(),
+        title: title.into(),
+        description: description.into(),
+        control: control.into_any_element(),
+        reset,
+    }
+}
+
+/// How a settings row with this much room is laid out ([`SettingRow`]): beside, a label column
+/// and a control column, or the control under its description. It depends on the width alone,
+/// so every row of a page, all of one width, has the same columns, whatever its control.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SettingColumns {
+    Beside { label: Pixels, control: Pixels },
+    Stacked,
+}
+
+impl SettingColumns {
+    /// The gap between the label column and the control column.
+    pub const GAP: f32 = space::XL;
+
+    /// The columns of a row `width` wide. Each column starts at its least width
+    /// ([`size::SETTING_LABEL`], [`size::SETTING_CONTROL_MIN`]) and the two share what is
+    /// left until the control column reaches [`size::SETTING_CONTROL`]; the label column takes
+    /// the rest, so a wider page gives the text more room. Narrower than the two least widths,
+    /// the control goes under its description.
+    pub fn for_width(width: Pixels) -> Self {
+        let room = f32::from(width) - Self::GAP;
+        let free = room - size::SETTING_LABEL - size::SETTING_CONTROL_MIN;
+        if free < 0. {
+            return Self::Stacked;
+        }
+        let control = (size::SETTING_CONTROL_MIN + free / 2.).min(size::SETTING_CONTROL);
+        Self::Beside {
+            label: px(room - control),
+            control: px(control),
+        }
+    }
+}
+
+/// A setting's row ([`setting_row`]). It measures the width it is drawn at and keeps it, and
+/// lays itself out by [`SettingColumns::for_width`] from then on, so the label column's width
+/// comes from the page, never from the row's content. Beside, the label column takes the room
+/// the control column leaves, and the control sits at the row's trailing edge, so controls
+/// line up down the page; stacked, the control starts at the leading edge under its
+/// description. A row also stacks when a word of its text is wider than the label column, as a
+/// host name may be: a word is never broken. Compounds stay whole: a hyphen between letters is
+/// a non-breaking one ([`keep_compounds`]). Until it has been measured, a row is drawn beside,
+/// with the widest control column.
+#[derive(IntoElement)]
+pub struct SettingRow {
+    id: ElementId,
+    title: SharedString,
+    description: SharedString,
+    control: AnyElement,
+    reset: Option<SettingReset>,
+}
+
+/// `text` with every hyphen between two letters or digits made a non-breaking hyphen (U+2011),
+/// which looks the same, so a line never ends inside "sign-in".
+pub fn keep_compounds(text: &str) -> SharedString {
+    if !text.contains('-') {
+        return SharedString::from(text.to_owned());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let kept: String = chars
+        .iter()
+        .enumerate()
+        .map(|(index, &character)| {
+            let joins = character == '-'
+                && index > 0
+                && chars[index - 1].is_alphanumeric()
+                && chars
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_alphanumeric());
+            if joins { '\u{2011}' } else { character }
+        })
+        .collect();
+    kept.into()
+}
+
+/// The widest word of `text` at `font_size` in the window's font, counting only words that
+/// could be wider than `room`: a word is at most as wide as its characters at one em each, so
+/// shorter ones are not shaped.
+fn widest_word(text: &str, font_size: Pixels, room: Pixels, window: &Window) -> Pixels {
+    let font = window.text_style().font();
+    text.split_whitespace()
+        .filter(|word| px(word.chars().count() as f32 * f32::from(font_size)) > room)
+        .map(|word| {
+            let run = gpui::TextRun {
+                len: word.len(),
+                font: font.clone(),
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line(SharedString::from(word.to_owned()), font_size, &[run], None)
+                .width
+        })
+        .fold(px(0.), Pixels::max)
+}
+
+impl RenderOnce for SettingRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            title,
+            description,
+            control,
+            reset,
+        } = self;
+        let title = keep_compounds(&title);
+        let description = keep_compounds(&description);
+        let width = window.use_keyed_state(
+            ElementId::NamedChild(Arc::new(id.clone()), "setting-row-width".into()),
+            cx,
+            |_, _| None::<Pixels>,
+        );
+        let measured = *width.read(cx);
+        let columns = match measured.map(SettingColumns::for_width) {
+            Some(SettingColumns::Beside { label, control }) => {
+                let rem = window.rem_size();
+                let widest = widest_word(
+                    &description,
+                    text::body_size(cx).to_pixels(rem),
+                    label,
+                    window,
                 )
-                .child(text::muted(description)),
+                .max(widest_word(
+                    &title,
+                    ui::TextSize::Default.rems(cx).to_pixels(rem),
+                    label,
+                    window,
+                ));
+                if widest > label {
+                    SettingColumns::Stacked
+                } else {
+                    SettingColumns::Beside { label, control }
+                }
+            }
+            Some(SettingColumns::Stacked) => SettingColumns::Stacked,
+            None => SettingColumns::Beside {
+                label: px(0.),
+                control: px(size::SETTING_CONTROL),
+            },
+        };
+        // Each row's columns by its id, for tests to measure.
+        let (label_id, control_id) = (id.clone(), id.clone());
+        let label = v_flex()
+            .debug_selector(move || format!("setting-label {label_id}"))
+            .min_w_0()
+            .gap(px(space::WITHIN))
+            .child(
+                h_flex()
+                    .gap(px(space::XS))
+                    .child(Label::new(title))
+                    .when_some(reset, |title, reset| {
+                        title.child(
+                            row_icon_button("reset", IconName::Undo)
+                                .tip(crate::ds::tooltip("Reset to default"))
+                                .on_click(reset),
+                        )
+                    }),
+            )
+            .child(text::muted(description));
+        let control_column = h_flex()
+            .debug_selector(move || format!("setting-control {control_id}"))
+            .min_w_0()
+            .child(control);
+        // The row's width, kept for the next frame when it changes: the row draws again then.
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let now = bounds.size.width;
+                if *width.read(cx) != Some(now) {
+                    width.update(cx, |kept, cx| {
+                        *kept = Some(now);
+                        cx.notify();
+                    });
+                }
+            },
+            |_, _, _, _| {},
         )
-        .child(
-            h_flex()
-                .debug_selector(move || format!("setting-control {control_id}"))
-                .flex_grow_1()
-                .flex_basis(px(size::SETTING_CONTROL_MIN))
-                .max_w(px(size::SETTING_CONTROL))
-                .min_w_0()
-                .child(control),
-        )
+        .absolute()
+        .size_full();
+        let row_id = id.clone();
+        let row = div()
+            .debug_selector(move || format!("setting-row {row_id}"))
+            .id(id)
+            .relative()
+            .w_full()
+            .min_h(px(size::ROW + space::XL))
+            .py(px(space::MD))
+            .flex()
+            .child(measure);
+        match columns {
+            SettingColumns::Beside { control, .. } => row
+                .flex_row()
+                .items_center()
+                .gap(px(SettingColumns::GAP))
+                .child(label.flex_1())
+                .child(control_column.flex_none().w(control).justify_end()),
+            SettingColumns::Stacked => row
+                .flex_col()
+                .gap(px(space::SM))
+                .child(label.w_full())
+                .child(
+                    control_column
+                        .w_full()
+                        .max_w(px(size::SETTING_CONTROL))
+                        .justify_start(),
+                ),
+        }
+    }
 }
 
 /// A menu's trigger in a column it fills (a setting's control): a [`value_select`], the
@@ -4099,9 +4264,11 @@ mod tests {
     }
 
     /// Settings rows in a column of a given width: a small control, a menu whose value is far
-    /// wider than any column, and a control that cannot shrink at all.
+    /// wider than any column, and a control that cannot shrink at all; and, when `host` is
+    /// set, a row whose description holds a word as wide as a long host name.
     struct SettingRows {
         width: f32,
+        host: bool,
     }
 
     impl Render for SettingRows {
@@ -4113,7 +4280,10 @@ mod tests {
                     "small",
                     "Small",
                     "A switch-sized control.",
-                    div().w(px(size::SWITCH_WIDTH)).h(px(size::CONTROL)),
+                    div()
+                        .debug_selector(|| "small-control".into())
+                        .w(px(size::SWITCH_WIDTH))
+                        .h(px(size::CONTROL)),
                     None,
                 ))
                 .child(setting_row(
@@ -4128,13 +4298,22 @@ mod tests {
                 .child(setting_row(
                     "rigid",
                     "Rigid",
-                    "A control wider than the page that does not shrink.",
+                    "A control wider than its column that does not shrink.",
                     div()
                         .flex_none()
-                        .w(px(4. * size::READING_WIDTH))
+                        .w(px(2. * size::SETTING_CONTROL))
                         .h(px(size::CONTROL)),
                     None,
                 ))
+                .when(self.host, |rows| {
+                    rows.child(setting_row(
+                        "host",
+                        "Host",
+                        "Signed in at sign-in.a-very-long-control-plane-host-name.platform.omnigraph.dev.",
+                        div().w(px(size::SWITCH_WIDTH)).h(px(size::CONTROL)),
+                        None,
+                    ))
+                })
         }
     }
 
@@ -4143,17 +4322,35 @@ mod tests {
             .unwrap_or_else(|| panic!("{part} {row} was not drawn"))
     }
 
+    /// Draws the rows at `width`, measured: a row lays itself out from the width it was drawn
+    /// at, so it is drawn twice.
+    fn draw_rows(
+        width: f32,
+        host: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> &mut gpui::VisualTestContext {
+        let (view, cx) = cx.add_window_view(move |_, _| SettingRows { width, host });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx
+    }
+
     /// One label column for a page: every row's title and description are as wide as every
-    /// other's, whatever its control, and no control takes them under their least width; the
-    /// control column holds a wide control instead (spec 002, "Settings").
+    /// other's, whatever its control, taking the room the control column leaves, so a wider
+    /// page gives the text more room; every control ends on the row's trailing edge, so the
+    /// controls line up down the page; no control narrows the label column (spec 002,
+    /// "Settings").
     #[gpui::test]
-    fn the_label_column_has_one_width_and_no_control_narrows_it(cx: &mut gpui::TestAppContext) {
+    fn the_label_column_has_one_width_and_the_controls_end_on_the_trailing_edge(
+        cx: &mut gpui::TestAppContext,
+    ) {
         cx.update(studio_theme::init_test);
-        for width in [size::READING_WIDTH, 480.] {
-            let (_, cx): (_, &mut gpui::VisualTestContext) =
-                cx.add_window_view(move |_, _| SettingRows { width });
-            cx.run_until_parked();
-            let labels: Vec<Pixels> = ["small", "menu", "rigid"]
+        let mut label_at = Vec::new();
+        for width in [1400., size::READING_WIDTH, 480.] {
+            let cx = draw_rows(width, false, cx);
+            let rows = ["small", "menu", "rigid"];
+            let labels: Vec<Pixels> = rows
                 .map(|row| bounds(cx, "setting-label", row).size.width)
                 .to_vec();
             assert!(
@@ -4164,38 +4361,58 @@ mod tests {
                 labels[0] >= px(size::SETTING_LABEL),
                 "{labels:?} at {width}"
             );
-            for row in ["small", "menu", "rigid"] {
-                let (label, control) = (
+            for row in rows {
+                let (whole, label, control) = (
+                    bounds(cx, "setting-row", row),
                     bounds(cx, "setting-label", row),
                     bounds(cx, "setting-control", row),
                 );
                 assert!(
-                    control.left() >= label.right(),
-                    "{row}'s control beside its label at {width}"
+                    control.left() > label.right(),
+                    "{row} beside its label at {width}"
+                );
+                assert_eq!(
+                    control.right(),
+                    whole.right(),
+                    "{row} ends on the edge at {width}"
                 );
                 assert!(control.size.width <= px(size::SETTING_CONTROL));
                 assert!(control.size.width >= px(size::SETTING_CONTROL_MIN));
             }
-            let menu = bounds(cx, "setting-control", "menu");
-            let trigger = cx.debug_bounds("button-label").expect("the menu's label");
-            assert!(
-                trigger.right() <= menu.right(),
-                "the menu's value is cut short inside its column at {width}"
+            let small = cx.debug_bounds("small-control").expect("the small control");
+            assert_eq!(
+                small.right(),
+                bounds(cx, "setting-row", "small").right(),
+                "a narrow control sits at the trailing edge at {width}"
             );
+            let menu = bounds(cx, "setting-control", "menu");
+            let value = cx.debug_bounds("button-label").expect("the menu's label");
+            assert!(
+                value.right() <= menu.right(),
+                "the menu's value is cut short"
+            );
+            label_at.push(labels[0]);
         }
+        assert!(
+            label_at[0] > label_at[1],
+            "a wider page gives the text more room: {label_at:?}"
+        );
+        assert_eq!(
+            label_at[0],
+            px(1400. - SettingColumns::GAP - size::SETTING_CONTROL),
+            "at 1400 px the label column takes all the control column does not"
+        );
     }
 
-    /// Too narrow for both columns, the control goes under its description, at the column's
-    /// leading edge, and the description takes the whole row.
+    /// Too narrow for both columns, the control goes under its description, at the leading
+    /// edge, and the description takes the whole row.
     #[gpui::test]
     fn too_narrow_for_two_columns_the_control_goes_under_its_description(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(studio_theme::init_test);
         let width = size::SETTING_LABEL + size::SETTING_CONTROL_MIN;
-        let (_, cx): (_, &mut gpui::VisualTestContext) =
-            cx.add_window_view(move |_, _| SettingRows { width });
-        cx.run_until_parked();
+        let cx = draw_rows(width, false, cx);
         for row in ["small", "menu", "rigid"] {
             let (label, control) = (
                 bounds(cx, "setting-label", row),
@@ -4216,6 +4433,36 @@ mod tests {
                 "{row}'s description takes the row"
             );
         }
+        let small = cx.debug_bounds("small-control").expect("the small control");
+        assert_eq!(small.left(), bounds(cx, "setting-label", "small").left());
+    }
+
+    /// A word wider than the label column is not broken: its row stacks, and the page's other
+    /// rows keep their columns.
+    #[gpui::test]
+    fn a_word_too_wide_for_the_label_column_stacks_its_row(cx: &mut gpui::TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let cx = draw_rows(size::READING_WIDTH, true, cx);
+        let (label, control) = (
+            bounds(cx, "setting-label", "host"),
+            bounds(cx, "setting-control", "host"),
+        );
+        assert!(control.top() >= label.bottom(), "the host's row stacks");
+        let small = bounds(cx, "setting-control", "small");
+        assert!(small.left() > bounds(cx, "setting-label", "small").right());
+    }
+
+    #[test]
+    fn compounds_stay_whole_on_a_line() {
+        assert_eq!(
+            keep_compounds("One sign-in reaches every organization's clusters."),
+            "One sign\u{2011}in reaches every organization's clusters."
+        );
+        assert_eq!(keep_compounds("a - b, -1, x-"), "a - b, -1, x-");
+        assert_eq!(
+            SettingColumns::for_width(px(size::SETTING_LABEL + size::SETTING_CONTROL_MIN)),
+            SettingColumns::Stacked
+        );
     }
 
     /// A spinner turns, drawing its view again a few times a second, and stands still where
