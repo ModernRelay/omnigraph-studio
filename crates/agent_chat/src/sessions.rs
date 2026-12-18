@@ -1,6 +1,6 @@
 //! The agent's sessions, kept for all of Studio: one history on this computer, in Studio's data
 //! directory, whatever graph, branch or tab is shown. A session is a conversation as it was last
-//! seen (the person's messages, the agent's traces and replies), the model it names, and when it
+//! seen (the person's messages, the agent's traces and replies), its agent and model, and when it
 //! was made and last used. The list is ordered by last use and grouped by how recent that was,
 //! as a chat app's sidebar is.
 //!
@@ -57,7 +57,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use agent_provider::{BUDGET, ContextUsage, Label, Presentation, ToolKind};
+use agent_provider::{BUDGET, ContextUsage, Label, Presentation, ProviderId, ToolKind};
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::{
@@ -81,9 +81,25 @@ pub const CALL_LINES: usize = 200;
 pub struct SavedSession {
     pub id: String,
     pub title: String,
+    /// The agent's program: `claude` or `codex`. A session written before live execution names
+    /// none, and is Claude Code's demo.
+    #[serde(default = "demo_provider")]
+    pub provider: String,
+    /// The model chosen as Studio before model ids kept it: its place in Claude Code's fixed
+    /// list ([`LEGACY_MODELS`]). Read, never written: [`Self::model`] reads it.
+    #[serde(default, rename = "model", skip_serializing)]
+    pub legacy_model: usize,
+    /// The model chosen, by the id its program gave; none: the program's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// The effort chosen for it, by the id its program gave; none: the model's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Played by the demo. Every session written before live execution was.
+    #[serde(default = "written_by_the_demo")]
+    pub demo: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
-    /// The model the agent said it runs.
     #[serde(default)]
     pub model_name: Option<String>,
     #[serde(default)]
@@ -107,7 +123,56 @@ pub struct SavedSession {
     /// over it when it is read.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub journal: u64,
+    /// The provider's own conversation (Claude Code's session, Codex's thread), which the
+    /// agent resumes when the person next writes, so it remembers what was said: with the
+    /// agent that named it and the canonical folder it ran in. A session kept before Studio
+    /// wrote them together (`provider_session` and `provider_session_folder` apart) has none,
+    /// and its agent starts fresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_conversation: Option<KeptConversation>,
+    /// The folder picked for the session under its composer, where its agent works in place of
+    /// the setting's or Studio's own. None picked: the session follows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
+
+/// The provider's own conversation as a session keeps it: the agent whose it is, its id and the
+/// canonical folder it ran in, one value. An id is never kept apart from the agent that named
+/// it, so a session whose agent changed (to the demo's, say) never hands it to another
+/// (fourth review of PR #232, finding 7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptConversation {
+    /// The program of the agent that named it: `claude` or `codex`.
+    pub provider: String,
+    pub id: String,
+    pub folder: PathBuf,
+}
+
+impl KeptConversation {
+    /// The agent whose it is; `None` for a program this Studio does not run, whose conversation
+    /// is never resumed.
+    pub fn provider_id(&self) -> Option<ProviderId> {
+        agent_provider::PROVIDERS
+            .iter()
+            .find(|provider| provider.program == self.provider)
+            .map(|provider| provider.id)
+    }
+}
+
+/// The program of a session written before live execution: the demo's, Claude Code.
+pub(crate) fn demo_provider() -> String {
+    ProviderId::ClaudeCode.info().program.to_owned()
+}
+
+/// Whether a session that does not say was played by the demo: it was, since only the demo ran
+/// before live execution.
+pub(crate) fn written_by_the_demo() -> bool {
+    true
+}
+
+/// The models Studio offered Claude Code, by place, before it kept a model's id: Default (the
+/// program's own), then its aliases. A session kept then names its model by its place here.
+const LEGACY_MODELS: [Option<&str>; 4] = [None, Some("opus"), Some("sonnet"), Some("haiku")];
 
 impl SavedSession {
     /// A session with nothing in it.
@@ -115,6 +180,11 @@ impl SavedSession {
         Self {
             id: id.to_owned(),
             title: String::new(),
+            provider: ProviderId::ClaudeCode.info().program.to_owned(),
+            legacy_model: 0,
+            model_id: None,
+            effort: None,
+            demo: true,
             created_ms: 0,
             updated_ms: 0,
             model_name: None,
@@ -124,6 +194,8 @@ impl SavedSession {
             draft: String::new(),
             working: false,
             journal: 0,
+            provider_conversation: None,
+            folder: None,
         }
     }
 
@@ -131,12 +203,76 @@ impl SavedSession {
     pub fn head(&self) -> Head {
         Head {
             title: self.title.clone(),
+            provider: self.provider.clone(),
+            model_id: self.model(),
+            effort: self.effort.clone(),
+            demo: self.demo,
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
             model_name: self.model_name.clone(),
             usage: self.usage,
             working: self.working,
+            provider_conversation: self.provider_conversation.clone(),
+            folder: self.folder.clone(),
         }
+    }
+
+    /// The model chosen: by its id, or, in a session kept before ids were, by its place in the
+    /// list Studio offered then (Codex's held only its default).
+    pub fn model(&self) -> Option<String> {
+        if self.model_id.is_some() || self.provider_id() != ProviderId::ClaudeCode {
+            return self.model_id.clone();
+        }
+        LEGACY_MODELS
+            .get(self.legacy_model)
+            .copied()
+            .flatten()
+            .map(str::to_owned)
+    }
+
+    /// Takes `head` as its own: everything of it but its entries, draft and journal state.
+    pub fn set_head(&mut self, head: Head) {
+        let Head {
+            title,
+            provider,
+            model_id,
+            effort,
+            demo,
+            created_ms,
+            updated_ms,
+            model_name,
+            usage,
+            working,
+            provider_conversation,
+            folder,
+        } = head;
+        self.title = title;
+        self.provider = provider;
+        // The head names its model by id, as the session is written.
+        self.legacy_model = 0;
+        self.model_id = model_id;
+        self.effort = effort;
+        self.demo = demo;
+        self.created_ms = created_ms;
+        self.updated_ms = updated_ms;
+        self.model_name = model_name;
+        self.usage = usage;
+        self.working = working;
+        self.provider_conversation = provider_conversation;
+        self.folder = folder;
+    }
+
+    pub fn provider_id(&self) -> ProviderId {
+        provider_id(&self.provider)
+    }
+}
+
+/// The agent a kept program's name stands for: Codex's, else Claude Code's.
+fn provider_id(program: &str) -> ProviderId {
+    if program == ProviderId::Codex.info().program {
+        ProviderId::Codex
+    } else {
+        ProviderId::ClaudeCode
     }
 }
 
@@ -214,6 +350,8 @@ fn is_zero_usize(n: &usize) -> bool {
 pub struct SessionRow {
     pub id: String,
     pub title: String,
+    /// Its agent's program ([`SavedSession::provider`]).
+    pub provider: String,
     pub created_ms: u64,
     pub updated_ms: u64,
     /// The bytes its file takes, for the history's bounds.
@@ -226,10 +364,15 @@ impl SessionRow {
         Self {
             id: session.id.clone(),
             title: session.title.clone(),
+            provider: session.provider.clone(),
             created_ms: session.created_ms,
             updated_ms: session.updated_ms,
             bytes: size(session),
         }
+    }
+
+    pub fn provider_id(&self) -> ProviderId {
+        provider_id(&self.provider)
     }
 }
 
@@ -560,7 +703,7 @@ impl SessionStore {
     pub fn open(&self, id: &str) -> Landing<ReadOne> {
         if let Some(session) = self.get(id) {
             return Landing::Now(ReadOne::Session {
-                session: session.clone(),
+                session: Box::new(session.clone()),
                 repaired: false,
             });
         }
@@ -582,7 +725,7 @@ impl SessionStore {
                 if !self.has(id) {
                     return Err("This session was removed.".to_owned());
                 }
-                let shared = Arc::new(session);
+                let shared = Arc::new(*session);
                 self.put_held(Held {
                     session: shared.clone(),
                     revision: Revision::default(),
@@ -766,6 +909,7 @@ impl SessionStore {
             ..SessionRow {
                 id: held.session.id.clone(),
                 title: held.session.title.clone(),
+                provider: held.session.provider.clone(),
                 created_ms: held.session.created_ms,
                 updated_ms: held.session.updated_ms,
                 bytes: 0,
@@ -868,7 +1012,9 @@ pub fn prepare(session: impl Into<Arc<SavedSession>>) -> Prepared {
 fn size(session: &SavedSession) -> usize {
     #[cfg(test)]
     MEASURED.with(|measured| measured.set(measured.get() + 1));
-    history::session_bytes(session).len()
+    // One that cannot be written is never written, and counts for nothing (fourth review of
+    // PR #232, finding 3).
+    history::session_bytes(session).map_or(0, |bytes| bytes.len())
 }
 
 #[cfg(test)]
@@ -1034,8 +1180,17 @@ pub(crate) fn bound(session: &mut SavedSession) {
     bound_start(&mut session.draft, BUDGET.draft_bytes);
     let meta = BUDGET.meta_bytes;
     bound_start(&mut session.title, meta);
-    if let Some(model) = &mut session.model_name {
-        bound_start(model, meta);
+    bound_start(&mut session.provider, meta);
+    if let Some(text) = &mut session.model_name {
+        bound_start(text, meta);
+    }
+    // An id is whole or useless: one past the bound is not kept, and the agent starts fresh.
+    if session
+        .provider_conversation
+        .as_ref()
+        .is_some_and(|kept| kept.id.len() > meta || kept.provider.len() > meta)
+    {
+        session.provider_conversation = None;
     }
     for entry in &mut session.entries {
         // Only an entry past its bounds is copied out of what it shares.
@@ -1489,6 +1644,45 @@ mod tests {
     use super::*;
     use agent_provider::{Delta, ItemKind, ItemShape, Outcome, TurnEnd};
 
+    /// The history of the part before live execution (`agent-sessions/`) names no agent, model
+    /// or demo flag, in a session's file, its index row or its journal's records: its sessions
+    /// read as Claude Code's demo, so continuing one never starts a program.
+    #[test]
+    fn a_session_written_before_live_execution_reads_as_the_demo() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            session_path(dir.path(), "s1"),
+            format!(
+                r#"{{"version":{},"id":"s1","title":"Fix the flicker","created_ms":1,"updated_ms":2,"entries":[{{"kind":"user","text":"Hi"}}],"working":true,"journal":1}}"#,
+                history::VERSION
+            ),
+        )
+        .unwrap();
+        // A record of a turn it was in, as that part wrote it.
+        std::fs::write(
+            journal_path(dir.path(), "s1"),
+            r#"{"seq":2,"after":1,"head":{"title":"Fix the flicker","created_ms":1,"updated_ms":3,"working":true},"ops":[]}"#.to_owned()
+                + "\n",
+        )
+        .unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
+        assert_eq!(
+            store.row("s1").map(SessionRow::provider_id),
+            Some(ProviderId::ClaudeCode)
+        );
+        let session = full(&mut store, "s1").expect("read");
+        assert_eq!(session.journal, 2, "its record applied");
+        assert_eq!(session.provider, "claude");
+        assert_eq!(session.model(), None);
+        assert!(session.demo);
+        assert_eq!(session.provider_id(), ProviderId::ClaudeCode);
+        let row: history::IndexRow = serde_json::from_str(
+            r#"{"id":"s1","title":"Fix the flicker","created_ms":1,"updated_ms":2,"bytes":1,"modified":1}"#,
+        )
+        .unwrap();
+        assert_eq!(row.row().provider_id(), ProviderId::ClaudeCode);
+    }
+
     use crate::conversation::Feed;
     use crate::history::{INDEX, journal_path, session_path};
     use crate::journal::{CRASH_NOTICE, Op};
@@ -1652,7 +1846,7 @@ mod tests {
         renamed.title = "Renamed elsewhere".to_owned();
         std::fs::write(
             session_path(dir.path(), "a"),
-            history::session_bytes(&renamed),
+            history::session_bytes(&renamed).unwrap(),
         )
         .unwrap();
         std::fs::remove_file(session_path(dir.path(), "b")).unwrap();
@@ -2086,6 +2280,40 @@ mod tests {
         studio_settings::writes_done();
         assert_eq!(store.problem(), None);
         assert!(kept(&dir, "a").is_some());
+    }
+
+    /// Fourth review of PR #232, finding 3: a folder whose path is not text (a Unix path of
+    /// bytes that are not UTF-8) could not be written as JSON, and the session's file was
+    /// written as nothing over its history. A session that cannot be written as it is leaves
+    /// its file as it was, and the failure is said.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_cannot_be_written_leaves_its_file_whole() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::load(dir.path().to_owned());
+        store.put(said("a", noon()));
+        studio_settings::writes_done();
+        let before = std::fs::read(history::session_path(dir.path(), "a")).unwrap();
+        assert!(!before.is_empty());
+
+        let mut unwritable = said("a", noon() + 1);
+        unwritable.folder = Some(PathBuf::from(std::ffi::OsStr::from_bytes(b"/work/\xff")));
+        unwritable.provider_conversation = Some(KeptConversation {
+            provider: "claude".to_owned(),
+            id: "s1".to_owned(),
+            folder: unwritable.folder.clone().unwrap(),
+        });
+        store.put(unwritable);
+        studio_settings::writes_done();
+        assert_eq!(
+            std::fs::read(history::session_path(dir.path(), "a")).unwrap(),
+            before,
+            "the file holds the session as it was last written"
+        );
+        let problem = store.problem().expect("said");
+        assert!(problem.contains("could not save"), "{problem}");
+        assert_eq!(kept(dir.path(), "a").unwrap().updated_ms, noon());
     }
 
     /// Third review of PR #232, finding 8: a trace of many calls, each within its own bounds,

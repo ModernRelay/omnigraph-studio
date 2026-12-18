@@ -245,7 +245,7 @@ impl Render for SessionsPanel {
                 let selected = session.id == active;
                 let id: SharedString = session.id.clone().into();
                 let need = self.need(&session.id);
-                let working = need == Some(Need::Working);
+                let (working, provider) = (need == Some(Need::Working), session.provider_id());
                 // An answer or a decision waits: the accent's dot, as the panel's button carries.
                 let waiting = matches!(need, Some(Need::Answer | Need::Decision));
                 let (chat, workspace) = (self.chat.clone(), self.workspace.clone());
@@ -261,7 +261,7 @@ impl Render for SessionsPanel {
                         let start = if working {
                             ds::working_mark().into_any_element()
                         } else {
-                            provider_mark(live::PROVIDER, cx).into_any_element()
+                            provider_mark(provider, cx).into_any_element()
                         };
                         let row = ds::SidebarRow::new(
                             SharedString::from(format!("agent-session-{id}")),
@@ -387,7 +387,15 @@ impl Render for SessionsActions {
 }
 
 /// The agent panel's buttons in its dock's title line: its session in a tab, and a new session.
+/// Only what applies to any session: the demo starts from a new session's empty conversation or
+/// `PlayDemo` (stress test of 2026-12-17, finding 15).
 pub struct AgentActions;
+
+impl AgentActions {
+    pub fn new(_chat: &Entity<AgentChatPanel>, _cx: &mut Context<Self>) -> Self {
+        Self
+    }
+}
 
 impl Render for AgentActions {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -395,24 +403,28 @@ impl Render for AgentActions {
             .gap(px(space::XXS))
             .child(
                 // As a link opened in a tab of its own: the session beside the graph's tabs.
-                ds::row_icon_button("agent-open-in-tab", IconName::ArrowUpRight)
-                    .icon_color(Color::Muted)
-                    .tip_fn(|_, cx| {
-                        ds::tooltip_for_action_view("Open in tab", &OpenSessionInTab, cx)
-                    })
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenSessionInTab), cx)
-                    }),
+                div().debug_selector(|| "agent-open-in-tab".into()).child(
+                    ds::row_icon_button("agent-open-in-tab", IconName::ArrowUpRight)
+                        .icon_color(Color::Muted)
+                        .tip_fn(|_, cx| {
+                            ds::tooltip_for_action_view("Open in tab", &OpenSessionInTab, cx)
+                        })
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenSessionInTab), cx)
+                        }),
+                ),
             )
             .child(
-                ds::row_icon_button("agent-new", IconName::Plus)
-                    .icon_color(Color::Muted)
-                    .tip_fn(|_, cx| {
-                        ds::tooltip_for_action_view("New session", &NewConversation, cx)
-                    })
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(NewConversation), cx)
-                    }),
+                div().debug_selector(|| "agent-new".into()).child(
+                    ds::row_icon_button("agent-new", IconName::Plus)
+                        .icon_color(Color::Muted)
+                        .tip_fn(|_, cx| {
+                            ds::tooltip_for_action_view("New session", &NewConversation, cx)
+                        })
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(NewConversation), cx)
+                        }),
+                ),
             )
     }
 }

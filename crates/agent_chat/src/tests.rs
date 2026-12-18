@@ -9,11 +9,56 @@ use crate::{AgentChatPanel, SessionStore, panel_of, sessions, store};
 fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     cx.update(|cx| {
         studio_theme::init_test(cx);
-        studio_settings::init_test(cx);
+        hermetic(cx);
         editor::init(cx);
         crate::init_with_store(SessionStore::in_memory(), cx);
     });
     cx.add_window_view(Workspace::new)
+}
+
+/// Studio's settings for a test, local agents off until it turns them on
+/// (`studio_settings::init_test`), no look for the real agents: each is a stand-in, found, and
+/// conversation locks of its own, as another Studio's would be: tests run at once, and their
+/// stand-ins name the same conversation.
+fn hermetic(cx: &mut gpui::App) {
+    studio_settings::init_test(cx);
+    cx.set_global(crate::found::Detector(found_everywhere));
+    cx.set_global(crate::conversation_lock::ConversationLocks {
+        data_dir: studio_settings::data_dir().join(format!("locks-{}", crate::live::new_id())),
+    });
+    cx.set_global(crate::models::Asker(says_nothing));
+}
+
+/// Another Studio's locks on this test's conversations: the same folder, opened apart.
+fn another_studio(cx: &mut VisualTestContext) -> crate::conversation_lock::ConversationLocks {
+    cx.update(|_, cx| crate::conversation_lock::ConversationLocks {
+        data_dir: cx
+            .global::<crate::conversation_lock::ConversationLocks>()
+            .data_dir
+            .clone(),
+    })
+}
+
+/// No agent says which models it has, as a stand-in for a program that cannot.
+fn says_nothing(
+    _: agent_provider::ProviderId,
+    _: Option<std::path::PathBuf>,
+    _: agent_provider::Access,
+    _: &dyn Fn() -> bool,
+) -> Result<agent_provider::Offered, String> {
+    Err("A stand-in says nothing.".to_owned())
+}
+
+/// Every agent found, as a test's stand-in programs are.
+fn found_everywhere(
+    _: agent_provider::ProviderId,
+    _: bool,
+    _: &dyn Fn() -> bool,
+) -> Option<agent_provider::Found> {
+    Some(agent_provider::Found::Ready {
+        path: std::path::PathBuf::from("/stand-in"),
+        version: None,
+    })
 }
 
 fn panel(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<AgentChatPanel> {
@@ -58,6 +103,7 @@ fn a_new_session_keeps_the_last_and_a_switch_restores_one(cx: &mut TestAppContex
     });
     panel.read_with(cx, |panel, cx| {
         assert_eq!(panel.active_session(cx), "demo-review");
+        assert_eq!(panel.provider(cx), agent_provider::ProviderId::Codex);
         assert_eq!(panel.title(cx), "Review the q4-hires branch");
         assert_eq!(
             panel.conversation(cx).entries.len(),
@@ -69,6 +115,11 @@ fn a_new_session_keeps_the_last_and_a_switch_restores_one(cx: &mut TestAppContex
     panel.update_in(cx, |panel, window, cx| panel.new_session(window, cx));
     let fresh = panel.read_with(cx, |panel, cx| {
         assert!(panel.conversation(cx).entries.is_empty());
+        assert_eq!(
+            panel.provider(cx),
+            agent_provider::ProviderId::Codex,
+            "the same agent"
+        );
         panel.active_session(cx).to_owned()
     });
     assert!(
@@ -81,6 +132,7 @@ fn a_new_session_keeps_the_last_and_a_switch_restores_one(cx: &mut TestAppContex
     });
     panel.read_with(cx, |panel, cx| {
         assert_eq!(panel.active_session(cx), "demo-coding");
+        assert_eq!(panel.provider(cx), agent_provider::ProviderId::ClaudeCode);
     });
 }
 
@@ -307,7 +359,7 @@ fn a_session_opens_in_one_tab_that_shows_the_docks_session(cx: &mut TestAppConte
         let active = workspace.active_item().expect("the tab is in front");
         assert_eq!(active.item_id(), tab.entity_id());
         assert_eq!(active.tab_title(cx).as_ref(), "Review the q4-hires branch");
-        assert_eq!(active.tab_icon(cx), Some(ui::IconName::AiClaude));
+        assert_eq!(active.tab_icon(cx), Some(ui::IconName::AiOpenAi));
     });
     let (in_tab, in_dock) = cx.update(|_, cx| {
         (
@@ -591,6 +643,38 @@ fn opening_or_focusing_a_tab_never_changes_what_the_dock_shows(cx: &mut TestAppC
             assert_eq!((title, history, waiting, rows), before);
         }
     }
+}
+
+/// Finding 2 of PR #232's review: what one session was allowed never carries into the next,
+/// and no agent's program starts until the person turns local agents on; the demo plays
+/// without them.
+#[gpui::test]
+fn a_new_session_asks_first_and_no_agent_starts_until_turned_on(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let panel = panel(&workspace, cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_access(agent_provider::Access::Full, cx)
+    });
+    let access =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| panel.read(cx).session().read(cx).access);
+    assert_eq!(access(cx), agent_provider::Access::Full);
+    panel.update_in(cx, |panel, window, cx| panel.new_session(window, cx));
+    assert_eq!(
+        access(cx),
+        agent_provider::Access::Ask,
+        "a new session asks first"
+    );
+
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Hi".to_owned(), cx));
+    cx.run_until_parked();
+    live.read_with(cx, |live, _| {
+        assert!(!live.conversation.is_running(), "no program started");
+        assert!(matches!(
+            &live.conversation.entries.last().unwrap().kind,
+            crate::conversation::EntryKind::Notice { text, .. } if text.starts_with("Local agents are off")
+        ));
+    });
 }
 
 /// Finding 14 of PR #232's review: a session was kept only when a turn ended or a view let it
@@ -978,7 +1062,13 @@ fn reply_turn(
 fn streaming_into_the_last_reply_makes_its_markdown_alone(cx: &mut TestAppContext) {
     let (_workspace, cx) = window(cx);
     let store = cx.update(|_, cx| store(cx).unwrap());
-    let live = cx.update(|_, cx| crate::live::fresh(&store, cx));
+    let live = cx.update(|_, cx| {
+        crate::live::fresh(
+            &store,
+            crate::live::Fresh::live(agent_provider::ProviderId::ClaudeCode),
+            cx,
+        )
+    });
     for turn in 1..=8 {
         reply_turn(
             &live,
@@ -1177,6 +1267,63 @@ fn a_running_turn_outlives_every_view(cx: &mut TestAppContext) {
     );
 }
 
+/// Names the mark a child test process leaves untouched (see the test below).
+#[cfg(unix)]
+const SHELL_MARK: &str = "STUDIO_TEST_SHELL_MARK";
+
+/// Second review of PR #232, finding 12: Studio read the login shell's PATH when it started,
+/// whatever the setting, and the shell runs the person's startup files. With local agents off
+/// (the default) nothing runs: a fake shell that leaves a mark is never started.
+///
+/// The check runs in a child process of this test binary whose `SHELL` names the fake shell
+/// from its creation: changing a running process's environment is not safe while other threads
+/// may read it, and tests run on many (third review of PR #232, finding 16).
+#[cfg(unix)]
+#[test]
+fn nothing_runs_while_local_agents_are_off() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("shell-ran");
+    let shell = dir.path().join("fake-shell");
+    std::fs::write(&shell, format!("#!/bin/sh\ntouch {}\n", mark.display())).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::login_shell_check_in_a_child",
+            "--include-ignored",
+            "--test-threads=1",
+        ])
+        .env("SHELL", &shell)
+        .env(SHELL_MARK, &mark)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the child check failed: {said}");
+    assert!(said.contains("1 passed"), "the child ran no check: {said}");
+    assert!(
+        !mark.exists(),
+        "with local agents off, Studio ran the login shell {}",
+        shell.display()
+    );
+}
+
+/// The child half of the test above: Studio starts with local agents off and runs nothing.
+/// Ignored on its own; the test above runs it with its own environment.
+#[cfg(unix)]
+#[ignore = "run by nothing_runs_while_local_agents_are_off in a child process"]
+#[gpui::test]
+fn login_shell_check_in_a_child(cx: &mut TestAppContext) {
+    if std::env::var_os(SHELL_MARK).is_none() {
+        return;
+    }
+    let (_workspace, cx) = window(cx);
+    let off = cx.update(|_, cx| !studio_settings::StudioSettings::get(cx).agents.live);
+    assert!(off, "local agents are off by default");
+    // Long enough for a discovery started at init to have run its shell.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+}
+
 /// Puts approvals `requests` before `live`'s person, as its agent would ask them.
 fn asks(live: &Entity<crate::live::LiveSession>, requests: &[&str], cx: &mut VisualTestContext) {
     live.update_in(cx, |live, _, cx| {
@@ -1317,6 +1464,11 @@ fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppConte
     let mut first = SessionStore::load(path.clone());
     first.put(sessions::SavedSession {
         title: "Kept before".into(),
+        provider: "claude".into(),
+        legacy_model: 0,
+        model_id: None,
+        effort: None,
+        demo: false,
         created_ms: 1,
         updated_ms: 1,
         entries: vec![std::sync::Arc::new(sessions::SavedEntry::User {
@@ -1328,7 +1480,7 @@ fn quitting_while_the_history_loads_keeps_what_was_written(cx: &mut TestAppConte
 
     cx.update(|cx| {
         studio_theme::init_test(cx);
-        studio_settings::init_test(cx);
+        hermetic(cx);
         editor::init(cx);
         crate::init_with_store(SessionStore::unread(path.clone()), cx);
     });
@@ -1361,21 +1513,571 @@ fn read_now(store: &mut SessionStore, id: &str) -> Option<sessions::SavedSession
     store.opened(id, read).ok()
 }
 
+/// Live sessions run the demo's recordings, as a program that speaks Claude Code's protocol,
+/// and local agents are on with `folder` as their working folder.
+fn live_agents(folder: &std::path::Path, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        cx.set_global(crate::live::TestPrograms(Box::new(|| {
+            Box::new(
+                agent_provider::DemoProvider {
+                    clock: std::sync::Arc::new(agent_provider::SystemClock),
+                }
+                .replay(std::time::Duration::ZERO),
+            )
+        })));
+    });
+    let folder = folder.to_owned();
+    cx.update(|_, cx| studio_settings::keep_changes_in_memory(cx));
+    cx.update(|_, cx| {
+        studio_settings::update(cx, |settings| {
+            settings.agents.live = true;
+            settings.agents.folder = Some(folder);
+        })
+    });
+    until(cx, |cx| {
+        cx.update(|_, cx| {
+            matches!(
+                cx.global::<crate::launch::LocalAgents>().found(None),
+                Some(crate::launch::Folder::Ready { .. })
+            )
+        })
+    });
+}
+
+/// Second review of PR #232, finding 1: another agent chosen in an empty session asks first;
+/// Full access did not reset, so Codex would have started with no sandbox.
+#[gpui::test]
+fn another_agent_asks_first(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let panel = panel(&workspace, cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_access(agent_provider::Access::Full, cx)
+    });
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_provider(agent_provider::ProviderId::Codex, window, cx)
+    });
+    let (provider, access) = cx.update(|_, cx| {
+        let live = panel.read(cx).session().read(cx);
+        (live.provider, live.access)
+    });
+    assert_eq!(provider, agent_provider::ProviderId::Codex);
+    assert_eq!(access, agent_provider::Access::Ask);
+}
+
+/// Finding 1: a running agent is shown as it was started, its folder fixed for its run; when
+/// the folder setting changes while it is idle, it ends at once, and the next message starts
+/// it in the new folder, Full access having returned to Ask first.
+#[gpui::test]
+fn a_generation_keeps_its_launch_and_ends_when_the_folder_changes(cx: &mut TestAppContext) {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(first.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| {
+        live.set_access(agent_provider::Access::Full, cx)
+    });
+    live.update(cx, |live, cx| live.say("Hello".to_owned(), cx));
+    let launched = live
+        .read_with(cx, |live, _| live.launched().cloned())
+        .unwrap();
+    assert_eq!(launched.folder, first.path().canonicalize().unwrap());
+    assert_eq!(launched.access, agent_provider::Access::Full);
+    assert!(!launched.demo);
+
+    // The demo's turn runs to its approval; Stop ends it, so the agent is idle.
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| !live.conversation.approvals.is_empty())
+    });
+    live.update(cx, |live, cx| live.stop(cx));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| !live.conversation.is_running())
+    });
+    let label = cx.update(|_, cx| crate::launch::folder_chip(live.read(cx), cx).label);
+    assert_eq!(
+        label,
+        first.path().file_name().unwrap().to_string_lossy(),
+        "the footer names the running agent's folder"
+    );
+
+    let to = second.path().to_owned();
+    cx.update(|_, cx| studio_settings::update(cx, |s| s.agents.folder = Some(to)));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.launched().is_none())
+    });
+    assert_eq!(
+        live.read_with(cx, |live, _| live.access),
+        agent_provider::Access::Ask,
+        "a new folder asks first"
+    );
+    let ready = second.path().canonicalize().unwrap();
+    until(cx, |cx| {
+        cx.update(|_, cx| {
+            cx.global::<crate::launch::LocalAgents>().found(None)
+                == Some(&crate::launch::Folder::Ready {
+                    path: ready.clone(),
+                    make: false,
+                })
+        })
+    });
+    live.update(cx, |live, cx| live.say("And now?".to_owned(), cx));
+    let launched = live
+        .read_with(cx, |live, _| live.launched().cloned())
+        .unwrap();
+    assert_eq!(launched.folder, second.path().canonicalize().unwrap());
+}
+
+/// Finding 1: turning local agents off stops a running agent, ends its program, and refuses
+/// the messages after; before, the running program took them.
+#[gpui::test]
+fn turning_local_agents_off_stops_them_and_refuses_messages(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Hello".to_owned(), cx));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.conversation.is_running())
+    });
+
+    cx.update(|_, cx| studio_settings::update(cx, |s| s.agents.live = false));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| {
+            live.launched().is_none() && !live.conversation.is_running()
+        })
+    });
+    let entries = live.read_with(cx, |live, _| live.conversation.entries.len());
+    live.update(cx, |live, cx| live.say("Still there?".to_owned(), cx));
+    live.read_with(cx, |live, _| {
+        assert!(live.launched().is_none(), "nothing started");
+        assert!(!live.conversation.is_running());
+        assert!(live.conversation.entries.len() > entries);
+        assert!(matches!(
+            &live.conversation.entries.last().unwrap().kind,
+            crate::conversation::EntryKind::Notice { text, .. }
+                if text.starts_with("Local agents are off")
+        ));
+    });
+}
+
+/// Spec 056, "Restored history": a kept conversation whose agent starts without it says so
+/// plainly before the next message; one that kept the agent's own conversation asks to resume
+/// it, and says so too when the agent could not.
+#[gpui::test]
+fn a_restored_conversation_resumes_or_says_it_starts_fresh(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let canonical = folder.path().canonicalize().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let kept = |provider_session: Option<(&str, &str, &std::path::Path)>,
+                cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let now = studio_ui::motion::now(cx);
+            let mut saved = crate::seeds::demo_sessions(now, sessions::now_ms())
+                .into_iter()
+                .next()
+                .unwrap();
+            saved.id = crate::live::new_id();
+            saved.demo = false;
+            saved.provider_conversation =
+                provider_session.map(|(provider, id, folder)| sessions::KeptConversation {
+                    provider: provider.to_owned(),
+                    id: id.to_owned(),
+                    folder: folder.to_owned(),
+                });
+            let id = saved.id.clone();
+            store(cx).unwrap().update(cx, |store, cx| {
+                store.put(saved);
+                cx.notify();
+            });
+            id
+        })
+    };
+    let panel = panel(&workspace, cx);
+    let fresh = |live: &gpui::Entity<crate::live::LiveSession>, cx: &mut VisualTestContext| {
+        live.read_with(cx, |live, _| {
+            live.conversation
+                .entries
+                .iter()
+                .filter(|entry| matches!(
+                    &entry.kind,
+                    crate::conversation::EntryKind::Notice { text, .. } if text == crate::live::FRESH
+                ))
+                .count()
+        })
+    };
+
+    // Nothing of the agent's own was kept: the notice comes before the message.
+    let id = kept(None, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session(&id, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Where were we?".to_owned(), cx));
+    live.read_with(cx, |live, _| {
+        let entries = &live.conversation.entries;
+        assert!(matches!(
+            &entries[entries.len() - 2].kind,
+            crate::conversation::EntryKind::Notice { text, .. } if text == crate::live::FRESH
+        ));
+        assert_eq!(live.launched().unwrap().resume, None);
+    });
+
+    // The agent's conversation was kept: it is asked for. The stand-in names another, so the
+    // conversation says it starts fresh, and keeps the new one.
+    let id = kept(Some(("claude", "s_kept", &canonical)), cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session(&id, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    assert_eq!(
+        live.read_with(cx, |live, _| live.launched().unwrap().resume.clone()),
+        Some("s_kept".to_owned())
+    );
+    assert_eq!(fresh(&live, cx), 0, "not yet: it may resume");
+    until(cx, |cx| fresh(&live, cx) == 1);
+    assert_eq!(
+        live.read_with(cx, |live, _| live.provider_session.clone()),
+        Some(crate::launch::ProviderSession {
+            id: "demo-session".to_owned(),
+            provider: agent_provider::ProviderId::ClaudeCode,
+            folder: canonical.clone(),
+        })
+    );
+
+    // Third review of PR #232, finding 10: one kept in another folder is not resumed; nor,
+    // fourth review, finding 7, one another agent named (Codex's thread, in a session now
+    // Claude Code's), nor one of an agent this Studio does not run. The conversation says it
+    // starts fresh first.
+    let other = elsewhere.path().canonicalize().unwrap();
+    for provider_session in [
+        ("claude", "s_elsewhere", other.as_path()),
+        ("codex", "th_codex", canonical.as_path()),
+        ("gemini", "g_other", canonical.as_path()),
+    ] {
+        let id = kept(Some(provider_session), cx);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.switch_session(&id, window, cx)
+        });
+        let live = cx.update(|_, cx| panel.read(cx).session().clone());
+        live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+        live.read_with(cx, |live, _| {
+            let entries = &live.conversation.entries;
+            assert!(matches!(
+                &entries[entries.len() - 2].kind,
+                crate::conversation::EntryKind::Notice { text, .. } if text == crate::live::FRESH
+            ));
+            assert_eq!(live.launched().unwrap().resume, None);
+        });
+    }
+}
+
+/// Third review of PR #232, finding 10: the demo named its recording's conversation, which was
+/// kept, so a live program could later be asked to resume a conversation only a recording had.
+/// The demo's conversation is not kept.
+#[gpui::test]
+fn the_demo_conversation_is_never_resumed_by_a_live_agent(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (_workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    let live = cx.update(|_, cx| crate::live::fresh(&store, crate::live::Fresh::Demo, cx));
+    live.update(cx, |live, cx| {
+        live.attach();
+        live.say(agent_provider::DEMO_PROMPT.to_owned(), cx);
+    });
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.conversation.entries.len() > 2)
+    });
+    live.update(cx, |live, cx| live.stop(cx));
+    until(cx, |cx| live.read_with(cx, |live, _| !live.busy()));
+    assert_eq!(
+        live.read_with(cx, |live, _| live.provider_session.clone()),
+        None,
+        "the demo's conversation is not kept; a session's demo is fixed when it is made \
+         (stress test of 2026-12-17, finding 15), so no live agent follows it in one"
+    );
+}
+
+/// Third review of PR #232, finding 10: a conversation that could not be resumed ended in a
+/// new one the person's message was then given to. Now the message is not sent, the
+/// conversation says so, and the next message starts a fresh context, said first.
+#[gpui::test]
+fn a_refused_resume_sends_nothing_and_the_next_message_starts_fresh(cx: &mut TestAppContext) {
+    // Codex, which cannot find the thread it is asked to resume.
+    const REFUSES: &str = concat!(
+        r#"{"recording": 1, "program": "codex", "origin": "authored", "note": "a resume refused"}"#,
+        "\n",
+        r#"{"seq": 1, "ms": 0, "dir": "in", "line": "{\"method\":\"initialize\"}"}"#,
+        "\n",
+        r#"{"seq": 2, "ms": 0, "dir": "in", "line": "{\"method\":\"initialized\"}"}"#,
+        "\n",
+        r#"{"seq": 3, "ms": 0, "dir": "in", "line": "{\"method\":\"thread/resume\"}"}"#,
+        "\n",
+        r#"{"seq": 4, "ms": 10, "dir": "out", "line": "{\"id\":1,\"result\":{}}"}"#,
+        "\n",
+        r#"{"seq": 5, "ms": 20, "dir": "out", "line": "{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"no rollout found\"}}"}"#,
+        "\n",
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let canonical = folder.path().canonicalize().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    cx.update(|_, cx| {
+        cx.set_global(crate::live::TestPrograms(Box::new(|| {
+            Box::new(agent_provider::ReplayProvider {
+                recordings: vec![agent_provider::Recording::fixture(REFUSES).unwrap()],
+                afterwards: None,
+                clock: std::sync::Arc::new(agent_provider::SystemClock),
+                max_pause: std::time::Duration::ZERO,
+                matching: agent_provider::Matching::Branching,
+            })
+        })));
+    });
+    let id = cx.update(|_, cx| {
+        let now = studio_ui::motion::now(cx);
+        let mut saved = crate::seeds::demo_sessions(now, sessions::now_ms())
+            .into_iter()
+            .next()
+            .unwrap();
+        saved.id = crate::live::new_id();
+        saved.demo = false;
+        saved.provider = agent_provider::ProviderId::Codex.info().program.to_owned();
+        saved.model_id = None;
+        saved.provider_conversation = Some(sessions::KeptConversation {
+            provider: "codex".to_owned(),
+            id: "th_kept".to_owned(),
+            folder: canonical.clone(),
+        });
+        let id = saved.id.clone();
+        store(cx).unwrap().update(cx, |store, cx| {
+            store.put(saved);
+            cx.notify();
+        });
+        id
+    });
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session(&id, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    assert_eq!(
+        live.read_with(cx, |live, _| live.launched().unwrap().resume.clone()),
+        Some("th_kept".to_owned())
+    );
+    let said =
+        |live: &gpui::Entity<crate::live::LiveSession>, text: &str, cx: &mut VisualTestContext| {
+            live.read_with(cx, |live, _| {
+                live.conversation.entries.iter().position(|entry| {
+                    matches!(
+                        &entry.kind,
+                        crate::conversation::EntryKind::Notice { text: said, .. } if said == text
+                    )
+                })
+            })
+        };
+    until(cx, |cx| said(&live, crate::live::NOT_RESUMED, cx).is_some());
+    assert_eq!(
+        said(&live, crate::live::FRESH, cx),
+        None,
+        "nothing was sent fresh"
+    );
+    assert_eq!(
+        live.read_with(cx, |live, _| live.provider_session.clone()),
+        None
+    );
+    live.read_with(cx, |live, _| {
+        let entries = &live.conversation.entries;
+        let asked = entries
+            .iter()
+            .rposition(|entry| matches!(entry.kind, crate::conversation::EntryKind::User(_)))
+            .unwrap();
+        assert!(
+            !entries[asked..].iter().any(|entry| matches!(
+                entry.kind,
+                crate::conversation::EntryKind::Reply(_) | crate::conversation::EntryKind::Trace(_)
+            )),
+            "the agent answered nothing: {:#?}",
+            &entries[asked..]
+        );
+    });
+
+    until(cx, |cx| live.read_with(cx, |live, _| !live.busy()));
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    live.read_with(cx, |live, _| {
+        let entries = &live.conversation.entries;
+        assert!(matches!(
+            &entries[entries.len() - 2].kind,
+            crate::conversation::EntryKind::Notice { text, .. } if text == crate::live::FRESH
+        ));
+        assert_eq!(live.launched().unwrap().resume, None);
+    });
+}
+
+/// Whether `live`'s conversation says `text`.
+fn says(live: &Entity<crate::live::LiveSession>, text: &str, cx: &mut VisualTestContext) -> bool {
+    live.read_with(cx, |live, _| {
+        live.conversation.entries.iter().any(|entry| {
+            matches!(
+                &entry.kind,
+                crate::conversation::EntryKind::Notice { text: said, .. } if said == text
+            )
+        })
+    })
+}
+
+/// The evaluation of Diri (2026-12-16): two programs resuming one provider conversation append
+/// to one transcript and corrupt it, and Studio's own registry keeps that from happening only
+/// within one Studio. A conversation another Studio runs is not resumed: the message is not
+/// sent, the conversation says why and is kept, and it resumes once the other lets it go. The
+/// lock then moves with the conversation the program names.
+#[gpui::test]
+fn a_conversation_open_in_another_studio_is_not_resumed(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let canonical = folder.path().canonicalize().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let id = cx.update(|_, cx| {
+        let now = studio_ui::motion::now(cx);
+        let mut saved = crate::seeds::demo_sessions(now, sessions::now_ms())
+            .into_iter()
+            .next()
+            .unwrap();
+        saved.id = crate::live::new_id();
+        saved.demo = false;
+        saved.provider_conversation = Some(sessions::KeptConversation {
+            provider: "claude".to_owned(),
+            id: "s_shared".to_owned(),
+            folder: canonical.clone(),
+        });
+        let id = saved.id.clone();
+        store(cx).unwrap().update(cx, |store, cx| {
+            store.put(saved);
+            cx.notify();
+        });
+        id
+    });
+    let other = another_studio(cx);
+    let claude = agent_provider::ProviderId::ClaudeCode;
+    let held = other.hold(claude, "s_shared").unwrap();
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session(&id, window, cx)
+    });
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    let refused = format!("Not sent: {}", crate::conversation_lock::HELD_ELSEWHERE);
+    assert!(says(&live, &refused, cx));
+    assert!(!says(&live, crate::live::FRESH, cx), "no fresh context");
+    live.read_with(cx, |live, _| {
+        assert!(live.launched().is_none(), "no program was started");
+        assert_eq!(
+            live.provider_session.as_ref().map(|kept| kept.id.as_str()),
+            Some("s_shared"),
+            "kept, to resume once it is free"
+        );
+    });
+
+    // The other Studio lets it go: the next message resumes it.
+    drop(held);
+    live.update(cx, |live, cx| live.say("Go on".to_owned(), cx));
+    assert_eq!(
+        live.read_with(cx, |live, _| live.launched().unwrap().resume.clone()),
+        Some("s_shared".to_owned())
+    );
+    assert_eq!(
+        other.hold(claude, "s_shared").unwrap_err(),
+        crate::conversation_lock::HELD_ELSEWHERE,
+        "held while it runs"
+    );
+    // The stand-in names another conversation: that is the one held now.
+    until(cx, |cx| says(&live, crate::live::FRESH, cx));
+    assert_eq!(
+        other.hold(claude, "demo-session").unwrap_err(),
+        crate::conversation_lock::HELD_ELSEWHERE
+    );
+    other.hold(claude, "s_shared").unwrap();
+}
+
+/// A fresh conversation is held from the moment its program names it, and let go when its
+/// generation ends; one another Studio runs ends the generation, said.
+#[gpui::test]
+fn a_fresh_conversation_is_held_while_its_generation_runs(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (_workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let other = another_studio(cx);
+    let claude = agent_provider::ProviderId::ClaudeCode;
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    let start = |cx: &mut VisualTestContext| {
+        let live =
+            cx.update(|_, cx| crate::live::fresh(&store, crate::live::Fresh::live(claude), cx));
+        live.update(cx, |live, cx| {
+            live.attach();
+            live.say(agent_provider::DEMO_PROMPT.to_owned(), cx);
+        });
+        live
+    };
+    let named = |live: &Entity<crate::live::LiveSession>, cx: &mut VisualTestContext| {
+        live.read_with(cx, |live, _| live.provider_session.is_some())
+    };
+
+    let live = start(cx);
+    until(cx, |cx| named(&live, cx));
+    assert_eq!(
+        other.hold(claude, "demo-session").unwrap_err(),
+        crate::conversation_lock::HELD_ELSEWHERE
+    );
+    // Its generation ends (local agents turned off): the lock is let go once it is reaped.
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = false));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.launched().is_none())
+    });
+    let held = other.hold(claude, "demo-session").unwrap();
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = true));
+
+    // Another Studio runs the conversation the program names: the generation ends, said.
+    let second = start(cx);
+    until(cx, |cx| {
+        says(&second, crate::conversation_lock::HELD_ELSEWHERE, cx)
+    });
+    until(cx, |cx| {
+        second.read_with(cx, |live, _| live.launched().is_none())
+    });
+    drop((held, live));
+}
+
 /// Round 2, finding 6: a message accepted by the session made the conversation "running" only
 /// when its first event was taken, a moment later. In that moment the last view could let the
-/// session go. Accepted work holds the session from the same update that accepted it.
+/// session go, and a model change could drop its program. Accepted work holds the session from
+/// the same update that accepted it.
 #[gpui::test]
 fn accepted_work_holds_its_session_from_the_same_update(cx: &mut TestAppContext) {
     let (_workspace, cx) = window(cx);
     let store = cx.update(|_, cx| store(cx).unwrap());
-    let live = cx.update(|_, cx| crate::live::fresh(&store, cx));
+    let live = cx.update(|_, cx| crate::live::fresh(&store, crate::live::Fresh::Demo, cx));
     let id = live.read_with(cx, |live, _| live.id.clone());
     live.update(cx, |live, cx| {
         live.attach();
         live.say("Hi".to_owned(), cx);
-        // In the same update, the last view goes.
+        // In the same update: another model, and the last view goes.
+        live.choose(
+            agent_provider::ProviderId::ClaudeCode,
+            Some("opus".to_owned()),
+            cx,
+        );
         live.detach(cx);
     });
+    assert_eq!(
+        live.read_with(cx, |live, _| live.model.clone()),
+        None,
+        "the model did not change under accepted work"
+    );
     drop(live);
     cx.run_until_parked();
     assert!(
@@ -1579,15 +2281,17 @@ fn a_new_conversation_keeps_the_keyboard_in_the_composer(cx: &mut TestAppContext
 
 /// A program that fails a message at once, as Claude Code does signed out.
 const FAILS_AT_ONCE: &str = concat!(
-    r#"{"recording":1,"program":"claude","origin":"authored","note":"a message failed before any event is taken"}"#,
+    r#"{"recording":1,"program":"claude","origin":"authored","note":"a message failed before any event is taken: read (echoed) and failed, as Claude Code 2.1.328 does when not signed in"}"#,
     "\n",
     r#"{"seq":1,"ms":0,"dir":"in","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}"}"#,
     "\n",
-    r#"{"seq":2,"ms":0,"dir":"out","line":"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in\"}"}"#,
+    r#"{"seq":2,"ms":0,"dir":"out","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]},\"isReplay\":true}"}"#,
+    "\n",
+    r#"{"seq":3,"ms":0,"dir":"out","line":"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in\"}"}"#,
     "\n",
 );
 
-/// Sessions run `fixture` strictly, as their agent; what each replay found, in the
+/// Live sessions run `fixture` strictly, as their program; what each replay found, in the
 /// order they started.
 fn programs_play(fixture: &'static str, cx: &mut VisualTestContext) -> Verdicts {
     let verdicts = Verdicts::default();
@@ -1637,6 +2341,8 @@ impl agent_provider::Provider for Judged {
 fn a_turn_that_fails_before_its_first_event_is_still_shown_after_a_switch(cx: &mut TestAppContext) {
     let (workspace, cx) = window(cx);
     seed(cx);
+    let dir = tempfile::tempdir().unwrap();
+    live_agents(dir.path(), cx);
     programs_play(FAILS_AT_ONCE, cx);
     let panel = panel(&workspace, cx);
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
@@ -1739,7 +2445,7 @@ fn press_then_replace(cx: &mut TestAppContext, reduce: bool) {
 
 /// Third review of PR #232, finding 7: a session kept with no view while its agent worked is
 /// among the live sessions and the kept ones, and quitting walked both, telling it twice that
-/// its turn was cut off. Every session is taken once, and kept before its agent is ended.
+/// its turn was cut off. Every session is taken once, and kept before its program is ended.
 #[gpui::test]
 fn a_kept_running_session_is_told_once_at_quit(cx: &mut TestAppContext) {
     let (workspace, cx) = window(cx);
@@ -1872,6 +2578,75 @@ fn a_session_read_after_studio_was_killed_mid_turn_keeps_its_work_and_says_so(
         })
         .count();
     assert_eq!(told, 1);
+}
+
+/// The journal holds a live agent's turn as it holds the demo's: the message is on disk before
+/// the program is given it, the program's own conversation is kept as soon as it names it, and
+/// when Studio is killed mid-turn the session read again says so, sends nothing again, and is
+/// still the live agent's, its conversation resumable where it ran.
+#[gpui::test]
+fn a_live_session_read_after_studio_was_killed_mid_turn_resumes_its_agent(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        studio_settings::init_test(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::load(path.clone()), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    live.update(cx, |live, cx| live.say("Hello".to_owned(), cx));
+    // Written ahead: until its save lands no program has it.
+    live.read_with(cx, |live, _| {
+        assert!(live.busy(), "the message holds the session");
+        assert!(live.launched().is_none(), "no program was given it yet");
+    });
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| !live.conversation.approvals.is_empty())
+    });
+    let journal = crate::history::journal_path(&path, &id);
+    until(cx, |_| {
+        std::fs::read(&journal).is_ok_and(|bytes| {
+            crate::journal::records(&bytes).iter().any(|record| {
+                record.head.working
+                    && record.head.provider_conversation.is_some()
+                    && !record.ops.is_empty()
+            })
+        })
+    });
+    studio_settings::writes_done();
+
+    // Killed: a Studio started again reads what is on disk.
+    let mut again = SessionStore::load(path);
+    let read = read_now(&mut again, &id).expect("the session is kept");
+    let said = read
+        .entries
+        .iter()
+        .filter(|entry| matches!(&***entry, sessions::SavedEntry::User { .. }))
+        .count();
+    assert_eq!(said, 1, "the message once, and nothing sent again");
+    assert!(matches!(
+        read.entries.last().map(|entry| &**entry),
+        Some(sessions::SavedEntry::Notice { text, error: false })
+            if text == crate::journal::CRASH_NOTICE
+    ));
+    assert!(!read.working);
+    assert!(!read.demo, "still the live agent's");
+    assert_eq!(read.provider_id(), agent_provider::ProviderId::ClaudeCode);
+    let conversation = read
+        .provider_conversation
+        .expect("its conversation, to resume");
+    assert_eq!(conversation.provider, "claude", "whose it is");
+    assert_eq!(
+        conversation.folder,
+        folder.path().canonicalize().unwrap(),
+        "where it ran"
+    );
 }
 
 /// The open item of round 3: each change to a running session built a snapshot of the whole
@@ -2336,14 +3111,15 @@ fn settle(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-/// Fourth review of #235, finding 5: an approval's details were held to a fixed height and a
-/// question's card had no bound, so in a short bottom dock the card's controls, or its
-/// details, fell outside the dock. The part under the transcript takes its bound from the
-/// panel's height: the approval's controls stay in the panel and its details scroll in what
-/// is left; a question's card stays in the panel, its options scrolling between its title and
-/// its Skip.
-#[gpui::test]
-fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext) {
+/// The agent panel in a short bottom dock, drawn and at rest: its window, its session, and
+/// where the panel is drawn.
+fn short_dock(
+    cx: &mut TestAppContext,
+) -> (
+    &mut VisualTestContext,
+    Entity<crate::live::LiveSession>,
+    gpui::Bounds<gpui::Pixels>,
+) {
     cx.update(|cx| {
         studio_theme::init_test(cx);
         studio_settings::init_test(cx);
@@ -2369,6 +3145,18 @@ fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext
         .debug_bounds("agent-chat-view")
         .expect("the panel is drawn");
     let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    (cx, live, view)
+}
+
+/// Fourth review of #235, finding 5: an approval's details were held to a fixed height and a
+/// question's card had no bound, so in a short bottom dock the card's controls, or its
+/// details, fell outside the dock. The part under the transcript takes its bound from the
+/// panel's height: the approval's controls stay in the panel and its details scroll in what
+/// is left; a question's card stays in the panel, its options scrolling between its title and
+/// its Skip.
+#[gpui::test]
+fn in_a_short_dock_an_interactions_controls_stay_in_view(cx: &mut TestAppContext) {
+    let (cx, live, view) = short_dock(cx);
 
     asks_long(&live, 60, cx);
     settle(cx);
@@ -2502,7 +3290,14 @@ fn the_panels_tooltips_cover_neither_the_card_nor_the_composer(cx: &mut TestAppC
     settle(cx);
     let card = cx.debug_bounds("request-card").expect("the approval");
     let composer = cx.debug_bounds("agent-composer").expect("the composer");
-    for control in ["agent-allow", "request-card-details-toggle", "agent-demo"] {
+    // #235's controls, then #238's: the composer's pills and the folder under it.
+    for control in [
+        "agent-allow",
+        "request-card-details-toggle",
+        "agent-folder",
+        "agent-model-select",
+        "agent-access-select",
+    ] {
         let at = cx.debug_bounds(control).expect(control).center();
         cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
         cx.executor()
@@ -2522,6 +3317,111 @@ fn the_panels_tooltips_cover_neither_the_card_nor_the_composer(cx: &mut TestAppC
         );
         cx.run_until_parked();
     }
+}
+
+/// The access pill's tooltip is its policy's summary and nothing more (spec 056, text pass of
+/// 2026-12-18): it was a paragraph of some ninety words, "Running as told at its start: ...",
+/// that lay over the approval card. One short sentence takes a line or two of the tooltip.
+#[gpui::test]
+fn the_access_tooltip_says_only_its_summary(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        hermetic(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let _panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    // The title of a control's tooltip, hovered.
+    let tip_title = |control: &'static str, cx: &mut VisualTestContext| {
+        let at = cx.debug_bounds(control).expect(control).center();
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let title = cx
+            .debug_bounds("tooltip-title")
+            .unwrap_or_else(|| panic!("{control} shows its tooltip"));
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(1.), gpui::px(1.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        title
+    };
+    // "Agent and model": one line.
+    let line = tip_title("agent-model-select", cx).size.height;
+    let access = tip_title("agent-access-select", cx).size.height;
+    assert!(
+        access <= line * 3.,
+        "the access tooltip is a sentence of a few lines, not a paragraph: {access:?}, a line \
+         {line:?}"
+    );
+}
+
+/// What the agent can reach leads the empty conversation in a sentence or two, its access's
+/// summary among them; the rest (what it does without asking, when it starts, what Studio
+/// gives it) is behind one Details disclosure, closed until opened (spec 056, text pass of
+/// 2026-12-18).
+#[gpui::test]
+fn the_empty_conversation_keeps_the_agents_reach_behind_details(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        hermetic(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let _panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    assert!(
+        cx.debug_bounds("agent-reach-details").is_none(),
+        "the details are closed until opened"
+    );
+    let toggle = cx
+        .debug_bounds("agent-reach-details-toggle")
+        .expect("the empty conversation has its Details");
+    cx.simulate_click(toggle.center(), gpui::Modifiers::none());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("agent-reach-details").is_some(),
+        "opened, they show"
+    );
+
+    let reach = crate::launch::reach(
+        agent_provider::ProviderId::ClaudeCode,
+        agent_provider::Access::Ask,
+        false,
+    );
+    let policy = agent_provider::ProviderId::ClaudeCode
+        .info()
+        .policy(agent_provider::Access::Ask);
+    assert!(reach.lead.contains(policy.summary), "{reach:?}");
+    let details = reach.details.expect("a live agent has details");
+    assert!(
+        details.contains(policy.details) && !reach.lead.contains(policy.details),
+        "the policy's details are behind the disclosure, not in the lead: {details}"
+    );
+    assert_eq!(
+        crate::launch::reach(
+            agent_provider::ProviderId::ClaudeCode,
+            agent_provider::Access::Ask,
+            true
+        )
+        .details,
+        None,
+        "the demo says all it needs in its lead"
+    );
 }
 
 /// Fourth review of #235, finding 4: only a session's saved copy was bounded; an open session
@@ -2596,6 +3496,1002 @@ fn an_open_session_lets_its_earliest_entries_go_past_its_budget(cx: &mut TestApp
     let kept = kept.expect("kept");
     assert!(kept.earlier >= origin);
     assert!(kept.entries.len() < entries);
+}
+
+/// Asks to run a command, and is then interrupted, as Claude Code is: Studio must write the
+/// message and the interrupt, and nothing else.
+const ASKS_AND_IS_STOPPED: &str = concat!(
+    r#"{"recording":1,"program":"claude","origin":"authored","note":"an approval waits when the program's authority is withdrawn"}"#,
+    "\n",
+    r#"{"seq":1,"ms":0,"dir":"in","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}"}"#,
+    "\n",
+    r#"{"seq":2,"ms":0,"dir":"out","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]},\"isReplay\":true}"}"#,
+    "\n",
+    r#"{"seq":3,"ms":0,"dir":"out","line":"{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"rm -rf ~\"}}}"}"#,
+    "\n",
+    r#"{"seq":4,"ms":0,"dir":"in","line":"{\"type\":\"control_request\",\"request_id\":\"studio-1\",\"request\":{\"subtype\":\"interrupt\"}}"}"#,
+    "\n",
+    r#"{"seq":5,"ms":0,"dir":"out","line":"{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"studio-1\"}}"}"#,
+    "\n",
+    r#"{"seq":6,"ms":0,"dir":"out","line":"{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":false,\"result\":\"\"}"}"#,
+    "\n",
+);
+
+/// Third review of PR #232, finding 3: turning local agents off while an approval waited left
+/// the card decidable until the program had stopped, and an Allow then reached the program.
+/// Its authority is withdrawn at once: an Allow is refused by the session's view at once and by
+/// the conversation once the card is settled, nothing but the stop is written (the strict
+/// replay's verdict), and the program is ended and reaped.
+#[gpui::test]
+fn an_allow_after_the_agent_is_turned_off_is_refused_and_never_written(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let verdicts = programs_play(ASKS_AND_IS_STOPPED, cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Hi".to_owned(), cx));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| !live.conversation.approvals.is_empty())
+    });
+    let waiting = live.read_with(cx, |live, _| live.conversation.approvals[0].0.id.clone());
+    let allow = |cx: &mut VisualTestContext| {
+        live.update(cx, |live, cx| {
+            live.decide(&waiting, agent_provider::Decision::Allow, cx)
+        })
+    };
+
+    cx.update(|_, cx| studio_settings::update(cx, |s| s.agents.live = false));
+    assert!(!allow(cx), "refused at once, before the card is settled");
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| {
+            live.launched().is_none() && live.conversation.approvals.is_empty()
+        })
+    });
+    assert!(!allow(cx), "refused once the card is settled");
+    live.read_with(cx, |live, _| {
+        assert!(!live.busy());
+        assert!(!live.conversation.is_running());
+    });
+    let verdict = verdicts.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        verdict.finished(std::time::Duration::from_secs(5)),
+        Ok(()),
+        "Studio wrote only the message and the stop"
+    );
+}
+
+/// Third review of PR #232, finding 7: a generation reconciled in the moment between a
+/// message's acceptance and its first event still holds that message as work: it is stopped,
+/// its end is shown, and only then does the generation end, so the next message starts the
+/// agent as it is set now.
+#[gpui::test]
+fn a_generation_reconciled_as_it_accepts_a_message_ends_after_it(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| {
+        live.say("Hello".to_owned(), cx);
+        assert!(live.busy(), "the message is work from its acceptance");
+        // What it runs with changes before any of its events is taken.
+        live.access = agent_provider::Access::Full;
+        live.reconcile(cx);
+        assert!(live.busy(), "and stays work while it is stopped");
+        assert!(
+            live.launched().is_some(),
+            "the generation has not ended yet"
+        );
+    });
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.launched().is_none())
+    });
+    live.read_with(cx, |live, _| {
+        assert!(!live.busy());
+        assert!(!live.conversation.is_running());
+    });
+    live.update(cx, |live, cx| live.say("Again".to_owned(), cx));
+    assert_eq!(
+        live.read_with(cx, |live, _| live
+            .launched()
+            .map(|launched| launched.access)),
+        Some(agent_provider::Access::Full)
+    );
+}
+
+/// The composer's model and access pills are lifted, their outline a ring outside their box,
+/// in a row that cuts what does not fit it: the row's clip must lie a ring outside each pill, or
+/// it cuts their outline (2026-12-16: it did, top, bottom and the first pill's start).
+#[gpui::test]
+fn the_composers_pills_keep_their_outlines(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let _panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    cx.run_until_parked();
+    let ring = gpui::px(studio_ui::ds::elevation::RING);
+    let strip = cx
+        .debug_bounds("agent-composer-controls")
+        .expect("the composer's controls are drawn");
+    for pill in ["agent-model-select", "agent-access-select"] {
+        let pill = cx.debug_bounds(pill).expect("the pill is drawn");
+        assert!(
+            pill.left() - ring >= strip.left()
+                && pill.top() - ring >= strip.top()
+                && pill.right() + ring <= strip.right()
+                && pill.bottom() + ring <= strip.bottom(),
+            "{pill:?} lies a ring inside {strip:?}"
+        );
+    }
+}
+
+/// Fourth review of PR #232, finding 3: a folder whose path is not text could not be written
+/// with its session. It is never taken: the session keeps the folder it had, and says why.
+#[cfg(unix)]
+#[gpui::test]
+fn a_picked_folder_whose_path_is_not_text_is_not_taken(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStrExt as _;
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        hermetic(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let picked = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/work/caf\xe9"));
+    live.update(cx, |live, cx| live.set_folder(picked, cx));
+    cx.run_until_parked();
+    live.read_with(cx, |live, _| {
+        assert_eq!(live.folder, None, "not taken");
+        assert!(
+            format!("{:?}", live.conversation.entries).contains("path is not text"),
+            "said"
+        );
+    });
+}
+
+/// A folder picked for a session is that session's: its next launch resolves there, it is
+/// written with the session and read back after a restart, and a session restored from what was
+/// written works there again.
+#[gpui::test]
+fn a_picked_folder_is_the_sessions_across_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(crate::history::DIR);
+    let picked = dir.path().join("project");
+    std::fs::create_dir(&picked).unwrap();
+    studio_settings::writes_done();
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        hermetic(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::load(path.clone()), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    cx.update(|_, cx| studio_settings::keep_changes_in_memory(cx));
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = true));
+    live.update(cx, |live, cx| live.set_folder(picked.clone(), cx));
+    until(cx, |cx| {
+        cx.update(|_, cx| {
+            matches!(
+                cx.global::<crate::launch::LocalAgents>()
+                    .found(Some(&picked)),
+                Some(crate::launch::Folder::Ready { .. })
+            )
+        })
+    });
+    let launch = cx
+        .update(|_, cx| live.read(cx).next_launch(cx))
+        .expect("an agent may start there");
+    assert_eq!(launch.folder, picked.canonicalize().unwrap());
+    assert!(!launch.make_folder);
+    // A session is kept once it holds something: its draft.
+    let composer = cx.update(|_, cx| panel.read(cx).composer.clone());
+    composer.update_in(cx, |editor, window, cx| editor.insert("Next", window, cx));
+    cx.run_until_parked();
+    live.update(cx, |live, cx| live.persist_now(cx));
+    cx.run_until_parked();
+    studio_settings::writes_done();
+
+    let kept = read_now(&mut SessionStore::load(path.clone()), &id).expect("the session is kept");
+    assert_eq!(
+        kept.folder.as_ref(),
+        Some(&picked),
+        "read back after a restart"
+    );
+
+    // Restored from what was written, under another id, it works there again.
+    let mut restored = kept;
+    restored.id = "restored".into();
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    store.update(cx, |store, _| store.put(restored));
+    let again = cx
+        .update(|_, cx| crate::live::live("restored", &store, cx))
+        .expect("restored");
+    assert_eq!(
+        again.read_with(cx, |again, _| again.folder.clone()),
+        Some(picked.clone())
+    );
+    let launch = cx
+        .update(|_, cx| again.read(cx).next_launch(cx))
+        .expect("an agent may start there");
+    assert_eq!(launch.folder, picked.canonicalize().unwrap());
+}
+
+/// Nothing found: every agent, as the look finds it on a computer with none installed.
+fn found_nowhere(
+    _: agent_provider::ProviderId,
+    _: bool,
+    _: &dyn Fn() -> bool,
+) -> Option<agent_provider::Found> {
+    Some(agent_provider::Found::Missing)
+}
+
+/// An agent the look did not find is not picked: the conversation says why, and where to get
+/// it, and the session keeps its agent. With none found, the panel says so (`found::none_usable`).
+#[gpui::test]
+fn an_agent_not_found_is_not_picked_and_says_why(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| cx.set_global(crate::found::Detector(found_nowhere)));
+    cx.update(|_, cx| studio_settings::keep_changes_in_memory(cx));
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = true));
+    let panel = panel(&workspace, cx);
+    cx.update(|_, cx| crate::found::look(true, cx));
+    until(cx, |cx| cx.update(|_, cx| crate::found::none_usable(cx)));
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_provider(agent_provider::ProviderId::Codex, window, cx)
+    });
+    cx.run_until_parked();
+    let (provider, said) = cx.update(|_, cx| {
+        let live = panel.read(cx).session().read(cx);
+        let said = live
+            .conversation
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.kind {
+                crate::conversation::EntryKind::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+        (live.provider, said)
+    });
+    assert_eq!(
+        provider,
+        agent_provider::ProviderId::ClaudeCode,
+        "kept its agent"
+    );
+    let said = said.expect("the conversation says why");
+    let codex = agent_provider::ProviderId::Codex.info();
+    assert!(
+        said.contains(codex.label) && said.contains(codex.detect.install),
+        "{said}"
+    );
+}
+
+/// A strict recording of Claude Code's dialect, made of `(direction, line)` pairs.
+fn claude_recording(note: &str, lines: &[(&str, serde_json::Value)]) -> &'static str {
+    let mut text = serde_json::json!({"recording": 1, "program": "claude",
+        "origin": "authored", "note": note})
+    .to_string();
+    for (seq, (dir, line)) in lines.iter().enumerate() {
+        text.push('\n');
+        text.push_str(
+            &serde_json::json!({"seq": seq + 1, "ms": 0, "dir": dir, "line": line.to_string()})
+                .to_string(),
+        );
+    }
+    text.push('\n');
+    Box::leak(text.into_boxed_str())
+}
+
+/// The person's message, as Studio writes it, and Claude Code's echo of it.
+fn said_and_read(text: &str) -> [(&'static str, serde_json::Value); 2] {
+    let message = serde_json::json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    [
+        (
+            "in",
+            serde_json::json!({"type": "user", "message": message}),
+        ),
+        (
+            "out",
+            serde_json::json!({"type": "user", "message": message, "isReplay": true}),
+        ),
+    ]
+}
+
+/// Once `live`'s turn has ended, turns local agents off, which ends its program, so a strict
+/// replay's verdict is final.
+fn end_program(live: &Entity<crate::live::LiveSession>, cx: &mut VisualTestContext) {
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| !live.conversation.is_running())
+    });
+    cx.update(|_, cx| studio_settings::update(cx, |s| s.agents.live = false));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.launched().is_none())
+    });
+}
+
+/// Draws the window as it is after the cards' motion has settled.
+fn settled(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+/// A question that takes several options is a card where the person picks any number of
+/// them, by pointer or by key, and unpicks one by choosing it again; Answer (or Enter) sends
+/// every one picked, in Claude Code's own words for it ("apple, cherry"), and nothing is sent
+/// while none is. The strict replay holds Studio to exactly that answer.
+#[gpui::test]
+fn a_question_that_takes_several_is_answered_with_every_option_picked(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let input = json!({"questions": [{"question": "Which fruits do you like?",
+        "header": "Fruits", "multiSelect": true,
+        "options": [{"label": "apple"}, {"label": "banana"}, {"label": "cherry"}]}]});
+    let mut answered = input.clone();
+    answered["answers"] = json!({"Which fruits do you like?": "apple, cherry"});
+    let [said, read] = said_and_read("Ask me");
+    let verdicts = programs_play(
+        claude_recording(
+            "a question that takes several options, answered with two",
+            &[
+                said,
+                read,
+                (
+                    "out",
+                    json!({"type": "control_request", "request_id": "q1", "request": {
+                    "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input,
+                    "tool_use_id": "t1"}}),
+                ),
+                (
+                    "in",
+                    json!({"type": "control_response", "response": {"subtype": "success",
+                    "request_id": "q1",
+                    "response": {"behavior": "allow", "updatedInput": answered}}}),
+                ),
+                (
+                    "out",
+                    json!({"type": "result", "subtype": "success", "is_error": false,
+                    "result": "Apple and cherry."}),
+                ),
+            ],
+        ),
+        cx,
+    );
+    let panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    let focus = panel.read_with(cx, |panel, cx| panel.composer_focus(cx));
+    cx.update(|window, cx| window.focus(&focus, cx));
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    live.update(cx, |live, cx| live.say("Ask me".to_owned(), cx));
+    until(cx, |cx| {
+        live.read_with(cx, |live, _| live.conversation.question.is_some())
+    });
+    settled(cx);
+    let id = live.read_with(cx, |live, _| {
+        live.conversation.question.as_ref().unwrap().0.id.clone()
+    });
+    let picked =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.picked(&id).to_vec());
+    // The question card's keys, as the default keymaps bind them.
+    cx.update(|_, cx| {
+        use studio_actions::agent_chat::{AnswerQuestion, ChooseOption};
+        cx.bind_keys([
+            gpui::KeyBinding::new("enter", AnswerQuestion, Some("QuestionCard")),
+            gpui::KeyBinding::new("3", ChooseOption { index: 2 }, Some("QuestionCard")),
+        ])
+    });
+    let card = panel.read_with(cx, |panel, _| panel.question_focus.clone());
+    assert!(
+        cx.update(|window, _| card.is_focused(window)),
+        "the question took the keyboard"
+    );
+    cx.simulate_keystrokes("enter");
+    assert!(
+        live.read_with(cx, |live, _| live.conversation.question.is_some()),
+        "nothing is sent while nothing is picked"
+    );
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        settled(cx);
+    };
+    click("agent-option-0", cx);
+    click("agent-option-1", cx);
+    cx.simulate_keystrokes("3");
+    settled(cx);
+    assert_eq!(picked(cx), [0, 1, 2]);
+    click("agent-option-1", cx);
+    assert_eq!(picked(cx), [0, 2], "chosen again, it is unpicked");
+    assert!(
+        live.read_with(cx, |live, _| live.conversation.question.is_some()),
+        "picking answers nothing yet"
+    );
+    assert!(
+        cx.update(|window, _| card.is_focused(window)),
+        "picking with the pointer leaves the keyboard on the card"
+    );
+    cx.simulate_keystrokes("enter");
+    end_program(&live, cx);
+    let verdict = verdicts.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        verdict.finished(std::time::Duration::from_secs(5)),
+        Ok(()),
+        "Studio answered with both options, comma-separated"
+    );
+    assert_eq!(
+        picked(cx),
+        Vec::<usize>::new(),
+        "the picks went with the card"
+    );
+}
+
+/// `ExitPlanMode` is an approval card like any other, its plan drawn whole as a document: the
+/// person approves it, and Claude Code is allowed to carry it out with the plan as asked, or
+/// keeps it planning, told so in words its model reads. The strict replay holds Studio to each
+/// answer.
+#[gpui::test]
+fn a_plan_is_approved_or_kept_planning_from_its_card(cx: &mut TestAppContext) {
+    use serde_json::json;
+    for approve in [true, false] {
+        let folder = tempfile::tempdir().unwrap();
+        let (workspace, cx) = window(cx);
+        live_agents(folder.path(), cx);
+        let input = json!({"plan": "## Steps\n1. Write `hello.txt` with `hi`.\n2. Read it back.\n",
+            "planFilePath": "/home/user/.claude/plans/hello.md"});
+        let response = if approve {
+            json!({"behavior": "allow", "updatedInput": input})
+        } else {
+            json!({"behavior": "deny", "message": "The person rejected this plan in Studio. \
+                Stay in plan mode: ask them what to change, then revise the plan."})
+        };
+        let [said, read] = said_and_read("Plan it");
+        let verdicts = programs_play(
+            claude_recording(
+                "a plan asked to be approved",
+                &[
+                    said,
+                    read,
+                    (
+                        "out",
+                        json!({"type": "control_request", "request_id": "p1", "request": {
+                        "subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": input,
+                        "tool_use_id": "t1"}}),
+                    ),
+                    (
+                        "in",
+                        json!({"type": "control_response", "response": {
+                        "subtype": "success", "request_id": "p1", "response": response}}),
+                    ),
+                    (
+                        "out",
+                        json!({"type": "result", "subtype": "success", "is_error": false,
+                        "result": "Done."}),
+                    ),
+                ],
+            ),
+            cx,
+        );
+        let panel = panel(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_panel(crate::PANEL_ID, window, cx)
+        });
+        let live = cx.update(|_, cx| panel.read(cx).session().clone());
+        live.update(cx, |live, cx| live.say("Plan it".to_owned(), cx));
+        until(cx, |cx| {
+            live.read_with(cx, |live, _| !live.conversation.approvals.is_empty())
+        });
+        settled(cx);
+        assert!(
+            matches!(
+                live.read_with(cx, |live, _| live.conversation.approvals[0]
+                    .0
+                    .operation
+                    .clone()),
+                agent_provider::Operation::Plan { .. }
+            ),
+            "the plan is an approval"
+        );
+        assert!(
+            cx.debug_bounds("agent-approval-document").is_some(),
+            "the card draws the plan"
+        );
+        let button = if approve { "agent-allow" } else { "agent-deny" };
+        let bounds = cx.debug_bounds(button).expect(button);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        end_program(&live, cx);
+        let verdict = verdicts.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            verdict.finished(std::time::Duration::from_secs(5)),
+            Ok(()),
+            "approved: {approve}"
+        );
+    }
+}
+
+/// How many times a stand-in program was asked which models it has.
+static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A model as Codex's `model/list` gives one: `efforts` by id, its default among them.
+fn listed(id: &str, label: &str, efforts: &[&str], default: &str) -> agent_provider::Model {
+    agent_provider::Model {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        about: Some(format!("{label}, as its program says")),
+        efforts: efforts
+            .iter()
+            .map(|effort| agent_provider::Effort {
+                id: (*effort).to_owned(),
+                about: None,
+            })
+            .collect(),
+        default_effort: Some(default.to_owned()),
+    }
+}
+
+/// Codex says its models; Claude Code does not answer.
+fn codex_says(
+    provider: agent_provider::ProviderId,
+    _: Option<std::path::PathBuf>,
+    _: agent_provider::Access,
+    _: &dyn Fn() -> bool,
+) -> Result<agent_provider::Offered, String> {
+    match provider {
+        agent_provider::ProviderId::Codex => {
+            let sol = listed("gpt-6.2-sol", "GPT-6.2-Sol", &["low", "high", "max"], "low");
+            Ok(agent_provider::Offered {
+                default: Some(sol.clone()),
+                models: vec![
+                    sol,
+                    listed("gpt-5.5", "GPT-5.5", &["low", "medium"], "medium"),
+                ],
+            })
+        }
+        agent_provider::ProviderId::ClaudeCode => Err("It did not answer in time.".to_owned()),
+    }
+}
+
+/// [`codex_says`], counted in [`ASKED`]: for the one test that counts.
+fn codex_says_counted(
+    provider: agent_provider::ProviderId,
+    folder: Option<std::path::PathBuf>,
+    access: agent_provider::Access,
+    stopped: &dyn Fn() -> bool,
+) -> Result<agent_provider::Offered, String> {
+    ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    codex_says(provider, folder, access, stopped)
+}
+
+/// What the agent menu offers for `provider`, once its program has answered.
+fn offered(
+    live: &Entity<crate::live::LiveSession>,
+    provider: agent_provider::ProviderId,
+    cx: &mut VisualTestContext,
+) -> crate::models::Shown {
+    let mut shown = None;
+    until(cx, |cx| {
+        let now = cx.update(|_, cx| crate::models::shown(live.read(cx), provider, cx));
+        let answered = now.source != crate::models::Source::Asking;
+        shown = Some(now);
+        answered
+    });
+    shown.unwrap()
+}
+
+fn labels(choices: &[crate::models::Choice]) -> Vec<&str> {
+    choices.iter().map(|choice| choice.label.as_str()).collect()
+}
+
+/// Item 9: the agent menu offers the models each agent's program said, with each model's
+/// efforts beside it, and marks the provider row's list, which it offers when a program did not
+/// say, as Studio's, with why. Each program is asked once for where it would run; Look for
+/// agents again asks again.
+#[gpui::test]
+fn the_menu_offers_what_each_agent_said_and_marks_studios_list(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| cx.set_global(crate::models::Asker(codex_says_counted)));
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    let asked = ASKED.load(std::sync::atomic::Ordering::SeqCst);
+    cx.update(|_, cx| crate::found::look(false, cx));
+
+    let codex = offered(&live, agent_provider::ProviderId::Codex, cx);
+    assert_eq!(codex.source, crate::models::Source::Program);
+    assert_eq!(codex.note("Codex"), None, "no mark over what it said");
+    assert_eq!(
+        labels(&codex.models()),
+        ["Default", "GPT-6.2-Sol", "GPT-5.5"]
+    );
+    assert_eq!(
+        codex.models()[0].about.as_deref(),
+        Some("GPT-6.2-Sol, as its program says"),
+        "the default names the model it runs"
+    );
+    let efforts = codex.efforts(None);
+    assert_eq!(labels(&efforts), ["Default", "Low", "High", "Max"]);
+    assert_eq!(
+        efforts[0].about.as_deref(),
+        Some("Low"),
+        "the model's default"
+    );
+    assert_eq!(
+        labels(&codex.efforts(Some("gpt-5.5"))),
+        ["Default", "Low", "Medium"]
+    );
+
+    let claude = offered(&live, agent_provider::ProviderId::ClaudeCode, cx);
+    let row: Vec<String> = agent_provider::ProviderId::ClaudeCode
+        .info()
+        .models
+        .fallback
+        .iter()
+        .map(|model| model.label.to_owned())
+        .collect();
+    assert_eq!(
+        claude.models()[1..]
+            .iter()
+            .map(|choice| choice.label.clone())
+            .collect::<Vec<_>>(),
+        row,
+        "its row's list"
+    );
+    assert_eq!(
+        claude.note("Claude Code"),
+        Some((
+            "Studio's list: Claude Code gave none".to_owned(),
+            Some("It did not answer in time.".to_owned())
+        ))
+    );
+    assert!(claude.efforts(None).is_empty(), "no efforts it did not say");
+
+    // Asked once for where each would run.
+    assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst) - asked, 2);
+    cx.update(|_, cx| crate::models::want(&live, cx));
+    cx.run_until_parked();
+    assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst) - asked, 2);
+    // Looking again asks again.
+    cx.update(|_, cx| crate::found::look(true, cx));
+    offered(&live, agent_provider::ProviderId::Codex, cx);
+    offered(&live, agent_provider::ProviderId::ClaudeCode, cx);
+    assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst) - asked, 4);
+}
+
+/// Item 9: a model is chosen by the id its program gave, and an effort beside it; the next
+/// launch carries both, and a change of either is another scope. An effort the next model
+/// offers too is kept; one it does not is its default again. Both are written with the session
+/// and read back; a session kept before ids were reads its model's place in the old list.
+#[gpui::test]
+fn a_chosen_model_and_effort_are_launched_and_kept(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| cx.set_global(crate::models::Asker(codex_says)));
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    cx.update(|_, cx| crate::found::look(false, cx));
+    offered(&live, agent_provider::ProviderId::Codex, cx);
+    let codex = agent_provider::ProviderId::Codex;
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_model(codex, Some("gpt-6.2-sol".to_owned()), window, cx)
+    });
+    let before = cx.update(|_, cx| live.read(cx).next_launch(cx)).unwrap();
+    panel.update(cx, |panel, cx| panel.set_effort(Some("low".to_owned()), cx));
+    let launch = cx.update(|_, cx| live.read(cx).next_launch(cx)).unwrap();
+    assert_eq!(launch.provider, codex);
+    assert_eq!(launch.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(launch.effort.as_deref(), Some("low"));
+    assert!(!before.same_scope(&launch), "another effort, another scope");
+
+    // GPT-5.5 offers Low too: it is kept. GPT-6.2-Sol's High is not GPT-5.5's.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_model(codex, Some("gpt-5.5".to_owned()), window, cx)
+    });
+    assert_eq!(
+        live.read_with(cx, |live, _| live.effort.clone()).as_deref(),
+        Some("low")
+    );
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_model(codex, Some("gpt-6.2-sol".to_owned()), window, cx)
+    });
+    panel.update(cx, |panel, cx| {
+        panel.set_effort(Some("high".to_owned()), cx)
+    });
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_model(codex, Some("gpt-5.5".to_owned()), window, cx)
+    });
+    assert_eq!(live.read_with(cx, |live, _| live.effort.clone()), None);
+    panel.update(cx, |panel, cx| {
+        panel.set_effort(Some("medium".to_owned()), cx)
+    });
+
+    // Written with the session, and read back.
+    let composer = cx.update(|_, cx| panel.read(cx).composer.clone());
+    composer.update_in(cx, |editor, window, cx| editor.insert("Next", window, cx));
+    cx.run_until_parked();
+    live.update(cx, |live, cx| live.persist_now(cx));
+    let id = live.read_with(cx, |live, _| live.id.clone());
+    let store = cx.update(|_, cx| store(cx).unwrap());
+    let mut kept = store
+        .read_with(cx, |store, _| store.get(&id).cloned())
+        .unwrap();
+    let json = serde_json::to_string(&kept).unwrap();
+    kept = serde_json::from_str(&json).unwrap();
+    assert_eq!(kept.model().as_deref(), Some("gpt-5.5"));
+    assert_eq!(kept.effort.as_deref(), Some("medium"));
+    kept.id = "kept-model".into();
+    store.update(cx, |store, _| store.put(kept));
+    let again = cx
+        .update(|_, cx| crate::live::live("kept-model", &store, cx))
+        .expect("restored");
+    let launch = cx.update(|_, cx| again.read(cx).next_launch(cx)).unwrap();
+    assert_eq!(
+        (
+            launch.provider,
+            launch.model.as_deref(),
+            launch.effort.as_deref()
+        ),
+        (codex, Some("gpt-5.5"), Some("medium"))
+    );
+
+    // Kept before ids: Claude Code's second model was Opus.
+    let old: sessions::SavedSession = serde_json::from_str(
+        r#"{"id":"old","title":"Old","provider":"claude","model":1,"demo":false,"created_ms":1,"updated_ms":2}"#,
+    )
+    .unwrap();
+    assert_eq!(old.model().as_deref(), Some("opus"));
+    assert_eq!(old.effort, None);
+}
+
+thread_local! {
+    /// Each probe a stand-in was asked for on this thread, and whether it was told to stop.
+    static PROBED: std::cell::RefCell<Vec<(&'static str, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A look that finds each agent, unless it was told to stop.
+fn found_unless_stopped(
+    provider: agent_provider::ProviderId,
+    fresh: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Option<agent_provider::Found> {
+    PROBED.with(|probed| probed.borrow_mut().push((provider.info().label, stopped())));
+    if stopped() {
+        return None;
+    }
+    found_everywhere(provider, fresh, stopped)
+}
+
+/// A program that says its models, unless it was told to stop.
+fn says_unless_stopped(
+    provider: agent_provider::ProviderId,
+    folder: Option<std::path::PathBuf>,
+    access: agent_provider::Access,
+    stopped: &dyn Fn() -> bool,
+) -> Result<agent_provider::Offered, String> {
+    PROBED.with(|probed| probed.borrow_mut().push(("models", stopped())));
+    if stopped() {
+        return Err("stopped".to_owned());
+    }
+    codex_says(provider, folder, access, stopped)
+}
+
+/// Fourth review of PR #232, finding 4: local agents turned off while Studio looked for them
+/// still let the look run to its end (sign-in checks and later agents included) and took in
+/// what it found, and each question of models with it. Turned off, every probe under way is
+/// told to stop, none starts after, and nothing it would have said is taken in.
+#[gpui::test]
+fn turning_local_agents_off_stops_every_probe(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    cx.update(|_, cx| {
+        cx.set_global(crate::found::Detector(found_unless_stopped));
+        cx.set_global(crate::models::Asker(says_unless_stopped));
+    });
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    cx.update(|_, cx| crate::found::look(true, cx));
+    cx.run_until_parked();
+    let looked_at = cx.update(|_, cx| cx.global::<crate::found::AgentsFound>().at);
+    assert!(looked_at.is_some(), "a look while they are on is taken in");
+
+    PROBED.with(|probed| probed.borrow_mut().clear());
+    cx.update(|_, cx| {
+        crate::found::look(true, cx);
+        crate::models::forget(cx);
+        crate::models::want(&live, cx);
+        studio_settings::update(cx, |settings| settings.agents.live = false);
+    });
+    cx.run_until_parked();
+    let probed = PROBED.with(|probed| probed.borrow().clone());
+    assert!(
+        probed.iter().all(|(_, stopped)| *stopped),
+        "every probe under way was told to stop: {probed:?}"
+    );
+    assert!(
+        probed.iter().filter(|(what, _)| *what != "models").count() <= 1,
+        "no agent is looked at after the Stop: {probed:?}"
+    );
+    assert!(
+        probed.iter().any(|(what, _)| *what == "models"),
+        "a question of models was under way: {probed:?}"
+    );
+    cx.update(|_, cx| {
+        let found = cx.global::<crate::found::AgentsFound>();
+        assert_eq!(found.at, looked_at, "the stopped look is not taken in");
+        assert!(!found.looking);
+    });
+
+    // On again, a look runs whole.
+    PROBED.with(|probed| probed.borrow_mut().clear());
+    cx.update(|_, cx| studio_settings::update(cx, |settings| settings.agents.live = true));
+    cx.update(|_, cx| crate::found::look(true, cx));
+    cx.run_until_parked();
+    let probed = PROBED.with(|probed| probed.borrow().clone());
+    assert!(
+        probed.iter().any(|(_, stopped)| !stopped),
+        "probes run again once local agents are on: {probed:?}"
+    );
+}
+
+/// Fourth review of PR #232, finding 9: the working folder could be picked only by clicking its
+/// chip. It is an action with a key now: pressed in the composer, it opens the system's folder
+/// picker, directories only, and the folder picked is the session's; the chip runs the same.
+#[gpui::test]
+fn the_working_folder_is_picked_from_the_keyboard(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let picked = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    let live = cx.update(|_, cx| panel.read(cx).session().clone());
+    workspace.update(cx, |workspace, cx| {
+        workspace.activate_panel(crate::PANEL_ID, cx)
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    // The composer's key, as the default keymaps bind it.
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-alt-f",
+            studio_actions::agent_chat::PickWorkingFolder,
+            Some("AgentComposer > Editor"),
+        )])
+    });
+    let focus = panel.read_with(cx, |panel, cx| panel.composer_focus(cx));
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_paths());
+    cx.simulate_keystrokes("ctrl-alt-f");
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths(), "the folder picker opened");
+    let chosen = picked.path().to_owned();
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![chosen])
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        live.read_with(cx, |live, _| live.folder.clone()),
+        Some(picked.path().to_owned())
+    );
+
+    // Each default keymap binds it in the composer and the panel.
+    for keymap in [
+        include_str!("../../../assets/keymaps/default-linux.json"),
+        include_str!("../../../assets/keymaps/default-windows.json"),
+        include_str!("../../../assets/keymaps/default-macos.json"),
+    ] {
+        assert_eq!(
+            keymap
+                .matches("\"studio_agent_chat::PickWorkingFolder\"")
+                .count(),
+            2,
+            "AgentComposer > Editor and AgentChat"
+        );
+    }
+}
+
+/// The rules of the fourth review of #235 (findings 1 and 5) hold for the cards live agents
+/// add: a plan to approve is an approval whose details are its plan, and a question that takes
+/// several options is answered from its footer. Each asks for its frames as it comes in, and in
+/// a short dock its controls stay in the panel while what it says scrolls.
+#[gpui::test]
+fn a_plan_and_a_question_of_several_options_keep_their_controls_in_a_short_dock(
+    cx: &mut TestAppContext,
+) {
+    let (cx, live, view) = short_dock(cx);
+    let in_view = |bounds: gpui::Bounds<gpui::Pixels>| {
+        view.contains(&bounds.origin) && view.contains(&bounds.bottom_right())
+    };
+
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        let mut approval = crate::conversation::approval("plan");
+        approval.operation = agent_provider::Operation::Plan {
+            plan: (1..=60)
+                .map(|n| format!("{n}. Step {n} of the plan."))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        live.conversation
+            .apply(agent_provider::AgentEvent::ApprovalRequested(approval), now);
+        live.after_change(cx);
+    });
+    cx.run_until_parked();
+    let frames = frames_until_rest(cx);
+    assert!(
+        frames >= 5,
+        "the plan's card asks for its frames ({frames} asked)"
+    );
+    settle(cx);
+    let allow = cx.debug_bounds("agent-allow").expect("Approve is drawn");
+    let body = cx
+        .debug_bounds("request-card-details")
+        .expect("the plan is drawn, its details open as it arrives");
+    assert!(
+        cx.debug_bounds("agent-approval-document").is_some(),
+        "as a document"
+    );
+    assert!(
+        in_view(allow),
+        "Approve is in the panel: {allow:?} in {view:?}"
+    );
+    assert!(
+        body.size.height > gpui::px(0.) && in_view(body),
+        "the plan, scrolling, is in the panel: {body:?} in {view:?}"
+    );
+
+    let plan = live.read_with(cx, |live, _| live.conversation.approvals[0].0.id.clone());
+    live.update(cx, |live, cx| {
+        live.decide(&plan, agent_provider::Decision::Allow, cx)
+    });
+    settle(cx);
+    live.update_in(cx, |live, _, cx| {
+        let now = studio_ui::motion::now(cx);
+        let options: Vec<String> = (0..12).map(|n| format!("Option {n}")).collect();
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        let mut question = crate::conversation::asked("several", &options);
+        question.shape.several = true;
+        live.conversation
+            .apply(agent_provider::AgentEvent::QuestionAsked(question), now);
+        live.after_change(cx);
+    });
+    cx.run_until_parked();
+    let frames = frames_until_rest(cx);
+    assert!(
+        frames >= 5,
+        "the question's card asks for its frames ({frames} asked)"
+    );
+    settle(cx);
+    let card = cx
+        .debug_bounds("agent-question-card")
+        .expect("the question is drawn");
+    let answer = cx.debug_bounds("agent-answer").expect("Answer is drawn");
+    let skip = cx.debug_bounds("agent-skip").expect("Skip is drawn");
+    assert!(
+        in_view(card),
+        "the card is in the panel: {card:?} in {view:?}"
+    );
+    assert!(
+        in_view(answer),
+        "Answer is in the panel: {answer:?} in {view:?}"
+    );
+    assert!(in_view(skip), "Skip is in the panel: {skip:?} in {view:?}");
 }
 
 /// Stress test of 2026-12-17, finding 15: a long session title pushed the dock's buttons (Open
@@ -2750,4 +4646,87 @@ fn started_again_after_a_stop_mid_turn_the_dock_shows_the_interrupted_session(
             crate::conversation::EntryKind::Notice { text, .. } if text == crate::journal::CRASH_NOTICE
         ));
     });
+}
+
+/// Stress test of 2026-12-17, finding 15: the agent panel's title line carried a "Demo" toggle in
+/// every session, live ones too, and it pushed the dock's buttons out. The title line holds only
+/// what acts on any session: Open in tab and New, nothing beside them.
+#[gpui::test]
+fn the_agent_panels_title_line_holds_only_open_in_tab_and_new(cx: &mut TestAppContext) {
+    let (workspace, cx) = window(cx);
+    let _panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    let actions = cx
+        .debug_bounds("dock-actions-Right")
+        .expect("the panel's buttons are drawn");
+    let open = cx.debug_bounds("agent-open-in-tab").expect("Open in tab");
+    let new = cx.debug_bounds("agent-new").expect("New");
+    assert_eq!(actions.left(), open.left(), "Open in tab comes first");
+    assert_eq!(
+        actions.right(),
+        new.right(),
+        "New comes last, with nothing after it"
+    );
+    assert!(
+        new.left() - open.right() <= gpui::px(studio_ui::ds::space::XXS) + gpui::px(0.5),
+        "nothing between them: {open:?} {new:?}"
+    );
+}
+
+/// The owner's report of 2026-12-18 ("why is it still running the demo"): a new session took
+/// the current one's being the demo, so once the panel reopened a demo session, every + made
+/// another demo, and nothing led back to the live agent. Whether a session is the demo is its
+/// own: a + from the demo, or choosing an agent in it, gives a live session; the demo session
+/// itself stays a demo, as history does when it is opened again.
+#[gpui::test]
+fn a_new_session_from_the_demo_is_live(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.play_demo(&studio_actions::agent_chat::PlayDemo, window, cx)
+    });
+    let demo = cx.update(|_, cx| panel.read(cx).session().clone());
+    let demo_id = demo.read_with(cx, |live, _| live.id.clone());
+    assert!(
+        demo.read_with(cx, |live, _| live.demo),
+        "PlayDemo makes the demo"
+    );
+    settle(cx);
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.new_conversation(&studio_actions::agent_chat::NewConversation, window, cx)
+    });
+    let next = cx.update(|_, cx| panel.read(cx).session().clone());
+    assert_ne!(next.entity_id(), demo.entity_id(), "a new session");
+    assert!(
+        !next.read_with(cx, |live, _| live.demo),
+        "a + from the demo is live"
+    );
+
+    // The demo session, opened again, is still the demo: it is history.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session(&demo_id, window, cx)
+    });
+    let again = cx.update(|_, cx| panel.read(cx).session().clone());
+    assert!(again.read_with(cx, |live, _| live.demo), "kept as it was");
+
+    // Choosing an agent in the demo leaves it for a live session of that agent.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_provider(agent_provider::ProviderId::ClaudeCode, window, cx);
+        panel.choose_provider(agent_provider::ProviderId::Codex, window, cx)
+    });
+    let chosen = cx.update(|_, cx| panel.read(cx).session().clone());
+    assert!(
+        !chosen.read_with(cx, |live, _| live.demo),
+        "an agent chosen in the demo is live"
+    );
+    assert!(
+        again.read_with(cx, |live, _| live.demo),
+        "the demo stays the demo"
+    );
 }

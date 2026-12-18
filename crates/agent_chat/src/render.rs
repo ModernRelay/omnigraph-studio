@@ -3,12 +3,12 @@
 //! its phases on the tile of their main kind of work and the agent's working mark
 //! (`ds::working_mark`) while they run; the reply as markdown; and at the foot a floating card
 //! (`ds::floating_card`) over a fade, with the approval (`ds::request_card`) or the question
-//! card above it and the context gauge (`ds::gauge_ring`) under it. Its title and its Open in Tab
-//! and New buttons are in the dock's own title line; the sessions are a panel of their own.
+//! card above it and the context gauge (`ds::gauge_ring`) under it. Its title and its Demo and
+//! New buttons are in the dock's own title line; the sessions are a panel of their own.
 
 use std::time::Instant;
 
-use agent_provider::{Answer, Approval, Decision, ProviderId, ToolKind};
+use agent_provider::{Access, Answer, Decision, PROVIDERS, ProviderId, ToolKind};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -23,29 +23,28 @@ use gpui::{
     AnyElement, App, Context, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
     TextRun, Window, canvas, div, list, prelude::*, px, relative,
 };
-use markdown::{MarkdownElement, MarkdownFont, MarkdownStyle};
+use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use studio_actions::agent_chat::{
-    Allow, Deny, PlayDemo, Send, SkipQuestion, Stop, ToggleApprovalDetails,
+    Allow, AnswerQuestion, Deny, PickWorkingFolder, PlayDemo, Send, SkipQuestion, Stop,
+    ToggleApprovalDetails,
 };
 use studio_theme::agent::{Ink, Tile, code_font, ink};
 use studio_ui::ds::{self, Tipped as _, Variant, radii, size, space, surface, text, timeline};
 use studio_ui::motion as studio_motion;
-use ui::{Clickable as _, Color, Icon, IconName, LabelCommon as _, h_flex, v_flex};
+use ui::Disableable as _;
+use ui::{Clickable as _, Color, Icon, IconName, LabelCommon as _, PopoverMenu, h_flex, v_flex};
 
 use crate::conversation::{EntryKind, Fold, Item, Phase, Step, ToolCall, ToolStatus, Trace};
-use crate::live::PROVIDER;
+use crate::launch::ChipKind;
 use crate::motion::{self, Disclosure, LINE, arrival};
 use crate::panel::{AgentChatPanel, DETAIL_LINES, Face, TileKey};
 use gpui::Focusable as _;
-
-/// What the demo is, for its empty conversation and the line under the composer: one
-/// sentence, under the agent's name or on the "Demo" it explains.
-const DEMO_NOTE: &str = "A recording: nothing runs or is sent.";
 
 /// A provider's mark, as Zed draws it.
 pub(crate) fn provider_icon(provider: ProviderId) -> IconName {
     match provider {
         ProviderId::ClaudeCode => IconName::AiClaude,
+        ProviderId::Codex => IconName::AiOpenAi,
     }
 }
 
@@ -53,6 +52,7 @@ pub(crate) fn provider_icon(provider: ProviderId) -> IconName {
 fn provider_tile(provider: ProviderId) -> Tile {
     match provider {
         ProviderId::ClaudeCode => Tile::Claude,
+        ProviderId::Codex => Tile::Codex,
     }
 }
 
@@ -95,7 +95,7 @@ pub(crate) fn model_name(model: Option<&str>) -> Option<String> {
         }
         return Some(name);
     }
-    Some(model.to_owned())
+    Some(model.replace("gpt", "GPT").replace("-codex", " Codex"))
 }
 
 /// "Opus 5.5 working for 7s", or "worked for 2m 5s" once done.
@@ -152,6 +152,14 @@ fn reply_style(window: &Window, cx: &App) -> MarkdownStyle {
     style.code_block.background = Some(ink(Ink::Fill, cx).into());
     style.code_block.border_color = Some(ink(Ink::Edge, cx));
     style
+}
+
+/// What the approval card in front shows, made once for it: its inspection, and its document
+/// ready to draw, if it has one.
+#[derive(Clone)]
+pub(crate) struct Inspected {
+    inspection: Rc<Inspection>,
+    document: Option<gpui::Entity<Markdown>>,
 }
 
 /// What the approval card draws of the approval in front, besides its inspection.
@@ -228,7 +236,9 @@ impl Render for AgentChatPanel {
             .on_action(cx.listener(Self::deny))
             .on_action(cx.listener(Self::toggle_approval_details))
             .on_action(cx.listener(Self::choose_option))
+            .on_action(cx.listener(Self::answer_question))
             .on_action(cx.listener(Self::skip_question))
+            .on_action(cx.listener(Self::pick_working_folder))
             .size_full()
             .bg(surface::document(cx))
             .child(div().flex_1().min_h_0().child(transcript))
@@ -264,7 +274,7 @@ impl AgentChatPanel {
         self.ensure_pulse(cx);
 
         let body = if empty {
-            self.render_empty().into_any_element()
+            self.render_empty(cx).into_any_element()
         } else {
             list(
                 self.list.clone(),
@@ -414,13 +424,64 @@ impl AgentChatPanel {
             .into_any_element()
     }
 
-    fn render_empty(&self) -> impl IntoElement {
-        ds::empty_state(provider_icon(PROVIDER), PROVIDER.info().label)
+    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let provider = self.provider(cx);
+        let info = provider.info();
+        // What the agent can reach, in its provider's words for the access it would run with
+        // (second review of PR #232): never more reassuring than its policy row.
+        let live = self.live.read(cx);
+        // With no agent found on this computer, the panel says so and offers the demo.
+        if !live.demo && crate::found::none_usable(cx) {
+            return ds::empty_state(IconName::Warning, "No agent found")
+                .child(
+                    div()
+                        .max_w(px(size::FIELD_WIDE))
+                        .text_center()
+                        .child(text::muted(none_found())),
+                )
+                .child(
+                    ds::button("agent-look-again", "Look again")
+                        .variant(Variant::Outline)
+                        .start_icon(Icon::new(IconName::RotateCw))
+                        .on_click(|_, _, cx| crate::found::look(true, cx)),
+                )
+                .child(
+                    ds::button("agent-play-demo", "Play the demo")
+                        .variant(Variant::Outline)
+                        .start_icon(Icon::new(IconName::PlayFilled))
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(PlayDemo), cx)),
+                );
+        }
+        let reach = crate::launch::reach(provider, live.shown_access(), live.demo);
+        let open = self.reach_open;
+        ds::empty_state(provider_icon(provider), info.label)
             .child(
-                div()
+                v_flex()
                     .max_w(px(size::FIELD_WIDE))
+                    .items_center()
+                    .gap(px(space::XS))
                     .text_center()
-                    .child(text::muted(DEMO_NOTE)),
+                    .child(text::muted(reach.lead))
+                    // The rest of what it can reach, behind the one Details disclosure Studio
+                    // draws (spec 056, text pass of 2026-12-18).
+                    .when_some(reach.details, |lead, details| {
+                        lead.child(
+                            ds::details_toggle("agent-reach-details-toggle", open, cx).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.reach_open = !this.reach_open;
+                                    // The empty state is in the transcript, which is cached.
+                                    this.transcript.update(cx, |_, cx| cx.notify());
+                                }),
+                            ),
+                        )
+                        .when(open, |lead| {
+                            lead.child(
+                                div()
+                                    .debug_selector(|| "agent-reach-details".into())
+                                    .child(text::muted(details)),
+                            )
+                        })
+                    }),
             )
             .child(
                 ds::button("agent-play-demo", "Play the demo")
@@ -572,11 +633,12 @@ impl AgentChatPanel {
         );
         let title = work_title(model.as_deref(), trace.seconds(now), live);
         let key = TileKey::Trace(index);
-        let face = provider_tile(PROVIDER);
+        let provider = self.provider(cx);
+        let face = provider_tile(provider);
         let morph = self.tile_morph(key, trace.open.is_open() && expandable, now, animate);
         let tile = timeline::tile_morph(
             face,
-            tile_mark(provider_icon(PROVIDER), face, cx).into_any_element(),
+            tile_mark(provider_icon(provider), face, cx).into_any_element(),
             ds::icon::chevron(open, timeline::tile_ink(face, cx)).into_any_element(),
             morph,
             cx,
@@ -1014,7 +1076,7 @@ impl AgentChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let shelf = self.render_shelf(now, details.clone(), cx);
+        let shelf = self.render_shelf(now, details.clone(), window, cx);
         let composer_foot = composer_foot.clone();
         let composer = self.render_composer(window, cx).into_any_element();
         // A question's card stands on the composer's foot and may rise to the view's top.
@@ -1076,22 +1138,38 @@ impl AgentChatPanel {
         &mut self,
         now: Instant,
         measured: Measured,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // What the card shows of the approval in front, taken without copying what it would do:
         // that is inspected once per approval and kept (second review of PR #232, finding 16).
         let live = self.live.clone();
-        let Some((approval, _)) = live.read(cx).conversation.approvals.front() else {
-            // No card: this view's keys decide nothing.
-            self.ledge = None;
-            return None;
+        let (approval, shown) = {
+            let Some((approval, _)) = live.read(cx).conversation.approvals.front() else {
+                // No card: this view's keys decide nothing.
+                self.ledge = None;
+                return None;
+            };
+            // Kept, or made now for a card that is new.
+            let shown = match &self.inspection {
+                Some((id, kept)) if *id == approval.id => Ok(kept.clone()),
+                _ => Err(inspect(&approval.operation)),
+            };
+            let front = Front {
+                id: approval.id.clone(),
+                title: approval.title.clone(),
+                reason: approval.reason.clone(),
+            };
+            (front, shown)
         };
-        let inspection = self.inspection_of(approval);
-        let approval = Front {
-            id: approval.id.clone(),
-            title: approval.title.clone(),
-            reason: approval.reason.clone(),
+        let Inspected {
+            inspection,
+            document,
+        } = match shown {
+            Ok(kept) => kept,
+            Err(fresh) => self.keep_inspection(&approval.id, fresh, cx),
         };
+        let verbs = inspection.verbs;
         let id = approval.id.clone();
         let decide = |decision: Decision| {
             let id = id.clone();
@@ -1101,16 +1179,18 @@ impl AgentChatPanel {
             .flex_none()
             .gap(px(space::XS))
             .child(
-                ds::button("agent-deny", "Deny")
-                    .variant(Variant::Ghost)
-                    .tip(ds::tooltip_for_action("Deny", &Deny).clear_of(&self.foot))
-                    .on_click(decide(Decision::Deny)),
+                div().debug_selector(|| "agent-deny".into()).child(
+                    ds::button("agent-deny", verbs.deny)
+                        .variant(Variant::Ghost)
+                        .tip(ds::tooltip_for_action(verbs.deny, &Deny).clear_of(&self.foot))
+                        .on_click(decide(Decision::Deny)),
+                ),
             )
             .child(
                 div().debug_selector(|| "agent-allow".into()).child(
-                    ds::button("agent-allow", "Allow once")
+                    ds::button("agent-allow", verbs.allow)
                         .variant(Variant::Primary)
-                        .tip(ds::tooltip_for_action("Allow once", &Allow).clear_of(&self.foot))
+                        .tip(ds::tooltip_for_action(verbs.allow, &Allow).clear_of(&self.foot))
                         .on_click(decide(Decision::Allow)),
                 ),
             );
@@ -1207,6 +1287,16 @@ impl AgentChatPanel {
             Some(detail) => card.detail(detail),
             None => card,
         };
+        // A document it would carry out (a plan), whole, as a reply is drawn.
+        let card = match document {
+            Some(document) => card.detail(
+                div()
+                    .debug_selector(|| "agent-approval-document".into())
+                    .pt(px(space::XS))
+                    .child(MarkdownElement::new(document, reply_style(window, cx))),
+            ),
+            None => card,
+        };
         let shown = self.shelf_progress(&approval.id, now, studio_motion::enabled(cx));
         Some(
             div()
@@ -1222,22 +1312,279 @@ impl AgentChatPanel {
         )
     }
 
-    /// What the card in front shows, made once for it rather than on every frame.
-    fn inspection_of(&mut self, approval: &Approval) -> Rc<Inspection> {
-        match &self.inspection {
-            Some((id, inspection)) if *id == approval.id => inspection.clone(),
-            _ => {
-                let inspection = Rc::new(inspect(&approval.operation));
-                self.inspection = Some((approval.id.clone(), inspection.clone()));
-                inspection
-            }
+    /// Keeps what the new card in front, `id`, shows, made once for it rather than on every
+    /// frame: its inspection, and its document ready to draw.
+    fn keep_inspection(
+        &mut self,
+        id: &agent_provider::InteractionId,
+        inspection: Inspection,
+        cx: &mut Context<Self>,
+    ) -> Inspected {
+        let document = inspection
+            .document
+            .clone()
+            .map(|document| cx.new(|cx| Markdown::new(document.into(), None, None, cx)));
+        let inspected = Inspected {
+            inspection: Rc::new(inspection),
+            document,
+        };
+        // A card whose details arrive open (a plan) is drawn with them open until closed.
+        if inspected.inspection.arrives_open {
+            self.details_open = Some(id.clone());
         }
+        self.inspection = Some((id.clone(), inspected.clone()));
+        inspected
     }
 
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.composer.focus_handle(cx).contains_focused(window, cx);
-        let running = self.live.read(cx).conversation.is_running();
+        let live = self.live.read(cx);
+        let running = live.conversation.is_running();
+        // A running agent shows what its program was started with; none running, what the next
+        // will be (second review of PR #232, finding 1).
+        let (provider, chosen, access) = (
+            live.launched()
+                .map_or(live.provider, |launched| launched.provider),
+            live.shown_model(),
+            live.shown_access(),
+        );
+        let spoken = live.conversation.model.clone();
         let has_value = !self.composer.read(cx).text(cx).trim().is_empty();
+        let info = provider.info();
+        // What its program said it offers, else its row's list.
+        let shown = crate::models::shown(live, provider, cx);
+        let chosen = chosen.map(str::to_owned);
+        let effort = live.shown_effort().map(str::to_owned);
+        let model_label = match &chosen {
+            Some(id) => shown
+                .offered
+                .model(Some(id))
+                .map_or_else(|| id.clone(), |model| model.label.clone()),
+            None => {
+                model_name(spoken.as_deref()).unwrap_or_else(|| crate::models::DEFAULT.to_owned())
+            }
+        };
+        // The efforts the model offers, as its program said; a chosen one the program did not
+        // list stays shown beside the default, so it can be taken back.
+        let mut efforts = shown.efforts(chosen.as_deref());
+        if efforts.is_empty()
+            && let Some(effort) = &effort
+        {
+            efforts = [None, Some(effort.clone())]
+                .into_iter()
+                .map(|id| crate::models::Choice {
+                    label: id.as_deref().map_or_else(
+                        || crate::models::DEFAULT.to_owned(),
+                        crate::models::capitalized,
+                    ),
+                    id,
+                    about: None,
+                })
+                .collect();
+        }
+        let offers_effort = !efforts.is_empty();
+        // A tab keeps its conversation's agent once anything was said in it.
+        let other_agents = self.can_change_agent(cx);
+
+        let entity = cx.entity().downgrade();
+        let session = self.live.clone();
+        let current = (provider, chosen.clone());
+        // Not while a turn runs: its program would go with what it was doing (finding 8).
+        let may_switch = live.may_switch();
+        let model_select = PopoverMenu::new("agent-model-menu")
+            .with_handle(self.model_menu.clone())
+            .anchor(gpui::Anchor::BottomLeft)
+            .trigger(
+                ds::value_select("agent-model", model_label)
+                    .start_icon(Icon::new(provider_icon(provider)))
+                    .disabled(!may_switch)
+                    // A tooltip over its own open menu would hide it (found by the signed-in
+                    // acceptance run, where the access menu's covered its choices).
+                    .when(!self.model_menu.is_deployed(), |select| {
+                        select.tip(
+                            ds::tooltip(if may_switch {
+                                "Agent and model"
+                            } else {
+                                "Stop the agent, or let it finish, to change this"
+                            })
+                            .clear_of(&self.foot),
+                        )
+                    }),
+            )
+            .menu(move |window, cx| {
+                let entity = entity.clone();
+                let session = session.clone();
+                let current = current.clone();
+                // Which agents are here, looked for again when the last look is old, and which
+                // models each offers, asked once for where it would run.
+                crate::found::look(false, cx);
+                crate::models::want(&session, cx);
+                let observed = session.clone();
+                // Built again while open, as a look or an answer lands: each notifies the
+                // session. It still closes on a pick.
+                let menu =
+                    ds::menu::ContextMenu::build_persistent(window, cx, move |menu, _, cx| {
+                        let mut menu = menu.keep_open_on_confirm(false);
+                        for info in PROVIDERS
+                            .iter()
+                            .filter(|info| other_agents || info.id == current.0)
+                        {
+                            menu = menu.header(info.label);
+                            let (status, usable) = agent_status(info, cx);
+                            if let Some(status) = status {
+                                menu = menu.item(status);
+                            }
+                            if !usable {
+                                continue;
+                            }
+                            let shown = crate::models::shown(session.read(cx), info.id, cx);
+                            if let Some((note, why)) = shown.note(info.label) {
+                                let note = ds::menu::ContextMenuEntry::new(note)
+                                    .icon(match shown.source {
+                                        crate::models::Source::Asking => IconName::Clock,
+                                        _ => IconName::Info,
+                                    })
+                                    .disabled(true);
+                                menu = menu.item(match why {
+                                    Some(why) => note.aside(why),
+                                    None => note,
+                                });
+                            }
+                            let provider = info.id;
+                            for choice in shown.models() {
+                                let entity = entity.clone();
+                                let toggled = current == (provider, choice.id.clone());
+                                let id = choice.id;
+                                menu = menu.item(choice_row(
+                                    choice.label,
+                                    choice.about,
+                                    toggled,
+                                    move |window, cx| {
+                                        let id = id.clone();
+                                        entity
+                                            .update(cx, |this, cx| {
+                                                this.choose_model(provider, id, window, cx)
+                                            })
+                                            .ok();
+                                    },
+                                ));
+                            }
+                        }
+                        if crate::found::can_look(cx) {
+                            menu = menu.separator().item(
+                                ds::menu::ContextMenuEntry::new("Look for agents again")
+                                    .icon(IconName::RotateCw)
+                                    .handler(|_, cx| crate::found::look(true, cx)),
+                            );
+                        }
+                        menu
+                    });
+                menu.update(cx, |_, cx| {
+                    cx.observe_in(&observed, window, |menu, _, window, cx| {
+                        menu.rebuild(window, cx)
+                    })
+                    .detach()
+                });
+                Some(menu)
+            });
+        let entity = cx.entity().downgrade();
+        // The effort alone, after the icon for reasoning: the pill stays short beside the
+        // model's and the access's.
+        let effort_label = effort.as_deref().map_or_else(
+            || crate::models::DEFAULT.to_owned(),
+            crate::models::capitalized,
+        );
+        let effort_select = offers_effort.then(|| {
+            let chosen_effort = effort.clone();
+            PopoverMenu::new("agent-effort-menu")
+                .with_handle(self.effort_menu.clone())
+                .anchor(gpui::Anchor::BottomLeft)
+                .trigger(
+                    ds::value_select("agent-effort", effort_label)
+                        .start_icon(Icon::new(IconName::ToolThink))
+                        .disabled(!may_switch)
+                        .when(!self.effort_menu.is_deployed(), |select| {
+                            select.tip(
+                                ds::tooltip(if may_switch {
+                                    "How much the model reasons"
+                                } else {
+                                    "Stop the agent, or let it finish, to change this"
+                                })
+                                .clear_of(&self.foot),
+                            )
+                        }),
+                )
+                .menu(move |window, cx| {
+                    let entity = entity.clone();
+                    let efforts = efforts.clone();
+                    let chosen_effort = chosen_effort.clone();
+                    Some(ds::menu::ContextMenu::build(
+                        window,
+                        cx,
+                        move |mut menu, _, _| {
+                            menu = menu.header("Effort");
+                            for choice in efforts.iter().cloned() {
+                                let entity = entity.clone();
+                                let toggled = chosen_effort == choice.id;
+                                let id = choice.id;
+                                menu = menu.item(choice_row(
+                                    choice.label,
+                                    choice.about,
+                                    toggled,
+                                    move |_, cx| {
+                                        let id = id.clone();
+                                        entity.update(cx, |this, cx| this.set_effort(id, cx)).ok();
+                                    },
+                                ));
+                            }
+                            menu
+                        },
+                    ))
+                })
+        });
+        let entity = cx.entity().downgrade();
+        // What the program is told at launch, and so what is left to the person (finding 2):
+        // its row's summary, one sentence, in the tooltip and beside each choice; the rest of
+        // it is behind the empty conversation's Details (spec 056, text pass of 2026-12-18).
+        let summary = info.policy(access).summary;
+        let access_select = PopoverMenu::new("agent-access-menu")
+            .with_handle(self.permission_menu.clone())
+            .anchor(gpui::Anchor::BottomLeft)
+            .trigger(
+                ds::value_select("agent-access", access.label())
+                    .start_icon(Icon::new(match access {
+                        Access::Ask => IconName::Lock,
+                        Access::Full => IconName::LockOff,
+                    }))
+                    .disabled(!may_switch)
+                    .when(!self.permission_menu.is_deployed(), |select| {
+                        select.tip(ds::tooltip(summary).clear_of(&self.foot))
+                    }),
+            )
+            .menu(move |window, cx| {
+                let entity = entity.clone();
+                Some(ds::menu::ContextMenu::build(
+                    window,
+                    cx,
+                    move |mut menu, _, _| {
+                        menu = menu.header("Access");
+                        for choice in Access::ALL {
+                            let entity = entity.clone();
+                            menu = menu.item(choice_row(
+                                choice.label().to_owned(),
+                                Some(info.policy(choice).summary.to_owned()),
+                                access == choice,
+                                move |_, cx| {
+                                    entity
+                                        .update(cx, |this, cx| this.set_access(choice, cx))
+                                        .ok();
+                                },
+                            ));
+                        }
+                        menu
+                    },
+                ))
+            });
         let send = self.render_send(running, has_value, window, cx);
         let measured = self.composer_width.clone();
         ds::floating_card(focused, cx)
@@ -1268,7 +1615,31 @@ impl AgentChatPanel {
                     .child(ds::icon_button("agent-add", IconName::Plus).tip(
                         ds::tooltip("Attaching files is not available yet").clear_of(&self.foot),
                     ))
-                    .child(div().flex_1())
+                    .child(
+                        // The pills are lifted: a strip, so a narrow composer cuts what does
+                        // not fit without cutting their outlines (spec 002).
+                        ds::control_strip()
+                            .debug_selector(|| "agent-composer-controls".into())
+                            .flex_1()
+                            .gap(px(space::XS))
+                            .child(
+                                div()
+                                    .debug_selector(|| "agent-model-select".into())
+                                    .child(model_select),
+                            )
+                            .when_some(effort_select, |strip, effort_select| {
+                                strip.child(
+                                    div()
+                                        .debug_selector(|| "agent-effort-select".into())
+                                        .child(effort_select),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .debug_selector(|| "agent-access-select".into())
+                                    .child(access_select),
+                            ),
+                    )
                     .child(send),
             )
     }
@@ -1415,7 +1786,7 @@ impl AgentChatPanel {
             .into_any_element()
     }
 
-    /// The line under the composer: that the demo plays, and how full its context is.
+    /// The line under the composer: where the agent works, and how full its context is.
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let usage = self.conversation(cx).usage;
         let ratio = usage.map(|usage| usage.fraction());
@@ -1438,13 +1809,76 @@ impl AgentChatPanel {
             .min_w_0()
             .px(px(space::LG))
             .gap(px(space::LG))
-            .child(
+            .child({
+                let chip = crate::launch::folder_chip(self.live.read(cx), cx);
                 div()
-                    .id("agent-demo")
-                    .debug_selector(|| "agent-demo".into())
-                    .child(ds::meta(IconName::Folder, "Demo"))
-                    .tip(ds::tooltip(DEMO_NOTE).clear_of(&self.foot)),
-            )
+                    .id("agent-folder")
+                    .debug_selector(|| "agent-folder".into())
+                    .child(ds::meta(
+                        match chip.kind {
+                            ChipKind::Folder => IconName::Folder,
+                            ChipKind::Refused => IconName::Warning,
+                            ChipKind::Demo => IconName::PlayFilled,
+                        },
+                        chip.label,
+                    ))
+                    // The folder under the composer is where the session's agent works: clicking
+                    // it picks another, with the system's own folder picker, as its key does
+                    // (constitution VIII): one action, which the tooltip names, with the folder
+                    // or what is wrong with it on the line under.
+                    .when(chip.picks, |element| {
+                        element
+                            .tip(
+                                ds::tooltip_for_action(
+                                    "Pick the working folder",
+                                    &PickWorkingFolder,
+                                )
+                                .meta(chip.about.clone())
+                                .clear_of(&self.foot),
+                            )
+                            .cursor_pointer()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(PickWorkingFolder), cx)
+                            })
+                    })
+                    .when(!chip.picks, |element| {
+                        element.tip(
+                            match chip.kind {
+                                ChipKind::Folder => {
+                                    ds::tooltip("Working folder").meta(chip.about.clone())
+                                }
+                                ChipKind::Refused | ChipKind::Demo => ds::tooltip(chip.about),
+                            }
+                            .clear_of(&self.foot),
+                        )
+                    })
+            })
+            // Recording keeps every line a session's program and Studio exchange, so the panel
+            // says so wherever the conversation is shown: from the session's own recorder, as it
+            // stands (round 2 of PR #232's review, finding 11).
+            .when_some(self.live.read(cx).recording(), |row, recording| {
+                let (icon, label, tip) = match recording {
+                    agent_provider::RecordingState::Writing(file) => (
+                        IconName::Eye,
+                        "Recording",
+                        format!("Every line goes to {}", file.display()),
+                    ),
+                    agent_provider::RecordingState::Failed(why) => {
+                        (IconName::Warning, "Not recording", why)
+                    }
+                    agent_provider::RecordingState::Starting => (
+                        IconName::Eye,
+                        "Recording",
+                        "Starting the recording of every line".to_owned(),
+                    ),
+                };
+                row.child(
+                    div()
+                        .id("agent-recording")
+                        .child(ds::meta(icon, label))
+                        .tip(ds::tooltip(tip).clear_of(&self.foot)),
+                )
+            })
             .child(div().flex_1())
             .child(
                 div()
@@ -1460,17 +1894,21 @@ impl AgentChatPanel {
             )
     }
 
-    /// The question the agent asks, as a card laid over the composer.
-    /// `room`: how tall the card may be, from the composer's foot to the view's top, once
-    /// measured; its question and options scroll between its title line and its footer
+    /// The question the agent asks, as a card laid over the composer: an option answers it,
+    /// or, where it takes several, each option is picked or unpicked, and Answer sends all that
+    /// are picked. `room`: how tall the card may be, from the composer's foot to the view's top,
+    /// once measured; its question and options scroll between its title line and its footer
     /// (fourth review of #235, finding 5).
     fn render_question(&self, room: Option<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (question, _) = self.conversation(cx).question.clone()?;
+        let several = question.shape.several;
+        let picked = self.picked(&question.id).to_vec();
         let corner = radii(cx).sm;
         let options = question.options.iter().enumerate().map(|(index, option)| {
             let hover = surface::hover(cx);
             h_flex()
                 .id(("agent-option", index))
+                .debug_selector(move || format!("agent-option-{index}"))
                 .items_start()
                 .gap(px(space::MD))
                 .px(px(space::MD))
@@ -1478,6 +1916,13 @@ impl AgentChatPanel {
                 .rounded(px(corner))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
+                .when(several, |row| {
+                    row.child(ds::check_box(
+                        ("agent-option-check", index),
+                        ui::ToggleState::from(picked.contains(&index)),
+                        cx,
+                    ))
+                })
                 .child(ds::tag(format!("{}", index + 1), cx))
                 .child(
                     v_flex()
@@ -1490,12 +1935,30 @@ impl AgentChatPanel {
                 .on_click({
                     // The card it was drawn on, by its identity (round 2, finding 2).
                     let id = question.id.clone();
-                    cx.listener(move |this, _, window, cx| {
-                        this.answer(&id, Answer::Option(index), window, cx)
-                    })
+                    cx.listener(move |this, _, window, cx| this.choose(&id, index, window, cx))
                 })
         });
         let count = question.options.len().min(9);
+        // Nothing to say of a question of one option: the option says it.
+        let hint = match (several, picked.len()) {
+            (true, 0) => Some("Pick all that apply".to_owned()),
+            (true, n) => Some(format!("{n} picked")),
+            (false, _) if count > 1 => Some(format!("Press 1–{count} to choose")),
+            (false, _) => None,
+        };
+        let answer = several.then(|| {
+            div().debug_selector(|| "agent-answer".into()).child(
+                ds::button("agent-answer", "Answer")
+                    .variant(Variant::Primary)
+                    .disabled(picked.is_empty())
+                    .tip(ds::tooltip_for_action("Answer", &AnswerQuestion).clear_of(&self.foot))
+                    .on_click({
+                        // The card it was drawn on (round 2, finding 2).
+                        let id = question.id.clone();
+                        cx.listener(move |this, _, window, cx| this.answer_picked(&id, window, cx))
+                    }),
+            )
+        });
         Some(
             ds::card(cx)
                 // Every control of the card (its options and Skip) is named by this question's
@@ -1539,9 +2002,7 @@ impl AgentChatPanel {
                 )
                 .child(
                     ds::card_footer(cx)
-                        .child(div().flex_1().children(
-                            (count > 1).then(|| text::meta(format!("Press 1–{count} to choose"))),
-                        ))
+                        .child(div().flex_1().children(hint.map(text::meta)))
                         .child(
                             div().debug_selector(|| "agent-skip".into()).child(
                                 ds::button("agent-skip", "Skip")
@@ -1558,7 +2019,8 @@ impl AgentChatPanel {
                                         })
                                     }),
                             ),
-                        ),
+                        )
+                        .children(answer),
                 )
                 .into_any_element(),
         )
@@ -1578,6 +2040,89 @@ fn tokens_label(tokens: u64) -> String {
         1_000..=999_999 => format!("{}k", (tokens as f64 / 1000.).round()),
         _ => format!("{:.1}M", tokens as f64 / 1_000_000.),
     }
+}
+
+/// A row of the model or the effort menu: its name, ticked when chosen, and what is said of it
+/// under the pointer.
+fn choice_row(
+    label: String,
+    about: Option<String>,
+    toggled: bool,
+    handler: impl Fn(&mut Window, &mut App) + 'static,
+) -> ds::menu::ContextMenuEntry {
+    let row = ds::menu::ContextMenuEntry::new(label)
+        .toggleable(ui::IconPosition::Start, toggled)
+        .handler(handler);
+    match about {
+        Some(about) => row.aside(about),
+        None => row,
+    }
+}
+
+/// An agent's row in the agent menu, as the last look found its program, and whether its models
+/// may be picked: found (its version, and its path under the pointer), too old (with the oldest
+/// release Studio works with), not signed in (with the command that signs it in), or not
+/// installed (with where to get it, which the row opens). No row before a look has finished, or
+/// while local agents are off; its models may be picked then, and the launch says what is wrong.
+fn agent_status(
+    info: &'static agent_provider::ProviderInfo,
+    cx: &App,
+) -> (Option<ds::menu::ContextMenuEntry>, bool) {
+    use agent_provider::Found;
+    use ds::menu::ContextMenuEntry;
+    let Some(found) = crate::found::of(info.id, cx) else {
+        let looking = crate::found::looking(cx);
+        let row = looking.then(|| {
+            ContextMenuEntry::new("Looking for it")
+                .icon(IconName::Clock)
+                .disabled(true)
+        });
+        return (row, true);
+    };
+    let detect = &info.detect;
+    let row = match found {
+        Found::Ready { path, version } => ContextMenuEntry::new(match version {
+            Some(version) => format!("Found, version {version}"),
+            None => "Found".to_owned(),
+        })
+        .icon(IconName::Check)
+        .disabled(true)
+        .aside(format!("{}", path.display())),
+        Found::TooOld { path, version } => {
+            ContextMenuEntry::new(format!("Too old ({version}): update to {}", detect.minimum))
+                .icon(IconName::Warning)
+                .disabled(true)
+                .aside(format!("{}", path.display()))
+        }
+        Found::SignedOut { path, .. } => {
+            ContextMenuEntry::new(format!("Not signed in: run {}", detect.sign_in))
+                .icon(IconName::Warning)
+                .disabled(true)
+                .aside(format!("{}", path.display()))
+        }
+        Found::Unanswered { path } => ContextMenuEntry::new("No answer: look again")
+            .icon(IconName::Warning)
+            .disabled(true)
+            .aside(format!("{}", path.display())),
+        Found::Missing => {
+            let install = detect.install;
+            ContextMenuEntry::new(format!("Not installed: get {}", info.label))
+                .icon(IconName::ArrowUpRight)
+                .aside(install)
+                .handler(move |_, cx| cx.open_url(install))
+        }
+    };
+    (Some(row), found.usable())
+}
+
+/// What the empty panel says when Studio found none of the agents it runs on this computer:
+/// each provider row's, by name.
+fn none_found() -> String {
+    let agents: Vec<&str> = PROVIDERS.iter().map(|info| info.label).collect();
+    format!(
+        "Install {}, then look again. The demo needs neither.",
+        agents.join(" or ")
+    )
 }
 
 #[cfg(test)]
@@ -1615,5 +2160,9 @@ mod tests {
             "Opus 5.5 worked for 2m 5s"
         );
         assert_eq!(work_title(None, 120, false), "Worked for 2m");
+        assert_eq!(
+            model_name(Some("gpt-5.5-codex")).as_deref(),
+            Some("GPT-5.5 Codex")
+        );
     }
 }

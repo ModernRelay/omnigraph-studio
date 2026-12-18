@@ -144,6 +144,32 @@ impl RequestCard {
     }
 }
 
+/// The one Details disclosure Studio draws (a request card's, the agent panel's empty state's):
+/// a chevron and the word, muted until pointed at, named `id` and as its debug selector. Its
+/// owner keeps whether it is `open` and says what a press does.
+pub fn details_toggle(id: &'static str, open: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let muted = Color::Muted.color(cx);
+    let strong = Color::Default.color(cx);
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(gpui::Role::Button)
+        .aria_label("Details")
+        .aria_expanded(open)
+        .px(px(space::XS))
+        .gap(px(space::XS))
+        .rounded(px(super::radii(cx).xs))
+        .text_color(muted)
+        .cursor_pointer()
+        .hover(move |style| style.text_color(strong))
+        .child(icon::chevron(if open { 1. } else { 0. }, muted))
+        .child(
+            div()
+                .text_size(text::meta_size(cx))
+                .child(SharedString::from("Details")),
+        )
+}
+
 impl RenderOnce for RequestCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let card_region = Anchor::new();
@@ -204,28 +230,8 @@ impl RenderOnce for RequestCard {
         // Under the title, where its text starts.
         let inset = space::LG + size::ROW_ICON + space::MD;
         let disclosure = has_details.then(|| {
-            let open = self.open;
-            let muted = Color::Muted.color(cx);
-            let strong = Color::Default.color(cx);
-            h_flex()
-                .id("request-card-details-toggle")
-                .debug_selector(|| "request-card-details-toggle".into())
-                .role(gpui::Role::Button)
-                .aria_label("Details")
-                .aria_expanded(open)
+            details_toggle("request-card-details-toggle", self.open, cx)
                 .ml(px(inset - space::XS))
-                .px(px(space::XS))
-                .gap(px(space::XS))
-                .rounded(px(super::radii(cx).xs))
-                .text_color(muted)
-                .cursor_pointer()
-                .hover(move |style| style.text_color(strong))
-                .child(icon::chevron(if open { 1. } else { 0. }, muted))
-                .child(
-                    div()
-                        .text_size(text::meta_size(cx))
-                        .child(SharedString::from("Details")),
-                )
                 .when_some(self.toggle, |row, toggle| {
                     row.on_click(move |_, window, cx| toggle(window, cx))
                 })

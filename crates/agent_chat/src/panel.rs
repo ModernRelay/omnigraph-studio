@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use agent_provider::{Answer, DEMO_PROMPT, Decision, InteractionId};
+use agent_provider::{Access, Answer, DEMO_PROMPT, Decision, InteractionId, ProviderId};
 use editor::{Editor, EditorMode};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle,
@@ -22,10 +22,11 @@ use gpui::{
     WeakEntity, Window, px,
 };
 use studio_actions::agent_chat::{
-    Allow, ChooseOption, Deny, NewConversation, PlayDemo, Send, SkipQuestion, Stop,
-    ToggleApprovalDetails,
+    Allow, AnswerQuestion, ChooseOption, Deny, NewConversation, PickWorkingFolder, PlayDemo, Send,
+    SkipQuestion, Stop, ToggleApprovalDetails, UseClaudeCode, UseCodex,
 };
 use studio_ui::motion as studio_motion;
+use ui::PopoverMenuHandle;
 
 use crate::conversation::{Conversation, Fold};
 use crate::live::{self, LiveEvent, LiveSession};
@@ -155,7 +156,21 @@ struct Under {
     approval: Option<InteractionId>,
     question: Option<InteractionId>,
     running: bool,
+    provider: ProviderId,
+    model: Option<String>,
+    effort: Option<String>,
+    /// What the menus offer for its agent: which models and efforts, and where the list came
+    /// from.
+    offered: crate::models::Shown,
+    access: Access,
+    spoken: Option<String>,
     usage: Option<(u64, u64)>,
+    other_agents: bool,
+    recording: Option<agent_provider::RecordingState>,
+    /// The running generation's launch configuration, which the menus and footer show.
+    launched: Option<crate::launch::LaunchConfig>,
+    /// Local agents and their folder as the settings allow them, which the footer shows.
+    agents: Option<crate::launch::LocalAgents>,
 }
 
 pub struct AgentChatPanel {
@@ -175,6 +190,9 @@ pub struct AgentChatPanel {
     rows: usize,
     /// This view's editor over the session's draft.
     pub(crate) composer: Entity<Editor>,
+    pub(crate) model_menu: PopoverMenuHandle<studio_ui::ds::menu::ContextMenu>,
+    pub(crate) effort_menu: PopoverMenuHandle<studio_ui::ds::menu::ContextMenu>,
+    pub(crate) permission_menu: PopoverMenuHandle<studio_ui::ds::menu::ContextMenu>,
     pub(crate) send_morph: SendMorph,
     /// Each tile's morph toward its chevron (`true`) or back, and since when.
     tiles: RefCell<HashMap<TileKey, Folding>>,
@@ -186,14 +204,19 @@ pub struct AgentChatPanel {
     pub(crate) approval_open: Option<InteractionId>,
     /// The approval whose details this view shows; every card's are closed until opened.
     pub(crate) details_open: Option<InteractionId>,
+    /// Whether the empty conversation's Details (what the agent can reach) are open.
+    pub(crate) reach_open: bool,
     /// The question this view last drew, so it takes the focus only when a new one is asked.
     pub(crate) question_seen: Option<InteractionId>,
+    /// The options this view's person has picked so far of the question in front, where it
+    /// takes several, in the order they were picked.
+    pub(crate) picked: Option<(InteractionId, Vec<usize>)>,
     /// The question card crossfading with the composer: shown or not, and since when.
     card: Option<(bool, Instant)>,
     /// The approval on the ledge, and when it arrived.
     pub(crate) ledge: Option<(InteractionId, Instant)>,
     /// What the approval card in front shows, made once for it.
-    pub(crate) inspection: Option<(InteractionId, Rc<crate::inspect::Inspection>)>,
+    pub(crate) inspection: Option<(InteractionId, crate::render::Inspected)>,
     pub(crate) list_width: Rc<Cell<Option<Pixels>>>,
     pub(crate) composer_width: Rc<Cell<Option<Pixels>>>,
     /// Where the part under the transcript (the approval, the composer or the question, the
@@ -269,7 +292,16 @@ impl AgentChatPanel {
         let (live, starting) = match newest {
             Some(live) => (live, None),
             None => {
-                let live = live::fresh(&store, cx);
+                // Snapshots and tests only: a debug build started with this variable opens on the
+                // demo. Nothing else makes a session the demo but the person.
+                let demo = cfg!(debug_assertions)
+                    && std::env::var_os("OMNIGRAPH_STUDIO_AGENT_DEMO").is_some();
+                let what = if demo {
+                    live::Fresh::Demo
+                } else {
+                    live::Fresh::live(ProviderId::ClaudeCode)
+                };
+                let live = live::fresh(&store, what, cx);
                 let starting = (!read).then(|| live.entity_id());
                 (live, starting)
             }
@@ -314,6 +346,9 @@ impl AgentChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Which agents are here, looked for once a view would show them (off the main thread,
+        // and only while local agents are on).
+        crate::found::look(false, cx);
         let list = ListState::new(0, ListAlignment::Top, px(512.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         let panel = cx.entity().downgrade();
@@ -352,6 +387,9 @@ impl AgentChatPanel {
             live,
             list,
             rows,
+            model_menu: PopoverMenuHandle::default(),
+            effort_menu: PopoverMenuHandle::default(),
+            permission_menu: PopoverMenuHandle::default(),
             send_morph: SendMorph::default(),
             tiles: RefCell::new(HashMap::new()),
             hovered: None,
@@ -359,7 +397,9 @@ impl AgentChatPanel {
             question_focus: cx.focus_handle(),
             approval_open: None,
             details_open: None,
+            reach_open: false,
             question_seen: None,
+            picked: None,
             #[cfg(test)]
             built: std::cell::Cell::new((0, 0)),
             card: None,
@@ -386,7 +426,8 @@ impl AgentChatPanel {
 
     /// Draws the part under the transcript again when what it shows of the session changed.
     fn redraw_under_if_changed(&mut self, cx: &mut App) {
-        let conversation = &self.live.read(cx).conversation;
+        let live = self.live.read(cx);
+        let conversation = &live.conversation;
         let shows = Under {
             approval: conversation
                 .approvals
@@ -397,7 +438,17 @@ impl AgentChatPanel {
                 .as_ref()
                 .map(|(question, _)| question.id.clone()),
             running: conversation.is_running(),
+            provider: live.provider,
+            model: live.model.clone(),
+            effort: live.effort.clone(),
+            offered: crate::models::shown(live, live.provider, cx),
+            access: live.access,
+            spoken: conversation.model.clone(),
             usage: conversation.usage.map(|usage| (usage.used, usage.window)),
+            other_agents: self.docked || conversation.entries.is_empty(),
+            recording: live.recording(),
+            launched: live.launched().cloned(),
+            agents: cx.try_global::<crate::launch::LocalAgents>().cloned(),
         };
         if self.under_shows.as_ref() != Some(&shows) {
             self.under_shows = Some(shows);
@@ -436,9 +487,12 @@ impl AgentChatPanel {
             cx.subscribe(live, |this, _, event: &LiveEvent, cx| match event {
                 LiveEvent::Changed { changed, rows } => this.on_changed(changed, *rows, cx),
                 LiveEvent::Released { rows } => this.on_released(*rows, cx),
-                // The title is drawn by the dock's title line and the tab, which observe the
-                // view; the observation below notifies them.
-                LiveEvent::Named => {}
+                LiveEvent::Named => {
+                    // The empty state names the agent, as the composer's menu does.
+                    this.redraw_transcript(cx);
+                    this.under_shows = None;
+                    this.redraw_under_if_changed(cx);
+                }
             }),
             cx.observe(live, |this, _, cx| {
                 this.redraw_under_if_changed(cx);
@@ -544,6 +598,10 @@ impl AgentChatPanel {
         self.live.read(cx).title.clone()
     }
 
+    pub fn provider(&self, cx: &App) -> ProviderId {
+        self.live.read(cx).provider
+    }
+
     /// The conversation shown.
     pub fn conversation<'a>(&self, cx: &'a App) -> &'a Conversation {
         &self.live.read(cx).conversation
@@ -587,13 +645,26 @@ impl AgentChatPanel {
         self.new_session(window, cx);
     }
 
-    /// Keeps the session shown and starts a new one (the dock's view).
+    /// Keeps the session shown and starts a new one with the same agent (the dock's view).
     pub fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Live, always: the current session's agent, model and effort carry over, never its
+        // being the demo.
+        let current = self.live.read(cx);
+        let what = live::Fresh::Live {
+            provider: current.provider,
+            model: current.model.clone(),
+            effort: current.effort.clone(),
+        };
+        self.new_session_with(what, window, cx);
+    }
+
+    fn new_session_with(&mut self, what: live::Fresh, window: &mut Window, cx: &mut Context<Self>) {
         if !self.docked {
             return;
         }
         self.persist(cx);
-        let live = live::fresh(&self.store, cx);
+        // A new session asks first, whatever the last one was allowed (finding 2).
+        let live = live::fresh(&self.store, what, cx);
         self.show(live, window, cx);
     }
 
@@ -625,9 +696,112 @@ impl AgentChatPanel {
             return;
         }
         self.seed_demo(cx);
-        self.new_session(window, cx);
+        self.new_session_with(live::Fresh::Demo, window, cx);
         self.live.update(cx, |live, cx| live.rename(DEMO_TITLE, cx));
         self.say(DEMO_PROMPT.to_owned(), cx);
+    }
+
+    /// Talks to another agent: in this conversation if nothing was said in it, else in a new
+    /// one (the dock's view; a tab keeps its conversation's agent).
+    pub(crate) fn choose_provider(
+        &mut self,
+        provider: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = self.live.read(cx);
+        if live.provider == provider {
+            return;
+        }
+        // An agent that is not usable here is not chosen, in this session or a new one: the
+        // conversation says why.
+        if let Some(why) = crate::found::why_not(provider, cx).filter(|_| !live.demo) {
+            self.live.update(cx, |live, cx| live.tell(why, cx));
+            return;
+        }
+        // An agent chosen in the demo leaves it: a live session of that agent.
+        if live.conversation.entries.is_empty() && !live.demo {
+            self.live
+                .update(cx, |live, cx| live.choose(provider, None, cx));
+        } else {
+            self.new_session_with(live::Fresh::live(provider), window, cx);
+        }
+    }
+
+    /// Whether this view can change its conversation's agent to another.
+    pub(crate) fn can_change_agent(&self, cx: &App) -> bool {
+        self.docked || self.live.read(cx).conversation.entries.is_empty()
+    }
+
+    pub(crate) fn use_claude(
+        &mut self,
+        _: &UseClaudeCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_provider(ProviderId::ClaudeCode, window, cx);
+    }
+
+    pub(crate) fn use_codex(&mut self, _: &UseCodex, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_provider(ProviderId::Codex, window, cx);
+    }
+
+    pub(crate) fn set_access(&mut self, access: Access, cx: &mut Context<Self>) {
+        self.live.update(cx, |live, cx| live.set_access(access, cx));
+    }
+
+    pub(crate) fn choose_model(
+        &mut self,
+        provider: ProviderId,
+        model: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_provider(provider, window, cx);
+        self.live.update(cx, |live, cx| {
+            if live.provider == provider {
+                live.choose(provider, model, cx);
+            }
+        });
+    }
+
+    pub(crate) fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+        self.live.update(cx, |live, cx| live.set_effort(effort, cx));
+    }
+
+    /// [`PickWorkingFolder`], from its key or the folder chip: the system's folder picker, while
+    /// the session's agent may change ([`LiveSession::may_switch`]), as the chip offers it.
+    pub(crate) fn pick_working_folder(
+        &mut self,
+        _: &PickWorkingFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.read(cx).may_switch() {
+            self.pick_folder(window, cx);
+        }
+    }
+
+    /// Opens the system's folder picker for this session's working folder, directories only; the
+    /// folder picked is the session's from its next start on ([`LiveSession::set_folder`]).
+    pub(crate) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Work here".into()),
+        });
+        let live = self.live.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            live.update(cx, |live, cx| live.set_folder(folder, cx)).ok();
+        })
+        .detach();
     }
 
     /// Decides approval `id`, the card the person acted on: a button captures the card it was
@@ -692,7 +866,69 @@ impl AgentChatPanel {
         cx: &mut Context<Self>,
     ) {
         if self.live.update(cx, |live, cx| live.answer(id, answer, cx)) {
+            self.picked = None;
             window.focus(&self.composer.focus_handle(cx), cx);
+        }
+    }
+
+    /// Option `index` of question `id`: its answer, or, where the question takes several,
+    /// picked or unpicked, to be answered with the rest ([`AgentChatPanel::answer_picked`]).
+    pub(crate) fn choose(
+        &mut self,
+        id: &InteractionId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let several = self
+            .conversation(cx)
+            .question
+            .as_ref()
+            .filter(|(question, _)| question.id == *id)
+            .map(|(question, _)| (question.shape.several, question.options.len()));
+        match several {
+            Some((true, options)) if index < options => {
+                let picked = match &mut self.picked {
+                    Some((of, picked)) if of == id => picked,
+                    other => &mut other.insert((id.clone(), Vec::new())).1,
+                };
+                match picked.iter().position(|at| *at == index) {
+                    Some(at) => {
+                        picked.remove(at);
+                    }
+                    None => picked.push(index),
+                }
+                // The card is in the part under the transcript, which is cached.
+                self.under.update(cx, |_, cx| cx.notify());
+            }
+            Some((true, _)) => {}
+            _ => self.answer(id, Answer::Option(index), window, cx),
+        }
+    }
+
+    /// What this view's person has picked of question `id`.
+    pub(crate) fn picked(&self, id: &InteractionId) -> &[usize] {
+        match &self.picked {
+            Some((of, picked)) if of == id => picked,
+            _ => &[],
+        }
+    }
+
+    /// Answers question `id`, which takes several, with every option picked; nothing while
+    /// none is.
+    pub(crate) fn answer_picked(
+        &mut self,
+        id: &InteractionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picked = self.picked(id).to_vec();
+        if !picked.is_empty() {
+            let answer = Answer::Options {
+                picked,
+                words: None,
+            };
+            self.answer(id, answer, window, cx);
         }
     }
 
@@ -703,7 +939,18 @@ impl AgentChatPanel {
         cx: &mut Context<Self>,
     ) {
         if let Some(id) = self.question_seen.clone() {
-            self.answer(&id, Answer::Option(action.index), window, cx);
+            self.choose(&id, action.index, window, cx);
+        }
+    }
+
+    pub(crate) fn answer_question(
+        &mut self,
+        _: &AnswerQuestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.question_seen.clone() {
+            self.answer_picked(&id, window, cx);
         }
     }
 

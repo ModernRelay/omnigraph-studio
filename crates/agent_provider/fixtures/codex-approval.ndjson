@@ -1,0 +1,16 @@
+{"recording": 1, "program": "codex", "origin": "authored", "note": "authored in codex-cli 0.170.0's app-server dialect: a command asked for, allowed once, its output given whole, a reply given only whole"}
+{"seq": 1, "ms": 0, "dir": "in", "line": "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"omnigraph-studio\",\"title\":\"Omnigraph Studio\",\"version\":\"<varies>\"},\"capabilities\":null}}"}
+{"seq": 2, "ms": 0, "dir": "in", "line": "{\"method\":\"initialized\"}"}
+{"seq": 3, "ms": 0, "dir": "in", "line": "{\"id\":2,\"method\":\"thread/start\",\"params\":{\"cwd\":\"<varies>\",\"approvalPolicy\":\"untrusted\",\"sandbox\":\"read-only\",\"approvalsReviewer\":\"user\"}}"}
+{"seq": 4, "ms": 120, "dir": "out", "line": "{\"id\":1,\"result\":{\"userAgent\":\"codex_cli_rs/0.170.0\"}}"}
+{"seq": 5, "ms": 180, "dir": "out", "line": "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_a\"},\"model\":\"gpt-5.5-codex\",\"modelProvider\":\"openai\",\"cwd\":\"<varies>\",\"approvalPolicy\":\"untrusted\",\"approvalsReviewer\":\"user\",\"sandbox\":{\"type\":\"readOnly\",\"networkAccess\":false}}}"}
+{"seq": 6, "ms": 180, "dir": "in", "line": "{\"id\":3,\"method\":\"turn/start\",\"params\":{\"threadId\":\"thr_a\",\"input\":[{\"type\":\"text\",\"text\":\"Clean the studio package\",\"text_elements\":[]}]}}"}
+{"seq": 7, "ms": 220, "dir": "out", "line": "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_a\",\"status\":\"inProgress\"}}}"}
+{"seq": 8, "ms": 230, "dir": "out", "line": "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thr_a\",\"turn\":{\"id\":\"turn_a\",\"status\":\"inProgress\"}}}"}
+{"seq": 9, "ms": 400, "dir": "out", "line": "{\"method\":\"item/started\",\"params\":{\"threadId\":\"thr_a\",\"turnId\":\"turn_a\",\"item\":{\"type\":\"commandExecution\",\"id\":\"call_a\",\"command\":\"cargo clean -p studio\",\"cwd\":\"/work/studio\",\"status\":\"inProgress\"}}}"}
+{"seq": 10, "ms": 420, "dir": "out", "line": "{\"id\":0,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"thr_a\",\"turnId\":\"turn_a\",\"itemId\":\"call_a\",\"startedAtMs\":0,\"kind\":\"command\",\"environmentId\":null,\"command\":\"cargo clean -p studio\",\"cwd\":\"/work/studio\",\"reason\":\"It deletes build output.\"}}"}
+{"seq": 11, "ms": 420, "dir": "in", "line": "{\"id\":0,\"result\":{\"decision\":\"accept\"}}"}
+{"seq": 12, "ms": 430, "dir": "out", "line": "{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"thr_a\",\"requestId\":0}}"}
+{"seq": 13, "ms": 900, "dir": "out", "line": "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr_a\",\"turnId\":\"turn_a\",\"item\":{\"type\":\"commandExecution\",\"id\":\"call_a\",\"command\":\"cargo clean -p studio\",\"cwd\":\"/work/studio\",\"status\":\"completed\",\"exitCode\":0,\"aggregatedOutput\":\"     Removed 312 files, 1.2GiB total\\n\"}}}"}
+{"seq": 14, "ms": 1300, "dir": "out", "line": "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr_a\",\"turnId\":\"turn_a\",\"item\":{\"type\":\"agentMessage\",\"id\":\"msg_a\",\"text\":\"Cleaned the studio package: 312 files, 1.2 GiB.\"}}}"}
+{"seq": 15, "ms": 1350, "dir": "out", "line": "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr_a\",\"turn\":{\"id\":\"turn_a\",\"status\":\"completed\"}}}"}

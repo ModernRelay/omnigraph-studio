@@ -10,9 +10,9 @@ use crate::{Answer, InteractionId, Question};
 pub(crate) struct Questions {
     /// Each question, with the key its program's reply names it by.
     asked: Vec<(String, Question)>,
-    /// What the person chose for each so far: an option's label or their own words, `None`
-    /// when they skipped it.
-    chosen: Vec<Option<String>>,
+    /// What the person chose for each so far: the labels of the options they picked, then
+    /// their own words; empty when they skipped it ([`Question::chosen`]).
+    chosen: Vec<Vec<String>>,
 }
 
 /// What an answer did.
@@ -56,7 +56,7 @@ impl Questions {
     }
 
     /// The person answers question `id`: taken only if it is the one waiting and the answer is
-    /// one it takes (one of its options, words where it takes them, or a skip).
+    /// one it takes ([`Question::chosen`]).
     pub fn answer(&mut self, id: &InteractionId, answer: &Answer) -> Step<'_> {
         let Some((_, question)) = self.asked.get(self.chosen.len()) else {
             return Step::Refused;
@@ -64,14 +64,8 @@ impl Questions {
         if !question.id.same_request(id) {
             return Step::Refused;
         }
-        let chosen = match answer {
-            Answer::Option(index) => match question.options.get(*index) {
-                Some(option) => Some(option.label.clone()),
-                None => return Step::Refused,
-            },
-            Answer::Text(text) if question.shape.words => Some(text.clone()),
-            Answer::Text(_) => return Step::Refused,
-            Answer::Skip => None,
+        let Some(chosen) = question.chosen(answer) else {
+            return Step::Refused;
         };
         self.chosen.push(chosen);
         match self.current() {
@@ -80,13 +74,14 @@ impl Questions {
         }
     }
 
-    /// Each question's program key, its prompt and what was chosen, once all are answered.
-    pub fn answers(&self) -> Vec<(&str, &str, Option<&str>)> {
+    /// Each question's program key, its prompt and what was chosen (empty when skipped), once
+    /// all are answered.
+    pub fn answers(&self) -> Vec<(&str, &str, &[String])> {
         self.asked
             .iter()
             .zip(&self.chosen)
             .map(|((key, question), chosen)| {
-                (key.as_str(), question.prompt.as_str(), chosen.as_deref())
+                (key.as_str(), question.prompt.as_str(), chosen.as_slice())
             })
             .collect()
     }
@@ -112,7 +107,10 @@ mod tests {
                     detail: None,
                 },
             ],
-            shape: AnswerShape { words: false },
+            shape: AnswerShape {
+                words: false,
+                several: false,
+            },
             place: None,
         }
     }
@@ -142,7 +140,10 @@ mod tests {
         assert_eq!(questions.answer(&next.id, &Answer::Skip), Step::Done);
         assert_eq!(
             questions.answers(),
-            [("a", "First?", Some("no")), ("b", "Second?", None)]
+            [
+                ("a", "First?", &["no".to_owned()][..]),
+                ("b", "Second?", &[][..])
+            ]
         );
     }
 
@@ -165,5 +166,59 @@ mod tests {
             "it takes no words"
         );
         assert_eq!(questions.answer(&waiting, &Answer::Option(0)), Step::Done);
+    }
+
+    /// A question that takes several is answered with every option picked, in the order of
+    /// its options, then the person's words where it takes them; never with one option, an
+    /// option twice, words it does not take, or nothing.
+    #[test]
+    fn a_question_that_takes_several_is_answered_with_all_picked() {
+        let several = |words| Question {
+            options: ["red", "green", "blue"]
+                .map(|label| QuestionOption {
+                    label: label.to_owned(),
+                    detail: None,
+                })
+                .to_vec(),
+            shape: AnswerShape {
+                words,
+                several: true,
+            },
+            ..question("Which?")
+        };
+        let picked = |picked: &[usize], words: Option<&str>| Answer::Options {
+            picked: picked.to_vec(),
+            words: words.map(str::to_owned),
+        };
+        let asked = several(true);
+        assert_eq!(
+            asked.chosen(&picked(&[2, 0], Some("teal"))),
+            Some(vec!["red".to_owned(), "blue".to_owned(), "teal".to_owned()])
+        );
+        assert_eq!(
+            asked.chosen(&picked(&[], Some("teal"))),
+            Some(vec!["teal".to_owned()])
+        );
+        assert_eq!(asked.chosen(&Answer::Skip), Some(Vec::new()));
+        for refused in [
+            picked(&[], None),
+            picked(&[], Some("  ")),
+            picked(&[1, 1], None),
+            picked(&[3], None),
+            Answer::Option(0),
+            Answer::Text("teal".to_owned()),
+        ] {
+            assert_eq!(asked.chosen(&refused), None, "{refused:?}");
+        }
+        assert_eq!(
+            several(false).chosen(&picked(&[0], Some("teal"))),
+            None,
+            "no words"
+        );
+        assert_eq!(
+            question("One?").chosen(&picked(&[0], None)),
+            None,
+            "a question that takes one"
+        );
     }
 }

@@ -137,6 +137,7 @@ version = "0.4.17"
 dependencies = [
  "agent_provider",
  "chrono",
+ "dirs",
  "editor",
  "gpui",
  "graph_store",
@@ -160,10 +161,12 @@ dependencies = [
 name = "agent_provider"
 version = "0.4.17"
 dependencies = [
+ "libc",
  "log",
  "serde_json",
  "smol",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

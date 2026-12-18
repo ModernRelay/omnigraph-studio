@@ -439,6 +439,8 @@ mod tests {
                 "models.filter",
                 "models.careful",
                 "models.key_stored",
+                "agents.live",
+                "agents.folder",
                 "control.enabled",
             ],
             "maps and panels are edited in settings.json or elsewhere"
@@ -452,6 +454,7 @@ mod tests {
                 "Updates",
                 "Omnigraph Cloud",
                 "Models",
+                "Agents (experimental)",
                 "Control"
             ]
         );

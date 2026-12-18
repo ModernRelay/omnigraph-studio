@@ -73,13 +73,15 @@ struct SessionFileOwned {
     session: SavedSession,
 }
 
-/// A session file's bytes as written.
-pub fn session_bytes(session: &SavedSession) -> Vec<u8> {
+/// A session file's bytes as written, or why it cannot be written: never an empty or partial
+/// file in its place, which would be written over the session's history (fourth review of
+/// PR #232, finding 3).
+pub fn session_bytes(session: &SavedSession) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&SessionFile {
         version: VERSION,
         session,
     })
-    .unwrap_or_default()
+    .map_err(|error| format!("it could not be written as JSON: {error}"))
 }
 
 /// The index as written.
@@ -97,6 +99,10 @@ struct IndexFile {
 pub struct IndexRow {
     pub id: String,
     pub title: String,
+    /// Its agent's program, whose mark the list draws. A row written before live execution
+    /// names none: the demo's.
+    #[serde(default = "crate::sessions::demo_provider")]
+    pub provider: String,
     pub created_ms: u64,
     pub updated_ms: u64,
     /// The file's length and modification time (nanoseconds since 1970) as written.
@@ -109,6 +115,7 @@ impl IndexRow {
         Self {
             id: session.id.clone(),
             title: session.title.clone(),
+            provider: session.provider.clone(),
             created_ms: session.created_ms,
             updated_ms: session.updated_ms,
             bytes: stamp.bytes,
@@ -120,6 +127,7 @@ impl IndexRow {
         SessionRow {
             id: self.id.clone(),
             title: self.title.clone(),
+            provider: self.provider.clone(),
             created_ms: self.created_ms,
             updated_ms: self.updated_ms,
             bytes: self.bytes as usize,
@@ -175,7 +183,7 @@ pub enum ReadOne {
     /// what its file holds (a journal was folded in, or a turn cut off by a crash was said),
     /// so it is to be written back.
     Session {
-        session: SavedSession,
+        session: Box<SavedSession>,
         repaired: bool,
     },
     /// Neither a file nor a journal with anything to apply.
@@ -265,7 +273,7 @@ pub fn read_session(dir: &Path, id: &str) -> ReadOne {
     }
     sessions::bound(&mut session);
     ReadOne::Session {
-        session,
+        session: Box::new(session),
         repaired: journaled || crashed,
     }
 }
@@ -401,6 +409,7 @@ pub fn read(dir: &Path) -> Loaded {
         index_stale = true;
         match read_session(dir, id) {
             ReadOne::Session { session, repaired } => {
+                let session = *session;
                 let mut row = SessionRow::of(&session);
                 if repaired {
                     loaded.repaired.push(id.clone());
@@ -539,9 +548,13 @@ impl Writes {
                 return;
             }
             let path = session_path(&dir, &id);
-            let written = ensure_dir(&dir)
-                .and_then(|()| {
-                    studio_settings::write_atomic(&path, &session_bytes(&session), Access::Private)
+            // Nothing is written of a session that cannot be written whole: its file keeps what
+            // it held, and the failure is said.
+            let written = session_bytes(&session)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| {
+                    ensure_dir(&dir)?;
+                    studio_settings::write_atomic(&path, &bytes, Access::Private)
                 })
                 .and_then(|()| fold_journal(&dir, &id, session.journal))
                 .and_then(|()| stamp(&path));
@@ -667,7 +680,11 @@ impl Writes {
                     dropped: index.dropped,
                     sessions: index.rows.values().cloned().collect(),
                 })
-                .unwrap_or_default()
+            };
+            // Never an empty index over the one there: it is made again from the files.
+            let Ok(bytes) = bytes else {
+                log::warn!("Studio could not write the sessions' index as JSON");
+                return;
             };
             if let Err(error) = ensure_dir(&dir).and_then(|()| {
                 studio_settings::write_atomic(&dir.join(INDEX), &bytes, Access::Private)
@@ -682,7 +699,7 @@ impl Writes {
 /// Appends a record to a journal, unless the step is larger than a step may be or the journal
 /// would pass its bound: then nothing is appended and the session is to be written whole.
 fn append(dir: &Path, id: &str, record: &Record) -> Result<Appended, String> {
-    let mut line = journal::line(record);
+    let mut line = journal::line(record)?;
     if line.len() > BUDGET.journal_step_bytes {
         return Ok(Appended::Full);
     }

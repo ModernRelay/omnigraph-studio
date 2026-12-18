@@ -6,17 +6,47 @@
 
 use agent_provider::{CellType, FileChangeKind, NotebookMode, Operation};
 
-/// An approval card's content: labelled rows (where it acts), then the lines of what it does.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// An approval card's content: labelled rows (where it acts), then the lines of what it does,
+/// or the document it would carry out; and what its two decisions are called.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Inspection {
     pub rows: Vec<(&'static str, String)>,
     /// Each line whole; a change's lines start `-` or `+`, a part of it `@@`.
     pub lines: Vec<String>,
+    /// Markdown the card shows as a document, whole (a plan).
+    pub document: Option<String>,
+    /// The words of its Allow and Deny buttons.
+    pub verbs: Verbs,
+    /// Whether the card's details are open when it arrives: a plan's are, since the plan is
+    /// what is approved; everything else's wait behind Details until opened.
+    pub arrives_open: bool,
 }
+
+/// What an approval card's two decisions are called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verbs {
+    pub allow: &'static str,
+    pub deny: &'static str,
+}
+
+/// Allowing what was shown, once (finding 4 of PR #232's review), or denying it.
+const ALLOW_ONCE: Verbs = Verbs {
+    allow: "Allow once",
+    deny: "Deny",
+};
+
+/// A plan is approved, and the agent carries it out, or rejected, and it keeps planning.
+const APPROVE: Verbs = Verbs {
+    allow: "Approve plan",
+    deny: "Keep planning",
+};
 
 pub fn inspect(operation: &Operation) -> Inspection {
     let mut rows = Vec::new();
     let mut lines: Vec<String> = Vec::new();
+    let mut document = None;
+    let mut verbs = ALLOW_ONCE;
+    let mut arrives_open = false;
     match operation {
         Operation::Command {
             command,
@@ -31,9 +61,7 @@ pub fn inspect(operation: &Operation) -> Inspection {
                 rows.push(("Starts in", cwd.clone()));
                 rows.push((
                     "Note",
-                    "Its shell keeps its folder between commands, so it may run where an \
-                     earlier command moved."
-                        .to_owned(),
+                    "An earlier command may have moved its shell elsewhere.".to_owned(),
                 ));
             } else {
                 rows.push(("Runs in", cwd.clone()));
@@ -56,7 +84,7 @@ pub fn inspect(operation: &Operation) -> Inspection {
                 rows.push(("Runs in", cwd.clone()));
             }
             for offer in offered {
-                rows.push(("Not offered", format!("The agent also offered {offer}.")));
+                rows.push(("Not offered", format!("Codex also offered {offer}.")));
             }
             lines.extend(
                 command
@@ -125,12 +153,23 @@ pub fn inspect(operation: &Operation) -> Inspection {
             }
             lines.extend(source.lines().map(|line| format!("+ {line}")));
         }
+        Operation::Plan { plan } => {
+            document = Some(plan.clone());
+            verbs = APPROVE;
+            arrives_open = true;
+        }
         Operation::Tool { name, input } => {
             rows.push(("Tool", name.clone()));
             lines.extend(input.lines().map(str::to_owned));
         }
     }
-    Inspection { rows, lines }
+    Inspection {
+        rows,
+        lines,
+        document,
+        verbs,
+        arrives_open,
+    }
 }
 
 #[cfg(test)]
@@ -140,7 +179,7 @@ mod tests {
 
     /// Round 2, finding 3: each kind of operation shows every place it acts: a command's
     /// folder (and that a shell may have moved), a move's destination, each edit's reach, a
-    /// notebook's cell and mode, a destination and what the agent offered that Studio does not.
+    /// notebook's cell and mode, a destination and what Codex offered that Studio does not.
     #[test]
     fn every_operation_shows_where_it_acts_and_all_it_does() {
         let command = inspect(&Operation::Command {
@@ -274,5 +313,24 @@ mod tests {
                 .rows
                 .contains(&("Environment", "remote-1".to_owned()))
         );
+    }
+
+    /// A plan is shown as the document it is, whole, to approve or to keep planning.
+    #[test]
+    fn a_plan_is_shown_whole_as_a_document() {
+        let plan = "## Steps\n1. Write `hello.txt`.\n2. Read it back.";
+        let shown = inspect(&Operation::Plan {
+            plan: plan.to_owned(),
+        });
+        assert_eq!(shown.document.as_deref(), Some(plan));
+        assert!(shown.rows.is_empty() && shown.lines.is_empty());
+        assert_eq!(shown.verbs, APPROVE);
+        let command = inspect(&Operation::Command {
+            command: "ls".to_owned(),
+            cwd: "/w".to_owned(),
+            may_move: false,
+            environment: None,
+        });
+        assert_eq!((command.document, command.verbs), (None, ALLOW_ONCE));
     }
 }

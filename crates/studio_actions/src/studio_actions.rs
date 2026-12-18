@@ -1946,11 +1946,13 @@ pub mod update {
     );
 }
 
-/// The agent chat panel (prototype): a conversation with a scripted demo agent.
+/// The agent chat panel (prototype): a conversation with Claude Code or Codex on this computer,
+/// or a scripted demo of one.
 ///
 /// Each entry is the person's alone. Only showing the panel and opening a session in a tab change
-/// no more than the window; the rest keep a session in Studio's sessions file (a message, a stop,
-/// a decision, an answer, a new or deleted session), so they reach outside it.
+/// no more than the window; the rest talk to the agent's program on this computer (a message, a
+/// stop, a decision, an answer), which runs commands and edits files as it is allowed, or keep a
+/// session in Studio's sessions file, so they reach outside it.
 pub mod agent_chat {
     use crate::registry::prelude::*;
     use gpui::Action;
@@ -1966,7 +1968,7 @@ pub mod agent_chat {
             Send: person(Outside),
             /// Stop the agent's current turn.
             Stop: person(Outside),
-            /// Start a new conversation.
+            /// Start a new conversation with the same agent.
             NewConversation: person(Outside),
             /// Play the demo conversation: a scripted agent that needs nothing installed.
             PlayDemo: person(Outside),
@@ -1979,13 +1981,23 @@ pub mod agent_chat {
             ToggleApprovalDetails: person(Window),
             /// Skip the agent's question.
             SkipQuestion: person(Outside),
+            /// Answer the agent's question with every option picked, where it takes several.
+            AnswerQuestion: person(Outside),
+            /// Talk to Claude Code on this computer.
+            UseClaudeCode: person(Outside),
+            /// Talk to Codex on this computer.
+            UseCodex: person(Outside),
             /// Open the agent panel's session in a tab of its own, or bring its tab to the
             /// front.
             OpenSessionInTab: person(Window),
+            /// Pick the folder the session's agent works in, with the system's folder picker,
+            /// from its next start on.
+            PickWorkingFolder: person(Outside),
         ]
     );
 
-    /// Answer the agent's question with one of its options, counted from zero.
+    /// Answer the agent's question with one of its options, counted from zero; where it takes
+    /// several, pick or unpick that option.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_agent_chat)]
     pub struct ChooseOption {
@@ -1994,7 +2006,8 @@ pub mod agent_chat {
     entry!(ChooseOption: person(Outside));
 
     /// Delete a kept agent session, by its id: its conversation and its unsent text leave
-    /// Studio's sessions file. Asked first. A session open in Studio (shown, or its agent working) is not deleted.
+    /// Studio's sessions file; the agent's own files and anything it changed are not touched.
+    /// Asked first. A session open in Studio (shown, or its agent working) is not deleted.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_agent_chat)]
     pub struct DeleteSession {

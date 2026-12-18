@@ -52,7 +52,7 @@ NO_GPUI = {
 # The crates without GPUI that build for a browser today (wasm32-unknown-unknown), checked by CI
 # so they keep building. The rest of NO_GPUI need work first: `graph_client`, `oauth_client` and
 # `model` reach `async-io` through `smol`, and `filter_words` through `model`. `agent_provider`
-# never will: each session runs on threads of its own.
+# never will: it starts the agent as a process on this computer.
 WASM = {
     "address",
     "control_client",

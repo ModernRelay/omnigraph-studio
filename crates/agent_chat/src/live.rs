@@ -1,27 +1,24 @@
 //! A session as it runs: one entity per conversation, shared by every view that shows it (the
 //! agent panel in a dock, a session's tab in the center, in any window). It holds what the
-//! conversation is (its agent, its events, the streamed text, what it waits on) and the
+//! conversation is (its agent's program, its events, the streamed text, what it waits on) and the
 //! composer's draft; each view keeps only how it draws it (its list's scroll, its folds' motion,
 //! its own composer editor over the shared draft), as Zed's split editors keep their own views of
 //! one buffer.
 //!
 //! A session's entity lives while a view shows it, and while its agent works after the last view
 //! has gone, so closing a tab or showing another session neither stops a turn nor loses it: the
-//! turn runs to its end, the conversation is kept, and the entity goes, ending its agent, once
+//! turn runs to its end, the conversation is kept, and the entity goes, ending the program, once
 //! nothing shows it and it is idle. Showing the session again while it lives shows it as it is,
 //! still streaming.
-//!
-//! Every session's agent is the demo, a recorded Claude Code conversation played back
-//! ([`DemoProvider`]): nothing runs and nothing is sent. Running an agent on this computer is
-//! the next step (spec 056).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_provider::{
-    AgentEvent, Answer, Command, Decision, DemoProvider, InteractionId, PromptContext, Provider,
-    ProviderId, Session, SessionConfig,
+    Access, AgentEvent, Answer, Command, Decision, DemoProvider, InteractionId, PromptContext,
+    Provider, ProviderId, Session, SessionConfig,
 };
 use editor::MultiBuffer;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task, WeakEntity};
@@ -30,8 +27,10 @@ use studio_ui::motion as studio_motion;
 
 use crate::clock::DrivenClock;
 use crate::conversation::{Conversation, EntryKind, Fold};
+use crate::conversation_lock::{ConversationLock, ConversationLocks};
 use crate::history::{Appended, Landing, ReadOne};
 use crate::journal::{self, Head, Record};
+use crate::launch::{LaunchConfig, LocalAgents, ProviderSession};
 use crate::motion::time;
 use crate::sessions::{self, SavedEntry, SavedSession, SessionRow, SessionStore, now_ms};
 
@@ -49,16 +48,26 @@ const EVENTS_PER_UPDATE: usize = 256;
 /// test's thread ever wakes it.
 const TEST_POLL: Duration = Duration::from_millis(10);
 
-/// The agent every session plays: the demo, which speaks Claude Code's protocol.
-pub(crate) const PROVIDER: ProviderId = ProviderId::ClaudeCode;
-
-/// What a session's agent is in tests, in place of the demo: a stand-in that speaks a
-/// provider's protocol.
+/// What a live session's program is in tests: a stand-in that speaks a provider's protocol.
 #[cfg(test)]
 pub(crate) struct TestPrograms(pub Box<dyn Fn() -> Box<dyn Provider>>);
 
 #[cfg(test)]
 impl Global for TestPrograms {}
+
+/// What a conversation with history says when its agent starts without it.
+pub(crate) const FRESH: &str =
+    "Fresh context: the agent does not remember the earlier conversation.";
+
+/// What a conversation says when its agent could not continue the earlier conversation. The
+/// message waiting for it was not sent, and is not sent again into a fresh context on the
+/// person's behalf: it was written to the conversation they had (third review of PR #232,
+/// finding 10).
+pub(crate) const NOT_RESUMED: &str = "The agent could not resume this conversation, so your \
+    message was not sent. Send it again to start fresh.";
+
+/// Why a generation started with what is no longer chosen ends.
+const CHANGED: &str = "Settings changed: the agent restarts with your next message.";
 
 /// The title of a session nothing was said in yet.
 pub(crate) const NEW_TITLE: &str = "New session";
@@ -68,7 +77,7 @@ pub(crate) const NEW_TITLE: &str = "New session";
 pub enum LiveEvent {
     /// The conversation's entries changed: these, and there are now `rows` of them.
     Changed { changed: Vec<usize>, rows: usize },
-    /// Its title changed (a tab's title).
+    /// Its title, agent or model changed (a tab's title and icon).
     Named,
     /// Its first `rows` entries went, to keep it within its budget, and one notice stands in
     /// their place: the rows after move up.
@@ -79,6 +88,39 @@ pub struct LiveSession {
     pub(crate) id: String,
     pub(crate) title: String,
     created_ms: u64,
+    pub(crate) provider: ProviderId,
+    /// The model chosen, by the id its program gave (`None`: the program's own default), kept
+    /// with the session.
+    pub(crate) model: Option<String>,
+    /// The effort chosen for it, by the id its program gave (`None`: the model's own default).
+    pub(crate) effort: Option<String>,
+    /// The recorded demo in place of the provider's program.
+    pub(crate) demo: bool,
+    /// What its agent may do without asking, which its program is told at launch.
+    pub(crate) access: Access,
+    /// The provider's own conversation (Claude Code's session, Codex's thread) and where it
+    /// ran, which the next generation resumes when it runs there too, so the agent remembers
+    /// what was said; kept with the session.
+    pub(crate) provider_session: Option<ProviderSession>,
+    /// The folder picked for this session under its composer, kept with it: where its agent
+    /// works in place of the setting's or Studio's own ([`LocalAgents::asked`]).
+    pub(crate) folder: Option<PathBuf>,
+    /// The running generation was asked to resume the provider's conversation and has not yet
+    /// said whether it did.
+    resuming: bool,
+    /// The lock on the provider's conversation the generation runs ([`crate::conversation_lock`]),
+    /// so no other Studio runs it too: taken before a resumed conversation's program starts, or
+    /// when a fresh one's program names it, and let go once that generation's tree is reaped.
+    lock: Option<ConversationLock>,
+    /// The running generation's launch configuration: what its program was started with,
+    /// fixed until it ends. `None` while no program runs.
+    launched: Option<LaunchConfig>,
+    /// The running generation as its session's assembler names it, which every interaction it
+    /// asks carries (`InteractionId::generation`).
+    generation: Option<agent_provider::Generation>,
+    /// Why the running generation's authority was withdrawn ([`Self::end_generation`]): the
+    /// settings no longer allow what it runs. Messages are refused until its tree is reaped.
+    ending: Option<String>,
     store: Entity<SessionStore>,
     session: Option<Session>,
     pub(crate) conversation: Conversation,
@@ -104,7 +146,7 @@ pub struct LiveSession {
     ticker: Option<Task<()>>,
     /// Messages the session accepted whose end the conversation has not applied yet: from the
     /// moment [`Session::say`] takes one until its `TurnEnded` is drawn. What keeps the session,
-    /// its agent and its events while work is under way (third review of PR #232, finding 7).
+    /// its program and its events while work is under way (third review of PR #232, finding 7).
     accepted: usize,
     /// Messages the person sent that wait for their session's file to hold them before the
     /// agent is given them, in the order sent.
@@ -212,13 +254,67 @@ pub(crate) fn live(
     Some(live)
 }
 
+/// What a new session is. Whether a session is the demo is its own, fixed when it is made: a new
+/// session never takes it from another (the owner's report of 2026-12-18: a + from a demo session
+/// made another demo, so the live agent was never reached).
+pub(crate) enum Fresh {
+    /// A live session with `provider` and its `model` and `effort`: what every new session is.
+    Live {
+        provider: ProviderId,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// The demo, a recording of Claude Code: only the person starting it makes one (`PlayDemo`,
+    /// the empty conversation's button), or, in a debug build, `OMNIGRAPH_STUDIO_AGENT_DEMO` for
+    /// snapshots and tests.
+    Demo,
+}
+
+impl Fresh {
+    /// A live session with `provider`'s own model and effort.
+    pub(crate) fn live(provider: ProviderId) -> Self {
+        Fresh::Live {
+            provider,
+            model: None,
+            effort: None,
+        }
+    }
+}
+
 /// A new session nothing was said in.
-pub(crate) fn fresh(store: &Entity<SessionStore>, cx: &mut App) -> Entity<LiveSession> {
+pub(crate) fn fresh(
+    store: &Entity<SessionStore>,
+    what: Fresh,
+    cx: &mut App,
+) -> Entity<LiveSession> {
     let store = store.clone();
-    let live = cx.new(|cx| LiveSession::new(store, new_id(), cx));
+    let live = cx.new(|cx| {
+        let mut live = LiveSession::new(store, new_id(), cx);
+        match what {
+            Fresh::Live {
+                provider,
+                model,
+                effort,
+            } => {
+                live.provider = provider;
+                live.model = model;
+                live.effort = effort;
+                live.demo = false;
+            }
+            Fresh::Demo => {
+                live.provider = ProviderId::ClaudeCode;
+                live.demo = true;
+            }
+        }
+        live
+    });
     register(&live, cx);
     live
 }
+
+/// How long an agent's program is given to end after TERM when Studio quits, before its tree
+/// is killed: within the time GPUI gives quit handlers.
+const QUIT_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Every session Studio holds, each once: those a view shows and those kept with none. A kept
 /// session is also among the live ones, so the two are joined by entity, never chained (third
@@ -237,21 +333,30 @@ pub(crate) fn every_session(cx: &App) -> Vec<Entity<LiveSession>> {
         .collect()
 }
 
-/// Ends every session's agent when Studio quits: `sessions`, taken once before anything is
-/// kept. Called after the sessions were kept, so what each was doing is kept as it was.
+/// Ends every agent's program, and what it started, when Studio quits (finding 5 of PR #232's
+/// review, and round 2): `sessions`, taken once before anything is kept, and generations
+/// retired a moment ago alike, through the registry every supervisor stays in until its tree is
+/// reaped. Each is given [`QUIT_GRACE`] after TERM, within GPUI's time for quitting. Called
+/// after the sessions were kept, so what each was doing is kept as it was.
 pub(crate) fn end_all(
     sessions: &[Entity<LiveSession>],
     cx: &mut App,
 ) -> impl std::future::Future<Output = ()> + use<> {
-    let ended: Vec<_> = sessions
+    // The sessions' own ends close their workers too. Their conversations' locks are let go
+    // once every tree is reaped.
+    let locks: Vec<ConversationLock> = sessions
         .iter()
-        .filter_map(|live| live.update(cx, |live, _| live.session.take()))
-        .map(Session::end)
+        .filter_map(|live| {
+            live.update(cx, |live, _| {
+                drop(live.session.take());
+                live.lock.take()
+            })
+        })
         .collect();
+    let reaped = agent_provider::shutdown_all(QUIT_GRACE);
     async move {
-        for ended in ended {
-            ended.await;
-        }
+        reaped.await;
+        drop(locks);
     }
 }
 
@@ -297,6 +402,20 @@ impl LiveSession {
             })
             .detach();
         }
+        // Its program's tree ends as its session drops; its conversation's lock is let go once
+        // the tree is reaped, not before.
+        cx.on_release(|this: &mut Self, cx| {
+            let lock = this.lock.take();
+            if let Some(session) = this.session.take() {
+                let reaped = session.end();
+                cx.background_spawn(async move {
+                    reaped.await;
+                    drop(lock);
+                })
+                .detach();
+            }
+        })
+        .detach();
         let draft = cx.new(|cx| {
             let buffer = cx.new(|cx| language::Buffer::local("", cx));
             MultiBuffer::singleton(buffer, cx)
@@ -305,6 +424,18 @@ impl LiveSession {
             id,
             title: NEW_TITLE.to_owned(),
             created_ms: now_ms(),
+            provider: ProviderId::ClaudeCode,
+            model: None,
+            effort: None,
+            demo: false,
+            access: Access::Ask,
+            provider_session: None,
+            folder: None,
+            resuming: false,
+            lock: None,
+            launched: None,
+            generation: None,
+            ending: None,
             store,
             session: None,
             conversation: Conversation::default(),
@@ -407,6 +538,19 @@ impl LiveSession {
         let now = studio_motion::now(cx);
         self.title = saved.title.clone();
         self.created_ms = saved.created_ms;
+        self.provider = saved.provider_id();
+        self.model = saved.model();
+        self.effort = saved.effort.clone();
+        self.demo = saved.demo;
+        // Kept with the agent that named it, never taken for the session's agent now.
+        self.provider_session = saved
+            .provider_conversation
+            .as_ref()
+            .and_then(ProviderSession::of_kept);
+        self.folder = saved.folder.clone();
+        if let Some(folder) = self.folder.clone() {
+            crate::launch::check_folder(folder, false, cx);
+        }
         self.conversation = sessions::restore(saved, now);
         self.lead = self.conversation.entries.len() - saved.entries.len();
         self.origin = saved.earlier;
@@ -456,7 +600,8 @@ impl LiveSession {
         }
     }
 
-    /// Lets the entity go (ending its agent) when no view shows it and its agent is idle.
+    /// Lets the entity go (ending its agent's program) when no view shows it and its agent is
+    /// idle.
     fn release_if_idle(&mut self, cx: &mut Context<Self>) {
         if self.views == 0 && !self.busy() {
             self.persist(cx);
@@ -472,63 +617,173 @@ impl LiveSession {
         self.views
     }
 
-    /// The session's agent: the demo, its pauses on GPUI's clock; in tests, the stand-in a test
-    /// set, if any.
     fn provider_for(&mut self, cx: &mut Context<Self>) -> Box<dyn Provider> {
         #[cfg(test)]
-        if let Some(programs) = cx.try_global::<TestPrograms>() {
+        if !self.demo
+            && let Some(programs) = cx.try_global::<TestPrograms>()
+        {
             return (programs.0)();
         }
-        let clock = DrivenClock::new(studio_motion::now(cx));
-        let driven = clock.clone();
-        // Moved only while a pause of the demo waits on it: a demo that waits on the person, or
-        // has played out, wakes the main thread no more (fourth review of #235, finding 8).
-        // Dropped with the session, which ends the loop.
-        self._clock = Some(cx.spawn(async move |_, cx| {
-            loop {
-                if !driven.waited_on() {
-                    if landed(Landing::Later(driven.pause_begun()), cx)
-                        .await
-                        .is_none()
-                    {
-                        break;
+        if self.demo {
+            let clock = DrivenClock::new(studio_motion::now(cx));
+            let driven = clock.clone();
+            // Moved only while a pause of the demo waits on it: a demo that waits on the person,
+            // or has played out, wakes the main thread no more (fourth review of #235, finding
+            // 8). Dropped with the session, which ends the loop.
+            self._clock = Some(cx.spawn(async move |_, cx| {
+                loop {
+                    if !driven.waited_on() {
+                        if landed(Landing::Later(driven.pause_begun()), cx)
+                            .await
+                            .is_none()
+                        {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
+                    cx.background_executor().timer(time::STREAM_TICK / 2).await;
+                    // The pause it was started for may have ended meanwhile (the last move passed
+                    // it): with nothing waiting, it is not moved again.
+                    if driven.waited_on() {
+                        driven.set(cx.update(|cx| studio_motion::now(cx)));
+                    }
                 }
-                cx.background_executor().timer(time::STREAM_TICK / 2).await;
-                // The pause it was started for may have ended meanwhile (the last move passed
-                // it): with nothing waiting, it is not moved again.
-                if driven.waited_on() {
-                    driven.set(cx.update(|cx| studio_motion::now(cx)));
-                }
+            }));
+            #[cfg(test)]
+            {
+                self.clock = Some(clock.clone());
             }
-        }));
-        #[cfg(test)]
-        {
-            self.clock = Some(clock.clone());
+            let clock: Arc<dyn agent_provider::Clock> = clock;
+            Box::new(DemoProvider { clock })
+        } else {
+            agent_provider::local(self.provider)
         }
-        let clock: Arc<dyn agent_provider::Clock> = clock;
-        Box::new(DemoProvider { clock })
     }
 
-    /// Its agent has exited: the session is over once it has ended, and the next message starts
-    /// another. Every turn's end came before the exit and is applied.
+    /// The launch configuration the next generation would start from, validated: the agent,
+    /// model and access chosen, and, for a live agent, local agents turned on and a working
+    /// folder Studio has found. `Err` says why none may start.
+    pub(crate) fn next_launch(&self, cx: &App) -> Result<LaunchConfig, String> {
+        let (folder, make_folder) = if self.demo {
+            (std::env::temp_dir(), false)
+        } else {
+            let agents = cx.try_global::<LocalAgents>().cloned().unwrap_or_default();
+            let folder = agents.folder(self.folder.as_deref())?;
+            // An agent the last look found unusable is not started: why is said here, not as
+            // the program's failure.
+            if let Some(why) = crate::found::why_not(self.provider, cx) {
+                return Err(why);
+            }
+            folder
+        };
+        // The provider's own conversation, continued, so the agent remembers it: only by the
+        // live agent that had it, in the folder it ran in.
+        let resume = self
+            .provider_session
+            .as_ref()
+            .filter(|kept| kept.resumable(self.provider, self.demo, &folder))
+            .map(|kept| kept.id.clone());
+        Ok(LaunchConfig {
+            provider: self.provider,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            demo: self.demo,
+            folder,
+            make_folder,
+            access: self.access,
+            // The demo is a replay, which records nothing.
+            recording: !self.demo && agent_provider::recording_dir().is_some(),
+            resume,
+        })
+    }
+
+    /// The running generation's launch configuration, if a program runs.
+    pub(crate) fn launched(&self) -> Option<&LaunchConfig> {
+        self.launched.as_ref()
+    }
+
+    /// The access the panel shows: the running generation's, else the next one's.
+    pub(crate) fn shown_access(&self) -> Access {
+        self.launched
+            .as_ref()
+            .map_or(self.access, |launched| launched.access)
+    }
+
+    /// The model the panel shows: the running generation's, else the next one's.
+    pub(crate) fn shown_model(&self) -> Option<&str> {
+        self.launched
+            .as_ref()
+            .map_or(&self.model, |launched| &launched.model)
+            .as_deref()
+    }
+
+    /// The effort the panel shows: the running generation's, else the next one's.
+    pub(crate) fn shown_effort(&self) -> Option<&str> {
+        self.launched
+            .as_ref()
+            .map_or(&self.effort, |launched| &launched.effort)
+            .as_deref()
+    }
+
+    /// Reconciles the running generation with what would start now (second review of PR #232,
+    /// finding 1). One the settings or choices no longer allow has its authority withdrawn
+    /// ([`Self::end_generation`]): its turn is stopped, within the session's deadline, and its
+    /// program ended.
+    pub(crate) fn reconcile(&mut self, cx: &mut Context<Self>) {
+        let Some(launched) = &self.launched else {
+            cx.emit(LiveEvent::Named);
+            cx.notify();
+            return;
+        };
+        let why = match self.next_launch(cx) {
+            Err(why) => Some(why),
+            Ok(next) if !launched.same_scope(&next) => Some(CHANGED.to_owned()),
+            Ok(_) => None,
+        };
+        if let Some(why) = why {
+            self.end_generation(why, cx);
+        }
+        cx.emit(LiveEvent::Named);
+        cx.notify();
+    }
+
+    /// Withdraws the running generation's authority for `why`, for good (third review of PR
+    /// #232, finding 3): its session refuses every decision, answer and message from now on,
+    /// settles what waits, stops its turn and ends its program, each through the events any end
+    /// sends. Messages are refused here too until its program's tree is reaped ([`Self::reap`]).
+    /// False when there was no program to end.
+    fn end_generation(&mut self, why: String, cx: &mut Context<Self>) -> bool {
+        if self.ending.is_some() {
+            return true;
+        }
+        let Some(session) = &self.session else {
+            return false;
+        };
+        session.revoke(why.clone());
+        self.ending = Some(why);
+        cx.notify();
+        true
+    }
+
+    /// Its program has exited: the generation is over once the program's tree is reaped, which
+    /// is awaited, and the next message starts another (or, while it was ending, is refused
+    /// until then). Every turn's end came before the exit and is applied.
     fn reap(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.take() else {
             self.restart();
             return;
         };
-        let ended = session.end();
-        // Restarted after this update, not in it: the task that told of the exit is the one a
-        // restart replaces.
+        let generation = self.generation;
+        let reaped = session.end();
         cx.spawn(async move |this, cx| {
-            ended.await;
+            reaped.await;
             this.update(cx, |this, cx| {
                 // One started since is its own.
-                if this.session.is_none() {
+                if this.session.is_none() && this.generation == generation {
                     this.restart();
                     this.persist(cx);
                     this.release_if_idle(cx);
+                    cx.emit(LiveEvent::Named);
                     cx.notify();
                 }
             })
@@ -539,19 +794,76 @@ impl LiveSession {
 
     /// Starts the conversation's agent if it is not running; false when it cannot start.
     fn ensure_session(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(why) = &self.ending {
+            let why = format!("Not sent: {why}");
+            let now = studio_motion::now(cx);
+            self.conversation.apply(AgentEvent::Notice(why), now);
+            self.after_change(cx);
+            return false;
+        }
+        if !self.demo {
+            // The folder it would start in is checked, and one found missing is looked at again:
+            // the person may have made it since.
+            let agents = cx.try_global::<LocalAgents>().cloned().unwrap_or_default();
+            if let Some(asked) = agents.asked(self.folder.as_deref()) {
+                let again =
+                    agents.found(self.folder.as_deref()) == Some(&crate::launch::Folder::Missing);
+                crate::launch::check_folder(asked, again, cx);
+            }
+        }
+        let next = match self.next_launch(cx) {
+            Ok(next) => next,
+            Err(why) => {
+                // What runs no longer may: it ends, saying why, and the message is not sent.
+                if !self.end_generation(why.clone(), cx) {
+                    let now = studio_motion::now(cx);
+                    self.conversation.apply(AgentEvent::Notice(why), now);
+                    self.after_change(cx);
+                }
+                return false;
+            }
+        };
         if self.session.is_some() && !self.conversation.gone {
-            return true;
+            if self
+                .launched
+                .as_ref()
+                .is_some_and(|launched| launched.same_scope(&next))
+            {
+                return true;
+            }
+            // Started with what is no longer chosen: it ends, and the message waits for the
+            // person to send it again once it has.
+            self.end_generation(CHANGED.to_owned(), cx);
+            return self.ensure_session(cx);
+        }
+        // A conversation another Studio runs is not resumed here: the message is not sent, and
+        // the conversation is kept to resume once it is free.
+        if let Some(id) = &next.resume
+            && let Err(why) = self.hold(next.provider, id, cx)
+        {
+            let now = studio_motion::now(cx);
+            self.conversation
+                .apply(AgentEvent::Notice(format!("Not sent: {why}")), now);
+            self.after_change(cx);
+            return false;
         }
         let config = SessionConfig {
-            // The demo works nowhere; its approvals name this folder.
-            cwd: std::env::temp_dir(),
+            model: next.model.clone(),
+            effort: next.effort.clone(),
+            cwd: next.folder.clone(),
+            make_cwd: next.make_folder,
+            access: next.access,
+            resume: next.resume.clone(),
             // The seam for what a later version tells the agent (the graphs open, for one).
             context: PromptContext::default(),
         };
         match self.provider_for(cx).start(config) {
             Ok(session) => {
                 let events = session.events.clone();
+                self.generation = Some(session.generation());
                 self.session = Some(session);
+                self.resuming = next.resume.is_some();
+                self.launched = Some(next);
                 self.conversation.gone = false;
                 self._events = Some(cx.spawn(async move |this, cx| {
                     let polled = cx.background_executor().is_test();
@@ -590,6 +902,8 @@ impl LiveSession {
                 true
             }
             Err(error) => {
+                // Nothing runs the conversation.
+                self.lock = None;
                 let now = studio_motion::now(cx);
                 self.conversation.apply(AgentEvent::Notice(error.0), now);
                 self.after_change(cx);
@@ -598,11 +912,55 @@ impl LiveSession {
         }
     }
 
+    /// Holds the lock on `provider`'s conversation `id` for the running generation, unless it
+    /// already does: `Err` says why this Studio may not run it ([`ConversationLocks::hold`]).
+    fn hold(&mut self, provider: ProviderId, id: &str, cx: &App) -> Result<(), String> {
+        if self
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.holds(provider, id))
+        {
+            return Ok(());
+        }
+        let locks = cx.try_global::<ConversationLocks>().ok_or_else(|| {
+            "Studio could not check that no other Studio has this conversation open.".to_owned()
+        })?;
+        self.lock = Some(locks.hold(provider, id)?);
+        Ok(())
+    }
+
     fn on_events(&mut self, events: Vec<AgentEvent>, cx: &mut Context<Self>) {
         let now = studio_motion::now(cx);
         let mut turn_over = false;
         let mut exited = false;
         for event in events {
+            if let AgentEvent::Conversation { id, resumed } = &event {
+                // Kept, so the next generation resumes it; one that could not resume says so.
+                // The demo's is a recording's: what it said is not what a live agent remembers.
+                self.provider_session = self
+                    .launched
+                    .as_ref()
+                    .and_then(|launched| ProviderSession::of(id.clone(), launched));
+                // The conversation it runs is held from the moment it is named; one another
+                // Studio runs ends this generation, said.
+                if let Some(kept) = self.provider_session.clone()
+                    && let Err(why) = self.hold(kept.provider, &kept.id, cx)
+                {
+                    self.end_generation(why, cx);
+                }
+                if std::mem::take(&mut self.resuming) && !resumed {
+                    self.conversation
+                        .apply(AgentEvent::Notice(FRESH.to_owned()), now);
+                }
+                continue;
+            }
+            // It ended before it said: the conversation could not be resumed. The message
+            // waiting for it was not sent, and the next starts a fresh context, as it says then.
+            let refused = self.resuming && matches!(event, AgentEvent::Exited { .. });
+            if refused {
+                self.resuming = false;
+                self.provider_session = None;
+            }
             turn_over |= matches!(
                 event,
                 AgentEvent::TurnEnded { .. } | AgentEvent::Exited { .. }
@@ -613,10 +971,23 @@ impl LiveSession {
             }
             exited |= matches!(event, AgentEvent::Exited { .. });
             self.conversation.apply(event, now);
+            if refused {
+                self.conversation
+                    .apply(AgentEvent::Notice(NOT_RESUMED.to_owned()), now);
+            }
         }
         if exited {
-            // Its agent takes nothing more: its run is over once it has ended.
+            // Its program takes nothing more: its run is over once its tree is reaped.
             self.reap(cx);
+            // What its folder is now is looked at again for the next run: a folder that led
+            // elsewhere when this one started (and so refused it) is found as it is, never
+            // taken from the check that came before (fourth review of PR #232, finding 2).
+            if !self.demo {
+                let agents = cx.try_global::<LocalAgents>().cloned().unwrap_or_default();
+                if let Some(asked) = agents.asked(self.folder.as_deref()) {
+                    crate::launch::check_folder(asked, true, cx);
+                }
+            }
         }
         if self.conversation.is_streaming() {
             self.start_ticker(cx);
@@ -840,6 +1211,10 @@ impl LiveSession {
     fn head(&self, working: bool) -> Head {
         Head {
             title: self.title.clone(),
+            provider: self.provider.info().program.to_owned(),
+            model_id: self.model.clone(),
+            effort: self.effort.clone(),
+            demo: self.demo,
             created_ms: self.created_ms,
             updated_ms: now_ms(),
             model_name: self.conversation.model.clone(),
@@ -848,6 +1223,8 @@ impl LiveSession {
                 .usage
                 .map(|usage| (usage.used, usage.window)),
             working,
+            provider_conversation: self.provider_session.as_ref().map(ProviderSession::kept),
+            folder: self.folder.clone(),
         }
     }
 
@@ -944,6 +1321,22 @@ impl LiveSession {
         if self.conversation.entries.is_empty() && self.title == NEW_TITLE {
             self.rename(sessions::title_from(&text), cx);
         }
+        // A conversation with history whose agent starts without it says so first, plainly
+        // (spec 056, "Restored history").
+        // One kept in another context (another folder, or the demo's) is not resumed either
+        // (third review of PR #232, finding 10).
+        if self.launched.is_none()
+            && !self.demo
+            && self
+                .conversation
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.kind, EntryKind::User(_)))
+            && self.next_launch(cx).is_ok_and(|next| next.resume.is_none())
+        {
+            self.conversation
+                .apply(AgentEvent::Notice(FRESH.to_owned()), now);
+        }
         self.conversation.push_user(text.clone(), now);
         self.tickets += 1;
         let ticket = self.tickets;
@@ -1026,6 +1419,12 @@ impl LiveSession {
         }
     }
 
+    /// Whether its agent's program is being recorded, as it stands: the session's own recorder,
+    /// never Studio's environment, so a demo or a recording that failed never says it is.
+    pub(crate) fn recording(&self) -> Option<agent_provider::RecordingState> {
+        self.session.as_ref()?.recording()
+    }
+
     /// Keeps the session in the store, as it is now; the change's revision, if one was taken.
     /// A session with nothing said in it and nothing written in its composer is not kept; one
     /// with only a draft is (round 2 of PR #232's review, finding 10). Taking the change takes
@@ -1079,23 +1478,20 @@ impl LiveSession {
         cx: &mut Context<Self>,
     ) -> Option<(String, sessions::Revision, Arc<SavedSession>)> {
         match self.change(working, cx) {
-            Keep::Session(head, draft) => {
+            Keep::Session(kept) => {
+                let (head, draft) = *kept;
                 let seq = self.journal.seq + 1;
                 // Shared with the store, not copied: the copy that bounds it is made off the
                 // main thread ([`sessions::prepare`]), of what a bound changes alone.
-                let session = Arc::new(SavedSession {
-                    id: self.id.clone(),
-                    title: head.title.clone(),
-                    created_ms: head.created_ms,
-                    updated_ms: head.updated_ms,
-                    model_name: head.model_name.clone(),
-                    usage: head.usage,
+                let mut session = SavedSession {
                     earlier: self.origin,
                     entries: self.kept.clone(),
                     draft: draft.clone(),
-                    working,
                     journal: seq,
-                });
+                    ..SavedSession::empty(&self.id)
+                };
+                session.set_head(head.clone());
+                let session = Arc::new(session);
                 let revision = self
                     .store
                     .update(cx, |store, _| store.submit(session.clone()))?;
@@ -1151,7 +1547,7 @@ impl LiveSession {
         {
             return Keep::Nothing;
         }
-        Keep::Session(head, draft)
+        Keep::Session(Box::new((head, draft)))
     }
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1173,21 +1569,32 @@ impl LiveSession {
         cx.notify();
     }
 
-    /// Its agent starts again with the next message (the last one exited).
+    /// The agent's program restarts with the next message (its agent or model changed).
     fn restart(&mut self) {
-        // Only an agent with no accepted work is replaced: an exit has ended (and the
-        // conversation applied) every turn before it.
-        debug_assert_eq!(self.accepted, 0, "an agent replaced under accepted work");
+        // Only an agent with no accepted work is replaced: every caller checks `busy`, and an
+        // exit has ended (and the conversation applied) every turn before it.
+        debug_assert_eq!(self.accepted, 0, "a program replaced under accepted work");
         self.accepted = 0;
         self.session = None;
+        self.lock = None;
+        self.launched = None;
+        self.generation = None;
+        self.ending = None;
         self._events = None;
         self._clock = None;
+    }
+
+    /// Whether its agent or model may change now: not while a turn runs or waits, whose
+    /// program would go with what it was doing (finding 8 of PR #232's review). The panel's
+    /// menus are closed then too.
+    pub(crate) fn may_switch(&self) -> bool {
+        !self.busy()
     }
 
     /// Whether its agent has work: a message sent and not given to it yet (being written
     /// ahead, or waiting for the session to be read), one the session accepted whose end the
     /// conversation has not applied, or a turn the conversation shows running. One lifetime
-    /// from sending to the end drawn, which retention, the journal and quit all read (third
+    /// from sending to the end drawn, which retention, switching, reconciliation, the journal and quit all read (third
     /// review of PR #232, finding 7): a turn that fails before its first event is taken keeps
     /// the session until its failure is shown.
     pub(crate) fn busy(&self) -> bool {
@@ -1200,15 +1607,119 @@ impl LiveSession {
             || self.conversation.is_running()
     }
 
+    /// Talks to `provider`'s `model` (`None`: its program's default) from the next message on:
+    /// for a conversation nothing was said in, or another model of its own agent. The effort
+    /// chosen stays when the new model offers it too, as its program said; else it is the
+    /// model's default again.
+    pub(crate) fn choose(
+        &mut self,
+        provider: ProviderId,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if (provider, &model) == (self.provider, &self.model) || !self.may_switch() {
+            return;
+        }
+        // An agent that is not usable here is not chosen: the conversation says why, now,
+        // rather than its launch failing later.
+        if let Some(why) = crate::found::why_not(provider, cx).filter(|_| !self.demo) {
+            self.tell(why, cx);
+            return;
+        }
+        // Another agent asks first, whatever this one was allowed (second review of PR #232,
+        // finding 1).
+        if provider != self.provider {
+            self.access = Access::Ask;
+            // Its conversation is the other agent's.
+            self.provider_session = None;
+        }
+        let offered = crate::models::shown(self, provider, cx).offered;
+        let kept = self.effort.take().filter(|effort| {
+            provider == self.provider
+                && offered
+                    .model(model.as_deref())
+                    .is_some_and(|model| model.efforts.iter().any(|e| &e.id == effort))
+        });
+        self.provider = provider;
+        self.model = model;
+        self.effort = kept;
+        self.restart();
+        cx.emit(LiveEvent::Named);
+        cx.notify();
+    }
+
+    /// Runs its model with `effort` (`None`: the model's default) from the next message on: its
+    /// program starts again, told so. Not while a turn runs, as with the model.
+    pub(crate) fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+        if effort == self.effort || !self.may_switch() {
+            return;
+        }
+        self.effort = effort;
+        self.restart();
+        cx.emit(LiveEvent::Named);
+        cx.notify();
+    }
+
+    /// Says `what` in the conversation, as a notice of Studio's.
+    pub(crate) fn tell(&mut self, what: String, cx: &mut Context<Self>) {
+        let now = studio_motion::now(cx);
+        self.conversation.apply(AgentEvent::Notice(what), now);
+        self.after_change(cx);
+    }
+
+    /// Works in `folder` from the next start on, for this session alone, kept with it. Another
+    /// folder is another scope: an elevated access returns to Ask first, a generation running in
+    /// the old one ends when idle, and the provider's conversation, which ran elsewhere, is not
+    /// resumed there ([`ProviderSession::resumable`]).
+    pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.folder.as_ref() == Some(&folder) || !self.may_switch() {
+            return;
+        }
+        // A folder the session could not keep is never taken: its file would be refused.
+        if folder.to_str().is_none() {
+            let now = studio_motion::now(cx);
+            self.conversation
+                .apply(AgentEvent::Notice(crate::launch::NOT_TEXT.to_owned()), now);
+            self.after_change(cx);
+            return;
+        }
+        crate::launch::check_folder(folder.clone(), true, cx);
+        self.folder = Some(folder);
+        if self.access == Access::Full {
+            self.access = Access::Ask;
+        }
+        self.reconcile(cx);
+        self.persist(cx);
+    }
+
+    /// What its agent may do without asking, from the next message on: its program starts
+    /// again, told so at launch. Not while a turn runs, as with the model. Studio answers no
+    /// request for the person: what is not asked is what the program was told it may do.
+    pub(crate) fn set_access(&mut self, access: Access, cx: &mut Context<Self>) {
+        if access == self.access || !self.may_switch() {
+            return;
+        }
+        self.access = access;
+        self.restart();
+        // The empty conversation says what the agent can reach with it.
+        cx.emit(LiveEvent::Named);
+        cx.notify();
+    }
+
     /// Decides approval `id`, the card the person decided on, and no other: one that is no
     /// longer in front (settled elsewhere, by another view or by the agent) is refused here, and
-    /// again by the session and the agent's protocol (round 2, finding 2). False when refused.
+    /// again by the session and the agent's protocol (round 2, finding 2). One its program may
+    /// no longer be told, its authority withdrawn, is refused too (third review, finding 3).
+    /// False when refused.
     pub(crate) fn decide(
         &mut self,
         id: &InteractionId,
         decision: Decision,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.ending.is_some() {
+            return false;
+        }
         let Some(approval) = self.conversation.take_approval(id) else {
             return false;
         };
@@ -1221,13 +1732,16 @@ impl LiveSession {
     }
 
     /// Answers question `id`, the card the person answered, if it is the one in front and the
-    /// answer is one it takes; false when refused.
+    /// answer is one it takes and its program may still be told; false when refused.
     pub(crate) fn answer(
         &mut self,
         id: &InteractionId,
         answer: Answer,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.ending.is_some() {
+            return false;
+        }
         let now = studio_motion::now(cx);
         let Some(question) = self.conversation.answer(id, &answer, now) else {
             return false;
@@ -1252,14 +1766,14 @@ impl LiveSession {
 /// What a session gives the store when it is kept.
 enum Keep {
     /// Its head and draft as they stand; its entries are those it keeps.
-    Session(Head, String),
+    Session(Box<(Head, String)>),
     /// It holds nothing the history should keep any more.
     Clear,
     Nothing,
 }
 
 /// Keeps each of `sessions` as it stands, its reply so far and its draft: at quit, before its
-/// agent is ended and before the last writes are waited for.
+/// program is ended and before the last writes are waited for.
 pub(crate) fn persist_all(sessions: &[Entity<LiveSession>], cx: &mut App) {
     for live in sessions {
         live.update(cx, |live, cx| {

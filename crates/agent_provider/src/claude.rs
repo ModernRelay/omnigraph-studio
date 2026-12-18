@@ -1,20 +1,157 @@
-//! Claude Code's streaming JSON dialect (`--input-format stream-json --output-format
-//! stream-json`, with partial messages for text as it is written and permission prompts asked on
-//! the same stream): what its program writes, read as deltas, and what Studio writes back. The
-//! demo's recordings are in this dialect and are read by this protocol, so the demo takes the
-//! path a running Claude Code would; starting the program itself is the next step (spec 056).
+//! Claude Code over its streaming JSON mode: `claude -p --input-format stream-json
+//! --output-format stream-json`, with partial messages for text as it is written, permission
+//! prompts asked on the same stream (`--permission-prompt-tool stdio`), and each message it
+//! reads echoed back (`--replay-user-messages`), which is when it has the message.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::process::{Out, Protocol, text};
+use crate::models;
+use crate::process::{self, Out, Protocol, text};
 use crate::questions::{Questions, Step};
 use crate::{
     AnswerShape, Approval, CellType, Command, ContextUsage, Decision, Delta, FileChange,
     FileChangeKind, InteractionId, ItemKind, ItemShape, Label, NotebookMode, Operation, Outcome,
-    Presentation, Question, QuestionOption, RequestId, SessionConfig, ToolKind, TurnEnd,
+    Presentation, Provider, ProviderId, Question, QuestionOption, RequestId, Session,
+    SessionConfig, StartError, ToolKind, TurnEnd,
 };
+
+pub(crate) struct ClaudeCode;
+
+impl Provider for ClaudeCode {
+    fn id(&self) -> ProviderId {
+        ProviderId::ClaudeCode
+    }
+
+    fn start(&self, config: SessionConfig) -> Result<Session, StartError> {
+        process::run(
+            ProviderId::ClaudeCode.info(),
+            &args(&config),
+            &config.cwd,
+            config.make_cwd,
+            Claude::new(&config),
+        )
+    }
+}
+
+/// The arguments Claude Code starts with: its streaming mode, the model and effort, and what it
+/// may do without asking ([`crate::Policy`]).
+fn args(config: &SessionConfig) -> Vec<String> {
+    let mut args = launch(config.access);
+    args.extend(
+        ProviderId::ClaudeCode
+            .info()
+            .models
+            .args(config.model.as_deref(), config.effort.as_deref()),
+    );
+    // Its own session, continued, so it remembers the conversation so far.
+    if let Some(session) = &config.resume {
+        args.extend(["--resume".to_owned(), session.clone()]);
+    }
+    args
+}
+
+/// The arguments every Claude Code start has, whatever it is asked: its streaming mode, and what
+/// it may do without asking with `access`, told at launch (finding 2).
+fn launch(access: crate::Access) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+        // It echoes each message it reads, marked `isReplay`: the moment it has it.
+        "--replay-user-messages",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if let crate::Launch::Args(launch) = ProviderId::ClaudeCode.info().policy(access).launch {
+        args.extend(launch.iter().map(|arg| (*arg).to_owned()));
+    }
+    args
+}
+
+/// How Claude Code is asked which models it has: started as a launch with `access` starts it
+/// (which settings it loads can change what it offers), asked `initialize` on its control
+/// stream, whose answer lists its models with their effort levels (2.1.328). No message is
+/// sent, so no turn runs.
+pub(crate) fn models_query(access: crate::Access) -> models::Query {
+    models::Query {
+        args: launch(access),
+        dialect: Box::new(Initialize),
+    }
+}
+
+/// The id of Studio's `initialize` when it asks for the models.
+const MODELS_REQUEST: &str = "studio-models";
+
+/// The model Claude Code runs when none is chosen, as its answer names it.
+const DEFAULT_MODEL: &str = "default";
+
+/// Claude Code's side of `initialize`.
+struct Initialize;
+
+impl models::Dialect for Initialize {
+    fn start(&mut self) -> Vec<Value> {
+        vec![json!({
+            "type": "control_request",
+            "request_id": MODELS_REQUEST,
+            "request": {"subtype": "initialize"},
+        })]
+    }
+
+    fn line(&mut self, line: &Value) -> models::Step {
+        let response = line.get("response").unwrap_or(&Value::Null);
+        if text(line, "type") != "control_response"
+            || text(response, "request_id") != MODELS_REQUEST
+        {
+            return models::Step::Wait;
+        }
+        if text(response, "subtype") == "error" {
+            return models::Step::Done(Err(models::bounded(Some(text(response, "error")))
+                .unwrap_or_else(|| "It refused without saying why.".to_owned())));
+        }
+        let Some(listed) = response
+            .get("response")
+            .and_then(|answer| answer.get("models"))
+            .and_then(Value::as_array)
+        else {
+            return models::Step::Done(Err("It gave no models.".to_owned()));
+        };
+        let mut offered = models::Offered::default();
+        let listed = listed.iter().filter_map(|model| {
+            let field = |name: &str| model.get(name).and_then(Value::as_str);
+            let efforts = model
+                .get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| {
+                    Some(models::Effort {
+                        id: models::bounded(effort.as_str())?,
+                        about: None,
+                    })
+                });
+            models::model(
+                field("value"),
+                field("displayName"),
+                field("description"),
+                efforts,
+                None,
+            )
+        });
+        let (default, named): (Vec<_>, Vec<_>) =
+            listed.partition(|model| model.id == DEFAULT_MODEL);
+        offered.default = default.into_iter().next();
+        models::keep(&mut offered.models, named);
+        models::Step::Done(Ok(offered))
+    }
+}
 
 /// A permission prompt the program waits on: its request and the tool's input, which an
 /// answer sends back.
@@ -25,18 +162,32 @@ struct Pending {
     input: Value,
     /// The questions it asks, for `AskUserQuestion`, answered one at a time.
     questions: Option<Questions>,
+    /// What its model reads if the person declines it ([`declined`]).
+    declined: &'static str,
+}
+
+/// The message Claude Code was given and has not finished: written to it, then read, which it
+/// says by echoing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    Written(RequestId),
+    Read(RequestId),
 }
 
 /// Claude Code's dialect as deltas. It takes a message at any time and has no turn of its
-/// own: the session gives it one message at a time ([`crate::assembler::Action`]), a turn opens
-/// with the first thing it writes after it, and its `result` ends it. Text streams are keyed by
-/// message and block (`msg_1:0`), tool calls by their id.
+/// own: the session gives it one message at a time ([`crate::assembler::Action`]). It has the
+/// message once it echoes it (`isReplay`), or answers it as a command it runs itself
+/// ([`READ`]); a turn opens with the first thing it writes after that, and its `result` ends
+/// it. Since it is given one message at a time, an echo names the one written: its text is not
+/// compared. Text streams are keyed by message and block (`msg_1:0`), tool calls by their id.
 #[derive(Default)]
 pub(crate) struct Claude {
+    /// The session it was started to resume.
+    resume: Option<String>,
     /// Whether it has named its session yet.
     named: bool,
     /// The message it was given and has not finished.
-    given: Option<RequestId>,
+    given: Option<Given>,
     /// Turns opened, which scope the keys of what each streams.
     turns: u64,
     in_turn: bool,
@@ -69,6 +220,8 @@ pub(crate) struct Claude {
     /// [`ProviderInfo::context_window`]: crate::ProviderInfo::context_window
     used: Option<u64>,
     window: Option<u64>,
+    /// Studio asked it to stop the turn it has.
+    stopping: bool,
 }
 
 /// What one turn asked of the person: its waiting requests, and the tool calls they refused.
@@ -85,6 +238,8 @@ impl Claude {
     pub(crate) fn new(config: &SessionConfig) -> Self {
         Self {
             cwd: config.cwd.to_string_lossy().into_owned(),
+            // The session it was started to resume, which its init then names, or not.
+            resume: config.resume.clone(),
             ..Self::default()
         }
     }
@@ -119,6 +274,26 @@ impl Protocol for Claude {
 
     fn line(&mut self, line: Value, out: &Out) {
         let kind = text(&line, "type");
+        // The echo of the message it read: only now does it have it.
+        if says_read(&line) == Some(Read::Echo) {
+            match self.given {
+                Some(Given::Written(request)) => {
+                    self.given = Some(Given::Read(request));
+                    out.emit(Delta::InputDispatched { request });
+                }
+                // Read twice: the assembler names the fault.
+                Some(Given::Read(request)) => out.emit(Delta::InputDispatched { request }),
+                None => log::warn!("agent events: Claude Code echoed a message it was not given"),
+            }
+            return;
+        }
+        // A command it answers itself (`/cost`) is never echoed: its answer says it read it.
+        if says_read(&line) == Some(Read::Answered)
+            && let Some(Given::Written(request)) = self.given
+        {
+            self.given = Some(Given::Read(request));
+            out.emit(Delta::InputDispatched { request });
+        }
         if matches!(
             kind,
             "system" | "stream_event" | "assistant" | "user" | "control_request"
@@ -135,7 +310,7 @@ impl Protocol for Claude {
                     self.named = true;
                     out.emit(Delta::Conversation {
                         id: session.to_owned(),
-                        resumed: false,
+                        resumed: self.resume.as_deref() == Some(session),
                     });
                 }
             }
@@ -152,13 +327,18 @@ impl Protocol for Claude {
                         out.emit(Delta::Usage(ContextUsage { used, window }));
                     }
                 }
-                let end = if line.get("is_error").and_then(Value::as_bool) == Some(true) {
-                    TurnEnd::Failed(text(&line, "result").to_owned())
-                } else if text(&line, "subtype") == "error_during_execution" {
+                // A turn it stopped when asked ends `error_during_execution`, which 2.1.328
+                // marks `is_error` (a signed-in run, 2026-12-16): interrupted, not failed.
+                let failed = line.get("is_error").and_then(Value::as_bool) == Some(true);
+                let stopped = text(&line, "subtype") == "error_during_execution";
+                let end = if stopped && (self.stopping || !failed) {
                     TurnEnd::Interrupted
+                } else if failed {
+                    TurnEnd::Failed(text(&line, "result").to_owned())
                 } else {
                     TurnEnd::Done
                 };
+                self.stopping = false;
                 // The result holds the turn's last reply whole (findings 11 and 13 of the
                 // reviews). A reply still streaming, whose whole message never came, is mended by
                 // it; a reply it never streamed is drawn from it.
@@ -186,9 +366,18 @@ impl Protocol for Claude {
                 self.streamed.clear();
                 // What the turn asked goes with it: a late answer reaches nothing.
                 self.asks = Asks::default();
-                // A result before any turn opened is a message it failed before it began.
-                if let Some(request) = self.given.take() {
-                    out.emit(Delta::TurnBoundary { request, end });
+                // It ends the message it read, begun or not (a result before any turn opened
+                // is a message it failed before it began). A result before it read the one
+                // written is for no message of Studio's: that one waits for its echo.
+                match self.given {
+                    Some(Given::Read(request)) => {
+                        self.given = None;
+                        out.emit(Delta::TurnBoundary { request, end });
+                    }
+                    Some(Given::Written(_)) => log::warn!(
+                        "agent events: Claude Code ended a turn before it read the message"
+                    ),
+                    None => {}
                 }
             }
             "control_request" => self.control_request(&line, out),
@@ -214,8 +403,8 @@ impl Protocol for Claude {
             "type": "user",
             "message": {"role": "user", "content": [{"type": "text", "text": message}]},
         }));
-        self.given = Some(request);
-        out.emit(Delta::InputDispatched { request });
+        // Written, not yet read: it is dispatched when it echoes it.
+        self.given = Some(Given::Written(request));
     }
 
     fn command(&mut self, command: Command, out: &Out) {
@@ -237,7 +426,12 @@ impl Protocol for Claude {
                 if !allow && let Some(tool_id) = pending.tool_id {
                     self.asks.declined.insert(tool_id);
                 }
-                self.respond(out, &pending.request_id, allow, pending.input);
+                let response = if allow {
+                    Allowed(pending.input)
+                } else {
+                    Declined(pending.declined)
+                };
+                self.respond(out, &pending.request_id, response);
             }
             Command::Answer { question, answer } => {
                 let Some(pending) = self.asks.pending.get_mut(&question.request) else {
@@ -258,20 +452,25 @@ impl Protocol for Claude {
                     return;
                 };
                 let questions = pending.questions.as_ref().map(Questions::answers);
+                // Each answered question by its prompt; several options picked are written as
+                // Claude Code's own dialog writes them, comma-separated ("a, b"), which its tool
+                // reads back to the model (2.1.328's schema and a signed-in run).
                 let answers: serde_json::Map<String, Value> = questions
                     .into_iter()
                     .flatten()
-                    .filter_map(|(_, prompt, chosen)| Some((prompt.to_owned(), json!(chosen?))))
+                    .filter(|(_, _, chosen)| !chosen.is_empty())
+                    .map(|(_, prompt, chosen)| (prompt.to_owned(), json!(chosen.join(", "))))
                     .collect();
                 let mut input = pending.input;
                 if answers.is_empty() {
-                    self.respond(out, &pending.request_id, false, input);
+                    self.respond(out, &pending.request_id, Declined(pending.declined));
                 } else {
                     input["answers"] = Value::Object(answers);
-                    self.respond(out, &pending.request_id, true, input);
+                    self.respond(out, &pending.request_id, Allowed(input));
                 }
             }
             Command::Interrupt => {
+                self.stopping = true;
                 self.requests += 1;
                 out.write(&json!({
                     "type": "control_request",
@@ -284,10 +483,10 @@ impl Protocol for Claude {
 }
 
 impl Claude {
-    /// The program has begun work on the message it was given.
+    /// The program has begun work on the message it read.
     fn open_turn(&mut self, out: &Out) {
         if !self.in_turn
-            && let Some(request) = self.given
+            && let Some(Given::Read(request)) = self.given
         {
             self.turns += 1;
             self.in_turn = true;
@@ -545,6 +744,7 @@ impl Claude {
                             tool_id,
                             input,
                             questions: Some(questions),
+                            declined: declined(&tool),
                         },
                     );
                 }
@@ -556,10 +756,17 @@ impl Claude {
             Ok(decoded) => decoded,
             Err(why) => return self.refuse(out, &request_id, tool_id.as_deref(), &tool, &why),
         };
-        let reason = request
-            .get("decision_reason")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        // What the agent said the request is for (a command's description), then why Claude
+        // Code asks, each a line of the card's details; the title stays a few words.
+        let said: Vec<&str> = [
+            purpose(&tool, &input),
+            request.get("decision_reason").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|said| !said.trim().is_empty())
+        .collect();
+        let reason = (!said.is_empty()).then(|| said.join("\n"));
         out.emit(Delta::Approval {
             approval: Approval {
                 id: InteractionId::of_program(request_id.clone(), 0),
@@ -577,6 +784,7 @@ impl Claude {
                 tool_id,
                 input,
                 questions: None,
+                declined: declined(&tool),
             },
         );
     }
@@ -594,23 +802,81 @@ impl Claude {
         if let Some(tool_id) = tool_id {
             self.asks.declined.insert(tool_id.to_owned());
         }
-        self.respond(out, request_id, false, Value::Null);
+        self.respond(out, request_id, Declined(DECLINED));
         out.emit(Delta::Notice(format!(
             "Studio declined {tool} without asking you: {why}."
         )));
     }
 
-    fn respond(&self, out: &Out, request_id: &str, allow: bool, input: Value) {
-        let response = if allow {
-            json!({"behavior": "allow", "updatedInput": input})
-        } else {
-            json!({"behavior": "deny", "message": "The person declined this in Studio."})
+    fn respond(&self, out: &Out, request_id: &str, response: Response) {
+        let response = match response {
+            Allowed(input) => json!({"behavior": "allow", "updatedInput": input}),
+            Declined(message) => json!({"behavior": "deny", "message": message}),
         };
         out.write(&json!({
             "type": "control_response",
             "response": {"subtype": "success", "request_id": request_id, "response": response},
         }));
     }
+}
+
+/// How Studio answers a permission prompt: allowed with the input the person saw (and the
+/// answers they gave), or declined with what the model reads.
+enum Response {
+    Allowed(Value),
+    Declined(&'static str),
+}
+
+use Response::{Allowed, Declined};
+
+/// What the model reads when the person declines a tool.
+const DECLINED: &str = "The person declined this in Studio.";
+
+/// What the model reads when the person declines a tool, by tool, where it is not [`DECLINED`]:
+/// a plan rejected is one to keep working on, which Claude Code's own dialog says too.
+const DECLINED_BY_TOOL: &[(&str, &str)] = &[(
+    "ExitPlanMode",
+    "The person rejected this plan in Studio. Stay in plan mode: ask them what to change, then \
+     revise the plan.",
+)];
+
+fn declined(tool: &str) -> &'static str {
+    DECLINED_BY_TOOL
+        .iter()
+        .find(|(of, _)| *of == tool)
+        .map_or(DECLINED, |(_, message)| message)
+}
+
+/// How a line of Claude Code's says it read the message it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    /// Its echo (`--replay-user-messages`).
+    Echo,
+    /// Its answer to a command it runs itself, which it never echoes.
+    Answered,
+}
+
+/// The lines that say Claude Code read the message it was given, by type and the field that
+/// marks them (checked against Claude Code 2.1.328): the echo of a message for the model, and
+/// the reply and result of a command it answers itself (`/cost`, `/compact`).
+const READ: &[(&str, &str, Read)] = &[
+    ("user", "/isReplay", Read::Echo),
+    ("assistant", "/local_command_run", Read::Answered),
+    ("result", "/local_command", Read::Answered),
+];
+
+/// Whether `line` says Claude Code read the message it was given, and how.
+fn says_read(line: &Value) -> Option<Read> {
+    let kind = text(line, "type");
+    READ.iter().find_map(|(of, marked, read)| {
+        let field = line.pointer(marked)?;
+        (*of == kind && !field.is_null() && *field != Value::Bool(false)).then_some(*read)
+    })
+}
+
+/// Whether `line` is Claude Code's echo of the message it read.
+pub(crate) fn reads(line: &Value) -> bool {
+    says_read(line) == Some(Read::Echo)
 }
 
 /// What Claude Code writes when `written` interrupts it, for a replay that recorded none: the
@@ -735,14 +1001,10 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
             if cwd.is_empty() {
                 return Err("Studio does not know the folder its shell started in".to_owned());
             }
-            let title = input
-                .get("description")
-                .and_then(Value::as_str)
-                .filter(|title| !title.is_empty())
-                .unwrap_or("Run this command?")
-                .to_owned();
+            // A few words, never the agent's description, which can run to a sentence: that is
+            // the card's first detail ([`purpose`]).
             Ok((
-                title,
+                "Run a command".to_owned(),
                 Operation::Command {
                     command: command.to_owned(),
                     cwd: cwd.to_owned(),
@@ -781,10 +1043,7 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            Ok((
-                format!("{name} {}", file(path)),
-                Operation::Files { changes },
-            ))
+            Ok((format!("Edit {}", file(path)), Operation::Files { changes }))
         }
         "Write" => {
             let path = required(input, "file_path")?;
@@ -850,12 +1109,34 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
                 },
             ))
         }
+        // The plan it would carry out once allowed, in markdown.
+        "ExitPlanMode" => {
+            let plan = required(input, "plan")?;
+            if plan.trim().is_empty() {
+                return Err("its plan is empty".to_owned());
+            }
+            Ok((
+                "Approve this plan?".to_owned(),
+                Operation::Plan {
+                    plan: plan.to_owned(),
+                },
+            ))
+        }
         "" => Err("it named no tool".to_owned()),
         other => {
             let presentation = describe(other, input).presentation;
+            let title = match other {
+                "WebFetch" => input
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .and_then(host)
+                    .map_or_else(|| "Fetch a page".to_owned(), |host| format!("Fetch {host}")),
+                "WebSearch" => "Search the web".to_owned(),
+                _ => presentation.title.unwrap_or_else(|| other.to_owned()),
+            };
             let input = serde_json::to_string_pretty(input).map_err(|error| error.to_string())?;
             Ok((
-                presentation.title.unwrap_or_else(|| other.to_owned()),
+                title,
                 Operation::Tool {
                     name: other.to_owned(),
                     input,
@@ -865,10 +1146,27 @@ fn operation(name: &str, input: &Value, cwd: &str) -> Result<(String, Operation)
     }
 }
 
+/// What the agent says a request of tool `name` is for, when it says: a command's description.
+fn purpose<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+    match name {
+        "Bash" => input.get("description").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// The host a URL names, for a title ("Fetch docs.omnigraph.dev"); `None` when it names none.
+fn host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    (!host.is_empty()).then_some(host)
+}
+
 /// Every question `AskUserQuestion` asks, each keyed by its prompt, which its answer names.
 /// `Err` says why the panel cannot ask them faithfully: a question with no options (only the
-/// person's own words, which the panel does not take yet) or one taking several options at
-/// once (round 2, finding 14).
+/// person's own words, which the panel does not take yet; round 2, finding 14).
 fn questions(id: &str, input: &Value) -> Result<Questions, String> {
     let asked = input
         .get("questions")
@@ -877,11 +1175,6 @@ fn questions(id: &str, input: &Value) -> Result<Questions, String> {
         .iter()
         .map(|asked| {
             let prompt = required(asked, "question")?.to_owned();
-            if asked.get("multiSelect").and_then(Value::as_bool) == Some(true) {
-                return Err(format!(
-                    "\"{prompt}\" takes several options at once, which the panel cannot offer yet"
-                ));
-            }
             let options: Vec<QuestionOption> = asked
                 .get("options")
                 .and_then(Value::as_array)
@@ -908,8 +1201,12 @@ fn questions(id: &str, input: &Value) -> Result<Questions, String> {
                     .map(str::to_owned),
                 prompt: prompt.clone(),
                 options,
-                // Claude Code takes the person's own words besides its options ("Other").
-                shape: AnswerShape { words: true },
+                // Claude Code takes the person's own words besides its options ("Other"), and
+                // any number of them where it asks for several (`multiSelect`).
+                shape: AnswerShape {
+                    words: true,
+                    several: asked.get("multiSelect").and_then(Value::as_bool) == Some(true),
+                },
                 place: None,
             };
             Ok((prompt, question))
@@ -921,6 +1218,82 @@ fn questions(id: &str, input: &Value) -> Result<Questions, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finding 2 of PR #232's review: what Claude Code may do without asking is told at launch,
+    /// from the provider's row for the access chosen.
+    #[test]
+    fn claude_code_is_told_its_access_at_launch() {
+        let config = |access| SessionConfig {
+            model: None,
+            effort: None,
+            cwd: std::env::temp_dir(),
+            make_cwd: false,
+            access,
+            resume: None,
+            context: crate::PromptContext::default(),
+        };
+        let ask = args(&config(crate::Access::Ask));
+        assert!(
+            ask.contains(&"--replay-user-messages".to_owned()),
+            "it says when it has read each message"
+        );
+        let at = ask
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .unwrap();
+        assert_eq!(ask[at + 1], "manual");
+        let at = ask
+            .iter()
+            .position(|arg| arg == "--setting-sources")
+            .unwrap();
+        assert_eq!(
+            ask[at + 1],
+            "",
+            "no settings file allows anything past the person"
+        );
+        assert!(!ask.iter().any(|arg| arg.contains("skip-permissions")));
+        let full = args(&config(crate::Access::Full));
+        assert!(full.contains(&"--dangerously-skip-permissions".to_owned()));
+        let resumed = args(&SessionConfig {
+            resume: Some("s_kept".to_owned()),
+            ..config(crate::Access::Ask)
+        });
+        let at = resumed.iter().position(|arg| arg == "--resume").unwrap();
+        assert_eq!(resumed[at + 1], "s_kept", "its own session, continued");
+        assert!(!full.contains(&"manual".to_owned()));
+    }
+
+    /// A chosen model and effort reach Claude Code as its row says: as arguments it starts
+    /// with; none chosen, neither is passed and it runs its own defaults.
+    #[test]
+    fn claude_code_starts_with_the_chosen_model_and_effort() {
+        let config = SessionConfig {
+            model: Some("opus".to_owned()),
+            effort: Some("xhigh".to_owned()),
+            cwd: std::env::temp_dir(),
+            make_cwd: false,
+            access: crate::Access::Ask,
+            resume: None,
+            context: crate::PromptContext::default(),
+        };
+        let chosen = args(&config);
+        let after = |flag: &str| {
+            let at = chosen.iter().position(|arg| arg == flag).unwrap();
+            chosen[at + 1].clone()
+        };
+        assert_eq!(after("--model"), "opus");
+        assert_eq!(after("--effort"), "xhigh");
+        let default = args(&SessionConfig {
+            model: None,
+            effort: None,
+            ..config
+        });
+        assert!(
+            !default
+                .iter()
+                .any(|arg| arg == "--model" || arg == "--effort")
+        );
+    }
 
     #[test]
     fn a_tools_row_names_its_command_or_file() {
@@ -1029,6 +1402,46 @@ mod tests {
                     every_match: false,
                 }]
             }
+        );
+    }
+
+    /// An approval's title says what will happen in a few words (spec 056, text pass of
+    /// 2026-12-18): a command is "Run a command", whatever the agent wrote of it, which is the
+    /// card's first detail instead; an edit names its file; a fetch names its host.
+    #[test]
+    fn an_approvals_title_is_a_few_words_and_the_agents_description_a_detail() {
+        let title = |name: &str, input: Value| operation(name, &input, "/work").unwrap().0;
+        let bash = json!({"command": "omnigraph query", "description": "Filter projects by status with the Omnigraph CLI"});
+        assert_eq!(title("Bash", bash.clone()), "Run a command");
+        assert_eq!(
+            purpose("Bash", &bash),
+            Some("Filter projects by status with the Omnigraph CLI")
+        );
+        assert_eq!(
+            title(
+                "MultiEdit",
+                json!({"file_path": "/src/cards.rs", "edits": [{"old_string": "a", "new_string": "b"}]})
+            ),
+            "Edit cards.rs"
+        );
+        assert_eq!(
+            title(
+                "WebFetch",
+                json!({"url": "https://docs.omnigraph.dev/cli?x=1", "prompt": "?"})
+            ),
+            "Fetch docs.omnigraph.dev"
+        );
+        assert_eq!(
+            title("WebFetch", json!({"url": "", "prompt": "?"})),
+            "Fetch a page"
+        );
+        assert_eq!(
+            title("WebSearch", json!({"query": "omnigraph"})),
+            "Search the web"
+        );
+        assert_eq!(
+            host("http://user@example.com:8080/a"),
+            Some("example.com:8080")
         );
     }
 
@@ -1172,20 +1585,47 @@ mod tests {
         assert_eq!(question.options[0].detail.as_deref(), Some("the default"));
     }
 
-    /// Round 2, finding 14: a question the panel cannot ask faithfully is refused, with why,
-    /// rather than coerced into one it can.
+    /// Round 2, finding 14: a question the panel cannot ask faithfully (one asking only for
+    /// words) is refused, with why, rather than coerced into one it can. One that takes several
+    /// options is asked as one that takes several.
     #[test]
     fn a_question_the_panel_cannot_ask_faithfully_is_refused() {
+        let words = json!({"questions": [{"question": "Why?", "options": []}]});
+        assert!(questions("r1", &words).err().unwrap().contains("in words"));
         let several = json!({"questions": [{
             "question": "Which?", "options": [{"label": "a"}, {"label": "b"}], "multiSelect": true
         }]});
-        assert!(
-            questions("r1", &several)
-                .err()
-                .unwrap()
-                .contains("several options")
+        let questions = questions("r1", &several).unwrap();
+        let shape = questions.current().unwrap().shape;
+        assert!(shape.several && shape.words, "{shape:?}");
+    }
+
+    /// `ExitPlanMode` asks to carry out its plan: an approval of the plan, whole, as
+    /// 2.1.328 sends it (with the file it saved it in, which is not shown); one with no plan
+    /// cannot be shown and is refused.
+    #[test]
+    fn a_plan_asks_to_be_approved_whole() {
+        let plan = "## Context\nAdd `hello.txt`.\n\n## Steps\n1. Write it.\n";
+        let (title, asked) = operation(
+            "ExitPlanMode",
+            &json!({"plan": plan, "planFilePath": "/home/user/.claude/plans/p.md"}),
+            "/work",
+        )
+        .unwrap();
+        assert_eq!(title, "Approve this plan?");
+        assert_eq!(
+            asked,
+            Operation::Plan {
+                plan: plan.to_owned()
+            }
         );
-        let words = json!({"questions": [{"question": "Why?", "options": []}]});
-        assert!(questions("r1", &words).err().unwrap().contains("in words"));
+        for input in [json!({}), json!({"plan": " "})] {
+            assert!(
+                operation("ExitPlanMode", &input, "/work").is_err(),
+                "{input}"
+            );
+        }
+        assert_ne!(declined("ExitPlanMode"), DECLINED);
+        assert_eq!(declined("Bash"), DECLINED);
     }
 }

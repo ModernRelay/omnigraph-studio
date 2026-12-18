@@ -43,7 +43,7 @@ impl SessionTab {
         cx: &mut Context<Self>,
     ) -> Self {
         let chat = cx.new(|cx| AgentChatPanel::showing(store, live.clone(), false, window, cx));
-        // Only a new name changes the tab; the words streaming in do not.
+        // Only a new name or agent changes the tab; the words streaming in do not.
         let named = cx.subscribe(&live, |_, _, event: &LiveEvent, cx| {
             if *event == LiveEvent::Named {
                 cx.emit(ItemEvent::UpdateTab);
@@ -82,8 +82,8 @@ impl Item for SessionTab {
         self.chat.read(cx).title(cx).into()
     }
 
-    fn tab_icon(&self, _: &App) -> Option<IconName> {
-        Some(provider_icon(live::PROVIDER))
+    fn tab_icon(&self, cx: &App) -> Option<IconName> {
+        Some(provider_icon(self.chat.read(cx).provider(cx)))
     }
 
     fn dedupe_key(&self, cx: &App) -> Option<SharedString> {

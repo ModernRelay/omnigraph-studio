@@ -9,8 +9,8 @@
 //! over, and after a gap (a step that was written whole into the file instead, whose write did
 //! not land) nothing later is applied, so what is read is always a state the session was in.
 //!
-//! A record holds the session's head (its title, times, model, usage and whether its agent was
-//! working) and what changed in its entries since the state it follows, as operations on the
+//! A record holds the session's head (its title, its agent, model and the agent's own
+//! conversation, times, usage and whether its agent was working) and what changed in its entries since the state it follows, as operations on the
 //! entries' kept form ([`Op`]): an entry whole, text added at a text's end, a trace's time, a
 //! step or an item of a trace. Entries, steps and items are addressed by ordinal, their place
 //! counted from the session's first entry ever, so bounds that let the earliest go
@@ -34,6 +34,17 @@ pub const CRASH_NOTICE: &str = "Studio stopped before this turn finished. Nothin
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub title: String,
+    /// The agent's program and whether the demo plays it ([`SavedSession::provider`]), with
+    /// their defaults: a record written before live execution is the demo's.
+    #[serde(default = "crate::sessions::demo_provider")]
+    pub provider: String,
+    #[serde(default = "crate::sessions::written_by_the_demo")]
+    pub demo: bool,
+    /// The model and effort chosen, by the ids its program gave ([`SavedSession::model_id`]).
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
     #[serde(default)]
@@ -43,6 +54,14 @@ pub struct Head {
     /// Its agent was working when the record was made.
     #[serde(default)]
     pub working: bool,
+    /// The provider's own conversation, whose it is and where it ran
+    /// ([`SavedSession::provider_conversation`]), held from the first record after the agent
+    /// names it.
+    #[serde(default)]
+    pub provider_conversation: Option<crate::sessions::KeptConversation>,
+    /// The folder picked for the session ([`SavedSession::folder`]).
+    #[serde(default)]
+    pub folder: Option<std::path::PathBuf>,
 }
 
 impl Head {
@@ -245,13 +264,7 @@ pub fn replay(session: &mut SavedSession, records: impl IntoIterator<Item = Reco
             replayed.stopped += 1;
             continue;
         }
-        let head = record.head;
-        next.title = head.title;
-        next.created_ms = head.created_ms;
-        next.updated_ms = head.updated_ms;
-        next.model_name = head.model_name;
-        next.usage = head.usage;
-        next.working = head.working;
+        next.set_head(record.head);
         next.journal = record.seq;
         *session = next;
         replayed.applied += 1;
@@ -378,11 +391,13 @@ pub fn records(bytes: &[u8]) -> Vec<Record> {
         .collect()
 }
 
-/// A record's line as appended: its JSON and a line's end.
-pub fn line(record: &Record) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(record).unwrap_or_default();
+/// A record's line as appended: its JSON and a line's end, or why it cannot be written; never
+/// an empty line in its place (fourth review of PR #232, finding 3).
+pub fn line(record: &Record) -> Result<Vec<u8>, String> {
+    let mut bytes = serde_json::to_vec(record)
+        .map_err(|error| format!("a step could not be written as JSON: {error}"))?;
     bytes.push(b'\n');
-    bytes
+    Ok(bytes)
 }
 
 /// The state a record's line makes, read without the rest of it.
@@ -404,9 +419,8 @@ mod tests {
             title: title.to_owned(),
             created_ms: 1,
             updated_ms: 2,
-            model_name: None,
-            usage: None,
             working,
+            ..SavedSession::empty("s").head()
         }
     }
 
@@ -477,7 +491,7 @@ mod tests {
         );
         let mut session = SavedSession::empty("s");
         session.journal = 1;
-        let bytes: Vec<u8> = records.iter().flat_map(line).collect();
+        let bytes: Vec<u8> = records.iter().flat_map(|r| line(r).unwrap()).collect();
         let replayed = replay(&mut session, super::records(&bytes));
         assert_eq!(replayed.applied, 3);
         assert_eq!(
@@ -508,11 +522,11 @@ mod tests {
             6,
             &[(0, Some(&reply("Hello, wor")), &reply("Hello, world"))],
         );
-        let mut bytes = line(&held);
-        bytes.extend(line(&next));
+        let mut bytes = line(&held).unwrap();
+        bytes.extend(line(&next).unwrap());
         bytes.extend(br#"{"seq":5,"after":4,"hea"#);
         bytes.push(b'\n');
-        bytes.extend(line(&after_gap));
+        bytes.extend(line(&after_gap).unwrap());
         let replayed = replay(&mut session, records(&bytes));
         assert_eq!(
             replayed,

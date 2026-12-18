@@ -1087,38 +1087,26 @@ impl Conversation {
     }
 
     /// The person answers question `id` with `answer`, if it is the one in front and the answer
-    /// is one it takes: the question goes, and what they chose is said as their message. An
-    /// answer is said within its question's turn, so that turn's reply so far stays above it
-    /// and what the turn writes next starts a reply of its own below it (fourth review of
-    /// #235, finding 2); a message sent for a later turn leaves the running reply as it is
-    /// ([`Self::push_user`]). The question, or `None` when refused.
+    /// is one it takes: the question goes, and what they chose is said as their message, several
+    /// options comma-separated. An answer is said within its question's turn, so that turn's
+    /// reply so far stays above it and what the turn writes next starts a reply of its own below
+    /// it (fourth review of #235, finding 2); a message sent for a later turn leaves the running
+    /// reply as it is ([`Self::push_user`]). The question, or `None` when refused.
     pub fn answer(
         &mut self,
         id: &InteractionId,
         answer: &Answer,
         now: Instant,
     ) -> Option<Question> {
-        let takes = self.question.as_ref().is_some_and(|(question, _)| {
-            question.id == *id
-                && match answer {
-                    Answer::Option(index) => *index < question.options.len(),
-                    Answer::Text(_) => question.shape.words,
-                    Answer::Skip => true,
-                }
-        });
-        if !takes {
-            return None;
-        }
+        // What it chose, as the question takes answers ([`agent_provider::Question::chosen`]).
+        let chosen = self
+            .question
+            .as_ref()
+            .filter(|(question, _)| question.id == *id)
+            .and_then(|(question, _)| question.chosen(answer))?;
         let question = self.take_question(id)?;
-        let said = match answer {
-            Answer::Option(index) => question
-                .options
-                .get(*index)
-                .map(|option| option.label.clone()),
-            Answer::Text(text) => Some(text.clone()),
-            Answer::Skip => None,
-        };
-        if let Some(said) = said {
+        if !chosen.is_empty() {
+            let said = chosen.join(", ");
             if let Some(turn) = question.id.turn
                 && let Some(index) = self.replies.remove(&turn)
             {
@@ -1308,7 +1296,10 @@ pub(crate) fn asked(request: &str, options: &[&str]) -> Question {
                 detail: None,
             })
             .collect(),
-        shape: agent_provider::AnswerShape { words: false },
+        shape: agent_provider::AnswerShape {
+            words: false,
+            several: false,
+        },
         place: None,
     }
 }
@@ -1730,6 +1721,81 @@ mod tests {
         }
     }
 
+    /// Fourth review of #235, finding 2, for a question that takes several options: what is
+    /// picked is said once, comma-separated in the options' order, below the reply that asked,
+    /// and what the turn writes next is a reply of its own below it. An answer of one option,
+    /// or of a pick twice, is refused and the question stays.
+    #[test]
+    fn an_answer_of_several_options_ends_its_turns_reply() {
+        let now = Instant::now();
+        let mut conversation = Conversation::default();
+        let turn = TurnId(1);
+        let message = |item| AgentEvent::ItemStarted {
+            turn,
+            item: ItemId(item),
+            shape: ItemShape::text(ItemKind::Message),
+        };
+        let delta = |item, text: &str| AgentEvent::ItemDelta {
+            item: ItemId(item),
+            text: text.to_owned(),
+        };
+        let mut question = asked("several", &["Red", "Green", "Blue"]);
+        question.shape.several = true;
+        question.id.turn = Some(turn);
+        let id = question.id.clone();
+        conversation.push_user("Pick".to_owned(), now);
+        for event in [
+            AgentEvent::TurnAccepted { turn },
+            AgentEvent::TurnStarted { turn },
+            message(1),
+            delta(1, "Which?"),
+            AgentEvent::QuestionAsked(question),
+        ] {
+            conversation.apply(event, now);
+        }
+        for refused in [
+            Answer::Option(0),
+            Answer::Options {
+                picked: vec![2, 2],
+                words: None,
+            },
+        ] {
+            assert!(conversation.answer(&id, &refused, now).is_none());
+            assert!(
+                conversation.question.is_some(),
+                "{refused:?} leaves it asked"
+            );
+        }
+        let picked = Answer::Options {
+            picked: vec![2, 0],
+            words: None,
+        };
+        assert!(conversation.answer(&id, &picked, now).is_some());
+        conversation.apply(message(2), now);
+        conversation.apply(delta(2, "Red and blue."), now);
+        conversation.advance(Duration::from_secs(60), now, true);
+        let shown: Vec<String> = conversation
+            .entries
+            .iter()
+            .map(|entry| match &entry.kind {
+                EntryKind::User(said) => format!("user {said}"),
+                EntryKind::Reply(reply) => format!("reply {}", reply.shown),
+                EntryKind::Trace(_) => "trace".to_owned(),
+                EntryKind::Notice { text, .. } => format!("notice {text}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "user Pick",
+                "trace",
+                "reply Which?",
+                "user Red, Blue",
+                "reply Red and blue.",
+            ]
+        );
+    }
+
     /// Fourth review of #235, finding 4: an open session lets its earliest entries go to stay
     /// within its budget. The turn the agent is on stays whole, and what it writes next, into
     /// its reply, its tools and its trace, lands where they now are.
@@ -2038,7 +2104,10 @@ mod tests {
             header: None,
             prompt: format!("{id}?"),
             options: Vec::new(),
-            shape: agent_provider::AnswerShape { words: false },
+            shape: agent_provider::AnswerShape {
+                words: false,
+                several: false,
+            },
             place: None,
         }
     }
