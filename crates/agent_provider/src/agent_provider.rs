@@ -189,7 +189,7 @@ impl Unasked {
                     .iter()
                     .map(|row| {
                         let commands = if row.unasked_whole {
-                            format!("{} (all of it)", row.program)
+                            row.program.to_owned()
                         } else {
                             let program = format!("{} ", row.program);
                             let each: Vec<String> = row
@@ -202,14 +202,14 @@ impl Unasked {
                         let asks = if row.writes_with.is_empty() {
                             String::new()
                         } else {
-                            format!(", except with {}", row.writes_with.join(" or "))
+                            format!(", unless given {}", row.writes_with.join(" or "))
                         };
-                        format!("{commands}, as {}{asks}", row.why)
+                        format!("{commands}, {}{asks}", row.why)
                     })
                     .collect();
                 Some(format!(
-                    "While other programs may control Studio, it also runs without asking: {}.",
-                    each.join("; ")
+                    "Without asking, it also runs {}.",
+                    each.join("; and ")
                 ))
             }
         }
@@ -403,7 +403,7 @@ fn ask_first_says_what_runs_without_asking() {
     let claude = ProviderId::ClaudeCode.info();
     let on = claude.details(Access::Ask, true);
     assert!(on.starts_with(claude.policy(Access::Ask).details));
-    assert!(on.contains("omnigraph-studio (all of it)"), "{on}");
+    assert!(on.contains("runs omnigraph-studio, which"), "{on}");
     for row in COMMANDS {
         for (command, does) in row.commands {
             if !row.unasked_whole && does.changes_no_data() {
@@ -412,7 +412,7 @@ fn ask_first_says_what_runs_without_asking() {
         }
     }
     assert!(!on.contains("mutate"), "{on}");
-    assert!(on.contains("except with --stats or --claim"), "{on}");
+    assert!(on.contains("unless given --stats or --claim"), "{on}");
     assert_eq!(
         claude.details(Access::Ask, false),
         claude.policy(Access::Ask).details

@@ -549,12 +549,11 @@ pub(crate) fn reach(provider: ProviderId, access: Access, demo: bool, control: b
     }
     let info = provider.info();
     let studio = if control {
-        "Studio gives it no graph, no Studio token and no Studio setting. As other programs \
-         may control Studio, it can show you things in this window with omnigraph-studio, \
-         and each message tells it what the window shows, by name and id."
+        "Studio gives it no graph, no Studio token, no Studio setting. It can show you things \
+         in this window, and each message tells it what the window shows."
     } else {
-        "Studio gives it no graph, no Studio token and no Studio setting, and, as other \
-         programs may not control Studio, nothing of this window: only what you type."
+        "Studio gives it nothing of its own: no graph, no Studio token, no Studio setting; only \
+         what you type."
     };
     Reach {
         lead: format!(

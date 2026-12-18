@@ -3448,6 +3448,34 @@ fn the_empty_conversation_keeps_the_agents_reach_behind_details(cx: &mut TestApp
         None,
         "the demo says all it needs in its lead"
     );
+
+    // While other programs may control Studio, the details say what the agent can do in this
+    // window and what runs without asking; while they may not, only what you type. The lead is
+    // the same either way: what runs without asking is never in the summary.
+    let (on, off) = (
+        crate::launch::reach(
+            agent_provider::ProviderId::ClaudeCode,
+            agent_provider::Access::Ask,
+            false,
+            true,
+        ),
+        crate::launch::reach(
+            agent_provider::ProviderId::ClaudeCode,
+            agent_provider::Access::Ask,
+            false,
+            false,
+        ),
+    );
+    assert_eq!(on.lead, off.lead);
+    let (on, off) = (on.details.unwrap(), off.details.unwrap());
+    assert!(
+        on.contains("It can show you things in this window")
+            && on.contains("Without asking, it also runs omnigraph-studio"),
+        "{on}"
+    );
+    assert!(!on.contains("only what you type"), "{on}");
+    assert!(off.ends_with("only what you type."), "{off}");
+    assert!(!off.contains("omnigraph-studio"), "{off}");
 }
 
 /// Fourth review of #235, finding 4: only a session's saved copy was bounded; an open session
