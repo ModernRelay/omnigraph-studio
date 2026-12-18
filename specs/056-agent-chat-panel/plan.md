@@ -1420,3 +1420,14 @@ blocking that is now shipped as a known gap, each still open:
   card arriving open. Offscreen before (`703da445`) and after, with a stand-in `claude` speaking
   its stream-json dialect, a stand-in login shell and the box's own Codex (signed out), on the
   dev server's Project table.
+- 2026-12-18: the owner's report, "why is it still running the demo". A new session took the
+  current one's being the demo (`new_session`, and choosing an agent in a session with turns),
+  and the dock reopens the newest session, which an earlier build had made as a demo; with the
+  header's toggle gone, every + made another demo and nothing led back to the live agent. Whether
+  a session is the demo is now its own, fixed when it is made: `live::Fresh` is `Live { provider,
+  model, effort }` or `Demo`, and only the person's `PlayDemo` (the empty conversation's button,
+  the action) makes `Demo`; `OMNIGRAPH_STUDIO_AGENT_DEMO` opens on the demo only in a debug build,
+  for snapshots and tests. A + carries the agent, model and effort over, never the demo; choosing
+  an agent in the demo starts a live session of it. Saved demo sessions stay as they are: history,
+  played as the demo when opened. Test: `a_new_session_from_the_demo_is_live` (fails on the code
+  before: "a + from the demo is live").

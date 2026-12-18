@@ -1065,10 +1065,7 @@ fn streaming_into_the_last_reply_makes_its_markdown_alone(cx: &mut TestAppContex
     let live = cx.update(|_, cx| {
         crate::live::fresh(
             &store,
-            agent_provider::ProviderId::ClaudeCode,
-            None,
-            None,
-            false,
+            crate::live::Fresh::live(agent_provider::ProviderId::ClaudeCode),
             cx,
         )
     });
@@ -1788,16 +1785,7 @@ fn the_demo_conversation_is_never_resumed_by_a_live_agent(cx: &mut TestAppContex
     let (_workspace, cx) = window(cx);
     live_agents(folder.path(), cx);
     let store = cx.update(|_, cx| store(cx).unwrap());
-    let live = cx.update(|_, cx| {
-        crate::live::fresh(
-            &store,
-            agent_provider::ProviderId::ClaudeCode,
-            None,
-            None,
-            true,
-            cx,
-        )
-    });
+    let live = cx.update(|_, cx| crate::live::fresh(&store, crate::live::Fresh::Demo, cx));
     live.update(cx, |live, cx| {
         live.attach();
         live.say(agent_provider::DEMO_PROMPT.to_owned(), cx);
@@ -2027,7 +2015,8 @@ fn a_fresh_conversation_is_held_while_its_generation_runs(cx: &mut TestAppContex
     let claude = agent_provider::ProviderId::ClaudeCode;
     let store = cx.update(|_, cx| store(cx).unwrap());
     let start = |cx: &mut VisualTestContext| {
-        let live = cx.update(|_, cx| crate::live::fresh(&store, claude, None, None, false, cx));
+        let live =
+            cx.update(|_, cx| crate::live::fresh(&store, crate::live::Fresh::live(claude), cx));
         live.update(cx, |live, cx| {
             live.attach();
             live.say(agent_provider::DEMO_PROMPT.to_owned(), cx);
@@ -2071,16 +2060,7 @@ fn a_fresh_conversation_is_held_while_its_generation_runs(cx: &mut TestAppContex
 fn accepted_work_holds_its_session_from_the_same_update(cx: &mut TestAppContext) {
     let (_workspace, cx) = window(cx);
     let store = cx.update(|_, cx| store(cx).unwrap());
-    let live = cx.update(|_, cx| {
-        crate::live::fresh(
-            &store,
-            agent_provider::ProviderId::ClaudeCode,
-            None,
-            None,
-            true,
-            cx,
-        )
-    });
+    let live = cx.update(|_, cx| crate::live::fresh(&store, crate::live::Fresh::Demo, cx));
     let id = live.read_with(cx, |live, _| live.id.clone());
     live.update(cx, |live, cx| {
         live.attach();
@@ -4693,5 +4673,60 @@ fn the_agent_panels_title_line_holds_only_open_in_tab_and_new(cx: &mut TestAppCo
     assert!(
         new.left() - open.right() <= gpui::px(studio_ui::ds::space::XXS) + gpui::px(0.5),
         "nothing between them: {open:?} {new:?}"
+    );
+}
+
+/// The owner's report of 2026-12-18 ("why is it still running the demo"): a new session took
+/// the current one's being the demo, so once the panel reopened a demo session, every + made
+/// another demo, and nothing led back to the live agent. Whether a session is the demo is its
+/// own: a + from the demo, or choosing an agent in it, gives a live session; the demo session
+/// itself stays a demo, as history does when it is opened again.
+#[gpui::test]
+fn a_new_session_from_the_demo_is_live(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let (workspace, cx) = window(cx);
+    live_agents(folder.path(), cx);
+    let panel = panel(&workspace, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.play_demo(&studio_actions::agent_chat::PlayDemo, window, cx)
+    });
+    let demo = cx.update(|_, cx| panel.read(cx).session().clone());
+    let demo_id = demo.read_with(cx, |live, _| live.id.clone());
+    assert!(
+        demo.read_with(cx, |live, _| live.demo),
+        "PlayDemo makes the demo"
+    );
+    settle(cx);
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.new_conversation(&studio_actions::agent_chat::NewConversation, window, cx)
+    });
+    let next = cx.update(|_, cx| panel.read(cx).session().clone());
+    assert_ne!(next.entity_id(), demo.entity_id(), "a new session");
+    assert!(
+        !next.read_with(cx, |live, _| live.demo),
+        "a + from the demo is live"
+    );
+
+    // The demo session, opened again, is still the demo: it is history.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.switch_session(&demo_id, window, cx)
+    });
+    let again = cx.update(|_, cx| panel.read(cx).session().clone());
+    assert!(again.read_with(cx, |live, _| live.demo), "kept as it was");
+
+    // Choosing an agent in the demo leaves it for a live session of that agent.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.choose_provider(agent_provider::ProviderId::ClaudeCode, window, cx);
+        panel.choose_provider(agent_provider::ProviderId::Codex, window, cx)
+    });
+    let chosen = cx.update(|_, cx| panel.read(cx).session().clone());
+    assert!(
+        !chosen.read_with(cx, |live, _| live.demo),
+        "an agent chosen in the demo is live"
+    );
+    assert!(
+        again.read_with(cx, |live, _| live.demo),
+        "the demo stays the demo"
     );
 }

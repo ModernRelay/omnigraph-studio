@@ -254,22 +254,58 @@ pub(crate) fn live(
     Some(live)
 }
 
-/// A new session nothing was said in, with `provider` and its `model` and `effort`.
+/// What a new session is. Whether a session is the demo is its own, fixed when it is made: a new
+/// session never takes it from another (the owner's report of 2026-12-18: a + from a demo session
+/// made another demo, so the live agent was never reached).
+pub(crate) enum Fresh {
+    /// A live session with `provider` and its `model` and `effort`: what every new session is.
+    Live {
+        provider: ProviderId,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// The demo, a recording of Claude Code: only the person starting it makes one (`PlayDemo`,
+    /// the empty conversation's button), or, in a debug build, `OMNIGRAPH_STUDIO_AGENT_DEMO` for
+    /// snapshots and tests.
+    Demo,
+}
+
+impl Fresh {
+    /// A live session with `provider`'s own model and effort.
+    pub(crate) fn live(provider: ProviderId) -> Self {
+        Fresh::Live {
+            provider,
+            model: None,
+            effort: None,
+        }
+    }
+}
+
+/// A new session nothing was said in.
 pub(crate) fn fresh(
     store: &Entity<SessionStore>,
-    provider: ProviderId,
-    model: Option<String>,
-    effort: Option<String>,
-    demo: bool,
+    what: Fresh,
     cx: &mut App,
 ) -> Entity<LiveSession> {
     let store = store.clone();
     let live = cx.new(|cx| {
         let mut live = LiveSession::new(store, new_id(), cx);
-        live.provider = provider;
-        live.model = model;
-        live.effort = effort;
-        live.demo = demo;
+        match what {
+            Fresh::Live {
+                provider,
+                model,
+                effort,
+            } => {
+                live.provider = provider;
+                live.model = model;
+                live.effort = effort;
+                live.demo = false;
+            }
+            Fresh::Demo => {
+                live.provider = ProviderId::ClaudeCode;
+                live.demo = true;
+            }
+        }
         live
     });
     register(&live, cx);

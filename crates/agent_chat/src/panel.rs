@@ -292,8 +292,16 @@ impl AgentChatPanel {
         let (live, starting) = match newest {
             Some(live) => (live, None),
             None => {
-                let demo = std::env::var_os("OMNIGRAPH_STUDIO_AGENT_DEMO").is_some();
-                let live = live::fresh(&store, ProviderId::ClaudeCode, None, None, demo, cx);
+                // Snapshots and tests only: a debug build started with this variable opens on the
+                // demo. Nothing else makes a session the demo but the person.
+                let demo = cfg!(debug_assertions)
+                    && std::env::var_os("OMNIGRAPH_STUDIO_AGENT_DEMO").is_some();
+                let what = if demo {
+                    live::Fresh::Demo
+                } else {
+                    live::Fresh::live(ProviderId::ClaudeCode)
+                };
+                let live = live::fresh(&store, what, cx);
                 let starting = (!read).then(|| live.entity_id());
                 (live, starting)
             }
@@ -639,31 +647,24 @@ impl AgentChatPanel {
 
     /// Keeps the session shown and starts a new one with the same agent (the dock's view).
     pub fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Live, always: the current session's agent, model and effort carry over, never its
+        // being the demo.
         let current = self.live.read(cx);
-        let (provider, model, effort, demo) = (
-            current.provider,
-            current.model.clone(),
-            current.effort.clone(),
-            current.demo,
-        );
-        self.new_session_with(provider, model, effort, demo, window, cx);
+        let what = live::Fresh::Live {
+            provider: current.provider,
+            model: current.model.clone(),
+            effort: current.effort.clone(),
+        };
+        self.new_session_with(what, window, cx);
     }
 
-    fn new_session_with(
-        &mut self,
-        provider: ProviderId,
-        model: Option<String>,
-        effort: Option<String>,
-        demo: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn new_session_with(&mut self, what: live::Fresh, window: &mut Window, cx: &mut Context<Self>) {
         if !self.docked {
             return;
         }
         self.persist(cx);
         // A new session asks first, whatever the last one was allowed (finding 2).
-        let live = live::fresh(&self.store, provider, model, effort, demo, cx);
+        let live = live::fresh(&self.store, what, cx);
         self.show(live, window, cx);
     }
 
@@ -695,7 +696,7 @@ impl AgentChatPanel {
             return;
         }
         self.seed_demo(cx);
-        self.new_session_with(ProviderId::ClaudeCode, None, None, true, window, cx);
+        self.new_session_with(live::Fresh::Demo, window, cx);
         self.live.update(cx, |live, cx| live.rename(DEMO_TITLE, cx));
         self.say(DEMO_PROMPT.to_owned(), cx);
     }
@@ -718,12 +719,12 @@ impl AgentChatPanel {
             self.live.update(cx, |live, cx| live.tell(why, cx));
             return;
         }
-        if live.conversation.entries.is_empty() {
+        // An agent chosen in the demo leaves it: a live session of that agent.
+        if live.conversation.entries.is_empty() && !live.demo {
             self.live
                 .update(cx, |live, cx| live.choose(provider, None, cx));
         } else {
-            let demo = live.demo;
-            self.new_session_with(provider, None, None, demo, window, cx);
+            self.new_session_with(live::Fresh::live(provider), window, cx);
         }
     }
 
