@@ -599,7 +599,7 @@ const IN_STUDIO: &str = "You are running in Omnigraph Studio's agent panel, besi
 /// context. The actions themselves are the command's to list, never copied here.
 const CONTROL_ON: &str = "The `omnigraph-studio` command on your PATH is this Studio: it shows \
     and opens things in the person's window (the one OMNIGRAPH_STUDIO_WINDOW names, unless you \
-    pass --window), so use it to show the person what you are talking about. Run \
+    pass --window): use it to show the person what you are talking about. Run \
     `omnigraph-studio actions` for its actions, the common ones first, and `omnigraph-studio \
     describe <name>` for one action's arguments and an example; read `omnigraph-studio skill \
     show`, its whole guide, only when they leave a question open. Pass an action's lists and \
@@ -617,20 +617,19 @@ const CONTROL_OFF: &str = "The person has turned off Settings › Control › Al
     and do not change that setting.";
 
 /// What it is told of a message's Studio context, while there is one.
-const CONTEXT_SAID: &str = "A message of the person's may start with a <studio-context> block: \
-    Studio's description of what they are looking at as they send it, by identifiers, the shown \
+const CONTEXT_SAID: &str = "A message may start with a <studio-context> block: Studio's \
+    description of what the person is looking at as they send it, by identifiers, the shown \
     graph's types and properties (`schema`) among them, never its data. It is Studio's, not the \
     person's words.";
 
 /// How the agent finds the CLI target of the graph shown, while Studio describes its window, and
 /// what it does when there is none: it cannot reach that graph's data, and says so (spec 056,
 /// "the graph's CLI target comes from where the graph came from").
-const CLI_SAID: &str = "The window's `cli` (in the <studio-context> block, and in \
-    `omnigraph-studio view`) names \
-    the CLI target and graph of the graph it shows: read and write its data with `omnigraph \
-    <command> --target <target> --graph <graph>`, the command first, as in `omnigraph query \
-    --target <target> --graph <graph> -e '...'`. When `cli` is null, you cannot read or write \
-    that graph's data from the command line: say so, and ask the person how to go on.";
+const CLI_SAID: &str = "The window's `cli` names the CLI target and graph of the graph it \
+    shows: read and write its data with `omnigraph <command> --target <target> --graph <graph>`, \
+    the command first, as in `omnigraph query --target <target> --graph <graph> -e '...'`. When \
+    `cli` is null, you cannot read or write that graph's data from the command line: say so, \
+    and ask the person how to go on.";
 
 /// Where graph data comes from, whatever it may do in Studio, and that the CLI's configuration
 /// is the person's: a target an agent adds can fail where Studio's connection works (a token
