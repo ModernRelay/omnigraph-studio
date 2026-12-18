@@ -1196,12 +1196,13 @@ row tooltips hang, over the composer the open menu already covers.
   CLI's read commands, from `omnigraph --help` and each command's own help, checked against
   omnigraph 0.18.1 (`query`, `schema show`, `snapshot`, `diff`, `commit list|show|changes`,
   `branch list|diff|merge-base`, `access`, `queries list`, `target list|inspect`, `lint`,
-  `catalogue`, `skill show`, `version`). `query` refuses a mutation and a branch write (checked).
+  `catalogue`, `skill show`, `version`; since 2026-12-18 `help …` and `--help` alone, "One word
+  for an action's lists and objects"). `query` refuses a mutation and a branch write (checked).
   Every command also takes `--stats <PATH>`, which writes a file, and `--claim`, which claims a
   branch, so a command carrying either still asks. Each provider's Ask-first row says how its
   program is told (`Policy::unasked`):
-  - **Claude Code** (`Unasked::BashRules`): `--allowedTools` with `Bash(<command> *)` for each,
-    and an ask rule `Bash(omnigraph * <option>*)` for each option that writes, in Studio's own
+  - **Claude Code** (`Unasked::BashRules`): `--allowedTools` with `Bash(<command> *)` for each
+    (the exact `Bash(<command>)` for one known only alone, `omnigraph --help`), and an ask rule `Bash(omnigraph * <option>*)` for each option that writes, in Studio's own
     `--settings` JSON. Claude Code has no flag for ask rules, an ask rule wins over an allow
     rule, and `--setting-sources ""` still keeps every settings file of the person's away.
     Checked with 2.1.328: `omnigraph version` and `omnigraph-studio actions` ran,
@@ -1284,6 +1285,38 @@ row tooltips hang, over the composer the open menu already covers.
   next; a write the CLI adds under a command not listed is said as unknown, never as a read.
   What it trades away: Codex's commands that come wrapped in a shell (`bash -lc …`) are said as
   unknown.
+- **Decided (2026-12-18): one word for an action's lists and objects.** Evidence: in the
+  stress test, with `omnigraph-studio` pre-approved, the agent's `omnigraph-studio do
+  studio_graph::ShowSetInCards title='…' type_name=Project filters='[{…}]' sort='{…}'` still
+  asked. It wrote what it was taught: `describe` said `filters=<array as JSON> sort=<SavedSort as
+  JSON>` and the skill gave `view='{"name": "No owner", "type": "Project"}'`. Headless probes of
+  Claude Code 2.1.328 in manual mode with `Bash(omnigraph-studio *)` allowed: `describe x --args
+  '{"a":1,"b":2}'`, `--args '{"sort":{"a":1,"b":2},"filters":[{"p":"s","op":"eq"}]}'`, `sort='{"a":1}'`
+  (no comma), `--args '["a"]'` and `omnigraph-studio actions; omnigraph version` ran without
+  asking; `sort='{"a":1,"b":2}'`, `filters='[{"a":1,"b":2}]'` and `--args='{"a":1,"b":2}'` asked
+  ("Brace expansion": a quote that begins inside a word with `{…,…}` in it), as did a heredoc
+  and `omnigraph --help` (options first, so no `Bash(omnigraph <command> *)` rule matched).
+  Specific form, not chosen: tell the panel's agent to avoid `key='{…}'`, or allow the command
+  under another rule. General form, chosen: what every agent is taught is the form that passes.
+  The client's arguments line puts the arguments whose values are lists or objects in one
+  `--args '{…}'` word (`[--args '{"filters": <array>, "sort": <SavedSort>, "ids": <array>}']`),
+  and the example line, a call that makes sense as it is, gives the required ones there, or, when
+  none is required, only the first optional one in the schema's order (two may be alternatives,
+  as `ShowSetInCards`' `filters` and `ids` are), a list with one item and a property that takes
+  any value a text placeholder; every example line passes its schema; text, numbers and booleans stay `key=value`. `describe`, `actions` and the
+  skill read these lines, the skill's advice gives `--args '{"view": {…}}'` and says why in a
+  clause, and the panel's instructions add one sentence. The client still reads `key=value` for
+  any kind, `--args` first and each `key=value` over it, so nothing that worked stops working.
+  The `omnigraph` row reads `help …` (clap's help subcommand prints the help of the commands it
+  names and runs none, checked with 0.18.1) and `--help` alone, under the exact rule
+  `Bash(omnigraph --help)`. A write's own `--help` stays a write: Studio has not proved of each
+  command that its help flag stops it before it runs, so the table claims only what its words
+  show. No heredoc or standard-input
+  path. Against: an action's arguments are now written two ways on one line. What it trades
+  away: a text value holding `{…,…}` (a title) is still passed `key='…'` and may still ask; an
+  example shows one optional list or object, so the others are learned from the arguments line
+  and the schema; and Claude Code's heuristic, not a documented rule, is what the form is shaped
+  by.
 - A streamed word rebuilds every row on screen. That is bounded by the screen, not by the
   history, and measured (Decisions).
 - Keeping a change takes, on the main thread, the kept form of each entry it changed, whole: a
@@ -1820,6 +1853,21 @@ blocking that is now shipped as a known gap, each still open:
   the person's CLI configuration. "Make a file called notes.txt …": Claude Code's Write card; the
   person's Deny, pressed as a key with the agent's cards tab in front, declined it, and nothing
   was written. Screenshots in the PR.
+- 2026-12-18: one word for an action's lists and objects (the decision above). Before and after
+  `omnigraph-studio describe studio_graph::ShowSetInCards`: `/persist/split/cmd236/`. Tests, each
+  failing without its change (checked by putting each back): `studio_control`
+  `lists_and_objects_are_given_in_one_args_word` (`ShowSetInCards`' and `CreateView`'s arguments
+  and example lines, `OpenViewAt`'s unchanged, no `='{` or `='[` in any offered action's lines,
+  no example with two optional lists or objects, every example line split as a shell splits it
+  read by the client and passing its schema) and
+  `the_skill_lists_what_the_registry_offers` (the `--args` advice, no `='{`); `agent_provider`
+  `the_agent_is_told_where_it_runs_and_what_it_may_do_there` (the sentence),
+  `a_command_is_said_to_do_what_the_table_says` (`--help` and `help …` read, `mutate --help`
+  writes, `--help mutate` unknown), `what_runs_without_asking_is_what_changes_no_data` (only
+  `omnigraph --help` alone) and `claude.rs`
+  `ask_first_allows_studio_and_cli_reads_only_while_control_is_on` (`Bash(omnigraph --help)`,
+  `Bash(omnigraph help *)`, no `--help *`); `no_write_is_allowed_without_asking` adds
+  `mutate --help` and `--help mutate`.
 - 2026-12-18: the text and layout pass (above). New tests, each run against the code without
   its change and failing there: `a_tooltip_hangs_clear_of_its_region` (`studio_ui`, the
   placement), `a_title_wraps_to_two_lines_then_ends_with_its_whole_text_on_hover` and

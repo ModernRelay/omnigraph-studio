@@ -373,7 +373,10 @@ set and not empty: Studio's agent panel sets it for its agent, to the panel's wi
 
 `omnigraph-studio help` prints the commands. The client reads `key=value` by the type the
 action's schema gives the key, text as it is and anything else as JSON, over `--args`, and checks
-the arguments against the schema before it calls. It reads the running Studio's registry
+the arguments against the schema before it calls. `actions`, `describe` and the skill show text,
+numbers and booleans as `key=<kind>`, and arguments whose values are lists or objects together
+in one `--args '{…}'` word, which their example lines use too (spec 056, "One word for an
+action's lists and objects"). It reads the running Studio's registry
 revision from `help`, says so when it is another build's, and sends no `do` when `help`
 fails. It trusts only an answer it can tie to its call: one line within the control socket's cap, under
 the call's id (or `busy`, under none), with exactly one of a result and an error. It waits for
