@@ -206,8 +206,8 @@ pub fn read_session(dir: &Path, id: &str) -> ReadOne {
             {
                 Some(version) if version != u64::from(VERSION) => {
                     return ReadOne::Refused(format!(
-                        "A session was saved by another release of Studio (format {version}). \
-                         This one leaves it as it is."
+                        "A session from another release of Studio (format {version}) is left \
+                         as it is."
                     ));
                 }
                 _ => {}
@@ -344,8 +344,8 @@ pub fn read(dir: &Path) -> Loaded {
             return Loaded::empty(
                 Kept::Refused,
                 Some(format!(
-                    "Studio could not read your sessions ({error}). They are left as they are, \
-                     and new ones are not saved until Studio is restarted and can read them."
+                    "Studio could not read your sessions ({error}). Nothing is saved until \
+                     Studio restarts and can read them."
                 )),
             );
         }
@@ -555,8 +555,8 @@ impl Writes {
                 }
                 Err(error) => {
                     let said = format!(
-                        "Studio could not save a session ({error}). What you see is kept while \
-                         Studio runs, and saved again with your next change."
+                        "Studio could not save a session ({error}). It tries again at your \
+                         next change."
                     );
                     writes.set_failed(&id, Some(said.clone()));
                     Err(said)

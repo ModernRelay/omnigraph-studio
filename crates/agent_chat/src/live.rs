@@ -1001,10 +1001,7 @@ impl LiveSession {
                     let now = studio_motion::now(cx);
                     self.conversation.push(
                         EntryKind::Notice {
-                            text: format!(
-                                "This message was not sent: Studio could not keep it on disk \
-                                 first. {why}"
-                            ),
+                            text: format!("Not sent: Studio could not save it first. {why}"),
                             error: true,
                         },
                         now,
@@ -1285,4 +1282,5 @@ pub(crate) fn persist_all(sessions: &[Entity<LiveSession>], cx: &mut App) {
 }
 
 /// What a conversation says of the turn Studio's quit cut off.
-pub(crate) const QUIT_NOTICE: &str = "Studio quit while the agent was working: this turn did not finish, and nothing was sent again.";
+pub(crate) const QUIT_NOTICE: &str =
+    "Studio quit before this turn finished. Nothing was sent again.";
