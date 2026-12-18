@@ -3310,7 +3310,14 @@ fn the_panels_tooltips_cover_neither_the_card_nor_the_composer(cx: &mut TestAppC
     settle(cx);
     let card = cx.debug_bounds("request-card").expect("the approval");
     let composer = cx.debug_bounds("agent-composer").expect("the composer");
-    for control in ["agent-allow", "request-card-details-toggle", "agent-folder"] {
+    // #235's controls, then #238's: the composer's pills and the folder under it.
+    for control in [
+        "agent-allow",
+        "request-card-details-toggle",
+        "agent-folder",
+        "agent-model-select",
+        "agent-access-select",
+    ] {
         let at = cx.debug_bounds(control).expect(control).center();
         cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
         cx.executor()
@@ -3330,6 +3337,111 @@ fn the_panels_tooltips_cover_neither_the_card_nor_the_composer(cx: &mut TestAppC
         );
         cx.run_until_parked();
     }
+}
+
+/// The access pill's tooltip is its policy's summary and nothing more (spec 056, text pass of
+/// 2026-12-18): it was a paragraph of some ninety words, "Running as told at its start: ...",
+/// that lay over the approval card. One short sentence takes a line or two of the tooltip.
+#[gpui::test]
+fn the_access_tooltip_says_only_its_summary(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        hermetic(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let _panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    // The title of a control's tooltip, hovered.
+    let tip_title = |control: &'static str, cx: &mut VisualTestContext| {
+        let at = cx.debug_bounds(control).expect(control).center();
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let title = cx
+            .debug_bounds("tooltip-title")
+            .unwrap_or_else(|| panic!("{control} shows its tooltip"));
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(1.), gpui::px(1.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        title
+    };
+    // "Agent and model": one line.
+    let line = tip_title("agent-model-select", cx).size.height;
+    let access = tip_title("agent-access-select", cx).size.height;
+    assert!(
+        access <= line * 3.,
+        "the access tooltip is a sentence of a few lines, not a paragraph: {access:?}, a line \
+         {line:?}"
+    );
+}
+
+/// What the agent can reach leads the empty conversation in a sentence or two, its access's
+/// summary among them; the rest (what it does without asking, when it starts, what Studio
+/// gives it) is behind one Details disclosure, closed until opened (spec 056, text pass of
+/// 2026-12-18).
+#[gpui::test]
+fn the_empty_conversation_keeps_the_agents_reach_behind_details(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        studio_theme::init_test(cx);
+        hermetic(cx);
+        editor::init(cx);
+        crate::init_with_store(SessionStore::in_memory(), cx);
+    });
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    let _panel = panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.show_panel(crate::PANEL_ID, window, cx)
+    });
+    settle(cx);
+    assert!(
+        cx.debug_bounds("agent-reach-details").is_none(),
+        "the details are closed until opened"
+    );
+    let toggle = cx
+        .debug_bounds("agent-reach-details-toggle")
+        .expect("the empty conversation has its Details");
+    cx.simulate_click(toggle.center(), gpui::Modifiers::none());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("agent-reach-details").is_some(),
+        "opened, they show"
+    );
+
+    let reach = crate::launch::reach(
+        agent_provider::ProviderId::ClaudeCode,
+        agent_provider::Access::Ask,
+        false,
+    );
+    let policy = agent_provider::ProviderId::ClaudeCode
+        .info()
+        .policy(agent_provider::Access::Ask);
+    assert!(reach.lead.contains(policy.summary), "{reach:?}");
+    let details = reach.details.expect("a live agent has details");
+    assert!(
+        details.contains(policy.details) && !reach.lead.contains(policy.details),
+        "the policy's details are behind the disclosure, not in the lead: {details}"
+    );
+    assert_eq!(
+        crate::launch::reach(
+            agent_provider::ProviderId::ClaudeCode,
+            agent_provider::Access::Ask,
+            true
+        )
+        .details,
+        None,
+        "the demo says all it needs in its lead"
+    );
 }
 
 /// Fourth review of #235, finding 4: only a session's saved copy was bounded; an open session
@@ -3556,7 +3668,7 @@ fn a_picked_folder_whose_path_is_not_text_is_not_taken(cx: &mut TestAppContext) 
     live.read_with(cx, |live, _| {
         assert_eq!(live.folder, None, "not taken");
         assert!(
-            format!("{:?}", live.conversation.entries).contains("path is text"),
+            format!("{:?}", live.conversation.entries).contains("path is not text"),
             "said"
         );
     });
@@ -4059,7 +4171,7 @@ fn the_menu_offers_what_each_agent_said_and_marks_studios_list(cx: &mut TestAppC
     assert_eq!(
         claude.note("Claude Code"),
         Some((
-            "Studio's list: Claude Code did not say which models it has".to_owned(),
+            "Studio's list: Claude Code gave none".to_owned(),
             Some("It did not answer in time.".to_owned())
         ))
     );

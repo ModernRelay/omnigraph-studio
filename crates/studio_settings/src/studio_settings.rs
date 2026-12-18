@@ -470,14 +470,11 @@ pub struct ModelSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AgentSettings {
-    /// Lets the agent panel start Claude Code or Codex on this computer when you send a message.
-    /// They read files and, when you allow it, run commands and change files in the session's
-    /// working folder. Off, the panel only plays its demo.
+    /// Start Claude Code or Codex on this computer when you send a message. Off, the agent
+    /// panel only plays its demo.
     #[schemars(title = "Run local agents")]
     pub live: bool,
-    /// The folder a new session's agent works in, until you pick another for the session under
-    /// its composer. Unset, Studio's own folder: Omnigraph Studio in your Documents, made when an
-    /// agent first starts there.
+    /// Where a new session's agent works. Unset: Omnigraph Studio in your Documents.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(title = "Working folder")]
     pub folder: Option<std::path::PathBuf>,

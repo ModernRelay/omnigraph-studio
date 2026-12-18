@@ -317,8 +317,8 @@ pub(crate) fn enter(cwd: &Path, make: bool) -> Result<(), String> {
     })?;
     if now != cwd {
         return Err(format!(
-            "The working folder {} now leads to {}, not to the folder Studio checked, so Studio \
-             started nothing. Pick the folder again under the composer.",
+            "The working folder {} now leads to {}, so Studio started nothing. Pick the folder \
+             again under the composer.",
             cwd.display(),
             now.display()
         ));
