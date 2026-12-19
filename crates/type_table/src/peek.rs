@@ -48,6 +48,7 @@ use crate::model::{
 };
 use crate::offers::Offers;
 use crate::suggest;
+use crate::write::{KeyRead, branch_moved, edge_taken_message, key_unread_notice, read_key};
 use gq_language::input::same_value;
 use graph_client::api::{ChangeOutput, ReadOutput};
 use graph_client::{BlobCell, BlobMeta, HistoricalGap, PropertyThen, ReadError, WriteOutcome};
@@ -4066,6 +4067,31 @@ impl NodePeek {
                 }
             }
         }
+        // Adding a keyed edge whose key an edge already holds would replace that edge, its
+        // values with it (spec 004): its key is read first, and an edge without a key has none.
+        // With the read, what the group says when an edge holds the key.
+        let key_read = match &change {
+            EdgeChange::Add(other) => {
+                let (from, to) = match group.direction {
+                    Direction::Outgoing => (id.as_str(), other.as_str()),
+                    Direction::Incoming => (other.as_str(), id.as_str()),
+                };
+                match builder::edge_key_taken(&schema, &group.edge, from, to, &[]) {
+                    Ok(check) => check.zip(schema.edge(&group.edge)).map(|(check, edge)| {
+                        let verb = ("Adding", "added");
+                        let taken = edge_taken_message(&self.branch, edge, from, to, verb);
+                        (check, taken)
+                    }),
+                    Err(error) => {
+                        self.group_notices
+                            .insert(index, Notice::new(Tone::Invalid, error.to_string()));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            EdgeChange::Remove(_) => None,
+        };
         let branch = self.branch.clone();
         let other = match &change {
             EdgeChange::Add(other) => other.clone(),
@@ -4088,10 +4114,45 @@ impl NodePeek {
             let mut landed = 0;
             for (query, step) in built {
                 let description = format!("{} {edge} of {id} · {other}", step.verb());
+                // The addition of a keyed edge goes only once its key was read as free at the
+                // branch's head (after the removal, for a replace), bound to the commit of
+                // that read: an edge that takes the key in between moves the branch, and the
+                // server refuses the addition. Nothing is sent again.
+                let mut read_at = None;
+                if matches!(step, EdgeStep::Add | EdgeStep::ReplaceAdd)
+                    && let Some((check, taken)) = &key_read
+                {
+                    let read = AsyncApp::update(cx, |cx| read_key(&session, &branch, check, cx));
+                    let unsent = match read.await {
+                        KeyRead::Free(commit) => {
+                            read_at = Some(commit);
+                            None
+                        }
+                        KeyRead::Taken(_) => Some(Notice::new(Tone::Invalid, taken.clone())),
+                        KeyRead::Unread(why) => Some(key_unread_notice(&branch, &why)),
+                    };
+                    if let Some(notice) = unsent {
+                        ended = Some(EdgeWritten::NotWritten(notice));
+                        break;
+                    }
+                }
+                let bound = read_at.is_some();
                 let write = session.update(cx, |session, cx| {
-                    session.write_on(&branch, &query, None, description, None, cx)
+                    session.write_on(&branch, &query, read_at, description, None, cx)
                 });
-                match edge_written(&write.await, &branch, step) {
+                let outcome = write.await;
+                let written = if bound && branch_moved(&outcome) {
+                    EdgeWritten::NotWritten(Notice::new(
+                        Tone::Conflict,
+                        format!(
+                            "Nothing was written: {branch} changed while the relationship was \
+                             being added. Add it again to check the key again."
+                        ),
+                    ))
+                } else {
+                    edge_written(&outcome, &branch, step)
+                };
+                match written {
                     EdgeWritten::Saved { commit, parent } => {
                         if landed == 0 {
                             first_parent = parent.clone();
@@ -9067,6 +9128,125 @@ mod tests {
             view.groups[0].count = Loadable::Loaded(0);
             assert_eq!(view.replace_refusal(0), None);
         });
+    }
+
+    /// Adding a keyed relationship the node already has would replace it, its values with it:
+    /// Omnigraph takes an insert of a key that exists as a replacement (measured on 0.18.1,
+    /// spec 004). So "+" reads the key first at the head of the branch: taken, nothing is sent
+    /// and the group says which one is there; unread, nothing is sent and it says why; free,
+    /// the addition goes bound to the commit of that read, and a branch that moved under it
+    /// (a 412) is told as nothing written, with nothing sent again. A relationship without a
+    /// key has none to read: the same pair again is a second edge, added unread and unbound.
+    #[gpui::test]
+    async fn a_keyed_relationship_is_added_only_where_its_key_is_free(cx: &mut TestAppContext) {
+        use crate::test_support::{branch_moved, committed, session_served_writing};
+        const RATED: &str = "node Person {\n  slug: String @key\n  name: String\n}\n\
+            edge Rated: Person -> Person {\n  stars: I32?\n  @key(@src, @dst)\n}\n\
+            edge Role: Person -> Person {\n  kind: String\n  @key(@src, @dst, kind)\n}\n\
+            edge Knows: Person -> Person\n";
+        // What the node's page reads, with a Rated from p1 to p2 already there; `p7`'s key
+        // cannot be read.
+        let answer = |request: &Value| match request["name"].as_str() {
+            Some("studio_node") => json!([{ "n": { "@id": "p1", "slug": "p1", "name": "Ada" } }]),
+            Some("studio_edge_key_taken") if request["params"]["to"] == "p2" => {
+                json!([{ "id": "[\"p1\",\"p2\"]" }])
+            }
+            Some("studio_edge_key_taken") if request["params"]["to"] == "p7" => {
+                json!({ "refuse": "policy denied the read", "forbidden": true })
+            }
+            _ => json!([]),
+        };
+        // (the relationship, the node added, the write's answer, what the group says)
+        let cases = [
+            (
+                "Rated",
+                "p2",
+                (200, committed("c3", "c2")),
+                Some((
+                    Tone::Invalid,
+                    "main already has a Rated from p1 to p2. Adding it again would replace that \
+                     one, so nothing was added.",
+                )),
+            ),
+            (
+                "Rated",
+                "p7",
+                (200, committed("c3", "c2")),
+                Some((
+                    Tone::Refused,
+                    "Not sent: the key could not be read on main. policy denied the read (403). \
+                     Nothing was written.",
+                )),
+            ),
+            ("Rated", "p9", (200, committed("c3", "c2")), None),
+            (
+                "Rated",
+                "p9",
+                branch_moved("c2", "c3"),
+                Some((
+                    Tone::Conflict,
+                    "Nothing was written: main changed while the relationship was being added. \
+                     Add it again to check the key again.",
+                )),
+            ),
+            ("Knows", "p2", (200, committed("c3", "c2")), None),
+            // A key that names a property cannot be read, or added, without its value, which
+            // the "+" has no field for: nothing is read or sent.
+            (
+                "Role",
+                "p2",
+                (200, committed("c3", "c2")),
+                Some((
+                    Tone::Invalid,
+                    "A new Role needs a value for kind, which is part of its key",
+                )),
+            ),
+        ];
+        for (edge, to, written, said) in cases {
+            let unsent = matches!(said, Some((Tone::Invalid | Tone::Refused, _)));
+            let (session, writer, served, sent) =
+                session_served_writing(RATED, answer, move |_| written.clone(), cx);
+            writer.commit("c2", Vec::new());
+            let (view, cx) = page(session, cx);
+            let index = view.read_with(cx, |view, _| {
+                let outgoing = |group: &Group| {
+                    group.group.edge == edge && group.group.direction == Direction::Outgoing
+                };
+                view.groups.iter().position(outgoing).expect("the group")
+            });
+            view.update_in(cx, |view, window, cx| {
+                view.write_edge(index, EdgeChange::Add(to.into()), None, window, cx);
+            });
+            cx.run_until_parked();
+            let reads = served.sent("studio_edge_key_taken");
+            let keyed = edge == "Rated";
+            assert_eq!(reads.len(), usize::from(keyed), "{edge} {to}: {reads:?}");
+            if keyed {
+                assert_eq!(reads[0]["branch"], "main", "the head of the branch");
+                assert_eq!(reads[0]["params"], json!({ "from": "p1", "to": to }));
+            }
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), usize::from(!unsent), "{edge} {to}: {sent:?}");
+            if !unsent {
+                let bound = sent[0].get("if_graph_commit").and_then(Value::as_str);
+                assert_eq!(
+                    bound,
+                    keyed.then_some("c2"),
+                    "{edge} {to}: bound to the read"
+                );
+            }
+            view.read_with(cx, |view, _| {
+                let notice = view
+                    .group_notices
+                    .get(&index)
+                    .map(|n| (n.tone, n.message.as_str()));
+                assert_eq!(notice, said, "{edge} {to}");
+                assert!(
+                    view.edge_writes.is_empty(),
+                    "{edge} {to}: the group is free again"
+                );
+            });
+        }
     }
 
     /// A relationship write whose commit is on no branch (a proposal or a snapshot), or of a

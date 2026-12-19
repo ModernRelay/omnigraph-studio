@@ -326,6 +326,26 @@ high bit set, which is no `int64`: the edge server answered one with
 format), so a client generated from it decodes every answer the server sends. *Waits:* 004,
 007. *Today:* Studio decodes them as `u64`; its contract tests compare field names only.
 
+**E67. An insert that never replaces.** A GQ `insert` of a node or an edge whose `@key` an
+entity already holds is an upsert by its derived id (`docs/user/mutations/index.md:84-85` at
+`v0.18.1`): the server answers 200 with one entity affected, and the row keeps its id and its
+edges and loses every value the insert does not name. Sent to 0.17.1 and 0.18.0 on 2026-12-06
+and to 0.18.1 on 2026-12-19 (spec 004's validation log): a node inserted again by its key lost
+its other properties and its Blob, and a keyed edge inserted again lost its values, for a
+single, a composite and an integer key alike. No mutation refuses it. A load in `append` mode
+does (`POST /load/ndjson?mode=append`: 409 `conflict` with `key_conflict` naming the entity,
+`effects: none`; `docs/user/mutations/index.md:129` and `:335`, "it never silently becomes an
+upsert"), but a load is another route with another encoding of values, and it is not a
+statement a mutation can hold beside others. Add a create-only insert to GQ (a statement or a
+modifier, as `insert … if absent`) that the server refuses with the same `key_conflict` and
+`effects: none`, the whole mutation with it. Engine rule: decided in the publication that
+writes, so no commit between a client's read and its insert matters, and the upsert stays what
+a plain `insert` means. *Waits:* 004. *Today:* before a dialog or the inspector inserts a node
+of a keyed type or a keyed edge, Studio reads the key at the branch head, sends nothing when an
+entity holds it, and binds the insert to that read's commit (`Omnigraph-If-Graph-Commit`), so
+any commit to the branch in between refuses it (a 412), whether or not it took the key (E48
+would narrow that), and the person inserts again.
+
 ### Reading changes
 
 Measured on the hosted personal graph (server `0.14.1-edge+7711e4a`, a read-only token, from the
@@ -749,6 +769,7 @@ Then engine changes still open:
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
+| 2026-12-19 | An insert of a key that exists replaces the entity, and only a load refuses one (E67) | Omnigraph `docs/user/mutations/index.md` (Insert and update identity, the load modes, Limits and conflicts) and `docs/user/schema/index.md` (Constraints, IDs) at `v0.18.1`; `crates/omnigraph-compiler/src/schema/parser.rs` `validate_type_constraints` at `d0d3d7ea` (one `@key` a type, an edge's with both ends, members non-null and no list); inserts and an append load sent to a `v0.18.1` server on `script/dev-server`'s recipe with a scratch graph of every key shape (spec 004's validation log, 2026-12-19) | Every `insert` of an existing key answered 200 and replaced the entity; an unkeyed edge's added a second edge; `POST /load/ndjson?mode=append` of an existing key answered 409 `key_conflict` with `effects: none` and wrote nothing. Filed as E67 |
 | 2026-11-18 | What a gallery of Blob values cannot ask contract 0.14 (E55 to E59) | The `v0.15.0` OpenAPI document's `blobGet` and `blobStat`; `HEAD`, ranged `GET`, a write to another row, a `T7` filter and a branch diff sent with curl to a `v0.15.0` release server on `script/dev-server`'s cluster (spec 035's validation log) | No preview, listing or batch route; `content-type: application/octet-stream` always; an unchanged value's ETag moved after another row's write; `is not null` on a Blob refused with `T7`; a changed Blob carried whole in both diff images. Filed as E55 to E59 |
 | 2026-11-18 | What `v0.15.0` resolves, and a validation refusal's disposition (E9, E35 to E38, E54) | `docs/releases/v0.15.0.md` at the tag; `gh issue view` 969, 970, 972, 1157; mutations sent with curl to `v0.14.0` and `v0.15.0` release servers serving `script/dev-server`'s cluster plus a `MemberOf: Member -> Team @card(1..)` edge | E9 landed (#1012); E35 partly (#1201, #969 closed); #970, #972, #1157 open. A lone `Member` insert: 0.14 commits it, 0.15 answers 400 `@card violation … (min 1)` with `effects: unknown, action: reconcile`; with its `MemberOf` in the same mutation both commit. Deleting a required edge and an edge to a missing node answer the same disposition on both releases: E54 |
 | 2026-11-17 | Omnigraph `v0.15.0` needs no engine change from Studio | `openapi.json` at `v0.15.0` diffed with `v0.14.0`'s; the release notes (`gh release view v0.15.0`) | Contract still 0.14; no path, field or enum value removed; new fields (`ranking`, `details`, `client_id`) optional, one new error code (`not_admitted`). No new ID |

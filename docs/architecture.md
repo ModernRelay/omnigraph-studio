@@ -82,7 +82,10 @@ Property writes are bound by value: their `where` names each value read, so a co
 changed nothing they set does not refuse them. A list cannot be compared in a `where`, so a
 write that sets one is bound to a commit holding the values read
 (`POST /mutate/if-graph-commit`), read again at the head when the view's pin is not it; a
-write that matched nothing, or a 412, reopens the draft.
+write that matched nothing, or a 412, reopens the draft. An insert is bound to a commit too:
+Omnigraph takes an insert of a key that exists as that row's replacement, so a dialog or the
+inspector reads the key of a keyed type at the branch's head first, sends nothing when a row
+holds it, and sends the insert bound to the commit that read was answered at (spec 004).
 
 ## The window frame
 

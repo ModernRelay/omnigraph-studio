@@ -1,7 +1,9 @@
 //! Insert-row and delete-row dialogs (spec 004), for nodes and edges. Each names the branch it
 //! writes to; a delete lists everything it removes, is confirmed with ↵ and offers Undo, or says
 //! plainly that it cannot be undone (constitution IV). None retries; a refused or unknown outcome
-//! keeps the form.
+//! keeps the form. An insert never replaces: Omnigraph takes an insert of a key that exists as
+//! that row's replacement, so a keyed insert is sent only once its key was read as free at the
+//! head of its branch, bound to the commit of that read ([`insert_if_free`]).
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,6 +23,7 @@ use ui::prelude::*;
 use crate::model::{Notice, SaveResult, TableKind, Tone, parse_input, save_result};
 use crate::offers::Offers;
 use crate::suggest;
+use crate::write::{KeyRead, branch_moved, edge_taken_message, key_unread_notice, read_key};
 use studio_actions::table::{SelectNextSuggestion, SelectPreviousSuggestion};
 use studio_ui::ds::{
     ModalHeader, Variant, action_button, cancel_button, modal, modal_body, modal_footer,
@@ -117,11 +120,27 @@ trait InsertForm: EventEmitter<DismissEvent> + Sized + 'static {
     fn fields_mut(&mut self) -> &mut Vec<Field>;
     /// Whether its write is under way, and why the last one did not land.
     fn outcome_mut(&mut self) -> (&mut bool, &mut Option<Notice>);
+    /// Whether the key it inserts is being read first, and that read ([`insert_if_free`]).
+    fn key_read_mut(&mut self) -> (&mut bool, &mut Option<Task<()>>);
+    /// What the form holds, field by field: an insert is of the form as it was when its key
+    /// was read.
+    fn typed(&self, cx: &App) -> Vec<String>;
+    /// Says, where the form shows its key, that the row `id` already holds it on the branch.
+    fn key_taken(&mut self, id: String, cx: &App);
+    /// The node that holds the key the form names, as (type, id), while the form says so: the
+    /// dialog offers to open it.
+    fn holder(&self) -> Option<(String, String)> {
+        None
+    }
+    /// A field of the key was edited: what the form said of the key it held is no longer so.
+    fn key_edited(&mut self) {}
     /// The dialog's title: "New" and the type.
     fn title(&self) -> String;
     /// The branch the insert writes to.
     fn branch(&self) -> &str;
     fn session(&self) -> &Entity<GraphSession>;
+    /// The table the dialog was opened from.
+    fn table(&self) -> &TableLink;
     /// Why nothing can be inserted here (the credential may not write), if so.
     fn blocked(&self) -> Option<&str>;
     /// Inserts what the form holds.
@@ -149,6 +168,14 @@ trait InsertForm: EventEmitter<DismissEvent> + Sized + 'static {
         shown
             .as_ref()
             .is_some_and(|notice| notice.tone == Tone::Unknown)
+    }
+
+    /// Drops the read of the key, when one is out: nothing is sent for it.
+    fn stop_key_read(&mut self) {
+        let (reading, read) = self.key_read_mut();
+        if std::mem::take(reading) {
+            *read = None;
+        }
     }
 
     /// The form changed: an unknown outcome no longer holds Insert back.
@@ -204,10 +231,15 @@ fn property_fields<T: InsertForm>(
                 &editor,
                 |this: &mut T, editor, event: &EditorEvent, cx| {
                     if let EditorEvent::BufferEdited = event {
+                        let mut key = false;
                         for field in this.fields_mut() {
                             if field.editor == editor {
                                 field.error = None;
+                                key = field.property.is_key;
                             }
+                        }
+                        if key {
+                            this.key_edited();
                         }
                         this.form_changed();
                         cx.notify();
@@ -242,26 +274,102 @@ fn field_values(fields: &mut [Field], cx: &App) -> Option<Vec<(String, Value)>> 
     valid.then_some(values)
 }
 
+/// What an insert dialog sends, and how it reads back.
+struct Insert {
+    query: BuiltQuery,
+    description: String,
+    /// The row the table shows where it sorts once the insert commits: its key and values.
+    row: (Option<String>, Map<String, Value>),
+    /// Why an insert that matched nothing inserted nothing.
+    no_match: &'static str,
+    /// What the dialog inserts, as its notices name it: a row, a relationship.
+    what: &'static str,
+}
+
+/// Sends `insert` so that it never replaces a row (spec 004). Omnigraph takes an insert of a
+/// key that exists as that row's replacement: the row keeps its id and its relationships and
+/// loses every value the insert does not name. So `check`, the read of the key the insert
+/// names, goes first, at the head of the branch the dialog was opened on, while the dialog
+/// waits:
+///
+/// - a row holds the key: nothing is sent, and the form says so where it shows the key;
+/// - the read did not say (it failed, was refused, named no commit): nothing is sent, and the
+///   form says why;
+/// - the key is free: the insert goes, bound to the commit the read was answered at, so a row
+///   that takes the key in between moves the branch and the server refuses the insert.
+///
+/// Without a `check` (a type with no key, whose every insert is a new row with an id the
+/// server gives it) the insert goes at once, unbound. Closing the dialog while the key is read
+/// drops the read, and a form changed meanwhile is not the one whose key was read: either way
+/// nothing is sent, and the next ↵ reads again.
+fn insert_if_free<F: InsertForm + ModalView>(
+    this: &mut F,
+    check: Option<BuiltQuery>,
+    insert: Insert,
+    window: &mut Window,
+    cx: &mut Context<F>,
+) {
+    let (session, table) = (this.session().clone(), this.table().clone());
+    let branch = this.branch().to_owned();
+    let Some(check) = check else {
+        send_insert(&session, table, branch, insert, None, window, cx);
+        return;
+    };
+    let read = read_key(&session, &branch, &check, cx);
+    let typed = this.typed(cx);
+    let task = cx.spawn_in(window, async move |this, cx| {
+        let read = read.await;
+        this.update_in(cx, |this, window, cx| {
+            *this.key_read_mut().0 = false;
+            cx.notify();
+            if this.typed(cx) != typed {
+                return;
+            }
+            match read {
+                KeyRead::Free(commit) => {
+                    send_insert(&session, table, branch, insert, Some(commit), window, cx)
+                }
+                KeyRead::Taken(id) => this.key_taken(id, cx),
+                KeyRead::Unread(why) => {
+                    *this.outcome_mut().1 = Some(key_unread_notice(&branch, &why))
+                }
+            }
+        })
+        .ok();
+    });
+    let (reading, kept) = this.key_read_mut();
+    *reading = true;
+    *kept = Some(task);
+    cx.notify();
+}
+
 /// Sends an insert on `branch`, the branch the dialog was opened on, which its checks read,
-/// and closes the dialog: the person goes on while the write is out (spec 004). Committed, the
-/// table shows the row (`key`, `values`) where it sorts. Not made, or of unknown outcome, the
-/// same dialog comes back with what was typed and why, as soon as no other dialog is open, so
-/// nothing typed is lost (constitution III); `no_match` says why one that matched nothing
-/// inserted nothing.
-#[expect(clippy::too_many_arguments)]
+/// and closes the dialog: the person goes on while the write is out (spec 004). `if_commit` is
+/// the commit its key was read as free at, which it is bound to ([`insert_if_free`]).
+/// Committed, the table shows the row where it sorts. Not made, or of unknown outcome, the same
+/// dialog comes back with what was typed and why, as soon as no other dialog is open, so
+/// nothing typed is lost (constitution III). A bound insert the server refused because the
+/// branch moved (a 412, after any commit to the branch since the key was read, whatever it
+/// changed) says so, and that inserting again reads the key again: nothing is sent again here.
 fn send_insert<F: InsertForm + ModalView>(
     session: &Entity<GraphSession>,
     table: TableLink,
     branch: String,
-    query: &BuiltQuery,
-    description: String,
-    (key, values): (Option<String>, Map<String, Value>),
-    no_match: &'static str,
+    insert: Insert,
+    if_commit: Option<String>,
     window: &mut Window,
     cx: &mut Context<F>,
 ) {
+    let Insert {
+        query,
+        description,
+        row: (key, values),
+        no_match,
+        what,
+    } = insert;
+    let bound = if_commit.is_some();
     let write = session.update(cx, |session, cx| {
-        session.write_on(&branch, query, None, description, None, cx)
+        session.write_on(&branch, &query, if_commit, description, None, cx)
     });
     table.tell(Told::SaveStarted, cx);
     let workspace = table.workspace(cx);
@@ -287,6 +395,13 @@ fn send_insert<F: InsertForm + ModalView>(
         let notice = match result {
             SaveResult::Saved { .. } => return,
             SaveResult::NoMatch => Notice::new(Tone::Refused, no_match),
+            SaveResult::Refused(_) if bound && branch_moved(&outcome) => Notice::new(
+                Tone::Conflict,
+                format!(
+                    "Nothing was written: {branch} changed while the {what} was being inserted. \
+                     Insert again to check the key again."
+                ),
+            ),
             SaveResult::Refused(notice) | SaveResult::Unknown(notice) => notice,
         };
         dialog.update(cx, |dialog, cx| {
@@ -319,6 +434,41 @@ fn open_history_button(id: &'static str) -> impl IntoElement {
     })
 }
 
+/// "Open existing Person", while the form says a node already holds the key it names: that
+/// node's page, in a tab. The dialog stays, its values with it, and keeps the keys: the page
+/// takes the focus as it opens, and the dialog takes it back, so ⎋ still closes it.
+fn open_holder_button<V: InsertForm>(
+    type_name: String,
+    id: String,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let label = format!("Open existing {type_name}");
+    studio_ui::ds::button("insert-open-existing", label).on_click(cx.listener(
+        move |_, _, window, cx| {
+            let node = studio_actions::graph::OpenNode {
+                type_name: type_name.clone(),
+                id: id.clone(),
+            };
+            let focused = window.focused(cx);
+            window.dispatch_action(Box::new(node), cx);
+            cx.defer_in(window, move |_, window, cx| {
+                if let Some(focused) = &focused {
+                    window.focus(focused, cx);
+                }
+            });
+        },
+    ))
+}
+
+/// `names` as a sentence lists them: "alpha", "alpha and zeta", "alpha, beta and zeta".
+fn all_of(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
 fn field_box(editor: &Entity<Editor>, invalid: bool, cx: &App) -> impl IntoElement {
     studio_ui::ds::field_frame(invalid, cx).child(studio_ui::ds::field_input(editor.clone()))
 }
@@ -340,7 +490,12 @@ pub struct InsertRowModal {
     blocked: Option<String>,
     notice: Option<Notice>,
     saving: bool,
+    /// The key is being read at the head of the branch, before the insert goes.
+    reading_key: bool,
+    /// The node found holding the key, while the key's field says so.
+    holder: Option<String>,
     focus_handle: FocusHandle,
+    _key_read: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -361,6 +516,54 @@ impl InsertForm for InsertRowModal {
         (&mut self.saving, &mut self.notice)
     }
 
+    fn key_read_mut(&mut self) -> (&mut bool, &mut Option<Task<()>>) {
+        (&mut self.reading_key, &mut self._key_read)
+    }
+
+    fn typed(&self, cx: &App) -> Vec<String> {
+        let fields = self.fields.iter().map(|field| &field.editor);
+        let ends = self.required.iter().map(|r| &r.endpoint.editor);
+        fields.chain(ends).map(|e| e.read(cx).text(cx)).collect()
+    }
+
+    /// Under the key's field, the last of a composite key's: what holds the key, that nothing
+    /// was inserted, and what to do.
+    fn key_taken(&mut self, id: String, _cx: &App) {
+        let members: Vec<String> = self
+            .fields
+            .iter()
+            .filter(|field| field.property.is_key)
+            .map(|field| field.property.name.clone())
+            .collect();
+        let advice = match members.as_slice() {
+            [one] => format!("Enter another {one}."),
+            _ => "Change one of them.".to_owned(),
+        };
+        let message = format!(
+            "{} already has a {} with this {}. Nothing was inserted. {advice}",
+            self.branch,
+            self.type_name,
+            all_of(&members),
+        );
+        if let Some(field) = self.fields.iter_mut().rfind(|field| field.property.is_key) {
+            field.error = Some(message);
+        }
+        self.holder = Some(id);
+    }
+
+    fn holder(&self) -> Option<(String, String)> {
+        let id = self.holder.clone()?;
+        Some((self.type_name.clone(), id))
+    }
+
+    fn key_edited(&mut self) {
+        if self.holder.take().is_some() {
+            for field in self.fields.iter_mut().filter(|field| field.property.is_key) {
+                field.error = None;
+            }
+        }
+    }
+
     fn title(&self) -> String {
         format!("New {}", self.type_name)
     }
@@ -371,6 +574,10 @@ impl InsertForm for InsertRowModal {
 
     fn session(&self) -> &Entity<GraphSession> {
         &self.session
+    }
+
+    fn table(&self) -> &TableLink {
+        &self.table
     }
 
     fn blocked(&self) -> Option<&str> {
@@ -385,7 +592,7 @@ impl InsertForm for InsertRowModal {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.blocked.is_some() || self.held_back() {
+        if self.saving || self.reading_key || self.blocked.is_some() || self.held_back() {
             return;
         }
         let values = field_values(&mut self.fields, cx);
@@ -442,8 +649,15 @@ impl InsertForm for InsertRowModal {
             }
             Ok(graph_store::fixes::compose("studio_insert", parts))
         })();
-        let query = match built {
-            Ok(query) => query,
+        // The whole key, read before the insert goes ([`insert_if_free`]). The edges saved with
+        // the node start at it, so where the read finds no such node none of them is there to
+        // replace either, and the one mutation, bound to that read, covers them.
+        let built = built.and_then(|query| {
+            let check = builder::node_key_taken(&self.schema, &self.type_name, &values)?;
+            Ok((query, check))
+        });
+        let (query, check) = match built {
+            Ok(built) => built,
             Err(error) => {
                 self.notice = Some(Notice::new(Tone::Invalid, error.to_string()));
                 cx.notify();
@@ -467,18 +681,16 @@ impl InsertForm for InsertRowModal {
         }
         // Not `saving`: the dialog closes as the write goes ([`send_insert`]).
         self.notice = None;
-        let values: Map<String, Value> = values.into_iter().collect();
-        send_insert(
-            &self.session,
-            self.table.clone(),
-            self.branch.clone(),
-            &query,
+        let insert = Insert {
+            query,
             description,
-            (key, values),
-            "Nothing was inserted.",
-            window,
-            cx,
-        );
+            row: (key, values.into_iter().collect()),
+            no_match: "Nothing was inserted.",
+            what: "row",
+        };
+        // What the form said of the key the last time it was read is read again now.
+        self.key_edited();
+        insert_if_free(self, check, insert, window, cx);
     }
 
     /// Tab and shift-tab move through the properties, then the relationships.
@@ -505,7 +717,13 @@ impl InsertForm for InsertRowModal {
     }
 }
 
-impl ModalView for InsertRowModal {}
+impl ModalView for InsertRowModal {
+    /// Closed while its key is read: the read is dropped, and nothing is sent.
+    fn on_before_dismiss(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.stop_key_read();
+        true
+    }
+}
 
 impl Focusable for InsertRowModal {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -590,7 +808,10 @@ impl InsertRowModal {
             blocked: blocked.or(card_blocked),
             notice: None,
             saving: false,
+            reading_key: false,
+            holder: None,
             focus_handle: cx.focus_handle(),
+            _key_read: None,
             _subscriptions: subscriptions,
         }
     }
@@ -706,8 +927,9 @@ impl Render for InsertRowModal {
 
 /// An insert dialog: its title over the branch it writes to; `leading` (an edge's endpoints),
 /// the property fields, then `trailing` (a new node's required relationships); why it cannot
-/// insert, and the last write's outcome; and Cancel, History while that outcome is unknown, and
-/// Insert. `context` is its key context.
+/// insert, and the last write's outcome; and Cancel, History while that outcome is unknown, the
+/// node that holds the key while the form says one does, and Insert, which waits while the key
+/// is read. `context` is its key context.
 fn insert_dialog<V: InsertForm>(
     this: &mut V,
     context: &'static str,
@@ -724,7 +946,14 @@ fn insert_dialog<V: InsertForm>(
         let (saving, notice) = this.outcome_mut();
         (*saving, notice.clone())
     };
+    let reading = *this.key_read_mut().0;
+    let holder = this.holder();
     let blocked = this.blocked().map(str::to_owned);
+    let insert = match (saving, reading) {
+        (true, _) => "Inserting…",
+        (false, true) => "Checking the key…",
+        (false, false) => "Insert",
+    };
     modal(cx)
         .key_context(context)
         .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.confirm(window, cx)))
@@ -766,9 +995,10 @@ fn insert_dialog<V: InsertForm>(
                 .when(unknown, |footer| {
                     footer.child(open_history_button("insert-history"))
                 })
+                .children(holder.map(|(type_name, id)| open_holder_button(type_name, id, cx)))
                 .child(
-                    action_button("insert", if saving { "Inserting…" } else { "Insert" })
-                        .disabled(saving || blocked.is_some() || unknown)
+                    action_button("insert", insert)
+                        .disabled(saving || reading || blocked.is_some() || unknown)
                         .key_binding(ui::KeyBinding::for_action(&menu::Confirm, cx))
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 ),
@@ -1018,6 +1248,9 @@ pub struct InsertEdgeModal {
     blocked: Option<String>,
     notice: Option<Notice>,
     saving: bool,
+    /// The key of a keyed edge is being read at the head of the branch, before the insert goes.
+    reading_key: bool,
+    _key_read: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1032,6 +1265,36 @@ impl InsertForm for InsertEdgeModal {
         (&mut self.saving, &mut self.notice)
     }
 
+    fn key_read_mut(&mut self) -> (&mut bool, &mut Option<Task<()>>) {
+        (&mut self.reading_key, &mut self._key_read)
+    }
+
+    fn typed(&self, cx: &App) -> Vec<String> {
+        let ends = [&self.from.editor, &self.to.editor].into_iter();
+        let fields = self.fields.iter().map(|field| &field.editor);
+        ends.chain(fields).map(|e| e.read(cx).text(cx)).collect()
+    }
+
+    /// An edge's key is its two ends and any property the key names, so the form says it of
+    /// all of them at once, under its fields.
+    fn key_taken(&mut self, _id: String, cx: &App) {
+        let Some(edge) = self.schema.edge(&self.edge_name) else {
+            return;
+        };
+        let (from, to) = (self.from.editor.read(cx), self.to.editor.read(cx));
+        let message = edge_taken_message(
+            &self.branch,
+            edge,
+            from.text(cx).trim(),
+            to.text(cx).trim(),
+            ("Inserting", "inserted"),
+        );
+        self.notice = Some(Notice::new(
+            Tone::Invalid,
+            format!("{message} To replace it, delete it first."),
+        ));
+    }
+
     fn title(&self) -> String {
         format!("New {}", self.edge_name)
     }
@@ -1042,6 +1305,10 @@ impl InsertForm for InsertEdgeModal {
 
     fn session(&self) -> &Entity<GraphSession> {
         &self.session
+    }
+
+    fn table(&self) -> &TableLink {
+        &self.table
     }
 
     fn blocked(&self) -> Option<&str> {
@@ -1056,7 +1323,7 @@ impl InsertForm for InsertEdgeModal {
         }
     }
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.blocked.is_some() || self.held_back() {
+        if self.saving || self.reading_key || self.blocked.is_some() || self.held_back() {
             return;
         }
         let mut valid = true;
@@ -1076,8 +1343,16 @@ impl InsertForm for InsertEdgeModal {
             return;
         };
         let (from, to) = (ends[0].clone(), ends[1].clone());
-        let query = match builder::insert_edge(&self.schema, &self.edge_name, &from, &to, &values) {
-            Ok(query) => query,
+        // A keyed edge's key is read before the insert goes, which would replace the edge that
+        // holds it; an edge without a key has none to read, and its insert only adds
+        // ([`insert_if_free`]).
+        let (schema, edge) = (&self.schema, &self.edge_name);
+        let built = builder::insert_edge(schema, edge, &from, &to, &values).and_then(|query| {
+            let check = builder::edge_key_taken(schema, edge, &from, &to, &values)?;
+            Ok((query, check))
+        });
+        let (query, check) = match built {
+            Ok(built) => built,
             Err(error) => {
                 self.notice = Some(Notice::new(Tone::Invalid, error.to_string()));
                 cx.notify();
@@ -1086,18 +1361,14 @@ impl InsertForm for InsertEdgeModal {
         };
         // Not `saving`: the dialog closes as the write goes ([`send_insert`]).
         self.notice = None;
-        let description = format!("Insert {} {from} → {to}", self.edge_name);
-        send_insert(
-            &self.session,
-            self.table.clone(),
-            self.branch.clone(),
-            &query,
-            description,
-            (None, Map::new()),
-            "Nothing was inserted: check that both nodes exist on this branch.",
-            window,
-            cx,
-        );
+        let insert = Insert {
+            query,
+            description: format!("Insert {} {from} → {to}", self.edge_name),
+            row: (None, Map::new()),
+            no_match: "Nothing was inserted: check that both nodes exist on this branch.",
+            what: "relationship",
+        };
+        insert_if_free(self, check, insert, window, cx);
     }
 
     /// Tab and shift-tab move through the endpoints, then the properties.
@@ -1116,7 +1387,13 @@ impl InsertForm for InsertEdgeModal {
     }
 }
 
-impl ModalView for InsertEdgeModal {}
+impl ModalView for InsertEdgeModal {
+    /// Closed while its key is read: the read is dropped, and nothing is sent.
+    fn on_before_dismiss(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.stop_key_read();
+        true
+    }
+}
 
 impl Focusable for InsertEdgeModal {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -1159,6 +1436,8 @@ impl InsertEdgeModal {
             blocked,
             notice: None,
             saving: false,
+            reading_key: false,
+            _key_read: None,
             _subscriptions: subscriptions,
         }
     }
@@ -2280,6 +2559,9 @@ mod tests {
             }
             let writes = std::mem::take(&mut *sent.lock().unwrap());
             assert_eq!(writes.len(), 1, "{version}: one mutation");
+            // The node and the edges saved with it go bound to the commit the node's key was
+            // read as free at, so none of them replaces anything (spec 004, 2026-12-19).
+            assert_eq!(writes[0]["if_graph_commit"], "c1", "{version}: bound");
             let query = writes[0]["query"].as_str().unwrap();
             assert!(query.contains("insert Member"), "{query}");
             assert_eq!(
@@ -2296,9 +2578,9 @@ mod tests {
         }
     }
 
-    /// ↵ in the insert dialog sends the insert and closes the dialog; refused, the same dialog
-    /// comes back with what was typed and why, though only once no other dialog is open
-    /// (spec 004, constitution III).
+    /// ↵ in the insert dialog reads the key, then sends the insert and closes the dialog;
+    /// refused, the same dialog comes back with what was typed and why, though only once no
+    /// other dialog is open (spec 004, constitution III).
     #[gpui::test]
     async fn a_refused_insert_brings_its_dialog_back_with_what_was_typed(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -2307,8 +2589,12 @@ mod tests {
             editor::init(cx);
         });
         let refused = serde_json::json!({ "error": "policy denied", "code": "forbidden", "disposition": { "action": "refresh", "effects": "none" } });
-        let session =
-            crate::test_support::session_answering(crate::test_support::PEOPLE, 403, refused, cx);
+        let (session, _, served, _) = crate::test_support::session_served_writing(
+            crate::test_support::PEOPLE,
+            two_people,
+            move |_| (403, refused.clone()),
+            cx,
+        );
         let (workspace, cx) = cx.add_window_view(studio_workspace::Workspace::new);
         let table = workspace.update_in(cx, |_, window, cx| {
             let workspace = cx.entity().downgrade();
@@ -2355,6 +2641,9 @@ mod tests {
             }
             modal.submit(window, cx);
         });
+        assert!(dialog()(cx).is_some(), "open while its key is read");
+        let answer = served.hold_write();
+        cx.run_until_parked();
         assert!(dialog()(cx).is_none(), "closed as the insert goes");
 
         // Another dialog opened meanwhile is the person's: the refused one waits for it.
@@ -2370,6 +2659,7 @@ mod tests {
                 )
             })
         });
+        answer.send(()).ok();
         cx.run_until_parked();
         let other = dialog()(cx).expect("the other dialog");
         assert_ne!(other.entity_id(), modal.entity_id(), "not replaced");
@@ -2387,5 +2677,651 @@ mod tests {
             assert_eq!(typed, ["p9", "Hedy"], "what was typed");
             assert!(modal.notice.is_some(), "and why");
         });
+    }
+
+    /// The rows a server holding Ada (`p1`) and Grace (`p2`) answers a read with: the read of
+    /// an insert's key by the row that holds it, any other read by both.
+    fn two_people(asked: &Value) -> Value {
+        let people = serde_json::json!([
+            {"n": {"@id": "p1", "slug": "p1", "name": "Ada"}},
+            {"n": {"@id": "p2", "slug": "p2", "name": "Grace"}},
+        ]);
+        match asked["name"].as_str() {
+            Some("studio_key_taken") => people
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["n"]["@id"] == asked["params"]["k0"])
+                .map(|row| serde_json::json!({ "id": row["n"]["@id"] }))
+                .collect(),
+            _ => people,
+        }
+    }
+
+    fn init(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            editor::init(cx);
+        });
+    }
+
+    /// A new-node dialog for `type_name` of `schema`, opened from no table, with `typed` in
+    /// its fields in order; whether it has asked to close since.
+    fn new_node<'a>(
+        session: &Entity<GraphSession>,
+        schema: &str,
+        type_name: &str,
+        typed: &[&str],
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<InsertRowModal>,
+        Rc<Cell<bool>>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let schema = Arc::new(SchemaModel::parse(schema).unwrap());
+        let (session, type_name) = (session.clone(), type_name.to_owned());
+        let (modal, cx) = cx.add_window_view(|window, cx| {
+            InsertRowModal::new(TableLink::none(), session, schema, type_name, window, cx)
+        });
+        let dismissed = Rc::new(Cell::new(false));
+        cx.update({
+            let dismissed = dismissed.clone();
+            |_, cx| {
+                cx.subscribe(&modal, move |_, _: &DismissEvent, _| dismissed.set(true))
+                    .detach()
+            }
+        });
+        modal.update_in(cx, |modal, window, cx| {
+            for (field, text) in modal.fields.iter().zip(typed) {
+                field
+                    .editor
+                    .update(cx, |editor, cx| editor.set_text(*text, window, cx));
+            }
+        });
+        cx.run_until_parked();
+        (modal, dismissed, cx)
+    }
+
+    fn typed(modal: &Entity<InsertRowModal>, cx: &mut gpui::VisualTestContext) -> Vec<String> {
+        modal.read_with(cx, |modal, cx| {
+            modal
+                .fields
+                .iter()
+                .map(|field| field.editor.read(cx).text(cx))
+                .collect()
+        })
+    }
+
+    /// Omnigraph takes an insert of a key that exists as that node's replacement (the node
+    /// keeps its relationships and loses every value the insert does not name), so the dialog
+    /// reads the key first, at the head of its branch, and sends the insert bound to the commit
+    /// that read was answered at (spec 004, 2026-12-19). The table behind the dialog was read
+    /// at c1 and another writer has since made c2: the read is of the branch, not of c1, and
+    /// the insert carries c2. The dialog waits while the key is read, and closes as the insert
+    /// goes.
+    #[gpui::test]
+    async fn an_insert_reads_its_key_at_the_head_and_goes_bound_to_that_read(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("enter", menu::Confirm, None)]));
+        let (session, writer, served, sent) = crate::test_support::session_served_writing(
+            crate::test_support::PEOPLE,
+            two_people,
+            |_| (200, crate::test_support::committed("c3", "c2")),
+            cx,
+        );
+        writer.commit("c2", Vec::new());
+        let people = crate::test_support::PEOPLE;
+        let (modal, dismissed, cx) = new_node(&session, people, "Person", &["p9", "Hedy"], cx);
+        let let_go = served.hold(|read| read["name"] == "studio_key_taken");
+        modal.update_in(cx, |modal, window, cx| {
+            window.focus(&modal.focus_handle(cx), cx)
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        // While the key is read the dialog stays and nothing is sent; a second ↵ reads nothing
+        // more.
+        assert!(modal.read_with(cx, |modal, _| modal.reading_key));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!dismissed.get(), "open while the key is read");
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "nothing sent before the read"
+        );
+        let reads = served.sent("studio_key_taken");
+        assert_eq!(reads.len(), 1, "one read a submit: {reads:?}");
+        assert_eq!(reads[0]["branch"], "main", "the head of the branch");
+        assert!(reads[0].get("snapshot").is_none_or(Value::is_null));
+        assert_eq!(reads[0]["params"], serde_json::json!({ "k0": "p9" }));
+
+        let_go.send(()).ok();
+        cx.run_until_parked();
+        assert!(dismissed.get(), "closed as the insert goes");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["if_graph_commit"], "c2", "the commit of the read");
+        assert_eq!(sent[0]["branch"], "main");
+        assert!(sent[0]["query"].as_str().unwrap().contains("insert Person"));
+    }
+
+    /// A key a node already holds is not sent: the key's field says so, with what to do, the
+    /// dialog offers that node, and the form keeps what was typed. Editing the key takes the
+    /// message away, and another field leaves it, since the key is still the one read.
+    #[gpui::test]
+    async fn an_insert_of_a_key_that_exists_sends_nothing_and_says_so_at_the_key(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let (session, _, served, sent) = crate::test_support::session_served_writing(
+            crate::test_support::PEOPLE,
+            two_people,
+            |_| (200, crate::test_support::committed("c2", "c1")),
+            cx,
+        );
+        let people = crate::test_support::PEOPLE;
+        let (modal, dismissed, cx) = new_node(&session, people, "Person", &["p1", "Ada Two"], cx);
+        modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(served.sent("studio_key_taken").len(), 1);
+        assert!(sent.lock().unwrap().is_empty(), "nothing is sent");
+        assert!(!dismissed.get(), "the dialog stays");
+        assert_eq!(typed(&modal, cx), ["p1", "Ada Two"], "what was typed");
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(
+                modal.fields[0].error.as_deref(),
+                Some(
+                    "main already has a Person with this slug. Nothing was inserted. Enter \
+                     another slug."
+                )
+            );
+            assert_eq!(modal.fields[1].error, None);
+            assert_eq!(modal.notice, None);
+            assert_eq!(modal.holder(), Some(("Person".into(), "p1".into())));
+            assert!(!modal.reading_key && !modal.saving);
+        });
+
+        // The name changed: the key is the one read, and the field still says so.
+        modal.update_in(cx, |modal, window, cx| {
+            modal.fields[1]
+                .editor
+                .update(cx, |editor, cx| editor.set_text("Ada Three", window, cx));
+        });
+        cx.run_until_parked();
+        modal.read_with(cx, |modal, _| {
+            assert!(modal.fields[0].error.is_some() && modal.holder.is_some());
+        });
+        // The key changed: nothing is known of the new one until it is read.
+        modal.update_in(cx, |modal, window, cx| {
+            modal.fields[0]
+                .editor
+                .update(cx, |editor, cx| editor.set_text("p9", window, cx));
+        });
+        cx.run_until_parked();
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(modal.fields[0].error, None);
+            assert_eq!(modal.holder(), None);
+        });
+        modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+        cx.run_until_parked();
+        assert_eq!(served.sent("studio_key_taken").len(), 2, "read again");
+        assert_eq!(sent.lock().unwrap().len(), 1, "the free key is inserted");
+        assert!(dismissed.get());
+    }
+
+    /// A composite key is read by every member of it: `@key(alpha, zeta)` is taken only where
+    /// both match, and the form says so under the last of them, naming both.
+    #[gpui::test]
+    async fn a_composite_key_is_read_whole(cx: &mut TestAppContext) {
+        init(cx);
+        const PAIRS: &str = "node Pair {\n  alpha: String\n  zeta: String\n  note: String?\n  @key(alpha, zeta)\n}\n";
+        let held = |asked: &Value| match asked["name"].as_str() {
+            Some("studio_key_taken") if asked["params"]["k1"] == "z" => {
+                serde_json::json!([{ "id": "[\"a\",\"z\"]" }])
+            }
+            _ => serde_json::json!([]),
+        };
+        let (session, _, served, sent) = crate::test_support::session_served_writing(
+            PAIRS,
+            held,
+            |_| (200, crate::test_support::committed("c2", "c1")),
+            cx,
+        );
+        let (modal, _, cx) = new_node(&session, PAIRS, "Pair", &["a", "z", "second"], cx);
+        modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+        cx.run_until_parked();
+        let reads = served.sent("studio_key_taken");
+        assert_eq!(
+            reads[0]["params"],
+            serde_json::json!({ "k0": "a", "k1": "z" })
+        );
+        assert!(sent.lock().unwrap().is_empty(), "nothing is sent");
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(modal.fields[0].error, None);
+            assert_eq!(
+                modal.fields[1].error.as_deref(),
+                Some(
+                    "main already has a Pair with this alpha and zeta. Nothing was inserted. \
+                     Change one of them."
+                )
+            );
+            assert_eq!(
+                modal.holder(),
+                Some(("Pair".into(), "[\"a\",\"z\"]".into()))
+            );
+        });
+        // The same alpha with another zeta is another key: read, found free, inserted.
+        modal.update_in(cx, |modal, window, cx| {
+            modal.fields[1]
+                .editor
+                .update(cx, |editor, cx| editor.set_text("y", window, cx));
+        });
+        cx.run_until_parked();
+        modal.read_with(cx, |modal, _| assert_eq!(modal.fields[1].error, None));
+        modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+        cx.run_until_parked();
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["if_graph_commit"], "c1");
+    }
+
+    /// Another writer takes the key between the read and the insert: the branch moved, so the
+    /// server refuses the bound insert (412) and nothing is written. The same dialog comes back
+    /// with what was typed, saying the branch changed and that inserting again reads the key
+    /// again, and nothing is sent again by itself (constitution III). ↵ then reads the key
+    /// again, finds the other writer's node, and still sends nothing.
+    #[gpui::test]
+    async fn an_insert_the_branch_moved_under_comes_back_and_is_not_sent_again(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (session, _, served, sent) = crate::test_support::session_served_writing(
+            crate::test_support::PEOPLE,
+            {
+                let taken = taken.clone();
+                move |asked| match asked["name"].as_str() {
+                    Some("studio_key_taken") if taken.load(std::sync::atomic::Ordering::SeqCst) => {
+                        serde_json::json!([{ "id": "p9" }])
+                    }
+                    _ => two_people(asked),
+                }
+            },
+            // The other writer's commit landed first: the server finds the branch at c2.
+            {
+                let taken = taken.clone();
+                move |_| {
+                    taken.store(true, std::sync::atomic::Ordering::SeqCst);
+                    crate::test_support::branch_moved("c1", "c2")
+                }
+            },
+            cx,
+        );
+        let (workspace, cx) = cx.add_window_view(studio_workspace::Workspace::new);
+        let table = workspace.update_in(cx, |_, window, cx| {
+            let workspace = cx.entity().downgrade();
+            cx.new(|cx| {
+                TypeTable::new(
+                    workspace,
+                    session.clone(),
+                    "Person".into(),
+                    None,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        let link = table.update(cx, |table, cx| table.dialog_link(cx));
+        let schema = Arc::new(SchemaModel::parse(crate::test_support::PEOPLE).unwrap());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                InsertRowModal::new(link, session.clone(), schema, "Person".into(), window, cx)
+            })
+        });
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.active_modal::<InsertRowModal>()
+            })
+        };
+        let modal = shown(cx).expect("open");
+        modal.update_in(cx, |modal, window, cx| {
+            for (field, text) in modal.fields.iter().zip(["p9", "Hedy"]) {
+                field
+                    .editor
+                    .update(cx, |editor, cx| editor.set_text(text, window, cx));
+            }
+            modal.submit(window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(sent.lock().unwrap().len(), 1, "sent once");
+        assert_eq!(sent.lock().unwrap()[0]["if_graph_commit"], "c1");
+        let back = shown(cx).expect("the dialog is back");
+        assert_eq!(back.entity_id(), modal.entity_id(), "the same dialog");
+        assert_eq!(typed(&back, cx), ["p9", "Hedy"], "what was typed");
+        back.read_with(cx, |modal, _| {
+            assert_eq!(
+                modal.notice,
+                Some(Notice::new(
+                    Tone::Conflict,
+                    "Nothing was written: main changed while the row was being inserted. \
+                     Insert again to check the key again."
+                ))
+            );
+        });
+        cx.executor().advance_clock(DIALOG_BACK_AFTER * 4);
+        cx.run_until_parked();
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "nothing is sent again by itself"
+        );
+
+        // ↵ again: the key is read again, and the other writer's node holds it now.
+        back.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+        cx.run_until_parked();
+        assert_eq!(served.sent("studio_key_taken").len(), 2, "read again");
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "and nothing sent for a taken key"
+        );
+        back.read_with(cx, |modal, _| {
+            assert!(modal.fields[0].error.is_some(), "the key's field says so");
+            assert_eq!(modal.notice, None, "the earlier notice is gone");
+        });
+    }
+
+    /// The read of the key failed, or the server refused it, or its answer named no commit to
+    /// bind the insert to: whether the key is free is not known, so nothing is sent, the form
+    /// says why, and what was typed stays.
+    #[gpui::test]
+    async fn an_insert_whose_key_could_not_be_read_sends_nothing_and_says_why(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        for (forbidden, said) in [
+            (
+                true,
+                "Not sent: the key could not be read on main. policy denied the read (403). \
+                 Nothing was written.",
+            ),
+            (
+                false,
+                "Not sent: the key could not be read on main. the read timed out (400). \
+                 Nothing was written.",
+            ),
+        ] {
+            let (session, _, served, sent) = crate::test_support::session_served_writing(
+                crate::test_support::PEOPLE,
+                move |asked| match (asked["name"].as_str(), forbidden) {
+                    (Some("studio_key_taken"), true) => {
+                        serde_json::json!({ "refuse": "policy denied the read", "forbidden": true })
+                    }
+                    (Some("studio_key_taken"), false) => {
+                        serde_json::json!({ "refuse": "the read timed out" })
+                    }
+                    _ => two_people(asked),
+                },
+                |_| (200, crate::test_support::committed("c2", "c1")),
+                cx,
+            );
+            let people = crate::test_support::PEOPLE;
+            let (modal, dismissed, cx) = new_node(&session, people, "Person", &["p9", "Hedy"], cx);
+            modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+            cx.run_until_parked();
+            assert_eq!(served.sent("studio_key_taken").len(), 1);
+            assert!(sent.lock().unwrap().is_empty(), "nothing is sent");
+            assert!(!dismissed.get(), "the dialog stays");
+            assert_eq!(typed(&modal, cx), ["p9", "Hedy"]);
+            modal.read_with(cx, |modal, _| {
+                assert_eq!(modal.notice, Some(Notice::new(Tone::Refused, said)));
+                assert!(!modal.reading_key);
+                assert_eq!(modal.fields[0].error, None, "not known to be taken");
+            });
+        }
+    }
+
+    /// A type without a key has none to read: every insert of it is a new node with an id the
+    /// server gives it, so it goes at once, unbound, as before.
+    #[gpui::test]
+    async fn an_insert_of_a_type_without_a_key_reads_nothing(cx: &mut TestAppContext) {
+        init(cx);
+        const LOOSE: &str = "node Loose {\n  text: String\n  more: String?\n}\n";
+        let (session, _, served, sent) = crate::test_support::session_served_writing(
+            LOOSE,
+            |_| serde_json::json!([]),
+            |_| (200, crate::test_support::committed("c2", "c1")),
+            cx,
+        );
+        let (modal, dismissed, cx) = new_node(&session, LOOSE, "Loose", &["same"], cx);
+        modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+        assert!(dismissed.get(), "closed at once, as the insert goes");
+        cx.run_until_parked();
+        assert!(served.sent("studio_key_taken").is_empty(), "no key to read");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].get("if_graph_commit").is_none(), "unbound");
+    }
+
+    /// A dialog writes where it was opened: with the window moved to another branch since, the
+    /// key is still read at the head of the dialog's branch, and the insert goes there.
+    #[gpui::test]
+    async fn an_insert_reads_and_writes_the_branch_its_dialog_opened_on(cx: &mut TestAppContext) {
+        init(cx);
+        let (session, _, served, sent) = crate::test_support::session_served_writing(
+            crate::test_support::PEOPLE,
+            two_people,
+            |_| (200, crate::test_support::committed("c2", "c1")),
+            cx,
+        );
+        let people = crate::test_support::PEOPLE;
+        let (modal, _, cx) = new_node(&session, people, "Person", &["p9", "Hedy"], cx);
+        session.update(cx, |session, cx| session.set_branch("fix".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            session.read_with(cx, |session, _| session.branch.clone()),
+            "fix"
+        );
+        modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+        cx.run_until_parked();
+        let reads = served.sent("studio_key_taken");
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0]["branch"], "main", "read on the dialog's branch");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["branch"], "main", "written on the dialog's branch");
+        assert_eq!(sent[0]["if_graph_commit"], "c1");
+    }
+
+    /// Closing the dialog while the key is read drops the read, and a form changed meanwhile
+    /// is not the form whose key was read: either way the read's answer sends nothing.
+    #[gpui::test]
+    async fn a_key_read_dropped_sends_nothing(cx: &mut TestAppContext) {
+        init(cx);
+        for close in [true, false] {
+            let (session, _, served, sent) = crate::test_support::session_served_writing(
+                crate::test_support::PEOPLE,
+                two_people,
+                |_| (200, crate::test_support::committed("c2", "c1")),
+                cx,
+            );
+            let people = crate::test_support::PEOPLE;
+            let (modal, _, cx) = new_node(&session, people, "Person", &["p9", "Hedy"], cx);
+            let let_go = served.hold(|read| read["name"] == "studio_key_taken");
+            modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+            cx.run_until_parked();
+            assert!(modal.read_with(cx, |modal, _| modal.reading_key));
+            modal.update_in(cx, |modal, window, cx| {
+                if close {
+                    assert!(modal.on_before_dismiss(window, cx), "it may close");
+                } else {
+                    modal.fields[1]
+                        .editor
+                        .update(cx, |editor, cx| editor.set_text("Hedy L", window, cx));
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(modal.read_with(cx, |modal, _| modal.reading_key), !close);
+            let_go.send(()).ok();
+            cx.run_until_parked();
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "close {close}: nothing sent"
+            );
+            assert!(!modal.read_with(cx, |modal, _| modal.reading_key));
+            assert_eq!(typed(&modal, cx)[0], "p9", "the form stays");
+        }
+    }
+
+    const RATINGS: &str = "node Person {\n  slug: String @key\n  name: String\n}\n\
+        edge Rated: Person -> Person {\n  stars: I32?\n  @key(@src, @dst)\n}\n\
+        edge Role: Person -> Person {\n  kind: String\n  note: String?\n  @key(@src, @dst, kind)\n}\n\
+        edge Knows: Person -> Person {\n  since: String?\n}\n";
+
+    /// A new-relationship dialog for `edge` of [`RATINGS`] from `p1` to `to`, with `typed` in
+    /// its property fields; whether it has asked to close since.
+    fn new_edge<'a>(
+        session: &Entity<GraphSession>,
+        edge: &str,
+        to: &str,
+        typed: &[&str],
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<InsertEdgeModal>,
+        Rc<Cell<bool>>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let schema = Arc::new(SchemaModel::parse(RATINGS).unwrap());
+        let (session, edge) = (session.clone(), edge.to_owned());
+        let (modal, cx) = cx.add_window_view(|window, cx| {
+            InsertEdgeModal::new(TableLink::none(), session, schema, edge, None, window, cx)
+        });
+        let dismissed = Rc::new(Cell::new(false));
+        cx.update({
+            let dismissed = dismissed.clone();
+            |_, cx| {
+                cx.subscribe(&modal, move |_, _: &DismissEvent, _| dismissed.set(true))
+                    .detach()
+            }
+        });
+        modal.update_in(cx, |modal, window, cx| {
+            // Picked, so typing the ids searches nothing.
+            modal.from.picked = Some("p1".into());
+            modal.to.picked = Some(to.to_owned());
+            let (from, to_field) = (modal.from.editor.clone(), modal.to.editor.clone());
+            from.update(cx, |editor, cx| editor.set_text("p1", window, cx));
+            to_field.update(cx, |editor, cx| editor.set_text(to, window, cx));
+            for (field, text) in modal.fields.iter().zip(typed) {
+                field
+                    .editor
+                    .update(cx, |editor, cx| editor.set_text(*text, window, cx));
+            }
+        });
+        cx.run_until_parked();
+        (modal, dismissed, cx)
+    }
+
+    /// The rows a server answers a read with when `p1` already has a `Rated` to `p2` and a
+    /// `Role` of kind mentor to `p2`: the read of an edge's key by the edge that holds it.
+    fn rated(asked: &Value) -> Value {
+        let params = &asked["params"];
+        let to_p2 = params["from"] == "p1" && params["to"] == "p2";
+        let query = asked["query"].as_str().unwrap_or_default();
+        match asked["name"].as_str() {
+            Some("studio_edge_key_taken") if to_p2 && query.contains(":rated") => {
+                serde_json::json!([{ "id": "[\"p1\",\"p2\"]" }])
+            }
+            Some("studio_edge_key_taken")
+                if to_p2 && query.contains(":role") && params["k0"] == "mentor" =>
+            {
+                serde_json::json!([{ "id": "[\"p1\",\"p2\",\"mentor\"]" }])
+            }
+            Some("studio_edge_key_taken") => serde_json::json!([]),
+            _ => two_people(asked),
+        }
+    }
+
+    /// Omnigraph takes an insert of a keyed edge whose key an edge holds as that edge's
+    /// replacement, its values with it (measured on 0.18.1, spec 004), so the relationship
+    /// dialog reads a keyed edge's whole key first, its two ends and any property the key
+    /// names: taken, nothing is sent and the form says which one is there; free, the insert
+    /// goes bound to the read. An edge without a key has none: the same pair again is a second
+    /// edge, so its insert goes unread and unbound, as before.
+    #[gpui::test]
+    async fn a_keyed_relationship_is_inserted_only_where_its_key_is_free(cx: &mut TestAppContext) {
+        init(cx);
+        let cases: [(&str, &str, &[&str], Option<&str>); 6] = [
+            (
+                "Rated",
+                "p2",
+                &["1"],
+                Some(
+                    "main already has a Rated from p1 to p2. Inserting it again would replace \
+                     that one, so nothing was inserted. To replace it, delete it first.",
+                ),
+            ),
+            ("Rated", "p3", &["1"], None),
+            (
+                "Role",
+                "p2",
+                &["mentor"],
+                Some(
+                    "main already has a Role from p1 to p2 with this kind. Inserting it again \
+                     would replace that one, so nothing was inserted. To replace it, delete it \
+                     first.",
+                ),
+            ),
+            // The same pair under another kind is another key.
+            ("Role", "p2", &["peer"], None),
+            ("Knows", "p2", &[], None),
+            ("Knows", "p2", &["1999"], None),
+        ];
+        for (edge, to, values, refused) in cases {
+            let (session, writer, served, sent) = crate::test_support::session_served_writing(
+                RATINGS,
+                rated,
+                |_| (200, crate::test_support::committed("c3", "c2")),
+                cx,
+            );
+            writer.commit("c2", Vec::new());
+            let (modal, dismissed, cx) = new_edge(&session, edge, to, values, cx);
+            modal.update_in(cx, |modal, window, cx| modal.submit(window, cx));
+            cx.run_until_parked();
+            let reads = served.sent("studio_edge_key_taken");
+            let sent = sent.lock().unwrap();
+            let keyed = edge != "Knows";
+            assert_eq!(reads.len(), usize::from(keyed), "{edge} {to}: {reads:?}");
+            if keyed {
+                assert_eq!(reads[0]["branch"], "main", "{edge}: the head of the branch");
+                assert_eq!(reads[0]["params"]["from"], "p1");
+                assert_eq!(reads[0]["params"]["to"], to);
+            }
+            match refused {
+                Some(said) => {
+                    assert!(sent.is_empty(), "{edge} {to}: nothing is sent");
+                    assert!(!dismissed.get(), "{edge} {to}: the dialog stays");
+                    modal.read_with(cx, |modal, cx| {
+                        assert_eq!(modal.notice, Some(Notice::new(Tone::Invalid, said)));
+                        assert_eq!(modal.to.editor.read(cx).text(cx), to, "what was typed");
+                    });
+                }
+                None => {
+                    assert!(dismissed.get(), "{edge} {to}: closed as the insert goes");
+                    assert_eq!(sent.len(), 1, "{edge} {to}");
+                    let bound = sent[0].get("if_graph_commit").and_then(Value::as_str);
+                    assert_eq!(
+                        bound,
+                        keyed.then_some("c2"),
+                        "{edge} {to}: bound to the read"
+                    );
+                }
+            }
+        }
     }
 }

@@ -126,6 +126,14 @@ impl NodeType {
     pub fn label_candidates(&self) -> impl Iterator<Item = &Property> {
         self.properties.iter().filter(|p| p.can_name())
     }
+
+    /// The members of the type's `@key`, in schema order: one property, or several for a
+    /// composite key (`@key(alpha, zeta)`). A type has at most one key, and a node's id is
+    /// derived from the values of all its members; a type without a key has none, and its
+    /// nodes get their ids from the server.
+    pub fn key_properties(&self) -> impl Iterator<Item = &Property> {
+        self.properties.iter().filter(|p| p.is_key)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +173,13 @@ impl EdgeType {
     /// How a query names the edge in a traversal ([`traversal_token`]).
     pub fn traversal(&self) -> String {
         traversal_token(&self.name)
+    }
+
+    /// The properties in a keyed edge's `@key` beside its two ends, in schema order: none for
+    /// `@key(@src, @dst)`, `kind` for `@key(@src, @dst, kind)`. With the ends, their values
+    /// derive the edge's id.
+    pub fn key_properties(&self) -> impl Iterator<Item = &Property> {
+        self.properties.iter().filter(|p| p.is_key)
     }
 }
 
@@ -611,6 +626,8 @@ pub(crate) mod tests {
         .unwrap();
         let pair = schema.node("Pair").unwrap();
         assert_eq!(pair.key, None);
+        let members: Vec<&str> = pair.key_properties().map(|p| p.name.as_str()).collect();
+        assert_eq!(members, ["alpha", "zeta"], "the whole key");
         for name in ["alpha", "zeta"] {
             let member = pair.property(name).unwrap();
             assert!(member.is_key && !member.editable_in_cell(), "{name}");

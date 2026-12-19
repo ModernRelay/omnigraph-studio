@@ -474,6 +474,42 @@ its open section.
   shown before it commits: a type without a key has no id until the server gives it one, and a
   row that may never exist would take edits, peeks and deletes meant for a real one
   (`dialogs::send_insert`, `Workspace::show_modal_again`). The relationship dialog does the same.
+  **An insert never replaces (since 2026-12-19).** Omnigraph takes an insert of a node or an
+  edge whose `@key` an entity already holds as an upsert by its derived id: the row keeps its
+  id and its relationships and loses every value the insert does not name (its Blob too).
+  Until 2026-12-19 the dialogs sent their insert unread, so a key typed twice replaced the
+  node there, told as "Insert … committed". A key is one `@key` per type: a tuple of one or
+  more non-null scalar properties, and for an edge its two ends with any properties it names
+  (`@key(@src, @dst, kind)`); a type without one gets its ids from the server. So ↵ on a keyed
+  type first reads the whole key at the head of the branch the dialog was opened on
+  (`builder::node_key_taken`, `edge_key_taken`: every member, each as a parameter of its own
+  type, at most one row, its id; one read a submit, `studio_key_taken` or
+  `studio_edge_key_taken` in the read ledger, kept at no commit), while the dialog stays and
+  Insert reads "Checking the key…":
+  - a row holds the key: nothing is sent. A node's key field (the last member of a composite
+    key) says "main already has a Person with this slug. Nothing was inserted. Enter another
+    slug." ("with this alpha and zeta … Change one of them." for a composite key), and "Open
+    existing Person" opens that node's page in a tab while the dialog stays, keeping its values
+    and the keys. A relationship's dialog says "main already has a Rated from ada to bob.
+    Inserting it again would replace that one, so nothing was inserted. To replace it, delete
+    it first." ("… with this kind" when the key names a property);
+  - the read did not say (it failed, was refused, or named no commit): nothing is sent, and the
+    form says "Not sent: the key could not be read on main. <why>. Nothing was written.";
+  - the key is free: the insert goes bound to the commit that read was answered at
+    (`Omnigraph-If-Graph-Commit`), and the dialog closes as it goes, as before. A new node's
+    required edges go in the same mutation under the same commit: they start at the new node,
+    so where the read found no such node none of them is there to replace.
+  A bound insert the server refuses because the branch moved (a 412) brings the dialog back
+  with what was typed and "Nothing was written: main changed while the row was being inserted.
+  Insert again to check the key again."; nothing is sent again by itself (constitution III).
+  The cost, said plainly: the 412 follows any commit to the branch between the read and the
+  insert, whatever it changed, not only one that took the key (E48), so on a branch other
+  writers commit to an insert may need a second ↵. The form sent is the form whose key was
+  read: closing the dialog while the key is read drops the read, and a form changed meanwhile
+  is not sent. An edge without a key has none to read: the same pair again is a second edge,
+  so its insert goes unread and unbound, as does a node's of a type without a key. The
+  inspector's "+" follows the same rule for a keyed edge (spec 014). A mutation that refuses
+  an existing key itself would need no read and no 412 (E67).
 - Delete (⌘⌫, or Delete… on the bulk bar): the picked rows (checkboxes, ⌘-click, ⇧-click), or
   else the cursor's, in one commit bound
   to the table's pin (`/mutate/if-graph-commit`). Before it is offered, the dialog reads what
@@ -559,6 +595,7 @@ kept answers.
 | ↵ and Undo for a delete Studio can put back; ↵ and "This cannot be undone." when it cannot | Typing the key every time (constitution 1.0.0); typing only when Undo cannot (until 2026-11-24); no dialog, Undo only | Ragnor, 2026-10-17 and again 2026-11-24 (constitution 1.6.0): typing was annoying. The dialog still lists everything a delete removes and says whether it can be undone, and Undo puts it back from the change feed in one commit |
 | Dependents found by Studio and deleted in the same commit, listed | A checkbox per delete; only a schema-declared cascade (an engine change) | Ragnor, 2026-10-17. The server already refuses a delete that leaves a node below its `@card` minimum, so without them the delete cannot happen; the list says exactly what goes. Since 2026-11-13 the list is read at the branch's newest commit the session holds and the delete is bound to no commit: on a branch another writer commits to every minute or two, a delete bound to the table's commit was refused (412) nearly every time, and its plan, read behind the session's totals, counted every relationship type. The delete names its nodes and relationships by id, and the server still refuses one that leaves a node below its `@card` minimum, so a dependent added since the plan read refuses it rather than being left behind |
 | Value-bound cell saves | `if-graph-commit` on every cell | Any unrelated commit would refuse the save |
+| An insert of a keyed type reads its key at the branch head, then goes bound to that read's commit (2026-12-19) | Sending it unread, as until then; reading the key and sending unbound; binding to the table's pin; a load in `append` mode, which refuses an existing id with `key_conflict` | Unread, a key typed twice replaces a node and loses its other values. Read and unbound, a row that takes the key between the read and the insert is still replaced (measured, two writers). Bound to the table's pin, an insert from a table read a minute ago is refused on a busy branch nearly every time, and the pin says nothing of the key at the head. An append load does refuse an existing key by itself, in one request (`POST /load/ndjson?mode=append` answered 409 `key_conflict`, `effects: none`, on 0.18.1), so it is the alternative to weigh next: it is another route, which `graph_client` does not call yet, takes its values as JSON records rather than typed parameters, and is not yet checked for a node saved with its required edges, for the floor release, or for what a policy asks of it. Of what a mutation can do today, the read's commit is the narrowest bind: its cost is a 412 after any commit in between, which E67 (or E48) would remove |
 | Engine-side filter, sort and count | Filtering loaded rows | Correct at any size; grouping and filtering loaded rows is wrong once a type outgrows a page |
 | No row cap | A 1,000-row cap, as a web table needs | GPUI virtualizes; such a cap exists only because a browser renders every row |
 | One offer list (`offers.rs`) for the filter's value field, the edge dialog's endpoints and, since 2026-10-21, the peek's add-relationship search | Zed's editor completion menu (`CompletionProvider`), as the query editor uses | The menu draws code completions in the editor's monospace font and opens on typing; these fields offer names with their ids muted beside them, in the interface's type, and an enum's values as soon as the field has focus. The two hand-built copies became one: the list, ↑/↓ around the ends, the rows and the pick on press |
@@ -576,6 +613,9 @@ kept answers.
   - A precondition that a Blob cell is null (`If-None-Match: *` on `PUT /blob`): no `If-Match`
     describes an empty cell, so a file stored in one is checked at the head just before it is
     sent and goes unbound, and a value set elsewhere in between is overwritten.
+  - E67 a create-only insert: an insert that refuses a key that exists, as a load in `append`
+    mode does. Until then an insert of a keyed type costs one read of its key, and is refused
+    (412) by any commit to its branch between that read and the insert.
 - Per-row history beyond the commits that the change feed can cheaply return.
 - E39, a page of a wide type that reads only what it returns: on a 95-column type of 100,000
   rows the first page takes about a second, nearly all of it the server's sort
@@ -585,6 +625,9 @@ kept answers.
 
 | Date | Claim | Check | Result |
 |---|---|---|---|
+| 2026-12-19 | What a key is in Omnigraph, and what an insert of one that exists does | Omnigraph `docs/user/schema/index.md` (Constraints, IDs) and `docs/user/mutations/index.md:84-92` at `v0.18.1`; `crates/omnigraph-compiler/src/schema/parser.rs` `validate_type_constraints` at `d0d3d7ea`; inserts sent over HTTP to a `v0.18.1` server made by `script/dev-server`'s recipe with a scratch graph: `Person` keyed by `slug`, `Pair` by `@key(alpha, zeta)`, `Num` by an `I32`, `Loose` with no key; edges `Rated` with `@key(@src, @dst)`, `Role` with `@key(@src, @dst, kind)`, `Knows` with no key, `Likes` with `@unique(@src, @dst)`, `Leads` with `@card(0..1)` | One `@key` a type: a tuple of non-null scalars, an edge's with both its ends. Ids `ada`, `7`, `["a","z"]`, `["ada","bob"]`, `["ada","bob","mentor"]`. Every insert of a key that existed answered 200 with one entity affected and left it with only what the insert named: a node kept its edges, `Pair` a/z lost `extra`, `Num` 7 its `label`, `Rated` ada to bob its `stars` and `note` (sent with no value, as the inspector's "+" sends it). The same `alpha` with another `zeta`, and the same pair under another `kind`, made new entities. `Knows` again for a pair made a second edge; `Likes` again answered 400 `@unique violation`, a second `Leads` 400 `@card violation`, a `Role` without `kind` 400 `T12`, each with `effects: none` |
+| 2026-12-19 | An insert never replaces: its key is read at the branch head, a taken or unread key sends nothing, and a free one goes bound to the read | `type_table` `dialogs::tests`: `an_insert_reads_its_key_at_the_head_and_goes_bound_to_that_read` (the table at c1, the head at c2, ↵ twice while the read is held), `an_insert_of_a_key_that_exists_sends_nothing_and_says_so_at_the_key`, `a_composite_key_is_read_whole`, `an_insert_the_branch_moved_under_comes_back_and_is_not_sent_again` (a 412, then ↵ again), `an_insert_whose_key_could_not_be_read_sends_nothing_and_says_why` (a 403 and a 400), `an_insert_of_a_type_without_a_key_reads_nothing`, `an_insert_reads_and_writes_the_branch_its_dialog_opened_on` (the session moved to fix), `a_key_read_dropped_sends_nothing`, `a_keyed_relationship_is_inserted_only_where_its_key_is_free` (six cases), `a_new_node_is_saved_with_the_edges_its_minimum_needs` (extended: one mutation, bound) and `a_refused_insert_brings_its_dialog_back_with_what_was_typed` (extended: open while its key is read); `write::tests::a_key_is_free_only_where_a_read_at_a_named_commit_found_no_row`; `gq_language` `an_inserts_key_is_read_by_every_member_of_it`. Each rule was then undone in the source, one at a time, 18 ways, and the tests run again | One `studio_key_taken` read of `main` with `{k0: "p9"}` and no snapshot, then one insert carrying `if_graph_commit: c2`, the read's commit and not the table's c1. For p1: no write, the message under `slug`, "Open existing Person" for p1, the form as typed. After the 412: one write in all, the notice, and a second ↵ read the key again. With the session on fix, the read and the write both named main. Undone, every rule failed its tests (unbound: 6; a taken key sent: 4; an unread key sent: 1; no read: 10; half a composite key, an edge key without its property, a keyless type read: 2 each; the session's branch read, a 412 told as any refusal, a closed or changed form sent, a second read on ↵, a stale message, an answer naming no commit, the relationship dialog unread: 1 each) |
+| 2026-12-19 | Through the dialog itself, against a real server, an existing node is no longer replaced | The snapshot tool on `script/dev-server` (`v0.18.1`, graph `notes`), built from `e2b9c041` and from this change: the Note table, ⌘N, an existing slug, a title, ↵, with the note read over HTTP before and after. Then Studio's builders and `graph_client` against the scratch graph with two writers (a test not kept) | Built from `e2b9c041`: "Insert Note lance-versions · committed to main", and the note held the new title alone, its body, its date and its 1,024-byte Blob gone and its topic kept. With the change, for `keyset-paging`: the dialog stayed with the message under `slug`, the branch head did not move and the note read as before (title, body, date, a 122-byte Blob, two topics); "Open existing Note" opened its page behind the dialog, and ⎋ then closed the dialog onto it. Two writers: one read the key free at a commit, the other inserted it, and the first's insert bound to that commit answered 412 `precondition_failure`, the other's node keeping its values; the same for a `Rated` edge. A free key committed bound. Not checked: a window on screen, a server older than 0.17.1 |
 | 2026-11-18 | A disabled Sort, Group or Columns chip says why | Offscreen snapshot of the development graph's Knows, which has no property: hovering Sort reads "Knows has no property its rows can be ordered by" | Group says no property or relationship groups the rows, Columns that the type has one column. Before, each kept the hint of what it would do (constitution VI) |
 | 2026-11-13 | A delete on a busy branch plans at the head and is not refused by others' commits | The personal graph's `main`: 60 commits by its sync writers in the three hours before (`omnigraph commit list`); Omnigraph `crates/omnigraph-server/src/handlers.rs` `graph_commit_expected_head` (an exact compare-and-set of the branch head) and `crates/omnigraph/src/validate.rs` `evaluate_cardinality` (every write recounts the sources a delete vacates); `type_table` `a_delete_behind_its_branch_plans_at_the_head_and_is_not_bound` (table at c1, another writer's c2: the plan reads at c2, the write carries no `if_graph_commit`), failing with either half undone | Pass. Before, a table read a few minutes earlier was behind the head, so the delete went bound to its commit and was refused, and its plan, at a commit other than the one the session's totals are held at, sent a count for every relationship type. Not timed in the app on the personal graph. Undo is still bound to the delete's commit, so another writer's commit before it is clicked refuses it. A binding scoped to the rows touched waits on E48 |
 | 2026-11-12 | A delete's dialog sends only the counts that decide Undo, and says how far it has got | `graph_store` `a_delete_past_what_undo_puts_back_is_planned_without_undo`, extended (the session holding each relationship type's total: all small, no count read; Tagged at 30,000, only Tagged counted for a rare tag, every type for the hub, which passes the cap and is reported exactly); the delete dialog's waiting line counts its reads answered; the personal graph's schema and the CLI | On the personal graph a Person delete sent 15 dependent reads and 84 counts, one per relationship type touching Person, 8 at a time, each 0.7 to 4 s there (cold to warm): a minute or more with no sign of progress, read as stuck. The counts now go only for types whose totals could pass the cap. The dependent read anchored on the deleted nodes (`$t` first) was tried and dropped: on the same rows it answered the same and was no faster (1.95 s against 0.98 s). Not yet timed in the app on the personal graph |
@@ -707,6 +750,12 @@ kept answers.
 
 ## Corrections
 
+- 2026-12-19 · "Insert" said how the dialog goes and comes back, and nothing of what the
+  server does with a key that exists. The dialogs sent their insert unread, and Omnigraph takes
+  such an insert as a replacement (found with the client on 2026-12-06, shown through the
+  dialog on 2026-12-19): a key typed twice replaced the node there and lost its other values.
+  ↵ now reads the key first and binds the insert to that read (Editing, "An insert never
+  replaces").
 - 2026-11-24 · A delete Undo could not restore was confirmed by typing the row's key, or
   `delete N`. Constitution 1.6.0 confirms every destructive action with ↵ or its button: the
   dialog now says "This cannot be undone." with the reason, and has no field.
