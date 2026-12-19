@@ -11,9 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
-use studio_workspace::workspace_snapshot::{
-    TabShows, TabSnapshot, WindowSnapshot, WorkspaceSnapshot,
-};
+use studio_workspace::workspace_snapshot::{WindowSnapshot, WorkspaceSnapshot};
 
 /// The most ids each list of [`Changed`] holds; past it, `truncated` says so.
 pub const MAX_LISTED: usize = 256;
@@ -27,10 +25,6 @@ pub struct Changed {
     pub tabs_opened: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tabs_closed: Vec<String>,
-    /// Tabs open before and after whose description changed: what they show (`shows`), their
-    /// thing, view, commit or unsaved work.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tabs_changed: Vec<String>,
     /// The window in front, or else the one the call acted in, and its tab in front, when
     /// either is not what it was.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,16 +33,6 @@ pub struct Changed {
     pub views_created: Vec<ViewRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub views_changed: Vec<ViewRef>,
-    /// What the call did without, of what it was given, by the names of the view's fields: a
-    /// view opened in a shape that cannot show all of it (cards show no grouping) leaves it out
-    /// and says so here (spec 055).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub left_out: Vec<String>,
-    /// What each tab opened or changed now shows, by its id: its `shows` as `view` gives it,
-    /// taken from the same snapshot, so the answer and `view` cannot differ (spec 055). Work it
-    /// has yet to do is in its `pending`, and the answer's.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub shows: BTreeMap<String, TabShows>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }
@@ -82,25 +66,6 @@ pub struct Moment<'a> {
     pub tabs: &'a Tabs,
 }
 
-/// The work still to land in the tabs a call opened or changed, in words, each naming its tab:
-/// what each describes as pending
-/// (`studio_workspace::workspace_snapshot::TabShows::pending`), as `after` holds it.
-pub fn pending(after: &WorkspaceSnapshot, changed: &Changed) -> Vec<String> {
-    after
-        .windows
-        .iter()
-        .flat_map(|window| &window.panes)
-        .flat_map(|pane| &pane.tabs)
-        .filter(|tab| {
-            changed.tabs_opened.contains(&tab.id) || changed.tabs_changed.contains(&tab.id)
-        })
-        .filter_map(|tab| {
-            let work = tab.shows.as_ref()?.pending()?;
-            Some(format!("{}: {work}", tab.id))
-        })
-        .collect()
-}
-
 /// What changed between `before` and `after`, for a call that acted in the window `acted`.
 pub fn changed(before: Moment<'_>, after: Moment<'_>, acted: &str) -> Changed {
     let was: BTreeSet<&String> = before.tabs.iter().map(|(id, _)| id).collect();
@@ -118,25 +83,11 @@ pub fn changed(before: Moment<'_>, after: Moment<'_>, acted: &str) -> Changed {
             .filter(|(id, _)| !now.contains(id))
             .map(|(id, _)| id.clone())
             .collect(),
-        tabs_changed: described_otherwise(before.snapshot, after.snapshot),
         focus: None,
         views_created: Vec::new(),
         views_changed: Vec::new(),
-        left_out: Vec::new(),
-        shows: BTreeMap::new(),
         truncated: false,
     };
-    changed.shows = after
-        .snapshot
-        .windows
-        .iter()
-        .flat_map(|window| &window.panes)
-        .flat_map(|pane| &pane.tabs)
-        .filter(|tab| {
-            changed.tabs_opened.contains(&tab.id) || changed.tabs_changed.contains(&tab.id)
-        })
-        .filter_map(|tab| Some((tab.id.clone(), tab.shows.clone()?)))
-        .collect();
     let front_after = front(after.snapshot, acted);
     if front(before.snapshot, acted) != front_after {
         changed.focus = front_after;
@@ -153,11 +104,7 @@ pub fn changed(before: Moment<'_>, after: Moment<'_>, acted: &str) -> Changed {
             Some(_) => {}
         }
     }
-    for list in [
-        &mut changed.tabs_opened,
-        &mut changed.tabs_closed,
-        &mut changed.tabs_changed,
-    ] {
+    for list in [&mut changed.tabs_opened, &mut changed.tabs_closed] {
         if list.len() > MAX_LISTED {
             list.truncate(MAX_LISTED);
             changed.truncated = true;
@@ -170,25 +117,6 @@ pub fn changed(before: Moment<'_>, after: Moment<'_>, acted: &str) -> Changed {
         }
     }
     changed
-}
-
-/// The tabs both snapshots describe, each otherwise in `after` than in `before`.
-fn described_otherwise(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot) -> Vec<String> {
-    let tabs = |snapshot: &WorkspaceSnapshot| -> BTreeMap<String, TabSnapshot> {
-        snapshot
-            .windows
-            .iter()
-            .flat_map(|window| &window.panes)
-            .flat_map(|pane| &pane.tabs)
-            .map(|tab| (tab.id.clone(), tab.clone()))
-            .collect()
-    };
-    let was = tabs(before);
-    tabs(after)
-        .into_iter()
-        .filter(|(id, tab)| was.get(id).is_some_and(|was| was != tab))
-        .map(|(id, _)| id)
-        .collect()
 }
 
 /// The window in front, or else the window `acted`, with its tab in front.
@@ -224,7 +152,6 @@ mod tests {
             link: None,
             at_commit: None,
             unsaved: false,
-            shows: None,
         }
     }
 

@@ -1458,7 +1458,6 @@ mod tests {
                 .filter_map(|(i, parent)| parent.map(|p| SceneEdge { from: p, to: i }))
                 .collect(),
             capped: None,
-            undrawn: Vec::new(),
             cap: 0,
         };
         let lit = way_back(&scene, Some(5));

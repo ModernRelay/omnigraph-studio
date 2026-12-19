@@ -17,7 +17,6 @@ mod pane;
 mod panels;
 mod persistence;
 mod process_stats;
-mod tab_actions;
 pub mod workspace_snapshot;
 
 use std::cell::RefCell;
@@ -47,7 +46,7 @@ use studio_actions::workspace::{
     Refresh, SplitDown, SplitLeft, SplitRight, SplitUp, ToggleActivity, ToggleFocusMode,
     ToggleInspector, TogglePinTab, ToggleSidebar, ToggleZoom,
 };
-use studio_actions::workspace::{ActivateTab, CloseTab, OpenViewAt};
+use studio_actions::workspace::{CloseTab, OpenViewAt};
 use studio_actions::{ViewKind, ViewLink};
 use studio_settings::{BottomDockLayout, ServerEnvironment, StudioSettings};
 use studio_ui::ds::IconButton;
@@ -58,7 +57,7 @@ use ui::prelude::*;
 use ui::{ButtonLike, PopoverMenu, right_click_menu};
 
 use confirm::{Closing, ConfirmClose};
-pub use confirm::{Confirm, confirm, confirm_expand, second_level_question};
+pub use confirm::{Confirm, confirm, confirm_expand};
 pub use item::{
     Inspected, InspectedNode, Item, ItemEvent, ItemHandle, ItemStatus, KeyHint, NodeInspector,
     register_node_inspector,
@@ -71,7 +70,6 @@ pub use persistence::{
     SavedGraph, SavedItem, SavedPane, SavedSession, SavedWindow, SavedWorkspace,
     keep_saved_windows, load_windows, saved_window_bounds,
 };
-pub use tab_actions::TabActions;
 
 /// A modal: dismissing it emits [`DismissEvent`]. Following Zed's modal layer, the workspace
 /// asks [`ModalView::on_before_dismiss`] before every close.
@@ -1779,45 +1777,18 @@ impl Workspace {
         cx: &mut Context<Self>,
         build: impl FnOnce(&mut Window, &mut Context<T>) -> T,
     ) -> Option<Entity<T>> {
-        self.open_item_checked(key, preview, window, cx, build, |_, _| Ok(()))
-            .ok()
-            .flatten()
-    }
-
-    /// As [`Self::open_item_with`], if `check` passes on the tab: the one open with `key`, or a
-    /// new one built and checked before it takes a place in a pane. A check that fails opens,
-    /// activates and replaces nothing, and its reason is returned for the caller, which owns
-    /// this update, to give: a refusal changes nothing, and is never told from inside the tab
-    /// (spec 055). `Ok(None)` is a tab with `key` of another kind.
-    pub fn open_item_checked<T: Item>(
-        &mut self,
-        key: impl Into<SharedString>,
-        preview: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        build: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-        check: impl FnOnce(&T, &App) -> Result<(), String>,
-    ) -> Result<Option<Entity<T>>, String> {
         let key = key.into();
         let preview = preview || self.reopening;
         if let Some((pane, index)) = self.find_key(&key, cx) {
-            let Some(item) = self.pane(pane).map(|pane| &pane.items[index]) else {
-                return Ok(None);
-            };
+            let item = &self.pane(pane)?.items[index];
             let (id, view) = (item.item_id(), item.to_any());
-            let Ok(view) = view.downcast::<T>() else {
-                return Ok(None);
-            };
-            check(view.read(cx), cx)?;
             if !preview && let Some(pane) = self.pane_mut(pane) {
                 pane.keep(id);
             }
             self.activate_in(pane, index, true, window, cx);
-            return Ok(Some(view));
+            return view.downcast::<T>().ok();
         }
-        let item = cx.new(|cx| build(window, cx));
-        check(item.read(cx), cx)?;
-        Ok(Some(self.add_built(preview, item, window, cx)))
+        Some(self.add_new(preview, window, cx, build))
     }
 
     /// Opens an item of type `T` in a new tab whatever is open: one that has no key yet.
@@ -1828,19 +1799,18 @@ impl Workspace {
         cx: &mut Context<Self>,
         build: impl FnOnce(&mut Window, &mut Context<T>) -> T,
     ) -> Entity<T> {
-        let item = cx.new(|cx| build(window, cx));
-        self.add_built(false, item, window, cx)
+        self.add_new(false, window, cx, build)
     }
 
-    /// Puts `item`, built and in no pane yet, in a new tab: follows its events and puts it in
-    /// the active pane.
-    fn add_built<T: Item>(
+    /// Makes an item, follows its events and puts it in the active pane.
+    fn add_new<T: Item>(
         &mut self,
         preview: bool,
-        item: Entity<T>,
         window: &mut Window,
         cx: &mut Context<Self>,
+        build: impl FnOnce(&mut Window, &mut Context<T>) -> T,
     ) -> Entity<T> {
+        let item = cx.new(|cx| build(window, cx));
         let subscription = cx.subscribe_in(
             &item,
             window,
@@ -1855,16 +1825,6 @@ impl Workspace {
                         pane.keep(id);
                     }
                     cx.notify()
-                }
-                // The person or a program changed what the tab shows, or opened a view from it:
-                // a preview stops being one, so the next preview opens beside it.
-                ItemEvent::Keep => {
-                    let id = item.entity_id();
-                    if let Some((pane, _)) = this.find_item(id)
-                        && let Some(pane) = this.pane_mut(pane)
-                    {
-                        pane.keep(id);
-                    }
                 }
                 // The item asked to close; it has already decided. A tab of a parked graph
                 // (deleted in another window) goes from that graph's panes, so
@@ -1904,12 +1864,10 @@ impl Workspace {
         let Some(pane) = self.pane_mut(pane_id) else {
             return;
         };
-        // A preview with work in it is not replaced, and neither is one while a program's call
-        // runs: a call never closes a tab it did not name (spec 055). What it opens is the
-        // preview now, which the person's next preview replaces.
+        // A preview with work in it is not replaced.
         if let Some(current) = pane.preview
             && let Some(index) = pane.position(current)
-            && (pane.items[index].is_dirty(cx) || studio_actions::registry::runs_for_a_program(cx))
+            && pane.items[index].is_dirty(cx)
         {
             pane.keep(current);
         }
@@ -1932,27 +1890,6 @@ impl Workspace {
             self._item_subscriptions.retain(|(item, _)| *item != id);
         }
         self.activate_in(pane_id, index, true, window, cx);
-    }
-
-    /// The tab the workspace snapshot names `tab` (`tab:<n>`), wherever this window holds it: in
-    /// the shown graph's panes or a graph's open behind; and whether it is drawn now, in front of
-    /// its pane in the shown graph (spec 055, a call named to a tab).
-    pub fn named_tab(&self, tab: &str) -> Option<(Box<dyn ItemHandle>, bool)> {
-        let shown = self.panes.iter().find_map(|pane| {
-            let index = pane
-                .items
-                .iter()
-                .position(|item| crate::workspace_snapshot::tab_id(item.item_id()) == tab)?;
-            Some((pane.items[index].boxed_clone(), pane.active == index))
-        });
-        shown.or_else(|| {
-            self.parked
-                .iter()
-                .flat_map(|parked| parked.panes.iter())
-                .flat_map(|pane| pane.items.iter())
-                .find(|item| crate::workspace_snapshot::tab_id(item.item_id()) == tab)
-                .map(|item| (item.boxed_clone(), false))
-        })
     }
 
     /// Every tab this window holds, of the shown graph and of each graph open behind it: what
@@ -1994,41 +1931,6 @@ impl Workspace {
             }
             None => false,
         }
-    }
-
-    /// Brings the tab the workspace snapshot names `tab` (`tab:<n>`) to the front of its pane, and
-    /// gives its pane the keyboard (spec 055). A tab of a graph open behind, or one the window does
-    /// not have, is refused with an error that says why; one in front already is declined, and
-    /// takes the keyboard.
-    pub fn activate_tab(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let named = |id: EntityId| crate::workspace_snapshot::tab_id(id) == tab;
-        let shown = self.panes.iter().find_map(|pane| {
-            let index = pane.items.iter().position(|item| named(item.item_id()))?;
-            Some((pane.id, index, pane.active == index))
-        });
-        if let Some((pane, index, active)) = shown {
-            if active && pane == self.active_pane {
-                studio_actions::registry::decline(format!("{tab} is in front already."), cx);
-            }
-            self.activate_in(pane, index, true, window, cx);
-            return;
-        }
-        let behind = self.parked.iter().find_map(|parked| {
-            parked
-                .panes
-                .iter()
-                .flat_map(|pane| pane.items.iter())
-                .any(|item| named(item.item_id()))
-                .then(|| parked.session.clone())
-        });
-        let message = match behind {
-            Some(session) => format!(
-                "{tab} is a tab of {}, which is open behind the graph this window shows: show it with studio::ShowListedGraph first.",
-                session.read(cx).overrides_key()
-            ),
-            None => format!("This window has no tab {tab}. `view` lists the tabs it shows."),
-        };
-        self.show_toast(ToastKind::Error, message, cx);
     }
 
     /// Closes the tab the workspace snapshot names `tab` (`tab:<n>`), wherever it is in this
@@ -2164,22 +2066,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((action, shows)) = self.active_item().and_then(|item| {
+        let Some(action) = self.active_item().and_then(|item| {
             let link = item.views(cx).into_iter().find(|link| link.kind == kind)?;
             (!link.current && link.disabled.is_none())
                 .then(|| item.view_action(kind, cx))
                 .flatten()
-                .map(|action| (action, item.shows(cx)))
         }) else {
             return;
         };
-        // A view of another shape shows what it can of the set and says what it leaves out
-        // (spec 055): one rule for every shape change, the person's and a program's.
-        if let Some(crate::workspace_snapshot::TabShows::Set(set)) = shows {
-            for field in set.left_out_as(kind) {
-                studio_actions::registry::leave_out(field, cx);
-            }
-        }
         self.keep_active_tab(cx);
         self.open_beside = beside;
         window.dispatch_action(action, cx);
@@ -6148,9 +6042,6 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, action: &CloseTab, window, cx| {
                 this.close_tab(&action.tab, window, cx);
             }))
-            .on_action(cx.listener(|this, action: &ActivateTab, window, cx| {
-                this.activate_tab(&action.tab, window, cx);
-            }))
             // The person's key or click on a tab another program opened: the tab no longer says so.
             .when(!self.opened_by_program.is_empty(), |root| {
                 root.capture_any_mouse_down(
@@ -7095,30 +6986,6 @@ pub fn workspaces(cx: &App) -> Vec<(Entity<Workspace>, AnyWindowHandle)> {
 /// The workspace that owns a window, if any.
 pub fn workspace_for(window: &Window) -> Option<Entity<Workspace>> {
     window.root::<Workspace>().flatten()
-}
-
-/// Shows a toast in `workspace`'s window from outside the workspace's own update: a tab, a panel
-/// or a dialog. An error is the running action's decline at once (spec 055), and the toast is
-/// shown once the update in hand has ended, so a tab the workspace calls while it is being
-/// updated (opening the tab, showing a view in it, restoring it) never updates it again, which
-/// GPUI refuses with a panic. Code that holds the workspace's own `Context` calls
-/// [`Workspace::show_toast`].
-pub fn toast_from(
-    workspace: &WeakEntity<Workspace>,
-    kind: ToastKind,
-    message: impl Into<SharedString>,
-    cx: &mut App,
-) {
-    let message = message.into();
-    if kind == ToastKind::Error {
-        studio_actions::registry::decline(message.to_string(), cx);
-    }
-    let workspace = workspace.clone();
-    cx.defer(move |cx| {
-        workspace
-            .update(cx, |workspace, cx| workspace.show_toast(kind, message, cx))
-            .ok();
-    });
 }
 
 #[cfg(test)]

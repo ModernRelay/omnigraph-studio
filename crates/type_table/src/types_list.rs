@@ -200,7 +200,7 @@ impl TypesList {
         let Some(graph) = self.graph(cx) else { return };
         let Some(name) = StudioSettings::get(cx)
             .view(&graph, &id)
-            .map(|v| v.name().to_owned())
+            .map(|v| v.name.clone())
         else {
             return;
         };
@@ -232,7 +232,7 @@ impl TypesList {
         let settings = StudioSettings::get(cx);
         if settings
             .view(&graph, &id)
-            .is_none_or(|view| view.name() == name)
+            .is_none_or(|view| view.name == name)
             || name.is_empty()
         {
             return;
@@ -275,7 +275,9 @@ impl TypesList {
     }
 
     fn toast(&self, kind: ToastKind, message: String, cx: &mut Context<Self>) {
-        studio_workspace::toast_from(&self.workspace, kind, message, cx);
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| workspace.show_toast(kind, message, cx));
+        }
     }
 }
 
@@ -348,7 +350,7 @@ impl Render for TypesList {
                 let query = view.query.as_ref().map(|query| query.label());
                 ViewEntry {
                     id: view.key(),
-                    name: view.name().to_owned(),
+                    name: view.name.clone(),
                     gone: query.as_ref().is_some_and(|name| {
                         catalog.is_some_and(|queries| !queries.iter().any(|q| &q.name == name))
                     }),

@@ -2861,18 +2861,9 @@ async fn a_preview_tab_the_person_changed_is_kept(cx: &mut TestAppContext) {
         workspace.set_session(session.clone(), window, cx)
     });
     cx.run_until_parked();
-    let preview_of = |ids: Option<Vec<String>>, rows: usize, cx: &mut VisualTestContext| {
-        // Each round's rows are its own: a tab is the rows it shows, not their order (spec 055).
-        let filters = (rows > 0).then(|| {
-            vec![studio_settings::SavedFilter {
-                property: "title".into(),
-                op: "contains".into(),
-                value: json!(rows.to_string()),
-            }]
-        });
+    let preview = |ids: Option<Vec<String>>, cx: &mut VisualTestContext| {
         let opening = ShowSetInCards {
             ids,
-            filters,
             preview: true,
             ..opening("Note")
         };
@@ -2884,7 +2875,6 @@ async fn a_preview_tab_the_person_changed_is_kept(cx: &mut TestAppContext) {
         settle(cx);
         cards
     };
-    let preview = |ids: Option<Vec<String>>, cx: &mut VisualTestContext| preview_of(ids, 0, cx);
     let tabs = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |workspace, _| {
             (workspace.items().len(), workspace.active_tab_is_preview())
@@ -2923,7 +2913,7 @@ async fn a_preview_tab_the_person_changed_is_kept(cx: &mut TestAppContext) {
     ];
     drop(second);
     for (count, (what, change)) in changes.into_iter().enumerate() {
-        let cards = preview_of(None, count + 1, cx);
+        let cards = preview(None, cx);
         assert_eq!(tabs(cx), (count + 1, true), "{what}: a preview opens");
         cards.update(cx, change);
         settle(cx);

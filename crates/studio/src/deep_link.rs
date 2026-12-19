@@ -12,8 +12,7 @@
 //!
 //! - `graph`
 //! - `node`: `type`, `id`, and `view`, `at=<commit>`
-//! - `type`: `type`, and `view` (`table` or `cards`), `at=<commit>`, and `shows`: what the tab
-//!   shows of the type's rows, its view as JSON, as a saved view is written (spec 055, Tab state)
+//! - `type`: `type`, and `at=<commit>`
 //! - `schema`: `view`
 //! - `review`: `name` (the branch reviewed), `view` (`history` for its commits)
 //! - `commit`: `id`
@@ -29,7 +28,7 @@ use graph_store::graph_list::{Address, At};
 use studio_actions::{Thing, ViewKind};
 use url::Url;
 
-pub use studio_workspace::link::{SCHEME, SHOWS, Target, link_to};
+pub use studio_workspace::link::{SCHEME, Target, link_to};
 
 /// The `omnigraph-studio://` links among a start's arguments. macOS hands Studio a link through
 /// the app's open-URL event; Linux's desktop entry (`Exec=omnigraph-studio %u`) and Windows' URL
@@ -55,7 +54,7 @@ pub use omnigraph_config::STUDIO_LINK_QUERY_TEXT_MAX as QUERY_TEXT_MAX;
 /// is parsed, whose cost grows with it.
 use omnigraph_config::STUDIO_LINK_MAX as LINK_MAX;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLink {
     Graph(Target),
     /// A thing, in a view and held at a commit or not: what a tab of it shows.
@@ -64,8 +63,6 @@ pub enum DeepLink {
         thing: studio_actions::Thing,
         view: Option<studio_actions::ViewKind>,
         at_commit: Option<String>,
-        /// What a tab of a type's rows shows of them.
-        shows: Option<Box<studio_actions::views::SavedView>>,
     },
     Query {
         target: Target,
@@ -136,27 +133,11 @@ pub fn parse(link: &str) -> Result<DeepLink, String> {
             // A view this Studio does not know is the thing's first view, not a refusal: a link
             // made by a later one still opens.
             let view = get("view").and_then(|view| ViewKind::from_slug(&view));
-            let shows = match (get(SHOWS), &thing) {
-                (None, _) => None,
-                (Some(json), Thing::Type(type_name)) => {
-                    let shows = serde_json::from_str::<studio_actions::views::SavedView>(&json)
-                        .ok()
-                        .filter(|shows| shows.type_name == *type_name)
-                        .ok_or_else(|| {
-                            format!("The link's {SHOWS} is not a view of {type_name}.")
-                        })?;
-                    Some(Box::new(shows))
-                }
-                (Some(_), _) => {
-                    return Err(format!("Only a type's link holds a view ({SHOWS})."));
-                }
-            };
             Ok(DeepLink::Thing {
                 target: target()?,
                 thing,
                 view,
                 at_commit: get("at"),
-                shows,
             })
         }
         "query" => {
@@ -288,8 +269,7 @@ mod tests {
                 Some(&Link::Thing {
                     thing: node.clone(),
                     view: None,
-                    at_commit: None,
-                    shows: None,
+                    at_commit: None
                 })
             )),
             Ok(DeepLink::Thing {
@@ -297,55 +277,10 @@ mod tests {
                 thing: node,
                 view: None,
                 at_commit: None,
-                shows: None,
             })
         );
         let on_main = Target { branch: None, ..at };
         assert!(!link_to(&on_main, None).contains("branch"));
-    }
-
-    /// A tab of a type's rows links to what it shows (spec 055, Tab state): its filters, order,
-    /// grouping, columns and shape come back from the link as they went in, and a link whose
-    /// view is not of its type is refused.
-    #[test]
-    fn a_set_links_to_what_it_shows() {
-        use studio_actions::views::{SavedFilter, SavedSort, SavedView, ViewShape};
-        let at = target();
-        let view = SavedView {
-            type_name: "Project".into(),
-            shape: ViewShape::Cards,
-            filters: vec![SavedFilter {
-                property: "status".into(),
-                op: "eq".into(),
-                value: "active & due?".into(),
-            }],
-            sort: Some(SavedSort {
-                property: "name".into(),
-                descending: true,
-            }),
-            group_by: Some("owner".into()),
-            hidden: vec!["slug".into()],
-            order: vec!["name".into(), "status".into()],
-            ..SavedView::default()
-        };
-        let link = Link::set(view.clone(), Some("c7".into()));
-        let parsed = parse(&link_to(&at, Some(&link)));
-        assert_eq!(
-            parsed,
-            Ok(DeepLink::Thing {
-                target: at.clone(),
-                thing: Thing::Type("Project".into()),
-                view: Some(ViewKind::Cards),
-                at_commit: Some("c7".into()),
-                shows: Some(Box::new(view)),
-            })
-        );
-        let elsewhere = link_to(&at, Some(&link)).replace("type=Project", "type=Person");
-        assert!(
-            parse(&elsewhere)
-                .unwrap_err()
-                .contains("not a view of Person")
-        );
     }
 
     /// Every thing that can be a tab has a link that opens it again, in its view and held at its
@@ -360,7 +295,6 @@ mod tests {
             thing,
             view,
             at_commit: at_commit.map(str::to_owned),
-            shows: None,
         };
         for link in [
             thing(Thing::Schema, Some(ViewKind::Source), None),
@@ -384,7 +318,6 @@ mod tests {
                 thing,
                 view,
                 at_commit,
-                shows,
             } = link.clone()
             else {
                 unreachable!()
@@ -396,7 +329,6 @@ mod tests {
                     thing,
                     view,
                     at_commit,
-                    shows,
                 })
             );
         }
@@ -441,7 +373,6 @@ mod tests {
                 },
                 view: None,
                 at_commit: None,
-                shows: None,
             })
         );
         assert_eq!(
@@ -509,7 +440,6 @@ mod tests {
             },
             view: None,
             at_commit: None,
-            shows: None,
         };
         let copied = link_to(&managed, Some(&node));
         assert!(

@@ -187,7 +187,7 @@ fn stored_view_values(
         Some(query) if query.stored == name => Ok(Some(query.params.clone())),
         _ => Err(format!(
             "“{}” is not a view of the stored query {name}.",
-            view.name()
+            view.name
         )),
     }
 }

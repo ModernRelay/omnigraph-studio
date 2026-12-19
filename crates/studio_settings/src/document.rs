@@ -951,7 +951,7 @@ mod tests {
         let reading = read(text).unwrap();
         let graph = &reading.settings.graphs["dev/knowledge"];
         assert_eq!(graph.tree_page_size, Some(10));
-        let names: Vec<&str> = graph.views.iter().map(|v| v.name()).collect();
+        let names: Vec<&str> = graph.views.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["Kept"]);
         assert_eq!(reading.problems.len(), 1, "{:?}", reading.problems);
         assert!(
@@ -970,7 +970,7 @@ mod tests {
             read(text).unwrap().settings.graphs["dev/knowledge"]
                 .views
                 .iter()
-                .map(|v| v.name().to_owned())
+                .map(|v| v.name.clone())
                 .collect()
         };
         assert_eq!(names(text), ["Kept"]);
@@ -987,7 +987,7 @@ mod tests {
             reading.problems[0]
         );
         let view = SavedView {
-            name: Some("New".into()),
+            name: "New".into(),
             type_name: "Person".into(),
             ..Default::default()
         };
@@ -1127,7 +1127,7 @@ mod tests {
             s.save_view(
                 "dev/knowledge",
                 SavedView {
-                    name: Some("Founders".into()),
+                    name: "Founders".into(),
                     type_name: "Person".into(),
                     ..Default::default()
                 },
@@ -1168,7 +1168,7 @@ mod tests {
 }
 "#;
         let view = |name: &str, group_by: Option<&str>| SavedView {
-            name: Some(name.into()),
+            name: name.into(),
             type_name: "Person".into(),
             group_by: group_by.map(Into::into),
             ..Default::default()
@@ -1177,7 +1177,7 @@ mod tests {
             read(text).unwrap().settings.graphs["dev/knowledge"]
                 .views
                 .iter()
-                .map(|v| (v.name().to_owned(), v.group_by.clone()))
+                .map(|v| (v.name.clone(), v.group_by.clone()))
                 .collect()
         };
         let broken =
@@ -1253,7 +1253,7 @@ mod tests {
             s.save_view(
                 "g",
                 SavedView {
-                    name: Some("C".into()),
+                    name: "C".into(),
                     type_name: "Person".into(),
                     hidden: vec!["email".into()],
                     ..Default::default()

@@ -17,8 +17,6 @@ mod graph_windows;
 mod joint_tests;
 mod keymaps;
 mod listed_graphs;
-#[cfg(test)]
-mod tab_state_tests;
 use command_palette::{organizations, waitlist};
 pub mod logging;
 mod menus;
@@ -891,20 +889,11 @@ fn link_action(link: &DeepLink) -> Option<Box<dyn gpui::Action>> {
             thing,
             view,
             at_commit,
-            shows,
             ..
-        } => Some(
-            studio_actions::Link::Thing {
-                thing: thing.clone(),
-                view: *view,
-                at_commit: at_commit.clone(),
-                shows: shows.clone(),
-            }
-            .go_to(),
-        ),
-        DeepLink::Query { text, .. } => {
-            Some(studio_actions::Link::Query { text: text.clone() }.go_to())
-        }
+        } => Some(thing.go_to(*view, at_commit.as_deref(), false)),
+        DeepLink::Query { text, .. } => Some(Box::new(studio_actions::graph::NewQueryWithText {
+            text: text.clone(),
+        })),
         DeepLink::Graph(_) | DeepLink::Connect => None,
     }
 }

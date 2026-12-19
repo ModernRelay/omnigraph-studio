@@ -15,11 +15,6 @@ pub enum ItemEvent {
     UpdateTab,
     /// The item asks to be closed.
     Close,
-    /// The person or a program changed what the tab shows (a table's filters, order, grouping or
-    /// columns), or opened a view from it: a preview tab stops being one, so the next preview
-    /// does not take its place (spec 020, spec 055). An event, not a call into the workspace, so
-    /// a tab says it from anywhere, the workspace's own update included.
-    Keep,
     /// What the tab has selected changed, or nothing is selected now: the inspector follows
     /// ([`Item::inspected`], spec 020).
     Selected,
@@ -189,27 +184,6 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
         None
     }
 
-    /// What the tab shows of its thing beyond its view, as the workspace snapshot describes it
-    /// (spec 055): a table's view, a canvas's walk. By identifiers and the values a view was
-    /// given, never rows or text read. `None` for a tab with nothing more to describe. Asked
-    /// whenever the tab notifies while an agent reads the snapshot, so it reads what it needs
-    /// cheaply.
-    fn shows(&self, _cx: &App) -> Option<crate::workspace_snapshot::TabShows> {
-        None
-    }
-
-    /// Runs `action` on the tab when the tab handles it itself ([`crate::TabActions`]), whether or
-    /// not the tab is drawn: what a call named to the tab runs (spec 055). Whether it did; an
-    /// action the tab does not handle (one the workspace runs on the tab in front) is not run.
-    fn run_named(
-        &mut self,
-        _action: &dyn gpui::Action,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> bool {
-        false
-    }
-
     /// The item has unsaved work; closing asks first, and the next preview does not take its
     /// place (spec 020). Asked when a preview would replace the tab, and when the tab says its
     /// state changed ([`ItemEvent::UpdateTab`]), which keeps it.
@@ -255,7 +229,6 @@ pub trait Item: Render + Focusable + EventEmitter<ItemEvent> {
 
 pub trait ItemHandle: 'static {
     fn item_id(&self) -> EntityId;
-    fn boxed_clone(&self) -> Box<dyn ItemHandle>;
     fn to_any(&self) -> AnyView;
     fn tab_title(&self, cx: &App) -> SharedString;
     fn tab_icon(&self, cx: &App) -> Option<IconName>;
@@ -268,12 +241,8 @@ pub trait ItemHandle: 'static {
     fn link(&self, cx: &App) -> Option<studio_actions::Link>;
     fn place_state(&self, cx: &App) -> Option<serde_json::Value>;
     fn restore_place(&self, state: &serde_json::Value, window: &mut Window, cx: &mut App);
-    fn run_named(&self, action: &dyn gpui::Action, window: &mut Window, cx: &mut App) -> bool;
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind>;
     fn inspected(&self, cx: &mut App) -> Option<Inspected>;
-    fn shows(&self, cx: &App) -> Option<crate::workspace_snapshot::TabShows>;
-    /// Calls `on_notify` whenever the item notifies, until the subscription is dropped.
-    fn observe(&self, on_notify: Box<dyn Fn(&mut App)>, cx: &mut App) -> gpui::Subscription;
     fn is_dirty(&self, cx: &App) -> bool;
     fn is_stale(&self, cx: &App) -> bool;
     fn focus_handle(&self, cx: &App) -> FocusHandle;
@@ -287,10 +256,6 @@ pub trait ItemHandle: 'static {
 impl<T: Item> ItemHandle for Entity<T> {
     fn item_id(&self) -> EntityId {
         self.entity_id()
-    }
-
-    fn boxed_clone(&self) -> Box<dyn ItemHandle> {
-        Box::new(self.clone())
     }
 
     fn to_any(&self) -> AnyView {
@@ -341,24 +306,12 @@ impl<T: Item> ItemHandle for Entity<T> {
         self.update(cx, |item, cx| item.restore_place(state, window, cx));
     }
 
-    fn run_named(&self, action: &dyn gpui::Action, window: &mut Window, cx: &mut App) -> bool {
-        self.update(cx, |item, cx| item.run_named(action, window, cx))
-    }
-
     fn view_kind(&self, cx: &App) -> Option<studio_actions::ViewKind> {
         self.read(cx).view_kind(cx)
     }
 
     fn inspected(&self, cx: &mut App) -> Option<Inspected> {
         self.update(cx, |item, cx| item.inspected(cx))
-    }
-
-    fn shows(&self, cx: &App) -> Option<crate::workspace_snapshot::TabShows> {
-        self.read(cx).shows(cx)
-    }
-
-    fn observe(&self, on_notify: Box<dyn Fn(&mut App)>, cx: &mut App) -> gpui::Subscription {
-        cx.observe(self, move |_, cx| on_notify(cx))
     }
 
     fn is_dirty(&self, cx: &App) -> bool {

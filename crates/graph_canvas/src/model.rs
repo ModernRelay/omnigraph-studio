@@ -109,20 +109,6 @@ pub struct Scene {
     /// The node cap the scene was built under, which its banner names: a setting changed
     /// since is not this scene's until it is built again.
     pub cap: usize,
-    /// Every open relationship whose neighbours are not all drawn, with the numbers its "+K
-    /// more" says, or that the cap left out whole: what the workspace snapshot reports, from the
-    /// numbers the canvas draws (spec 055).
-    pub undrawn: Vec<Undrawn>,
-}
-
-/// An open relationship whose neighbours are not all drawn ([`Scene::undrawn`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Undrawn {
-    pub key: GroupKey,
-    /// How many neighbours it has, as its pill counts them.
-    pub count: u64,
-    /// How many of them are drawn.
-    pub drawn: u64,
 }
 
 /// `scene` without the nodes hidden (`HideNodes`), nor what hangs off them: the chips
@@ -175,7 +161,6 @@ pub fn without(scene: Scene, hidden: &HashSet<NodeRef>) -> Scene {
         edges,
         capped: scene.capped,
         cap: scene.cap,
-        undrawn: scene.undrawn,
     }
 }
 
@@ -274,7 +259,6 @@ pub fn results_scene(
         edges,
         capped,
         cap,
-        undrawn: Vec::new(),
     }
 }
 
@@ -585,13 +569,6 @@ pub fn explore_scene(
         };
         let drawn = drawn_from.get(&hub).copied().unwrap_or(0);
         let total = count.unwrap_or(0);
-        if total > drawn {
-            scene.undrawn.push(Undrawn {
-                key: key.clone(),
-                count: total,
-                drawn,
-            });
-        }
         let note = neighbours_note(state, &key, drawn);
         let wanted = total > drawn || note.is_some();
         if wanted && scene.nodes.len() >= cap {
@@ -1123,7 +1100,7 @@ mod tests {
     fn a_root_that_could_not_be_read_draws_no_chip() {
         let schema = SchemaModel::parse(SCHEMA).unwrap();
         let mut state = ExploreState::rooted(person("nobody"));
-        state.root_status = Loadable::Failed("There is no Person nobody in this graph.".into());
+        state.root_status = Loadable::Failed("No Person with key nobody at this commit.".into());
         let scene = explore_scene(&state.entries(&schema), &state, &HashMap::new(), node_cap());
         assert!(scene.nodes.is_empty(), "{:?}", scene.nodes);
     }

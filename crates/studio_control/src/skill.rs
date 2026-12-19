@@ -8,7 +8,7 @@ use crate::client::{arguments_line, effect_label, example_line, first_sentence};
 /// The guide's text, before its list of actions.
 const GUIDE: &str = r#"---
 name: omnigraph-studio
-description: Show things in Omnigraph Studio's windows for the person from a terminal - read what they have open, open a type's nodes as a table or as cards, filter, order and group a table, a node's page, tree or canvas, walk a canvas (expand, collapse, select, focus, follow, zoom), a stored query, a branch's review or a history, save a view, and propose text for a node's long property that the person saves. Use when the person asks to open, show or save something in Studio. Graph data and graph writes go through the `omnigraph` CLI, never through Studio.
+description: Show things in Omnigraph Studio's windows for the person from a terminal - read what they have open, open a type's nodes as a table or as cards, a node's page, tree or canvas, a stored query, a branch's review or a history, save a view, and propose text for a node's long property that the person saves. Use when the person asks to open, show or save something in Studio. Graph data and graph writes go through the `omnigraph` CLI, never through Studio.
 ---
 
 # Omnigraph Studio
@@ -35,7 +35,7 @@ person unpacked Studio.
 
 ```
 omnigraph-studio view [--window W] [--json]       what the windows show, by identifiers
-omnigraph-studio do <name> [key=value …] [--args JSON] [--window W] [--tab T] [--json]
+omnigraph-studio do <name> [key=value …] [--args JSON] [--window W] [--json]
 omnigraph-studio events                           a line {"revision": n} at each change
 omnigraph-studio actions [--json]                 the actions below, with their schemas
 omnigraph-studio describe <name> [--json]         one action, its arguments and an example
@@ -57,61 +57,14 @@ Each window: its `id` (`window:3`), whether it is `focused`, the `graph` it show
 `panes`, each with its `tabs`. A tab has an `id` (`tab:12`), the `thing` it shows (`"schema"`,
 `{"type": …}`, `{"node": {"type": …, "id": …}}`, `{"branch": …}`, `{"commit": …}`, or null), the
 `view` it shows it as (`table`, `cards`, `page`, `tree`, `canvas`, …), a `link` that opens it
-again, the commit it is held `at_commit`, whether it holds `unsaved` work, and what it `shows`
-of its thing beyond its view, or null.
+again, the commit it is held `at_commit`, and whether it holds `unsaved` work. `views` lists
+each graph's saved views. `revision` rises by one at every change to any of it. It holds no
+row values and no text: read those with the `omnigraph` CLI.
 
-A tab of a type's rows (a table, cards) `shows` `{"set": {"view": …}}`: the view it shows now,
-saved or not, written as a saved view is and as `studio_graph::OpenView`, `ShowView` and
-`CreateView` take one: its `type`, `filters`, `sort`, `group_by`, `hidden` and `order` columns,
-its `shape` (`cards`; a table leaves it out), and the `id` and `name` of the saved view the tab
-is; a view that is not saved has neither, and a filter on a name is in `filters`. That view is the tab: a type's rows under other filters are another tab, its `link` opens
-exactly it, and `studio_graph::OpenView` with it brings that tab to the front. A pick of rows
-shown as cards also lists their `ids`, and has no link.
-
-A canvas `shows` `{"canvas": {…}}`: its `root`, the nodes `expanded`, the `relationships` open,
-the `limits`, each open relationship whose neighbours are not all drawn with its `count`, how
-many are `drawn` and how many are `not_shown` (its "+K more"), `capped` when the canvas leaves
-nodes out over its node cap (`not_shown` and the `limit`, as its banner says), the node
-`selected`, the nodes `marked`, `hidden` and `pinned`, how many nodes are `drawn`, whether the
-view is `fitted` to the walk, its `center` and its `zoom`, each node as
-`{"type_name": …, "id": …}`, and what is still `pending`: whether it is `reading`, and the
-relationships an expansion's `second_level` opens from once they are read. Empty `limits` and no
-`capped` mean the canvas draws all it opened.
-
-`views` lists each graph's saved views. `revision` rises by one at every change to any of it.
-It holds no row values and no text: read those with the `omnigraph` CLI.
-
-`do` answers with the `window` it acted in, the new `revision`, and what `changed`: tabs opened,
-closed and changed, what each of those `shows` now (by tab id, the value `view` gives, so there is
-no need to read `view` back), the tab in front, views created and changed, and what it
-`left_out` of what it was given, by the view's field names: a view shown in a shape that cannot
-show all of it (cards show no `group_by`, `hidden` or `order`) is shown without them, and says
-so. An action acts only in that window, and never closes a tab the call did not name. One that
-declines there (a taken view name, text that no longer fits, a property the type lacks, a node
-that does not exist, a graph another window has open) changes nothing, answers `declined` with
-why and with what would work (the properties a type can be ordered or filtered by; whether a
-node is not in the graph at all, or is and is not drawn), and tells the person the same. A call
-that changes nothing `view` describes answers `declined` too, whatever the action: what it asked for
-was so already, or it does nothing where it ran. `declined` always means nothing will change. What lands after the answer is listed in
-`pending`, in words: a question put to the person first, or a canvas still reading, laying out,
-or opening an expansion's second level; wait for `events` to see it land. An answer with no
-`pending` is final.
-
-A tab's own actions (`studio_graph::ShowView`, `studio_canvas::…`) run on the tab `--tab` names
-wherever it is, in front of its pane or behind another, without bringing it forward or moving
-the person's keyboard. The view strip's `studio_graph::OpenAs…` acts on the tab in front of its
-pane: named to a tab behind, it is declined, and `studio::ActivateTab` brings the tab there.
-Without `--tab`, an action runs where the window's keyboard is.
-
-To show a type's rows under filters, in an order, grouped or with some columns, as a table or
-as cards, use `studio_graph::OpenView` with the view; to change what an open tab shows, use
-`studio_graph::ShowView` with `--tab`, taking its `shows.set.view` from `view` and changing it;
-to save it, `studio_graph::CreateView` with the same value, a name and no `id`. To walk a canvas,
-name its nodes, with `--tab`: `studio_canvas::ExpandNeighbourhood`, `CollapseNodes`,
-`SelectNode`, `FocusNode`, `FollowFrom`, `HideNodes`, `ZoomTo`. An expansion opens one level
-(`depth` 1) or two (`depth` 2); a second level opens once its first is read, after the answer,
-which lists it as `pending`. Reads land after the answer: wait for `events`, or read `view` again,
-to see what an expansion drew.
+`do` answers with the `window` it acted in, the new `revision`, and what `changed`: tabs opened
+and closed, the tab in front, views created and changed. An action acts only in that window.
+One that declines there (a taken view name, text that no longer fits, a graph another window
+has open) changes nothing, answers `declined` with why, and tells the person the same.
 
 To show what a tab's `link` names, or any `omnigraph-studio://` link, in a window, use
 `studio::ShowLink`; to show a graph of the person's list, `studio::ShowListedGraph` with its
@@ -193,12 +146,6 @@ mod tests {
             "Read `view` before acting",
             "say which window you acted in",
             "Studio: install command",
-            "studio::ActivateTab",
-            "studio_graph::OpenView",
-            "changes nothing `view` describes answers `declined`",
-            "`declined` always means nothing will change",
-            "`left_out`",
-            "never closes a tab the call did not name",
         ] {
             assert!(skill.contains(rule), "{rule}");
         }

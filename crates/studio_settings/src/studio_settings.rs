@@ -894,7 +894,7 @@ impl StudioSettings {
     /// Returns its id, or `None` when the name is blank or another view of the graph has it.
     pub fn save_query_view(&mut self, graph: &str, name: &str, query: ViewQuery) -> Option<String> {
         let view = SavedView {
-            name: Some(name.to_owned()),
+            name: name.to_owned(),
             query: Some(query),
             ..SavedView::default()
         };
@@ -904,13 +904,13 @@ impl StudioSettings {
     /// Adds `view` to a graph's views, last, under a new id and its name trimmed. Returns its
     /// id, or `None` when the name is blank or another view of the graph has it.
     pub fn add_view(&mut self, graph: &str, view: SavedView) -> Option<String> {
-        let name = view.name().trim().to_owned();
-        if name.is_empty() || self.view_name_taken(graph, &name, None) {
+        let name = view.name.trim();
+        if name.is_empty() || self.view_name_taken(graph, name, None) {
             return None;
         }
         let view = SavedView {
             id: new_view_id(),
-            name: Some(name),
+            name: name.to_owned(),
             ..view
         };
         let id = view.id.clone();
@@ -939,7 +939,7 @@ impl StudioSettings {
     pub fn view_name_taken(&self, graph: &str, name: &str, except: Option<&str>) -> bool {
         self.graph_views(graph)
             .iter()
-            .any(|view| view.name() == name && except != Some(view.key().as_str()))
+            .any(|view| view.name == name && except != Some(view.key().as_str()))
     }
 
     /// Changes what the view with `id` shows, keeping its id, name and shape. False when the
@@ -968,7 +968,7 @@ impl StudioSettings {
             return false;
         };
         view.id = view.key();
-        view.name = Some(name.to_owned());
+        view.name = name.to_owned();
         true
     }
 
@@ -980,13 +980,13 @@ impl StudioSettings {
         let original = &views[at];
         let name = (1..)
             .map(|n| match n {
-                1 => format!("{} copy", original.name()),
-                n => format!("{} copy {n}", original.name()),
+                1 => format!("{} copy", original.name),
+                n => format!("{} copy {n}", original.name),
             })
             .find(|name| !self.view_name_taken(graph, name, None))?;
         let copy = SavedView {
             id: new_view_id(),
-            name: Some(name),
+            name,
             ..original.clone()
         };
         let id = copy.id.clone();
@@ -1005,7 +1005,7 @@ impl StudioSettings {
 
     /// Puts a removed view back where it was, unless a view with its id or name is there now.
     pub fn restore_view(&mut self, graph: &str, at: usize, view: SavedView) -> bool {
-        if self.view(graph, &view.key()).is_some() || self.view_name_taken(graph, view.name(), None)
+        if self.view(graph, &view.key()).is_some() || self.view_name_taken(graph, &view.name, None)
         {
             return false;
         }
@@ -1080,7 +1080,7 @@ impl StudioSettings {
         if let Some(overrides) = self.graphs.get_mut(graph) {
             overrides
                 .views
-                .retain(|v| !(v.type_name == type_name && v.name() == name));
+                .retain(|v| !(v.type_name == type_name && v.name == name));
         }
         self.graphs.retain(|_, overrides| !overrides.is_empty());
     }
@@ -1949,10 +1949,7 @@ mod tests {
             {"name":"Big","type":"Company","filters":[]}]}}}"#;
         let mut settings = read_clean(old);
         let founders = "Person/Founders".to_owned();
-        assert_eq!(
-            settings.view("dev/k", &founders).unwrap().name(),
-            "Founders"
-        );
+        assert_eq!(settings.view("dev/k", &founders).unwrap().name, "Founders");
         assert!(
             !settings.rename_view("dev/k", &founders, "Big"),
             "a name another has"
@@ -1963,7 +1960,7 @@ mod tests {
         );
         assert!(settings.rename_view("dev/k", &founders, "Founders 2026"));
         assert_eq!(
-            settings.view("dev/k", &founders).unwrap().name(),
+            settings.view("dev/k", &founders).unwrap().name,
             "Founders 2026"
         );
         let text = serde_json::to_string(&settings).unwrap();
@@ -1977,12 +1974,12 @@ mod tests {
         let names: Vec<_> = settings
             .graph_views("dev/k")
             .iter()
-            .map(|v| v.name().to_owned())
+            .map(|v| v.name.clone())
             .collect();
         assert_eq!(names, ["Founders 2026", "Founders 2026 copy", "Big"]);
         let again = settings.duplicate_view("dev/k", &founders).unwrap();
         assert_eq!(
-            settings.view("dev/k", &again).unwrap().name(),
+            settings.view("dev/k", &again).unwrap().name,
             "Founders 2026 copy 2"
         );
         settings.set_view_shape("dev/k", &copy, ViewShape::Canvas);
@@ -1997,7 +1994,7 @@ mod tests {
         assert_eq!(settings.graph_views("dev/k")[2].key(), copy);
         // Saving over a view by type and name keeps its id and shape.
         let shown = SavedView {
-            name: Some("Founders 2026 copy".into()),
+            name: "Founders 2026 copy".into(),
             type_name: "Person".into(),
             group_by: Some("title".into()),
             ..SavedView::default()
@@ -2010,7 +2007,7 @@ mod tests {
         );
         assert!(settings.update_view("dev/k", &founders, &SavedView::default()));
         assert_eq!(
-            settings.view("dev/k", &founders).unwrap().name(),
+            settings.view("dev/k", &founders).unwrap().name,
             "Founders 2026"
         );
     }
@@ -2019,7 +2016,7 @@ mod tests {
     fn views_and_node_names_are_saved_per_graph_and_type() {
         let mut settings = StudioSettings::default();
         let view = |name: &str, op: &str| SavedView {
-            name: Some(name.into()),
+            name: name.into(),
             type_name: "Person".into(),
             filters: vec![SavedFilter {
                 property: "title".into(),
