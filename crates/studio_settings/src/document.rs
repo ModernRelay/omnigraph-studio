@@ -42,26 +42,15 @@ const RETIRED: &[&[&str]] = &[
     &["studio", "review_layout"],
 ];
 
-/// The settings that are the person's consent, by their keys from the document's root (spec
-/// 055, The gate). A value under one that does not fit, or a key there that does nothing, may
-/// be the person withholding it, so the reading withholds it
-/// ([`StudioSettings::withholding_consent`]) rather than taking its default.
-const CONSENTS: &[&[&str]] = &[&["control"]];
-
-/// Whether `steps` is, or is under, one of `settings`, each by its keys from the root.
-fn is_under(steps: &[Step], settings: &[&[&str]]) -> bool {
-    settings.iter().any(|setting| {
-        steps.len() >= setting.len()
-            && setting
+/// Whether a key that does nothing is, or is under, a setting Studio once had.
+fn is_retired(steps: &[Step]) -> bool {
+    RETIRED.iter().any(|retired| {
+        steps.len() >= retired.len()
+            && retired
                 .iter()
                 .zip(steps)
                 .all(|(key, step)| matches!(step, Step::Key(found) if found == key))
     })
-}
-
-/// Whether a key that does nothing is, or is under, a setting Studio once had.
-fn is_retired(steps: &[Step]) -> bool {
-    is_under(steps, RETIRED)
 }
 
 /// Reads a settings document. A value that does not fit, a number outside its setting's range
@@ -99,15 +88,6 @@ fn read_setting_aside(text: &str) -> Result<(Reading, Vec<Vec<Step>>), String> {
         };
         match attempt {
             Ok(settings) => {
-                let withheld = aside
-                    .iter()
-                    .chain(&ignored)
-                    .any(|steps| is_under(steps, CONSENTS));
-                let settings = if withheld {
-                    settings.withholding_consent()
-                } else {
-                    settings
-                };
                 problems.extend(ignored.into_iter().filter(|steps| !is_retired(steps)).map(
                     |steps| {
                         let (line, at) = locate(text, &steps);
@@ -756,37 +736,6 @@ mod tests {
     use super::*;
     use crate::{GraphOverrides, SavedView, ThemeMode};
 
-    /// The person's consent to other programs controlling Studio is never taken from a default
-    /// where their file says something about it that does not read: a value that does not
-    /// fit, or a key under `control` that does nothing, withholds it, and the problem is still
-    /// told. A file that says nothing of it, or says it plainly, reads as it says (spec 055).
-    #[test]
-    fn a_consent_that_does_not_read_is_withheld() {
-        for text in [
-            r#"{"control": {"enabled": "no"}}"#,
-            r#"{"control": {"enabled": 0}}"#,
-            r#"{"control": false}"#,
-            r#"{"control": {"enabeld": false}}"#,
-        ] {
-            let reading = read(text).unwrap();
-            assert!(!reading.settings.control.enabled, "{text}");
-            assert_eq!(reading.problems.len(), 1, "{text}: {:?}", reading.problems);
-        }
-        for (text, enabled) in [
-            ("{}", true),
-            (r#"{"control": {}}"#, true),
-            (r#"{"control": {"enabled": true}}"#, true),
-            (r#"{"control": {"enabled": false}}"#, false),
-            (r#"{"ui_font_size": "big"}"#, true),
-        ] {
-            assert_eq!(
-                read(text).unwrap().settings.control.enabled,
-                enabled,
-                "{text}"
-            );
-        }
-    }
-
     /// A key under a setting Studio once had says nothing, and stays in the text; a key beside
     /// one is still told.
     #[test]
@@ -951,7 +900,7 @@ mod tests {
         let reading = read(text).unwrap();
         let graph = &reading.settings.graphs["dev/knowledge"];
         assert_eq!(graph.tree_page_size, Some(10));
-        let names: Vec<&str> = graph.views.iter().map(|v| v.name()).collect();
+        let names: Vec<&str> = graph.views.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["Kept"]);
         assert_eq!(reading.problems.len(), 1, "{:?}", reading.problems);
         assert!(
@@ -970,7 +919,7 @@ mod tests {
             read(text).unwrap().settings.graphs["dev/knowledge"]
                 .views
                 .iter()
-                .map(|v| v.name().to_owned())
+                .map(|v| v.name.clone())
                 .collect()
         };
         assert_eq!(names(text), ["Kept"]);
@@ -987,7 +936,7 @@ mod tests {
             reading.problems[0]
         );
         let view = SavedView {
-            name: Some("New".into()),
+            name: "New".into(),
             type_name: "Person".into(),
             ..Default::default()
         };
@@ -1127,7 +1076,7 @@ mod tests {
             s.save_view(
                 "dev/knowledge",
                 SavedView {
-                    name: Some("Founders".into()),
+                    name: "Founders".into(),
                     type_name: "Person".into(),
                     ..Default::default()
                 },
@@ -1168,7 +1117,7 @@ mod tests {
 }
 "#;
         let view = |name: &str, group_by: Option<&str>| SavedView {
-            name: Some(name.into()),
+            name: name.into(),
             type_name: "Person".into(),
             group_by: group_by.map(Into::into),
             ..Default::default()
@@ -1177,7 +1126,7 @@ mod tests {
             read(text).unwrap().settings.graphs["dev/knowledge"]
                 .views
                 .iter()
-                .map(|v| (v.name().to_owned(), v.group_by.clone()))
+                .map(|v| (v.name.clone(), v.group_by.clone()))
                 .collect()
         };
         let broken =
@@ -1253,7 +1202,7 @@ mod tests {
             s.save_view(
                 "g",
                 SavedView {
-                    name: Some("C".into()),
+                    name: "C".into(),
                     type_name: "Person".into(),
                     hidden: vec!["email".into()],
                     ..Default::default()

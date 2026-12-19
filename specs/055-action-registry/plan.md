@@ -1,6 +1,15 @@
 # 055: One action registry, and a control socket to it
 
-Status: step 1 built 2026-12-11; step 2 built 2026-12-14 (the snapshot, its revision, the view and
+Status: the registry (step 1) is built and stays. **Steps 2 to 4 removed 2026-12-19**
+("refactor!: remove the control socket, its client and the workspace snapshot"): the workspace
+snapshot and its revision, the control socket and its gate (`control.enabled`), the
+`omnigraph-studio` subcommands, the install action and the skill, the actions made for agents,
+a tab's state, and the status bar's control item. With them went the registry's `Reach` and
+`AgentEffect`: an entry keeps what its action changes, its palette and key rules and its
+availability, and says nothing of who may run it, since only the person can. The sections
+below on the snapshot, the control socket, the client, the command, the skill, tab state and
+agent tasks are kept as the record of what existed; no code, setting or dependency of them
+remains. Earlier status: step 1 built 2026-12-11; step 2 built 2026-12-14 (the snapshot, its revision, the view and
 text actions, and the actions Agent tasks offers); step 3 built 2026-12-14 (the control socket, the gate, the
 client, `events`, the skill and `CloseTab`; the live check with Claude Code in the Validation log),
 and its review's twelve findings fixed 2026-12-15 (Corrections); 2026-12-16: the gate on by

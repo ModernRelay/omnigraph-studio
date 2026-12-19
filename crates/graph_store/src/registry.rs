@@ -221,14 +221,6 @@ impl ConnectionRegistry {
             .expect("a usable server address")
     }
 
-    /// Holds `connection` as the registry's own for its server: for a test whose session is on a
-    /// fake server of its own ([`crate::test_server`]), so what the registry resolves to that
-    /// server is the session's.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn hold_connection_for_tests(&mut self, connection: Entity<Connection>) {
-        self.connections.push(connection);
-    }
-
     /// Holds the sources as not read yet (`false`), as at a start, or read now (`true`), so
     /// what waited for them goes on: for the tests of what a start opens.
     #[cfg(any(test, feature = "test-support"))]

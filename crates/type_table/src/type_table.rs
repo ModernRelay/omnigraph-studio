@@ -22,10 +22,8 @@ mod offers;
 mod pdf;
 mod peek;
 mod relations;
-mod saved_views;
 mod selection_summary;
 mod suggest;
-mod tab_view;
 mod table;
 #[cfg(test)]
 mod test_support;
@@ -41,10 +39,9 @@ use gq_language::{Filter, FilterOp};
 use graph_store::GraphSession;
 use serde_json::Value;
 use studio_actions::graph::{
-    CreateView, OpenBlob, OpenNode, OpenNodePage, OpenSavedView, OpenType, OpenView,
-    RestoreSavedView, ShowSetInCards, UndoDelete, UpdateView,
+    OpenBlob, OpenNode, OpenNodePage, OpenSavedView, OpenTextEditor, OpenType, RestoreSavedView,
+    ShowSetInCards, UndoDelete,
 };
-use studio_actions::node::{EditText, OpenText};
 use studio_settings::CardFormat;
 use studio_workspace::{PanelPosition, ToastKind, Workspace};
 use ui::IconName;
@@ -60,7 +57,7 @@ use types_list::TypesList;
 
 /// Registers this surface: the tabs it restores (a type's table, its cards, a node's page, a
 /// Blob, a long text), and with every new workspace the left dock's Graph panel and the actions that open what it shows (`OpenType`, `OpenNode`, `OpenNodePage`,
-/// `OpenBlob`, `OpenText`, `EditText`, `UndoDelete`), and the inspector's view of a node another
+/// `OpenBlob`, `OpenTextEditor`, `UndoDelete`), and the inspector's view of a node another
 /// crate's tab has selected (`register_node_inspector`). Its keys are in `assets/keymaps/`
 /// (`TypeTable`, `TypeTable && editing`).
 pub fn init(cx: &mut App) {
@@ -87,7 +84,7 @@ pub fn init(cx: &mut App) {
         if let (Some(type_name), Some(id), Some(property)) =
             (text("type_name"), text("id"), text("property"))
         {
-            let action = OpenText {
+            let action = OpenTextEditor {
                 type_name,
                 id,
                 property,
@@ -129,12 +126,6 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, action: &RestoreSavedView, _window, cx| {
             restore_saved_view(workspace, action, cx);
         });
-        workspace.register_action(|workspace, action: &CreateView, _window, cx| {
-            saved_views::create_view(workspace, action, cx);
-        });
-        workspace.register_action(|workspace, action: &UpdateView, _window, cx| {
-            saved_views::update_view(workspace, action, cx);
-        });
         workspace.register_action(|workspace, action: &ShowSetInCards, window, cx| {
             // A new tab: it starts from the type's format in the settings.
             open_cards(workspace, action.clone(), None, window, cx);
@@ -156,42 +147,33 @@ pub fn init(cx: &mut App) {
                 },
             });
             // Filters that come with the action: a captured set's table, reopened (spec 020).
-            let captured = filters_from(action.filters.as_deref().unwrap_or_default());
-            // The filtered rows in a tab of their own: the tab that shows exactly them (spec 055,
-            // Tab state), so the type's table, as the person has it, is left alone.
-            let separate = action.separate && filter.is_some();
+            let captured: Vec<Filter> = action
+                .filters
+                .clone()
+                .and_then(|filters| serde_json::from_value(filters).ok())
+                .unwrap_or_default();
+            // A filtered table opened beside the type's own (a view's) has a key of
+            // its own, so the type's table, as the person has it, is left alone.
+            let own_key = (action.separate && filter.is_some()).then(|| {
+                format!(
+                    "{}#{}{}",
+                    table_key(&action.type_name, action.at_commit.as_deref()),
+                    action
+                        .via
+                        .as_deref()
+                        .map(|via| format!("{via}:"))
+                        .unwrap_or_default(),
+                    action.filter_id.as_deref().unwrap_or_default()
+                )
+            });
+            let separate = own_key.is_some();
             let opening = Opening {
-                filters: filter.clone().into_iter().chain(captured.clone()).collect(),
+                filters: filter.clone().into_iter().chain(captured).collect(),
+                own_key,
                 ..Opening::default()
             };
-            if separate {
-                open_type(
-                    workspace,
-                    &action.type_name,
-                    action.at_commit.clone(),
-                    opening,
-                    action.preview,
-                    window,
-                    cx,
-                );
-                return;
-            }
-            // Otherwise the tab that shows the captured rows, narrowed to the node named when
-            // it was open already, or opened narrowed.
-            let found = opening_view(
-                &action.type_name,
-                &Opening {
-                    filters: captured,
-                    ..Opening::default()
-                },
-            )
-            .tab_key(action.at_commit.as_deref());
-            let open = workspace
-                .all_items()
-                .any(|item| item.dedupe_key(cx).as_deref() == Some(found.as_str()));
-            let table = open_type_at(
+            let table = open_type(
                 workspace,
-                found,
                 &action.type_name,
                 action.at_commit.clone(),
                 opening,
@@ -199,12 +181,11 @@ pub fn init(cx: &mut App) {
                 window,
                 cx,
             );
-            if let (Some(table), Some(filter), true) = (table, filter, open) {
+            // A tab open already shows only it now; a new one opened with it. A filtered table of
+            // its own opened with it, or is shown as it is.
+            if let (Some(table), Some(filter), false) = (table, filter, separate) {
                 table.update(cx, |table, cx| table.show_only(filter, cx));
             }
-        });
-        workspace.register_action(|workspace, action: &OpenView, window, cx| {
-            tab_view::open_view(workspace, action, window, cx);
         });
         // A node opens in the center, as its page (spec 020); the inspector shows what a
         // tab has selected, and is asked for nothing.
@@ -219,16 +200,15 @@ pub fn init(cx: &mut App) {
             // one tab and a trail (navigation.md, R3). Work in it keeps it, as always.
             open_node_page(workspace, action, None, window, cx);
         });
-        workspace.register_action(|workspace, action: &OpenText, window, cx| {
+        workspace.register_action(|workspace, action: &OpenTextEditor, window, cx| {
             open_text_editor(workspace, action, window, cx);
         });
-        workspace.register_action(edit_text);
     })
     .detach();
 }
 
 /// Opens a type's table, at the branch head or read-only at a commit, showing what `opening`
-/// says, or activates the tab that shows it (spec 055, Tab state).
+/// says, or activates it when it is open.
 fn open_type(
     workspace: &mut Workspace,
     type_name: &str,
@@ -238,83 +218,27 @@ fn open_type(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<TypeTable>> {
-    let key = opening_view(type_name, &opening).tab_key(at_commit.as_deref());
-    open_type_at(
-        workspace, key, type_name, at_commit, opening, preview, window, cx,
-    )
-}
-
-/// Opens a type's table as [`open_type`] does, or activates the tab whose key is `key`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn open_type_at(
-    workspace: &mut Workspace,
-    key: String,
-    type_name: &str,
-    at_commit: Option<String>,
-    opening: Opening,
-    preview: bool,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> Option<Entity<TypeTable>> {
-    let opened = open_type_checked(
-        workspace,
-        key,
-        type_name,
-        at_commit,
-        opening,
-        preview,
-        |_, _| Ok(()),
-        window,
-        cx,
-    );
-    refused_in(workspace, opened, cx)
-}
-
-/// Opens a type's table as [`open_type_at`] does, if `check` passes on the tab, open or new
-/// ([`Workspace::open_item_checked`]): otherwise nothing opens or changes, and why is returned.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn open_type_checked(
-    workspace: &mut Workspace,
-    key: String,
-    type_name: &str,
-    at_commit: Option<String>,
-    opening: Opening,
-    preview: bool,
-    check: impl FnOnce(&TypeTable, &App) -> Result<(), String>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> Result<Option<Entity<TypeTable>>, String> {
-    let Some(session) = workspace.session().cloned() else {
-        return Ok(None);
-    };
+    let session = workspace.session().cloned()?;
     if let Some(schema) = session.read(cx).schema_model()
         && schema.node(type_name).is_none()
         && schema.edge(type_name).is_none()
     {
-        return Err(format!("The schema has no type {type_name}."));
+        workspace.show_toast(
+            ToastKind::Error,
+            format!("The schema has no type {type_name}."),
+            cx,
+        );
+        return None;
     }
     let handle = cx.entity().downgrade();
     let name = type_name.to_owned();
-    workspace.open_item_checked::<TypeTable>(
-        key,
-        preview,
-        window,
-        cx,
-        move |window, cx| TypeTable::opening(handle, session, name, at_commit, opening, window, cx),
-        check,
-    )
-}
-
-/// The tab an open gave, or none after its refusal, told in the window by the workspace, which
-/// owns the update it runs in.
-pub(crate) fn refused_in<T>(
-    workspace: &mut Workspace,
-    opened: Result<Option<T>, String>,
-    cx: &mut Context<Workspace>,
-) -> Option<T> {
-    opened.unwrap_or_else(|reason| {
-        workspace.show_toast(ToastKind::Error, reason, cx);
-        None
+    let key = match (&opening.own_key, &opening.view) {
+        (Some(own), _) => own.clone(),
+        (None, Some(view)) => view_key(view, at_commit.as_deref()),
+        (None, None) => table_key(type_name, at_commit.as_deref()),
+    };
+    workspace.open_item_with::<TypeTable>(key, preview, window, cx, move |window, cx| {
+        TypeTable::opening(handle, session, name, at_commit, opening, window, cx)
     })
 }
 
@@ -325,11 +249,6 @@ pub(crate) const CARDS_KIND: &str = "cards";
 /// keeps whatever the type's is by now. `None` for the format when the tab kept none that
 /// reads: it then opens as a new tab does.
 pub(crate) fn saved_cards(data: &Value) -> Option<(ShowSetInCards, Option<CardFormat>)> {
-    let mut data = data.clone();
-    // A tab saved before filters were written by key holds operators by name.
-    if let Some(filters) = data.get_mut("filters") {
-        gq_language::builder::saved_tab_ops_to_keys(filters);
-    }
     let opening = serde_json::from_value::<ShowSetInCards>(data.clone()).ok()?;
     let format = data
         .get("format")
@@ -351,66 +270,48 @@ fn restore_cards(
 
 /// Opens a set's cards (spec 048), or activates their tab when it is open. `format` is what a
 /// saved tab kept; a new tab (`None`) takes the type's from the settings.
-pub(crate) fn open_cards(
+fn open_cards(
     workspace: &mut Workspace,
     opening: ShowSetInCards,
     format: Option<CardFormat>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<TypeCards>> {
-    let opened = open_cards_checked(workspace, opening, format, |_, _| Ok(()), window, cx);
-    refused_in(workspace, opened, cx)
-}
-
-/// Opens a set's cards as [`open_cards`] does, if `check` passes on the tab, open or new
-/// ([`Workspace::open_item_checked`]): otherwise nothing opens or changes, and why is returned.
-pub(crate) fn open_cards_checked(
-    workspace: &mut Workspace,
-    opening: ShowSetInCards,
-    format: Option<CardFormat>,
-    check: impl FnOnce(&TypeCards, &App) -> Result<(), String>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> Result<Option<Entity<TypeCards>>, String> {
-    let Some(session) = workspace.session().cloned() else {
-        return Ok(None);
-    };
+    let session = workspace.session().cloned()?;
     if let Some(schema) = session.read(cx).schema_model()
         && schema.node(&opening.type_name).is_none()
     {
-        return Err(format!(
-            "The schema has no node type {}.",
-            opening.type_name
-        ));
+        workspace.show_toast(
+            ToastKind::Error,
+            format!("The schema has no node type {}.", opening.type_name),
+            cx,
+        );
+        return None;
     }
     let handle = cx.entity().downgrade();
     let key = cards_key(&opening);
     let preview = opening.preview;
-    workspace.open_item_checked::<TypeCards>(
-        key,
-        preview,
-        window,
-        cx,
-        move |window, cx| TypeCards::new(handle, session, opening, format, window, cx),
-        check,
+    workspace.open_item_with::<TypeCards>(key, preview, window, cx, move |window, cx| {
+        TypeCards::new(handle, session, opening, format, window, cx)
+    })
+}
+
+/// A Cards tab's key: its type, the commit it holds, and the set it reads (spec 020, "Tab
+/// identity"); not its format, which a person changes in the tab.
+pub(crate) fn cards_key(opening: &ShowSetInCards) -> String {
+    let set = serde_json::json!({
+        "filters": opening.filters,
+        "sort": opening.sort,
+        "ids": opening.ids,
+    });
+    format!(
+        "cards/{}@{}/{set}",
+        opening.type_name,
+        opening.at_commit.as_deref().unwrap_or("head")
     )
 }
 
-/// A Cards tab's key: the tab that shows its view (spec 055, Tab state), its type, the commit it
-/// holds and the rows its filters select; or the rows listed, for a pick of rows. Not its
-/// order or its format, which a person changes in the tab.
-pub(crate) fn cards_key(opening: &ShowSetInCards) -> String {
-    let view = tab_view::cards_view(opening);
-    match &opening.ids {
-        Some(ids) => format!(
-            "{}#{}",
-            view.tab_key(opening.at_commit.as_deref()),
-            serde_json::to_string(ids).unwrap_or_default()
-        ),
-        None => view.tab_key(opening.at_commit.as_deref()),
-    }
-}
-
+/// What every type table's tab key starts with ([`table_key`]).
 /// A type table tab as `TypeTable::serialize` saved it: its type, the commit it is held at, and
 /// how it opens again.
 pub(crate) fn saved_table(data: &Value) -> Option<(String, Option<String>, Opening)> {
@@ -470,54 +371,30 @@ pub(crate) fn saved_table(data: &Value) -> Option<(String, Option<String>, Openi
         sort,
         group_by,
         layout,
-        // A tab saved with a key of its own (`own_key`, before a tab's key was made from what it
-        // shows) is found by its filters now.
         view: data.get("view").and_then(Value::as_str).map(str::to_owned),
+        own_key: data
+            .get("own_key")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     };
     Some((type_name, at_commit, opening))
-}
-
-/// Filters as saved views, saved tabs and actions write them (`op` by its key), in the one
-/// spelling Studio writes (spec 055).
-pub(crate) fn saved_filters(filters: &[Filter]) -> Vec<studio_settings::SavedFilter> {
-    filters
-        .iter()
-        .map(|filter| studio_settings::SavedFilter {
-            property: filter.property.clone(),
-            op: filter.op.key().to_owned(),
-            value: filter.value.clone(),
-        })
-        .collect()
-}
-
-/// Filters as a table reads them, from how they are written. One whose operator this build
-/// does not know is left out; an action's schema refuses one before it gets here.
-pub(crate) fn filters_from(saved: &[studio_settings::SavedFilter]) -> Vec<Filter> {
-    saved
-        .iter()
-        .filter_map(|filter| {
-            Some(Filter {
-                property: filter.property.clone(),
-                op: FilterOp::from_key(&filter.op)?,
-                value: filter.value.clone(),
-            })
-        })
-        .collect()
-}
-
-/// An order as saved views, saved tabs and actions write it.
-pub(crate) fn saved_sort(sort: &gq_language::Sort) -> studio_settings::SavedSort {
-    studio_settings::SavedSort {
-        property: sort.property.clone(),
-        descending: sort.descending,
-    }
 }
 
 /// What a saved view's tab first shows: its filters, order, grouping and columns. Those the
 /// schema no longer has are left out when it is read, as a restored tab's are.
 pub(crate) fn view_opening(view: &studio_settings::SavedView) -> Opening {
     Opening {
-        filters: filters_from(&view.filters),
+        filters: view
+            .filters
+            .iter()
+            .filter_map(|filter| {
+                Some(Filter {
+                    property: filter.property.clone(),
+                    op: FilterOp::from_key(&filter.op)?,
+                    value: filter.value.clone(),
+                })
+            })
+            .collect(),
         sort: view.sort.as_ref().map(|sort| gq_language::Sort {
             property: sort.property.clone(),
             descending: sort.descending,
@@ -525,25 +402,7 @@ pub(crate) fn view_opening(view: &studio_settings::SavedView) -> Opening {
         group_by: view.group_by.clone(),
         layout: model::ColumnLayout::new(view.hidden.clone(), view.order.clone()),
         view: Some(view.key()),
-    }
-}
-
-/// What a tab first shows of the view `view`, which is not a saved view's: its filters, order,
-/// grouping and columns.
-pub(crate) fn unsaved_opening(view: &studio_settings::SavedView) -> Opening {
-    Opening {
-        view: None,
-        ..view_opening(view)
-    }
-}
-
-/// The view a table opening with `opening` shows, as its key is made from it ([`view_key_of`]).
-fn opening_view(type_name: &str, opening: &Opening) -> studio_settings::SavedView {
-    studio_settings::SavedView {
-        id: opening.view.clone().unwrap_or_default(),
-        type_name: type_name.to_owned(),
-        filters: saved_filters(&opening.filters),
-        ..studio_settings::SavedView::default()
+        own_key: None,
     }
 }
 
@@ -572,10 +431,10 @@ pub(crate) fn stored_query_text(
         property: sort.property.clone(),
         descending: sort.descending,
     });
-    let name = if view.name().is_empty() {
+    let name = if view.name.is_empty() {
         &view.type_name
     } else {
-        view.name()
+        &view.name
     };
     let query = gq_language::builder::stored_view_query(
         schema,
@@ -588,10 +447,10 @@ pub(crate) fn stored_query_text(
     let mut text = format!(
         "// {} as a stored query. Save it in your cluster's queries/ folder, then run\n\
          // `omnigraph cluster apply`.\n",
-        if view.name().is_empty() {
+        if view.name.is_empty() {
             format!("The {} table", view.type_name)
         } else {
-            format!("The view “{}” of {}", view.name(), view.type_name)
+            format!("The view “{}” of {}", view.name, view.type_name)
         }
     );
     if !query.params.is_empty() {
@@ -641,46 +500,21 @@ pub(crate) fn copy_as_stored_query(
 
 /// Opens a saved view's tab (spec 024), or shows the one it is in. Step 1 opens every view as
 /// a table.
-pub(crate) fn open_saved_view(
+fn open_saved_view(
     workspace: &mut Workspace,
     action: &OpenSavedView,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<TypeTable>> {
-    let opened = open_saved_view_checked(workspace, action, |_, _| Ok(()), window, cx);
-    refused_in(workspace, opened, cx)
-}
-
-/// The saved view `id` of the window's graph, as settings hold it now.
-pub(crate) fn saved_view(
-    workspace: &Workspace,
-    id: &str,
-    cx: &App,
-) -> Result<studio_settings::SavedView, String> {
-    let graph = workspace
-        .session()
-        .map(|session| session.read(cx).overrides_key())
-        .unwrap_or_default();
-    studio_settings::StudioSettings::get(cx)
-        .view(&graph, id)
+    let session = workspace.session().cloned()?;
+    let graph = session.read(cx).overrides_key();
+    let Some(view) = studio_settings::StudioSettings::get(cx)
+        .view(&graph, &action.id)
         .cloned()
-        .ok_or_else(|| "That view was deleted.".to_owned())
-}
-
-/// Opens a saved view as [`open_saved_view`] does, if `check` passes on its tab, open or new
-/// ([`Workspace::open_item_checked`]): otherwise nothing opens or changes, and why is returned.
-/// A view of a query goes to its query's tab, unchecked.
-pub(crate) fn open_saved_view_checked(
-    workspace: &mut Workspace,
-    action: &OpenSavedView,
-    check: impl FnOnce(&TypeTable, &App) -> Result<(), String>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> Result<Option<Entity<TypeTable>>, String> {
-    let Some(session) = workspace.session().cloned() else {
-        return Ok(None);
+    else {
+        workspace.show_toast(ToastKind::Error, "That view was deleted.", cx);
+        return None;
     };
-    let view = saved_view(workspace, &action.id, cx)?;
     // A view of a file's query opens in the file's tab, which runs it (spec 024).
     if let Some(query) = view.query.as_ref().filter(|query| query.is_file()) {
         window.dispatch_action(
@@ -691,7 +525,7 @@ pub(crate) fn open_saved_view_checked(
             }),
             cx,
         );
-        return Ok(None);
+        return None;
     }
     // A view of a stored query opens in the query editor's tab for it (spec 024).
     if let Some(query) = &view.query {
@@ -701,47 +535,50 @@ pub(crate) fn open_saved_view_checked(
             .loaded()
             .is_some_and(|queries| !queries.iter().any(|q| q.name == query.stored));
         if gone {
-            return Err(format!(
-                "“{}” runs the stored query {}, which this graph no longer serves.",
-                view.name(),
-                query.stored
-            ));
+            workspace.show_toast(
+                ToastKind::Error,
+                format!(
+                    "“{}” runs the stored query {}, which this graph no longer serves.",
+                    view.name, query.stored
+                ),
+                cx,
+            );
+        } else {
+            window.dispatch_action(
+                Box::new(studio_actions::graph::OpenStoredQuery {
+                    name: query.stored.clone(),
+                    view: Some(view.key()),
+                    preview: action.preview,
+                }),
+                cx,
+            );
         }
-        window.dispatch_action(
-            Box::new(studio_actions::graph::OpenStoredQuery {
-                name: query.stored.clone(),
-                view: Some(view.key()),
-                preview: action.preview,
-            }),
-            cx,
-        );
-        return Ok(None);
+        return None;
     }
     if let Some(schema) = session.read(cx).schema_model()
         && schema.node(&view.type_name).is_none()
         && schema.edge(&view.type_name).is_none()
     {
-        return Err(format!(
-            "“{}” shows {}, which this branch's schema does not have.",
-            view.name(),
-            view.type_name
-        ));
+        workspace.show_toast(
+            ToastKind::Error,
+            format!(
+                "“{}” shows {}, which this branch's schema does not have.",
+                view.name, view.type_name
+            ),
+            cx,
+        );
+        return None;
     }
     let handle = cx.entity().downgrade();
     let opening = view_opening(&view);
-    workspace.open_item_checked::<TypeTable>(
-        studio_settings::SavedView {
-            id: view.key(),
-            ..studio_settings::SavedView::default()
-        }
-        .tab_key(None),
+    workspace.open_item_with::<TypeTable>(
+        view_key(&view.key(), None),
         action.preview,
         window,
         cx,
         move |window, cx| {
             TypeTable::opening(handle, session, view.type_name, None, opening, window, cx)
         },
-        check,
     )
 }
 
@@ -758,7 +595,7 @@ pub(crate) fn delete_view(
         return;
     };
     let view = views[at].clone();
-    let name = view.name().to_owned();
+    let name = view.name.clone();
     let restore = RestoreSavedView {
         graph: graph.clone(),
         at,
@@ -789,7 +626,7 @@ fn restore_saved_view(
     let Ok(view) = serde_json::from_value::<studio_settings::SavedView>(action.view.clone()) else {
         return;
     };
-    let name = view.name().to_owned();
+    let name = view.name.clone();
     let graph = action.graph.clone();
     let at = action.at;
     let taken = studio_settings::StudioSettings::get(cx).view_name_taken(&graph, &name, None);
@@ -806,8 +643,26 @@ fn restore_saved_view(
     });
 }
 
-/// What a saved view's tab key starts with, as `SavedView::tab_key` writes it.
+/// What a saved view's tab key starts with ([`view_key`]).
 pub(crate) const VIEW_KEY_PREFIX: &str = "view:";
+
+/// One tab per saved view at the head, and one per view and commit.
+pub(crate) fn view_key(id: &str, at_commit: Option<&str>) -> String {
+    match at_commit {
+        Some(commit) => format!("{VIEW_KEY_PREFIX}{id}@{commit}"),
+        None => format!("{VIEW_KEY_PREFIX}{id}"),
+    }
+}
+
+pub(crate) const TABLE_KEY_PREFIX: &str = "type:";
+
+/// One tab per type at the head, and one per type and commit.
+pub(crate) fn table_key(type_name: &str, at_commit: Option<&str>) -> String {
+    match at_commit {
+        Some(commit) => format!("{TABLE_KEY_PREFIX}{type_name}@{commit}"),
+        None => format!("{TABLE_KEY_PREFIX}{type_name}"),
+    }
+}
 
 /// The inspector's view of a node a tab of another crate has selected (a tree's row, a canvas's
 /// chip): held at the commit the tab is held at, or else read at the commit the tab shows, or
@@ -846,11 +701,13 @@ fn node_inspector(
 /// Opens a text property in its editor, or shows the tab it is in.
 fn open_text_editor(
     workspace: &mut Workspace,
-    action: &OpenText,
+    action: &OpenTextEditor,
     window: &mut Window,
     cx: &mut Context<Workspace>,
-) -> Option<Entity<TextEditor>> {
-    let session = workspace.session().cloned()?;
+) {
+    let Some(session) = workspace.session().cloned() else {
+        return;
+    };
     let key = TextEditor::key(&action.type_name, &action.id, &action.property);
     let action = action.clone();
     workspace.open_item(key, window, cx, move |window, cx| {
@@ -864,21 +721,7 @@ fn open_text_editor(
             window,
             cx,
         )
-    })
-}
-
-/// Opens a text property in its editor, as `OpenText` does, and proposes the edits there.
-fn edit_text(
-    workspace: &mut Workspace,
-    action: &EditText,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let open = OpenText::new(&action.type_name, &action.id, &action.property);
-    if let Some(editor) = open_text_editor(workspace, &open, window, cx) {
-        let edits = action.edits.clone();
-        editor.update(cx, |editor, cx| editor.propose(edits, window, cx));
-    }
+    });
 }
 
 /// Opens a node's page in a tab, or shows the tab it is in.
@@ -1058,14 +901,6 @@ fn undo_delete(workspace: &mut Workspace, action: &UndoDelete, cx: &mut Context<
 mod tests {
     use super::*;
 
-    /// The operators a filter's schema lists are the ones Studio reads (spec 055): the action
-    /// layer cannot see `gq_language`, so this holds the two alike.
-    #[test]
-    fn a_filters_schema_lists_every_operator() {
-        let keys: Vec<&str> = FilterOp::ALL.iter().map(|op| op.key()).collect();
-        assert_eq!(keys, studio_actions::views::FILTER_OPS);
-    }
-
     /// A view deleted from a table's Views menu goes as one deleted from the sidebar: that view
     /// alone, by its id, with Undo on the toast (constitution IV). The menu used to delete by
     /// type and name, at once and with no toast.
@@ -1083,7 +918,7 @@ mod tests {
                     settings.save_view(
                         graph,
                         studio_settings::SavedView {
-                            name: Some(name.into()),
+                            name: name.into(),
                             type_name: "Person".into(),
                             ..Default::default()
                         },
@@ -1097,7 +932,7 @@ mod tests {
                 studio_settings::StudioSettings::get(cx)
                     .views_for(graph, "Person")
                     .into_iter()
-                    .map(|view| view.name().to_owned())
+                    .map(|view| view.name)
                     .collect::<Vec<_>>()
             })
         };
@@ -1124,7 +959,7 @@ mod tests {
             gq_language::SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg"))
                 .unwrap();
         let view = studio_settings::SavedView {
-            name: Some("Berlin companies".into()),
+            name: "Berlin companies".into(),
             type_name: "Company".into(),
             ..studio_settings::SavedView::default()
         };

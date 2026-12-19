@@ -12,8 +12,7 @@
 //!
 //! - `graph`
 //! - `node`: `type`, `id`, and `view`, `at=<commit>`
-//! - `type`: `type`, and `view` (`table` or `cards`), `at=<commit>`, and `shows`: what the tab
-//!   shows of the type's rows, its view as JSON, as a saved view is written (spec 055, Tab state)
+//! - `type`: `type`, and `at=<commit>`
 //! - `schema`: `view`
 //! - `review`: `name` (the branch reviewed), `view` (`history` for its commits)
 //! - `commit`: `id`
@@ -26,10 +25,10 @@
 
 use graph_store::ClusterIdentity;
 use graph_store::graph_list::{Address, At};
-use studio_actions::{Thing, ViewKind};
+use studio_actions::{Link, Thing, ViewKind};
 use url::Url;
 
-pub use studio_workspace::link::{SCHEME, SHOWS, Target, link_to};
+pub const SCHEME: &str = "omnigraph-studio";
 
 /// The `omnigraph-studio://` links among a start's arguments. macOS hands Studio a link through
 /// the app's open-URL event; Linux's desktop entry (`Exec=omnigraph-studio %u`) and Windows' URL
@@ -55,7 +54,14 @@ pub use omnigraph_config::STUDIO_LINK_QUERY_TEXT_MAX as QUERY_TEXT_MAX;
 /// is parsed, whose cost grows with it.
 use omnigraph_config::STUDIO_LINK_MAX as LINK_MAX;
 
-#[derive(Debug, Clone, PartialEq)]
+/// Where a link points: a graph, by its address, and optionally a branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub address: Address,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLink {
     Graph(Target),
     /// A thing, in a view and held at a commit or not: what a tab of it shows.
@@ -64,8 +70,6 @@ pub enum DeepLink {
         thing: studio_actions::Thing,
         view: Option<studio_actions::ViewKind>,
         at_commit: Option<String>,
-        /// What a tab of a type's rows shows of them.
-        shows: Option<Box<studio_actions::views::SavedView>>,
     },
     Query {
         target: Target,
@@ -84,6 +88,77 @@ impl DeepLink {
             DeepLink::Connect => None,
         }
     }
+}
+
+/// The link that opens `target` again, at what `link` names when there is one: what Copy Link
+/// puts on the clipboard, as [`parse`] reads it. It carries no token: the reader's Studio reaches
+/// the graph with its own credential.
+pub fn link_to(target: &Target, link: Option<&Link>) -> String {
+    let route = match link {
+        None => "graph",
+        Some(Link::Query { .. }) => "query",
+        Some(Link::Thing { thing, .. }) => match thing {
+            Thing::Schema => "schema",
+            Thing::Type(_) => "type",
+            Thing::Node { .. } => "node",
+            Thing::Branch(_) => "review",
+            Thing::Commit(_) => "commit",
+        },
+    };
+    let mut url = Url::parse(&format!("{SCHEME}://{route}")).expect("a link's own shape parses");
+    {
+        let mut query = url.query_pairs_mut();
+        match &target.address.at {
+            At::Server(url) => {
+                query.append_pair("server", url);
+            }
+            At::Cluster(cluster) => {
+                query
+                    .append_pair("api", &cluster.route)
+                    .append_pair("organization", &cluster.organization)
+                    .append_pair("cluster", &cluster.cluster_id)
+                    .append_pair("incarnation", &cluster.incarnation);
+            }
+        }
+        query.append_pair("graph", &target.address.graph);
+        match link {
+            None => {}
+            Some(Link::Query { text }) => {
+                query.append_pair("text", text);
+            }
+            Some(Link::Thing {
+                thing,
+                view,
+                at_commit,
+            }) => {
+                match thing {
+                    Thing::Schema => {}
+                    Thing::Type(type_name) => {
+                        query.append_pair("type", type_name);
+                    }
+                    Thing::Node { type_name, id } => {
+                        query.append_pair("type", type_name).append_pair("id", id);
+                    }
+                    Thing::Branch(name) => {
+                        query.append_pair("name", name);
+                    }
+                    Thing::Commit(commit) => {
+                        query.append_pair("id", commit);
+                    }
+                }
+                if let Some(view) = view {
+                    query.append_pair("view", &view.slug());
+                }
+                if let Some(commit) = at_commit {
+                    query.append_pair("at", commit);
+                }
+            }
+        }
+        if let Some(branch) = &target.branch {
+            query.append_pair("branch", branch);
+        }
+    }
+    url.to_string()
 }
 
 /// Reads a link, or says what is wrong with it.
@@ -136,27 +211,11 @@ pub fn parse(link: &str) -> Result<DeepLink, String> {
             // A view this Studio does not know is the thing's first view, not a refusal: a link
             // made by a later one still opens.
             let view = get("view").and_then(|view| ViewKind::from_slug(&view));
-            let shows = match (get(SHOWS), &thing) {
-                (None, _) => None,
-                (Some(json), Thing::Type(type_name)) => {
-                    let shows = serde_json::from_str::<studio_actions::views::SavedView>(&json)
-                        .ok()
-                        .filter(|shows| shows.type_name == *type_name)
-                        .ok_or_else(|| {
-                            format!("The link's {SHOWS} is not a view of {type_name}.")
-                        })?;
-                    Some(Box::new(shows))
-                }
-                (Some(_), _) => {
-                    return Err(format!("Only a type's link holds a view ({SHOWS})."));
-                }
-            };
             Ok(DeepLink::Thing {
                 target: target()?,
                 thing,
                 view,
                 at_commit: get("at"),
-                shows,
             })
         }
         "query" => {
@@ -259,7 +318,6 @@ mod tests {
         );
     }
     use super::*;
-    use studio_actions::Link;
 
     fn target() -> Target {
         Target {
@@ -288,8 +346,7 @@ mod tests {
                 Some(&Link::Thing {
                     thing: node.clone(),
                     view: None,
-                    at_commit: None,
-                    shows: None,
+                    at_commit: None
                 })
             )),
             Ok(DeepLink::Thing {
@@ -297,55 +354,10 @@ mod tests {
                 thing: node,
                 view: None,
                 at_commit: None,
-                shows: None,
             })
         );
         let on_main = Target { branch: None, ..at };
         assert!(!link_to(&on_main, None).contains("branch"));
-    }
-
-    /// A tab of a type's rows links to what it shows (spec 055, Tab state): its filters, order,
-    /// grouping, columns and shape come back from the link as they went in, and a link whose
-    /// view is not of its type is refused.
-    #[test]
-    fn a_set_links_to_what_it_shows() {
-        use studio_actions::views::{SavedFilter, SavedSort, SavedView, ViewShape};
-        let at = target();
-        let view = SavedView {
-            type_name: "Project".into(),
-            shape: ViewShape::Cards,
-            filters: vec![SavedFilter {
-                property: "status".into(),
-                op: "eq".into(),
-                value: "active & due?".into(),
-            }],
-            sort: Some(SavedSort {
-                property: "name".into(),
-                descending: true,
-            }),
-            group_by: Some("owner".into()),
-            hidden: vec!["slug".into()],
-            order: vec!["name".into(), "status".into()],
-            ..SavedView::default()
-        };
-        let link = Link::set(view.clone(), Some("c7".into()));
-        let parsed = parse(&link_to(&at, Some(&link)));
-        assert_eq!(
-            parsed,
-            Ok(DeepLink::Thing {
-                target: at.clone(),
-                thing: Thing::Type("Project".into()),
-                view: Some(ViewKind::Cards),
-                at_commit: Some("c7".into()),
-                shows: Some(Box::new(view)),
-            })
-        );
-        let elsewhere = link_to(&at, Some(&link)).replace("type=Project", "type=Person");
-        assert!(
-            parse(&elsewhere)
-                .unwrap_err()
-                .contains("not a view of Person")
-        );
     }
 
     /// Every thing that can be a tab has a link that opens it again, in its view and held at its
@@ -360,7 +372,6 @@ mod tests {
             thing,
             view,
             at_commit: at_commit.map(str::to_owned),
-            shows: None,
         };
         for link in [
             thing(Thing::Schema, Some(ViewKind::Source), None),
@@ -384,7 +395,6 @@ mod tests {
                 thing,
                 view,
                 at_commit,
-                shows,
             } = link.clone()
             else {
                 unreachable!()
@@ -396,7 +406,6 @@ mod tests {
                     thing,
                     view,
                     at_commit,
-                    shows,
                 })
             );
         }
@@ -441,7 +450,6 @@ mod tests {
                 },
                 view: None,
                 at_commit: None,
-                shows: None,
             })
         );
         assert_eq!(
@@ -509,7 +517,6 @@ mod tests {
             },
             view: None,
             at_commit: None,
-            shows: None,
         };
         let copied = link_to(&managed, Some(&node));
         assert!(

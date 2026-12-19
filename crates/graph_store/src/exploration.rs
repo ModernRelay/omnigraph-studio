@@ -17,7 +17,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -1424,7 +1423,7 @@ impl ExploreState {
             }
             None => {
                 self.root_status = Loadable::Failed(format!(
-                    "There is no {} {} in this graph.",
+                    "No {} with key {} at this commit.",
                     root.type_name, root.id
                 ));
             }
@@ -1763,23 +1762,14 @@ pub struct ExpandPlan {
     pub unknown: Vec<String>,
 }
 
-/// How a view asks the person before an expansion's second level that is past what opens
-/// without asking ([`Opening::asks`]): it shows the question for what opening it costs, and runs
-/// the second function given if the person agrees. The exploration draws nothing, so the view
-/// that asked for the expansion asks for it.
-pub type AskSecondLevel = Rc<dyn Fn(Opening, Box<dyn FnOnce(&mut App)>, &mut App)>;
-
 /// An expansion's second level, waiting for its first to be read.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Deeper {
     groups: Vec<GroupKey>,
     relationships: Option<Vec<String>>,
     /// How many neighbours of each relationship go on to the second level.
     limit: usize,
     confirm: bool,
-    /// How the person is asked when the second level is past what opens without asking and
-    /// `confirm` is not given; none drops it unasked.
-    ask: Option<AskSecondLevel>,
 }
 
 impl Exploration {
@@ -2726,7 +2716,6 @@ impl Exploration {
     /// Opens what `plan` names, as one change; with `depth` 2, the neighbours its relationships
     /// read (the first `limit` of each) open the same way once they are read, unless that
     /// second level would be asked about and `confirm` is not given.
-    #[allow(clippy::too_many_arguments)]
     pub fn expand_planned(
         &mut self,
         plan: &ExpandPlan,
@@ -2734,7 +2723,6 @@ impl Exploration {
         depth: u8,
         limit: usize,
         confirm: bool,
-        ask: Option<AskSecondLevel>,
         cx: &mut Context<Self>,
     ) {
         for key in &plan.groups {
@@ -2745,26 +2733,8 @@ impl Exploration {
             relationships,
             limit,
             confirm,
-            ask,
         });
         self.set_open(&plan.paths, true, cx);
-        // A first level open and read already opens nothing new: its second is looked at now.
-        if self.deeper.is_some() {
-            self.owe_deeper(cx);
-        }
-    }
-
-    /// The relationships an expansion's second level waits on: once their neighbours are read,
-    /// each neighbour's relationships open. Empty when no second level waits.
-    pub fn second_level(&self) -> &[GroupKey] {
-        self.deeper
-            .as_ref()
-            .map_or(&[], |deeper| deeper.groups.as_slice())
-    }
-
-    /// Whether reads are out whose answers change what is shown.
-    pub fn reading(&self) -> bool {
-        !self.tasks.is_empty()
     }
 
     /// Opens an expansion's second level: the neighbours its first level read.
@@ -2808,36 +2778,15 @@ impl Exploration {
             }
         }
         if nodes.is_empty() {
-            cx.emit(ExplorationEvent::Loaded);
             cx.notify();
             return;
         }
         let plan = self.plan_expand(&nodes, deeper.relationships.as_deref());
         if plan.opening.asks() && !deeper.confirm {
-            // The depth asked for is done if the person agrees, as the first level's question
-            // does it; never dropped unasked where a view can ask.
-            if let Some(ask) = deeper.ask.clone() {
-                let this = cx.entity().downgrade();
-                let limit = deeper.limit;
-                let opening = plan.opening;
-                let open = Box::new(move |cx: &mut App| {
-                    this.update(cx, |this, cx| this.open_level(&plan, limit, cx))
-                        .ok();
-                });
-                ask(opening, open, cx);
-            }
-            // No second level waits now: the views say so.
-            cx.emit(ExplorationEvent::Loaded);
-            cx.notify();
             return;
         }
-        self.open_level(&plan, deeper.limit, cx);
-    }
-
-    /// Opens what `plan` names, drawing `limit` of each relationship's neighbours.
-    fn open_level(&mut self, plan: &ExpandPlan, limit: usize, cx: &mut Context<Self>) {
         for key in &plan.groups {
-            self.expansion_limits.insert(key.clone(), limit);
+            self.expansion_limits.insert(key.clone(), deeper.limit);
         }
         self.set_open(&plan.paths, true, cx);
     }

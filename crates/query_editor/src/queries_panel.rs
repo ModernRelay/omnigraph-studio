@@ -584,7 +584,7 @@ fn save_as_view(name: String, window: &mut Window, cx: &mut App) {
         return;
     };
     let editor = workspace.update(cx, |workspace, cx| {
-        crate::open_stored(workspace, name, None, None, None, false, false, window, cx)
+        crate::open_stored(workspace, name, None, None, None, false, window, cx)
     });
     if let Some(editor) = editor {
         editor.update(cx, |editor, cx| editor.open_name_view(window, cx));

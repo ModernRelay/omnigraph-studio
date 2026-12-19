@@ -89,7 +89,6 @@ fn land(
             .collect(),
         edges: Vec::new(),
         capped: None,
-        undrawn: Vec::new(),
         cap: 0,
     };
     let texts: Vec<paint::ChipText> = scene

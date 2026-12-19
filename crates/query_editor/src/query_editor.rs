@@ -105,8 +105,7 @@ fn open_file(
 /// Opens the tab running the stored query `name`, or the one already open (spec 007). `values`,
 /// a remembered tab's, fill the parameters. A query the catalog has not been read for yet opens
 /// and takes its parameters when it is. With `view`, it is that saved view's tab (spec 024),
-/// and with `preview` the pane's preview tab; with `run`, a view's tab just opened runs once the
-/// catalog says its query reads.
+/// and with `preview` the pane's preview tab.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_stored(
     workspace: &mut Workspace,
@@ -115,13 +114,12 @@ pub(crate) fn open_stored(
     at_commit: Option<String>,
     view: Option<String>,
     preview: bool,
-    run: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<QueryEditor>> {
     let Some(session) = workspace.session().cloned() else {
         workspace.show_toast(
-            ToastKind::Error,
+            ToastKind::Info,
             "Open a graph first; stored queries belong to one.",
             cx,
         );
@@ -158,38 +156,7 @@ pub(crate) fn open_stored(
     if let Some(values) = values.filter(|_| made) {
         editor.update(cx, |editor, cx| editor.fill_params(&values, window, cx));
     }
-    // A view just opened runs with its values once it knows the query reads; a tab restored
-    // at a start does not.
-    if made && run {
-        editor.update(cx, |editor, cx| editor.run_view_when_ready(window, cx));
-    }
     Some(editor)
-}
-
-/// The values the saved view `id` keeps for the stored query `name`, or why it is not one of
-/// that query's views: no view of the graph has the id, or it runs another query or none.
-/// `None` with no graph open, which [`open_stored`] says.
-fn stored_view_values(
-    workspace: &Workspace,
-    name: &str,
-    id: &str,
-    cx: &App,
-) -> Result<Option<Map<String, Value>>, String> {
-    let Some(session) = workspace.session() else {
-        return Ok(None);
-    };
-    let graph = session.read(cx).overrides_key();
-    let view = cx
-        .try_global::<studio_settings::StudioSettings>()
-        .and_then(|settings| settings.view(&graph, id))
-        .ok_or_else(|| format!("{name} has no saved view {id} in this graph."))?;
-    match &view.query {
-        Some(query) if query.stored == name => Ok(Some(query.params.clone())),
-        _ => Err(format!(
-            "“{}” is not a view of the stored query {name}.",
-            view.name()
-        )),
-    }
 }
 
 /// The result columns' dragged widths a remembered tab had.
@@ -212,7 +179,7 @@ fn open_schema(
 ) {
     let Some(session) = workspace.session().cloned() else {
         workspace.show_toast(
-            ToastKind::Error,
+            ToastKind::Info,
             "Open a graph first to read its schema.",
             cx,
         );
@@ -307,7 +274,6 @@ pub fn init(cx: &mut App) {
             values,
             text("at_commit"),
             text("view"),
-            false,
             false,
             window,
             cx,
@@ -426,18 +392,15 @@ pub fn init(cx: &mut App) {
             });
         });
         workspace.register_action(|workspace, action: &OpenStoredQuery, window, cx| {
-            // A saved view of the stored query opens with the values it keeps (spec 024); a
-            // view that is not one of this query's is refused, and nothing opens or runs.
-            let values = match &action.view {
-                None => None,
-                Some(id) => match stored_view_values(workspace, &action.name, id, cx) {
-                    Ok(values) => values,
-                    Err(reason) => {
-                        workspace.show_toast(ToastKind::Error, reason, cx);
-                        return;
-                    }
-                },
-            };
+            // A saved view of the stored query opens with the values it keeps (spec 024).
+            let values = action.view.as_ref().and_then(|id| {
+                let graph = workspace.session()?.read(cx).overrides_key();
+                cx.try_global::<studio_settings::StudioSettings>()?
+                    .view(&graph, id)?
+                    .query
+                    .clone()
+                    .map(|query| query.params)
+            });
             open_stored(
                 workspace,
                 action.name.clone(),
@@ -445,7 +408,6 @@ pub fn init(cx: &mut App) {
                 None,
                 action.view.clone(),
                 action.preview,
-                action.view.is_some(),
                 window,
                 cx,
             );

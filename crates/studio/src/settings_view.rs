@@ -80,10 +80,6 @@ const NODE_NAMES: &str = "Node names";
 /// settings pages).
 pub(crate) const CLOUD: &str = "Omnigraph Cloud";
 
-/// The section of `control.enabled` (spec 055), which the status bar's control item ("Control
-/// on") opens from its list of recent actions.
-pub(crate) const CONTROL: &str = "Control";
-
 /// A text setting's field. It writes when the person presses Enter or leaves it, not on every
 /// key, and when the tab closes or Studio quits with typing in it; it shows the setting's value
 /// again whenever it changes elsewhere, unless it holds typing not yet written.
@@ -248,26 +244,6 @@ impl SettingsView {
             }
             input.shown = text;
         }
-    }
-
-    /// Shows the section `section`, with the search cleared.
-    pub(crate) fn show_section(
-        &mut self,
-        section: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.search
-            .update(cx, |search, cx| search.set_text("", window, cx));
-        // A section with nothing a graph overrides is listed only for all graphs.
-        let per_graph = studio_settings::fields()
-            .iter()
-            .any(|field| field.per_graph && field.section == section);
-        if !per_graph && self.scope != Scope::All {
-            self.set_scope(Scope::All, window, cx);
-        }
-        self.section = Some(section);
-        cx.notify();
     }
 
     /// The graph whose scope the tab offers: the window's, which can change while the tab is
@@ -1278,29 +1254,6 @@ mod tests {
             .iter()
             .position(|input| input.field.path.join(".") == "default_control_plane")
             .expect("the control plane's address is a text setting")
-    }
-
-    /// The status bar's control item ("Control on") opens the Control section, whose one
-    /// setting is for all graphs, even from a graph's scope, which does not list it.
-    #[gpui::test]
-    fn the_control_section_opens_from_a_graphs_scope(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            studio_theme::init_test(cx);
-            editor::init(cx);
-            studio_settings::init_test(cx);
-        });
-        let (view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
-            SettingsView::new(Some(("k".into(), "Graph".into())), crate::tell, window, cx)
-        });
-        view.update_in(cx, |view, window, cx| {
-            view.set_scope(Scope::Graph("k".into()), window, cx);
-            view.show_section(CONTROL, window, cx);
-        });
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| {
-            assert_eq!(view.scope, Scope::All);
-            assert_eq!(view.section, Some(CONTROL));
-        });
     }
 
     /// A value drawn again while a field holds typing not yet written (a control pressed

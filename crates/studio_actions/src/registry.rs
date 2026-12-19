@@ -4,7 +4,7 @@
 //!
 //! A Studio action declares its entry where the action is declared: after a colon in Studio's
 //! `actions!`, or with `entry!` after its struct (`studio_actions.rs`). An action
-//! Studio links from Zed is its owner's row in [`ZED_OWNERS`], and only the person runs it.
+//! Studio links from Zed is its owner's row in [`ZED_OWNERS`].
 //!
 //! The palette lists by [`palette`] and [`is_available`], the keymap test reads
 //! [`Entry::key`], and [`dispatch`] runs an action by name. None keeps a list of its own.
@@ -29,58 +29,6 @@ pub enum Effect {
     Outside,
     /// A graph: a commit, a branch made or deleted, a merge.
     Graph,
-}
-
-/// The effects that an action offered to agents can have. None writes a graph, and none reaches
-/// outside the window except to saved views. An action that agents reach is written
-///
-/// ```
-/// use studio_actions::registry::{AgentEffect, Reach};
-/// let _ = Reach::Agents(AgentEffect::Window);
-/// ```
-///
-/// and there is no way to write one that writes a graph:
-///
-/// ```compile_fail
-/// use studio_actions::registry::{Effect, Reach};
-/// let _ = Reach::Agents(Effect::Graph);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AgentEffect {
-    /// Only what a window shows.
-    Window,
-    /// Studio's saved views.
-    Views,
-}
-
-impl From<AgentEffect> for Effect {
-    fn from(effect: AgentEffect) -> Self {
-        match effect {
-            AgentEffect::Window => Effect::Window,
-            AgentEffect::Views => Effect::Views,
-        }
-    }
-}
-
-/// Who may run an action, with what it changes. The two are declared together, and `Agents`
-/// takes only an [`AgentEffect`], so an action that writes a graph cannot reach agents however
-/// it is declared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Reach {
-    /// The person alone: keys, menus, the palette and the views.
-    Person(Effect),
-    /// Agents too, through the control socket (spec 055, step 3), as well as the person.
-    Agents(AgentEffect),
-}
-
-impl Reach {
-    /// What the action changes, whoever runs it.
-    pub fn effect(self) -> Effect {
-        match self {
-            Reach::Person(effect) => effect,
-            Reach::Agents(effect) => effect.into(),
-        }
-    }
 }
 
 /// Whether the command palette lists an action where it is available.
@@ -116,32 +64,27 @@ pub enum Available {
     When(&'static str),
 }
 
-/// One action's entry: what GPUI does not know of it. Build one with [`person`] or [`agents`],
-/// then [`internal`](Entry::internal), [`unbound`](Entry::unbound) and
-/// [`when`](Entry::when) where it differs from the usual.
+/// One action's entry: what GPUI does not know of it. Build one with [`person`], then
+/// [`internal`](Entry::internal), [`unbound`](Entry::unbound) and [`when`](Entry::when) where
+/// it differs from the usual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Entry {
-    reach: Reach,
+    effect: Effect,
     palette: Palette,
     key: Key,
     available: Available,
 }
 
-/// An entry the person alone may run. It is listed in the palette, has a default key, and is
-/// available wherever GPUI's dispatch reaches it.
+/// An entry for an action the person runs, by what it changes. It is listed in the palette, has
+/// a default key, and is available wherever GPUI's dispatch reaches it.
 pub const fn person(effect: Effect) -> Entry {
-    Entry::new(Reach::Person(effect))
-}
-
-/// An entry that agents may run as well as the person.
-pub const fn agents(effect: AgentEffect) -> Entry {
-    Entry::new(Reach::Agents(effect))
+    Entry::new(effect)
 }
 
 impl Entry {
-    const fn new(reach: Reach) -> Self {
+    const fn new(effect: Effect) -> Self {
         Self {
-            reach,
+            effect,
             palette: Palette::Listed,
             key: Key::Default,
             available: Available::Focus,
@@ -167,12 +110,8 @@ impl Entry {
         self
     }
 
-    pub fn reach(&self) -> Reach {
-        self.reach
-    }
-
     pub fn effect(&self) -> Effect {
-        self.reach.effect()
+        self.effect
     }
 
     pub fn palette(&self) -> Palette {
@@ -189,9 +128,8 @@ impl Entry {
 }
 
 /// The owners of the Zed actions that Studio links (the part of an action's name before `::`),
-/// each with the palette's rule for its actions. Only the person runs them. A Zed pin that
-/// brings a new owner fails the registry test (`crates/studio/tests/registry.rs`) until the
-/// owner has a row here. An owner that has only old names, kept for keymaps, has no row.
+/// each with the palette's rule for its actions. A Zed pin that brings a new owner fails the
+/// registry test (`crates/studio/tests/registry.rs`) until the owner has a row here. An owner that has only old names, kept for keymaps, has no row.
 pub const ZED_OWNERS: &[(&str, Palette)] = &[
     ("action", Palette::Listed),
     ("agent", Palette::Listed),
@@ -247,7 +185,7 @@ pub const ZED_OWNERS: &[(&str, Palette)] = &[
 /// What a declaration beside an action names: `use crate::registry::prelude::*`.
 pub(crate) mod prelude {
     pub(crate) use super::Effect::{Graph, Outside, Views, Window};
-    pub(crate) use super::{AgentEffect, agents, person};
+    pub(crate) use super::person;
 }
 
 /// One Studio action's entry as declared beside it, which `inventory` collects.
@@ -307,33 +245,6 @@ pub fn palette(name: &str) -> Palette {
         .unwrap_or(Palette::Internal)
 }
 
-/// Each GPUI action's schema function and doc comment by name, its old names too, read from
-/// the actions GPUI collects at build time. No `App` is needed, so a process that never starts
-/// Studio (the `omnigraph-studio` client) describes the registry as the running app does.
-fn gpui_actions() -> &'static HashMap<&'static str, GpuiAction> {
-    static ACTIONS: OnceLock<HashMap<&'static str, GpuiAction>> = OnceLock::new();
-    ACTIONS.get_or_init(|| {
-        let mut actions = HashMap::new();
-        for data in gpui::generate_list_of_all_registered_actions() {
-            let action = GpuiAction {
-                schema: data.json_schema,
-                documentation: data.documentation,
-            };
-            for alias in data.deprecated_aliases {
-                actions.insert(*alias, action);
-            }
-            actions.insert(data.name, action);
-        }
-        actions
-    })
-}
-
-#[derive(Clone, Copy)]
-struct GpuiAction {
-    schema: fn(&mut schemars::SchemaGenerator) -> Option<schemars::Schema>,
-    documentation: Option<&'static str>,
-}
-
 /// The arguments of the action `name` as a JSON Schema that holds its own definitions, or none
 /// when no action has the name. It is GPUI's schema for the action with every object closed
 /// (`additionalProperties: false`), and `{}` for an action without arguments.
@@ -342,10 +253,9 @@ struct GpuiAction {
 /// saved tabs decode through action types and keep keys of their own beside the action's (a
 /// Cards tab's `format`). So GPUI's schema leaves its objects open. A caller that checks
 /// arguments against this schema refuses a field the action would ignore.
-pub fn args(name: &str) -> Option<serde_json::Value> {
-    let action = gpui_actions().get(name)?;
+pub fn args(name: &str, cx: &App) -> Option<serde_json::Value> {
     let mut generator = schemars::SchemaGenerator::default();
-    let Some(schema) = (action.schema)(&mut generator) else {
+    let Some(schema) = cx.action_schema_by_name(name, &mut generator)? else {
         return Some(serde_json::json!({}));
     };
     let mut schema = schema.to_value();
@@ -357,148 +267,6 @@ pub fn args(name: &str) -> Option<serde_json::Value> {
     }
     close(&mut schema);
     Some(schema)
-}
-
-/// What the registry says of one action: its self-description (spec 055), which the control
-/// socket's client prints (`actions --json`, `describe`), parses arguments by, and builds the
-/// skill's list from, so none of them is written apart from the binary.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct Description {
-    pub name: &'static str,
-    /// Its doc comment.
-    pub description: &'static str,
-    /// Its arguments' schema ([`args`]).
-    pub args: serde_json::Value,
-    /// What it changes.
-    pub effect: Effect,
-    /// When it can run.
-    pub available: Available,
-    /// Arguments that build it: each required one, with a placeholder of its type.
-    pub example: serde_json::Value,
-}
-
-impl serde::Serialize for Effect {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Effect::Window => "window",
-            Effect::Views => "views",
-            Effect::Outside => "outside",
-            Effect::Graph => "graph",
-        })
-    }
-}
-
-impl serde::Serialize for Available {
-    /// `"focus"`, or `{"when": reason}`.
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-        match self {
-            Available::Focus => serializer.serialize_str("focus"),
-            Available::When(reason) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("when", reason)?;
-                map.end()
-            }
-        }
-    }
-}
-
-/// The description of the Studio action `name`, whoever may run it; none for a name that is not
-/// a Studio action's.
-pub fn describe(name: &str) -> Option<Description> {
-    let (name, entry) = declared().get_key_value(name)?;
-    let args = args(name)?;
-    let description = gpui_actions()
-        .get(name)
-        .and_then(|action| action.documentation)
-        .unwrap_or_default();
-    Some(Description {
-        name,
-        description,
-        example: example(&args, &args),
-        args,
-        effect: entry.effect(),
-        available: entry.available(),
-    })
-}
-
-/// Every action offered to agents ([`Reach::Agents`]), described, by name.
-pub fn offered() -> Vec<Description> {
-    let mut offered: Vec<Description> = entries()
-        .filter(|(_, entry)| matches!(entry.reach(), Reach::Agents(_)))
-        .filter_map(|(name, _)| describe(name))
-        .collect();
-    offered.sort_by_key(|description| description.name);
-    offered
-}
-
-/// A value of `schema`'s shape: an object with each required property, a placeholder string
-/// naming what it holds, the first of an enumeration, and the least of a number. `root` holds
-/// the definitions a `$ref` names.
-fn example(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::Value {
-    use serde_json::{Value, json};
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        let found = reference
-            .strip_prefix("#/$defs/")
-            .and_then(|name| root.get("$defs")?.get(name));
-        return found.map_or(Value::Null, |schema| example(schema, root));
-    }
-    if let Some(first) = schema
-        .get("enum")
-        .and_then(Value::as_array)
-        .and_then(|values| values.first())
-    {
-        return first.clone();
-    }
-    if let Some(constant) = schema.get("const") {
-        return constant.clone();
-    }
-    for key in ["anyOf", "oneOf", "allOf"] {
-        if let Some(choices) = schema.get(key).and_then(Value::as_array) {
-            let shaped = choices
-                .iter()
-                .find(|choice| choice.get("type") != Some(&json!("null")));
-            return shaped.map_or(Value::Null, |choice| example(choice, root));
-        }
-    }
-    let kind = match schema.get("type") {
-        Some(Value::String(kind)) => kind.as_str(),
-        Some(Value::Array(kinds)) => kinds
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|kind| *kind != "null")
-            .unwrap_or("null"),
-        _ if schema.get("properties").is_some() => "object",
-        _ => return json!({}),
-    };
-    match kind {
-        "object" => {
-            let required: Vec<&str> = schema
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|names| names.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let properties = schema.get("properties").and_then(Value::as_object);
-            let mut object = serde_json::Map::new();
-            for name in required {
-                let property = properties.and_then(|properties| properties.get(name));
-                let value = match property {
-                    Some(property) if property.get("type") == Some(&json!("string")) => {
-                        json!(format!("<{name}>"))
-                    }
-                    Some(property) => example(property, root),
-                    None => Value::Null,
-                };
-                object.insert(name.to_owned(), value);
-            }
-            Value::Object(object)
-        }
-        "array" => json!([]),
-        "string" => json!("<text>"),
-        "integer" | "number" => schema.get("minimum").cloned().unwrap_or(json!(0)),
-        "boolean" => json!(false),
-        _ => Value::Null,
-    }
 }
 
 /// Closes every object schema in `schema`: a property it does not name is refused.
@@ -550,9 +318,8 @@ pub fn is_available(action: &dyn Action, cx: &App) -> bool {
     unavailable(action, cx).is_none()
 }
 
-/// Why `action` is not available now, as its entry says, or none when it is. Whether GPUI's
-/// dispatch reaches it where the person is, GPUI says.
-pub fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
+/// Why `action` is not available now, or none when it is.
+fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
     let name = action.name();
     let Available::When(reason) = entry(name)?.available() else {
         return None;
@@ -562,170 +329,6 @@ pub fn unavailable(action: &dyn Action, cx: &App) -> Option<&'static str> {
         .and_then(|conditions| conditions.0.get(name))
         .is_some_and(|holds| holds(cx));
     (!holds).then_some(reason)
-}
-
-/// What an action that ran tells the one caller listening ([`listen`]) beyond what the workspace
-/// snapshot describes: why it declined in its window, what it left out of what it was asked, and
-/// the work it holds the answer for. The control socket runs an action for an agent and answers
-/// with these (spec 055).
-#[derive(Default)]
-struct Told {
-    listening: bool,
-    reason: Option<String>,
-    left_out: Vec<String>,
-    pending: Vec<String>,
-    holds: Vec<(std::rc::Weak<()>, String)>,
-}
-
-impl Global for Told {}
-
-/// Says that the action running declined, with the reason it also gives the person in its
-/// window (a toast, a notice). Only the first reason is kept; with no caller listening, it is
-/// the person's alone.
-pub fn decline(reason: impl Into<String>, cx: &mut App) {
-    if !cx.has_global::<Told>() {
-        return;
-    }
-    let told = cx.global_mut::<Told>();
-    if told.listening && told.reason.is_none() {
-        told.reason = Some(reason.into());
-    }
-}
-
-/// Says that the action running did what it was asked without `what`, a field of what it was
-/// given that the view it opened cannot show (cards show no grouping): done, and said, never
-/// dropped unsaid. With no caller listening, the person sees the tab.
-pub fn leave_out(what: impl Into<String>, cx: &mut App) {
-    if !cx.has_global::<Told>() {
-        return;
-    }
-    let told = cx.global_mut::<Told>();
-    let what = what.into();
-    if told.listening && !told.left_out.contains(&what) {
-        told.left_out.push(what);
-    }
-}
-
-/// Says that what the action running started may still change what `view` describes after its
-/// caller is answered (the person is asked first, and may agree): the call is answered with it
-/// as `pending`, never `declined`, which means nothing will change. With no caller listening,
-/// it is the person's alone.
-pub fn pending(why: impl Into<String>, cx: &mut App) {
-    if !cx.has_global::<Told>() {
-        return;
-    }
-    let told = cx.global_mut::<Told>();
-    let why = why.into();
-    if told.listening && !told.pending.contains(&why) {
-        told.pending.push(why);
-    }
-}
-
-/// What the action run since [`listen`] said may still land ([`pending`]), in the order it said
-/// so.
-pub fn take_pending(cx: &mut App) -> Vec<String> {
-    if !cx.has_global::<Told>() {
-        return Vec::new();
-    }
-    std::mem::take(&mut cx.global_mut::<Told>().pending)
-}
-
-/// The work an action holds its caller's answer for while it is out: a read whose answer decides
-/// whether the action does anything (a node that may not exist). Dropping it lets the answer go.
-#[must_use]
-pub struct Hold {
-    _held: Option<std::rc::Rc<()>>,
-}
-
-/// Holds the caller's answer for `why` until the [`Hold`] is dropped, so a decline or a change
-/// that a read decides is in the answer; past the caller's time, `why` is answered as pending
-/// ([`held`]). With no caller listening, it holds nothing.
-pub fn hold(why: impl Into<String>, cx: &mut App) -> Hold {
-    if !cx.has_global::<Told>() || !cx.global::<Told>().listening {
-        return Hold { _held: None };
-    }
-    let held = std::rc::Rc::new(());
-    let told = cx.global_mut::<Told>();
-    told.holds.push((std::rc::Rc::downgrade(&held), why.into()));
-    Hold { _held: Some(held) }
-}
-
-/// Why the action run since [`listen`] still holds its answer: the work out, in words, each once.
-pub fn held(cx: &mut App) -> Vec<String> {
-    if !cx.has_global::<Told>() {
-        return Vec::new();
-    }
-    let told = cx.global_mut::<Told>();
-    told.holds.retain(|(hold, _)| hold.strong_count() > 0);
-    let mut why: Vec<String> = Vec::new();
-    for (_, reason) in &told.holds {
-        if !why.contains(reason) {
-            why.push(reason.clone());
-        }
-    }
-    why
-}
-
-/// The work an action held its caller's answer for ([`hold`]), as it was when asked: who answers
-/// the call keeps it to know when that work lands, after the answer went as `pending`.
-#[derive(Clone, Default)]
-pub struct HeldWork(Vec<(std::rc::Weak<()>, String)>);
-
-impl HeldWork {
-    /// What is still out, in words, each once; empty once it has all landed.
-    pub fn out(&self) -> Vec<String> {
-        let mut why: Vec<String> = Vec::new();
-        for (hold, reason) in &self.0 {
-            if hold.strong_count() > 0 && !why.contains(reason) {
-                why.push(reason.clone());
-            }
-        }
-        why
-    }
-}
-
-/// The work the action run since [`listen`] still holds, to watch after its caller is answered.
-pub fn held_work(cx: &App) -> HeldWork {
-    cx.try_global::<Told>()
-        .map(|told| HeldWork(told.holds.clone()))
-        .unwrap_or_default()
-}
-
-/// Whether a program's call is running: an action now runs for the caller listening, not for the
-/// person. What the person does alone is never undone by it: a tab the call did not name is not
-/// replaced (`studio_workspace`'s preview).
-pub fn runs_for_a_program(cx: &App) -> bool {
-    cx.try_global::<Told>().is_some_and(|told| told.listening)
-}
-
-/// Listens for an action to decline ([`decline`]), leave out ([`leave_out`]) or hold ([`hold`])
-/// until [`declined`] is asked.
-pub fn listen(cx: &mut App) {
-    cx.set_global(Told {
-        listening: true,
-        ..Told::default()
-    });
-}
-
-/// Why the action run since [`listen`] declined, if it did; stops listening. What it left out
-/// stays for [`left_out`].
-pub fn declined(cx: &mut App) -> Option<String> {
-    if !cx.has_global::<Told>() {
-        return None;
-    }
-    let told = cx.global_mut::<Told>();
-    told.listening = false;
-    told.holds.clear();
-    told.reason.take()
-}
-
-/// What the action run since [`listen`] left out of what it was asked ([`leave_out`]), in the
-/// order it said so.
-pub fn left_out(cx: &mut App) -> Vec<String> {
-    if !cx.has_global::<Told>() {
-        return Vec::new();
-    }
-    std::mem::take(&mut cx.global_mut::<Told>().left_out)
 }
 
 /// Why [`dispatch`] ran nothing.
@@ -759,89 +362,6 @@ pub fn dispatch(
     Ok(())
 }
 
-/// Runs the action `name` with `args` as [`dispatch`] does, from the element `focus` tracks
-/// rather than from the window's keyboard: what the keyboard there would reach, without moving
-/// it. That element must have been drawn in the window's last frame; one not drawn (a tab behind
-/// another in its pane) reaches nothing.
-pub fn dispatch_from(
-    name: &str,
-    args: Option<serde_json::Value>,
-    focus: &gpui::FocusHandle,
-    window: &mut Window,
-    cx: &mut App,
-) -> Result<(), Refused> {
-    let action = cx.build_action(name, args).map_err(|error| match error {
-        gpui::ActionBuildError::NotFound { name } => Refused::Unknown(name.into()),
-        error => Refused::Arguments(error.to_string()),
-    })?;
-    if let Some(reason) = unavailable(action.as_ref(), cx) {
-        return Err(Refused::Unavailable(reason));
-    }
-    focus.dispatch_action(action.as_ref(), window, cx);
-    Ok(())
-}
-
-/// An action's title, made from its name: what the palette lists it as and the control
-/// socket's status item names it by (spec 055), so no list of labels is kept beside the
-/// registry. `studio_graph::OpenType` → `Graph: open type`; `studio::ToggleSidebar` → `Studio: toggle
-/// sidebar`; `editor::SelectAll` → `Editor: select all`. Acronyms stay one word
-/// (`editor::OpenURL` → `Editor: open url`).
-pub fn title(name: &str) -> String {
-    let (namespace, action) = match name.rsplit_once("::") {
-        Some((namespace, action)) => (namespace, action),
-        None => ("", name),
-    };
-    let namespace = namespace.replace("::", " ");
-    let namespace = namespace
-        .strip_prefix("studio_")
-        .unwrap_or(&namespace)
-        .replace('_', " ");
-    let words = split_words(action).join(" ");
-    if namespace.is_empty() {
-        capitalize(&words)
-    } else {
-        format!("{}: {words}", capitalize(&namespace))
-    }
-}
-
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-/// Splits `CamelCase`, `snake_case` and `ACRONYMWords` into lowercase words.
-fn split_words(action: &str) -> Vec<String> {
-    let chars: Vec<char> = action.chars().collect();
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '_' || c == ' ' {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        if c.is_uppercase() && !current.is_empty() {
-            let previous = chars[i - 1];
-            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
-            if previous.is_lowercase()
-                || previous.is_ascii_digit()
-                || (previous.is_uppercase() && next_lower)
-            {
-                words.push(std::mem::take(&mut current));
-            }
-        }
-        current.extend(c.to_lowercase());
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,13 +369,12 @@ mod tests {
     use crate::update::{CheckForUpdates, RestartToUpdate, ViewReleaseNotes};
     use crate::workspace::ToggleCommandPalette;
 
-    /// An entry says who may run its action and what it changes, and the palette's, the key's
-    /// and availability's usual values unless it says otherwise.
+    /// An entry says what its action changes, and the palette's, the key's and availability's
+    /// usual values unless it says otherwise.
     #[test]
     fn an_entry_is_read_by_its_gpui_name() {
         use gpui::Action as _;
         let open = entry(OpenSavedView::name_for_type()).unwrap();
-        assert_eq!(open.reach(), Reach::Agents(AgentEffect::Window));
         assert_eq!(open.effect(), Effect::Window);
         assert_eq!(open.key(), Key::Unbound);
         assert_eq!(open.palette(), Palette::Listed);
@@ -865,87 +384,10 @@ mod tests {
             Some(Palette::Internal)
         );
         assert_eq!(
-            entry(OpenAsCards::name_for_type()).map(Entry::reach),
-            Some(Reach::Agents(AgentEffect::Window))
+            entry(OpenAsCards::name_for_type()).map(Entry::effect),
+            Some(Effect::Window)
         );
         assert!(entry("studio::NoSuchAction").is_none());
-    }
-
-    /// Step 4 (spec 055, Tab state): agents reach a tab's view, a tab by its id and the canvas,
-    /// each changing only what the window shows; the canvas's person-only actions stay so.
-    #[test]
-    fn agents_reach_a_tabs_view_a_tab_and_the_canvas() {
-        for name in [
-            "studio_graph::OpenView",
-            "studio_graph::ShowView",
-            "studio::ActivateTab",
-            "studio_canvas::SelectNode",
-            "studio_canvas::ExpandNeighbourhood",
-            "studio_canvas::CollapseNodes",
-            "studio_canvas::ShowMore",
-            "studio_canvas::HideNodes",
-            "studio_canvas::ShowHidden",
-            "studio_canvas::PinNodes",
-            "studio_canvas::UnpinNodes",
-            "studio_canvas::FocusNode",
-            "studio_canvas::FollowFrom",
-            "studio_canvas::ZoomTo",
-            "studio_canvas::ZoomIn",
-            "studio_canvas::ZoomOut",
-            "studio_canvas::FitToWindow",
-            "studio_canvas::ResetLayout",
-        ] {
-            assert_eq!(
-                entry(name).map(Entry::reach),
-                Some(Reach::Agents(AgentEffect::Window)),
-                "{name}"
-            );
-        }
-        for name in [
-            "studio_canvas::ExpandNode",
-            "studio_canvas::FocusSelected",
-            "studio_canvas::FollowRelationship",
-            "studio_canvas::RerootHere",
-            "studio_table::AddFilter",
-            "studio_table::ClearFilters",
-        ] {
-            assert!(
-                matches!(entry(name).map(Entry::reach), Some(Reach::Person(_))),
-                "{name}: the person's key, whose addressed form agents run"
-            );
-        }
-        // The addressed forms need their target, so the palette lists the keys' forms alone.
-        for name in [
-            "studio_canvas::FocusNode",
-            "studio_canvas::FollowFrom",
-            "studio_canvas::ZoomTo",
-            "studio_graph::ShowView",
-            "studio_graph::OpenView",
-            "studio::ActivateTab",
-        ] {
-            let required = args(name).unwrap()["required"].clone();
-            assert!(
-                required.as_array().is_some_and(|fields| !fields.is_empty()),
-                "{name}: {required}"
-            );
-        }
-    }
-
-    /// No entry that agents reach writes a graph, or reaches outside the window but to saved
-    /// views. The types already rule it out; this reads it back from every entry.
-    #[test]
-    fn no_entry_that_agents_reach_writes_a_graph() {
-        let mut agents = 0;
-        for (name, entry) in entries() {
-            if let Reach::Agents(_) = entry.reach() {
-                agents += 1;
-                assert!(
-                    matches!(entry.effect(), Effect::Window | Effect::Views),
-                    "{name}"
-                );
-            }
-        }
-        assert!(agents > 0);
     }
 
     /// The palette lists an action by its entry, else its Zed owner's row, and leaves out one
@@ -997,62 +439,17 @@ mod tests {
 
     /// The arguments' schema closes every object, its definitions' too, and is `{}` for an
     /// action without arguments.
-    #[test]
-    fn the_arguments_schema_is_closed() {
-        let open = args("studio_graph::OpenSavedView").unwrap();
-        assert_eq!(open["additionalProperties"], false);
-        assert_eq!(open["required"], serde_json::json!(["id"]));
-        let hide = args("studio_canvas::HideNodes").unwrap();
-        assert_eq!(hide["additionalProperties"], false);
-        assert_eq!(hide["$defs"]["NodeId"]["additionalProperties"], false);
-        assert_eq!(args("studio::GoBack").unwrap(), serde_json::json!({}));
-        assert!(args("studio::NoSuchAction").is_none());
-    }
-
-    /// The registry describes the actions offered to agents without an `App`, each with its doc
-    /// comment, closed schema, effect, availability and arguments that build it.
     #[gpui::test]
-    fn the_registry_describes_what_it_offers(cx: &mut gpui::TestAppContext) {
-        let offered = offered();
-        assert!(offered.windows(2).all(|pair| pair[0].name < pair[1].name));
-        let close = offered
-            .iter()
-            .find(|description| description.name == "studio::CloseTab")
-            .expect("CloseTab is offered");
-        assert!(close.description.starts_with("Close one tab by its id"));
-        assert_eq!(close.effect, Effect::Window);
-        assert_eq!(close.available, Available::Focus);
-        assert_eq!(close.example, serde_json::json!({"tab": "<tab>"}));
-        let json = serde_json::to_value(close).unwrap();
-        assert_eq!(json["effect"], "window");
-        assert_eq!(json["available"], "focus");
-        assert!(
-            offered
-                .iter()
-                .all(|d| matches!(d.effect, Effect::Window | Effect::Views))
-        );
-        assert!(
-            offered.iter().all(|d| d.name != "studio::Quit"),
-            "the person's alone"
-        );
-        assert_eq!(
-            describe("studio::Quit").map(|d| d.effect),
-            Some(Effect::Outside)
-        );
-        assert!(
-            describe("editor::Copy").is_none(),
-            "Zed's actions have no entry"
-        );
+    fn the_arguments_schema_is_closed(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
-            for description in &offered {
-                assert!(
-                    cx.build_action(description.name, Some(description.example.clone()))
-                        .is_ok(),
-                    "{}'s example builds it: {}",
-                    description.name,
-                    description.example
-                );
-            }
+            let open = args("studio_graph::OpenSavedView", cx).unwrap();
+            assert_eq!(open["additionalProperties"], false);
+            assert_eq!(open["required"], serde_json::json!(["id"]));
+            let hide = args("studio_canvas::HideNodes", cx).unwrap();
+            assert_eq!(hide["additionalProperties"], false);
+            assert_eq!(hide["$defs"]["NodeId"]["additionalProperties"], false);
+            assert_eq!(args("studio::GoBack", cx).unwrap(), serde_json::json!({}));
+            assert!(args("studio::NoSuchAction", cx).is_none());
         });
     }
 

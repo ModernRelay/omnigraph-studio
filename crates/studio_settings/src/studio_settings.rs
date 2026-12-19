@@ -28,7 +28,6 @@ pub use files::{
 };
 
 pub use fields::{Choice, FieldKind, Scope, SettingField, SettingsValues, fields, sections};
-pub use studio_actions::views::{SavedFilter, SavedSort, SavedView, ViewQuery, ViewShape};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -370,6 +369,124 @@ impl CardSize {
     }
 }
 
+/// A named filter, order, grouping and set of columns for one type's table (spec 004), listed
+/// in the sidebar and opened in its own tab (spec 024).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SavedView {
+    /// What names the view while its name changes: its tab and its row. Empty in a view saved
+    /// before views had ids, which goes by [`SavedView::key`] until it is next changed.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub name: String,
+    /// The shape it opens in: the one last shown.
+    #[serde(skip_serializing_if = "ViewShape::is_table")]
+    pub shape: ViewShape,
+    /// The type a type view shows; empty in a query view.
+    #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
+    pub type_name: String,
+    /// The query a query view runs; `None` in a type view (spec 024).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<ViewQuery>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<SavedFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<SavedSort>,
+    /// The property the rows are grouped by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    /// Column keys the table does not show.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+    /// Column keys in the order the table shows them; empty is schema order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+
+/// The query a view runs (spec 024): a stored query the server serves by name, or one query of
+/// a `.gq` file, with the values of its parameters. The parameters are the view's filters.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ViewQuery {
+    /// The stored query's name in the graph's catalog; empty in a view of a file's query.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stored: String,
+    /// The `.gq` file whose query the view runs, by its path; empty in a view of a stored query.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    /// The name of the query in `file` the view runs.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The parameters' values, as the parameter bar holds them.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ViewQuery {
+    /// What the view runs, as a row's tooltip says it: the stored query's name, or the file's
+    /// query as `people in people.gq`.
+    pub fn label(&self) -> String {
+        if self.file.is_empty() {
+            return self.stored.clone();
+        }
+        let file = std::path::Path::new(&self.file)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.file.clone());
+        format!("{} in {file}", self.name)
+    }
+
+    /// The view runs a query of a `.gq` file, not a stored one.
+    pub fn is_file(&self) -> bool {
+        !self.file.is_empty()
+    }
+}
+
+/// How a view shows its rows (spec 024).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewShape {
+    #[default]
+    Table,
+    Tree,
+    Canvas,
+}
+
+impl ViewShape {
+    fn is_table(&self) -> bool {
+        *self == ViewShape::Table
+    }
+}
+
+impl SavedView {
+    /// The view's id: its own, or for one saved before views had ids, one made from its type
+    /// and name, which stay unique per graph until it is changed and given its own.
+    pub fn key(&self) -> String {
+        if self.id.is_empty() {
+            format!("{}/{}", self.type_name, self.name)
+        } else {
+            self.id.clone()
+        }
+    }
+
+    /// Whether `other` shows the same rows the same way: the same filters, order, grouping and
+    /// columns, whatever it is named.
+    pub fn shows_as(&self, other: &SavedView) -> bool {
+        let hidden = |view: &SavedView| {
+            let mut hidden = view.hidden.clone();
+            hidden.sort();
+            hidden
+        };
+        self.type_name == other.type_name
+            && self.query == other.query
+            && self.filters == other.filters
+            && self.sort == other.sort
+            && self.group_by == other.group_by
+            && hidden(self) == hidden(other)
+            && self.order == other.order
+    }
+}
+
 /// A new view's id: 16 random bytes in hex.
 pub fn new_view_id() -> String {
     let mut bytes = [0u8; 16];
@@ -382,6 +499,23 @@ pub fn new_view_id() -> String {
         bytes = nanos.to_le_bytes();
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A filter as the table holds it: a property or relationship key, an operator's key
+/// (`gq_language::FilterOp::key`) and its value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SavedFilter {
+    pub property: String,
+    pub op: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SavedSort {
+    pub property: String,
+    pub descending: bool,
 }
 
 impl GraphOverrides {
@@ -472,38 +606,6 @@ impl Default for ModelSettings {
     }
 }
 
-/// Whether other programs may control Studio through its control socket (spec 055).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct ControlSettings {
-    /// Lets a program you run, such as a coding agent in a terminal or a script, read what
-    /// Studio's windows show, open and show things in them and save views, through
-    /// `omnigraph-studio do`. It cannot write a graph or change a setting. Off, a program can
-    /// only ask what Studio offers. On, the status bar says so, and a tab a program opened says
-    /// so until you focus it.
-    #[schemars(title = "Allow other programs, such as agents, to control Studio")]
-    pub enabled: bool,
-}
-
-/// On: the person's own programs may drive Studio, and the status bar says so while they may
-/// (spec 055, The gate).
-impl Default for ControlSettings {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-impl StudioSettings {
-    /// These settings with every consent the person gives in them taken back: what applies where
-    /// the person's choice could not be read, as when the file does not read or a value under
-    /// `control` does not fit. A consent is the person's to give, so Studio never assumes it
-    /// from a default it could not check against their file (spec 055, The gate).
-    pub fn withholding_consent(mut self) -> Self {
-        self.control.enabled = false;
-        self
-    }
-}
-
 /// Omnigraph Cloud's control plane, which Studio offers by default (spec 021).
 pub const OMNIGRAPH_CLOUD: &str = "https://platform.omnigraph.dev";
 
@@ -562,8 +664,6 @@ pub struct StudioSettings {
     pub default_control_plane: String,
     #[schemars(extend("x-section" = "Models"))]
     pub models: ModelSettings,
-    #[schemars(extend("x-section" = "Control"))]
-    pub control: ControlSettings,
     /// Per-graph overrides, keyed by [`overrides_key`]; edited in the settings tab's graph
     /// scope.
     #[schemars(extend("x-hidden" = true))]
@@ -642,7 +742,6 @@ impl Default for StudioSettings {
             servers: BTreeMap::new(),
             default_control_plane: OMNIGRAPH_CLOUD.to_owned(),
             models: ModelSettings::default(),
-            control: ControlSettings::default(),
             graphs: BTreeMap::new(),
             panels: BTreeMap::new(),
         }
@@ -893,25 +992,15 @@ impl StudioSettings {
     /// Saves a new view of a stored query for a graph, named `name`, opening as a table.
     /// Returns its id, or `None` when the name is blank or another view of the graph has it.
     pub fn save_query_view(&mut self, graph: &str, name: &str, query: ViewQuery) -> Option<String> {
-        let view = SavedView {
-            name: Some(name.to_owned()),
-            query: Some(query),
-            ..SavedView::default()
-        };
-        self.add_view(graph, view)
-    }
-
-    /// Adds `view` to a graph's views, last, under a new id and its name trimmed. Returns its
-    /// id, or `None` when the name is blank or another view of the graph has it.
-    pub fn add_view(&mut self, graph: &str, view: SavedView) -> Option<String> {
-        let name = view.name().trim().to_owned();
-        if name.is_empty() || self.view_name_taken(graph, &name, None) {
+        let name = name.trim();
+        if name.is_empty() || self.view_name_taken(graph, name, None) {
             return None;
         }
         let view = SavedView {
             id: new_view_id(),
-            name: Some(name),
-            ..view
+            name: name.to_owned(),
+            query: Some(query),
+            ..SavedView::default()
         };
         let id = view.id.clone();
         self.graphs
@@ -939,7 +1028,7 @@ impl StudioSettings {
     pub fn view_name_taken(&self, graph: &str, name: &str, except: Option<&str>) -> bool {
         self.graph_views(graph)
             .iter()
-            .any(|view| view.name() == name && except != Some(view.key().as_str()))
+            .any(|view| view.name == name && except != Some(view.key().as_str()))
     }
 
     /// Changes what the view with `id` shows, keeping its id, name and shape. False when the
@@ -968,7 +1057,7 @@ impl StudioSettings {
             return false;
         };
         view.id = view.key();
-        view.name = Some(name.to_owned());
+        view.name = name.to_owned();
         true
     }
 
@@ -980,13 +1069,13 @@ impl StudioSettings {
         let original = &views[at];
         let name = (1..)
             .map(|n| match n {
-                1 => format!("{} copy", original.name()),
-                n => format!("{} copy {n}", original.name()),
+                1 => format!("{} copy", original.name),
+                n => format!("{} copy {n}", original.name),
             })
             .find(|name| !self.view_name_taken(graph, name, None))?;
         let copy = SavedView {
             id: new_view_id(),
-            name: Some(name),
+            name,
             ..original.clone()
         };
         let id = copy.id.clone();
@@ -1005,7 +1094,7 @@ impl StudioSettings {
 
     /// Puts a removed view back where it was, unless a view with its id or name is there now.
     pub fn restore_view(&mut self, graph: &str, at: usize, view: SavedView) -> bool {
-        if self.view(graph, &view.key()).is_some() || self.view_name_taken(graph, view.name(), None)
+        if self.view(graph, &view.key()).is_some() || self.view_name_taken(graph, &view.name, None)
         {
             return false;
         }
@@ -1080,7 +1169,7 @@ impl StudioSettings {
         if let Some(overrides) = self.graphs.get_mut(graph) {
             overrides
                 .views
-                .retain(|v| !(v.type_name == type_name && v.name() == name));
+                .retain(|v| !(v.type_name == type_name && v.name == name));
         }
         self.graphs.retain(|_, overrides| !overrides.is_empty());
     }
@@ -1141,7 +1230,10 @@ impl StudioSettings {
 /// Loads the settings file and applies it. Call after `settings::init`.
 pub fn init(cx: &mut App) {
     let (reading, modified, error) = read_file();
-    let (settings, problems) = in_effect(reading, StudioSettings::default());
+    let (settings, problems) = match reading {
+        Some(reading) => (reading.settings, reading.problems),
+        None => (StudioSettings::default(), Vec::new()),
+    };
     cx.set_global(SettingsFileState {
         modified,
         error,
@@ -1231,25 +1323,12 @@ fn notify(cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// The settings that apply after a reading of the file, and its problems: what it says, or,
-/// when it did not read, `before` (the defaults at a start, else the settings in effect) with
-/// every consent withheld, since the file may have withheld it.
-fn in_effect(reading: Option<Reading>, before: StudioSettings) -> (StudioSettings, Vec<String>) {
-    match reading {
-        Some(reading) => (reading.settings, reading.problems),
-        None => (before.withholding_consent(), Vec::new()),
-    }
-}
-
 /// What the settings file says, or `None` with the problem when its syntax is broken or it
 /// cannot be read. A missing file is the defaults.
 fn read_file() -> (Option<Reading>, Option<SystemTime>, Option<String>) {
-    read_file_at(&settings_path())
-}
-
-fn read_file_at(path: &std::path::Path) -> (Option<Reading>, Option<SystemTime>, Option<String>) {
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let text = match std::fs::read_to_string(path) {
+    let path = settings_path();
+    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let defaults = Reading {
@@ -1258,18 +1337,17 @@ fn read_file_at(path: &std::path::Path) -> (Option<Reading>, Option<SystemTime>,
             };
             return (Some(defaults), modified, None);
         }
-        Err(error) => return (None, modified, Some(unreadable(path, &error.to_string()))),
+        Err(error) => return (None, modified, Some(unreadable(&path, &error.to_string()))),
     };
     match StudioSettings::read(&text) {
         Ok(reading) => (Some(reading), modified, None),
-        Err(error) => (None, modified, Some(unreadable(path, &error))),
+        Err(error) => (None, modified, Some(unreadable(&path, &error))),
     }
 }
 
 fn unreadable(path: &std::path::Path, error: &str) -> String {
     format!(
-        "{} could not be read: {error}. The settings in effect stay until it reads again, but \
-         other programs may not control Studio meanwhile.",
+        "{} could not be read: {error}. The settings in effect stay until it reads again.",
         path.display()
     )
 }
@@ -1540,12 +1618,18 @@ fn watch(cx: &mut App) {
                     }
                     state.modified = modified;
                     state.error = error;
-                    // Broken syntax keeps the settings in effect but the consents in them; the
-                    // problem is shown until the file reads again, without those of an earlier
-                    // version.
-                    let (settings, problems) = in_effect(reading, StudioSettings::get(cx).clone());
-                    cx.global_mut::<SettingsFileState>().problems = problems;
-                    apply(settings, cx);
+                    match reading {
+                        Some(reading) => {
+                            state.problems = reading.problems;
+                            apply(reading.settings, cx);
+                        }
+                        // Broken syntax keeps the settings in effect; the problem is shown
+                        // until the file reads again, without those of an earlier version.
+                        None => {
+                            state.problems.clear();
+                            notify(cx);
+                        }
+                    }
                 });
             }
         }
@@ -1556,39 +1640,6 @@ fn watch(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A settings file that does not read leaves other programs unable to control Studio, at a
-    /// start and while Studio runs: the file may have said so, and its default, consent, is the
-    /// person's to give (spec 055). A missing file is the defaults, the gate open.
-    #[test]
-    fn a_file_that_does_not_read_withholds_consent() {
-        let dir = std::env::temp_dir().join(format!("studio-consent-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        std::fs::remove_file(&path).ok();
-        let (reading, _, error) = read_file_at(&path);
-        assert_eq!(error, None);
-        assert!(
-            in_effect(reading, StudioSettings::default())
-                .0
-                .control
-                .enabled
-        );
-
-        std::fs::write(&path, "{ \"control\": { \"enabled\": false ").unwrap();
-        let (reading, _, error) = read_file_at(&path);
-        assert!(error.is_some());
-        let (at_start, _) = in_effect(reading.clone(), StudioSettings::default());
-        assert!(!at_start.control.enabled, "a start with a broken file");
-        let running = StudioSettings {
-            ui_font_size: 17.,
-            ..StudioSettings::default()
-        };
-        let (kept, _) = in_effect(reading, running);
-        assert!(!kept.control.enabled, "a reload of a broken file");
-        assert_eq!(kept.ui_font_size, 17., "the other settings in effect stay");
-        std::fs::remove_dir_all(&dir).ok();
-    }
 
     /// The settings of `text`, read as Studio reads its file, which must have no problem.
     fn read_clean(text: &str) -> StudioSettings {
@@ -1949,10 +2000,7 @@ mod tests {
             {"name":"Big","type":"Company","filters":[]}]}}}"#;
         let mut settings = read_clean(old);
         let founders = "Person/Founders".to_owned();
-        assert_eq!(
-            settings.view("dev/k", &founders).unwrap().name(),
-            "Founders"
-        );
+        assert_eq!(settings.view("dev/k", &founders).unwrap().name, "Founders");
         assert!(
             !settings.rename_view("dev/k", &founders, "Big"),
             "a name another has"
@@ -1963,7 +2011,7 @@ mod tests {
         );
         assert!(settings.rename_view("dev/k", &founders, "Founders 2026"));
         assert_eq!(
-            settings.view("dev/k", &founders).unwrap().name(),
+            settings.view("dev/k", &founders).unwrap().name,
             "Founders 2026"
         );
         let text = serde_json::to_string(&settings).unwrap();
@@ -1977,12 +2025,12 @@ mod tests {
         let names: Vec<_> = settings
             .graph_views("dev/k")
             .iter()
-            .map(|v| v.name().to_owned())
+            .map(|v| v.name.clone())
             .collect();
         assert_eq!(names, ["Founders 2026", "Founders 2026 copy", "Big"]);
         let again = settings.duplicate_view("dev/k", &founders).unwrap();
         assert_eq!(
-            settings.view("dev/k", &again).unwrap().name(),
+            settings.view("dev/k", &again).unwrap().name,
             "Founders 2026 copy 2"
         );
         settings.set_view_shape("dev/k", &copy, ViewShape::Canvas);
@@ -1997,7 +2045,7 @@ mod tests {
         assert_eq!(settings.graph_views("dev/k")[2].key(), copy);
         // Saving over a view by type and name keeps its id and shape.
         let shown = SavedView {
-            name: Some("Founders 2026 copy".into()),
+            name: "Founders 2026 copy".into(),
             type_name: "Person".into(),
             group_by: Some("title".into()),
             ..SavedView::default()
@@ -2010,7 +2058,7 @@ mod tests {
         );
         assert!(settings.update_view("dev/k", &founders, &SavedView::default()));
         assert_eq!(
-            settings.view("dev/k", &founders).unwrap().name(),
+            settings.view("dev/k", &founders).unwrap().name,
             "Founders 2026"
         );
     }
@@ -2019,7 +2067,7 @@ mod tests {
     fn views_and_node_names_are_saved_per_graph_and_type() {
         let mut settings = StudioSettings::default();
         let view = |name: &str, op: &str| SavedView {
-            name: Some(name.into()),
+            name: name.into(),
             type_name: "Person".into(),
             filters: vec![SavedFilter {
                 property: "title".into(),

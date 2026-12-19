@@ -1,11 +1,8 @@
 //! A text property in an editor of its own (spec 014): Zed's editor beside the markdown it
 //! renders, as Zed's markdown preview to the side. ⌘S saves it bound to the value it was read
 //! at, or a draft opened here to the value it was typed over, as every node property saves, so
-//! a value changed elsewhere meanwhile is not overwritten. An agent proposes text with
-//! `EditText` (spec 055): its edits change the editor's text as typing would, and the person
-//! saves it or not.
+//! a value changed elsewhere meanwhile is not overwritten.
 
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,8 +16,7 @@ use gq_language::{SchemaModel, builder};
 use graph_store::{DraftEntry, DraftKey, GraphSession, Loadable, SessionEvent};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use serde_json::{Value, json};
-use studio_actions::Thing;
-use studio_actions::node::{SaveText, TextEdit};
+use studio_actions::node::SaveText;
 use studio_ui::ds::Tipped;
 use studio_workspace::{Item, ItemEvent, SavedItem};
 use ui::prelude::*;
@@ -91,9 +87,6 @@ pub struct TextEditor {
     /// The node is read when the tab is next drawn ([`Self::owe_read`]): a tab restored with the
     /// workspace, or one behind another when the branch moves, reads nothing until it is shown.
     read_owed: bool,
-    /// Edits proposed before the text was read, each call's apart, made in order once it is
-    /// ([`Self::propose`]).
-    proposed: Vec<Vec<TextEdit>>,
 }
 
 impl TextEditor {
@@ -243,51 +236,6 @@ impl TextEditor {
             _subscriptions: subscriptions,
             _read: None,
             read_owed: true,
-            proposed: Vec::new(),
-        }
-    }
-
-    /// Changes the text as typing would, with every edit or none (`EditText`, spec 055): now,
-    /// or once the text is read. One that does not fit the text says why in the toolbar.
-    pub(crate) fn propose(
-        &mut self,
-        edits: Vec<TextEdit>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(self.old, Loadable::Loaded(_)) {
-            self.make(edits, window, cx);
-        } else {
-            self.proposed.push(edits);
-        }
-    }
-
-    /// Makes one call's edits in one step of the editor's Undo, or none of them.
-    fn make(&mut self, edits: Vec<TextEdit>, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.text(cx);
-        match fitted(&text, edits) {
-            Ok(edits) => {
-                // A step of its own: not grouped with the text just read, nor with typing after.
-                self.editor.update(cx, |editor, cx| {
-                    editor.finalize_last_transaction(cx);
-                    editor.transact(window, cx, |editor, _, cx| {
-                        let edits = edits.into_iter().map(|(range, text)| {
-                            (
-                                MultiBufferOffset(range.start)..MultiBufferOffset(range.end),
-                                text,
-                            )
-                        });
-                        editor.edit(edits, cx);
-                    });
-                    editor.finalize_last_transaction(cx);
-                });
-            }
-            Err(reason) => {
-                let message = format!("Edit not made: {reason}");
-                studio_actions::registry::decline(message.clone(), cx);
-                self.state = State::Failed(Notice::new(Tone::Invalid, message));
-                cx.notify();
-            }
         }
     }
 
@@ -403,9 +351,6 @@ impl TextEditor {
                             let text = this.typed.take().unwrap_or(old);
                             this.unsaved = this.old_text.as_ref() != Some(&text);
                             this.set_text(text, window, cx);
-                            for edits in std::mem::take(&mut this.proposed) {
-                                this.make(edits, window, cx);
-                            }
                         }
                         None => this.set_old(Loadable::Failed(
                             "This node does not exist on this branch.".into(),
@@ -692,14 +637,6 @@ impl Item for TextEditor {
         Some(Self::key(&self.type_name, &self.id, &self.property).into())
     }
 
-    /// The node whose property it edits.
-    fn thing(&self, _cx: &App) -> Option<Thing> {
-        Some(Thing::Node {
-            type_name: self.type_name.clone(),
-            id: self.id.clone(),
-        })
-    }
-
     fn set_focus_mode(&mut self, on: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if self.focus_mode != on {
             self.focus_mode = on;
@@ -722,48 +659,6 @@ impl Item for TextEditor {
             }),
         })
     }
-}
-
-/// `edits` as ranges of `text` and their new text, from the last to the first so that each
-/// leaves the others' offsets as they were; or why they do not fit it: an edit past its end or
-/// inside a character, edits that overlap, or one whose `old` is not what lies there now.
-fn fitted(text: &str, mut edits: Vec<TextEdit>) -> Result<Vec<(Range<usize>, String)>, String> {
-    edits.sort_by_key(|edit| (edit.start, edit.end));
-    let mut end = 0;
-    for edit in &edits {
-        if edit.start > edit.end || edit.end > text.len() {
-            return Err(format!(
-                "{}..{} is not within the text, which is {} bytes long.",
-                edit.start,
-                edit.end,
-                text.len()
-            ));
-        }
-        if !text.is_char_boundary(edit.start) || !text.is_char_boundary(edit.end) {
-            return Err(format!(
-                "{}..{} falls inside a character.",
-                edit.start, edit.end
-            ));
-        }
-        if edit.start < end {
-            return Err(format!(
-                "{}..{} overlaps another edit.",
-                edit.start, edit.end
-            ));
-        }
-        if text[edit.start..edit.end] != edit.old {
-            return Err(format!(
-                "the text at {}..{} has changed since it was written.",
-                edit.start, edit.end
-            ));
-        }
-        end = edit.end;
-    }
-    Ok(edits
-        .into_iter()
-        .rev()
-        .map(|edit| (edit.start..edit.end, edit.text))
-        .collect())
 }
 
 /// The preview, as Zed's markdown preview renders a file.
@@ -869,7 +764,6 @@ impl Render for TextEditor {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
-    use serde_json::json;
 
     use crate::test_support::{PEOPLE, committed, session_answering, session_routing};
 
@@ -898,141 +792,6 @@ mod tests {
         });
         cx.run_until_parked();
         (view, cx)
-    }
-
-    fn edit(start: usize, end: usize, text: &str, old: &str) -> TextEdit {
-        TextEdit {
-            start,
-            end,
-            text: text.into(),
-            old: old.into(),
-        }
-    }
-
-    /// Edits fit a text when each lies within it, on characters' edges, apart from the others,
-    /// over the text it names; they are made from the last, so each keeps its offsets.
-    #[test]
-    fn proposed_edits_fit_the_text_or_say_why_not() {
-        let text = "Ada Lovelace, née Byron";
-        let made = fitted(
-            text,
-            vec![
-                edit(14, 24, "born Byron", "née Byron"),
-                edit(0, 3, "Augusta Ada", "Ada"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            made,
-            [(14..24, "born Byron".into()), (0..3, "Augusta Ada".into())]
-        );
-        let mut changed = text.to_owned();
-        for (range, new) in made {
-            changed.replace_range(range, &new);
-        }
-        assert_eq!(changed, "Augusta Ada Lovelace, born Byron");
-        assert_eq!(
-            fitted(text, vec![edit(3, 3, "!", "")]).unwrap(),
-            [(3..3, "!".into())]
-        );
-
-        let refused = [
-            (vec![edit(20, 40, "", "")], "not within the text"),
-            (vec![edit(5, 2, "", "")], "not within the text"),
-            (vec![edit(16, 17, "", "")], "inside a character"),
-            (
-                vec![edit(0, 5, "", "Ada L"), edit(4, 6, "", "Lo")],
-                "overlaps",
-            ),
-            (vec![edit(0, 3, "Ava", "Eve")], "has changed"),
-        ];
-        for (edits, why) in refused {
-            let said = fitted(text, edits).unwrap_err();
-            assert!(said.contains(why), "{why}: {said}");
-        }
-    }
-
-    /// EditText, run by name as an agent runs it, opens the property in its editor and changes
-    /// the text as typing would, in one step of Undo, once the text is read; it saves nothing.
-    /// Edits that no longer fit are refused whole, with the reason in the toolbar. OpenText's
-    /// arguments are the node and the property alone: the typed text and the commit read at
-    /// are Studio's own views'.
-    #[gpui::test]
-    async fn edit_text_proposes_text_the_person_saves(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            studio_theme::init_test(cx);
-            studio_settings::init_test(cx);
-            editor::init(cx);
-        });
-        let session = crate::test_support::session(PEOPLE, cx);
-        cx.run_until_parked();
-        let (workspace, cx) = cx.add_window_view(studio_workspace::Workspace::new);
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.start_with_no_saved_tabs();
-            workspace.register_action(crate::edit_text);
-            workspace.set_session(session.clone(), window, cx);
-        });
-        cx.run_until_parked();
-        let args = |edits: serde_json::Value| json!({"type_name": "Person", "id": "p1", "property": "name", "edits": edits});
-        let run = |args: Value, cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                studio_actions::registry::dispatch("studio_node::EditText", Some(args), window, cx)
-                    .unwrap()
-            });
-            cx.run_until_parked();
-        };
-        run(
-            args(json!([{"start": 3, "end": 3, "text": " Lovelace", "old": ""}])),
-            cx,
-        );
-        let view = workspace
-            .read_with(cx, |workspace, _| {
-                workspace.active_item().map(|item| item.to_any())
-            })
-            .and_then(|view| view.downcast::<TextEditor>().ok())
-            .expect("the property's editor is in front");
-        view.read_with(cx, |view, cx| {
-            assert_eq!(view.text(cx), "Ada Lovelace");
-            assert!(view.is_dirty(cx), "proposed, not saved");
-            assert_eq!(view.old, Loadable::Loaded(Value::from("Ada")));
-            assert!(matches!(view.state, State::Idle));
-        });
-
-        run(
-            args(json!([
-                {"start": 0, "end": 3, "text": "Augusta Ada", "old": "Ada"},
-                {"start": 4, "end": 12, "text": "Byron", "old": "Lovelacx"}
-            ])),
-            cx,
-        );
-        view.read_with(cx, |view, cx| {
-            assert_eq!(
-                view.text(cx),
-                "Ada Lovelace",
-                "none of a refused call's edits"
-            );
-            let State::Failed(notice) = &view.state else {
-                panic!("the toolbar says why");
-            };
-            assert!(notice.message.contains("has changed"), "{}", notice.message);
-        });
-
-        view.update_in(cx, |view, window, cx| {
-            view.editor.update(cx, |editor, cx| {
-                editor.undo(&editor::actions::Undo, window, cx)
-            })
-        });
-        view.read_with(cx, |view, cx| {
-            assert_eq!(view.text(cx), "Ada", "the edit was one step of Undo");
-        });
-        let outcomes = session.read_with(cx, |session, _| session.outcomes_logged);
-        assert_eq!(outcomes, 0, "nothing was written");
-
-        let schema = studio_actions::registry::args("studio_node::OpenText");
-        let properties = schema.unwrap()["properties"].clone();
-        let mut names: Vec<_> = properties.as_object().unwrap().keys().cloned().collect();
-        names.sort();
-        assert_eq!(names, ["id", "property", "type_name"]);
     }
 
     fn save(view: &Entity<TextEditor>, cx: &mut VisualTestContext) {

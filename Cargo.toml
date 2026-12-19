@@ -7,7 +7,6 @@ members = [
     "crates/studio_theme",
     "crates/studio_ui",
     "crates/studio_workspace",
-    "crates/studio_control",
     "crates/change_cards",
     "crates/filter_words",
     "crates/graph_client",
@@ -59,7 +58,6 @@ studio_settings = { path = "crates/studio_settings" }
 studio_theme = { path = "crates/studio_theme" }
 studio_ui = { path = "crates/studio_ui" }
 studio_workspace = { path = "crates/studio_workspace" }
-studio_control = { path = "crates/studio_control" }
 change_cards = { path = "crates/change_cards" }
 filter_words = { path = "crates/filter_words" }
 graph_client = { path = "crates/graph_client" }
