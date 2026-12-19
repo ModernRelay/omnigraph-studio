@@ -192,6 +192,13 @@ The key and its password are also kept in 1Password ("Omnigraph Studio Update Si
 since a secret cannot be read back. Studio has the key from 0.4.2, so 0.4.1 and earlier say a
 newer version is out and link to it; 0.4.2 and later install it.
 
+The daily edge build is signed with a key of its own ([spec 057](../specs/057-update-channels/plan.md)),
+so the key that signs main's builds without a review can sign no release. Make it the same way:
+its public half goes in `crates/studio_update/edge-key.pub`, the private half and its password in
+the same two secret names of the `edge-signing` environment, which should admit only `main`.
+While `edge-key.pub` is empty or those secrets are missing, an edge build is published without
+`latest.json`, and Studio on the edge channel says it has nothing signed to offer.
+
 The Windows installer ([spec 027](../specs/027-windows-installer/plan.md)) puts Studio in
 `%LOCALAPPDATA%\Programs\Omnigraph Studio` for one person, with no administrator rights, and
 adds it to the Start menu and Installed apps; uninstalling keeps the settings in

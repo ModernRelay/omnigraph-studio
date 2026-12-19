@@ -20,7 +20,8 @@
 //! socket and not ended, which the status bar draws running. `drag:<x1>,<y1>,<x2>,<y2>` presses at the first point, moves to the second in steps,
 //! and releases (`,shift` or `,cmd` held); `wait:<ms>` lets that long pass (for a write from
 //! outside to land between steps); `shot:<path>` saves the window as it is to another PNG, so one
-//! run can record the frames of a sequence; `measure:<n>[,refresh]` draws n frames after notifying
+//! run can record the frames of a sequence; `window:last` makes the window opened last (About, a
+//! second graph's window) the one later steps act on and the PNG shows; `measure:<n>[,refresh]` draws n frames after notifying
 //! the workspace (or redrawing everything) and prints their times; `measure:<n>,scroll=<dy>` first
 //! scrolls at the window's centre each frame (a zoom on the canvas; `scroll=<dx>:<dy>` scrolls
 //! sideways too), and `measure:<n>,drag=<dx>:<dy>` drags from the centre by that much a frame (a
@@ -742,7 +743,7 @@ fn main() {
     let window = cx
         .open_window(size(px(width), px(height)), studio::build_workspace)
         .expect("open the snapshot window");
-    let handle: AnyWindowHandle = window.into();
+    let mut handle: AnyWindowHandle = window.into();
     // The window is the one in front, as Studio's is while someone uses it: views that only work
     // while a window is active (the branch-head poll) run.
     cx.update_window(handle, |_, window, _| window.activate_window())
@@ -1244,6 +1245,13 @@ fn main() {
                 count_at(&allocations, 1.),
                 count_at(&allocated, 0.5),
             );
+            continue;
+        }
+        // `window:last`: the window opened last, as `studio::About` opens one.
+        if spec == "window:last" {
+            handle = cx
+                .update(|cx| cx.windows().last().copied())
+                .expect("a window is open");
             continue;
         }
         if let Some(path) = spec.strip_prefix("shot:") {

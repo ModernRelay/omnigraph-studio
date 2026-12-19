@@ -67,9 +67,19 @@ fn writable(_: &Path) -> bool {
 /// The most of an `Info.plist` read.
 const MAX_PLIST_BYTES: u64 = 1024 * 1024;
 
-/// The `CFBundleShortVersionString` of the bundle in an update archive, read in memory before
-/// anything is unpacked: the top bundle's `Contents/Info.plist`, never a nested bundle's.
-pub fn bundle_version(archive: &[u8]) -> Result<String> {
+/// What the bundle in an update archive says it is (spec 057): its version, and the build
+/// within that version, its commit's time, when `script/bundle-mac` knew the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleVersion {
+    /// `CFBundleShortVersionString`.
+    pub version: String,
+    /// `CFBundleVersion`.
+    pub build: Option<String>,
+}
+
+/// The versions of the bundle in an update archive, read in memory before anything is
+/// unpacked: the top bundle's `Contents/Info.plist`, never a nested bundle's.
+pub fn bundle_version(archive: &[u8]) -> Result<BundleVersion> {
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
     for entry in tar.entries().context("the update is not a tar archive")? {
         let entry = entry.context("the update is not a gzip tar archive")?;
@@ -91,8 +101,11 @@ pub fn bundle_version(archive: &[u8]) -> Result<String> {
                 .take(MAX_PLIST_BYTES)
                 .read_to_string(&mut text)
                 .context("the update's Info.plist is not text")?;
-            return plist_string(&text, "CFBundleShortVersionString")
-                .context("the update's Info.plist names no version");
+            return Ok(BundleVersion {
+                version: plist_string(&text, "CFBundleShortVersionString")
+                    .context("the update's Info.plist names no version")?,
+                build: plist_string(&text, "CFBundleVersion"),
+            });
         }
     }
     bail!("the update holds no bundle's Contents/Info.plist")
@@ -233,6 +246,10 @@ mod tests {
     use std::io::Write as _;
 
     fn plist(version: &str) -> String {
+        plist_of(version, version)
+    }
+
+    fn plist_of(version: &str, build: &str) -> String {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -243,7 +260,7 @@ mod tests {
 	<key>CFBundleShortVersionString</key>
 	<string>{version}</string>
 	<key>CFBundleVersion</key>
-	<string>{version}</string>
+	<string>{build}</string>
 </dict>
 </plist>
 "#
@@ -278,7 +295,22 @@ mod tests {
             ),
             ("Omnigraph Studio.app/Contents/Info.plist", &plist("0.3.0")),
         ]);
-        assert_eq!(bundle_version(&bytes).unwrap(), "0.3.0");
+        assert_eq!(
+            bundle_version(&bytes).unwrap(),
+            BundleVersion {
+                version: "0.3.0".into(),
+                build: Some("0.3.0".into())
+            }
+        );
+        let built = archive(&[(
+            "Omnigraph Studio.app/Contents/Info.plist",
+            &plist_of("0.3.0", "1797505852"),
+        )]);
+        assert_eq!(
+            bundle_version(&built).unwrap().build.as_deref(),
+            Some("1797505852"),
+            "the build is the commit's time, as script/bundle-mac writes it"
+        );
     }
 
     #[test]

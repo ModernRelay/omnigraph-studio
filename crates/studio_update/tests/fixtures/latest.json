@@ -1,5 +1,9 @@
 {
   "version": "0.3.0",
+  "commit": {
+    "sha": "21c82e48b9236d5e4594c9d483445ed605c2e125",
+    "time": 1797505852
+  },
   "pub_date": "2026-11-02T10:00:00Z",
   "platforms": {
     "macos-aarch64": {

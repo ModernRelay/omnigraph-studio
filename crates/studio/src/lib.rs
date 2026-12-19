@@ -140,7 +140,8 @@ pub fn init(cx: &mut App) {
                 matches!(
                     state,
                     UpdateState::Idle
-                        | UpdateState::UpToDate
+                        | UpdateState::UpToDate { .. }
+                        | UpdateState::NothingSigned
                         | UpdateState::Failed { .. }
                         | UpdateState::Off
                 )

@@ -1,14 +1,17 @@
 //! The About window (spec 002, "About"): Studio's icon, name, version and licence, as a Mac
-//! app's About panel shows them.
+//! app's About panel shows them, with the build's commit and the update channel it follows
+//! (spec 057).
 
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, FocusHandle, Image, ImageFormat, Render,
+    App, AppContext as _, Bounds, Context, FocusHandle, Image, ImageFormat, Render, Subscription,
     TitlebarOptions, Window, WindowBounds, WindowOptions, img, size,
 };
 use studio_actions::workspace::CloseActiveItem;
+use studio_settings::{StudioSettings, UpdateChannel};
 use studio_ui::ds;
+use studio_update::Build;
 use ui::prelude::*;
 
 /// The icon the Linux bundle installs: the Modern Relay mark on its tile.
@@ -16,8 +19,18 @@ const ICON: &[u8] = include_bytes!("../../../resources/linux/omnigraph-studio.pn
 const COPYRIGHT: &str = "Copyright © 2026 Modern Relay";
 const LICENCE: &str = "Free software under the GNU GPL, version 3 or later.";
 
-pub(crate) fn version_line() -> String {
-    format!("Version {}", env!("CARGO_PKG_VERSION"))
+/// The build's version, and its commit beside it when it was built from a Git checkout, as
+/// every release is.
+pub(crate) fn version_line(build: &Build) -> String {
+    match build.short_commit() {
+        Some(commit) => format!("Version {} ({commit})", build.version),
+        None => format!("Version {}", build.version),
+    }
+}
+
+/// The channel the updater follows (`update.channel`).
+pub(crate) fn channel_line(channel: UpdateChannel) -> String {
+    format!("Updates from the {} channel", channel.name())
 }
 
 /// Opens the About window, or brings the open one forward: once the windows being opened are
@@ -68,6 +81,9 @@ fn open_or_raise(cx: &mut App) {
 pub(crate) struct AboutWindow {
     focus_handle: FocusHandle,
     icon: Arc<Image>,
+    build: Build,
+    /// The channel line follows the setting while the window is open.
+    _settings: Subscription,
 }
 
 impl AboutWindow {
@@ -75,12 +91,18 @@ impl AboutWindow {
         Self {
             focus_handle: cx.focus_handle(),
             icon: Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec())),
+            build: Build::this(),
+            _settings: cx.observe_global::<StudioSettings>(|_, cx| cx.notify()),
         }
     }
 }
 
 impl Render for AboutWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let channel = cx
+            .try_global::<StudioSettings>()
+            .map(|settings| settings.update.channel)
+            .unwrap_or_default();
         v_flex()
             .key_context("AboutWindow")
             .track_focus(&self.focus_handle)
@@ -107,7 +129,12 @@ impl Render for AboutWindow {
             .child(
                 div()
                     .debug_selector(|| "about-version".into())
-                    .child(ds::text::body(version_line())),
+                    .child(ds::text::body(version_line(&self.build))),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "about-channel".into())
+                    .child(ds::text::meta(channel_line(channel))),
             )
             // One line under the version while Studio offers the waitlist (spec 047).
             .when(command_palette::waitlist::offered_now(cx), |about| {
@@ -149,10 +176,48 @@ mod tests {
     }
 
     #[test]
-    fn the_version_line_names_this_build() {
+    fn the_version_line_names_this_build_and_its_commit() {
+        let version = semver::Version::new(0, 5, 0);
+        assert_eq!(version_line(&Build::of(version.clone())), "Version 0.5.0");
+        let built = Build {
+            version,
+            commit: Some(studio_update::Commit {
+                sha: "21c82e48b9236d5e4594c9d483445ed605c2e125".into(),
+                time: 1797505852,
+            }),
+        };
+        assert_eq!(version_line(&built), "Version 0.5.0 (21c82e4)");
+        assert!(
+            version_line(&Build::this())
+                .starts_with(&format!("Version {}", env!("CARGO_PKG_VERSION")))
+        );
+    }
+
+    /// About says which channel the updater follows, and follows the setting while open.
+    #[gpui::test]
+    fn the_window_shows_the_channel(cx: &mut TestAppContext) {
+        init(cx);
+        let (about, cx): (_, &mut VisualTestContext) = cx.add_window_view(AboutWindow::new);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("about-channel").is_some());
         assert_eq!(
-            version_line(),
-            format!("Version {}", env!("CARGO_PKG_VERSION"))
+            channel_line(UpdateChannel::Stable),
+            "Updates from the stable channel"
+        );
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = notified.clone();
+        let _observe =
+            cx.update(|_, cx| cx.observe(&about, move |_, _| counted.set(counted.get() + 1)));
+        cx.update(|_, cx| {
+            gpui::BorrowAppContext::update_global::<StudioSettings, _>(cx, |settings, _| {
+                settings.update.channel = UpdateChannel::Edge;
+            })
+        });
+        cx.run_until_parked();
+        assert!(notified.get() > 0, "drawn again for the new channel");
+        assert_eq!(
+            channel_line(UpdateChannel::Edge),
+            "Updates from the edge channel"
         );
     }
 
@@ -170,7 +235,13 @@ mod tests {
         init(cx);
         let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(AboutWindow::new);
         cx.run_until_parked();
-        for part in ["about-icon", "about-name", "about-version", "about-licence"] {
+        for part in [
+            "about-icon",
+            "about-name",
+            "about-version",
+            "about-channel",
+            "about-licence",
+        ] {
             assert!(cx.debug_bounds(part).is_some(), "{part} was not drawn");
         }
     }
