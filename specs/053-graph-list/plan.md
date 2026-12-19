@@ -173,8 +173,37 @@ The first start without `graphs.json` moves what earlier releases saved, once, t
 Each key that resolves becomes an entry (origin `config`, or `control_plane` for 1, or `manual` for 3)
 and its saved state is moved to the address key; when two old keys resolve to one address, the
 first is moved and the other is left in place. A key that resolves to nothing is left where it
-is. The move is logged with what moved and what stayed, and is deleted from the code one
-release after it ships (Deferred).
+is. The move is logged with what moved and what stayed. It stays in the code while a release
+before 0.4.17 can still be updated from (Deferred, Correction 38).
+
+**What names a saved query follows its folder** (Correction 37). A saved query is named by its
+file's path in three places: a saved view of one of its queries
+([spec 024](../024-views/plan.md), in the graph's `graphs` entry), a query tab, and the
+palette's recent list (`command-palette.json`, `query-file:<path>`). When a graph's saved
+queries' folder moves, here or when Update gives a graph another address, each of them that
+names a file in that folder names it in the folder's new place: the views of every graph, the
+tabs that move with the folder, and the recent keys. The folder moves first, and nothing is
+renamed for a folder that stayed (the new key already has one, or it could not be moved), so
+its views go on naming the files where they still are. A path is in a folder by its parts, as
+the system reads it, so a folder whose name only starts alike is another folder. A view may
+name any `.gq` file on disk; one outside the folder that moved is left exactly as it is.
+
+**A view that release 0.4.17 left behind is repaired.** 0.4.17 moved the folders and moved the
+views as they were, and wrote `graphs.json`, so its move never runs again. At every start,
+before the settings are read, a saved view's file is changed only when all of this holds:
+
+1. nothing is at the path the view names;
+2. that path is a file directly in a folder of the saved queries' root (`queries/` in the data
+   directory), where only Studio makes folders;
+3. a file of that name is in the saved queries' folder of the view's graph now.
+
+Then the view names that file. Any other view is left as it is. A view repaired names a file
+that is there, so a later start finds nothing to change and does not write the settings; no
+mark that the repair ran is kept. A start that stopped between moving a folder and editing the
+settings is put right the same way. The repair is logged with the graph's key and both paths.
+The palette's recent keys that 0.4.17 left are not repaired: the list names no graph, so rule 3
+has no folder to look in, and a key that names no file only costs that query its place among
+the recent ones until it is opened again.
 
 ### Sources
 
@@ -367,7 +396,8 @@ disables the token field.
 | `version` is the file's contract, read leniently | Keep refusing unknown fields everywhere | A strict reader breaks every older Studio on any added field |
 | Ask for a token Studio cannot get by sign-in | Resolve the CLI's sources (store, variable, file, helper, M2M) | One rule, the same one that starts a sign-in. The CLI's stored token is keyed by a hash of its own serialization and owned by the CLI's binary in the keychain; an app opened from the Dock gets no shell variables; the other sources serve unattended setups. The cost: a token is kept twice, and a stale copy costs one prompt |
 | A link adds a managed graph after asking, only under a control plane Studio holds; a server only when a local source offers it | Add any address a link names; refuse every unknown address (today) | A control plane Studio already holds vouches for its graph and checks access. An arbitrary server or control plane from a clicked link could ask for a token or a sign-in |
-| Move what was saved under the old keys once (owner, 2026-12-03) | Start fresh | Saved queries kept on this computer would otherwise disappear from Studio. The move is one pass at one start and is deleted a release later |
+| Move what was saved under the old keys once (owner, 2026-12-03) | Start fresh | Saved queries kept on this computer would otherwise disappear from Studio. The move is one pass at one start and is deleted a release later (not yet: Correction 38) |
+| A view left behind is repaired at every start, by what is on disk (2026-12-19) | A mark that the repair ran; rebuilding each folder's old name from its graph's address | A mark is state to keep and later delete, and a start that stopped part way through a move would still need the repair. An old name cannot be rebuilt: it held a CLI target's name and the URL as it was spelled, which the address does not keep. The three conditions make a second run change nothing |
 | One identity per server | An identity per entry | Studio is one person. The operator file's separate targets for separate identities at one endpoint are offered as one server |
 
 ## Deferred
@@ -377,7 +407,9 @@ disables the token field.
 - More than one identity for a server.
 - Tokens from a file, a helper or a machine-to-machine login, if someone uses Studio with them.
 - Other sources, such as servers found on the local network.
-- Deleting the one-time move, one release after it ships.
+- Deleting the one-time move, and the repair of views with it (Correction 37). Not in 0.5, the
+  release after the one that shipped it (Correction 38): it goes when no release before 0.4.17
+  is updated from any more, which is the owner's to say.
 - The Omnigraph changes go in `docs/deferred-engine-changes.md` when this is accepted.
 
 ## Open questions
@@ -408,6 +440,12 @@ disables the token field.
 | 2026-12-04 | Live Omnigraph Cloud sign-in, cluster graphs, a colleague's link, no access, a cluster made again | Manual, on a Mac | Not yet run: needs a browser and a keychain |
 | 2026-12-14 | A reopened window shows its graphs from the turn it exists (Correction 35) | `studio` `a_reopened_window_is_never_without_its_graph`: two saved windows reopened, every window checked after each turn of the executor | Pass. Before, a window had no graph after the third turn |
 | 2026-12-15 | Remove and Update wait for a window opening with the graph; one endpoint, one window (Correction 36) | `studio` `remove_waits_for_a_window_opening_with_the_graph`, `update_waits_for_a_window_opening_with_the_graph` (an operator-file target moved from port 8787 to 9797), `one_endpoint_gets_one_window_whichever_address_asks` | Pass; each failed with its fix taken out (spec 002, validation log, 2026-12-15) |
+| 2026-12-19 | Release 0.4.16 names a view's file by the absolute path its tab had, in the graph's saved queries' folder; the same path is in the query tab and in the palette's recent key, and in nothing else Studio writes under its data directory (Correction 37) | Read at tag `v0.4.16`: `QueryEditor::file_query` and `serialize` (`crates/query_editor/src/view.rs:2335`, `:900`), `queries_dir` (`crates/studio_settings/src/studio_settings.rs:846`), the palette's `query-file:` key (`crates/command_palette/src/command_palette.rs:674`), and every use of `data_dir()` | Holds. `session.json`, `known_graphs.json`, `window.json`, `models.json`, `cli_probes.json` and the agent's files hold no path into the folder |
+| 2026-12-19 | 0.4.17's move leaves such a view naming a path that is gone | The tests of the two rows below, run with `graph_move.rs` as 0.4.17 had it (unchanged from `v0.4.17` to `e2b9c041`), on a profile written by 0.4.16's formats, not by a 0.4.16 build; offscreen (`examples/snapshot`), main's build on such a profile, `studio_graph::OpenSavedView` against Omnigraph 0.18.1 | Six of the eight tests fail. The view names `queries/local_http_~~127.0.0.1_8787~knowledge/people.gq` and the file is in `queries/server_http_~~127.0.0.1_8787~knowledge/`; the window shows "… people.gq could not be read." and opens no tab, and a restored tab of the file counts as changed. What that build made of the profile is, file for file, the profile the repair's test starts from |
+| 2026-12-19 | What names a file in a folder that moved follows it, and nothing else is renamed (Correction 37) | `studio` `graph_move::tests`: `a_view_of_a_saved_query_names_its_file_where_the_move_put_it`, `a_view_of_a_file_elsewhere_is_left_as_it_is`, `two_keys_at_one_address_leave_no_view_naming_a_file_that_moved_away`, `a_folder_that_stayed_keeps_its_views`, and `a_moved_view_opens_its_file_in_a_window` (the profile moved, its query tab restored and closed, the view opened as the sidebar opens it: the tab reads the moved file and runs the view's query) | Pass. Each fails with its rule taken out: views renamed though the folder stayed, only the moved entry's views renamed, a path compared by its letters, recent keys not renamed or renamed though the folder stayed, tabs renamed though the folder stayed |
+| 2026-12-19 | A view 0.4.17 left behind is repaired once, by the three conditions, and a profile with nothing left behind is not written | `views_release_0_4_17_left_behind_are_repaired_once`, `the_repair_leaves_what_it_cannot_be_sure_of` (a view that fails each condition), `settings_with_nothing_left_behind_are_not_written` (the settings keep their bytes and their time of change) | Pass. Each fails with its condition taken out, and the last with a write of the same bytes put in |
+| 2026-12-19 | The same in the app | Offscreen (`examples/snapshot`), this build, on a profile in 0.4.16's formats and on one as 0.4.17 left it, each with a view of each query of `people.gq` and one of a file outside Studio's data, against `omnigraph-server` 0.18.1 serving `dev/` at port 8855 | The view opens the file from the folder's new place and shows 200 rows; the view with a value runs with it, 31 rows; the view of the outside file is as it was; a second start leaves `settings.json` with the same bytes, file and time of change |
+| 2026-12-19 | Nothing else changed | `cargo test --workspace --no-fail-fast`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check`, `cargo deny check`, the wasm check and the `script/` checks, on macOS | 1828 tests pass, none fail, 4 ignored (`studio`: 107); every check passes. Not run on Windows or Linux, where CI runs the same tests on that system's paths |
 
 ## Corrections
 
@@ -664,3 +702,22 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     so a managed cluster's graph and the same graph listed by hand at the cluster's data endpoint
     are one graph there: asked for together, the second waits for the first's window and is
     refused as open on another connection.
+37. **A saved view of a query file named a path the move had emptied** (2026-12-19). The move
+    filed a graph's `graphs` entry under its address as it was and renamed the graph's saved
+    queries' folder; only the tabs' paths into the folder were rewritten. A saved view of a
+    query in a `.gq` file names the file by its path (spec 024), which release 0.4.16 wrote as
+    the absolute path of the tab the view was saved from, in the folder that then moved. So in
+    0.4.17 a restored query tab read its file, and the saved view of the same file, opened from
+    the sidebar, said "… people.gq could not be read." and opened nothing; the restored tab
+    that showed the view counted as changed, its file not being the view's. The palette's
+    recent key of the file was left too. The same happened whenever Update gave a graph another
+    address. Now what names a file in a folder that moved follows the folder, and a view that
+    0.4.17 left behind is repaired at the next start (Moving what Studio saved before). Nothing
+    else Studio writes under its data directory holds a path into the folder. A key binding in
+    `keymap.json` that opens one saved query by its path, if a person wrote one, is theirs and
+    is not rewritten.
+38. **The move is not deleted in 0.5** (2026-12-19). The plan deleted it one release after it
+    shipped, which is 0.5. An update installs the newest release in one step (spec 017), so a
+    Studio of 0.4.16 or earlier goes straight to 0.5 and still needs the move there: without
+    it, what that release saved of each graph would stay under a key no graph has. 0.5 keeps
+    the move, and the repair of Correction 37 with it (Deferred).

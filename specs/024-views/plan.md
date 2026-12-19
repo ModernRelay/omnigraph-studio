@@ -262,3 +262,12 @@ in the Views section.
 - **Query results are not edited** (Ragnor, 2026-11-09). Step 4 was built on 2026-11-08 (a
   `.gq` query's cells traced to node properties, with hidden ids added to the query sent) and
   removed the next day: cells editable in one query and not another were confusing.
+- **A file view names its file by an absolute path, and Studio keeps that true for its own
+  folders** (2026-12-19). The view keeps the path its tab had: for a saved query, a file in the
+  graph's saved queries' folder under Studio's data directory; for any other, wherever the
+  person keeps it. When Studio moves a graph's saved queries' folder, the views that name a
+  file in it are rewritten with the folder, and a view that release 0.4.17 left naming the
+  folder's old place is repaired at the next start
+  ([spec 053](../053-graph-list/plan.md), Moving what Studio saved before, Correction 37). A
+  view of a file anywhere else is never rewritten: a file moved or deleted there is said when
+  the view opens ("… could not be read.").

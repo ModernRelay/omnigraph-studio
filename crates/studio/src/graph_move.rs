@@ -17,7 +17,18 @@
 //! - and the windows of `session.json` that had it open, rewritten in the new shape
 //!   (`{address, branch}`).
 //!
-//! The move is deleted one release after it ships (spec 053, Deferred).
+//! A saved query is named by its file's path in three places: a saved view of one of its queries
+//! (spec 024, in the `graphs` entry), a query tab, and the palette's recent list
+//! ([`RECENT_FILE`]). When a folder moves, each of them that names a file in it names the file in
+//! its new place ([`move_saved_state`]); a file anywhere else on disk is the person's, and what
+//! names it is left as it is.
+//!
+//! Release 0.4.17 moved the folders and left the views naming the old paths, and its
+//! `graphs.json` keeps the move from running again, so every start also looks for a view left
+//! so and makes it name its file where it is ([`repair_view_files`]).
+//!
+//! The move stays while a release before 0.4.17 may still be updated from: without it, what
+//! that release saved would stay under keys no graph has (spec 053, Deferred).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -35,6 +46,12 @@ const SESSION_FILE: &str = "session.json";
 /// The graph ids an earlier Studio remembered for each CLI target, in its data directory
 /// (`graph_store`'s `known_graphs.json`): `{"targets": {<target>: [<graph id>, …]}}`.
 const KNOWN_GRAPHS_FILE: &str = "known_graphs.json";
+
+/// The actions and files last run from the palette, in the data directory (`command_palette`'s
+/// `command-palette.json`): `{"recent": [<key>, …]}`, where a saved query's key is
+/// [`RECENT_QUERY_FILE`] followed by its file's path. The list only orders the palette's rows.
+const RECENT_FILE: &str = "command-palette.json";
+const RECENT_QUERY_FILE: &str = "query-file:";
 
 /// Where an earlier first run's recipe started its server, and the graph it declared.
 const EARLIER_LOCAL_ADDRESS: &str = "http://127.0.0.1:8787";
@@ -72,6 +89,11 @@ impl Places {
 
     fn queries_dir(&self, key: &str) -> PathBuf {
         studio_settings::queries_dir_in(&self.data_dir, key)
+    }
+
+    /// The folder every graph's saved queries' folder is in. Only Studio makes folders there.
+    fn queries_root(&self) -> PathBuf {
+        self.data_dir.join("queries")
     }
 
     fn workspace_file(&self, key: &str) -> PathBuf {
@@ -332,23 +354,22 @@ pub(crate) fn move_once(places: &Places) -> Option<MoveReport> {
 
 /// Moves what Studio saved of one graph from the key `from` to the key `to`: its settings'
 /// `graphs` entry, its tabs and drafts and its saved queries' folder. Each moves only where `to`
-/// has none of it, so nothing at `to` is overwritten; a query tab that names a file in the
-/// folder moved names it in its new place. Every part is tried; the error says each that failed.
+/// has none of it, so nothing at `to` is overwritten. Every part is tried; the error says each
+/// that failed.
 ///
-/// It edits the files themselves: a running Studio holds the settings and the open graphs' tabs
-/// in memory, and writes them back, so call it before they are loaded or
-/// for a graph no window has open.
+/// When the folder moves, what names a file in it names the file in its new place: every graph's
+/// saved views, the tabs that move and the palette's recent list. The folder moves first, and
+/// nothing is renamed for a folder that stayed, so a view never names a place its file is not
+/// in. A start that stops between the two leaves views naming the old place, which
+/// [`repair_view_files`] puts right at the next start.
+///
+/// It edits the files themselves: a running Studio holds the settings, the open graphs' tabs
+/// and the palette's recent list in memory, and writes them back, so call it before they are
+/// loaded or for a graph no window has open. The recent list is then written over by the next
+/// thing run from the palette, which costs a saved query its place among the recent ones and
+/// nothing else.
 pub(crate) fn move_saved_state(places: &Places, from: &str, to: &str) -> Result<(), String> {
     let mut errors = Vec::new();
-    let settings = studio_settings::edit_file(&places.settings_file, |settings| {
-        if !settings.graphs.contains_key(to)
-            && let Some(overrides) = settings.graphs.remove(from)
-        {
-            settings.graphs.insert(to.to_owned(), overrides);
-        }
-    });
-    errors.extend(settings.err());
-
     let (old_queries, new_queries) = (places.queries_dir(from), places.queries_dir(to));
     let mut queries_moved = false;
     // Two keys can make one folder name; then it is already where `to` keeps it.
@@ -361,13 +382,27 @@ pub(crate) fn move_saved_state(places: &Places, from: &str, to: &str) -> Result<
             )),
         }
     }
+    let moved = queries_moved.then_some((&old_queries, &new_queries));
+
+    let settings = studio_settings::edit_file(&places.settings_file, |settings| {
+        if !settings.graphs.contains_key(to)
+            && let Some(overrides) = settings.graphs.remove(from)
+        {
+            settings.graphs.insert(to.to_owned(), overrides);
+        }
+        if let Some((old, new)) = moved {
+            rebase_views(settings, old, new);
+        }
+    });
+    errors.extend(settings.err());
 
     let (old_tabs, new_tabs) = (places.workspace_file(from), places.workspace_file(to));
-    if let Err(error) = move_tabs(
-        &old_tabs,
-        &new_tabs,
-        queries_moved.then_some((&old_queries, &new_queries)),
-    ) {
+    if let Err(error) = move_tabs(&old_tabs, &new_tabs, moved) {
+        errors.push(error);
+    }
+    if let Some((old, new)) = moved
+        && let Err(error) = rebase_recent(places, old, new)
+    {
         errors.push(error);
     }
 
@@ -376,6 +411,138 @@ pub(crate) fn move_saved_state(places: &Places, from: &str, to: &str) -> Result<
     } else {
         Err(errors.join("; "))
     }
+}
+
+/// Makes every saved view of a query in a file of the folder `from` a view of the same file in
+/// `to`, in every graph's entry: a view names its file by its path (spec 024), and a person can
+/// save a view of another graph's saved query. A view of a file anywhere else is left as it is.
+fn rebase_views(settings: &mut studio_settings::StudioSettings, from: &Path, to: &Path) {
+    let queries = settings
+        .graphs
+        .values_mut()
+        .flat_map(|graph| &mut graph.views)
+        .filter_map(|view| view.query.as_mut());
+    for query in queries {
+        if let Some(moved) = rebased(&query.file, from, to) {
+            query.file = moved;
+        }
+    }
+}
+
+/// Makes each saved query of the folder `from` that the palette's recent list names
+/// ([`RECENT_FILE`]) the same file in `to`, so it keeps its place among the recent ones. No
+/// list, or one that does not parse, is left as it is.
+fn rebase_recent(places: &Places, from: &Path, to: &Path) -> Result<(), String> {
+    let path = places.data_dir.join(RECENT_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{} could not be read: {error}", path.display())),
+    };
+    let Ok(mut list) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    let keys = list.get_mut("recent").and_then(Value::as_array_mut);
+    for key in keys.into_iter().flatten() {
+        if let Value::String(key) = key
+            && let Some(file) = key.strip_prefix(RECENT_QUERY_FILE)
+            && let Some(moved) = rebased(file, from, to)
+        {
+            *key = format!("{RECENT_QUERY_FILE}{moved}");
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let text = serde_json::to_string_pretty(&list).unwrap_or(text);
+    studio_settings::write_atomic(&path, text.as_bytes(), studio_settings::Access::Private)
+        .map_err(|error| format!("{} could not be written: {error}", path.display()))
+}
+
+/// Makes each saved view that names a query file where an earlier move left it name the file
+/// where it is now, and returns how many it changed (spec 053, Correction 37). Release 0.4.17
+/// moved each graph's saved queries' folder to its address's key and moved the graph's views as
+/// they were, naming the folder's old place; it wrote `graphs.json`, so its move does not run
+/// again and this is what puts those views right.
+///
+/// A view's file is changed only when all of this holds ([`left_behind`]):
+///
+/// - nothing is at the path the view names;
+/// - that path is a file directly in a folder of the saved queries' root
+///   ([`Places::queries_root`]), where only Studio keeps files;
+/// - a file of that name is in the saved queries' folder of the view's graph now.
+///
+/// Any other view is left as it is, a view of a file elsewhere on disk above all: that file is
+/// the person's, there or not.
+///
+/// It runs at every start, before the settings are loaded, and keeps no mark of having run: a
+/// view it changed names a file that is there, so the next start finds nothing to change and
+/// writes nothing. A start that stopped part way through a move is put right by it too. A
+/// settings file that cannot be read is left to the settings' own reading to report.
+pub(crate) fn repair_view_files(places: &Places) -> usize {
+    let Ok(text) = std::fs::read_to_string(&places.settings_file) else {
+        return 0;
+    };
+    let Ok(reading) = studio_settings::StudioSettings::read(&text) else {
+        return 0;
+    };
+    let root = places.queries_root();
+    // Each view's graph, the path it names and where that file is now.
+    let mut found: Vec<(&String, &String, String)> = Vec::new();
+    for (key, graph) in &reading.settings.graphs {
+        let folder = places.queries_dir(key);
+        for query in graph.views.iter().filter_map(|view| view.query.as_ref()) {
+            if let Some(now) = left_behind(&query.file, &root, &folder) {
+                found.push((key, &query.file, now));
+            }
+        }
+    }
+    if found.is_empty() {
+        return 0;
+    }
+    let edited = studio_settings::edit_file(&places.settings_file, |settings| {
+        for (key, named, now) in &found {
+            let views = settings.graphs.get_mut(*key).map(|graph| &mut graph.views);
+            let queries = views
+                .into_iter()
+                .flatten()
+                .filter_map(|view| view.query.as_mut());
+            for query in queries.filter(|query| query.file == **named) {
+                query.file = now.clone();
+            }
+        }
+    });
+    if let Err(error) = edited {
+        log::warn!("Saved views still name query files where an earlier move left them: {error}");
+        return 0;
+    }
+    for (key, named, now) in &found {
+        log::info!(
+            "A saved view of {key} named {named}, which a move left behind; it names {now}."
+        );
+    }
+    found.len()
+}
+
+/// Where the query file a view names as `named` is now, when a move left the view behind: the
+/// file of that name in `folder`, its graph's saved queries' folder, when nothing is at `named`
+/// and `named` is a file directly in a folder of `root`, the saved queries' root. Nothing is
+/// asked of the disk for a path elsewhere.
+fn left_behind(named: &str, root: &Path, folder: &Path) -> Option<String> {
+    let named = Path::new(named);
+    let name = named.file_name()?;
+    if named.parent()?.parent()? != root {
+        return None;
+    }
+    // Only a file known to be gone: one that could not be looked at may still be there.
+    let gone = matches!(
+        std::fs::symlink_metadata(named),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    let now = folder.join(name);
+    (gone && now.is_file()).then(|| now.to_string_lossy().into_owned())
 }
 
 /// Moves the tabs and drafts file `from` to `to`, unless `to` exists, with each path into the
@@ -406,8 +573,8 @@ fn move_tabs(from: &Path, to: &Path, moved: Option<(&PathBuf, &PathBuf)>) -> Res
 fn rebase_paths(value: &mut Value, from: &Path, to: &Path) {
     match value {
         Value::String(text) => {
-            if let Ok(rest) = Path::new(text.as_str()).strip_prefix(from) {
-                *text = to.join(rest).to_string_lossy().into_owned();
+            if let Some(moved) = rebased(text, from, to) {
+                *text = moved;
             }
         }
         Value::Array(items) => items
@@ -418,6 +585,13 @@ fn rebase_paths(value: &mut Value, from: &Path, to: &Path) {
             .for_each(|item| rebase_paths(item, from, to)),
         _ => {}
     }
+}
+
+/// `text` as a path in the folder `to`, when it is a path in the folder `from`: compared part by
+/// part, as the system reads a path, so a folder whose name only starts alike is another folder.
+fn rebased(text: &str, from: &Path, to: &Path) -> Option<String> {
+    let rest = Path::new(text).strip_prefix(from).ok()?;
+    Some(to.join(rest).to_string_lossy().into_owned())
 }
 
 /// Deletes what Studio saved of the graph whose key is `key`: its settings' `graphs` entry, its
@@ -662,7 +836,7 @@ fn keys_of_query_folders(
     known: &[String],
     servers: &BTreeSet<(String, String)>,
 ) -> Vec<String> {
-    let Ok(folders) = std::fs::read_dir(places.data_dir.join("queries")) else {
+    let Ok(folders) = std::fs::read_dir(places.queries_root()) else {
         return Vec::new();
     };
     let mut names: Vec<String> = folders
@@ -759,6 +933,69 @@ mod tests {
                 .settings
                 .graphs
         }
+
+        /// The saved views under the settings' `graphs` key `key`.
+        fn views(&self, key: &str) -> Vec<studio_settings::SavedView> {
+            self.settings_graphs()
+                .remove(key)
+                .map(|graph| graph.views)
+                .unwrap_or_default()
+        }
+
+        /// The path the saved view `id` under `key` names its query's file by.
+        fn view_file(&self, key: &str, id: &str) -> String {
+            let views = self.views(key);
+            let view = views.iter().find(|view| view.id == id);
+            let query = view.and_then(|view| view.query.as_ref());
+            query.expect("a view of a query").file.clone()
+        }
+
+        /// Writes the settings: `graphs` as given, under a comment and a setting of the
+        /// person's.
+        fn settings(&self, graphs: Value) {
+            let text = serde_json::to_string_pretty(&serde_json::json!({
+                "ui_font_size": 15,
+                "graphs": graphs,
+            }))
+            .unwrap();
+            let text = text.replacen("{\n", "{\n  // The person's own note.\n", 1);
+            self.write(&self.places.settings_file, &text);
+        }
+
+        /// The palette's recent keys.
+        fn recent(&self) -> Vec<String> {
+            let text = self.read(&self.data().join(RECENT_FILE));
+            let list: Value = serde_json::from_str(&text).unwrap();
+            serde_json::from_value(list["recent"].clone()).unwrap()
+        }
+    }
+
+    /// `path` as text, the way a view, a tab and a recent key hold a path.
+    fn text_of(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The saved view `name` of the query `query` in `file`, as a release writes it in a
+    /// `graphs` entry.
+    fn file_view(id: &str, name: &str, file: &Path, query: &str) -> Value {
+        serde_json::json!({
+            "id": id, "name": name, "query": {"file": text_of(file), "name": query}
+        })
+    }
+
+    /// The file's time of change set to one long past, and that time: a later write of the
+    /// file, even of the same bytes, gives it another.
+    fn made_old(path: &Path) -> std::time::SystemTime {
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        assert_eq!(changed(path), old);
+        old
+    }
+
+    fn changed(path: &Path) -> std::time::SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
     }
 
     const LOCAL: &str = "local@http://127.0.0.1:8787/knowledge";
@@ -1096,5 +1333,603 @@ targets:
         assert!(earlier.places.workspace_file(NEW_LOCAL).exists());
         // A graph with nothing saved deletes nothing, without an error.
         delete_saved_state(&earlier.places, NEW_INVENTORY).unwrap();
+    }
+
+    const PEOPLE_GQ: &str = "query everyone() { match { $p: Person } return { $p.name } }\n\n\
+        query named($name: String) { match { $p: Person { name: $name } } return { $p.slug } }\n";
+
+    const EVERYONE: &str = "2f6c1c0e-6d0b-4a53-9f0e-0c8f6a1d2b11";
+    const ADAS: &str = "7a1e4b0c-90f1-4c1d-8a6e-5b2d3c4e5f60";
+    const TEAM: &str = "c3d2e1f0-1a2b-4c3d-9e8f-7a6b5c4d3e2f";
+    const LOST: &str = "0d9c8b7a-6f5e-4d3c-8b2a-1f0e9d8c7b6a";
+    const SERVED: &str = "4b3a2918-0f1e-4d2c-b3a4-95867a6b5c4d";
+    const FOUNDERS: &str = "9e8d7c6b-5a49-4382-a716-05f4e3d2c1b0";
+
+    /// What a query tab of release 0.4.16 keeps of the file's text it shows
+    /// (`query_editor`'s `content_hash`).
+    fn based_on(text: &str) -> String {
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        format!("fnv1a64:{hash:016x}:{}", text.len())
+    }
+
+    /// One graph as release 0.4.16 left it, and the files its views name.
+    struct Released {
+        earlier: Earlier,
+        /// The saved query `people.gq`, where 0.4.16 kept it.
+        people: PathBuf,
+        /// A query file in the person's own repository, outside Studio's data.
+        team: PathBuf,
+        /// A query file in that repository that is no longer there.
+        lost: PathBuf,
+    }
+
+    /// The first run's graph as release 0.4.16 left it, written by that release's formats (read
+    /// at tag `v0.4.16`), not by running it. Under its key `local@http://127.0.0.1:8787/knowledge`:
+    ///
+    /// - its saved queries' folder with two files (`studio_settings::queries_dir`);
+    /// - its `graphs` entry with six saved views (`SavedView` and `ViewQuery`): two of queries
+    ///   of `people.gq`, each naming the file by the absolute path its tab had
+    ///   (`QueryEditor::file_query`), one of a file in the person's repository, one of a file
+    ///   there that is gone, one of a stored query and one of a type;
+    /// - its tabs (`SavedWorkspace`): a query tab on `people.gq` showing a view, with the
+    ///   file's text and its hash (`QueryEditor::serialize`);
+    /// - the window that had it open (`SavedGraph`), the graph ids remembered, and the
+    ///   palette's recent keys, a saved query's being `query-file:` and its path.
+    fn released_0_4_16() -> Released {
+        let earlier = Earlier::new();
+        let people = earlier.places.queries_dir(LOCAL).join("people.gq");
+        earlier.write(&people, PEOPLE_GQ);
+        earlier.query(LOCAL, "places.gq");
+        let repository = earlier.data().parent().unwrap().join("repository");
+        let team = repository.join("queries").join("team.gq");
+        earlier.write(
+            &team,
+            "query team() { match { $p: Person } return { $p.slug } }\n",
+        );
+        let lost = repository.join("queries").join("people.gq");
+        let mut adas = file_view(ADAS, "Adas", &people, "named");
+        adas["query"]["params"] = serde_json::json!({"name": "Ada"});
+        earlier.settings(serde_json::json!({
+            LOCAL: {
+                "tree_page_size": 20,
+                "views": [
+                    file_view(EVERYONE, "Everyone", &people, "everyone"),
+                    adas,
+                    file_view(TEAM, "Team", &team, "team"),
+                    file_view(LOST, "Lost", &lost, "everyone"),
+                    {"id": SERVED, "name": "Served",
+                     "query": {"stored": "people_by_team", "params": {"team": "core"}}},
+                    {"id": FOUNDERS, "name": "Founders", "type": "Person",
+                     "filters": [{"property": "role", "op": "eq", "value": "founder"}]},
+                ],
+            },
+        }));
+        earlier.tabs(
+            LOCAL,
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "panes": [{
+                    "items": [{"kind": "query", "data": {
+                        "at_commit": null,
+                        "path": text_of(&people),
+                        "widths": {},
+                        "view": EVERYONE,
+                        "text": PEOPLE_GQ,
+                        "based_on": based_on(PEOPLE_GQ),
+                        "saved": true,
+                    }}],
+                    "active": 0,
+                    "pinned": 0,
+                }],
+                "layout": {"pane": 0},
+                "active_pane": 0,
+                "sidebar_open": true,
+                "inspector_open": false,
+                "activity_open": false,
+                "left_panel": "queries",
+                "right_panel": null,
+                "bottom_panel": null,
+                "left_size": 260.0,
+                "right_size": 320.0,
+                "bottom_size": 240.0,
+            }))
+            .unwrap(),
+        );
+        earlier.write(
+            &earlier.data().join(SESSION_FILE),
+            r#"{"windows": [{"graphs": [{"target": "local", "url": "http://127.0.0.1:8787",
+                "graph": "knowledge", "branch": "main"}], "shown": 0}]}"#,
+        );
+        earlier.write(
+            &earlier.data().join(KNOWN_GRAPHS_FILE),
+            r#"{"targets": {"local": ["knowledge"]}}"#,
+        );
+        earlier.write(
+            &earlier.data().join(RECENT_FILE),
+            &serde_json::to_string_pretty(&serde_json::json!({"recent": [
+                format!("view:{EVERYONE}"),
+                format!("{RECENT_QUERY_FILE}{}", text_of(&people)),
+                "type:Person",
+                format!("{RECENT_QUERY_FILE}{}", text_of(&team)),
+            ]}))
+            .unwrap(),
+        );
+        Released {
+            earlier,
+            people,
+            team,
+            lost,
+        }
+    }
+
+    /// The same graph as release 0.4.17's move left it: the saved queries' folder at the
+    /// address's key, the `graphs` entry under that key as it was, so its views name the
+    /// folder's old place, the tabs under that key naming the new place, `graphs.json` and the
+    /// window in its new shape. The palette's recent keys are as 0.4.16 left them.
+    fn moved_by_0_4_17() -> Released {
+        let released = released_0_4_16();
+        let earlier = &released.earlier;
+        let places = &earlier.places;
+        let (old, new) = (places.queries_dir(LOCAL), places.queries_dir(NEW_LOCAL));
+        std::fs::rename(&old, &new).unwrap();
+        // The entry moved as it was: only its key differs.
+        let settings = earlier.read(&places.settings_file);
+        earlier.write(&places.settings_file, &settings.replace(LOCAL, NEW_LOCAL));
+        let old_tabs = places.workspace_file(LOCAL);
+        let mut tabs: Value = serde_json::from_str(&earlier.read(&old_tabs)).unwrap();
+        tabs["panes"][0]["items"][0]["data"]["path"] = text_of(&new.join("people.gq")).into();
+        earlier.tabs(NEW_LOCAL, &serde_json::to_string_pretty(&tabs).unwrap());
+        std::fs::remove_file(&old_tabs).unwrap();
+        let mut list = GraphList::new();
+        let address = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
+        list.add(Entry::new(address.clone(), Origin::Manual));
+        earlier.write(&places.list_file(), &list.to_text());
+        earlier.write(
+            &earlier.data().join(SESSION_FILE),
+            &serde_json::json!({"windows": [{
+                "graphs": [{"address": address, "branch": "main"}], "shown": 0,
+            }]})
+            .to_string(),
+        );
+        released
+    }
+
+    /// Release 0.4.16's saved views of a saved query open it after the move: each names the
+    /// file in the folder's new place, with the query and the values it had. The tab and the
+    /// palette's recent key follow too, and nothing else in the settings changes.
+    #[test]
+    fn a_view_of_a_saved_query_names_its_file_where_the_move_put_it() {
+        let released = released_0_4_16();
+        let earlier = &released.earlier;
+        let before = earlier.views(LOCAL);
+        assert_eq!(before.len(), 6, "every view of the fixture reads");
+
+        let report = move_once(&earlier.places).unwrap();
+        assert_eq!(report.moved, vec![(LOCAL.to_owned(), NEW_LOCAL.to_owned())]);
+
+        let moved = earlier.places.queries_dir(NEW_LOCAL).join("people.gq");
+        assert!(!released.people.exists(), "the folder moved");
+        assert_eq!(earlier.read(&moved), PEOPLE_GQ);
+        for id in [EVERYONE, ADAS] {
+            let file = earlier.view_file(NEW_LOCAL, id);
+            assert_eq!(file, text_of(&moved), "{id}");
+            assert!(Path::new(&file).is_file(), "{file} is there to open");
+        }
+        // Each view is what it was but for that path.
+        let mut expected = before;
+        for view in &mut expected[..2] {
+            view.query.as_mut().unwrap().file = text_of(&moved);
+        }
+        assert_eq!(earlier.views(NEW_LOCAL), expected);
+        assert!(earlier.views(LOCAL).is_empty());
+        let settings = earlier.read(&earlier.places.settings_file);
+        assert!(settings.contains("// The person's own note."), "{settings}");
+        assert!(settings.contains("\"ui_font_size\": 15"), "{settings}");
+        assert_eq!(
+            earlier.settings_graphs()[NEW_LOCAL].tree_page_size,
+            Some(20)
+        );
+
+        let tabs: Value =
+            serde_json::from_str(&earlier.read(&earlier.places.workspace_file(NEW_LOCAL))).unwrap();
+        let tab = &tabs["panes"][0]["items"][0]["data"];
+        assert_eq!(tab["path"], text_of(&moved).as_str());
+        assert_eq!(tab["view"], EVERYONE);
+        assert_eq!(tab["text"], PEOPLE_GQ);
+        assert_eq!(
+            earlier.recent(),
+            [
+                format!("view:{EVERYONE}"),
+                format!("{RECENT_QUERY_FILE}{}", text_of(&moved)),
+                "type:Person".to_owned(),
+                format!("{RECENT_QUERY_FILE}{}", text_of(&released.team)),
+            ]
+        );
+
+        // Nothing is left for the repair, at this start or a later one.
+        let settings = earlier.read(&earlier.places.settings_file);
+        assert_eq!(repair_view_files(&earlier.places), 0);
+        assert_eq!(move_once(&earlier.places), None);
+        assert_eq!(earlier.read(&earlier.places.settings_file), settings);
+    }
+
+    /// A view may name any `.gq` file on disk. One outside the folder that moved is left exactly
+    /// as it is by the move and by the repair, whether its file is there or not, even when the
+    /// graph's folder holds a file of its name; so is one in a folder whose name only starts as
+    /// the moved folder's does.
+    #[test]
+    fn a_view_of_a_file_elsewhere_is_left_as_it_is() {
+        let released = released_0_4_16();
+        let earlier = &released.earlier;
+        // A folder beside the graph's whose name starts as its name does, with a file of the
+        // same name.
+        let beside = earlier.places.queries_dir(&format!("{LOCAL}2"));
+        earlier.write(&beside.join("people.gq"), PEOPLE_GQ);
+        let near = "1b2a3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+        let mut graphs: Value = serde_json::to_value(earlier.settings_graphs()).unwrap();
+        let views = graphs[LOCAL]["views"].as_array_mut().unwrap();
+        views.push(file_view(
+            near,
+            "Beside",
+            &beside.join("people.gq"),
+            "everyone",
+        ));
+        earlier.settings(graphs);
+
+        move_saved_state(&earlier.places, LOCAL, NEW_LOCAL).unwrap();
+        repair_view_files(&earlier.places);
+        // `people.gq` is in the graph's folder now, and still none of these is it.
+        let moved = earlier.places.queries_dir(NEW_LOCAL).join("people.gq");
+        assert_eq!(earlier.view_file(NEW_LOCAL, EVERYONE), text_of(&moved));
+        assert!(moved.is_file());
+        assert_eq!(
+            earlier.view_file(NEW_LOCAL, TEAM),
+            text_of(&released.team),
+            "a file in the person's repository"
+        );
+        assert_eq!(
+            earlier.view_file(NEW_LOCAL, LOST),
+            text_of(&released.lost),
+            "a file there that is gone stays the person's to find"
+        );
+        assert_eq!(
+            earlier.view_file(NEW_LOCAL, near),
+            text_of(&beside.join("people.gq")),
+            "another folder, though its name starts alike"
+        );
+        assert!(released.team.is_file() && beside.join("people.gq").is_file());
+        // The recent key of the person's own file stays as well.
+        let own = format!("{RECENT_QUERY_FILE}{}", text_of(&released.team));
+        assert!(earlier.recent().contains(&own));
+    }
+
+    /// Two old keys at one address: the first moves and the other is left (the spec's rule).
+    /// Every view of either then names a file that is there. The first key's name the folder's
+    /// new place; the other key's own are untouched, with its entry, folder and tabs; and a
+    /// view of the other key that named a file of the first's folder follows that folder.
+    #[test]
+    fn two_keys_at_one_address_leave_no_view_naming_a_file_that_moved_away() {
+        let earlier = Earlier::new();
+        earlier.write(earlier.places.operator_file.as_ref().unwrap(), OPERATOR);
+        // The window names `CRM`, so it is the first of the two.
+        earlier.write(&earlier.data().join(SESSION_FILE), SESSION);
+        let first = earlier.query(CRM, "pipeline.gq");
+        let other = earlier.query(CRM_AGAIN, "pipeline.gq");
+        earlier.settings(serde_json::json!({
+            CRM: {"views": [file_view(EVERYONE, "Pipeline", &first, "q")]},
+            CRM_AGAIN: {"views": [
+                file_view(ADAS, "Its own", &other, "q"),
+                file_view(TEAM, "The first key's", &first, "q"),
+            ]},
+        }));
+        let other_tabs = serde_json::json!({"panes": [{"items": [{"kind": "query", "data": {
+            "path": text_of(&other), "at_commit": null,
+        }}]}]})
+        .to_string();
+        earlier.tabs(CRM_AGAIN, &other_tabs);
+
+        let report = move_once(&earlier.places).unwrap();
+        assert!(report.moved.contains(&(CRM.to_owned(), NEW_CRM.to_owned())));
+        assert!(report.stayed.contains(&CRM_AGAIN.to_owned()));
+
+        let moved = earlier.places.queries_dir(NEW_CRM).join("pipeline.gq");
+        assert_eq!(earlier.view_file(NEW_CRM, EVERYONE), text_of(&moved));
+        assert_eq!(earlier.view_file(CRM_AGAIN, ADAS), text_of(&other));
+        assert_eq!(earlier.view_file(CRM_AGAIN, TEAM), text_of(&moved));
+        assert!(other.is_file(), "the other key's folder stays");
+        assert_eq!(
+            earlier.read(&earlier.places.workspace_file(CRM_AGAIN)),
+            other_tabs
+        );
+        for (key, graph) in earlier.settings_graphs() {
+            for query in graph.views.iter().filter_map(|view| view.query.as_ref()) {
+                assert!(
+                    Path::new(&query.file).is_file(),
+                    "{key} names {}",
+                    query.file
+                );
+            }
+        }
+        assert_eq!(repair_view_files(&earlier.places), 0, "nothing was left");
+    }
+
+    /// A folder that did not move, because the new key has one already, keeps its views: they
+    /// name the files where they still are, though the entry itself moved.
+    #[test]
+    fn a_folder_that_stayed_keeps_its_views() {
+        let earlier = Earlier::new();
+        let old = earlier.query(CRM, "pipeline.gq");
+        let taken = earlier.query(NEW_CRM, "pipeline.gq");
+        earlier.settings(serde_json::json!({
+            CRM: {"views": [file_view(EVERYONE, "Pipeline", &old, "q")]},
+        }));
+        std::fs::write(
+            earlier.data().join(RECENT_FILE),
+            serde_json::json!({"recent": [format!("{RECENT_QUERY_FILE}{}", text_of(&old))]})
+                .to_string(),
+        )
+        .unwrap();
+        earlier.tabs(
+            CRM,
+            &serde_json::json!({"panes": [{"items": [{"kind": "query", "data": {
+                "path": text_of(&old), "at_commit": null,
+            }}]}]})
+            .to_string(),
+        );
+
+        move_saved_state(&earlier.places, CRM, NEW_CRM).unwrap();
+        assert!(old.is_file() && taken.is_file(), "neither folder changed");
+        assert!(earlier.views(CRM).is_empty(), "the entry moved");
+        assert_eq!(earlier.view_file(NEW_CRM, EVERYONE), text_of(&old));
+        let tabs: Value =
+            serde_json::from_str(&earlier.read(&earlier.places.workspace_file(NEW_CRM))).unwrap();
+        assert_eq!(
+            tabs["panes"][0]["items"][0]["data"]["path"],
+            text_of(&old).as_str()
+        );
+        assert_eq!(
+            earlier.recent(),
+            [format!("{RECENT_QUERY_FILE}{}", text_of(&old))]
+        );
+        // The file the view names is there, so the repair leaves it too, though the graph's
+        // folder has a file of that name.
+        assert_eq!(repair_view_files(&earlier.places), 0);
+        assert_eq!(earlier.view_file(NEW_CRM, EVERYONE), text_of(&old));
+    }
+
+    /// A profile release 0.4.17 moved: its move does not run again, and the repair makes the
+    /// views of the moved file name it where it is, once. A second start changes nothing and
+    /// does not write the settings.
+    #[test]
+    fn views_release_0_4_17_left_behind_are_repaired_once() {
+        let released = moved_by_0_4_17();
+        let earlier = &released.earlier;
+        let before = earlier.views(NEW_LOCAL);
+        let now = earlier.places.queries_dir(NEW_LOCAL).join("people.gq");
+        for id in [EVERYONE, ADAS] {
+            let file = earlier.view_file(NEW_LOCAL, id);
+            assert_eq!(file, text_of(&released.people), "as 0.4.17 left it");
+            assert!(!Path::new(&file).exists(), "which opens nothing");
+        }
+        let recent = earlier.recent();
+
+        assert_eq!(move_once(&earlier.places), None, "graphs.json is there");
+        assert_eq!(repair_view_files(&earlier.places), 2);
+        let mut expected = before;
+        for view in &mut expected[..2] {
+            view.query.as_mut().unwrap().file = text_of(&now);
+        }
+        assert_eq!(earlier.views(NEW_LOCAL), expected);
+        assert!(now.is_file());
+        let settings = earlier.read(&earlier.places.settings_file);
+        assert!(settings.contains("// The person's own note."), "{settings}");
+        // The recent list names no graph, so nothing says which folder its file is in now.
+        assert_eq!(earlier.recent(), recent);
+
+        let old = made_old(&earlier.places.settings_file);
+        assert_eq!(move_once(&earlier.places), None);
+        assert_eq!(repair_view_files(&earlier.places), 0);
+        assert_eq!(earlier.read(&earlier.places.settings_file), settings);
+        assert_eq!(changed(&earlier.places.settings_file), old, "not written");
+    }
+
+    /// The repair changes a view only when nothing is at the path it names, that path is a
+    /// file directly in a folder of the saved queries' root, and the graph's folder has a file
+    /// of that name. One view fails each condition here, and each stays as it is.
+    #[test]
+    fn the_repair_leaves_what_it_cannot_be_sure_of() {
+        let earlier = Earlier::new();
+        let places = &earlier.places;
+        let root = places.queries_root();
+        let here = earlier.query(NEW_CRM, "pipeline.gq");
+        earlier.query(NEW_CRM, "people.gq");
+        earlier.query(NEW_CRM, "deep.gq");
+        earlier.query(NEW_CRM, "loose.gq");
+        // In another graph's folder, and there.
+        let there = earlier.query(NEW_LOCAL, "people.gq");
+        // In a folder of the root that is gone, with no file of its name in the graph's folder.
+        let unknown = places.queries_dir(CRM).join("forecast.gq");
+        // Below a folder of the root, and directly in the root: neither is where Studio saves.
+        let deep = places.queries_dir(CRM).join("drafts").join("deep.gq");
+        let loose = root.join("loose.gq");
+        // Outside Studio's data, gone, with a file of its name in the graph's folder.
+        let own = earlier.data().parent().unwrap().join("pipeline.gq");
+        // Left behind: gone, in a folder of the root, and in the graph's folder now.
+        let left = places.queries_dir(CRM).join("pipeline.gq");
+        earlier.settings(serde_json::json!({
+            NEW_CRM: {"views": [
+                file_view("there", "There", &there, "q"),
+                file_view("unknown", "Unknown", &unknown, "q"),
+                file_view("deep", "Deep", &deep, "q"),
+                file_view("loose", "Loose", &loose, "q"),
+                file_view("own", "Own", &own, "q"),
+                file_view("left", "Left", &left, "q"),
+                {"id": "stored", "name": "stored", "query": {"stored": "pipeline"}},
+                {"id": "type", "name": "type", "type": "Deal"},
+            ]},
+        }));
+        let before = earlier.views(NEW_CRM);
+
+        assert_eq!(repair_view_files(places), 1);
+        let mut expected = before;
+        expected[5].query.as_mut().unwrap().file = text_of(&here);
+        assert_eq!(earlier.views(NEW_CRM), expected);
+    }
+
+    /// A profile with nothing left behind is not written at all: the settings file keeps its
+    /// bytes and its time of change through the start's move and repair.
+    #[test]
+    fn settings_with_nothing_left_behind_are_not_written() {
+        let earlier = Earlier::new();
+        let here = earlier.query(NEW_CRM, "pipeline.gq");
+        let own = earlier.data().parent().unwrap().join("own.gq");
+        let mut list = GraphList::new();
+        let address = Address::server("https://graphs.example.com", "crm").unwrap();
+        list.add(Entry::new(address, Origin::Manual));
+        earlier.write(&earlier.places.list_file(), &list.to_text());
+        // The person's own layout, which an edit would keep but a rewrite might not.
+        let text = format!(
+            "// Mine.\n{{\n\t\"graphs\": {{ \"{NEW_CRM}\": {{ \"views\": [\n\t\t{},\n\t\t{}, // gone\n\t] }} }},\n}}\n",
+            file_view(EVERYONE, "Pipeline", &here, "q"),
+            file_view(TEAM, "Own", &own, "q"),
+        );
+        earlier.write(&earlier.places.settings_file, &text);
+        assert_eq!(earlier.views(NEW_CRM).len(), 2, "it reads");
+        let old = made_old(&earlier.places.settings_file);
+
+        assert_eq!(move_once(&earlier.places), None);
+        assert_eq!(repair_view_files(&earlier.places), 0);
+        assert_eq!(earlier.read(&earlier.places.settings_file), text);
+        assert_eq!(changed(&earlier.places.settings_file), old);
+
+        // Settings that do not read are left for the settings' own reading to report.
+        earlier.write(&earlier.places.settings_file, "{ not settings");
+        assert_eq!(repair_view_files(&earlier.places), 0);
+        assert_eq!(
+            earlier.read(&earlier.places.settings_file),
+            "{ not settings"
+        );
+        std::fs::remove_file(&earlier.places.settings_file).unwrap();
+        assert_eq!(repair_view_files(&earlier.places), 0);
+        assert!(!earlier.places.settings_file.exists());
+    }
+
+    /// The tabs of the window's pane, each as a restart would keep it, and the toasts shown.
+    fn tabs_and_toasts(
+        window: gpui::WindowHandle<studio_workspace::Workspace>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Vec<Value>, Vec<String>) {
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+        }
+        cx.run_until_parked();
+        window
+            .update(cx, |workspace, _, cx| {
+                let tabs = workspace.items().iter();
+                let tabs = tabs.filter_map(|tab| tab.serialize(cx)).map(|tab| tab.data);
+                let toasts = workspace.toast_messages().into_iter();
+                (
+                    tabs.collect(),
+                    toasts.map(|toast| toast.to_string()).collect(),
+                )
+            })
+            .unwrap()
+    }
+
+    /// The whole way, in a window. Release 0.4.16's profile is moved and the graph opens with
+    /// the settings and the tabs the move left. The query tab comes back on the moved file;
+    /// with it closed, the saved view opened as the sidebar opens it shows the file's tab, read
+    /// from the folder's new place, and runs the view's query.
+    #[gpui::test]
+    async fn a_moved_view_opens_its_file_in_a_window(cx: &mut gpui::TestAppContext) {
+        let released = released_0_4_16();
+        let earlier = &released.earlier;
+        move_once(&earlier.places).unwrap();
+        let moved = earlier.places.queries_dir(NEW_LOCAL).join("people.gq");
+        let settings = earlier.read(&earlier.places.settings_file);
+        let settings = studio_settings::StudioSettings::read(&settings).unwrap();
+        let tabs: Value =
+            serde_json::from_str(&earlier.read(&earlier.places.workspace_file(NEW_LOCAL))).unwrap();
+        let tab: studio_workspace::SavedItem =
+            serde_json::from_value(tabs["panes"][0]["items"][0].clone()).unwrap();
+
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            studio_settings::init_test(cx);
+            studio_settings::keep_changes_in_memory(cx);
+            studio_settings::update(cx, |held| *held = settings.settings);
+            editor::init(cx);
+            type_table::init(cx);
+            query_editor::init(cx);
+        });
+        let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (session, _served) = graph_store::test_server::followed_session(
+            "node Person {\n  slug: String @key\n  name: String\n}\n",
+            {
+                let ran = ran.clone();
+                move |asked| {
+                    let name = asked["name"].as_str().unwrap_or_default();
+                    ran.lock().unwrap().push(name.to_owned());
+                    serde_json::json!([{"p.name": "Ada"}])
+                }
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        // The graph the move filed the profile under is the one this window opens.
+        let key = session.read_with(cx, |session, _| session.overrides_key());
+        assert_eq!(key, NEW_LOCAL);
+        let window = cx.add_window(|window, cx| {
+            let mut workspace = studio_workspace::Workspace::new(window, cx);
+            workspace.start_with_no_saved_tabs();
+            workspace.set_session(session, window, cx);
+            workspace
+        });
+
+        // The tab the person left open comes back, on the file where it is now.
+        window
+            .update(cx, |workspace, window, cx| {
+                assert!(workspace.reopen_saved(&tab, window, cx));
+            })
+            .unwrap();
+        let (tabs, toasts) = tabs_and_toasts(window, cx);
+        assert_eq!(toasts, Vec::<String>::new());
+        assert_eq!(tabs.len(), 1, "{tabs:?}");
+        assert_eq!(tabs[0]["path"], text_of(&moved).as_str());
+        // Its file is the view's, so it shows the view unchanged and closes without a question.
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.close_item(0, window, cx);
+            })
+            .unwrap();
+        let (tabs, _) = tabs_and_toasts(window, cx);
+        assert!(tabs.is_empty(), "the tab closed: {tabs:?}");
+        ran.lock().unwrap().clear();
+
+        // The sidebar's row of the view opens it.
+        window
+            .update(cx, |_, window, cx| {
+                let open = studio_actions::graph::OpenSavedView {
+                    id: EVERYONE.to_owned(),
+                    preview: true,
+                };
+                window.dispatch_action(Box::new(open), cx);
+            })
+            .unwrap();
+        let (tabs, toasts) = tabs_and_toasts(window, cx);
+        assert_eq!(toasts, Vec::<String>::new(), "the file is read");
+        assert_eq!(tabs.len(), 1, "{tabs:?}");
+        assert_eq!(tabs[0]["path"], text_of(&moved).as_str());
+        assert_eq!(tabs[0]["view"], EVERYONE);
+        assert_eq!(tabs[0]["text"], PEOPLE_GQ, "the moved file's text");
+        assert_eq!(tabs[0]["saved"], true, "as it is on disk");
+        let ran = ran.lock().unwrap().clone();
+        assert!(
+            ran.iter().any(|name| name == "everyone"),
+            "the view ran its query: {ran:?}"
+        );
     }
 }
