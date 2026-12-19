@@ -401,7 +401,7 @@ jobs:
 
           | File | Platform |
           |---|---|
-          | \`Omnigraph-Studio-$version-arm64.dmg\` | macOS 11 or later, Apple silicon |
+          | \`Omnigraph-Studio-$version-arm64.dmg\` | macOS 12 or later, Apple silicon |
           | \`omnigraph-studio-$version-linux-x86_64.tar.gz\` | Linux x86_64, glibc 2.35 or later (Ubuntu 22.04, Debian 12 and later); Wayland or X11, Vulkan |
           | \`omnigraph-studio-$version-linux-aarch64.tar.gz\` | Linux arm64, glibc 2.35 or later; Wayland or X11, Vulkan |
           | \`omnigraph-studio-$version-windows-x86_64-setup.exe\` | Windows 10 (1809) or later, x86_64: the installer |
@@ -474,7 +474,7 @@ jobs:
 
           | File | Platform |
           |---|---|
-          | \`Omnigraph-Studio-arm64.dmg\` | macOS 11 or later, Apple silicon |
+          | \`Omnigraph-Studio-arm64.dmg\` | macOS 12 or later, Apple silicon |
           | \`omnigraph-studio-linux-x86_64.tar.gz\` | Linux x86_64, glibc 2.35 or later |
           | \`omnigraph-studio-linux-aarch64.tar.gz\` | Linux arm64, glibc 2.35 or later |
           | \`omnigraph-studio-windows-x86_64-setup.exe\` | Windows 10 (1809) or later, x86_64: the installer |
