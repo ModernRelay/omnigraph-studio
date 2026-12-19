@@ -83,24 +83,24 @@ history = { path = "crates/history" }
 # Apache-2.0.
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
-ui = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-theme = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-menu = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-collections = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-util = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
+ui = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+theme = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+menu = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+collections = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+util = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
 http_client = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
-reqwest_client = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
+reqwest_client = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
 # The reqwest fork Zed v1.23.2 pins, with its features, for a CLI target that trusts its own
 # certificate authority (spec 003): `reqwest_client` takes a `reqwest::Client` built with roots.
 reqwest = { package = "zed-reqwest", git = "https://github.com/zed-industries/reqwest.git", rev = "33bc764aa15ff7b200bf7c93bd96e24878d53e14", default-features = false, features = ["charset", "http2", "macos-system-configuration", "multipart", "rustls-tls-native-roots", "socks", "stream"] }
-editor = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-markdown = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-language = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-settings = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-release_channel = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-zlog = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-theme_settings = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
-assets = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0-pre" }
+editor = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+markdown = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+language = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+settings = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+release_channel = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+zlog = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+theme_settings = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
+assets = { git = "https://github.com/zed-industries/zed", tag = "v1.33.0" }
 
 # Omnigraph's parser and type checker. MIT; no Lance dependency.
 omnigraph-compiler = { git = "https://github.com/ModernRelay/omnigraph", tag = "v0.18.1" }
@@ -150,12 +150,12 @@ windows-sys = "0.61"
 
 # Zed patches crates.io crates in its own workspace. Patches do not carry over to a crate that
 # depends on Zed, so Studio repeats the ones its graph reaches. Copied from Zed v1.23.2
-# Cargo.toml and rechecked at v1.33.0-pre (tree-sitter-language at Zed's tree-sitter revision
-# cf5d3a63; Zed no longer patches async-task). calloop and khronos-egl are also the fixes GPUI's
-# README offers apps ("Optional Dependency Patches"), kept for Linux; recheck on every bump
-# (docs/zed-pin.md, "GPUI's patches").
+# Cargo.toml and rechecked at v1.33.0 (tree-sitter-language at Zed's tree-sitter revision
+# 80e2aa24, which `query_editor` and both grammars name too; Zed no longer patches async-task).
+# calloop and khronos-egl are also the fixes GPUI's README offers apps ("Optional Dependency
+# Patches"), kept for Linux; recheck on every bump (docs/zed-pin.md, "GPUI's patches").
 [patch.crates-io]
-tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
+tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "80e2aa24464f4388d5436f9f13cd02bb46f0ff9c" }
 notify = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
 notify-types = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
