@@ -323,7 +323,7 @@ keeps its text only for other failures.
 | Where | Today | Becomes |
 |---|---|---|
 | Connection state, ready (`connection.rs:79`) | contract 0.14 | Connected (the contract stays in the chip's tooltip) |
-| Top bar, environment unset, loopback server (`studio_workspace.rs:3141`) | Environment not set | Development (shown, not saved: the menu still sets one) |
+| Top bar, environment unset, loopback server (`studio_workspace.rs:3141`) | Environment not set | Development (shown, not saved: the menu still sets one). Gone with the chip on 2026-12-19 (Corrections) |
 | Empty graph list, server refusing (`open_graph.rs:902`) | Its graphs show once Studio connects to it. | while connecting: "Its graphs show once Studio connects."; while refused: "Its graphs show once the server accepts a token."; while unreachable: "Its graphs show once Studio reaches it." |
 | Dialog errors (`open_graph.rs:1543`) | one line under the pane | each next to its field or button: the id field's under it, Add's under the form's buttons, Update token's under its field |
 | Settings → Models, the OpenRouter key (`settings_view.rs:471-475`) | "Your own provider keys live in your OpenRouter workspace…" | "For Studio's own model features, such as filters from a sentence. The agent panel uses your Claude or Codex sign-in instead." |
@@ -371,6 +371,9 @@ E1 (`omnigraph studio`) would replace the local recipe.
 
 ## Corrections
 
+- **The top bar marks no environment** (2026-12-19): the chip whose words this spec changed for a
+  loopback server went with the environment marking, since Omnigraph has no such notion
+  ([spec 020](../020-ui-unification/plan.md), Decisions). The top bar is server › graph › branch.
 - **Omnigraph Cloud needs no CLI.** Studio holds its own sign-in to the control plane the
   `omnigraph_cloud` setting names (spec 021), so the Cloud choice goes to that plane's sign-in
   and is offered with or without a CLI. Without that setting it says to set it in Settings.

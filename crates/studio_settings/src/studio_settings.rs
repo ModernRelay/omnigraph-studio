@@ -654,7 +654,7 @@ pub struct StudioSettings {
     #[schemars(title = "Density", extend("x-section" = "Appearance"))]
     pub ui_density: Density,
     pub studio: StudioOptions,
-    /// What each server is, by its address. Set from the top bar's environment chip.
+    /// Each server's own settings, by its address.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-hidden" = true))]
     pub servers: BTreeMap<String, ServerOverrides>,
@@ -674,41 +674,10 @@ pub struct StudioSettings {
     pub panels: BTreeMap<String, PanelPlacement>,
 }
 
-/// What a server is, which the top bar marks (spec 020). `Unset` says so: a server nobody has
-/// named must not look safe.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ServerEnvironment {
-    #[default]
-    Unset,
-    Development,
-    Staging,
-    Production,
-}
-
-impl ServerEnvironment {
-    pub const ALL: [Self; 4] = [
-        Self::Production,
-        Self::Staging,
-        Self::Development,
-        Self::Unset,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Unset => "Not set",
-            Self::Development => "Development",
-            Self::Staging => "Staging",
-            Self::Production => "Production",
-        }
-    }
-}
-
 /// One server's settings, kept by its address so renaming a target cannot reset them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ServerOverrides {
-    pub environment: ServerEnvironment,
     /// A PEM file of the certificate authority the server's certificate is issued by, trusted
     /// for this server alone beside the system's roots (a private or local TLS front, issue
     /// #120). Every request to the server's origin trusts it; one that cannot be read is said on
@@ -1912,6 +1881,74 @@ mod tests {
         let zed: serde_json::Value = serde_json::from_str(&settings.zed_user_settings()).unwrap();
         assert_eq!(zed["ui_font_family"], "IBM Plex Sans");
         assert_eq!(zed["unstable.ui_density"], "compact");
+    }
+
+    /// A file that still says what a server was, as the top bar's environment chip wrote it
+    /// (spec 020), loads without a word about it, and the server keeps its other settings. A
+    /// change Studio writes into the file keeps the line's text.
+    #[test]
+    fn a_server_that_still_names_its_environment_loads_and_keeps_its_settings() {
+        let text = r#"{
+  "ui_font_size": 13,
+  "servers": {
+    "https://prod.example": {
+      "environment": "production",
+      "certificate_authority": "/etc/ssl/prod-ca.pem"
+    },
+    "http://127.0.0.1:8787": {"environment": "unset"},
+    "https://qa.example": {"environment": "a kind the chip never offered"}
+  }
+}
+"#;
+        let reading = StudioSettings::read(text).unwrap();
+        assert!(reading.problems.is_empty(), "{:?}", reading.problems);
+        let old = reading.settings;
+        assert_eq!(old.ui_font_size, 13.);
+        assert_eq!(
+            old.servers["https://prod.example"].certificate_authority,
+            Some(std::path::PathBuf::from("/etc/ssl/prod-ca.pem"))
+        );
+        assert_eq!(
+            old.servers["http://127.0.0.1:8787"],
+            ServerOverrides::default()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "studio-settings-environment-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, text).unwrap();
+        let new = StudioSettings {
+            buffer_font_size: 16.,
+            ..old.clone()
+        };
+        let Written::Saved { reading, error, .. } = write_change(&path, &old, &new) else {
+            panic!("unread");
+        };
+        assert_eq!(error, None);
+        let reading = reading.unwrap();
+        assert!(reading.problems.is_empty(), "{:?}", reading.problems);
+        assert_eq!(reading.settings, new);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains(r#""environment": "production""#),
+            "{written}"
+        );
+        assert!(written.contains("prod-ca.pem"), "{written}");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Another key of a server's that is no setting is still said.
+        let reading =
+            StudioSettings::read(r#"{"servers": {"https://prod.example": {"colour": "red"}}}"#)
+                .unwrap();
+        assert_eq!(reading.problems.len(), 1, "{:?}", reading.problems);
+        assert!(
+            reading.problems[0].contains("is not a setting"),
+            "{:?}",
+            reading.problems
+        );
     }
 
     #[test]

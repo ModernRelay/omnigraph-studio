@@ -27,12 +27,19 @@ enum Step {
 /// The most values the reader sets aside in one file before it gives up on the file.
 const MOST_PROBLEMS: usize = 100;
 
+/// A step of a retired setting that stands for any key: a map's, such as a server's address.
+const ANY: &str = "*";
+
 /// Settings Studio once had, by their keys from the document's root, and all that is under them.
 /// A person's file may still name them, and nothing they could do there is worth an error at
 /// every start, so they are not reported. Their text stays, as any other key's.
 const RETIRED: &[&[&str]] = &[
     &["models"],
     &["panels"],
+    // What each server was (production, staging or development), which the top bar's
+    // environment chip wrote under the server's address (spec 020). A server's other settings
+    // stay.
+    &["servers", ANY, "environment"],
     &["studio", "window_style"],
     &["studio", "corner_radius"],
     &["studio", "bottom_dock_layout"],
@@ -49,7 +56,7 @@ fn is_retired(steps: &[Step]) -> bool {
             && retired
                 .iter()
                 .zip(steps)
-                .all(|(key, step)| matches!(step, Step::Key(found) if found == key))
+                .all(|(key, step)| matches!(step, Step::Key(found) if *key == ANY || found == key))
     })
 }
 
@@ -784,6 +791,20 @@ mod tests {
         assert!(is_retired(&keys(&["studio", "telemetry", "usage"])));
         assert!(!is_retired(&keys(&["studio"])));
         assert!(!is_retired(&keys(&["studio", "window_styles"])));
+        // A server's environment, under any address, and nothing else of a server's.
+        assert!(is_retired(&keys(&[
+            "servers",
+            "https://prod.example",
+            "environment"
+        ])));
+        assert!(!is_retired(&keys(&["servers"])));
+        assert!(!is_retired(&keys(&["servers", "https://prod.example"])));
+        assert!(!is_retired(&keys(&[
+            "servers",
+            "https://prod.example",
+            "certificate_authority"
+        ])));
+        assert!(!is_retired(&keys(&["server", "x", "environment"])));
         assert!(!is_retired(&keys(&["graphs", "models"])));
     }
 
