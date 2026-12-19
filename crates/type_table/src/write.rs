@@ -64,6 +64,94 @@ impl Bound {
     }
 }
 
+/// What reading an insert's key at the head of its branch found (spec 004). Omnigraph takes an
+/// insert of a key a row already holds as that row's replacement: the row keeps its id and its
+/// relationships and loses every value the insert does not name. So Studio sends an insert of a
+/// keyed type only once its key was read as free, bound to the commit that read was answered
+/// at: a row that takes the key after the read moves the branch, and the server then refuses
+/// the insert (a 412) with nothing written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyRead {
+    /// No row holds the key at this commit, the branch's head as the read was answered.
+    Free(String),
+    /// A row holds the key: its id.
+    Taken(String),
+    /// The read did not say whether the key is free, and why: nothing is sent.
+    Unread(String),
+}
+
+/// Reads `check` (`builder::node_key_taken`, `builder::edge_key_taken`) at the head of
+/// `branch`, the branch the insert goes to, though the session moved to another meanwhile.
+/// Dropping the task drops the read.
+pub(crate) fn read_key(
+    session: &Entity<GraphSession>,
+    branch: &str,
+    check: &BuiltQuery,
+    cx: &mut App,
+) -> Task<KeyRead> {
+    let read = session.update(cx, |session, cx| session.read_on(branch, check, cx));
+    cx.spawn(async move |_| {
+        let output = match read.await {
+            Ok(output) => output,
+            Err(error) => return KeyRead::Unread(error.to_string()),
+        };
+        let Some(rows) = output.rows.as_array() else {
+            return KeyRead::Unread("The server's answer lists no rows".into());
+        };
+        if let Some(row) = rows.first() {
+            let id = row.get("id").and_then(Value::as_str);
+            return KeyRead::Taken(id.unwrap_or_default().to_owned());
+        }
+        match output.graph_commit_id {
+            Some(commit) => KeyRead::Free(commit),
+            // An insert bound to no commit could replace a row that took the key meanwhile.
+            None => KeyRead::Unread("The server did not name the commit it read the key at".into()),
+        }
+    })
+}
+
+/// What an insert not sent says when its key could not be read on `branch`: why, and that
+/// nothing was written.
+pub(crate) fn key_unread_notice(branch: &str, why: &str) -> Notice {
+    Notice::new(
+        Tone::Refused,
+        format!(
+            "Not sent: the key could not be read on {branch}. {}. Nothing was written.",
+            studio_ui::clause(why)
+        ),
+    )
+}
+
+/// What an insert of a keyed relationship not sent says when one already holds its key on
+/// `branch`: which one, by its ends and the properties of its key, and why nothing was sent.
+/// `verb` is how the surface names the insert: ("Inserting", "inserted"), ("Adding", "added").
+pub(crate) fn edge_taken_message(
+    branch: &str,
+    edge: &gq_language::EdgeType,
+    from: &str,
+    to: &str,
+    (doing, done): (&str, &str),
+) -> String {
+    let members: Vec<&str> = edge.key_properties().map(|p| p.name.as_str()).collect();
+    let with = match members.as_slice() {
+        [] => String::new(),
+        [one] => format!(" with this {one}"),
+        [first @ .., last] => format!(" with this {} and {last}", first.join(", ")),
+    };
+    format!(
+        "{branch} already has a {} from {from} to {to}{with}. {doing} it again would replace \
+         that one, so nothing was {done}.",
+        edge.name
+    )
+}
+
+/// Whether the server refused a write because its branch moved past the commit the write was
+/// bound to (a 412): nothing was written.
+pub(crate) fn branch_moved(outcome: &WriteOutcome<ChangeOutput>) -> bool {
+    matches!(outcome, WriteOutcome::Refused(error)
+        if error.status == 412 || error.body.precondition_failure.is_some())
+}
+
 /// One node a write sets, by id, with each property it sets and the value it was read at.
 type Read = (String, Vec<(String, Value)>);
 
@@ -519,5 +607,85 @@ mod tests {
         }
         assert!(matches!(set(&rows[1..], cx), Bound::Changed));
         assert_eq!(writes.lock().unwrap().len(), 1, "nothing more sent");
+    }
+
+    /// A key read says the key is free only where the server answered no row and named the
+    /// commit it read at, which the insert is then bound to. A row is the key taken, by its
+    /// id. Anything else leaves it unread, and nothing is sent: an answer naming no commit (an
+    /// insert bound to none could replace a row that took the key meanwhile), a refusal, and a
+    /// read that never reached the server.
+    #[gpui::test]
+    async fn a_key_is_free_only_where_a_read_at_a_named_commit_found_no_row(
+        cx: &mut TestAppContext,
+    ) {
+        use futures::AsyncReadExt as _;
+        let http = FakeHttpClient::create(|request| async move {
+            let mut bytes = Vec::new();
+            let path = request.uri().path().to_owned();
+            request.into_body().read_to_end(&mut bytes).await.ok();
+            let asked: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let answer = |rows: Value, commit: Option<&str>| {
+                json!({
+                    "query_name": "studio_key_taken",
+                    "target": { "branch": "main", "snapshot": null },
+                    "row_count": rows.as_array().map_or(0, Vec::len),
+                    "columns": ["id"],
+                    "rows": rows,
+                    "graph_commit_id": commit,
+                })
+            };
+            let (status, contract, body) = match asked["params"]["k0"].as_str() {
+                _ if !path.ends_with("/query") => (200, true, json!({ "branches": ["main"] })),
+                Some("free") => (200, true, answer(json!([]), Some("c5"))),
+                Some("taken") => (200, true, answer(json!([{ "id": "taken" }]), Some("c5"))),
+                Some("unnamed") => (200, true, answer(json!([]), None)),
+                Some("refused") => (
+                    403,
+                    true,
+                    json!({ "error": "policy denied", "code": "forbidden", "disposition": { "action": "fix", "effects": "none" } }),
+                ),
+                // A gateway's answer, without the contract header: the server was not reached.
+                _ => (504, false, json!("gateway timeout")),
+            };
+            let mut response = Response::builder().status(status);
+            if contract {
+                response = response.header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT);
+            }
+            Ok(response.body(AsyncBody::from(body.to_string())).unwrap())
+        });
+        let server = ServerEntry {
+            name: "dev".into(),
+            url: "http://127.0.0.1:8787".into(),
+            source: ServerSource::Environment,
+            cluster: None,
+            known_graphs: Vec::new(),
+        };
+        let connection = cx.new(|_| Connection::new(server, Some("t".into()), http).unwrap());
+        let session =
+            cx.new(|cx| GraphSession::new(connection, "knowledge".into(), "main".into(), cx));
+        let schema = gq_language::SchemaModel::parse(TAGGED).unwrap();
+        let read = |slug: &str| {
+            let values = [("slug".to_owned(), json!(slug))];
+            let check = builder::node_key_taken(&schema, "Person", &values)
+                .unwrap()
+                .unwrap();
+            let task = cx.update(|cx| read_key(&session, "main", &check, cx));
+            cx.run_until_parked();
+            cx.foreground_executor().block_on(task)
+        };
+        assert_eq!(read("free"), KeyRead::Free("c5".into()));
+        assert_eq!(read("taken"), KeyRead::Taken("taken".into()));
+        assert_eq!(
+            read("unnamed"),
+            KeyRead::Unread("The server did not name the commit it read the key at".into())
+        );
+        assert_eq!(
+            read("refused"),
+            KeyRead::Unread("policy denied (403)".into())
+        );
+        let KeyRead::Unread(why) = read("unreached") else {
+            panic!("a read that reached no server is not an answer");
+        };
+        assert!(why.starts_with("Could not reach the server"), "{why}");
     }
 }
