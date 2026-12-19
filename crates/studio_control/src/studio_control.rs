@@ -9,13 +9,9 @@
 //! - [`init`]: Studio's side. The gate (`control.enabled`), the window a call names
 //!   ([`resolve`]), the arguments against their schema ([`check`]), the dispatch through
 //!   `registry::dispatch`, and what changed ([`changes`]).
-//! - [`activity`]: the stream of the actions it ran, who asked and how each ended, which the
-//!   status bar shows.
 //! - [`client`]: the `omnigraph-studio` subcommands, and [`skill`]: the guide for agents.
 
-pub mod activity;
 mod app;
-pub mod caller;
 pub mod changes;
 pub mod check;
 pub mod client;
@@ -61,7 +57,6 @@ pub fn help(enabled: bool) -> Value {
         "registry": registry_revision(),
         "enabled": enabled,
         "methods": protocol::METHODS,
-        "do": protocol::do_params(),
         "actions": actions,
     });
     if !enabled {

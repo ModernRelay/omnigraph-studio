@@ -11,9 +11,7 @@ tab, and a call that changes nothing declined (Tab state); 2026-12-17: the agent
 eight findings on step 4 fixed (Corrections): a refusal never re-enters the workspace, a shape
 change says what it left out, a call closes no tab it did not name, the canvas says what it does
 not draw, what lands after an answer is `pending` and `declined` means nothing will change, and
-a view that is not saved has no name;
-2026-12-17: the status bar's item says "Control on" and shows what programs do (What the person
-sees)
+a view that is not saved has no name
 
 ## Problem
 
@@ -259,11 +257,7 @@ revision is higher than the last one it read.
   holds 8 connections. A new connection beyond that is answered `busy` and closed.
 - **Protocol.** JSON lines: `{"id", "method", "params"}` in, then `{"id", "result"}` or
   `{"id", "error": {"code", "message"}}` out. Methods are `help`, `view`, `do` and `events`.
-  `do` takes `name`, `args`, `window`, `tab` (step 4) and `caller`, who asks by its own name
-  (What the person sees). `help` lists them as `do` (`protocol::DO_PARAMS`), and the client
-  leaves out a parameter the running Studio does not list when it only labels the call
-  (`caller`), and refuses the call when leaving it out would run something else (`tab`): an
-  older Studio refuses a `do` with a parameter it does not know. A
+  `do` takes `name`, `args`, `window` and `tab` (step 4). A
   call has one deadline, 10 s from queueing it to its answer: past it the call is answered
   `timeout`, even when it could not be queued, and a call Studio had not taken up by then is
   never run. A connection may wait for a call to start as long as it likes; once its first byte
@@ -282,7 +276,7 @@ revision is higher than the last one it read.
   `ambiguous` (with `candidates`), `not_available`, `declined`, `timeout`, `too_large`, `busy`,
   `bad_request`, `unknown_method` and `failed`.
 - **The gate.** The setting `control.enabled` ("Allow other programs, such as agents, to control Studio") is on by default
-  (Decisions, 2026-12-16), and the status bar says "Control on" while it is on (What the person sees).
+  (Decisions, 2026-12-16), and the status bar says "Other programs can control Studio" while it is on.
   While it is off, `view`, `do` and `events` answer `refused` with "Other programs can't control Studio.
   Turn on Settings › Control › Allow other programs, such as agents, to control Studio." `help` always answers. With no
   settings read at all, the control socket refuses. A settings file that does not read, at a
@@ -351,70 +345,8 @@ revision is higher than the last one it read.
   events and never inside one, as the palette's dispatch does.
 - **What the person sees.** A tab another program opened carries "Opened by another program" in its tooltip
   until the person focuses it: until a key or a click of theirs lands while it has the
-  keyboard. A tab that goes takes its mark with it. When the gate is on, the status bar's control
-  item shows what programs do (2026-12-17, Ragnor: "write remote control active or so and then
-  display dynamic the actions being executed cleanly"):
-
-  | When | The item says |
-  |---|---|
-  | Nothing ran within the settle delay | "Control on" |
-  | One action of a program's, running | "claude: Graph: open type…" |
-  | It ended | "claude: Graph: open type · done", or "· declined: " and its reason |
-  | It was answered `pending` | "claude: Graph: open type · pending", until the work it held lands |
-  | Several, each begun within the settle delay of the one before | "claude: 3 actions · done", "· 1 declined · 1 pending", or "2 programs: 3 actions…" |
-
-  The delay is `activity::SETTLE`, 3 s after a burst's last action ends; then it says "Control
-  on" again. A line longer than 60 characters is cut, and its tooltip says the rest. Only the
-  words change: nothing moves, blinks or animates, so reduced motion has nothing to stop. A click
-  opens the recent actions, newest first: who, the action's title, how it ended, the window it
-  acted in ("this window", or the graph the other shows) and how long ago, with "Control
-  settings…" below them, which opens Settings at Control, in all graphs' scope.
-
-  Both are views of one source, `studio_control::activity`: the stream of the actions `do` ran,
-  each recorded when the gate lets it through for an action the registry has, placed when its
-  window resolves, and ended with its answer by one function, `record_outcome` in
-  `studio_control`'s app, the one place an answer becomes an outcome. An answer that is `pending`
-  leaves the outcome open (`Outcome::Pending`): when all that is pending is work the action held
-  (`registry::hold`), the record closes as done once that work lands (`registry::HeldWork`,
-  watched for the call's 10 s); when the person is asked first, or a tab still reads, it is
-  shown as pending. It keeps the last 20 (`activity::KEPT`) in
-  memory; nothing is written. A record holds the caller's label, the action's registry name, the
-  window and graph, its times and its outcome. The title is the registry's (`registry::title`,
-  the palette's label), so no list of labels is kept beside it. A decline keeps the words the
-  window gave the person; a refusal before the action ran (`bad_args`, `not_offered`,
-  `not_available`, …) is said in fixed words by its code, never its message, which can repeat
-  what the caller sent. No argument reaches a record, so no row value or query text reaches the
-  item or the list.
-
-  **The activity record** is an interface. The status bar's item and list read it, and so
-  does the agent panel (spec 056, #236), which renders each of its calls as a line from who
-  acted, the action's title and the outcome. Its shape changes only deliberately:
-  `studio_control::activity::tests::the_records_shape_is_an_interface` names every field with
-  its type and matches every outcome, so a change to either fails to build until the test, and
-  this table, change with it.
-
-  | Field | Type | Meaning |
-  |---|---|---|
-  | `id` | `u64` | The record's number in this run of Studio, rising; not kept across runs |
-  | `caller` | `String` | Who acted, by its own label: one line of at most 32 characters, "A program" when it named none. Untrusted: shown, used for nothing else |
-  | `action` | `&'static str` | The action's registry name, `studio_graph::OpenType`; only a name the registry has |
-  | `title()` | `String`, made | The action's title, `registry::title(action)` ("Graph: open type"), not stored |
-  | `window` | `Option<String>` | The window it acted in, as the snapshot names it (`window:3`); none until resolved, or when no window fit |
-  | `graph` | `Option<String>` | The key of the graph that window showed then |
-  | `began`, `ended` | `Instant`, `Option<Instant>` | When it began, and when it was answered or its pending work landed, on Studio's clock; no ending while it runs. Not wall-clock times |
-  | `outcome` | `Option<Outcome>` | None while it runs; `Done`; `Declined(reason)`: the words the window gave the person, or fixed words by code for a refusal before it ran; or `Pending`, answered `pending`: open, it turns `Done` when the work it held lands (`record_outcome`), and carries no words, which would name what the call asked for |
-
-  No field carries the call's arguments, and none ever may: no row value, query text, filter
-  value or text an argument holds. A reader that needs more of a call asks it of the caller,
-  not of the record.
-
-  **Who** is data. `do`'s `caller` is the caller's own name: the client sends `--caller NAME`,
-  else `OMNIGRAPH_STUDIO_CALLER` from its environment, else the program that ran it, its parent
-  process, past the shells and wrappers between (`studio_control::caller::PASSED_THROUGH`), so a
-  coding agent that runs commands through a shell is named and not its shell. A program that
-  starts agents sets the variable for them: Studio's agent panel (spec 056) names its agents
-  "Agent panel" so. The name is untrusted: Studio makes it one line of at most 32 characters,
-  shows it, and uses it for nothing else. With none, it says "A program".
+  keyboard. A tab that goes takes its mark with it. When the gate is on, the status bar shows
+  "Other programs can control Studio", and clicking it opens Settings at Control, in all graphs' scope.
 
 ### The client
 
@@ -622,7 +554,7 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | Agents edit drafts, never save | Offer `SaveText` | A save is a graph write (III, IV). The person keeps the decision, and the draft is the model that typing already uses |
 | One gate, with the person's switch, on by default (2026-12-16; it was off until then) | No gate, because the socket is owner-only; a gate per action; off by default | The person's call (Ragnor, 2026-12-16): an agent the person runs is the person's own process, the control socket is owner-only, and what agents may run is limited by the registry's types (`AgentEffect`: no graph write, no setting), so asking first bought little and cost every first use. The gate stays the person's off switch: off, everything but `help` is refused, and the status bar says when it is on, so it is never on unseen. Per-action reach is still the finer control |
 | An action installs the command (`studio::InstallCommand`), per platform as data (`Placement`): a link in `/usr/local/bin` on macOS, asking for a password only when needed; in `~/.local/bin` on Linux; Studio's folder on the user's PATH on Windows | Tell the person the path inside the app (the first build); a link everywhere; the Windows installer adding the PATH | It is what Zed and VS Code do, from the palette, where the person finds it. A link needs developer mode on Windows, so there the folder joins the PATH, which the action can do as the person, and which also serves a zip install. The installer's PATH task would cover only installer installs and cannot be run here. Effect `Outside`: it writes outside the window, so it is the person's |
-| Named by what it is (Ragnor, 2026-12-16): a local control socket, as kitty calls the same thing remote control. The crate is `studio_control`, the socket `<data dir>/control/studio.sock` (its lock `control/lock`), the Windows pipe `\\.\pipe\omnigraph-studio-control-<16 hex digits>`, and the setting `control.enabled`, "Allow other programs, such as agents, to control Studio", in the settings' Control section. The status bar said "Other programs can control Studio" (since 2026-12-17 "Control on", below), and a tab a call opened says "Opened by another program". The CLI's subcommands keep their names. No alias for the old key, path or pipe: nothing had shipped | "The door" (`studio_door`, `<data dir>/door/`, `agents.control`, "Allow agents to control Studio"), the name until then; keeping `agents.control` with a new label | The setting lets in any program that runs as the person, not only agents: the socket cannot tell an agent from a script, so a label naming agents alone, or a tab saying an agent opened it, said less than the truth. The label still names agents, the programs it is for. A name by what the thing is reads the same in the code, the settings file and the skill |
+| Named by what it is (Ragnor, 2026-12-16): a local control socket, as kitty calls the same thing remote control. The crate is `studio_control`, the socket `<data dir>/control/studio.sock` (its lock `control/lock`), the Windows pipe `\\.\pipe\omnigraph-studio-control-<16 hex digits>`, and the setting `control.enabled`, "Allow other programs, such as agents, to control Studio", in the settings' Control section. The status bar says "Other programs can control Studio", and a tab a call opened says "Opened by another program". The CLI's subcommands keep their names. No alias for the old key, path or pipe: nothing had shipped | "The door" (`studio_door`, `<data dir>/door/`, `agents.control`, "Allow agents to control Studio"), the name until then; keeping `agents.control` with a new label | The setting lets in any program that runs as the person, not only agents: the socket cannot tell an agent from a script, so a label naming agents alone, or a tab saying an agent opened it, said less than the truth. The label still names agents, the programs it is for. A name by what the thing is reads the same in the code, the settings file and the skill |
 | A consent is withheld where the person's choice did not read: a settings file that does not read, or a value or key under `control` that does not, closes the gate (`CONSENTS` in the reader, `StudioSettings::withholding_consent`) (2026-12-16) | Defaults for a file that does not read, as every other setting takes; keep the gate as it was before a broken reload | The default is consent, so taking it for a file that may have said no opens the gate against the person. A table of consents keeps the rule in one place for the next one |
 | A refusal the person is shown is the action's decline: an error toast while an action runs calls `registry::decline` (2026-12-16) | Each handler calls `registry::decline` beside its toast (the first build) | Three handlers did and the rest did not, so the client heard "done" for a refused `OpenType`. One channel cannot be forgotten. The Info toasts that refused an offered action are errors now |
 | `CloseTab` closes a tab of a graph open behind there, and declines one with unsaved work behind, or one the window does not have (2026-12-16) | Decline every tab behind; show its graph and close | The workspace already closes a tab behind when it asks to. A question about unsaved work needs the graph shown, which the agent can do with `ShowListedGraph` |
@@ -676,12 +608,6 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | An action whose outcome a read decides holds the answer, within the caller's time (`registry::hold`, stress run, finding 9) | Answer at once and leave the error in `view`; wait for every read any action starts; hold an expansion's second level too | A missing node can be declined only once it is read. Holding only where an action says so keeps every other answer in the next update; the price is that other updates may run while one waits. A second level was held at first, and timed out live on the dense graph (the main thread drew 1,334 nodes past the deadline): work that size is `pending`, never held |
 | `ShowNodeOnCanvas` reads the node before its canvas opens, for the person as for a program (stress run, finding 9) | Open at once and close the tab if the read fails; read first only for programs | A canvas of a node that does not exist is a tab of nothing. The read is the walk's own root read, kept by the walk the canvas then draws, so it is read once; the person's canvas opens a round trip later |
 | A view that is not saved has no name: `SavedView::name` is an `Option`, left out when none (stress run, finding 19) | Skip an empty name when writing | An agent read `"name": ""` as a filter. An `Option` makes a nameless view unwritable as an empty name anywhere it is written: settings, `view`, links |
-| The status bar's item says "Control on" while the gate is on, and what programs do while they do it (2026-12-17) | Ragnor's "Remote control active"; the sentence "Other programs can control Studio" | The socket is local: only the person's own user can open it, and nothing reaches it over a network. "Remote" says otherwise, which is why the control socket is named control and not remote control (2026-12-16, above). Two words read at a glance where a sentence does not, and leave room for what a program does |
-| The item and its list are views of one stream, `studio_control::activity`, in Studio; `events` keeps streaming revisions alone | Carry each action and its outcome on `events`; a log the item and the list each keep | `events` streamed only `{"revision": n}`. Putting actions on it would show every program what every other did, under labels any of them can forge, which none needs. One stream in Studio, written where every `do` passes, cannot disagree with itself |
-| The caller names itself in `do` (`caller`), by default the program that ran the client, past its shells; `OMNIGRAPH_STUDIO_CALLER` for a program that starts agents | Studio asks the operating system who is at the socket's other end; a list of known agents | The socket's peer is the client, whose parent is the program; the client can look, where Studio would see only the client. A list of agents is a second registry that goes stale; a name is data. The variable is how the agent panel (#236) names its agents without writing their command lines. Any program can claim any name, so the name is shown and trusted for nothing |
-| An action's title is `registry::title`, made from its name, which the palette now takes from the registry too | A title field per entry; a first sentence of the doc comment | One source, no second table; the palette's label is already what the person knows the action by. A doc comment's first sentence runs long |
-| Settle 3 s after a burst's last action; a burst is calls each begun within 3 s of the last one's end | 1 s; 5 s; one line per call | An agent's calls in a turn come within a second or so, and turns a few seconds apart: 3 s joins a turn into one count without flicker between its calls, and holds a five-word outcome long enough to read (about 1.5 s, and as long to notice) without keeping it after the agent has moved on |
-| A refusal before the action ran is said in fixed words; a decline in the action's own | The error's message | A refusal's message can repeat what the caller sent (an argument that did not fit, a window named). A decline's words are the ones the window shows the person already |
 ## Deferred
 
 - **Plugins.** Not in this spec. The registry must not rule them out:
@@ -828,15 +754,6 @@ stays the person's: `SaveText`, `SaveField`, `SaveDrafts` and `SaveNodeDrafts` a
 | 2026-12-17 | Each stress-run finding on step 4 (rows 1, 5–9, 18, 19) is fixed, each by a test that fails before | `studio` `tab_state_tests`: `a_view_no_tab_can_show_is_declined_and_studio_carries_on` (1), `a_shape_change_says_what_it_left_out` (5), `a_call_closes_no_tab_it_did_not_name` (6), `an_expansion_is_done_to_its_depth_or_refused` (8), `a_canvas_of_a_node_that_does_not_exist_is_declined` (9), `an_unsaved_view_is_titled_by_its_rows_and_has_no_name` (18, 19); `graph_canvas` `the_canvas_says_what_it_leaves_undrawn` (7); `studio_workspace` `the_snapshot_names_what_is_shown_and_holds_no_values` (19). Run on a worktree of `eb4749e5` with the same tests | Pass here. At `eb4749e5` all eight fail: GPUI's "cannot update Workspace while it is already being updated"; `tabs_closed` naming the filtered preview; `left_out` null; depth 3 and a missing node answered as done; `limits: []`; `"name": ""` |
 | 2026-12-17 | The stress transcript's failing calls, live | Offscreen Studio (`serve:`) on `script/dev-server`'s `knowledge` and on the dense graph (`script/dense-server`, its load run with `--as act-dev`), through `omnigraph-studio`. `OpenView` as cards and as a table by `created_at`; the s1 sequence to `OpenAsCards` on Person grouped by title with `email` hidden; `ShowNodeOnCanvas` of `Company company-0003` and `Topic topic-0000`; `ExpandNeighbourhood` depth 3, and depth 2 on `topic-00331` with and without `confirm` | Declined with the reason ("Project's rows cannot be ordered by created_at."), Studio answering after; `left_out: ["group_by", "hidden"]`, the paused-projects table still open, no `name` in any unsaved view; "No Topic with key topic-0000 at this commit."; depth 3 declined; depth 2 without `confirm` `pending` on the person's question, with `limits` naming all 11 relationships cut (`in:AboutTopic` 837, 8 drawn); with `confirm`, `changed` and `pending` on the second level at once, then 1,334 drawn and `capped` `{"not_shown": 16, "limit": 2000}`, the banner's numbers. Holding that call for its second level, as first built, timed out at 10 s, so the hold was taken off it (Decisions) |
 | 2026-12-17 | The trace analysis's F6, F5 and F12 are fixed, each by a test that fails before, and live | `studio` `an_answer_says_what_each_tab_it_changed_shows`, `a_decline_names_what_would_work`, `a_call_named_to_a_tab_acts_on_it_where_it_is`, run at `cbf0927a` with the same tests; `graph_canvas` `the_canvas_runs_its_addressed_actions_by_name` with its declines reworded. Live on `knowledge` through `omnigraph-studio`: `ShowView` by `created_at` and on `owner`; `ShowView --tab` on a table behind a canvas; `ExpandNeighbourhood` of `project-00002`; `SelectNode` of `project-9999` and of `person-000150`; `OpenAsCards --tab` on a tab behind | Pass here. At `cbf0927a`: `changed.shows` null; "cannot be ordered by created_at." naming nothing; `not_available` for the table behind. Live: "…They can be ordered by `name`, `status`, `started`."; the table behind changed, nothing brought forward, its `shows` in the answer; the expansion answered with `pending` (`reading`, `laying_out`) and `drawn` 1, then `view` 8 with none pending; "There is no Project project-9999 in this graph." and "Person person-000150 is in the graph but not drawn on this canvas: …"; `OpenAsCards` declined as acting on the tab in front |
-| 2026-12-17 | A burst of calls is one count and never says "Control on" between them; it settles 3 s after its last; a declined action shows its reason; a refusal before the action ran is said in fixed words | `studio_control` `activity::tests::a_burst_is_one_count_and_does_not_flicker` (every 50 ms from the first call until the burst settles), `a_declined_action_shows_its_reason`, `several_callers_and_one_running`; `studio` `control_status::tests::a_burst_shows_as_a_count_then_settles`, through the item, on the test clock | Pass |
-| 2026-12-17 | Every `do` the gate lets through for a registry action is a record of who, what, where and how it ended; a name the registry lacks and a call the gate refuses make none | `studio_control` `app::tests::each_call_is_a_record_of_who_did_what_and_how_it_ended` | Pass |
-| 2026-12-17 | No row value or query text a call carries reaches the record, the item's words or the list's rows | `studio_control` `app::tests::no_row_or_query_text_reaches_the_activity`: `NewQueryWithText` with a query, `CreateView` with a view named "Ada Lovelace" filtered on "Acme Holdings", `OpenType` with "Acme Holdings" in `via` | Pass |
-| 2026-12-17 | The activity record's shape is pinned: every field with its type, every outcome, and the title made from the registry | `studio_control` `activity::tests::the_records_shape_is_an_interface` | Pass |
-| 2026-12-17 | A client sends a `do` parameter only to a Studio whose `help` lists it: a label is left out, `tab` refuses the call | `studio_control` `client::tests::the_client_refuses_answers_it_cannot_trust` (its last part: a Studio listing them is sent `caller` "my script"; one that does not is sent none, and a `--tab` call to it is refused); live, the client against main's Studio, offscreen: both calls ran | Pass. Found taking the snapshots: the first build sent `caller` to main's Studio, which answered `bad_request` (`unknown field caller`) |
-| 2026-12-18 | A call answered `pending` leaves its record open: done once the work it held lands, pending when what is pending is the person's question | `studio_control` `app::tests::a_pending_call_closes_when_its_held_work_lands`, through `record_outcome` with a hold taken and dropped, and with a question pending | Pass |
-| 2026-12-18 | The client looks up who ran it only for a Studio that takes `caller` | CI's macOS job on `dc8f3fa9` failed `endpoint::tests::what_is_not_a_stale_socket_is_never_removed`: its second `listen` found the lock held (`flock` `WouldBlock`). On macOS the lookup runs `ps`, and the client's tests ran it in every `do`; `posix_spawn` copies the test process's descriptors, so a child shares the lock's open file until it runs, and the test read that as another Studio. Main's test binary starts no process, and passed on main and on #237. Now the lookup runs only when the running Studio lists `caller`, which the client's tests' Studios do only with `--caller` given, and `caller::tests::this_process_has_a_parent` runs on Linux only | Pass on Linux; macOS in CI |
-| 2026-12-17 | Turning `control.enabled` off hides the item | `studio` `control_status::tests::turning_control_off_hides_the_item`: drawn, then not | Pass |
-| 2026-12-17 | The client names the program that ran it, past shells and wrappers; a name given wins | `studio_control` `caller::tests::the_caller_is_the_program_past_its_shells`, `a_name_given_wins`, `this_process_has_a_parent` | Pass on Linux; macOS reads `ps`, Windows a ToolHelp snapshot, both built by CI only |
 
 ## Steps
 
