@@ -10,14 +10,12 @@
 mod confirm;
 pub mod graph_windows;
 mod item;
-pub mod link;
 pub mod models;
 pub mod open_failure;
 mod pane;
 mod panels;
 mod persistence;
 mod process_stats;
-pub mod workspace_snapshot;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -711,8 +709,6 @@ impl Workspace {
         // poll came while no window was.
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
-            // Which window is in front is part of the workspace snapshot (spec 055).
-            cx.notify();
             if !this.window_active {
                 this.pause_performance();
                 return;

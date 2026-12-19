@@ -10,7 +10,6 @@
 //! view, a link or a menu. The keymap test (`crates/studio/tests/keymaps.rs`) reads the entries.
 
 pub mod registry;
-pub mod views;
 
 /// Declares actions without arguments, as GPUI's `actions!` does, each with its registry entry
 /// after a colon: `/// Doc comment.` then `Name: person(Window).unbound(),`.
@@ -32,22 +31,15 @@ macro_rules! entry {
 }
 
 /// What a tab shows, in any of its views (spec 020): the answer to "what?", which the sidebar's
-/// rows are made of. The workspace snapshot (spec 055) writes it as `"schema"`,
-/// `{"type": "Person"}`, `{"node": {"type": "Person", "id": "p1"}}`, `{"branch": "dev"}` or
-/// `{"commit": "…"}`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+/// rows are made of.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Thing {
     /// The graph's schema, as a map or as source text.
     Schema,
     /// A node type or an edge type, by name.
     Type(String),
     /// One node.
-    Node {
-        #[serde(rename = "type")]
-        type_name: String,
-        id: String,
-    },
+    Node { type_name: String, id: String },
     /// A branch, by name.
     Branch(String),
     /// One commit, by id.
@@ -183,10 +175,8 @@ impl Link {
     }
 }
 
-/// One way to see a thing (spec 020): the answer to "how?". Each is a tab of its own. Written as
-/// its [`slug`](Self::slug), as a link names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
+/// One way to see a thing (spec 020): the answer to "how?". Each is a tab of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewKind {
     Table,
     Page,
@@ -616,7 +606,7 @@ pub mod graph {
         #[serde(default)]
         pub separate: bool,
     }
-    entry!(OpenType: agents(AgentEffect::Window).unbound());
+    entry!(OpenType: person(Window).unbound());
 
     /// Open the schema's map: the graph's types and how they relate, one type at a time.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -712,7 +702,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(ShowSetInCards: agents(AgentEffect::Window).unbound());
+    entry!(ShowSetInCards: person(Window).unbound());
 
     /// Draw a query result's nodes on a canvas of their own, linking the nodes of each row
     ///.
@@ -759,6 +749,21 @@ pub mod graph {
     }
     entry!(OpenNode: person(Window).unbound());
 
+    /// Open a node's text property in an editor of its own with its preview, read at a commit
+    /// (the one a field was being edited at) or the branch head, showing text already typed.
+    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct OpenTextEditor {
+        pub type_name: String,
+        pub id: String,
+        pub property: String,
+        #[serde(default)]
+        pub read_at: Option<String>,
+        #[serde(default)]
+        pub text: Option<String>,
+    }
+    entry!(OpenTextEditor: person(Window).unbound());
+
     /// Put back what a delete removed, its nodes and their relationships, in one commit, while
     /// the branch is still at the delete's commit (spec 004). Offered by the toast a delete
     /// leaves; `what` names the deleted rows in the outcome.
@@ -795,42 +800,6 @@ pub mod graph {
     }
     entry!(RestoreSavedView: person(Views).unbound());
 
-    /// Save a new view of a graph (spec 024), named and shown as `view` says: a type's filters,
-    /// order, grouping and columns, or a stored query or a file's query with its parameters.
-    /// Studio gives it its id, so `view` has none. A blank name, or one another view of the
-    /// graph has, is refused, and so is a view of no type and no query. A repeat with the same
-    /// `idempotency_key` within 10 minutes creates nothing, so a call sent again after an answer
-    /// was lost makes one view.
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_graph)]
-    pub struct CreateView {
-        /// The graph's key: `server:<url>/<graph>`, or a cluster's, as the workspace snapshot
-        /// names it. The graph is one of your list.
-        pub graph: String,
-        pub view: crate::views::SavedView,
-        /// Names this call, so that a repeat of it creates nothing: at most 128 bytes.
-        #[serde(default)]
-        pub idempotency_key: Option<String>,
-    }
-    entry!(CreateView: agents(AgentEffect::Views).unbound());
-
-    /// Change a graph's saved view (spec 024), by its id: with `name`, rename it; with `view`,
-    /// change what it shows, its filters, order, grouping, columns and a query's parameters,
-    /// keeping its type or its query, its id, name and shape. A blank name, or one another view
-    /// of the graph has, is refused, and nothing is changed.
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_graph)]
-    pub struct UpdateView {
-        /// The graph's key, as for `CreateView`.
-        pub graph: String,
-        pub id: String,
-        #[serde(default)]
-        pub name: Option<String>,
-        #[serde(default)]
-        pub view: Option<crate::views::SavedView>,
-    }
-    entry!(UpdateView: agents(AgentEffect::Views).unbound());
-
     /// Open one node as a page in its own tab, read at the branch head or at a commit.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
@@ -849,7 +818,7 @@ pub mod graph {
         #[schemars(skip)]
         pub list: Option<PageList>,
     }
-    entry!(OpenNodePage: agents(AgentEffect::Window).unbound());
+    entry!(OpenNodePage: person(Window).unbound());
 
     impl OpenNodePage {
         /// A page of one node, from no list, keeping the tab it is opened from.
@@ -924,7 +893,7 @@ pub mod graph {
     pub struct NewQueryWithText {
         pub text: String,
     }
-    entry!(NewQueryWithText: agents(AgentEffect::Window).unbound());
+    entry!(NewQueryWithText: person(Window).unbound());
 
     /// Open a `.gq` file in a query tab; without a path, choose one.
     #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -962,7 +931,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenStoredQuery: agents(AgentEffect::Window).unbound());
+    entry!(OpenStoredQuery: person(Window).unbound());
 
     /// Show a node's history: who changed it, when and how, newest first (spec 046).
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -974,7 +943,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(ShowNodeHistory: agents(AgentEffect::Window).unbound());
+    entry!(ShowNodeHistory: person(Window).unbound());
 
     /// Walk a node's relationships on a canvas of its own.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -989,7 +958,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(ShowNodeOnCanvas: agents(AgentEffect::Window).unbound());
+    entry!(ShowNodeOnCanvas: person(Window).unbound());
 
     /// Walk a node's relationships in a tree of its own.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1004,7 +973,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(ShowNodeInTree: agents(AgentEffect::Window).unbound());
+    entry!(ShowNodeInTree: person(Window).unbound());
 
     /// Open a branch: its review against main, or for main, which merges into nothing, its
     /// history. The window stays on the branch it reads.
@@ -1016,7 +985,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenBranch: agents(AgentEffect::Window).unbound());
+    entry!(OpenBranch: person(Window).unbound());
 
     /// Open one branch's commits.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1027,7 +996,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenBranchHistory: agents(AgentEffect::Window).unbound());
+    entry!(OpenBranchHistory: person(Window).unbound());
 
     /// Open one commit's changes.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1038,7 +1007,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenCommit: agents(AgentEffect::Window).unbound());
+    entry!(OpenCommit: person(Window).unbound());
 
     /// Create a branch that starts at a published commit, with that commit's data and history
     ///.
@@ -1276,73 +1245,6 @@ pub mod blob {
 
 pub mod node {
     use crate::registry::prelude::*;
-    use gpui::Action;
-    use schemars::JsonSchema;
-    use serde::Deserialize;
-
-    /// Open a node's text property in an editor of its own, beside its preview, or bring its
-    /// tab to the front where it is open. Saving it stays yours (`SaveText`).
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_node)]
-    pub struct OpenText {
-        pub type_name: String,
-        pub id: String,
-        pub property: String,
-        /// The commit to read the value at, the one a field was being edited at; none reads the
-        /// branch head. Studio's own views give it, never the action's JSON.
-        #[serde(skip)]
-        #[schemars(skip)]
-        pub read_at: Option<String>,
-        /// Text typed in a field before it was opened here, shown over the value read. Studio's
-        /// own views give it, never the action's JSON: an agent proposes text with `EditText`.
-        #[serde(skip)]
-        #[schemars(skip)]
-        pub text: Option<String>,
-    }
-    entry!(OpenText: agents(AgentEffect::Window).unbound());
-
-    impl OpenText {
-        /// The property's editor, reading the branch head, with nothing typed.
-        pub fn new(
-            type_name: impl Into<String>,
-            id: impl Into<String>,
-            property: impl Into<String>,
-        ) -> Self {
-            Self {
-                type_name: type_name.into(),
-                id: id.into(),
-                property: property.into(),
-                read_at: None,
-                text: None,
-            }
-        }
-    }
-
-    /// Propose an edit to a node's text property: open it in its editor, as `OpenText` does,
-    /// and change the editor's text as typing would, all the edits or none. The text is not
-    /// saved: you save it, or undo the edit with the editor's Undo.
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
-    #[action(namespace = studio_node)]
-    pub struct EditText {
-        pub type_name: String,
-        pub id: String,
-        pub property: String,
-        /// Each over the editor's text as it is when the edit lands, none overlapping another.
-        pub edits: Vec<TextEdit>,
-    }
-    entry!(EditText: agents(AgentEffect::Window).unbound());
-
-    /// One change to a text: what lies between two UTF-8 byte offsets becomes `text`.
-    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-    pub struct TextEdit {
-        pub start: usize,
-        pub end: usize,
-        pub text: String,
-        /// What lies between `start` and `end` now, as the edit was written against: empty to
-        /// insert. When the text there is other, because the person typed since, no edit of
-        /// the call is made.
-        pub old: String,
-    }
 
     actions!(
         studio_node,
@@ -1874,7 +1776,6 @@ mod tests {
             };
             assert_eq!(ViewKind::ALL[position], view);
             assert_eq!(ViewKind::from_slug(&view.slug()), Some(view));
-            assert_eq!(serde_json::to_value(view).unwrap(), view.slug().as_str());
         }
     }
 }

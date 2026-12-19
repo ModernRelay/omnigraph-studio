@@ -22,7 +22,6 @@ mod offers;
 mod pdf;
 mod peek;
 mod relations;
-mod saved_views;
 mod selection_summary;
 mod suggest;
 mod table;
@@ -40,10 +39,9 @@ use gq_language::{Filter, FilterOp};
 use graph_store::GraphSession;
 use serde_json::Value;
 use studio_actions::graph::{
-    CreateView, OpenBlob, OpenNode, OpenNodePage, OpenSavedView, OpenType, RestoreSavedView,
-    ShowSetInCards, UndoDelete, UpdateView,
+    OpenBlob, OpenNode, OpenNodePage, OpenSavedView, OpenTextEditor, OpenType, RestoreSavedView,
+    ShowSetInCards, UndoDelete,
 };
-use studio_actions::node::{EditText, OpenText};
 use studio_settings::CardFormat;
 use studio_workspace::{PanelPosition, ToastKind, Workspace};
 use ui::IconName;
@@ -59,7 +57,7 @@ use types_list::TypesList;
 
 /// Registers this surface: the tabs it restores (a type's table, its cards, a node's page, a
 /// Blob, a long text), and with every new workspace the left dock's Graph panel and the actions that open what it shows (`OpenType`, `OpenNode`, `OpenNodePage`,
-/// `OpenBlob`, `OpenText`, `EditText`, `UndoDelete`), and the inspector's view of a node another
+/// `OpenBlob`, `OpenTextEditor`, `UndoDelete`), and the inspector's view of a node another
 /// crate's tab has selected (`register_node_inspector`). Its keys are in `assets/keymaps/`
 /// (`TypeTable`, `TypeTable && editing`).
 pub fn init(cx: &mut App) {
@@ -86,7 +84,7 @@ pub fn init(cx: &mut App) {
         if let (Some(type_name), Some(id), Some(property)) =
             (text("type_name"), text("id"), text("property"))
         {
-            let action = OpenText {
+            let action = OpenTextEditor {
                 type_name,
                 id,
                 property,
@@ -127,12 +125,6 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, action: &RestoreSavedView, _window, cx| {
             restore_saved_view(workspace, action, cx);
-        });
-        workspace.register_action(|workspace, action: &CreateView, _window, cx| {
-            saved_views::create_view(workspace, action, cx);
-        });
-        workspace.register_action(|workspace, action: &UpdateView, _window, cx| {
-            saved_views::update_view(workspace, action, cx);
         });
         workspace.register_action(|workspace, action: &ShowSetInCards, window, cx| {
             // A new tab: it starts from the type's format in the settings.
@@ -208,10 +200,9 @@ pub fn init(cx: &mut App) {
             // one tab and a trail (navigation.md, R3). Work in it keeps it, as always.
             open_node_page(workspace, action, None, window, cx);
         });
-        workspace.register_action(|workspace, action: &OpenText, window, cx| {
+        workspace.register_action(|workspace, action: &OpenTextEditor, window, cx| {
             open_text_editor(workspace, action, window, cx);
         });
-        workspace.register_action(edit_text);
     })
     .detach();
 }
@@ -710,11 +701,13 @@ fn node_inspector(
 /// Opens a text property in its editor, or shows the tab it is in.
 fn open_text_editor(
     workspace: &mut Workspace,
-    action: &OpenText,
+    action: &OpenTextEditor,
     window: &mut Window,
     cx: &mut Context<Workspace>,
-) -> Option<Entity<TextEditor>> {
-    let session = workspace.session().cloned()?;
+) {
+    let Some(session) = workspace.session().cloned() else {
+        return;
+    };
     let key = TextEditor::key(&action.type_name, &action.id, &action.property);
     let action = action.clone();
     workspace.open_item(key, window, cx, move |window, cx| {
@@ -728,21 +721,7 @@ fn open_text_editor(
             window,
             cx,
         )
-    })
-}
-
-/// Opens a text property in its editor, as `OpenText` does, and proposes the edits there.
-fn edit_text(
-    workspace: &mut Workspace,
-    action: &EditText,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let open = OpenText::new(&action.type_name, &action.id, &action.property);
-    if let Some(editor) = open_text_editor(workspace, &open, window, cx) {
-        let edits = action.edits.clone();
-        editor.update(cx, |editor, cx| editor.propose(edits, window, cx));
-    }
+    });
 }
 
 /// Opens a node's page in a tab, or shows the tab it is in.

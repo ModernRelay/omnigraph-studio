@@ -11,8 +11,8 @@ other: what two features share moves down a layer.
 
 | Layer | Crates | Role | Allowed dependencies |
 |---|---|---|---|
-| 0 | `studio_actions` | Every action type, with doc comments that become palette descriptions, and the action registry (spec 055): each action's entry, declared beside it (what it changes, who may run it, whether the palette lists it, whether it has a key, when it is available), the rows for Zed's actions by owner, and the one way to run an action by name; and the shape of a saved view, which the actions that write one take (`views`) | `gpui`, `inventory`, serde, `schemars` |
-| 1 | `studio_settings`, `studio_theme` | Typed layered settings; graph tokens over Zed's themes, set up through Zed's `theme_settings`, the themes Studio bundles, and Studio's icons in place of Zed's | `gpui`, `settings`, `theme`, `theme_settings`, `assets`, serde; `studio_actions` (a saved view's shape) |
+| 0 | `studio_actions` | Every action type, with doc comments that become palette descriptions, and the action registry (spec 055): each action's entry, declared beside it (what it changes, who may run it, whether the palette lists it, whether it has a key, when it is available), the rows for Zed's actions by owner, and the one way to run an action by name | `gpui`, `inventory`, serde, `schemars` |
+| 1 | `studio_settings`, `studio_theme` | Typed layered settings; graph tokens over Zed's themes, set up through Zed's `theme_settings`, the themes Studio bundles, and Studio's icons in place of Zed's | `gpui`, `settings`, `theme`, `theme_settings`, `assets`, serde |
 | 1 | `address` | Where an address sends a request: the one rule for "this machine" (`localhost`, `127.0.0.0/8`, `[::1]`, `0.0.0.0`, `[::]`), and the addresses Studio sends anything to (HTTPS, or HTTP to this machine, with no credential or fragment). **No `gpui`** | `url` |
 | 2 | `graph_client` | Every request to an Omnigraph server: contract header, DTOs for contract 0.14 (Omnigraph `v0.18.1`'s document), write outcomes, change-feed paging. **No `gpui`** | Zed `http_client` (Apache-2.0), serde |
 | 2 | `control_client` | Every request to a managed control plane (spec 021): the organization's clusters, a cluster's detail and status, and a cluster's data token, with a control-plane token and never a graph token. DTOs checked against the control plane's pinned OpenAPI document. **No `gpui`** | Zed `http_client`, serde |
@@ -23,7 +23,7 @@ other: what two features share moves down a layer.
 | 3 | `graph_store` | GPUI entities: the graph list and its sources (spec 053), connections, graph sessions, schema model, snapshot pins, exploration, drafts | `gpui`, `graph_client`, `gq_language`, `omnigraph-config` (the operator file's reader), Zed's `reqwest_client` and the `reqwest` it pins |
 | 3 | `studio_update` | The updater (spec 017): checks Studio's own releases, downloads, verifies and installs an update. The only requests not to an Omnigraph server or the sign-in service it names | `gpui`, `studio_settings`, `http_client`, `minisign-verify` |
 | 3 | `filter_words` | A filter from a sentence (spec 019): what a type's table or a relationship in the tree sends the model, the answer's shape, and the answer checked against the keys, operators, orders and groupings offered. **No `gpui`** | `model`, `gq_language`, serde |
-| 4 | `studio_workspace` | The window frame: panes, tabs, docks, panels, status bar, modal and toast layers; which window each graph is open or opening in, the one registry every such question asks (`graph_windows`); the links Copy Link writes (`link`); the workspace snapshot, what an agent reads of the windows by identifiers only, and its revision (`workspace_snapshot`, spec 055) | `gpui`, `ui`, `editor` (the token field on a graph's page), `studio_ui`, `studio_actions`, `studio_settings`, `graph_store` |
+| 4 | `studio_workspace` | The window frame: panes, tabs, docks, panels, status bar, modal and toast layers; which window each graph is open or opening in, the one registry every such question asks (`graph_windows`); the links Copy Link writes (`link`) | `gpui`, `ui`, `editor` (the token field on a graph's page), `studio_ui`, `studio_actions`, `studio_settings`, `graph_store` |
 | 4 | `change_cards` | One way to show a change (spec 033), wherever Studio shows one: an entity's row and card, its relationship lines, a run's row, the kind's mark, the summary line by type, a listed commit's counts, the states of a change being read, empty or across a schema change, the button that opens a change's node | `gpui`, `ui`, `studio_ui`, `studio_actions`, `graph_store`, `gq_language` |
 | 5 | `command_palette`, `type_table`, `relationship_tree`, `graph_canvas`, `query_editor`, `review`, `history` | One surface each | layers 0–4 |
 | 6 | `studio` | The binary: initialises every crate in order, menus, windows, single instance, URL scheme | everything |
@@ -125,10 +125,7 @@ holds it, and sends the insert bound to the commit that read was answered at (sp
   windows}.json` with key contexts (`TypeTable`, `Canvas`, `QueryEditor`, `Review`, `Tree`).
   Each declaration carries its registry entry (spec 055). The palette, the keymap test and the
   snapshot tool read the registry (`studio_actions::registry`), and none keeps a list of
-  actions of its own. An action that writes a graph cannot be declared for agents. Those
-  agents may run open and show what a task names, save views (`CreateView`, `UpdateView`) and
-  propose text to a node's editor (`EditText`), which the person saves; an agent reads the
-  windows through the workspace snapshot, whose revision rises on every change to it.
+  actions of its own. An action that writes a graph cannot be declared for agents.
   The person's `keymap.json` loads over them and is read again when it changes; no crate binds
   keys in code, since a reload rebinds from the files alone.
 - Settings are one typed document: built-in defaults, then the user file, then per-graph
