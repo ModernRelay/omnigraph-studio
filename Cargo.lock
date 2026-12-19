@@ -2482,12 +2482,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "doctest-file"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
-
-[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4823,19 +4817,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "interprocess"
-version = "2.4.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3224ab05fe77e9d2dc7bb73963d0f6fdcac2df6cbc2f40d4fae55920193a7e3b"
-dependencies = [
- "doctest-file",
- "libc",
- "recvmsg",
- "widestring",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8549,12 +8530,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "recvmsg"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9973,7 +9948,6 @@ dependencies = [
  "settings",
  "smol",
  "studio_actions",
- "studio_control",
  "studio_settings",
  "studio_theme",
  "studio_ui",
@@ -10019,29 +9993,6 @@ dependencies = [
  "studio_theme",
  "type_table",
  "url",
-]
-
-[[package]]
-name = "studio_control"
-version = "0.4.17"
-dependencies = [
- "gpui",
- "graph_store",
- "http_client",
- "interprocess",
- "libc",
- "log",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "smol",
- "studio_actions",
- "studio_settings",
- "studio_theme",
- "studio_workspace",
- "tempfile",
- "widestring",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12309,12 +12260,6 @@ checksum = "8f3ef584124b911bcc3875c2f1472e80f24361ceb789bd1c62b3e9a3df9ff43c"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "widestring"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "winapi"

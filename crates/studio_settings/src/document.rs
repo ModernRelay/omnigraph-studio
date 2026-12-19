@@ -42,26 +42,15 @@ const RETIRED: &[&[&str]] = &[
     &["studio", "review_layout"],
 ];
 
-/// The settings that are the person's consent, by their keys from the document's root (spec
-/// 055, The gate). A value under one that does not fit, or a key there that does nothing, may
-/// be the person withholding it, so the reading withholds it
-/// ([`StudioSettings::withholding_consent`]) rather than taking its default.
-const CONSENTS: &[&[&str]] = &[&["control"]];
-
-/// Whether `steps` is, or is under, one of `settings`, each by its keys from the root.
-fn is_under(steps: &[Step], settings: &[&[&str]]) -> bool {
-    settings.iter().any(|setting| {
-        steps.len() >= setting.len()
-            && setting
+/// Whether a key that does nothing is, or is under, a setting Studio once had.
+fn is_retired(steps: &[Step]) -> bool {
+    RETIRED.iter().any(|retired| {
+        steps.len() >= retired.len()
+            && retired
                 .iter()
                 .zip(steps)
                 .all(|(key, step)| matches!(step, Step::Key(found) if found == key))
     })
-}
-
-/// Whether a key that does nothing is, or is under, a setting Studio once had.
-fn is_retired(steps: &[Step]) -> bool {
-    is_under(steps, RETIRED)
 }
 
 /// Reads a settings document. A value that does not fit, a number outside its setting's range
@@ -99,15 +88,6 @@ fn read_setting_aside(text: &str) -> Result<(Reading, Vec<Vec<Step>>), String> {
         };
         match attempt {
             Ok(settings) => {
-                let withheld = aside
-                    .iter()
-                    .chain(&ignored)
-                    .any(|steps| is_under(steps, CONSENTS));
-                let settings = if withheld {
-                    settings.withholding_consent()
-                } else {
-                    settings
-                };
                 problems.extend(ignored.into_iter().filter(|steps| !is_retired(steps)).map(
                     |steps| {
                         let (line, at) = locate(text, &steps);
@@ -755,37 +735,6 @@ fn remove_in_text(text: &mut String, path: &[String]) {
 mod tests {
     use super::*;
     use crate::{GraphOverrides, SavedView, ThemeMode};
-
-    /// The person's consent to other programs controlling Studio is never taken from a default
-    /// where their file says something about it that does not read: a value that does not
-    /// fit, or a key under `control` that does nothing, withholds it, and the problem is still
-    /// told. A file that says nothing of it, or says it plainly, reads as it says (spec 055).
-    #[test]
-    fn a_consent_that_does_not_read_is_withheld() {
-        for text in [
-            r#"{"control": {"enabled": "no"}}"#,
-            r#"{"control": {"enabled": 0}}"#,
-            r#"{"control": false}"#,
-            r#"{"control": {"enabeld": false}}"#,
-        ] {
-            let reading = read(text).unwrap();
-            assert!(!reading.settings.control.enabled, "{text}");
-            assert_eq!(reading.problems.len(), 1, "{text}: {:?}", reading.problems);
-        }
-        for (text, enabled) in [
-            ("{}", true),
-            (r#"{"control": {}}"#, true),
-            (r#"{"control": {"enabled": true}}"#, true),
-            (r#"{"control": {"enabled": false}}"#, false),
-            (r#"{"ui_font_size": "big"}"#, true),
-        ] {
-            assert_eq!(
-                read(text).unwrap().settings.control.enabled,
-                enabled,
-                "{text}"
-            );
-        }
-    }
 
     /// A key under a setting Studio once had says nothing, and stays in the text; a key beside
     /// one is still told.

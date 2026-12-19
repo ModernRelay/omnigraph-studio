@@ -283,9 +283,10 @@ impl TextEditor {
                 });
             }
             Err(reason) => {
-                let message = format!("Edit not made: {reason}");
-                studio_actions::registry::decline(message.clone(), cx);
-                self.state = State::Failed(Notice::new(Tone::Invalid, message));
+                self.state = State::Failed(Notice::new(
+                    Tone::Invalid,
+                    format!("Edit not made: {reason}"),
+                ));
                 cx.notify();
             }
         }
@@ -1028,7 +1029,7 @@ mod tests {
         let outcomes = session.read_with(cx, |session, _| session.outcomes_logged);
         assert_eq!(outcomes, 0, "nothing was written");
 
-        let schema = studio_actions::registry::args("studio_node::OpenText");
+        let schema = cx.update(|_, cx| studio_actions::registry::args("studio_node::OpenText", cx));
         let properties = schema.unwrap()["properties"].clone();
         let mut names: Vec<_> = properties.as_object().unwrap().keys().cloned().collect();
         names.sort();

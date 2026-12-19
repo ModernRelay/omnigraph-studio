@@ -39,6 +39,7 @@ use studio_actions::graph::{
     OpenAsCanvas, OpenAsCards, OpenAsHistory, OpenAsMap, OpenAsPage, OpenAsReview, OpenAsSource,
     OpenAsTable, OpenAsTree, OpenBranchHistory, OpenCommit,
 };
+use studio_actions::workspace::OpenViewAt;
 use studio_actions::workspace::{
     ActivateItem, ActivateLastItem, ActivateNextGraph, ActivateNextItem, ActivateNextPane,
     ActivatePreviousGraph, ActivatePreviousItem, ActivatePreviousPane, CloseActiveItem,
@@ -46,7 +47,6 @@ use studio_actions::workspace::{
     Refresh, SplitDown, SplitLeft, SplitRight, SplitUp, ToggleActivity, ToggleFocusMode,
     ToggleInspector, TogglePinTab, ToggleSidebar, ToggleZoom,
 };
-use studio_actions::workspace::{CloseTab, OpenViewAt};
 use studio_actions::{ViewKind, ViewLink};
 use studio_settings::{BottomDockLayout, ServerEnvironment, StudioSettings};
 use studio_ui::ds::IconButton;
@@ -120,9 +120,6 @@ struct ActiveModal {
 pub enum ToastKind {
     Info,
     Success,
-    /// What was asked was not done, and why. Shown while an action runs, it is also that
-    /// action's decline ([`studio_actions::registry::decline`]), so a program that ran it through
-    /// the control socket hears the same reason as the person (spec 055).
     Error,
 }
 
@@ -401,12 +398,6 @@ pub struct Workspace {
     drop_target: Option<(PaneId, Option<SplitDirection>)>,
     /// A press landed on a tab: its strip does not start a window move.
     press_on_tab: bool,
-    /// The tabs another program opened through the control socket (spec 055), which say so in their
-    /// tooltip until the person gives one of them a key or a click
-    /// ([`Workspace::mark_opened_by_program`]).
-    opened_by_program: HashSet<EntityId>,
-    /// The tabs reopened from a graph's saved state: the person's, though new items.
-    restored_items: HashSet<EntityId>,
     modal: Option<ActiveModal>,
     /// Each dock panel's scrolling host, by the panel view's entity: the host is cached, so a
     /// panel is drawn again only when it notifies.
@@ -758,8 +749,6 @@ impl Workspace {
             tabs_scrolled_to: RefCell::default(),
             drop_target: None,
             press_on_tab: false,
-            opened_by_program: HashSet::new(),
-            restored_items: HashSet::new(),
             modal: None,
             dock_hosts: HashMap::new(),
             inspectors: HashMap::new(),
@@ -1112,12 +1101,6 @@ impl Workspace {
                     open(&item.data, self, window, cx);
                 }
                 let now = self.pane(id).map_or(0, |pane| pane.items.len());
-                if let Some(pane) = self.pane(id) {
-                    let reopened = pane.items[before.min(now)..]
-                        .iter()
-                        .map(|item| item.item_id());
-                    self.restored_items.extend(reopened.collect::<Vec<_>>());
-                }
                 if now > before {
                     pinned += usize::from(index < saved_pane.pinned);
                     // The saved active tab, or the nearest one before it that opened.
@@ -1349,7 +1332,6 @@ impl Workspace {
             .collect();
         self._item_subscriptions
             .retain(|(id, _)| !going.contains(id));
-        self.restored_items.retain(|id| !going.contains(id));
     }
 
     fn show_parked(&mut self, parked: ParkedGraph, window: &mut Window, cx: &mut Context<Self>) {
@@ -1892,22 +1874,6 @@ impl Workspace {
         self.activate_in(pane_id, index, true, window, cx);
     }
 
-    /// Every tab this window holds, of the shown graph and of each graph open behind it: what
-    /// exists, whichever graph is shown (spec 055, what a call opened).
-    pub fn tab_ids(&self) -> Vec<EntityId> {
-        self.panes
-            .iter()
-            .chain(self.parked.iter().flat_map(|parked| parked.panes.iter()))
-            .flat_map(|pane| pane.items.iter().map(|item| item.item_id()))
-            .collect()
-    }
-
-    /// Whether the tab `id` was reopened from its graph's saved state: the person's tab, though
-    /// it was made after a graph was shown.
-    pub fn was_restored(&self, id: EntityId) -> bool {
-        self.restored_items.contains(&id)
-    }
-
     /// Every tab of the shown graph, pane by pane.
     pub fn all_items(&self) -> impl Iterator<Item = &dyn ItemHandle> {
         self.center
@@ -1931,95 +1897,6 @@ impl Workspace {
             }
             None => false,
         }
-    }
-
-    /// Closes the tab the workspace snapshot names `tab` (`tab:<n>`), wherever it is in this
-    /// window: one of the graph shown asks first when it holds unsaved work, as ⌘W does; one of
-    /// a graph open behind closes there. One behind with unsaved work is refused, since the
-    /// question needs its graph shown, and so is a tab the window does not have, each with an
-    /// error that says why and how (spec 055).
-    pub fn close_tab(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let named = |id: EntityId| crate::workspace_snapshot::tab_id(id) == tab;
-        let shown = self.panes.iter().find_map(|pane| {
-            let index = pane.items.iter().position(|item| named(item.item_id()))?;
-            Some((pane.id, index))
-        });
-        if let Some((pane, index)) = shown {
-            self.close_in(pane, index, window, cx);
-            return;
-        }
-        let behind = self.parked.iter().find_map(|parked| {
-            let item = parked
-                .panes
-                .iter()
-                .flat_map(|pane| pane.items.iter())
-                .find(|item| named(item.item_id()))?;
-            Some((item.item_id(), item.is_dirty(cx), parked.session.clone()))
-        });
-        match behind {
-            Some((id, false, _)) => {
-                self.close_parked(id);
-                cx.notify();
-            }
-            Some((_, true, session)) => {
-                let graph = session.read(cx).overrides_key();
-                self.show_toast(
-                    ToastKind::Error,
-                    format!(
-                        "{tab} holds unsaved work, and its graph {graph} is open behind the one this window shows. Closing it asks first, which needs the graph shown: show it with studio::ShowListedGraph, then close the tab."
-                    ),
-                    cx,
-                );
-            }
-            None => self.show_toast(
-                ToastKind::Error,
-                format!("This window has no tab {tab}. `view` lists the tabs it shows."),
-                cx,
-            ),
-        }
-    }
-
-    /// Marks the tabs `ids` as opened by another program: each says so in its tooltip until the
-    /// person gives it a key or a click.
-    pub fn mark_opened_by_program(
-        &mut self,
-        ids: impl IntoIterator<Item = EntityId>,
-        cx: &mut Context<Self>,
-    ) {
-        let before = self.opened_by_program.len();
-        let here: Vec<EntityId> = ids
-            .into_iter()
-            .filter(|id| self.find_item(*id).is_some())
-            .collect();
-        self.opened_by_program.extend(here);
-        if self.opened_by_program.len() != before {
-            cx.notify();
-        }
-    }
-
-    /// Whether the tab `id` was opened by another program and the person has not acted in it since.
-    pub fn opened_by_program(&self, id: EntityId) -> bool {
-        self.opened_by_program.contains(&id)
-    }
-
-    /// A key or a click from the person: once it has landed, a tab another program opened that has
-    /// the keyboard is the person's.
-    fn person_acted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.defer_in(window, |this, window, cx| {
-            let before = this.opened_by_program.len();
-            let panes = &this.panes;
-            this.opened_by_program.retain(|id| {
-                let focused = panes
-                    .iter()
-                    .flat_map(|pane| pane.items.iter())
-                    .find(|item| item.item_id() == *id)
-                    .is_some_and(|item| item.focus_handle(cx).contains_focused(window, cx));
-                !focused
-            });
-            if this.opened_by_program.len() != before {
-                cx.notify();
-            }
-        });
     }
 
     /// The active pane's tabs.
@@ -3141,9 +3018,6 @@ impl Workspace {
         graph: Option<GraphAt>,
         cx: &mut Context<Self>,
     ) {
-        if kind == ToastKind::Error {
-            studio_actions::registry::decline(message.to_string(), cx);
-        }
         let id = self.next_toast;
         self.next_toast += 1;
         self.make_room();
@@ -4501,7 +4375,6 @@ impl Workspace {
                 let dirty = item.is_dirty(cx);
                 let stale = item.is_stale(cx);
                 let item_id = item.item_id();
-                let by_program = self.opened_by_program.contains(&item_id);
                 // With a split, the active pane's tab reads at full strength and the others'
                 // active tabs are muted, so the focused document is clear.
                 let strong = selected && (!split || focused_pane);
@@ -4574,9 +4447,6 @@ impl Workspace {
                             )
                     })
                     .cursor_pointer()
-                    .when(by_program, |tab| {
-                        tab.tip(studio_ui::ds::tooltip("Opened by another program"))
-                    })
                     .child(
                         h_flex()
                             .gap(px(studio_ui::ds::space::SM))
@@ -5993,12 +5863,6 @@ impl Render for Workspace {
             });
         }
         self.keep_focus_drawn(window, cx);
-        // A tab another program opened that has gone (closed, replaced as a preview, its graph
-        // closed) takes its mark with it, so the window stops listening for the person's keys.
-        if !self.opened_by_program.is_empty() {
-            let held: HashSet<EntityId> = self.tab_ids().into_iter().collect();
-            self.opened_by_program.retain(|id| held.contains(id));
-        }
         // As Zed's workspace does: the window's rem size is the UI font size, which every `ui`
         // size is relative to, and the root carries the UI font.
         let ui_font = theme_settings::setup_ui_font(window, cx);
@@ -6039,16 +5903,6 @@ impl Render for Workspace {
                 let index = this.pane(this.active_pane).map_or(0, |p| p.active);
                 this.close_item(index, window, cx);
             }))
-            .on_action(cx.listener(|this, action: &CloseTab, window, cx| {
-                this.close_tab(&action.tab, window, cx);
-            }))
-            // The person's key or click on a tab another program opened: the tab no longer says so.
-            .when(!self.opened_by_program.is_empty(), |root| {
-                root.capture_any_mouse_down(
-                    cx.listener(|this, _, window, cx| this.person_acted(window, cx)),
-                )
-                .capture_key_down(cx.listener(|this, _, window, cx| this.person_acted(window, cx)))
-            })
             .on_action(cx.listener(|this, _: &ActivateNextItem, window, cx| {
                 let (len, active) = this
                     .pane(this.active_pane)
@@ -6991,34 +6845,6 @@ pub fn workspace_for(window: &Window) -> Option<Entity<Workspace>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An error toast shown while an action runs is that action's decline, so a program that
-    /// ran it through the control socket hears why; a toast that tells of something done, or
-    /// any toast while no action is listened to, declines nothing (spec 055).
-    #[gpui::test]
-    fn an_error_toast_while_an_action_runs_is_its_decline(cx: &mut gpui::TestAppContext) {
-        cx.update(studio_theme::init_test);
-        let (workspace, cx) = cx.add_window_view(Workspace::new);
-        let shown = |kind, message: &'static str, cx: &mut gpui::VisualTestContext| {
-            cx.update(|_, cx| studio_actions::registry::listen(cx));
-            workspace.update(cx, |workspace, cx| workspace.show_toast(kind, message, cx));
-            cx.update(|_, cx| studio_actions::registry::declined(cx))
-        };
-        assert_eq!(
-            shown(ToastKind::Error, "The schema has no type Nope.", cx).as_deref(),
-            Some("The schema has no type Nope.")
-        );
-        assert_eq!(shown(ToastKind::Info, "Copied.", cx), None);
-        assert_eq!(shown(ToastKind::Success, "Saved.", cx), None);
-        workspace.update(cx, |workspace, cx| {
-            workspace.show_toast(ToastKind::Error, "Unlistened.", cx)
-        });
-        cx.update(|_, cx| studio_actions::registry::listen(cx));
-        assert_eq!(
-            cx.update(|_, cx| studio_actions::registry::declined(cx)),
-            None
-        );
-    }
 
     /// A modal standing in for a dialog whose write may be running.
     struct Busy {
@@ -10887,57 +10713,6 @@ mod tests {
                     ("people", Some(branch))
                 );
             }
-        });
-    }
-
-    /// CloseTab closes the tab it names wherever it is in the window: one of a graph open behind
-    /// closes there, and the graph shows without it. One behind with unsaved work, and one the
-    /// window does not have, are refused with why, which the control socket hears (spec 055).
-    #[gpui::test]
-    fn close_tab_closes_a_tab_of_a_graph_open_behind(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            studio_theme::init_test(cx);
-            studio_settings::init_test(cx);
-        });
-        let notes = idle_session("https://a.test", "notes", cx);
-        let people = idle_session("https://b.test", "people", cx);
-        let (workspace, cx) = cx.add_window_view(Workspace::new);
-        let split = |cx: &mut Context<Split>| Split {
-            field: cx.new(|_| Field),
-            part: cx.new(|_| Part { renders: 0 }),
-            caches: false,
-            focus_handle: cx.focus_handle(),
-        };
-        let (kept, closing, unsaved) = workspace.update_in(cx, |workspace, window, cx| {
-            workspace.graph_order.push(notes.entity_id());
-            workspace.subscribe_session(notes.clone(), cx);
-            let kept = workspace.add_item(window, cx, |_, cx| split(cx));
-            let closing = workspace.add_item(window, cx, |_, cx| split(cx));
-            let unsaved = workspace.add_item(window, cx, |_, cx| Unsaved {
-                focus_handle: cx.focus_handle(),
-            });
-            workspace.add_behind(people.clone(), None, cx);
-            workspace.show_graph(people.entity_id(), window, cx);
-            (kept, closing, unsaved)
-        });
-        let close = |id: EntityId, cx: &mut gpui::VisualTestContext| {
-            let tab = crate::workspace_snapshot::tab_id(id);
-            workspace.update_in(cx, |workspace, window, cx| {
-                studio_actions::registry::listen(cx);
-                workspace.close_tab(&tab, window, cx);
-                studio_actions::registry::declined(cx)
-            })
-        };
-        assert_eq!(close(closing.entity_id(), cx), None);
-        let declined = close(unsaved.entity_id(), cx).expect("unsaved work behind is refused");
-        assert!(declined.contains("unsaved work"), "{declined}");
-        assert!(declined.contains("studio::ShowListedGraph"), "{declined}");
-        let declined = close(EntityId::from(999_999u64), cx).expect("no such tab");
-        assert!(declined.contains("This window has no tab"), "{declined}");
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.show_graph(notes.entity_id(), window, cx);
-            let tabs: Vec<EntityId> = workspace.all_items().map(|item| item.item_id()).collect();
-            assert_eq!(tabs, [kept.entity_id(), unsaved.entity_id()]);
         });
     }
 

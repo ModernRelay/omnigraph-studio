@@ -124,52 +124,18 @@ impl SavedView {
 }
 
 /// A filter as the table holds it: a property or relationship key, an operator's key
-/// (`gq_language::FilterOp::key`) and its value (`null` for an operator that takes none). The
-/// one way a filter is written, in saved views, saved tabs and actions (spec 055). Each field
-/// is required, so a filter missing one is refused where it is read, never taken as another.
+/// (`gq_language::FilterOp::key`) and its value.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct SavedFilter {
     pub property: String,
-    /// One of [`FILTER_OPS`].
-    #[schemars(schema_with = "filter_op_schema")]
     pub op: String,
     pub value: serde_json::Value,
 }
 
-/// Every filter operator's key (`gq_language::FilterOp::key`), which the schema of a filter's
-/// `op` lists so that a caller that checks arguments refuses another (spec 055). This layer
-/// cannot see `gq_language`; `type_table`'s test holds the two alike.
-pub const FILTER_OPS: [&str; 20] = [
-    "eq",
-    "ne",
-    "lt",
-    "le",
-    "gt",
-    "ge",
-    "contains",
-    "starts_with",
-    "search",
-    "in",
-    "is_empty",
-    "is_not_empty",
-    "today",
-    "this_week",
-    "last_30_days",
-    "has_any",
-    "has_none",
-    "related_to",
-    "expr",
-    "where_related",
-];
-
-fn filter_op_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({"type": "string", "enum": FILTER_OPS})
-}
-
-/// An order as the table holds it: a property, ascending unless `descending`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct SavedSort {
     pub property: String,
-    #[serde(default)]
     pub descending: bool,
 }

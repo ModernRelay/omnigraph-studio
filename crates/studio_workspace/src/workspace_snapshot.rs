@@ -363,7 +363,7 @@ impl Workspace {
             })
             .collect();
         WindowSnapshot {
-            id: window_id(handle),
+            id: format!("window:{}", handle.window_id().as_u64()),
             focused,
             graph: shown.map(|session| session.overrides_key()),
             branch: shown.map(|session| session.branch.clone()),
@@ -388,16 +388,6 @@ impl Workspace {
     }
 }
 
-/// A window's id in the snapshot, `window:<n>`, for as long as Studio runs.
-pub fn window_id(window: AnyWindowHandle) -> String {
-    format!("window:{}", window.window_id().as_u64())
-}
-
-/// A tab's id in the snapshot, `tab:<n>`, for as long as Studio runs.
-pub fn tab_id(item: EntityId) -> String {
-    format!("tab:{}", item.as_u64())
-}
-
 /// A tab as the snapshot describes it: what it shows and how, never what it reads.
 fn describe_tab(item: &dyn ItemHandle, target: Option<&Target>, cx: &App) -> TabSnapshot {
     let link = match (item.link(cx), target) {
@@ -405,7 +395,7 @@ fn describe_tab(item: &dyn ItemHandle, target: Option<&Target>, cx: &App) -> Tab
         _ => None,
     };
     TabSnapshot {
-        id: tab_id(item.item_id()),
+        id: format!("tab:{}", item.item_id().as_u64()),
         thing: item.thing(cx),
         view: item.view_kind(cx),
         link,
