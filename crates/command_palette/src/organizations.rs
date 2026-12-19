@@ -57,16 +57,10 @@ pub fn create_command() -> String {
 }
 
 /// What a sign-in that could not start says, with the control plane called by its name: the
-/// reason is worded for any server (`oauth_client`), and here the server is Omnigraph Cloud, or
-/// another control plane.
+/// one wording a graph's page, the Graphs scope's sign-in row and Settings share
+/// ([`studio_workspace::open_failure::plane_words`]).
 pub fn plane_words(why: &str, cloud: bool) -> String {
-    let (capital, lower) = if cloud {
-        ("Omnigraph Cloud", "Omnigraph Cloud")
-    } else {
-        ("The control plane", "the control plane")
-    };
-    why.replace("The server", capital)
-        .replace("the server", lower)
+    studio_workspace::open_failure::plane_words(why, cloud)
 }
 
 /// What "No clusters" says: how a cluster is made, beside the command that makes it. Cloud's copy

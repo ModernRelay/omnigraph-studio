@@ -1835,6 +1835,84 @@ mod start_tests {
         assert_eq!(windows_graphs(cx), [vec!["knowledge".to_owned()]]);
     }
 
+    /// "Open a graph" asks before a graph leaves the list, and what Studio saved of it is
+    /// deleted only when the question is answered with ↵ or its Remove button: Esc ends the
+    /// question with the graph listed and its saved queries on disk, and the palette open (spec
+    /// 053, Corrections 37; constitution IV). Before, ↵ opened the graph and Esc closed the
+    /// palette.
+    #[gpui::test]
+    fn the_remove_question_deletes_what_was_saved_only_when_answered(cx: &mut TestAppContext) {
+        let (registry, _) = two_graphs(cx);
+        let knowledge = Address::server("http://127.0.0.1:8787", "knowledge").unwrap();
+        let strategy = Address::server("http://127.0.0.1:8787", "strategy").unwrap();
+        let saved = |address: &Address| {
+            let folder = studio_settings::queries_dir(&address.key());
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("people.gq");
+            std::fs::write(
+                &file,
+                "query people() { match { $p: Person } return { $p.name } }",
+            )
+            .unwrap();
+            file
+        };
+        let (kept_by_escape, removed_by_key) = (saved(&knowledge), saved(&knowledge));
+        let removed_by_button = saved(&strategy);
+        let (workspace, cx) = window_to_ask_in(cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("CommandPalette")),
+                gpui::KeyBinding::new("escape", menu::Cancel, Some("CommandPalette")),
+            ])
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            command_palette::open_graphs(workspace, command_palette::GraphsAt::Graphs, window, cx)
+        });
+        cx.run_until_parked();
+        let click = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let listed = |address: &Address, cx: &mut gpui::VisualTestContext| {
+            registry.read_with(cx, |registry, _| registry.lists(address))
+        };
+        // knowledge leads the list (one order: by place, then by graph), so it is highlighted.
+        click("graph-remove", cx);
+        assert!(cx.debug_bounds("graph-remove-yes").is_some(), "it asks");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("graph-remove-yes").is_none(),
+            "asked no more"
+        );
+        assert!(
+            cx.debug_bounds("palette-graph-panel").is_some(),
+            "the palette stays"
+        );
+        assert!(listed(&knowledge, cx) && kept_by_escape.is_file());
+        assert_eq!(windows_graphs(cx), Vec::<Vec<String>>::new(), "none opened");
+
+        click("graph-remove", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!listed(&knowledge, cx), "↵ removed it");
+        assert!(!removed_by_key.exists(), "and what was saved of it");
+        assert_eq!(windows_graphs(cx), Vec::<Vec<String>>::new(), "none opened");
+        assert!(
+            cx.debug_bounds("palette-graph-panel").is_some(),
+            "the palette stays"
+        );
+
+        // The highlight is on the graph that took its place; its question's button removes it.
+        assert!(listed(&strategy, cx) && removed_by_button.is_file());
+        click("graph-remove", cx);
+        click("graph-remove-yes", cx);
+        assert!(!listed(&strategy, cx) && !removed_by_button.exists());
+    }
+
     /// The list's Update, asked in the turn its graph's window is asked for: refused, as Remove
     /// is, so the window opening at the old address does not save under an address the list no
     /// longer holds.

@@ -89,6 +89,9 @@ pub enum OpenFailure {
     PlaneSignedOut,
     /// The control plane's sign-in is under way in the browser.
     PlaneSigningIn,
+    /// The control plane's sign-in could not start, or did not go through: `why`, as the sign-in
+    /// said it, the control plane called by its name ([`plane_words`]).
+    PlaneSignInFailed { why: String },
     /// The server or cluster knows the credential and refuses it this graph: its policy refuses
     /// the graph (a 403), it admits no one for the credential, or a control plane holding a
     /// sign-in gives this account nothing for the cluster. `principal`, whom the server resolved
@@ -147,6 +150,7 @@ impl OpenFailure {
             self,
             Self::PlaneSignedOut
                 | Self::PlaneSigningIn
+                | Self::PlaneSignInFailed { .. }
                 | Self::NoAccess { .. }
                 | Self::PlaneRefused { .. }
                 | Self::ServerSignIn { .. }
@@ -162,6 +166,8 @@ impl OpenFailure {
 pub enum Offer {
     /// Starts the control plane's sign-in in the browser.
     SignInToPlane,
+    /// Starts it again, after one that could not start or did not go through: "Try again".
+    TrySignInAgain,
     /// Signs in again as another account: to the control plane, or to the server's own sign-in.
     SignInAsAnotherAccount,
     /// Copies a request for access an admin can act on ([`access_request`]).
@@ -223,18 +229,14 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
         offers,
     };
     match failure {
-        OpenFailure::PlaneSignedOut => page(
-            IconName::UserCheck,
-            format!("Sign in to {at} to open {graph}"),
-            format!("{graph} is in a cluster {at} runs. Studio reaches it with your {at} account."),
-            vec![Offer::SignInToPlane, Offer::OpenGraph],
-        ),
-        OpenFailure::PlaneSigningIn => page(
-            IconName::UserCheck,
-            format!("Signing in to {at}"),
-            format!("Finish signing in in your browser. {graph} opens once you have."),
-            vec![Offer::CancelPlaneSignIn, Offer::OpenGraph],
-        ),
+        OpenFailure::PlaneSignedOut
+        | OpenFailure::PlaneSigningIn
+        | OpenFailure::PlaneSignInFailed { .. } => {
+            let mut page = sign_in_page(failure, at, Some(graph))
+                .expect("a page for each state of a control plane's sign-in");
+            page.offers.push(Offer::OpenGraph);
+            page
+        }
         OpenFailure::NoAccess {
             holder, readable, ..
         } => {
@@ -396,6 +398,91 @@ pub fn page(failure: &OpenFailure, graph: &str, place: &Place) -> Page {
     }
 }
 
+/// What a control plane's sign-in says and offers while Studio holds none for it, wherever it is
+/// asked for: on the page of a graph in one of its clusters (`graph`), and on the palette's own
+/// row for the control plane (no graph: its clusters are what the sign-in lists). One place, so
+/// the two cannot word a state differently. `None` for a failure that is not a sign-in's
+/// ([`plane_sign_in`] gives only these).
+pub fn sign_in_page(failure: &OpenFailure, plane: &str, graph: Option<&str>) -> Option<Page> {
+    let page = |title: String, text: String, offer: Offer| Page {
+        icon: IconName::UserCheck,
+        title,
+        text,
+        offers: vec![offer],
+    };
+    Some(match failure {
+        OpenFailure::PlaneSignedOut => page(
+            match graph {
+                Some(graph) => format!("Sign in to {plane} to open {graph}"),
+                None => format!("Sign in to {plane}"),
+            },
+            match graph {
+                Some(graph) => format!(
+                    "{graph} is in a cluster {plane} runs. Studio reaches it with your {plane} \
+                     account."
+                ),
+                None => format!(
+                    "Signs in to {plane} in your browser: its organizations' clusters are then \
+                     listed."
+                ),
+            },
+            Offer::SignInToPlane,
+        ),
+        OpenFailure::PlaneSigningIn => page(
+            format!("Signing in to {plane}"),
+            match graph {
+                Some(graph) => {
+                    format!("Finish signing in in your browser. {graph} opens once you have.")
+                }
+                None => "Finish signing in in your browser. Its organizations' clusters are \
+                         listed once you have."
+                    .to_owned(),
+            },
+            Offer::CancelPlaneSignIn,
+        ),
+        OpenFailure::PlaneSignInFailed { why } => page(
+            format!("Could not sign in to {plane}"),
+            why.clone(),
+            Offer::TrySignInAgain,
+        ),
+        _ => return None,
+    })
+}
+
+/// How `plane`'s sign-in stands while Studio holds none for it: signed out, under way in the
+/// browser, or one that could not start or did not go through, with its reason. `None` once a
+/// sign-in is held. The one decision a graph's page ([`plane_failure`]) and the palette's Graphs
+/// scope (a cluster graph's row, the control plane's own sign-in row) both ask.
+pub fn plane_sign_in(plane: &ControlPlane) -> Option<OpenFailure> {
+    let failed = |why: &str| OpenFailure::PlaneSignInFailed {
+        why: plane_words(why, plane.is_default()),
+    };
+    match plane.sign_in_state() {
+        // Under way, whatever was held before: signing in as another account too.
+        SignIn::Reading | SignIn::Waiting { .. } | SignIn::Finishing { .. } => {
+            Some(OpenFailure::PlaneSigningIn)
+        }
+        _ if plane.holds_sign_in() => None,
+        SignIn::SignedIn { .. } => None,
+        SignIn::Unavailable(refusal) => Some(failed(&refusal.why)),
+        SignIn::Offered { why: Some(why), .. } => Some(failed(why)),
+        SignIn::Offered { why: None, .. } | SignIn::NotOffered => Some(OpenFailure::PlaneSignedOut),
+    }
+}
+
+/// What a sign-in that could not start says, with the control plane called by its name: the
+/// reason is worded for any server (`oauth_client`), and here the server is Omnigraph Cloud, or
+/// another control plane.
+pub fn plane_words(why: &str, cloud: bool) -> String {
+    let (capital, lower) = if cloud {
+        ("Omnigraph Cloud", "Omnigraph Cloud")
+    } else {
+        ("The control plane", "the control plane")
+    };
+    why.replace("The server", capital)
+        .replace("the server", lower)
+}
+
 /// The request "Copy access request" copies: plain text an admin can act on, naming the graph
 /// by its id, where it is (the cluster, its organization and control plane, or the server), and
 /// whom to grant (the account, when the sign-in names it, and the principal the server resolved
@@ -478,20 +565,10 @@ pub fn plane_failure(connection: &Connection, refused: bool, cx: &App) -> Option
         .token_unread
         .as_ref()
         .and_then(|no| no.refusal.clone());
-    let signed_in = |plane: &ControlPlane| {
-        plane.holds_sign_in() || matches!(plane.sign_in_state(), SignIn::SignedIn { .. })
-    };
     Some(match plane {
-        // Signing in, or signed out: the sign-in decides, whatever the last token's cause.
-        Some(plane)
-            if matches!(
-                plane.sign_in_state(),
-                SignIn::Waiting { .. } | SignIn::Reading | SignIn::Finishing { .. }
-            ) =>
-        {
-            OpenFailure::PlaneSigningIn
-        }
-        Some(plane) if !signed_in(plane) => OpenFailure::PlaneSignedOut,
+        // Signing in, signed out, or a sign-in that failed: the sign-in decides, whatever the
+        // last token's cause.
+        Some(plane) if let Some(sign_in) = plane_sign_in(plane) => sign_in,
         // Signed in: why the control plane gave no data token, as it said it, not a guess.
         Some(plane) if let Some(refusal) = refusal => OpenFailure::PlaneRefused {
             refusal,
@@ -769,7 +846,7 @@ impl OpenFailureView {
         let session = self.session.clone();
         let connection = session.read(cx).connection.clone();
         match offer {
-            Offer::SignInToPlane => {
+            Offer::SignInToPlane | Offer::TrySignInAgain => {
                 if let Some(plane) = plane_of(connection.read(cx), cx) {
                     plane.update(cx, |plane, cx| plane.sign_in(cx));
                 }
@@ -1009,7 +1086,7 @@ pub fn label_of(offer: &Offer) -> (&'static str, ButtonStyle) {
         Offer::CopyAccessRequest => ("Copy access request", ButtonStyle::Filled),
         Offer::CancelPlaneSignIn | Offer::CancelServerSignIn => ("Cancel", ButtonStyle::Outlined),
         Offer::Token { .. } => ("Connect", ButtonStyle::Filled),
-        Offer::TryAgain => ("Try again", ButtonStyle::Filled),
+        Offer::TryAgain | Offer::TrySignInAgain => ("Try again", ButtonStyle::Filled),
         Offer::OpenGraph => ("Open a graph…", ButtonStyle::Outlined),
         Offer::OpenListed(_) => ("", ButtonStyle::Subtle),
     }
@@ -1442,6 +1519,46 @@ mod page_tests {
         );
         assert_eq!(page.offers, [Offer::SignInToPlane, Offer::OpenGraph]);
         assert!(!page.title.contains("01M5MD5TK0BBQHX7FPTXD8RQX7"));
+    }
+
+    /// A control plane's sign-in that could not start is said on the page of a graph in one of
+    /// its clusters, with its reason in the control plane's name and Try again; before, the
+    /// page asked for the sign-in as if none had been tried. The palette's row for the control
+    /// plane says the same words, from the same decision (spec 053, Corrections 37).
+    #[gpui::test]
+    fn a_sign_in_that_failed_is_said_with_its_reason(cx: &mut TestAppContext) {
+        let registry = studio(cx);
+        let session = refused(
+            &registry,
+            &Address::new(At::Cluster(cluster()), "gtm"),
+            Some(Unauthorized::TokenNeeded),
+            cx,
+        );
+        let plane = registry.read_with(cx, |registry, cx| registry.plane_at(CLOUD, cx).unwrap());
+        plane.update(cx, |plane, cx| {
+            plane.unavailable_for_test(
+                "The server's sign-in details could not be read: the connection was refused.",
+                cx,
+            )
+        });
+        let (page, _) = drawn(&session, cx);
+        assert_eq!(page.title, "Could not sign in to Omnigraph Cloud");
+        assert_eq!(
+            page.text,
+            "Omnigraph Cloud's sign-in details could not be read: the connection was refused."
+        );
+        assert_eq!(page.offers, [Offer::TrySignInAgain, Offer::OpenGraph]);
+        assert_eq!(label_of(&Offer::TrySignInAgain).0, "Try again");
+        let state = plane
+            .read_with(cx, |plane, _| plane_sign_in(plane))
+            .expect("no sign-in is held");
+        let row = sign_in_page(&state, "Omnigraph Cloud", None).expect("a sign-in's page");
+        assert_eq!(row.text, page.text);
+        assert_eq!(row.offers, [Offer::TrySignInAgain]);
+        // Only a sign-in's states have such a page; signed in, there is no state to say.
+        assert_eq!(sign_in_page(&OpenFailure::TokenNeeded, "x", None), None);
+        sign_in(&registry, cx);
+        assert_eq!(plane.read_with(cx, |plane, _| plane_sign_in(plane)), None);
     }
 
     /// Signs Omnigraph Cloud in, its organization `org_1` listed as until-labs.

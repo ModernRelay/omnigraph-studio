@@ -11,20 +11,23 @@
 //! graphs.
 //!
 //! ↵ opens a graph (added first when offered) in this window and ⌘↵ in a window of its own; the
-//! panel holds what fixes a graph that needs the person, or its name and removal.
+//! panel holds what fixes a graph that needs the person, and every listed graph's name and
+//! removal. The search field keeps the keyboard: a panel field takes it only when the person
+//! puts it there and gives it back when the highlight moves, and while the panel asks before a
+//! removal ↵ and Esc answer the question ([`CommandPalette::follow_highlight`]).
 
 use std::collections::HashSet;
 
 use control_client::{ClusterView, ControlError, Remedy};
 use editor::Editor;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, Focusable, SharedString, Subscription, Task,
-    Window,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, EntityId, Focusable, SharedString,
+    Subscription, Task, Window,
 };
 use graph_store::graph_list::{self, Address, At, Drift, Entry, Origin};
 use graph_store::{
-    ClusterIdentity, Connection, ConnectionRegistry, ConnectionWatch, ControlPlane, Found, Listing,
-    Organizations, ServerSource,
+    ClusterIdentity, Connection, ConnectionRegistry, ConnectionState, ConnectionWatch,
+    ControlPlane, Found, Listing, Organizations, ServerSource,
 };
 use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
 use studio_ui::ds::{self, Tipped as _, space};
@@ -55,6 +58,7 @@ impl Need {
                     | OpenFailure::ServerSignIn { waiting: false, .. } => "Sign in",
                     OpenFailure::PlaneSigningIn
                     | OpenFailure::ServerSignIn { waiting: true, .. } => "Signing in",
+                    OpenFailure::PlaneSignInFailed { .. } => "Sign-in failed",
                     OpenFailure::NoAccess { .. } | OpenFailure::PlaneRefused { .. } => "No access",
                     OpenFailure::TokenNeeded => "Needs a token",
                     OpenFailure::TokenRefused => "Token refused",
@@ -140,8 +144,13 @@ pub(crate) enum GraphRow {
     },
     /// The text typed in Add, when it reads as an address: ↵ looks at what answers there.
     AddAddress { url: String },
-    /// A control plane Studio holds with no sign-in: ↵ signs in.
-    SignIn { plane: Entity<ControlPlane> },
+    /// A control plane Studio holds with no sign-in: ↵ signs in. `state` is how its sign-in
+    /// stands ([`open_failure::plane_sign_in`]): signed out, under way in the browser, or one
+    /// that did not go through, which the row marks and its panel says as a graph's page does.
+    SignIn {
+        plane: Entity<ControlPlane>,
+        state: OpenFailure,
+    },
     /// Shows another view of the scope.
     Show(View),
     /// The recipe for a graph on this computer, while the list is empty (spec 029).
@@ -223,7 +232,7 @@ impl GraphRow {
             GraphRow::Offered { source, .. } | GraphRow::Server { source, .. } => {
                 Some(source.clone().into())
             }
-            GraphRow::SignIn { plane } if view == View::Add => {
+            GraphRow::SignIn { plane, .. } if view == View::Add => {
                 Some(format!("From {}", plane.read(cx).name()).into())
             }
             GraphRow::Show(View::Graphs) if view == View::Add => Some("Add a graph".into()),
@@ -295,7 +304,14 @@ impl GraphRow {
                 (Need::Failure(failure.clone()).mark().to_owned(), true)
             }
             GraphRow::AddAddress { .. } => ("Look up".into(), false),
-            GraphRow::SignIn { .. } => ("Sign in".into(), false),
+            // Signed out, what ↵ does; else the sign-in's state, as a graph's mark says it.
+            GraphRow::SignIn {
+                state: OpenFailure::PlaneSignedOut,
+                ..
+            } => ("Sign in".into(), false),
+            GraphRow::SignIn { state, .. } => {
+                (Need::Failure(state.clone()).mark().to_owned(), true)
+            }
             GraphRow::Show(_) | GraphRow::Local => (String::new(), false),
             GraphRow::Cluster { shown, .. } => (shown.meta.clone(), false),
             GraphRow::Note { .. } => (String::new(), false),
@@ -310,6 +326,9 @@ impl GraphRow {
         }
     }
 }
+
+/// How many buttons share the line of the panel's words; more go under them.
+const INLINE_BUTTONS: usize = 3;
 
 /// A connection that needs the person, as a row's panel acts on it: a listed graph's, or a
 /// server's added by its address that cannot list its graphs yet.
@@ -386,6 +405,19 @@ pub(crate) struct GraphsState {
     removing: Option<(Address, usize)>,
     /// The graph the panel names.
     naming: Option<Address>,
+    /// The row the panel's fields and its question are for, by its key: they stay with that
+    /// row ([`CommandPalette::follow_highlight`]).
+    panel_for: Option<String>,
+    /// The connection whose token the person just sent from the panel: a refusal of that token
+    /// puts the keyboard back in the field, once.
+    sent: Option<EntityId>,
+    /// Whether the panel as last drawn holds the token field, and the name field: one that has
+    /// the keyboard and is not drawn gives it back ([`CommandPalette::release_hidden_field`]).
+    token_drawn: bool,
+    label_drawn: bool,
+    /// What the panel last drew, for the tests.
+    #[cfg(test)]
+    pub(crate) drawn: Drawn,
     /// What the last action in the panel said, and whether it went wrong.
     said: Option<(SharedString, bool)>,
     /// What answers at an address typed, while Studio looks.
@@ -441,6 +473,12 @@ impl GraphsState {
             label,
             removing: None,
             naming: None,
+            panel_for: None,
+            sent: None,
+            token_drawn: false,
+            label_drawn: false,
+            #[cfg(test)]
+            drawn: Drawn::default(),
             said: None,
             probing: None,
             answered: None,
@@ -454,6 +492,87 @@ impl GraphsState {
         self.token.focus_handle(cx).is_focused(window)
             || self.label.focus_handle(cx).is_focused(window)
     }
+
+    /// What is typed in the token field, as a test reads it.
+    #[cfg(test)]
+    pub(crate) fn token_text(&self, cx: &App) -> String {
+        self.token.read(cx).text(cx)
+    }
+}
+
+/// What the panel last drew, as a test reads it: its state, its lines, its buttons by id with
+/// their words and whether each is off, and whether it holds the token field.
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Drawn {
+    pub(crate) status: Option<String>,
+    pub(crate) lines: Vec<String>,
+    pub(crate) buttons: Vec<(String, String, bool)>,
+    pub(crate) token: bool,
+}
+
+/// What a click on a panel's button runs.
+type Run = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// A button of the panel: its id, which a test finds it by, its words, and why it is off when
+/// it is.
+struct Act {
+    id: String,
+    label: String,
+    style: ButtonStyle,
+    off: Option<String>,
+    run: Option<Run>,
+}
+
+impl Act {
+    fn new(id: impl Into<String>, label: impl Into<String>, style: ButtonStyle) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            style,
+            off: None,
+            run: None,
+        }
+    }
+
+    /// Off while `why` is given, and saying it on itself (spec 053, the panel's rule 4): its
+    /// label without the "…" that says it asks first, then the reason as an aside, as a menu's
+    /// off entry says it; `tip` is the whole of it, for the tooltip.
+    fn off_while(mut self, why: Option<(&str, &str)>) -> Self {
+        if let Some((why, tip)) = why {
+            self.label = format!("{} ({why})", self.label.trim_end_matches('…'));
+            self.off = Some(tip.to_owned());
+        }
+        self
+    }
+
+    fn on_click(mut self, run: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.run = Some(Box::new(run));
+        self
+    }
+
+    fn button(self) -> ds::Button {
+        let button = ds::button(SharedString::from(self.id), self.label)
+            .style(self.style)
+            .disabled(self.off.is_some());
+        let button = match self.off {
+            Some(tip) => button.tip(ds::tooltip(tip)),
+            None => button,
+        };
+        match self.run {
+            Some(run) => button.on_click(run),
+            None => button,
+        }
+    }
+}
+
+/// Runs an offer of a control plane's sign-in on `plane`: its own row's, and a graph's of one
+/// of its clusters.
+fn run_plane_offer(plane: &Entity<ControlPlane>, offer: &Offer, cx: &mut App) {
+    plane.update(cx, |plane, cx| match offer {
+        Offer::CancelPlaneSignIn => plane.cancel_sign_in(cx),
+        _ => plane.sign_in(cx),
+    });
 }
 
 /// Whether `plane` holds a sign-in, or has one: what lists its clusters, as a graph's page
@@ -600,12 +719,13 @@ fn show_row(view: View, typed: &str, group: Group) -> (GraphRow, Candidate) {
 fn sign_in_rows(registry: &ConnectionRegistry, cx: &App, out: &mut Vec<(GraphRow, Candidate)>) {
     for plane in &registry.control_planes {
         let p = plane.read(cx);
-        if signed_in(p) {
+        let Some(state) = open_failure::plane_sign_in(p).filter(|_| !signed_in(p)) else {
             continue;
-        }
+        };
         out.push((
             GraphRow::SignIn {
                 plane: plane.clone(),
+                state,
             },
             Candidate {
                 label: format!("Sign in to {}", p.name()),
@@ -656,7 +776,8 @@ fn graph_rows(
                 (At::Cluster(cluster), None) => registry
                     .plane_at(&cluster.route, cx)
                     .filter(|plane| !signed_in(plane.read(cx)))
-                    .map(|_| Need::Failure(OpenFailure::PlaneSignedOut)),
+                    .and_then(|plane| open_failure::plane_sign_in(plane.read(cx)))
+                    .map(Need::Failure),
                 _ => None,
             });
         let name = entry.label.clone().unwrap_or_else(|| address.graph.clone());
@@ -1060,16 +1181,32 @@ fn cluster_rows(
 
 impl CommandPalette {
     /// Lists the Graphs scope's rows again: the list, a source, a connection or a sign-in
-    /// changed. The highlight stays on its row.
+    /// changed. The highlight stays on its row; when that row is gone (a graph removed, a
+    /// sign-in held), on the row that took its place, never back on the first.
     pub(crate) fn refresh_graphs(&mut self, cx: &mut Context<Self>) {
-        let selected = self.selected_key();
+        let (selected, at) = (self.selected_key(), self.selected);
         self.list_graphs(cx);
         self.update_matches(cx);
-        self.select_key(selected, cx);
+        let gone = selected.as_ref().is_some_and(|key| {
+            !self
+                .matches
+                .iter()
+                .any(|ranked| self.candidates[ranked.index].key == *key)
+        });
+        if gone {
+            self.select(at, cx);
+        } else {
+            self.select_key(selected, cx);
+        }
     }
 
     /// Lists the Graphs scope's rows for the text typed, which starts on its first match.
     pub(crate) fn graphs_for_text(&mut self, cx: &mut Context<Self>) {
+        // Text typed in the search is the person moving on: a refusal of the token they sent
+        // no longer takes the keyboard from it.
+        if let Some(state) = self.graphs.as_mut() {
+            state.sent = None;
+        }
         self.list_graphs(cx);
         self.update_matches(cx);
         if let Some(server) = self.graphs.as_mut().and_then(|state| state.answered.take()) {
@@ -1141,11 +1278,35 @@ impl CommandPalette {
         );
     }
 
+    /// The graph whose removal the panel asks about now: the highlighted row's, while its
+    /// question shows. ↵ and Esc answer the question then, and neither opens the graph.
+    pub(crate) fn removal_asked(&self) -> Option<&Address> {
+        let (asked, _) = self.graphs.as_ref()?.removing.as_ref()?;
+        match self.selected_graph_row()? {
+            GraphRow::Listed { address, .. } if address == asked => Some(asked),
+            _ => None,
+        }
+    }
+
+    /// Whether ↵ is the panel's now, whatever the scope: its question's, or a field's that has
+    /// the keyboard.
+    pub(crate) fn panel_takes_enter(&self, window: &Window, cx: &App) -> bool {
+        self.removal_asked().is_some()
+            || self
+                .graphs
+                .as_ref()
+                .is_some_and(|state| state.field_focused(window, cx))
+    }
+
     /// What ↵ does in the Graphs scope now, for its key hint, with whether ⌘↵ opens it in a
-    /// window of its own: a panel field's own button while the field has the keyboard, else
-    /// what the selected row runs ([`Self::run_graph_row`]). None where ↵ does nothing.
+    /// window of its own: the answer to the panel's question while it asks one, a panel field's
+    /// own button while the field has the keyboard, else what the selected row runs
+    /// ([`Self::run_graph_row`]). None where ↵ does nothing.
     pub(crate) fn enter_says(&self, window: &Window, cx: &App) -> Option<(&'static str, bool)> {
         let state = self.graphs.as_ref()?;
+        if self.removal_asked().is_some() {
+            return Some(("Remove", false));
+        }
         if state.token.focus_handle(cx).is_focused(window) {
             return Some(("Connect", false));
         }
@@ -1162,6 +1323,15 @@ impl CommandPalette {
             GraphRow::AddAddress { .. } => ("Look up", false),
             // Its panel's field and buttons act; the row itself opens nothing.
             GraphRow::Server { .. } => return None,
+            // A sign-in under way is cancelled from its panel; ↵ starts none over it.
+            GraphRow::SignIn {
+                state: OpenFailure::PlaneSigningIn,
+                ..
+            } => return None,
+            GraphRow::SignIn {
+                state: OpenFailure::PlaneSignInFailed { .. },
+                ..
+            } => ("Try again", false),
             GraphRow::SignIn { .. } => ("Sign in", false),
             GraphRow::Show(_) => ("Show", false),
             GraphRow::Cluster { expanded: true, .. } => ("Hide graphs", false),
@@ -1192,7 +1362,7 @@ impl CommandPalette {
                 self.open_address(&address, keep, window, cx);
             }
             GraphRow::AddAddress { url } => self.add_address(url, window, cx),
-            GraphRow::SignIn { plane } => plane.update(cx, |plane, cx| plane.sign_in(cx)),
+            GraphRow::SignIn { plane, .. } => plane.update(cx, |plane, cx| plane.sign_in(cx)),
             GraphRow::Show(view) => self.show_view(view, window, cx),
             GraphRow::Note { act: Some(act), .. } => act.run(cx),
             // The panel shows the recipe, the note's words and command, or what the server needs.
@@ -1379,8 +1549,55 @@ impl CommandPalette {
         }
     }
 
-    /// Whether ↵ belongs to a field of the panel: it keeps the token or the name typed.
-    pub(crate) fn confirm_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Keeps the panel's fields and its question with the row they are for (spec 053, "The
+    /// selected row's panel"). Once the highlight is on another row, the question and the
+    /// rename end, what was typed in the token field goes (a token is typed for one server and
+    /// must not reach another's), and a field that had the keyboard gives it back to the search
+    /// field, so the keys that move, filter and close work from wherever the highlight went.
+    pub(crate) fn follow_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.selected_key();
+        let Some(state) = self.graphs.as_mut() else {
+            return;
+        };
+        if state.panel_for == key {
+            return;
+        }
+        state.panel_for = key;
+        state.removing = None;
+        state.naming = None;
+        state.sent = None;
+        let held = state.field_focused(window, cx);
+        let token = state.token.clone();
+        if !token.read(cx).is_empty(cx) {
+            token.update(cx, |editor, cx| editor.set_text("", window, cx));
+        }
+        if held {
+            window.focus(&self.query.focus_handle(cx), cx);
+        }
+    }
+
+    /// Gives the keyboard back to the search field when a panel field has it and the panel no
+    /// longer draws that field (the server took the token, the graph left the list): a field
+    /// that is not on screen never keeps the keys.
+    pub(crate) fn release_hidden_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.graphs.as_ref() else {
+            return;
+        };
+        let hidden = (!state.token_drawn && state.token.focus_handle(cx).is_focused(window))
+            || (!state.label_drawn && state.label.focus_handle(cx).is_focused(window));
+        if hidden {
+            window.focus(&self.query.focus_handle(cx), cx);
+        }
+    }
+
+    /// Whether ↵ belongs to the panel: it answers the question asked (Remove), or keeps the
+    /// token or the name typed in the field that has the keyboard.
+    pub(crate) fn confirm_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.follow_highlight(window, cx);
+        if self.removal_asked().is_some() {
+            self.remove_asked(window, cx);
+            return true;
+        }
         let Some(state) = &self.graphs else {
             return false;
         };
@@ -1418,6 +1635,8 @@ impl CommandPalette {
             .token
             .update(cx, |editor, cx| editor.set_text("", window, cx));
         state.said = None;
+        // Should the server refuse it, the keyboard comes back to the field once.
+        state.sent = Some(connection.entity_id());
         let kept = ConnectionRegistry::global(cx).update(cx, |registry, cx| {
             registry.keep_token(&connection, token, cx)
         });
@@ -1483,6 +1702,31 @@ impl CommandPalette {
         cx.notify();
     }
 
+    /// Takes the graph the panel asks about out of the list: the question's Remove, and ↵
+    /// while it shows.
+    fn remove_asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((address, _)) = self.graphs.as_mut().and_then(|state| state.removing.take())
+        else {
+            return;
+        };
+        window.dispatch_action(Box::new(RemoveListedGraph { key: address.key() }), cx);
+        self.refresh_graphs(cx);
+    }
+
+    /// Ends the panel's question with nothing removed, when it asks one: Cancel, and Esc while
+    /// it shows.
+    pub(crate) fn cancel_question(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.follow_highlight(window, cx);
+        if self.removal_asked().is_none() {
+            return false;
+        }
+        if let Some(state) = self.graphs.as_mut() {
+            state.removing = None;
+        }
+        cx.notify();
+        true
+    }
+
     /// Runs an offer of the chosen graph's page, in the panel.
     fn run_offer(
         &mut self,
@@ -1511,14 +1755,14 @@ impl CommandPalette {
                 At::Server(_) => None,
             });
         match offer {
-            Offer::SignInToPlane | Offer::SignInAsAnotherAccount if plane.is_some() => {
+            Offer::SignInToPlane
+            | Offer::TrySignInAgain
+            | Offer::SignInAsAnotherAccount
+            | Offer::CancelPlaneSignIn
+                if plane.is_some() =>
+            {
                 if let Some(plane) = plane {
-                    plane.update(cx, |plane, cx| plane.sign_in(cx));
-                }
-            }
-            Offer::CancelPlaneSignIn => {
-                if let Some(plane) = plane {
-                    plane.update(cx, |plane, cx| plane.cancel_sign_in(cx));
+                    run_plane_offer(&plane, &offer, cx);
                 }
             }
             Offer::SignInToServer | Offer::SignInAsAnotherAccount => {
@@ -1567,12 +1811,15 @@ impl CommandPalette {
                 });
                 self.open_address(&other, false, window, cx);
             }
-            Offer::OpenGraph | Offer::SignInToPlane => {}
+            Offer::OpenGraph
+            | Offer::SignInToPlane
+            | Offer::TrySignInAgain
+            | Offer::CancelPlaneSignIn => {}
         }
     }
 
     /// A failure's part of the panel, as the graph's page offers it: its line, the token field
-    /// with Connect, and the other offers as buttons.
+    /// with Connect, and the other offers as buttons. Says whether it drew the token field.
     #[allow(clippy::too_many_arguments)]
     fn failure_parts(
         &self,
@@ -1580,45 +1827,37 @@ impl CommandPalette {
         name: &str,
         place: &Place,
         row: &GraphRow,
-        window: &mut Window,
         cx: &mut Context<Self>,
-        lines: &mut Vec<AnyElement>,
+        lines: &mut Vec<String>,
         rows: &mut Vec<AnyElement>,
-        buttons: &mut Vec<ds::Button>,
-    ) {
+        acts: &mut Vec<Act>,
+    ) -> bool {
         let Some(state) = self.graphs.as_ref() else {
-            return;
-        };
-        let text = |words: String| ds::text::meta(words).into_any_element();
-        let button = |id: &str, label: &str, style: ButtonStyle| {
-            ds::button(SharedString::from(id.to_owned()), label.to_owned()).style(style)
+            return false;
         };
         // The row above names the graph and its place, so the page's title
         // is not repeated: the row's mark says what is wrong, the page's
         // line what to know.
         let page = open_failure::page(failure, name, place);
-        lines.push(text(page.text.clone()));
+        lines.push(page.text.clone());
+        let mut token = false;
         for (index, offer) in page.offers.into_iter().enumerate() {
             match &offer {
                 Offer::OpenGraph => continue,
                 Offer::Token { .. } => {
-                    let focus = matches!(failure, OpenFailure::TokenRefused)
-                        && !state.field_focused(window, cx);
-                    if focus {
-                        window.focus(&state.token.focus_handle(cx), cx);
-                    }
+                    token = true;
                     let run = row.clone();
                     let connect = offer.clone();
                     rows.push(
                         ds::field_row(
-                            ds::field_frame(false, cx).child(ds::field_input(state.token.clone())),
-                            [
-                                button("graph-connect", "Connect", ButtonStyle::Filled).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.run_offer(connect.clone(), run.clone(), window, cx)
-                                    }),
-                                ),
-                            ],
+                            ds::field_frame(false, cx)
+                                .debug_selector(|| "graph-token".into())
+                                .child(ds::field_input(state.token.clone())),
+                            [ds::button("graph-connect", "Connect")
+                                .style(ButtonStyle::Filled)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run_offer(connect.clone(), run.clone(), window, cx)
+                                }))],
                         )
                         .into_any_element(),
                     );
@@ -1632,36 +1871,60 @@ impl CommandPalette {
             };
             let label = label.to_owned();
             let run = row.clone();
-            buttons.push(
-                button(&format!("graph-offer-{index}"), &label, style).on_click(cx.listener(
+            acts.push(
+                Act::new(format!("graph-offer-{index}"), label, style).on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.run_offer(offer.clone(), run.clone(), window, cx)
                     },
                 )),
             );
         }
+        token
     }
 
-    /// The chosen row's panel, under the list: what fixes a graph that needs the person, or its
-    /// name and removal; what an offer, a cluster or an address does.
+    /// The chosen row's panel, under the list: what fixes a graph that needs the person, and
+    /// its name and removal; what an offer, a cluster, a sign-in or an address does.
     pub(crate) fn render_graph_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if let Some(state) = self.graphs.as_mut() {
+            state.token_drawn = false;
+            state.label_drawn = false;
+            #[cfg(test)]
+            {
+                state.drawn = Drawn::default();
+            }
+        }
         let row = self.selected_graph_row()?.clone();
+        // A token the person just sent from this panel, refused: the keyboard goes back to the
+        // field, once, for another. Any other answer ends the wait. A field takes the keyboard
+        // by no other act of Studio's: a row merely highlighted never does.
+        if let Some(Failing {
+            connection: Some(connection),
+            failure,
+            ..
+        }) = row.failing(cx)
+            && let Some(state) = self.graphs.as_mut()
+            && state.sent == Some(connection.entity_id())
+        {
+            if matches!(failure, Some(OpenFailure::TokenRefused)) {
+                state.sent = None;
+                window.focus(&state.token.focus_handle(cx), cx);
+            } else if connection.read(cx).state != ConnectionState::Connecting {
+                state.sent = None;
+            }
+        }
         let state = self.graphs.as_ref()?;
-        let text = |words: String| ds::text::meta(words).into_any_element();
-        let button = |id: &str, label: &str, style: ButtonStyle| {
-            ds::button(SharedString::from(id.to_owned()), label.to_owned()).style(style)
-        };
         // The panel, in this order (spec 053, "The selected row's panel"): the row's state in a
         // few words, when it has one to say; what to know; the field rows that fix it; the
         // buttons. Nothing repeats the row above it.
         let mut status: Option<SharedString> = None;
-        let mut lines: Vec<AnyElement> = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
         let mut rows: Vec<AnyElement> = Vec::new();
-        let mut buttons: Vec<ds::Button> = Vec::new();
+        let mut acts: Vec<Act> = Vec::new();
+        let (mut token_drawn, mut label_drawn) = (false, false);
         match &row {
             GraphRow::Listed {
                 address,
@@ -1684,9 +1947,12 @@ impl CommandPalette {
                         GraphWindow::Free => None,
                     };
                 }
-                // Why a button that changes its address or list is off, on the button.
-                let held =
+                // Why a button that changes its address or list is off, on the button, and why
+                // that is in its tooltip.
+                let close = format!("close {name} in its window first");
+                let tip =
                     format!("Close {name} in its window first: its tabs are saved by address");
+                let held = open.then_some((close.as_str(), tip.as_str()));
                 if let Some((removing, queries)) = &state.removing
                     && removing == address
                 {
@@ -1695,77 +1961,63 @@ impl CommandPalette {
                         1 => " and its saved query".into(),
                         n => format!(" and its {n} saved queries"),
                     };
-                    lines.push(text(format!(
+                    lines.push(format!(
                         "Remove {name} from your graphs? Its tabs and drafts{queries} on this \
-                         computer are deleted with it. The graph itself is not touched."
-                    )));
-                    let key = address.key();
-                    buttons.push(
-                        button("graph-remove-yes", "Remove", ButtonStyle::Filled).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(state) = this.graphs.as_mut() {
-                                    state.removing = None;
-                                }
-                                window.dispatch_action(
-                                    Box::new(RemoveListedGraph { key: key.clone() }),
-                                    cx,
-                                );
-                                this.refresh_graphs(cx);
-                            }),
+                         computer are deleted with it. This cannot be undone. The graph itself \
+                         is not touched."
+                    ));
+                    acts.push(
+                        Act::new("graph-remove-yes", "Remove", ButtonStyle::Filled).on_click(
+                            cx.listener(|this, _, window, cx| this.remove_asked(window, cx)),
                         ),
                     );
-                    buttons.push(
-                        button("graph-remove-no", "Cancel", ButtonStyle::Outlined).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(state) = this.graphs.as_mut() {
-                                    state.removing = None;
-                                }
-                                cx.notify();
+                    acts.push(
+                        Act::new("graph-remove-no", "Cancel", ButtonStyle::Outlined).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.cancel_question(window, cx);
                             }),
                         ),
                     );
                 } else if state.naming.as_ref() == Some(address) {
-                    lines.push(text(format!("A name for {} here.", address.graph)));
+                    lines.push(format!("A name for {} here.", address.graph));
+                    label_drawn = true;
                     rows.push(
                         ds::field_row(
-                            ds::field_frame(false, cx).child(ds::field_input(state.label.clone())),
-                            [
-                                button("graph-name-save", "Save", ButtonStyle::Filled).on_click(
+                            ds::field_frame(false, cx)
+                                .debug_selector(|| "graph-name-field".into())
+                                .child(ds::field_input(state.label.clone())),
+                            [ds::button("graph-name-save", "Save")
+                                .style(ButtonStyle::Filled)
+                                .on_click(
                                     cx.listener(|this, _, window, cx| this.save_name(window, cx)),
-                                ),
-                            ],
+                                )],
                         )
                         .into_any_element(),
                     );
                 } else {
+                    // Remove sits among a changed source's choices as one of them; beside a
+                    // fix, or alone, it is quiet.
+                    let mut remove = ButtonStyle::Subtle;
                     match need {
                         Some(Need::Failure(failure)) => {
                             status = Some(need.as_ref().map_or("", Need::mark).into());
-                            self.failure_parts(
-                                failure,
-                                name,
-                                place,
-                                &row,
-                                window,
-                                cx,
-                                &mut lines,
-                                &mut rows,
-                                &mut buttons,
+                            token_drawn = self.failure_parts(
+                                failure, name, place, &row, cx, &mut lines, &mut rows, &mut acts,
                             );
                         }
                         Some(Need::Changed(drift)) => {
                             status = Some(need.as_ref().map_or("", Need::mark).into());
-                            lines.push(text(drift.says()));
+                            lines.push(drift.says());
+                            remove = ButtonStyle::Outlined;
                             if let Drift::Moved(_) = drift {
                                 let key = address.key();
-                                buttons.push(
-                                    button(
+                                acts.push(
+                                    Act::new(
                                         "graph-update",
                                         "Use the new address",
                                         ButtonStyle::Filled,
                                     )
-                                    .disabled(open)
-                                    .when(open, |button| button.tip(ds::tooltip(held.clone())))
+                                    .off_while(held)
                                     .on_click(cx.listener(
                                         move |_, _, window, cx| {
                                             window.dispatch_action(
@@ -1777,8 +2029,8 @@ impl CommandPalette {
                                 );
                             }
                             let kept = address.clone();
-                            buttons.push(
-                                button("graph-keep", "Keep", ButtonStyle::Outlined).on_click(
+                            acts.push(
+                                Act::new("graph-keep", "Keep", ButtonStyle::Outlined).on_click(
                                     cx.listener(move |_, _, _, cx| {
                                         ConnectionRegistry::global(cx).update(cx, |registry, cx| {
                                             registry.keep_entry(&kept, cx)
@@ -1786,89 +2038,97 @@ impl CommandPalette {
                                     }),
                                 ),
                             );
-                            let removed = address.clone();
-                            buttons.push(
-                                button("graph-remove", "Remove…", ButtonStyle::Outlined)
-                                    .disabled(open)
-                                    .when(open, |button| button.tip(ds::tooltip(held.clone())))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.ask_removal(removed.clone(), cx)
-                                    })),
-                            );
                         }
-                        None => {
-                            lines.push(text(origin.to_string()));
-                            let named = address.clone();
-                            buttons.push(
-                                button("graph-name", "Rename…", ButtonStyle::Subtle).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.ask_name(named.clone(), window, cx)
-                                    }),
-                                ),
-                            );
-                            let removed = address.clone();
-                            buttons.push(
-                                button("graph-remove", "Remove…", ButtonStyle::Subtle)
-                                    .disabled(open)
-                                    .when(open, |button| button.tip(ds::tooltip(held.clone())))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.ask_removal(removed.clone(), cx)
-                                    })),
-                            );
-                        }
+                        None => lines.push(origin.to_string()),
                     }
+                    // Every graph of the list can be named and taken out of it, whatever it
+                    // needs: one that will never connect again is removed here and nowhere
+                    // else.
+                    let named = address.clone();
+                    acts.push(
+                        Act::new("graph-name", "Rename…", ButtonStyle::Subtle).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.ask_name(named.clone(), window, cx)
+                            }),
+                        ),
+                    );
+                    let removed = address.clone();
+                    acts.push(
+                        Act::new("graph-remove", "Remove…", remove)
+                            .off_while(held)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ask_removal(removed.clone(), cx)
+                            })),
+                    );
                 }
             }
             GraphRow::Server { place, failure, .. } => {
                 status = Some(Need::Failure(failure.clone()).mark().into());
-                self.failure_parts(
+                token_drawn = self.failure_parts(
                     failure,
                     &place_words(place),
                     place,
                     &row,
-                    window,
                     cx,
                     &mut lines,
                     &mut rows,
-                    &mut buttons,
+                    &mut acts,
                 );
             }
-            GraphRow::Offered { .. } => lines.push(text(
-                "↵ adds it to your graphs and opens it; ⌘↵ in a window of its own.".into(),
-            )),
+            GraphRow::Offered { .. } => lines
+                .push("↵ adds it to your graphs and opens it; ⌘↵ in a window of its own.".into()),
             GraphRow::Served { here, .. } => {
                 if *here {
                     status = Some("Open in this window".into());
                 }
-                lines.push(text(
+                lines.push(
                     "Served by Studio's environment server (OMNIGRAPH_STUDIO_SERVER), and not in \
                      your graphs: ↵ opens it, ⌘↵ in a window of its own, and adds nothing."
                         .into(),
-                ));
+                );
             }
-            GraphRow::AddAddress { .. } => lines.push(text(
+            GraphRow::AddAddress { .. } => lines.push(
                 "↵ looks at what answers there: a server's graphs are then listed here, a \
                  control plane asks you to sign in."
                     .into(),
-            )),
-            GraphRow::Show(View::Add) => lines.push(text(
+            ),
+            GraphRow::Show(View::Add) => lines.push(
                 "What your control planes, your config file and the servers Studio reaches \
                  offer, or a server's or a control plane's address."
                     .into(),
-            )),
-            GraphRow::SignIn { plane } => lines.push(text(format!(
-                "Signs in to {} in your browser: its organizations' clusters are then listed.",
-                plane.read(cx).name()
-            ))),
+            ),
+            // The sign-in's state, as the page of a graph in one of the control plane's clusters
+            // says it: one decision and one wording for both
+            // ([`open_failure::plane_sign_in`], [`open_failure::sign_in_page`]).
+            GraphRow::SignIn {
+                plane,
+                state: sign_in,
+            } => {
+                let name = plane.read(cx).name();
+                if let Some(page) = open_failure::sign_in_page(sign_in, &name, None) {
+                    if *sign_in != OpenFailure::PlaneSignedOut {
+                        status = Some(Need::Failure(sign_in.clone()).mark().into());
+                    }
+                    lines.push(page.text);
+                    for (index, offer) in page.offers.into_iter().enumerate() {
+                        let (label, style) = open_failure::label_of(&offer);
+                        let plane = plane.clone();
+                        acts.push(
+                            Act::new(format!("sign-in-offer-{index}"), label, style)
+                                .on_click(move |_, _, cx| run_plane_offer(&plane, &offer, cx)),
+                        );
+                    }
+                }
+            }
             // A view's row says nothing of its own; what the last action said still shows.
             GraphRow::Show(_) if state.said.is_none() => return None,
             GraphRow::Show(_) => {}
             GraphRow::Local => {
-                lines.push(text(
+                lines.push(
                     "Paste this into your coding agent. It installs Omnigraph, makes a graph on \
                      this computer and opens it here."
                         .into(),
-                ));
+                );
                 rows.push(
                     ds::prompt_field("local-prompt", crate::first_run::PROMPT, cx)
                         .into_any_element(),
@@ -1876,10 +2136,10 @@ impl CommandPalette {
             }
             GraphRow::Cluster { cluster, .. } => {
                 if cluster.data_endpoint.is_none() {
-                    lines.push(text(
+                    lines.push(
                         "This cluster has no data endpoint yet, so it has no graphs to open."
                             .into(),
-                    ));
+                    );
                 }
                 let copies = [
                     ("Copy MCP link", cluster.mcp_url.clone()),
@@ -1890,8 +2150,8 @@ impl CommandPalette {
                     let Some(value) = value else {
                         continue;
                     };
-                    buttons.push(
-                        button(&format!("cluster-copy-{index}"), label, ButtonStyle::Subtle)
+                    acts.push(
+                        Act::new(format!("cluster-copy-{index}"), label, ButtonStyle::Subtle)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
                                 if let Some(state) = this.graphs.as_mut() {
@@ -1909,11 +2169,11 @@ impl CommandPalette {
                 act,
                 ..
             } => {
-                lines.push(text(says.clone()));
+                lines.push(says.clone());
                 if let Some(act) = act {
                     let act = act.clone();
-                    buttons.push(
-                        button("note-act", act.label, ButtonStyle::Filled)
+                    acts.push(
+                        Act::new("note-act", act.label, ButtonStyle::Filled)
                             .on_click(move |_, _, cx| act.run(cx)),
                     );
                 }
@@ -1923,8 +2183,8 @@ impl CommandPalette {
                     );
                 }
                 if *waitlist {
-                    buttons.push(
-                        button(
+                    acts.push(
+                        Act::new(
                             "note-waitlist",
                             crate::waitlist::JOIN,
                             ButtonStyle::Outlined,
@@ -1944,11 +2204,11 @@ impl CommandPalette {
                     );
                 }
             }
-            GraphRow::ClusterGraph { listed, .. } => lines.push(text(if *listed {
+            GraphRow::ClusterGraph { listed, .. } => lines.push(if *listed {
                 "↵ opens it.".into()
             } else {
                 "↵ adds it to your graphs and opens it.".into()
-            })),
+            }),
         }
         let said = state.said.clone().map(|(words, error)| {
             if error {
@@ -1957,15 +2217,43 @@ impl CommandPalette {
                 ds::text::meta(words).into_any_element()
             }
         });
+        // Buttons share the words' line when no field row comes between and they leave the
+        // words their room: at most three, none saying on itself why it is off. Else they go
+        // under the rows, and wrap.
+        let inline = rows.is_empty()
+            && acts.len() <= INLINE_BUTTONS
+            && acts.iter().all(|act| act.off.is_none());
         // One height and one corner where a field is: a panel that holds a field row draws its
         // buttons as the field's (`ds::control_button`), as a graph's page does; any other
         // panel's are the design system's own pills. The panel keeps its own inset, so its
         // corner stays concentric around them. Text sits on the fields' text edge.
-        let buttons: Vec<ds::Button> = if rows.is_empty() {
-            buttons
-        } else {
-            buttons.into_iter().map(ds::control_button).collect()
+        let fields = !rows.is_empty();
+        #[cfg(test)]
+        let drawn = Drawn {
+            status: status.as_ref().map(|status| status.to_string()),
+            lines: lines.clone(),
+            buttons: acts
+                .iter()
+                .map(|act| (act.id.clone(), act.label.clone(), act.off.is_some()))
+                .collect(),
+            token: token_drawn,
         };
+        let buttons: Vec<AnyElement> = acts
+            .into_iter()
+            .map(|act| {
+                let id = act.id.clone();
+                let button = act.button();
+                div()
+                    .flex_none()
+                    .debug_selector(move || id)
+                    .child(if fields {
+                        ds::control_button(button)
+                    } else {
+                        button
+                    })
+                    .into_any_element()
+            })
+            .collect();
         let text_edge = px(space::CONTROL_INSET);
         let words = (status.is_some() || !lines.is_empty()).then(|| {
             v_flex()
@@ -1975,14 +2263,21 @@ impl CommandPalette {
                 .px(text_edge)
                 .gap(px(space::XXS))
                 .children(status.map(ds::text::body))
-                .children(lines)
+                .children(lines.into_iter().map(ds::text::meta))
         });
-        // Buttons share the words' line when no field row comes between.
-        let (inline, below) = if rows.is_empty() {
+        let (inline, below) = if inline {
             (buttons, Vec::new())
         } else {
             (Vec::new(), buttons)
         };
+        if let Some(state) = self.graphs.as_mut() {
+            state.token_drawn = token_drawn;
+            state.label_drawn = label_drawn;
+            #[cfg(test)]
+            {
+                state.drawn = drawn;
+            }
+        }
         Some(
             ds::inset_panel(cx)
                 .debug_selector(|| "palette-graph-panel".into())
@@ -2008,7 +2303,16 @@ impl CommandPalette {
                 )
                 .children(rows)
                 .when(!below.is_empty(), |panel| {
-                    panel.child(h_flex().justify_end().gap(px(space::SM)).children(below))
+                    panel.child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(space::SM))
+                            // Under words alone, as far in from the end as the words are from
+                            // the start; under a field row, on the field's edge.
+                            .when(!fields, |below| below.px(text_edge).pb(px(space::XS)))
+                            .children(below),
+                    )
                 })
                 .children(said.map(|said| div().px(text_edge).py(px(space::XS)).child(said)))
                 .into_any_element(),
