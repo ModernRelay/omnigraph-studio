@@ -11,7 +11,7 @@
 //!
 // Written after zed-industries/zed crates/command_palette/src/command_palette.rs @ v1.27.0
 // (compared at v1.32.0, 53049128: only Zed's fuzzy matcher's options changed; unchanged at
-// v1.33.0-pre, 87d09998): the
+// v1.33.0-pre, 87d09998, and v1.33.0, 3b41dc26): the
 // palette lists `window.available_actions` captured from the previously focused element,
 // restores that focus, then dispatches. Studio does not depend on Zed's `picker`, which needs
 // `project` and `workspace`; the list, matching and persistence are Studio's own.

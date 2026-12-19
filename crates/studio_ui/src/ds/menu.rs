@@ -6,7 +6,8 @@
 //! a submenu anywhere within its padded bounds; it stays at v1.27.0: Zed's changes to
 //! v1.32.0 add submenus that hold a view, custom triggers and refreshing persistent submenus, and
 //! fix a bug those brought, and to v1.33.0-pre a parent key context for a menu's bindings, none
-//! of which Studio's menus have). Copyright Zed Industries, licensed
+//! of which Studio's menus have; the file is the same at v1.33.0, 3b41dc26).
+//! Copyright Zed Industries, licensed
 //! GPL-3.0-or-later as Studio is, and restyled after Tower's menus: a floating card with the
 //! modal's fill, hairline and shadow, rows 26 px high inset within its corner, the hovered or
 //! keyboard-highlighted row on a faint ink fill, quiet group headers and hairline separators. Its
