@@ -4,15 +4,18 @@ Studio depends on Zed's crates from git, all at one release tag, and on GPUI at 
 that tag pins (constitution XI). Zed's crates are not published to crates.io, and Zed's main
 branch changes daily, so the pin moves only on purpose.
 
-**Current pin:** `v1.33.0-pre` (commit `87d09998c57084dfd8e6316d350c5e71d17d0204`, a pre-release
-of 2026-12-09), with GPUI from zed-industries/gpui at revision
+**Current pin:** `v1.33.0` (commit `3b41dc26161f439597e42a189131869c46775d8c`, the stable release
+of 2026-12-16), with GPUI from zed-industries/gpui at revision
 `72729192efec27c9f1072f5fba3c272dc38ee2fa` (2026-12-09, GPUI 0.2.2), the one Zed's `Cargo.toml`
 names at that tag. Rust `1.100.0`, Zed's toolchain at that tag. GPUI requires macOS 12 or later
 (from Zed v1.27.0), which `script/bundle-mac` declares and `.cargo/config.toml` links for.
 
-The pin is a pre-release because v1.33.0 is the first Zed release that takes GPUI from GPUI's own
-repository, and Studio moved with it ahead of the stable release (expected about 2026-12-16).
-Move to `v1.33.0` once it is out: the steps below, with the GPUI revision that tag names.
+v1.33.0 is the first Zed release that takes GPUI from GPUI's own repository. Studio moved with it
+ahead of the stable release, to the pre-release `v1.33.0-pre` (`87d09998`, 2026-12-09), and from
+there to `v1.33.0` once it was out. The stable tag names the same GPUI revision and toolchain as
+the pre-release, and a later tree-sitter revision (`80e2aa24` for `cf5d3a63`, for a crash in
+incremental parsing, Zed #68294), which Studio names in four places: the `tree-sitter-language`
+patch, `query_editor` and both grammars.
 
 ## What Studio takes from Zed
 
