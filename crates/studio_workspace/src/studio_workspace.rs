@@ -46,7 +46,7 @@ use studio_actions::workspace::{
     ToggleInspector, TogglePinTab, ToggleSidebar, ToggleZoom,
 };
 use studio_actions::{ViewKind, ViewLink};
-use studio_settings::{BottomDockLayout, ServerEnvironment, StudioSettings};
+use studio_settings::{BottomDockLayout, StudioSettings};
 use studio_ui::ds::IconButton;
 use studio_ui::ds::Tipped;
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry, ContextMenuItem};
@@ -511,12 +511,6 @@ const TRAFFIC_LIGHTS_TOP: f32 = (HEADER_HEIGHT - 16.) / 2.;
 /// do not move on its first draw.
 pub fn traffic_light_position() -> Point<Pixels> {
     point(px(TRAFFIC_LIGHTS_LEFT), px(TRAFFIC_LIGHTS_TOP))
-}
-/// What the server at `url` is, as the settings say, kept by address (spec 020).
-fn environment_of(url: &str, cx: &App) -> ServerEnvironment {
-    cx.try_global::<StudioSettings>()
-        .and_then(|settings| settings.servers.get(url))
-        .map_or(ServerEnvironment::Unset, |server| server.environment)
 }
 
 /// A tab's view strip (spec 020): links to the other views of what it shows, the first thing in
@@ -3513,7 +3507,6 @@ impl Workspace {
         let shown = self.session.is_some();
         let hairline = studio_ui::ds::surface::rule(cx);
         let inspector_lit = self.inspector_shown();
-        let environment = self.server_environment(cx);
         let buttons = self.window_buttons;
         let close = |cx: &mut Context<Self>| {
             let this = cx.entity().downgrade();
@@ -3536,13 +3529,8 @@ impl Workspace {
             })
             .gap(px(studio_ui::ds::space::XS))
             .bg(studio_ui::ds::surface::status_bar(cx))
-            // Production is marked twice, by this line and the chip: a mode needs both to be seen.
-            .map(|strip| match environment {
-                Some(ServerEnvironment::Production) => strip
-                    .border_b_1()
-                    .border_color(studio_ui::ds::surface::error_border(cx)),
-                _ => strip.border_b_1().border_color(hairline),
-            })
+            .border_b_1()
+            .border_color(hairline)
             .map(|strip| match (left, lights_room(self.lights_shown)) {
                 (Some(left), _) => strip.child(left),
                 (None, Some(room)) => strip.child(div().w(px(room)).flex_none()),
@@ -3550,11 +3538,6 @@ impl Workspace {
             })
             .child(self.render_graph_switcher(cx))
             .children(self.render_branch(cx))
-            .children(environment.map(|environment| {
-                div()
-                    .debug_selector(|| "top-bar-environment".into())
-                    .child(self.render_environment(environment, cx))
-            }))
             .child(div().flex_1())
             .when(shown, |bar| {
                 bar.child(self.render_panel_buttons(PanelPosition::Bottom, cx))
@@ -3583,81 +3566,12 @@ impl Workspace {
             .children(right)
     }
 
-    /// What the shown graph's server is, by its address; none without a graph, and none for one
-    /// that has not opened: its page says why, and no mark beside it says where it would write.
-    fn server_environment(&self, cx: &App) -> Option<ServerEnvironment> {
-        let session = self.shown_opened(cx)?;
-        let url = &session.read(cx).connection.read(cx).server.url;
-        Some(environment_of(url, cx))
-    }
-
-    /// The shown graph, once it has opened: its schema read. The top bar's branch and
-    /// environment are a graph's that opened; one that did not has no branch to read.
+    /// The shown graph, once it has opened: its schema read. The top bar's branch is a graph's
+    /// that opened; one that did not has no branch to read.
     fn shown_opened(&self, cx: &App) -> Option<&Entity<GraphSession>> {
         self.session
             .as_ref()
             .filter(|session| matches!(session.read(cx).schema, Loadable::Loaded(_)))
-    }
-
-    /// The top bar's mark of what the server is, and the menu that says so. One not set reads as
-    /// not set, so an unconfigured production server never looks safe.
-    fn render_environment(
-        &self,
-        environment: ServerEnvironment,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let url = self
-            .session
-            .as_ref()
-            .map(|session| session.read(cx).connection.read(cx).server.url.clone())
-            .unwrap_or_default();
-        let color = match environment {
-            ServerEnvironment::Production => Color::Error,
-            ServerEnvironment::Staging => Color::Warning,
-            ServerEnvironment::Development | ServerEnvironment::Unset => Color::Muted,
-        };
-        // A server on this machine is a development one until the person says otherwise: shown,
-        // not saved, so the menu still sets one.
-        let label = match environment {
-            ServerEnvironment::Unset if graph_client::is_loopback(&url) => {
-                ServerEnvironment::Development.label()
-            }
-            ServerEnvironment::Unset => "Environment not set",
-            known => known.label(),
-        };
-        PopoverMenu::new("environment-menu")
-            .anchor(gpui::Anchor::TopLeft)
-            .attach(gpui::Anchor::BottomLeft)
-            .trigger(
-                studio_ui::ds::bar_button("environment", label)
-                    .style(ButtonStyle::Subtle)
-                    .color(color)
-                    .tip(studio_ui::ds::tooltip(
-                        "What this server is, which this bar marks",
-                    )),
-            )
-            .menu(move |window, cx| {
-                let url = url.clone();
-                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    menu = menu.header("This server is");
-                    for choice in ServerEnvironment::ALL {
-                        let url = url.clone();
-                        menu = menu.toggleable_entry(
-                            choice.label(),
-                            choice == environment,
-                            ui::IconPosition::Start,
-                            None,
-                            move |_, cx| {
-                                let url = url.clone();
-                                studio_settings::update(cx, move |settings| {
-                                    settings.servers.entry(url).or_default().environment = choice;
-                                });
-                            },
-                        );
-                    }
-                    menu
-                }))
-            })
     }
 
     /// The status bar's first button, as Zed's sidebar toggle: shows or hides the sidebar, its
@@ -7771,9 +7685,9 @@ mod tests {
         );
     }
 
-    /// A graph that did not open shows no branch and no environment in the top bar, and its
-    /// server, which answered, is not said to be connected: the switcher says the server
-    /// answered and why the graph did not open, as its page does. Once it opens, both show.
+    /// A graph that did not open shows no branch in the top bar, and its server, which
+    /// answered, is not said to be connected: the switcher says the server answered and why
+    /// the graph did not open, as its page does. Once it opens, the branch shows.
     #[gpui::test]
     fn a_graph_that_did_not_open_has_no_branch_and_is_not_said_connected(
         cx: &mut gpui::TestAppContext,
@@ -7817,7 +7731,6 @@ mod tests {
             "the page says why"
         );
         assert!(cx.debug_bounds("top-bar-branch").is_none());
-        assert!(cx.debug_bounds("top-bar-environment").is_none());
         let (color, state) = cx.update(|_, cx| graph_state(session.read(cx), cx));
         assert_eq!(color, Color::Warning);
         assert_eq!(
@@ -7836,7 +7749,6 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("top-bar-branch").is_some());
-        assert!(cx.debug_bounds("top-bar-environment").is_some());
         let (color, state) = cx.update(|_, cx| graph_state(session.read(cx), cx));
         assert_eq!(color, Color::Success);
         assert!(state.starts_with("Connected"), "{state}");
@@ -8298,31 +8210,6 @@ mod tests {
             let pane = workspace.pane(workspace.active_pane).expect("the pane");
             assert_eq!(pane.items.len(), 1);
             assert!(pane.is_preview(0), "and the source stays a preview");
-        });
-    }
-
-    /// A server is marked by its address, so renaming a target cannot reset production to unset,
-    /// and one nobody has named reads as not set.
-    #[gpui::test]
-    fn a_servers_environment_goes_by_its_address(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            let mut settings = StudioSettings::default();
-            settings.servers.insert(
-                "https://prod.example".into(),
-                studio_settings::ServerOverrides {
-                    environment: ServerEnvironment::Production,
-                    ..Default::default()
-                },
-            );
-            cx.set_global(settings);
-            assert_eq!(
-                environment_of("https://prod.example", cx),
-                ServerEnvironment::Production
-            );
-            assert_eq!(
-                environment_of("https://other.example", cx),
-                ServerEnvironment::Unset
-            );
         });
     }
 

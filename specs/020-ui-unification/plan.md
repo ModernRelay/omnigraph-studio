@@ -164,7 +164,7 @@ a branch, and Undo, which writes to the branch its delete was on (since 2026-11-
 
 | Region | Job | Never |
 |---|---|---|
-| Top | Which: server › graph › branch, and environment | Hidden, or only at the bottom |
+| Top | Which: server › graph › branch | Hidden, or only at the bottom |
 | Left | What: lists things to pick | Lists views; shows a picked thing's content |
 | Center | One view of one thing, in a tab | Holds lists that belong on the left |
 | Right | Describes what's selected in the active tab | A destination; a place to pick from |
@@ -574,7 +574,6 @@ Use this test for any new "how" control:
 | Data | The sidebar panel | Graph, as a panel name |
 | Graph | The thing you open | Panel, menu and command names |
 | Server | Where a graph lives | CLI target, environment |
-| Environment | Production, staging and so on | |
 | Inspector | Selection details only | |
 
 Tab titles name the view and the thing: "Tree: Ada", "Canvas: Person, Berlin", "Map", "Source". A
@@ -609,7 +608,7 @@ A restored session mustn't lose tabs, lose work or show errors.
 | First build: labeled navigation rows in the sidebar | The status bar's icons, as before | The requester's call: the selector was not the problem |
 
 The rest of the plan's rule stands: pick behavior, one History, double click means keep, the top
-bar, environment marking and the message ladder.
+bar and the message ladder. The environment marking went on 2026-12-19 (Decisions).
 
 ## Decisions
 
@@ -640,6 +639,7 @@ bar, environment marking and the message ladder.
 | Keep Tree in the center | Zed's Outline pattern, a side panel that follows | The person's direction. ⌥-click gives the same arrangement when wanted |
 | Keys by strip position | One letter per view | `cmd-alt-t` is taken, and the digits are free on all three platforms. A digit's view varies by thing, but the strip shows it |
 | Cards is last in a set's strip, and keeps its own filters once open (2026-11-23, spec 048) | Second, beside Table; a set fixed at opening, as a tree's is | Tree and Canvas keep ⌘⌥2 and ⌘⌥3 on a set as on a node. Cards has the table's filter bar, which a set fixed at opening could not have; it still never follows the tab it came from |
+| No environment marking: the top bar is server › graph › branch (2026-12-19) | The chip built on 2026-11-01: Production, Staging, Development or "Environment not set" after the branch, chosen from its menu and kept under the server's address in Studio's settings, with a red line under the bar for Production | Omnigraph has no such notion: nothing in the server's contract or the CLI's configuration says what kind a server is, so the chip repeated what one person had typed on one machine and changed nothing Studio did. The requester's call |
 
 ## Order of work
 
@@ -656,7 +656,7 @@ The cuts that are already done aren't repeated here.
 | 7 | Tree of a set, paged; Canvas of one node; Graph for results that link | Item 5 |
 | 8 | One History; pick and double-click rules everywhere | Item 5 |
 | 9 | Top bar | Real Linux and Windows builds checked first |
-| 10 | Environment marking; message ladder; copy sweep | Item 9 |
+| 10 | Message ladder; copy sweep. The environment marking built with them went on 2026-12-19 (Decisions) | Item 9 |
 
 Tree performance work (plan PRs 9, 10 and 12) continues as planned, with one thing to recheck: more
 than one walk can now be alive, so the baseline should measure two walks open at once.
@@ -759,6 +759,7 @@ No engine changes are needed, so nothing goes in `docs/deferred-engine-changes.m
 | 2026-11-14 | A result, History and a Review show their selection | `query_editor` `the_inspector_shows_a_results_selected_node_or_row` (a tab held at a commit and one at the head: a node cell names its node, held or read at the rows' commit; a value shows its row, the same view from another value of the row and another for another row; a run clears it) and `row_note` `a_row_reads_each_column_whole`; `history` `the_inspector_shows_the_selected_commit` (the newest from the start, the same view while it stays selected, its counts taken when read); `review` `the_inspector_shows_the_selected_changes_node_where_the_review_reads_it` (an added node at the reviewed head, a removed one at the fork, the workspace told once). Offscreen on `script/dev-server`: a query returning a node and three values, with the node's cell and then a value selected; History with each of its two commits selected; the review of `try-edits` with a removed node's card selected | Passed. The pictures show the node, the row ("Row 5 of 200", its list in full), each commit's facts and the removed node as it was at the fork. Review's edge cards and a result read by a statement were not driven |
 | 2026-11-15 | One click previews and a double click keeps in the Queries and Conversations lists too | `query_editor` `queries_panel::tests::a_click_previews_a_query_and_a_double_click_or_return_keeps_it` (a saved file and a stored query: one click asks for the preview tab, a double click and ↵ for one that stays); `agent_panel` `sessions_panel::tests::a_click_previews_a_conversation_and_a_double_click_keeps_it` and `panel::tests::a_draft_typed_in_a_conversation_tells_the_workspace` (a draft says the tab holds work, once, so the workspace keeps a preview tab written in); `studio_workspace` `a_tab_kept_by_name_is_not_replaced_by_the_next_preview` (`keep_tab`, which Ask and a conversation opened again to stay use) | Fixed. Both lists opened a tab that stayed on one click, so looking through them left a tab for each, where every other list previews. `OpenQueryFile` and `OpenConversation` gain `preview` (default false, so a key, a link and a restore still open to stay). Not checked in a window: no test here holds a real workspace with these lists, so that a conversation mid-turn in a preview tab stays rests on the three pieces above |
 | 2026-11-18 | A conversation mid-turn in a preview tab is not replaced by the next preview | `agent_panel` `panel::tests::a_conversation_mid_turn_keeps_its_preview_tab` (a real workspace: conversations opened as previews with `open_session`; an idle one gives way, one whose agent is on a turn stays with the next beside it and stays once the turn ends, and its tab does not say it holds unsaved work); `studio_workspace` `a_preview_that_keeps_itself_is_not_replaced` (`Item::keeps_preview`, asked when a preview would be replaced and when the tab says it changed). The first fails with the turn taken out of `AgentPanel::keeps_preview` (checked: the tab mid-turn was replaced) | Fixed. The row above rested the case on the draft: a draft told the workspace the tab held work, and the workspace kept it on that event. A turn that started with no draft seen first was not work, so the next preview took the tab's place and its agent stopped mid-turn. A running turn now keeps the tab through `keeps_preview`, which is not `is_dirty`: closing a conversation mid-turn still does not ask |
+| 2026-12-19 | Without the environment marking the top bar reads server › graph › branch, and a settings file that still says what a server was loads without a word | `studio_workspace` `a_graph_that_did_not_open_has_no_branch_and_is_not_said_connected` (the bar's branch, with no chip beside it); `studio_settings` `a_server_that_still_names_its_environment_loads_and_keeps_its_settings` (three servers as the chip wrote them and one kind it never offered: nothing reported, the certificate authority kept, a change written into the file keeps the line, and another unknown key of a server's is still said); `document` `a_retired_setting_is_matched_whole_from_the_root` | Pass |
 | | The inspector's rules on Linux and Windows | Real builds | **Not run.** Space and ⌘⌥B are bound in all three keymaps; only macOS drew a frame |
 | | The top bar is right on Linux and Windows | Real builds | **Not run.** Compiled by CI only; whether those platforms draw window controls in it is unknown |
 | | The rule improves prediction | Prediction test | **Not run. No users have seen any of this** |
@@ -813,6 +814,13 @@ The first four record changes to the draft before it was built.
   relationship a field a card can show, read as the table's relationship column is, by code the
   two now share (`relations.rs`). Slice 7 (2026-11-23) gave the tab the table's "Filter in words"
   field (`words_field.rs`), whose answer sets its filters and its order.
+- 2026-12-19 · The environment marking went, at the requester's call: the chip after the branch
+  (Production, Staging, Development, "Environment not set"), its menu, and the red line under
+  the bar for Production. Omnigraph has no notion of an environment, in the server's contract or
+  in the CLI's configuration, so the chip said only what one person had typed on one machine.
+  The top bar is server › graph › branch. The settings' `servers` section stays, for a server's
+  certificate authority; a file that still holds `servers."<address>".environment` loads as
+  before, and the key is not reported (`studio_settings` `document::RETIRED`).
 
 ## What this branch leaves open
 
