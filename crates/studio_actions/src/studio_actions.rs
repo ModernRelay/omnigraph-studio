@@ -337,7 +337,7 @@ pub mod workspace {
         #[serde(default)]
         pub beside: bool,
     }
-    entry!(OpenViewAt: agents(AgentEffect::Window));
+    entry!(OpenViewAt: person(Window));
 
     actions!(
         studio,
@@ -362,9 +362,9 @@ pub mod workspace {
             /// with the `perf` feature.
             ToggleFrameOverlay: person(Window),
             /// Go back to the previous location.
-            GoBack: agents(AgentEffect::Window),
+            GoBack: person(Window),
             /// Go forward to the next location.
-            GoForward: agents(AgentEffect::Window),
+            GoForward: person(Window),
             /// Quit Studio.
             Quit: person(Outside),
             /// Close the active tab.
@@ -421,7 +421,7 @@ pub mod workspace {
     pub struct OpenLink {
         pub url: String,
     }
-    entry!(OpenLink: agents(AgentEffect::Window).unbound());
+    entry!(OpenLink: person(Window).unbound());
 
     /// Open a graph of your list, by its address's key (spec 053): in this window, or in a
     /// window of its own with `new_window`. A graph a window has open already is shown there.
@@ -432,7 +432,7 @@ pub mod workspace {
         #[serde(default)]
         pub new_window: bool,
     }
-    entry!(OpenListedGraph: agents(AgentEffect::Window).unbound());
+    entry!(OpenListedGraph: person(Window).unbound());
 
     /// Take a graph out of your list, by its address's key, and delete what Studio keeps of it
     /// on this computer: its tabs, drafts and saved queries. The graph itself is not touched.
@@ -552,21 +552,21 @@ pub mod graph {
             /// Open the commit history.
             OpenHistory: person(Window).unbound(),
             /// Show what the active tab shows as a table.
-            OpenAsTable: agents(AgentEffect::Window).unbound(),
+            OpenAsTable: person(Window).unbound(),
             /// Show what the active tab shows as a page.
-            OpenAsPage: agents(AgentEffect::Window).unbound(),
+            OpenAsPage: person(Window).unbound(),
             /// Show what the active tab shows as a tree of its relationships.
-            OpenAsTree: agents(AgentEffect::Window).unbound(),
+            OpenAsTree: person(Window).unbound(),
             /// Show what the active tab shows on a canvas.
-            OpenAsCanvas: agents(AgentEffect::Window).unbound(),
+            OpenAsCanvas: person(Window).unbound(),
             /// Show the schema as a map.
-            OpenAsMap: agents(AgentEffect::Window).unbound(),
+            OpenAsMap: person(Window).unbound(),
             /// Show the schema's source.
-            OpenAsSource: agents(AgentEffect::Window).unbound(),
+            OpenAsSource: person(Window).unbound(),
             /// Show this branch's review against main.
-            OpenAsReview: agents(AgentEffect::Window).unbound(),
+            OpenAsReview: person(Window).unbound(),
             /// Show this branch's commits.
-            OpenAsHistory: agents(AgentEffect::Window).unbound(),
+            OpenAsHistory: person(Window).unbound(),
             /// Create a branch from the current branch.
             CreateBranch: person(Graph).unbound(),
             /// Delete the current branch.
@@ -578,7 +578,7 @@ pub mod graph {
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = studio_graph)]
     pub struct OpenAsCards;
-    entry!(OpenAsCards: agents(AgentEffect::Window).unbound());
+    entry!(OpenAsCards: person(Window).unbound());
 
     /// Open a node or edge type's table.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -785,7 +785,7 @@ pub mod graph {
         #[serde(default)]
         pub preview: bool,
     }
-    entry!(OpenSavedView: agents(AgentEffect::Window).unbound());
+    entry!(OpenSavedView: person(Window).unbound());
 
     /// Put back a view that was deleted, where it was in its graph's list (spec 024). Offered
     /// by the toast a delete leaves.

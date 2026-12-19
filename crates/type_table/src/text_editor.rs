@@ -550,11 +550,21 @@ impl TextEditor {
                     )
                     .into_any_element(),
             ),
+            // A long notice gives way, so the view's switch and Save keep their place; it is
+            // read whole in its tooltip.
             State::Failed(notice) => Some(
                 h_flex()
+                    .id("text-notice")
+                    .min_w_0()
+                    .flex_shrink(1.)
                     .gap(px(studio_ui::ds::space::SM))
                     .child(studio_ui::ds::dot(notice.tone.color()))
-                    .child(studio_ui::ds::text::muted(notice.message.clone()))
+                    .child(
+                        studio_ui::ds::text::muted(notice.message.clone())
+                            .single_line()
+                            .truncate(),
+                    )
+                    .tip(studio_ui::ds::tooltip(notice.message.clone()))
                     .into_any_element(),
             ),
         };

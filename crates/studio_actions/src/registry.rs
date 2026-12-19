@@ -4,7 +4,7 @@
 //!
 //! A Studio action declares its entry where the action is declared: after a colon in Studio's
 //! `actions!`, or with `entry!` after its struct (`studio_actions.rs`). An action
-//! Studio links from Zed is its owner's row in [`ZED_OWNERS`], and only the person runs it.
+//! Studio links from Zed is its owner's row in [`ZED_OWNERS`].
 //!
 //! The palette lists by [`palette`] and [`is_available`], the keymap test reads
 //! [`Entry::key`], and [`dispatch`] runs an action by name. None keeps a list of its own.
@@ -29,58 +29,6 @@ pub enum Effect {
     Outside,
     /// A graph: a commit, a branch made or deleted, a merge.
     Graph,
-}
-
-/// The effects that an action offered to agents can have. None writes a graph, and none reaches
-/// outside the window except to saved views. An action that agents reach is written
-///
-/// ```
-/// use studio_actions::registry::{AgentEffect, Reach};
-/// let _ = Reach::Agents(AgentEffect::Window);
-/// ```
-///
-/// and there is no way to write one that writes a graph:
-///
-/// ```compile_fail
-/// use studio_actions::registry::{Effect, Reach};
-/// let _ = Reach::Agents(Effect::Graph);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AgentEffect {
-    /// Only what a window shows.
-    Window,
-    /// Studio's saved views.
-    Views,
-}
-
-impl From<AgentEffect> for Effect {
-    fn from(effect: AgentEffect) -> Self {
-        match effect {
-            AgentEffect::Window => Effect::Window,
-            AgentEffect::Views => Effect::Views,
-        }
-    }
-}
-
-/// Who may run an action, with what it changes. The two are declared together, and `Agents`
-/// takes only an [`AgentEffect`], so an action that writes a graph cannot reach agents however
-/// it is declared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Reach {
-    /// The person alone: keys, menus, the palette and the views.
-    Person(Effect),
-    /// Agents too, through the door (spec 055, step 3), as well as the person.
-    Agents(AgentEffect),
-}
-
-impl Reach {
-    /// What the action changes, whoever runs it.
-    pub fn effect(self) -> Effect {
-        match self {
-            Reach::Person(effect) => effect,
-            Reach::Agents(effect) => effect.into(),
-        }
-    }
 }
 
 /// Whether the command palette lists an action where it is available.
@@ -116,32 +64,27 @@ pub enum Available {
     When(&'static str),
 }
 
-/// One action's entry: what GPUI does not know of it. Build one with [`person`] or [`agents`],
-/// then [`internal`](Entry::internal), [`unbound`](Entry::unbound) and
-/// [`when`](Entry::when) where it differs from the usual.
+/// One action's entry: what GPUI does not know of it. Build one with [`person`], then
+/// [`internal`](Entry::internal), [`unbound`](Entry::unbound) and [`when`](Entry::when) where
+/// it differs from the usual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Entry {
-    reach: Reach,
+    effect: Effect,
     palette: Palette,
     key: Key,
     available: Available,
 }
 
-/// An entry the person alone may run. It is listed in the palette, has a default key, and is
-/// available wherever GPUI's dispatch reaches it.
+/// An entry for an action the person runs, by what it changes. It is listed in the palette, has
+/// a default key, and is available wherever GPUI's dispatch reaches it.
 pub const fn person(effect: Effect) -> Entry {
-    Entry::new(Reach::Person(effect))
-}
-
-/// An entry that agents may run as well as the person.
-pub const fn agents(effect: AgentEffect) -> Entry {
-    Entry::new(Reach::Agents(effect))
+    Entry::new(effect)
 }
 
 impl Entry {
-    const fn new(reach: Reach) -> Self {
+    const fn new(effect: Effect) -> Self {
         Self {
-            reach,
+            effect,
             palette: Palette::Listed,
             key: Key::Default,
             available: Available::Focus,
@@ -167,12 +110,8 @@ impl Entry {
         self
     }
 
-    pub fn reach(&self) -> Reach {
-        self.reach
-    }
-
     pub fn effect(&self) -> Effect {
-        self.reach.effect()
+        self.effect
     }
 
     pub fn palette(&self) -> Palette {
@@ -189,9 +128,8 @@ impl Entry {
 }
 
 /// The owners of the Zed actions that Studio links (the part of an action's name before `::`),
-/// each with the palette's rule for its actions. Only the person runs them. A Zed pin that
-/// brings a new owner fails the registry test (`crates/studio/tests/registry.rs`) until the
-/// owner has a row here. An owner that has only old names, kept for keymaps, has no row.
+/// each with the palette's rule for its actions. A Zed pin that brings a new owner fails the
+/// registry test (`crates/studio/tests/registry.rs`) until the owner has a row here. An owner that has only old names, kept for keymaps, has no row.
 pub const ZED_OWNERS: &[(&str, Palette)] = &[
     ("action", Palette::Listed),
     ("agent", Palette::Listed),
@@ -247,7 +185,7 @@ pub const ZED_OWNERS: &[(&str, Palette)] = &[
 /// What a declaration beside an action names: `use crate::registry::prelude::*`.
 pub(crate) mod prelude {
     pub(crate) use super::Effect::{Graph, Outside, Views, Window};
-    pub(crate) use super::{AgentEffect, agents, person};
+    pub(crate) use super::person;
 }
 
 /// One Studio action's entry as declared beside it, which `inventory` collects.
@@ -431,13 +369,12 @@ mod tests {
     use crate::update::{CheckForUpdates, RestartToUpdate, ViewReleaseNotes};
     use crate::workspace::ToggleCommandPalette;
 
-    /// An entry says who may run its action and what it changes, and the palette's, the key's
-    /// and availability's usual values unless it says otherwise.
+    /// An entry says what its action changes, and the palette's, the key's and availability's
+    /// usual values unless it says otherwise.
     #[test]
     fn an_entry_is_read_by_its_gpui_name() {
         use gpui::Action as _;
         let open = entry(OpenSavedView::name_for_type()).unwrap();
-        assert_eq!(open.reach(), Reach::Agents(AgentEffect::Window));
         assert_eq!(open.effect(), Effect::Window);
         assert_eq!(open.key(), Key::Unbound);
         assert_eq!(open.palette(), Palette::Listed);
@@ -447,27 +384,10 @@ mod tests {
             Some(Palette::Internal)
         );
         assert_eq!(
-            entry(OpenAsCards::name_for_type()).map(Entry::reach),
-            Some(Reach::Agents(AgentEffect::Window))
+            entry(OpenAsCards::name_for_type()).map(Entry::effect),
+            Some(Effect::Window)
         );
         assert!(entry("studio::NoSuchAction").is_none());
-    }
-
-    /// No entry that agents reach writes a graph, or reaches outside the window but to saved
-    /// views. The types already rule it out; this reads it back from every entry.
-    #[test]
-    fn no_entry_that_agents_reach_writes_a_graph() {
-        let mut agents = 0;
-        for (name, entry) in entries() {
-            if let Reach::Agents(_) = entry.reach() {
-                agents += 1;
-                assert!(
-                    matches!(entry.effect(), Effect::Window | Effect::Views),
-                    "{name}"
-                );
-            }
-        }
-        assert!(agents > 0);
     }
 
     /// The palette lists an action by its entry, else its Zed owner's row, and leaves out one
