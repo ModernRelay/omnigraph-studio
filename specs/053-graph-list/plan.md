@@ -155,9 +155,11 @@ Studio keeps its list in `graphs.json` in its data directory:
 - **Adding**: from a source in Open a graph's Add view (the palette's Graphs scope), or by an
   address typed there ("Add by address"). The
   first run adds `server:http://127.0.0.1:8787/<graph>` as a `manual` entry.
-- **Removing** asks: "Remove Knowledge (prod) from your graphs? Its tabs, drafts and 3 saved
-  queries on this computer are deleted with it. The graph itself is not touched." · Remove ·
-  Cancel.
+- **Removing** asks: "Remove Knowledge (prod) from your graphs? Its tabs and drafts and its 3
+  saved queries on this computer are deleted with it. This cannot be undone. The graph itself is
+  not touched." · Remove · Cancel. Studio cannot put the tabs, drafts and saved queries back, so
+  the question says so, and it is answered with ↵ or its button (constitution IV): while it
+  shows, ↵ removes and Esc ends the question (The selected row's panel).
 
 ### Moving what Studio saved before
 
@@ -229,16 +231,21 @@ in Add.
 
 | View | Rows | ↵ |
 |---|---|---|
-| Graphs | Your graphs: each entry, named by its label or id and by where it lives ("Organization · cluster", or a server's host and port), marked only when it needs the person: Sign in, Needs a token, Token refused, No access, Not answering, Address changed, Gone from config, Cluster made again. Then a control plane to sign in to, Browse clusters by organization, while the list is empty the recipe for a graph on this computer (spec 029), and Add a graph… ("Add <address>…" when the text typed reads as one) | Opens it; signs in; shows the view, carrying an address typed to Add, which looks at it at once |
+| Graphs | Your graphs: each entry, named by its label or id and by where it lives ("Organization · cluster", or a server's host and port), marked only when it needs the person: Sign in, Signing in, Sign-in failed, Needs a token, Token refused, No access, Not answering, Address changed, Gone from config, Cluster made again. Then a control plane to sign in to, its row marked while its sign-in is under way (Signing in) or did not go through (Sign-in failed), Browse clusters by organization, while the list is empty the recipe for a graph on this computer (spec 029), and Add a graph… ("Add <address>…" when the text typed reads as one) | Opens it; signs in; shows the view, carrying an address typed to Add, which looks at it at once |
 | Add | All graphs (back); the text typed when it reads as an address; under each source, a server that asks for a token or a sign-in before it lists its graphs, then ("From Omnigraph Cloud", "From your config file", "From <server>") what it offers that the list does not hold; under its control plane, a sign-in that lists more | Goes back; looks at the address, then lists a server's graphs under it or asks to sign in to a control plane; adds a graph and opens it; signs in |
 | Clusters | All graphs (back); each signed-in control plane's organizations and their clusters | See below |
 
 Under the list, the chosen row's panel holds what the graph's page would offer, from the same
 decision (`open_failure::connection_failure`, `page`): the sign-in, the token field and
-Connect with the command that hands Studio a token, Copy access request, Try again; for a
-changed source Use the new address, Keep and Remove…; for a graph that needs nothing, where
-it came from, Rename… and Remove…, which asks first. A graph open in a window keeps its address
-and its place until it is closed (Correction 16). Browse clusters lists each signed-in control
+Connect, Copy access request, Try again; for a changed source Use the new address and Keep; for
+a graph that needs nothing, where it came from. Every graph of the list, whatever it needs,
+also offers Rename… and Remove…, which asks first: a graph that will never connect again leaves
+the list here (Correction 37). A graph open in a window keeps its address and its place until
+it is closed (Correction 16). A control plane's own row says how its sign-in stands, from the
+decision and in the words of the page of a graph in one of its clusters
+(`open_failure::plane_sign_in`, `sign_in_page`): signed out, with Sign in; under way in the
+browser, "Signing in", with Cancel; and one that could not start or did not go through,
+"Sign-in failed", with its reason and Try again. Browse clusters lists each signed-in control
 plane's organizations and their clusters in its order; ↵ on a cluster shows its graphs, and its
 panel copies its MCP link, endpoint and id. The app runs opening, removing and updating by the
 address's key (`OpenListedGraph`, `RemoveListedGraph`, `UpdateListedGraph`), where windows and
@@ -254,16 +261,38 @@ repeats the row above it (its name and place):
 2. What to know: the page's line, a drift's words, where the graph came from.
 3. Field rows (`ds::field_row`): the token field with Connect, a name with Save, a command to
    copy (`ds::command_field`, cut in the middle on screen so its start and the address show).
-4. Buttons, at a control's height and corner (`ds::control_button`): on the state's line when no
-   field row comes between, centred on the words and as far in from the end as the words are
-   from the start; else under the rows. A control button always shows its frame: one with no
-   fill draws as an outline, so its label never floats in an edge nobody sees. A button that
-   cannot act now is off and says why on itself ("Close … in its window first").
+4. Buttons, at a control's height and corner (`ds::control_button`) where a field row is, else
+   the design system's pills: on the state's line when no field row comes between and they
+   leave the words their room (at most three, none off), centred on the words and as far in
+   from the end as the words are from the start; else under the rows, where they wrap. A
+   control button always shows its frame: one with no fill draws as an outline, so its label
+   never floats in an edge nobody sees. A button that cannot act now is off and says why on
+   itself, in its label as a menu's off entry does: "Remove (close knowledge in its window
+   first)", "Use the new address (close … in its window first)". Its tooltip says the rest.
 
 The panel keeps the inset panel's own inset, so its corner stays concentric around the controls
-in it, and its text sits on the fields' text edge. The ↵ hint says what ↵ does for the row
-(Open, Add and open, Look up, Sign in, Show) and, while a panel field has the keyboard, the
-field's button (Connect, Save); ⌘↵'s hint shows only for a row that opens a graph.
+in it, and its text sits on the fields' text edge.
+
+**The keyboard.** The search field has the keyboard, and the list's keys (↑ ↓, text, ↵, ⌘↵,
+Esc) work from it. A panel field, the token's or the name's, takes the keyboard only when the
+person puts it there: a click in the field, Rename…, and, once, when the server refuses the
+token they just sent from the field, for another try. A row that is merely highlighted never
+takes it, whatever its mark. The field gives the keyboard back to the search field when the
+highlight moves to another row, by a key, by text typed or because its row left the list; when
+the panel stops drawing the field (the server took the token); and after Connect and Save. What
+the panel holds belongs to the row it was for: when the highlight moves, a token typed and not
+sent is emptied (a token is typed for one server and never reaches another's field), the name
+field closes and a question asked ends (`CommandPalette::follow_highlight`,
+`release_hidden_field`).
+
+**↵ and Esc.** The hint line says what each does now. ↵ is, first, the answer to the panel's
+question while it asks one (Remove); else a panel field's button while the field has the
+keyboard (Connect, Save); else what the row does (Open, Add and open, Look up, Sign in, Try
+again, Show), and nothing on a row that runs nothing (a sign-in under way, which its panel's
+Cancel ends). ⌘↵'s hint shows only for a row that opens a graph, and ⌘↵ opens nothing while a
+question is asked. Esc ends the question while one is asked ("Cancel") and the palette stays;
+otherwise it closes the palette ("Close"). When a row leaves the list (a graph removed, a
+control plane signed in), the highlight stays where it was, on the row that took its place.
 
 ### Credentials
 
@@ -408,6 +437,11 @@ disables the token field.
 | 2026-12-04 | Live Omnigraph Cloud sign-in, cluster graphs, a colleague's link, no access, a cluster made again | Manual, on a Mac | Not yet run: needs a browser and a keychain |
 | 2026-12-14 | A reopened window shows its graphs from the turn it exists (Correction 35) | `studio` `a_reopened_window_is_never_without_its_graph`: two saved windows reopened, every window checked after each turn of the executor | Pass. Before, a window had no graph after the third turn |
 | 2026-12-15 | Remove and Update wait for a window opening with the graph; one endpoint, one window (Correction 36) | `studio` `remove_waits_for_a_window_opening_with_the_graph`, `update_waits_for_a_window_opening_with_the_graph` (an operator-file target moved from port 8787 to 9797), `one_endpoint_gets_one_window_whichever_address_asks` | Pass; each failed with its fix taken out (spec 002, validation log, 2026-12-15) |
+| 2026-12-19 | After a refused token the keys still move, filter and close, and a field keeps neither the keyboard nor a token for another row (Correction 37) | `command_palette` `after_a_refused_token_the_keys_still_move_filter_and_close` (the next row has no token field), `a_token_field_keeps_no_keys_and_no_text_for_the_next_row` (it has one): the token typed, ↵, ↓, ↓, text, Esc, through the menu's key bindings. Offscreen pictures of both lists on Omnigraph 0.18.1, before and after | Pass. With the fix taken out both fail at the first ↓: the field still has the keyboard |
+| 2026-12-19 | While Remove asks, ↵ removes, Esc ends the question, ⌘↵ opens nothing, and what Studio saved goes only on ↵ or the button (Correction 37) | `command_palette` `enter_answers_the_remove_question_and_escape_ends_it`; `studio` `the_remove_question_deletes_what_was_saved_only_when_answered`, the palette in a workspace with the list's real actions and a saved query on disk. Pictures: the saved queries' folder is there after Esc and gone after ↵ | Pass. With the fix taken out ↵ says Open |
+| 2026-12-19 | A row that leaves the list leaves the highlight in place (Correction 37) | `command_palette` `the_highlight_stays_in_place_when_its_row_is_removed` | Pass. Before, the highlight went to the first row |
+| 2026-12-19 | Every listed graph offers Rename… and Remove…; Remove is off, and says why on itself, while a window has the graph open or is opening with it (Correction 37) | `command_palette` `a_graph_that_cannot_connect_can_be_renamed_and_removed` (Needs a token, Token refused, Not answering), `remove_is_off_and_says_why_while_a_window_has_the_graph` (a workspace window with the graph open, and one reserved as opening) | Pass. Without the fixes a failing row offers neither, and the off button reads "Remove…" |
+| 2026-12-19 | The sign-in row says how its sign-in goes, in the page's words (Correction 37) | `command_palette` `the_sign_in_row_says_how_the_sign_in_goes`: the registry's own sign-in against a fake control plane and sign-in service, through details that cannot be read, Try again, the browser wait (the page handed to GPUI's test platform, which opens none), Cancel, and five minutes with no answer; `studio_workspace` `a_sign_in_that_failed_is_said_with_its_reason` for the page. Pictures against a stand-in control plane on this machine, its sign-in service reachable and not | Pass. A sign-in finished in a browser, and Omnigraph Cloud's own, were not run |
 
 ## Corrections
 
@@ -669,3 +703,30 @@ Made while building it (2026-12-04), where the code showed the plan wrong or sil
     so a managed cluster's graph and the same graph listed by hand at the cluster's data endpoint
     are one graph there: asked for together, the second waits for the first's window and is
     refused as open on another connection.
+37. **Four dead ends in Open a graph** (2026-12-19, from the inventory of 0.4.17).
+    - *A panel field stranded the keyboard.* A row whose token was refused put the keyboard in
+      its token field at every draw, and the field kept it when the highlight left: on a row
+      with no field the keys reached nothing, ↵'s hint still said Connect and Esc did not close;
+      on a row that asks for a token too, text typed for the search went into that row's field,
+      with any token typed for the row before. The name field after Rename… did the same. A
+      field now takes the keyboard only by the person's own act and gives it back when the
+      highlight moves, and what the panel holds stays with its row (The selected row's panel,
+      The keyboard).
+    - *The Remove question took neither key.* ↵ opened the graph and Esc closed the palette
+      while the question showed. ↵ now removes and Esc ends the question; the hint says Remove
+      and Cancel. Constitution IV has a destructive action confirmed with ↵ or its button and
+      saying plainly when it cannot be undone, as the delete dialogs do, so the question gained
+      "This cannot be undone." After a removal the highlight stays on the row that took the
+      graph's place, where it used to jump to the first row, under a second ↵.
+    - *A graph that could not connect could not leave.* Needs a token, Token refused, Not
+      answering and the other failures offered only their fix. Every listed graph now offers
+      Rename… and Remove… beside it. The off Remove and Use the new address said why only in a
+      tooltip; they say it in their label, and buttons that do go under the words.
+    - *The sign-in row said nothing.* It read "Sign in" while the browser was open, and when the
+      sign-in service could not be reached. A control plane's sign-in is now one decision
+      (`open_failure::plane_sign_in`) with one wording (`sign_in_page`) for its own row and for
+      the page of a graph in one of its clusters, and it has a third state beside signed out and
+      under way: a sign-in that could not start or did not go through
+      (`OpenFailure::PlaneSignInFailed`), said with its reason, the control plane called by its
+      name, and offered again as Try again. The page of such a graph used to ask for the sign-in
+      as if none had been tried.
