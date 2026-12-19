@@ -1368,50 +1368,68 @@ impl CommandPalette {
         shown
     }
 
-    fn select_next(&mut self, _: &menu::SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+    // The keys that move the highlight take the Graphs scope's panel with it: a field of the
+    // row left gives the keyboard back, and its question ends ([`Self::follow_highlight`]).
+    fn select_next(&mut self, _: &menu::SelectNext, window: &mut Window, cx: &mut Context<Self>) {
         if !self.matches.is_empty() {
             self.select((self.selected + 1) % self.matches.len(), cx);
+            self.follow_highlight(window, cx);
         }
     }
 
     fn select_previous(
         &mut self,
         _: &menu::SelectPrevious,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.matches.is_empty() {
             let len = self.matches.len();
             self.select((self.selected + len - 1) % len, cx);
+            self.follow_highlight(window, cx);
         }
     }
 
-    fn select_first(&mut self, _: &menu::SelectFirst, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_first(&mut self, _: &menu::SelectFirst, window: &mut Window, cx: &mut Context<Self>) {
         self.select(0, cx);
+        self.follow_highlight(window, cx);
     }
 
-    fn select_last(&mut self, _: &menu::SelectLast, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_last(&mut self, _: &menu::SelectLast, window: &mut Window, cx: &mut Context<Self>) {
         self.select(self.matches.len().saturating_sub(1), cx);
+        self.follow_highlight(window, cx);
     }
 
-    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+    /// Esc: ends the question the Graphs scope's panel asks, when it asks one, and the palette
+    /// stays; else closes the palette.
+    fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_question(window, cx) {
+            return;
+        }
         cx.emit(DismissEvent);
     }
 
+    /// ↵: the Graphs scope's panel first, when it asks a question or one of its fields has the
+    /// keyboard; else the highlighted row.
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_field(window, cx) {
+        if self.confirm_panel(window, cx) {
             return;
         }
         self.run_selected(false, window, cx);
     }
 
-    /// ⌘ Enter: as Enter, and a thing's tab is kept rather than the preview.
+    /// ⌘ Enter: as Enter, and a thing's tab is kept rather than the preview. While the Graphs
+    /// scope's panel asks a question it opens nothing: the question is answered first.
     fn secondary_confirm(
         &mut self,
         _: &menu::SecondaryConfirm,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.follow_highlight(window, cx);
+        if self.removal_asked().is_some() {
+            return;
+        }
         self.run_selected(true, window, cx);
     }
 
@@ -1953,9 +1971,14 @@ impl Render for CommandPalette {
             .pb(px(LIST_PAD))
             .into_any_element()
         };
+        // The Graphs scope's fields and question stay with the row they are for, however the
+        // highlight came to move (a key, text typed, a row gone from the list).
+        self.follow_highlight(window, cx);
         // The selected row's panel under the list, one for every scope: a graph's (what fixes
         // it, its name and removal), or what any other row does.
-        let panel = self.render_graph_panel(window, cx).or_else(|| {
+        let graph_panel = self.render_graph_panel(window, cx);
+        self.release_hidden_field(window, cx);
+        let panel = graph_panel.or_else(|| {
             self.selected_description().map(|description| {
                 studio_ui::ds::inset_panel(cx)
                     .child(
@@ -1999,13 +2022,20 @@ impl Render for CommandPalette {
         let hint = |action: &dyn Action, label: &'static str| {
             studio_ui::ds::key_hint(action, label, &focus, cx).raised()
         };
-        // ↵'s hint says what it does here: the Graphs scope's depends on the row and the
-        // panel's field ([`Self::enter_says`]).
-        let (enter, new_window) = if self.mode == Mode::Picker(Scope::Graphs) {
-            self.enter_says(window, cx)
-                .map_or((None, false), |(says, opens)| (Some(says), opens))
+        // ↵'s hint says what it does here: the Graphs scope's depends on the row, and in any
+        // scope on the panel's question and field ([`Self::enter_says`]).
+        let (enter, new_window) =
+            if self.mode == Mode::Picker(Scope::Graphs) || self.panel_takes_enter(window, cx) {
+                self.enter_says(window, cx)
+                    .map_or((None, false), |(says, opens)| (Some(says), opens))
+            } else {
+                (Some("Select"), false)
+            };
+        // Esc ends the panel's question while it asks one, and closes the palette otherwise.
+        let escape = if self.removal_asked().is_some() {
+            "Cancel"
         } else {
-            (Some("Select"), false)
+            "Close"
         };
         // With no row there is nothing to move to or run.
         let rows = !self.matches.is_empty();
@@ -2018,7 +2048,7 @@ impl Render for CommandPalette {
             .when(new_window, |hints| {
                 hints.child(hint(&menu::SecondaryConfirm, "New window"))
             })
-            .child(hint(&menu::Cancel, "Close"));
+            .child(hint(&menu::Cancel, escape));
         v_flex()
             .key_context("CommandPalette Picker")
             .on_action(cx.listener(Self::select_next))
@@ -2088,6 +2118,8 @@ mod tests {
     use graph_store::{Connection, ConnectionRegistry, ServerEntry, ServerSource};
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use serde_json::json;
+    use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph};
+    use studio_workspace::open_failure::{self, OpenFailure};
 
     use super::*;
 
@@ -2106,9 +2138,21 @@ mod tests {
                 .on_action(|_: &OpenStoredQuery, _, _| {})
                 .on_action(|_: &OpenType, _, _| {})
                 .on_action(|_: &OpenSavedView, _, _| {})
+                .on_action(|_: &OpenListedGraph, _, cx| cx.default_global::<Heard>().opened += 1)
+                .on_action(|_: &RemoveListedGraph, _, cx| cx.default_global::<Heard>().removed += 1)
                 .children(self.palette.clone())
         }
     }
+
+    /// What the window heard of the graph list's actions: a graph asked to open, and one asked
+    /// to leave the list.
+    #[derive(Default)]
+    struct Heard {
+        opened: usize,
+        removed: usize,
+    }
+
+    impl gpui::Global for Heard {}
 
     const PEOPLE: &str = "node Person {\n  slug: String @key\n  name: String\n}\n";
 
@@ -3353,6 +3397,675 @@ mod tests {
         assert!(
             cx.debug_bounds("palette-graph-panel").is_some(),
             "the cluster's panel is drawn"
+        );
+    }
+    /// The keys of the menu as Studio's keymap binds them in the palette.
+    fn bind_menu_keys(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("down", menu::SelectNext, Some("CommandPalette")),
+                gpui::KeyBinding::new("up", menu::SelectPrevious, Some("CommandPalette")),
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("CommandPalette")),
+                gpui::KeyBinding::new("escape", menu::Cancel, Some("CommandPalette")),
+                gpui::KeyBinding::new("cmd-enter", menu::SecondaryConfirm, Some("CommandPalette")),
+            ])
+        });
+    }
+
+    /// A registry whose list holds `graphs`, each a host and a graph id, on servers told apart
+    /// by host: `locked.test` and `second.test` refuse every request but one carrying the token
+    /// `good`, `silent.test` does not answer, and any other asks for nothing. Every server that
+    /// answers lists `knowledge` and `notes`.
+    fn listed_graphs(graphs: &[(&str, &str)], cx: &mut TestAppContext) {
+        let http = FakeHttpClient::create(move |request| {
+            let host = request.uri().host().unwrap_or_default().to_owned();
+            let path = request.uri().path().to_owned();
+            let token = request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            async move {
+                if host == "silent.test" {
+                    return Err(std::io::Error::other("connection refused").into());
+                }
+                let locked = host == "locked.test" || host == "second.test";
+                let (status, body) = if path.ends_with("/healthz") {
+                    (
+                        200,
+                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16})
+                            .to_string(),
+                    )
+                } else if locked && token.as_deref() != Some("Bearer good") {
+                    (
+                        401,
+                        json!({"error": "unauthorized", "code": "unauthorized"}).to_string(),
+                    )
+                } else if path.ends_with("/graphs") {
+                    (
+                        200,
+                        json!({"graphs": [graph_info("knowledge"), graph_info("notes")]})
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        404,
+                        json!({"error": "not found", "code": "not_found"}).to_string(),
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        let addresses: Vec<_> = graphs
+            .iter()
+            .map(|(host, graph)| {
+                graph_store::graph_list::Address::server(&format!("https://{host}"), *graph)
+                    .expect("a server's address")
+            })
+            .collect();
+        let mut list = graph_store::graph_list::GraphList::new();
+        for address in &addresses {
+            list.add(graph_store::graph_list::Entry::new(
+                address.clone(),
+                graph_store::graph_list::Origin::Manual,
+            ));
+        }
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                list,
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+            registry.update(cx, |registry, cx| {
+                for address in &addresses {
+                    let connection = registry
+                        .connection_for(address, cx)
+                        .expect("a listed server's connection");
+                    connection.update(cx, |c, cx| c.connect_if_idle(cx));
+                }
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// A palette on the Graphs scope with the keyboard in its search field, as the workspace's
+    /// modal layer leaves it, and the menu's keys bound.
+    fn open_a_graph(cx: &mut TestAppContext) -> (Entity<CommandPalette>, &mut VisualTestContext) {
+        bind_menu_keys(cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        palette.update_in(cx, |palette, window, cx| {
+            window.focus(&palette.query.focus_handle(cx), cx)
+        });
+        cx.run_until_parked();
+        (palette, cx)
+    }
+
+    /// What the Graphs scope shows and holds now: the highlighted row's key, what ↵ says, what
+    /// the panel drew, the text in the search and in the token field, and which has the
+    /// keyboard.
+    struct Seen {
+        row: Option<String>,
+        enter: Option<&'static str>,
+        drawn: graphs::Drawn,
+        search: String,
+        token: String,
+        in_field: bool,
+        in_search: bool,
+    }
+
+    impl Seen {
+        /// The panel's button with `id`: its words, and whether it is off.
+        fn button(&self, id: &str) -> Option<(&str, bool)> {
+            self.drawn
+                .buttons
+                .iter()
+                .find(|(button, _, _)| button == id)
+                .map(|(_, label, off)| (label.as_str(), *off))
+        }
+
+        /// Whether the panel asks before removing a graph.
+        fn asks(&self) -> bool {
+            self.button("graph-remove-yes").is_some()
+        }
+    }
+
+    fn seen(palette: &Entity<CommandPalette>, cx: &mut VisualTestContext) -> Seen {
+        cx.run_until_parked();
+        palette.update_in(cx, |palette, window, cx| {
+            let state = palette.graphs.as_ref().expect("the Graphs scope's state");
+            Seen {
+                row: palette.selected_key(),
+                enter: palette.enter_says(window, cx).map(|(says, _)| says),
+                drawn: state.drawn.clone(),
+                search: palette.query.read(cx).text(cx),
+                token: state.token_text(cx),
+                in_field: state.field_focused(window, cx),
+                in_search: palette.query.focus_handle(cx).is_focused(window),
+            }
+        })
+    }
+
+    /// Clicks the panel's part a test finds by `selector`: a button by its id, a field.
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// Counts the times `palette` closes.
+    fn closes(palette: &Entity<CommandPalette>, cx: &mut VisualTestContext) -> Rc<Cell<usize>> {
+        let closed = Rc::new(Cell::new(0));
+        let count = closed.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(palette, move |_, _: &DismissEvent, _| {
+                count.set(count.get() + 1)
+            })
+            .detach()
+        });
+        closed
+    }
+
+    /// The report's keys after a refused token (spec 053, Corrections 37): the token typed in
+    /// the panel's field is refused, then ↓, ↓, text and Esc. The next row has no token field.
+    /// Before, the field took the keyboard at every draw of a refused row and kept it when the
+    /// highlight left: on a row with no field the keys reached nothing, ↵ still said Connect,
+    /// and Esc did not close.
+    #[gpui::test]
+    async fn after_a_refused_token_the_keys_still_move_filter_and_close(cx: &mut TestAppContext) {
+        listed_graphs(
+            &[("locked.test", "knowledge"), ("silent.test", "journal")],
+            cx,
+        );
+        let (palette, cx) = open_a_graph(cx);
+        let closed = closes(&palette, cx);
+        let first = seen(&palette, cx);
+        assert_eq!(first.drawn.status.as_deref(), Some("Needs a token"));
+        assert!(first.in_search, "a row merely highlighted takes no key");
+        // The person puts the keyboard in the field, types a token and sends it.
+        click("graph-token", cx);
+        cx.simulate_input("wrong");
+        assert_eq!(seen(&palette, cx).enter, Some("Connect"));
+        cx.simulate_keystrokes("enter");
+        let refused = seen(&palette, cx);
+        assert_eq!(refused.drawn.status.as_deref(), Some("Token refused"));
+        assert!(
+            refused.in_field,
+            "the field has the keyboard again, for another token"
+        );
+        assert_eq!(refused.enter, Some("Connect"));
+        // ↓: the highlight moves, and the field gives the keyboard back.
+        cx.simulate_keystrokes("down");
+        let next = seen(&palette, cx);
+        assert_eq!(
+            next.row.as_deref(),
+            Some("graph:server:https://silent.test/journal")
+        );
+        assert_eq!(next.drawn.status.as_deref(), Some("Not answering"));
+        assert!(!next.drawn.token, "this row has no token field");
+        assert!(next.in_search && !next.in_field);
+        assert_eq!(next.enter, Some("Open"), "↵ says what it does for this row");
+        // ↓ again, then text: it filters.
+        cx.simulate_keystrokes("down");
+        assert_eq!(seen(&palette, cx).row.as_deref(), Some("show:add"));
+        cx.simulate_input("kn");
+        let typed = seen(&palette, cx);
+        assert_eq!(typed.search, "kn");
+        assert_eq!(
+            listed(&palette, cx),
+            vec!["graph:server:https://locked.test/knowledge"]
+        );
+        assert!(
+            typed.in_search,
+            "a refused row the filter lands on takes no key"
+        );
+        // Esc closes.
+        cx.simulate_keystrokes("escape");
+        assert_eq!(closed.get(), 1);
+        assert_eq!(cx.update(|_, cx| cx.default_global::<Heard>().opened), 0);
+    }
+
+    /// The same keys where the next row asks for a token too: text typed after ↓ is the
+    /// search's, never that row's token, and a token typed for one server and not sent does
+    /// not follow the highlight to another's field. Before, the next row's field kept the
+    /// keyboard and what was typed.
+    #[gpui::test]
+    async fn a_token_field_keeps_no_keys_and_no_text_for_the_next_row(cx: &mut TestAppContext) {
+        listed_graphs(
+            &[("locked.test", "knowledge"), ("second.test", "notes")],
+            cx,
+        );
+        let (palette, cx) = open_a_graph(cx);
+        let closed = closes(&palette, cx);
+        click("graph-token", cx);
+        cx.simulate_input("wrong");
+        cx.simulate_keystrokes("enter");
+        assert!(seen(&palette, cx).in_field);
+        cx.simulate_keystrokes("down");
+        let next = seen(&palette, cx);
+        assert_eq!(
+            next.row.as_deref(),
+            Some("graph:server:https://second.test/notes")
+        );
+        assert!(next.drawn.token, "this row has a token field too");
+        assert!(next.in_search && !next.in_field);
+        assert_eq!(next.enter, Some("Open"));
+        cx.simulate_keystrokes("down");
+        cx.simulate_input("kn");
+        let typed = seen(&palette, cx);
+        assert_eq!((typed.search.as_str(), typed.token.as_str()), ("kn", ""));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(closed.get(), 1);
+
+        // A token typed for the first server and not sent is not the second's.
+        type_text(&palette, "", cx);
+        palette.update_in(cx, |palette, window, cx| {
+            window.focus(&palette.query.focus_handle(cx), cx)
+        });
+        click("graph-token", cx);
+        cx.simulate_input("for-the-first");
+        assert_eq!(seen(&palette, cx).token, "for-the-first");
+        cx.simulate_keystrokes("down");
+        let moved = seen(&palette, cx);
+        assert!(moved.drawn.token && moved.in_search);
+        assert_eq!(moved.token, "", "the second server's field is empty");
+    }
+
+    /// While the panel asks before removing a graph, ↵ removes it and Esc ends the question,
+    /// and neither opens the graph or closes the palette; the hint says so (spec 053,
+    /// Corrections 37; constitution IV). Before, ↵ opened the graph and Esc closed the palette.
+    #[gpui::test]
+    async fn enter_answers_the_remove_question_and_escape_ends_it(cx: &mut TestAppContext) {
+        listed_graphs(&[("open.test", "knowledge"), ("open.test", "notes")], cx);
+        let (palette, cx) = open_a_graph(cx);
+        let closed = closes(&palette, cx);
+        let heard = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let heard = cx.default_global::<Heard>();
+                (heard.opened, heard.removed)
+            })
+        };
+        let resting = seen(&palette, cx);
+        assert_eq!(resting.button("graph-remove"), Some(("Remove…", false)));
+        assert_eq!(resting.enter, Some("Open"));
+
+        // Esc ends the question: nothing is removed, opened or closed.
+        click("graph-remove", cx);
+        let asked = seen(&palette, cx);
+        assert!(asked.asks());
+        assert_eq!(
+            asked.drawn.lines,
+            [
+                "Remove knowledge from your graphs? Its tabs and drafts on this computer are \
+              deleted with it. This cannot be undone. The graph itself is not touched."
+            ]
+        );
+        assert_eq!(asked.enter, Some("Remove"));
+        cx.simulate_keystrokes("escape");
+        assert!(!seen(&palette, cx).asks());
+        assert_eq!((heard(cx), closed.get()), ((0, 0), 0));
+
+        // ⌘↵ opens nothing while the question shows; moving the highlight ends it.
+        click("graph-remove", cx);
+        cx.simulate_keystrokes("cmd-enter");
+        assert!(seen(&palette, cx).asks());
+        assert_eq!((heard(cx), closed.get()), ((0, 0), 0));
+        cx.simulate_keystrokes("down up");
+        let back = seen(&palette, cx);
+        assert!(
+            !back.asks(),
+            "the question does not wait on a row the highlight left"
+        );
+        assert_eq!(back.enter, Some("Open"));
+
+        // ↵ removes, and only then; the button does the same.
+        click("graph-remove", cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!((heard(cx), closed.get()), ((0, 1), 0));
+        assert!(!seen(&palette, cx).asks());
+        click("graph-remove", cx);
+        click("graph-remove-yes", cx);
+        assert_eq!((heard(cx), closed.get()), ((0, 2), 0));
+        // With no question, ↵ opens the graph as before.
+        cx.simulate_keystrokes("enter");
+        assert_eq!((heard(cx), closed.get()), ((1, 2), 1));
+    }
+
+    /// When a row leaves the list, the highlight stays where it was, on the row that took its
+    /// place: a second ↵ after a removal never lands on the first graph of the list.
+    #[gpui::test]
+    async fn the_highlight_stays_in_place_when_its_row_is_removed(cx: &mut TestAppContext) {
+        listed_graphs(
+            &[
+                ("open.test", "ledger"),
+                ("open.test", "knowledge"),
+                ("open.test", "notes"),
+            ],
+            cx,
+        );
+        let (palette, cx) = open_a_graph(cx);
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            seen(&palette, cx).row.as_deref(),
+            Some("graph:server:https://open.test/ledger")
+        );
+        cx.update(|_, cx| {
+            let address =
+                graph_store::graph_list::Address::server("https://open.test", "ledger").unwrap();
+            ConnectionRegistry::global(cx)
+                .update(cx, |registry, cx| registry.remove_entry(&address, cx))
+        });
+        assert_eq!(
+            seen(&palette, cx).row.as_deref(),
+            Some("graph:server:https://open.test/notes"),
+            "the row that took its place, not the first"
+        );
+    }
+
+    /// Every graph of the list can be renamed and removed, whatever it needs: one that asks
+    /// for a token, one whose token was refused and one that does not answer offer Rename… and
+    /// Remove… beside the fix (spec 053, Corrections 37). Before, they offered the fix alone,
+    /// so a graph that would never connect again could not leave the list.
+    #[gpui::test]
+    async fn a_graph_that_cannot_connect_can_be_renamed_and_removed(cx: &mut TestAppContext) {
+        listed_graphs(
+            &[("locked.test", "knowledge"), ("silent.test", "journal")],
+            cx,
+        );
+        let (palette, cx) = open_a_graph(cx);
+        let offers = |seen: &Seen| {
+            (
+                seen.drawn.status.clone().unwrap_or_default(),
+                seen.button("graph-name")
+                    .map(|(label, off)| (label.to_owned(), off)),
+                seen.button("graph-remove")
+                    .map(|(label, off)| (label.to_owned(), off)),
+            )
+        };
+        let both = (
+            Some(("Rename…".to_owned(), false)),
+            Some(("Remove…".to_owned(), false)),
+        );
+        let needs = seen(&palette, cx);
+        assert_eq!(
+            offers(&needs),
+            ("Needs a token".into(), both.0.clone(), both.1.clone())
+        );
+        assert!(needs.drawn.token, "beside its fix, the token field");
+        click("graph-token", cx);
+        cx.simulate_input("wrong");
+        cx.simulate_keystrokes("enter");
+        let refused = seen(&palette, cx);
+        assert_eq!(
+            offers(&refused),
+            ("Token refused".into(), both.0.clone(), both.1.clone())
+        );
+        cx.simulate_keystrokes("down");
+        let silent = seen(&palette, cx);
+        assert_eq!(
+            offers(&silent),
+            ("Not answering".into(), both.0.clone(), both.1.clone())
+        );
+        assert_eq!(silent.button("graph-offer-0"), Some(("Try again", false)));
+        // And it does leave the list: Remove… asks, ↵ answers.
+        click("graph-remove", cx);
+        assert_eq!(
+            seen(&palette, cx).drawn.lines,
+            [
+                "Remove journal from your graphs? Its tabs and drafts on this computer are deleted \
+              with it. This cannot be undone. The graph itself is not touched."
+            ]
+        );
+        cx.simulate_keystrokes("enter");
+        assert_eq!(cx.update(|_, cx| cx.default_global::<Heard>().removed), 1);
+        // Rename… shows the name field, which the highlight leaving takes the keyboard from.
+        click("graph-name", cx);
+        let naming = seen(&palette, cx);
+        assert!(naming.in_field);
+        assert_eq!(naming.enter, Some("Save"));
+        cx.simulate_keystrokes("up");
+        let left = seen(&palette, cx);
+        assert!(left.in_search && !left.in_field);
+        assert_eq!(left.enter, Some("Open"));
+    }
+
+    /// Remove is off while a window has the graph open, or is opening with it, and says why on
+    /// itself, not only in a tooltip (spec 053, the panel's rule 4); Rename stays. A click on
+    /// it asks nothing.
+    #[gpui::test]
+    async fn remove_is_off_and_says_why_while_a_window_has_the_graph(cx: &mut TestAppContext) {
+        listed_graphs(&[("open.test", "knowledge"), ("open.test", "notes")], cx);
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        // Another window has knowledge open, and one is opening with notes.
+        let connection = cx.update(|cx| {
+            ConnectionRegistry::global(cx)
+                .read(cx)
+                .connections
+                .first()
+                .cloned()
+                .expect("the listed server's connection")
+        });
+        let open = cx
+            .new(|cx| GraphSession::new(connection.clone(), "knowledge".into(), "main".into(), cx));
+        let (workspace, window) = cx.add_window_view(Workspace::new);
+        workspace.update_in(window, |workspace, window, cx| {
+            workspace.set_session(open, window, cx)
+        });
+        cx.update(|cx| {
+            studio_workspace::graph_windows::reserve(
+                graph_store::GraphEndpoint::of(&connection, "notes", cx),
+                graph_store::graph_list::Address::server("https://open.test", "notes").unwrap(),
+                cx,
+            )
+        });
+        let (palette, cx) = open_a_graph(cx);
+        let held = seen(&palette, cx);
+        assert_eq!(held.drawn.status.as_deref(), Some("Open in another window"));
+        assert_eq!(
+            held.button("graph-remove"),
+            Some(("Remove (close knowledge in its window first)", true))
+        );
+        assert_eq!(held.button("graph-name"), Some(("Rename…", false)));
+        cx.simulate_keystrokes("down");
+        let opening = seen(&palette, cx);
+        assert_eq!(
+            opening.drawn.status.as_deref(),
+            Some("Opening in a new window")
+        );
+        assert_eq!(
+            opening.button("graph-remove"),
+            Some(("Remove (close notes in its window first)", true))
+        );
+        click("graph-remove", cx);
+        assert!(!seen(&palette, cx).asks(), "an off button asks nothing");
+    }
+
+    /// A control plane and its sign-in service as `FakeHttpClient` serves them: the sign-in
+    /// details answer while `answers` is set, and fail otherwise.
+    fn control_plane(answers: Arc<AtomicBool>) -> Arc<dyn http_client::HttpClient> {
+        FakeHttpClient::create(move |request| {
+            let url = request.uri().to_string();
+            let answers = answers.load(Ordering::SeqCst);
+            async move {
+                let body = if !answers {
+                    None
+                } else if url == "https://control.test/.well-known/oauth-protected-resource" {
+                    Some(json!({
+                        "resource": "https://control.test",
+                        "authorization_servers": ["https://id.test"],
+                        "bearer_methods_supported": ["header"],
+                    }))
+                } else if url == "https://id.test/.well-known/oauth-authorization-server" {
+                    Some(json!({
+                        "issuer": "https://id.test",
+                        "authorization_endpoint": "https://id.test/authorize",
+                        "token_endpoint": "https://id.test/token",
+                        "code_challenge_methods_supported": ["S256"],
+                        "client_id_metadata_document_supported": true,
+                    }))
+                } else {
+                    None
+                };
+                let (status, body) = match body {
+                    Some(body) => (200, body.to_string()),
+                    None if answers => (404, "{}".to_owned()),
+                    None => (503, "{}".to_owned()),
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        })
+    }
+
+    /// The sign-in row says how its control plane's sign-in goes (spec 053, Corrections 37):
+    /// signed out, under way in the browser with Cancel, and one that could not start or did
+    /// not go through with its reason and Try again, in the words a graph's page uses
+    /// (`open_failure::sign_in_page`). The sign-in is the registry's own, against a fake
+    /// control plane and sign-in service; no browser opens. Before, the row said "Sign in"
+    /// whatever happened.
+    #[gpui::test]
+    async fn the_sign_in_row_says_how_the_sign_in_goes(cx: &mut TestAppContext) {
+        // The sign-in listens on a loopback port for the browser's return.
+        cx.executor().allow_parking();
+        let answers = Arc::new(AtomicBool::new(false));
+        let plane = cx.update(|cx| {
+            let registry = ConnectionRegistry::init_with_for_tests(
+                control_plane(answers.clone()),
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+            registry.update(cx, |registry, cx| {
+                registry.hold_cloud_for_tests("https://control.test", cx)
+            })
+        });
+        cx.run_until_parked();
+        let (palette, cx) = open_a_graph(cx);
+        let rows = listed(&palette, cx);
+        assert!(rows[0].starts_with("sign-in:"), "{rows:?}");
+        let row = |palette: &Entity<CommandPalette>, cx: &mut VisualTestContext| {
+            let seen = seen(palette, cx);
+            let (state, end) =
+                palette.read_with(cx, |palette, _| match palette.selected_graph_row() {
+                    Some(row @ graphs::GraphRow::SignIn { state, .. }) => {
+                        (state.clone(), row.end())
+                    }
+                    _ => panic!("the sign-in row is highlighted"),
+                });
+            (state, end, seen)
+        };
+        // What a graph's page says of the same state, for a graph of one of its clusters.
+        let page = |state: &OpenFailure| {
+            open_failure::sign_in_page(state, "Omnigraph Cloud", Some("gtm")).expect("a sign-in's")
+        };
+
+        // Signed out.
+        let (state, end, out) = row(&palette, cx);
+        assert_eq!(state, OpenFailure::PlaneSignedOut);
+        assert_eq!(end, ("Sign in".to_owned(), false));
+        assert_eq!(out.drawn.status, None);
+        assert_eq!(
+            out.drawn.lines,
+            [
+                "Signs in to Omnigraph Cloud in your browser: its organizations' clusters are then \
+              listed."
+            ]
+        );
+        assert_eq!(out.button("sign-in-offer-0"), Some(("Sign in", false)));
+        assert_eq!(out.enter, Some("Sign in"));
+
+        // ↵ while its sign-in details cannot be read: it failed, and the row says why.
+        cx.simulate_keystrokes("enter");
+        let (state, end, failed) = row(&palette, cx);
+        let OpenFailure::PlaneSignInFailed { why } = &state else {
+            panic!("the sign-in failed: {state:?}");
+        };
+        assert!(
+            why.starts_with("Omnigraph Cloud's sign-in details could not be read"),
+            "{why}"
+        );
+        assert_eq!(end, ("Sign-in failed".to_owned(), true));
+        assert_eq!(failed.drawn.status.as_deref(), Some("Sign-in failed"));
+        assert_eq!(failed.drawn.lines, std::slice::from_ref(why));
+        assert_eq!(failed.button("sign-in-offer-0"), Some(("Try again", false)));
+        assert_eq!(failed.enter, Some("Try again"));
+        assert_eq!(page(&state).text, *why, "the page's words");
+        assert_eq!(cx.opened_url(), None, "no browser was opened");
+
+        // Try again, with the service answering: under way, in the browser.
+        answers.store(true, Ordering::SeqCst);
+        cx.simulate_keystrokes("enter");
+        let (state, end, waiting) = row(&palette, cx);
+        assert_eq!(state, OpenFailure::PlaneSigningIn);
+        assert_eq!(end, ("Signing in".to_owned(), true));
+        assert_eq!(waiting.drawn.status.as_deref(), Some("Signing in"));
+        assert_eq!(
+            waiting.drawn.lines,
+            [
+                "Finish signing in in your browser. Its organizations' clusters are listed once you \
+              have."
+            ]
+        );
+        assert_eq!(waiting.button("sign-in-offer-0"), Some(("Cancel", false)));
+        assert_eq!(
+            waiting.enter, None,
+            "↵ starts no sign-in over the one under way"
+        );
+        assert!(
+            page(&state)
+                .text
+                .starts_with("Finish signing in in your browser. "),
+            "the page's words"
+        );
+        assert!(
+            cx.opened_url()
+                .is_some_and(|url| url.starts_with("https://id.test/authorize?")),
+            "the sign-in page was handed to the browser"
+        );
+
+        // Cancel: signed out again.
+        click("sign-in-offer-0", cx);
+        let (state, _, cancelled) = row(&palette, cx);
+        assert_eq!(state, OpenFailure::PlaneSignedOut);
+        assert_eq!(cancelled.enter, Some("Sign in"));
+
+        // A sign-in nobody finishes in the browser ends, and says so.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(row(&palette, cx).0, OpenFailure::PlaneSigningIn);
+        cx.executor().advance_clock(Duration::from_secs(6 * 60));
+        let (state, end, lapsed) = row(&palette, cx);
+        assert_eq!(
+            state,
+            OpenFailure::PlaneSignInFailed {
+                why: "The sign-in was not finished within five minutes.".into()
+            }
+        );
+        assert_eq!(end, ("Sign-in failed".to_owned(), true));
+        assert_eq!(lapsed.button("sign-in-offer-0"), Some(("Try again", false)));
+
+        // Signed in, the row goes: there is nothing to sign in to.
+        plane.update(cx, |plane, cx| {
+            plane.signed_in_for_test(Vec::new(), Vec::new(), cx)
+        });
+        cx.run_until_parked();
+        let rows = listed(&palette, cx);
+        assert!(
+            !rows.iter().any(|key| key.starts_with("sign-in:")),
+            "{rows:?}"
         );
     }
 }
