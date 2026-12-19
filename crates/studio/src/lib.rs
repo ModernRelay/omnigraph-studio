@@ -58,7 +58,11 @@ pub fn init(cx: &mut App) {
     // Once, before the settings and the graph list are read: what an earlier Studio saved under
     // its CLI targets' names moves to the graph list's addresses (spec 053). A later start finds
     // `graphs.json` and moves nothing.
-    graph_move::move_once(&graph_move::Places::real());
+    let places = graph_move::Places::real();
+    graph_move::move_once(&places);
+    // At every start, and before the settings are read too: a saved view that an earlier
+    // release's move left naming its query file's old place names the file where it is.
+    graph_move::repair_view_files(&places);
     studio_theme::init_settings_store(cx);
     studio_settings::init(cx);
     // Before anything draws, so nothing moves that the person asked to keep still.
