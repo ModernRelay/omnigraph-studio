@@ -205,6 +205,8 @@ pub(crate) struct Served {
     counts: Mutex<Vec<(String, i64)>>,
     /// How long every read takes once set, on the clock of the executor given.
     delay: Mutex<Option<(gpui::BackgroundExecutor, std::time::Duration)>>,
+    /// What the next write waits for before it is answered ([`Served::hold_write`]).
+    write_hold: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
 }
 
 /// The first read `which` matches waits until `until` is sent or dropped.
@@ -224,6 +226,14 @@ impl Served {
             which: Box::new(which),
             until,
         });
+        send
+    }
+
+    /// Holds the next write until the sender returned sends, or is dropped: the write is out,
+    /// and its answer not in yet.
+    pub(crate) fn hold_write(&self) -> futures::channel::oneshot::Sender<()> {
+        let (send, until) = futures::channel::oneshot::channel();
+        *self.write_hold.lock().unwrap() = Some(until);
         send
     }
 
@@ -319,6 +329,53 @@ pub(crate) fn session_served(
     (session, writer, served)
 }
 
+/// As [`session_served`], with every write's request body recorded as
+/// [`session_recording_writes`] records it, and answered by `write`.
+pub(crate) fn session_served_writing(
+    schema: &str,
+    answer: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    write: impl Fn(&Value) -> (u16, Value) + Send + Sync + 'static,
+    cx: &mut TestAppContext,
+) -> (Entity<GraphSession>, Arc<Writer>, Arc<Served>, Sent) {
+    let sent = Sent::default();
+    let log = sent.clone();
+    let writes: Writes = Arc::new(move |request: &Value| {
+        log.lock().unwrap().push(request.clone());
+        write(request)
+    });
+    let writer = Arc::new(Writer::default());
+    let served = Arc::new(Served::default());
+    let routes = Routes {
+        served: Some(served.clone()),
+        ..Routes::default()
+    };
+    let session = serve_blobs(
+        schema,
+        Arc::new(answer),
+        writes,
+        Some(writer.clone()),
+        routes,
+        cx,
+    );
+    (session, writer, served, sent)
+}
+
+/// Every write a fake server was sent, in order: its request body, with `if_graph_commit`
+/// added for a write bound to a commit.
+pub(crate) type Sent = Arc<Mutex<Vec<Value>>>;
+
+/// What a server answers a write bound to `expected` once its branch is at `actual`: a 412,
+/// with nothing written.
+pub(crate) fn branch_moved(expected: &str, actual: &str) -> (u16, Value) {
+    let body = json!({
+        "error": format!("graph commit precondition failed: expected {expected}, found {actual}"),
+        "code": "precondition_failed",
+        "disposition": { "action": "refresh", "effects": "none" },
+        "precondition_failure": { "expected": expected, "actual": actual },
+    });
+    (412, body)
+}
+
 /// As [`session_routing`], with another writer committing on the branch.
 pub(crate) fn session_followed(
     schema: &str,
@@ -340,6 +397,23 @@ pub(crate) fn session_followed(
 /// The rows a read answers with, from its request body.
 type Rows = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
+/// `rows` for every read, but the read of an insert's key (spec 004), which a server answers
+/// as it holds the rows: the row among them whose id is the key (the tests' node types are
+/// keyed by one String, which is a node's id), and for an edge's key no row.
+fn fixed(rows: Value) -> Rows {
+    Arc::new(move |asked: &Value| match asked["name"].as_str() {
+        Some("studio_key_taken") => rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["n"]["@id"] == asked["params"]["k0"])
+            .map(|row| json!({ "id": row["n"]["@id"] }))
+            .collect(),
+        Some("studio_edge_key_taken") => json!([]),
+        _ => rows.clone(),
+    })
+}
+
 /// How the next write, its request body given, is answered: its status and body.
 type Writes = Arc<dyn Fn(&Value) -> (u16, Value) + Send + Sync>;
 
@@ -359,14 +433,8 @@ pub(crate) fn session_recording_writes(
         log.lock().unwrap().push(request.clone());
         (200, committed("c2", "c1"))
     });
-    let rows = Arc::new(people());
-    let session = serve_with(
-        schema,
-        Arc::new(move |_: &Value| (*rows).clone()),
-        writes,
-        None,
-        cx,
-    );
+    let rows = people();
+    let session = serve_with(schema, fixed(rows), writes, None, cx);
     (session, sent)
 }
 
@@ -382,14 +450,8 @@ pub(crate) fn session_followed_recording_writes(
         (200, committed("c3", "c2"))
     });
     let writer = Arc::new(Writer::default());
-    let rows = Arc::new(people());
-    let session = serve_with(
-        schema,
-        Arc::new(move |_: &Value| (*rows).clone()),
-        writes,
-        Some(writer.clone()),
-        cx,
-    );
+    let rows = people();
+    let session = serve_with(schema, fixed(rows), writes, Some(writer.clone()), cx);
     (session, writer, sent)
 }
 
@@ -412,14 +474,8 @@ pub(crate) fn session_writing(
             _ => answers.pop_front().unwrap(),
         }
     });
-    let rows = Arc::new(people());
-    serve_with(
-        schema,
-        Arc::new(move |_: &Value| (*rows).clone()),
-        writes,
-        None,
-        cx,
-    )
+    let rows = people();
+    serve_with(schema, fixed(rows), writes, None, cx)
 }
 
 /// Rows answered as whole nodes (`{"n": {…}}`) shaped as a read of their fields gives them:
@@ -454,10 +510,9 @@ fn serve(
     write_body: Value,
     cx: &mut TestAppContext,
 ) -> Entity<GraphSession> {
-    let rows = Arc::new(rows);
     serve_with(
         schema,
-        Arc::new(move |_: &Value| (*rows).clone()),
+        fixed(rows),
         always(write_status, write_body),
         None,
         cx,
@@ -471,14 +526,14 @@ pub(crate) fn session_with_blobs(
     cx: &mut TestAppContext,
 ) -> (Entity<GraphSession>, Arc<Blobs>) {
     let blobs = Arc::new(Blobs::default());
-    let rows = Arc::new(people());
+    let rows = people();
     let routes = Routes {
         blobs: blobs.clone(),
         ..Routes::default()
     };
     let session = serve_blobs(
         schema,
-        Arc::new(move |_: &Value| (*rows).clone()),
+        fixed(rows),
         always(200, committed("c2", "c1")),
         None,
         routes,
@@ -549,21 +604,14 @@ pub(crate) fn session_with_access(
         (200, committed("c2", "c1"))
     });
     let blobs = Arc::new(Blobs::default());
-    let rows = Arc::new(people());
+    let rows = people();
     let routes = Routes {
         blobs: blobs.clone(),
         access: Some(access),
         served: None,
         diff: None,
     };
-    let session = serve_blobs(
-        schema,
-        Arc::new(move |_: &Value| (*rows).clone()),
-        writes,
-        None,
-        routes,
-        cx,
-    );
+    let session = serve_blobs(schema, fixed(rows), writes, None, routes, cx);
     (session, sent, blobs)
 }
 
@@ -1115,6 +1163,12 @@ fn serve_blobs(
                 let mut body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                 if let (Some(bound), Some(body)) = (bound, body.as_object_mut()) {
                     body.insert("if_graph_commit".into(), Value::String(bound));
+                }
+                let held = served
+                    .as_ref()
+                    .and_then(|served| served.write_hold.lock().unwrap().take());
+                if let Some(held) = held {
+                    held.await.ok();
                 }
                 writes(&body)
             } else if let Some(access) = access.filter(|_| path.ends_with("/access")) {

@@ -680,6 +680,12 @@ pub enum BuildError {
     Unbindable(String),
     /// An insert with no value: GQ's insert names at least one.
     NoValues(String),
+    /// An insert without a value for a member of its type's key, which the key cannot be read
+    /// without.
+    KeyValueMissing {
+        type_name: String,
+        property: String,
+    },
     /// A condition filter with no text.
     EmptyCondition,
     /// A group's value is not a [`Group`], or its quantifier lacks what it needs.
@@ -708,6 +714,13 @@ impl std::fmt::Display for BuildError {
             BuildError::NoValues(type_name) => {
                 write!(f, "Enter at least one value for the new {type_name}")
             }
+            BuildError::KeyValueMissing {
+                type_name,
+                property,
+            } => write!(
+                f,
+                "A new {type_name} needs a value for {property}, which is part of its key"
+            ),
             BuildError::EmptyCondition => write!(f, "Enter a condition"),
             BuildError::BadGroup(key) => write!(f, "The filter on {key} is incomplete"),
             BuildError::TooDeep => write!(
@@ -3844,6 +3857,71 @@ pub fn insert_node(
     })
 }
 
+/// The read an insert of a node with `values` is sent after (spec 004): the node of the type
+/// that holds the same key, at most one row, its `id`. Omnigraph takes an insert of a key that
+/// exists as that node's replacement, so the key is read first, by every member of it, each
+/// compared as its own type: a composite key (`@key(alpha, zeta)`) is taken only where all its
+/// members match. `None` for a type without a key, whose every insert is a new node. A key
+/// member without a value among `values` is refused, since the server takes no such insert.
+pub fn node_key_taken(
+    schema: &SchemaModel,
+    type_name: &str,
+    values: &[(String, Value)],
+) -> Result<Option<BuiltQuery>, BuildError> {
+    let node = node(schema, type_name)?;
+    let mut params = Params::new();
+    let mut clauses = vec![format!("$n: {}", node.name)];
+    for (i, member) in node.key_properties().enumerate() {
+        clauses.push(key_clause(
+            "$n",
+            &node.name,
+            member,
+            i,
+            values,
+            &mut params,
+        )?);
+    }
+    if params.values.is_empty() {
+        return Ok(None);
+    }
+    let text = format!(
+        "query studio_key_taken({sig}) {{\n  match {{\n    {clauses}\n  }}\n  return {{ $n.@id as id }}\n  limit 1\n}}\n",
+        sig = params.signature(),
+        clauses = clauses.join("\n    "),
+    );
+    Ok(Some(BuiltQuery {
+        name: "studio_key_taken".into(),
+        text,
+        params: params.values,
+        // Read at the branch's head each time, and kept for no later read.
+        depends: Depends::Unknown,
+        seeds: None,
+        empty_without: None,
+    }))
+}
+
+/// The clause that holds a row to key member `member`'s value among `values`, which travels as
+/// the parameter `k{i}` of the member's own type: `$n.slug = $k0`.
+fn key_clause(
+    var: &str,
+    type_name: &str,
+    member: &Property,
+    i: usize,
+    values: &[(String, Value)],
+    params: &mut Params,
+) -> Result<String, BuildError> {
+    let value = values
+        .iter()
+        .find(|(name, value)| *name == member.name && !value.is_null())
+        .map(|(_, value)| value.clone())
+        .ok_or_else(|| BuildError::KeyValueMissing {
+            type_name: type_name.to_owned(),
+            property: member.name.clone(),
+        })?;
+    let param = params.add(&format!("k{i}"), &member.param_type(false), value);
+    Ok(format!("{var}.{} = {param}", member.name))
+}
+
 /// Deletes one node by key.
 pub fn delete_node(
     schema: &SchemaModel,
@@ -4005,6 +4083,57 @@ pub fn insert_edge(
         seeds: None,
         empty_without: None,
     })
+}
+
+/// The read an insert of a keyed edge is sent after (spec 004), as [`node_key_taken`] is for a
+/// node: the edge of the type from `from` to `to` that holds the same key, at most one row,
+/// its `id`. An edge's key is its two ends and any properties it names
+/// ([`EdgeType::key_properties`]), so `@key(@src, @dst, kind)` is taken only where the ends and
+/// `kind` all match. `None` for an edge without a key: its every insert is a new edge, the same
+/// pair twice two edges.
+pub fn edge_key_taken(
+    schema: &SchemaModel,
+    edge_name: &str,
+    from: &str,
+    to: &str,
+    values: &[(String, Value)],
+) -> Result<Option<BuiltQuery>, BuildError> {
+    let edge = edge(schema, edge_name)?;
+    if !edge.keyed {
+        return Ok(None);
+    }
+    let mut params = Params::new();
+    let from = params.add("from", "String", Value::String(from.to_owned()));
+    let to = params.add("to", "String", Value::String(to.to_owned()));
+    let mut clauses = vec![
+        format!("$a: {}", edge.from),
+        format!("$a.@id = {from}"),
+        format!("$a {EDGE_VAR}:{} $b", edge.traversal()),
+        format!("$b.@id = {to}"),
+    ];
+    for (i, member) in edge.key_properties().enumerate() {
+        clauses.push(key_clause(
+            EDGE_VAR,
+            &edge.name,
+            member,
+            i,
+            values,
+            &mut params,
+        )?);
+    }
+    let text = format!(
+        "query studio_edge_key_taken({sig}) {{\n  match {{\n    {clauses}\n  }}\n  return {{ {EDGE_VAR}.@id as id }}\n  limit 1\n}}\n",
+        sig = params.signature(),
+        clauses = clauses.join("\n    "),
+    );
+    Ok(Some(BuiltQuery {
+        name: "studio_edge_key_taken".into(),
+        text,
+        params: params.values,
+        depends: Depends::Unknown,
+        seeds: None,
+        empty_without: None,
+    }))
 }
 
 /// Deletes one edge by its id.
@@ -6347,5 +6476,131 @@ mod tests {
             one_cell(&schema, "Person", "slug", "x", json!("a"), json!("b")),
             Err(BuildError::NotEditable(_))
         ));
+    }
+
+    /// Every shape a key takes (Omnigraph `docs/user/schema/index.md`, Constraints and IDs, at
+    /// `v0.18.1`): one property, of any scalar type; several (a composite); none; and for an
+    /// edge its two ends, alone or with properties.
+    const KEYS: &str = "node Person {\n  slug: String @key\n  name: String\n}\n\
+        node Pair {\n  alpha: String\n  zeta: String\n  note: String?\n  @key(alpha, zeta)\n}\n\
+        node Num {\n  n: I32 @key\n  label: String?\n}\n\
+        node Day {\n  on: Date @key\n}\n\
+        node Loose {\n  text: String\n}\n\
+        edge Rated: Person -> Person {\n  stars: I32?\n  @key(@src, @dst)\n}\n\
+        edge Role: Person -> Person {\n  kind: String\n  note: String?\n  @key(@src, @dst, kind)\n}\n\
+        edge Knows: Person -> Person\n";
+
+    /// The read an insert is sent after holds a row to the whole key: every member of a
+    /// composite key, each as a parameter of its own type, and an edge's two ends with any
+    /// property its key names. A type without a key has nothing to read, and a key member
+    /// without a value is refused, never read as free.
+    #[test]
+    fn an_inserts_key_is_read_by_every_member_of_it() {
+        let schema = SchemaModel::parse(KEYS).unwrap();
+        let values = |pairs: &[(&str, Value)]| -> Vec<(String, Value)> {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect()
+        };
+
+        let person = values(&[("name", json!("Ada")), ("slug", json!("ada"))]);
+        let read = node_key_taken(&schema, "Person", &person)
+            .unwrap()
+            .expect("Person has a key");
+        assert_eq!(read.name, "studio_key_taken");
+        assert!(read.text.contains("$n.slug = $k0"), "{}", read.text);
+        assert!(
+            read.text.contains("return { $n.@id as id }"),
+            "{}",
+            read.text
+        );
+        assert!(read.text.contains("limit 1"), "{}", read.text);
+        assert!(!read.text.contains("name"), "only the key: {}", read.text);
+        assert_eq!(Value::Object(read.params.clone()), json!({ "k0": "ada" }));
+        assert_eq!(read.depends, Depends::Unknown, "read again at every head");
+        assert_compiles_in(&schema, &read);
+
+        let pair = values(&[
+            ("alpha", json!("a")),
+            ("zeta", json!("z")),
+            ("note", json!("n")),
+        ]);
+        let read = node_key_taken(&schema, "Pair", &pair).unwrap().unwrap();
+        assert!(read.text.contains("$n.alpha = $k0"), "{}", read.text);
+        assert!(read.text.contains("$n.zeta = $k1"), "{}", read.text);
+        assert!(!read.text.contains("note"), "{}", read.text);
+        assert_eq!(
+            Value::Object(read.params.clone()),
+            json!({ "k0": "a", "k1": "z" })
+        );
+        assert_compiles_in(&schema, &read);
+        // Half a composite key is no key: it would find the first node sharing that half.
+        for missing in [
+            values(&[("alpha", json!("a"))]),
+            values(&[("alpha", json!("a")), ("zeta", Value::Null)]),
+        ] {
+            assert_eq!(
+                node_key_taken(&schema, "Pair", &missing),
+                Err(BuildError::KeyValueMissing {
+                    type_name: "Pair".into(),
+                    property: "zeta".into(),
+                })
+            );
+        }
+
+        let read = node_key_taken(&schema, "Num", &values(&[("n", json!(7))]))
+            .unwrap()
+            .unwrap();
+        assert!(read.text.contains("$k0: I32"), "{}", read.text);
+        assert_compiles_in(&schema, &read);
+        let read = node_key_taken(&schema, "Day", &values(&[("on", json!("2026-12-19"))]))
+            .unwrap()
+            .unwrap();
+        assert!(read.text.contains("$k0: Date"), "{}", read.text);
+        assert_compiles_in(&schema, &read);
+
+        let loose = values(&[("text", json!("same"))]);
+        assert_eq!(node_key_taken(&schema, "Loose", &loose), Ok(None));
+
+        let read = edge_key_taken(
+            &schema,
+            "Rated",
+            "ada",
+            "bob",
+            &values(&[("stars", json!(5))]),
+        )
+        .unwrap()
+        .expect("Rated has a key");
+        assert_eq!(read.name, "studio_edge_key_taken");
+        for clause in ["$a.@id = $from", "$a $e:rated $b", "$b.@id = $to"] {
+            assert!(read.text.contains(clause), "{clause}: {}", read.text);
+        }
+        assert!(!read.text.contains("stars"), "only the key: {}", read.text);
+        assert_eq!(
+            Value::Object(read.params.clone()),
+            json!({ "from": "ada", "to": "bob" })
+        );
+        assert_compiles_in(&schema, &read);
+
+        let role = values(&[("kind", json!("mentor")), ("note", json!("n"))]);
+        let read = edge_key_taken(&schema, "Role", "ada", "bob", &role)
+            .unwrap()
+            .unwrap();
+        assert!(read.text.contains("$e.kind = $k0"), "{}", read.text);
+        assert!(!read.text.contains("note"), "{}", read.text);
+        assert_compiles_in(&schema, &read);
+        assert_eq!(
+            edge_key_taken(&schema, "Role", "ada", "bob", &[]),
+            Err(BuildError::KeyValueMissing {
+                type_name: "Role".into(),
+                property: "kind".into(),
+            })
+        );
+
+        assert_eq!(
+            edge_key_taken(&schema, "Knows", "ada", "bob", &[]),
+            Ok(None)
+        );
     }
 }
