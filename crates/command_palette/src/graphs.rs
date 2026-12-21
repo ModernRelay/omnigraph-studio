@@ -119,6 +119,14 @@ pub(crate) enum GraphRow {
         /// This window shows it.
         here: bool,
     },
+    /// A graph Studio's environment server (`OMNIGRAPH_STUDIO_SERVER`) serves, which is in no
+    /// list (spec 053, rule 6): ↵ opens it there, and adds nothing to the list.
+    Served {
+        address: Address,
+        place: Place,
+        /// This window shows it.
+        here: bool,
+    },
     /// A graph a source offers that the list does not hold, under its source ("From …"): ↵ adds
     /// it and opens it.
     Offered { entry: Entry, source: String },
@@ -235,7 +243,7 @@ impl GraphRow {
     /// Its tile's icon.
     pub(crate) fn icon(&self) -> IconName {
         match self {
-            GraphRow::Server { .. } => IconName::Server,
+            GraphRow::Server { .. } | GraphRow::Served { .. } => IconName::Server,
             GraphRow::Listed { place, .. } => match place {
                 Place::Cluster { .. } => IconName::Public,
                 Place::Server { .. } => IconName::Server,
@@ -264,6 +272,7 @@ impl GraphRow {
         matches!(
             self,
             GraphRow::Listed { .. }
+                | GraphRow::Served { .. }
                 | GraphRow::Offered { .. }
                 | GraphRow::Server { .. }
                 | GraphRow::Cluster { .. }
@@ -279,6 +288,8 @@ impl GraphRow {
                 None if *here => ("This window".into(), false),
                 None => (String::new(), false),
             },
+            GraphRow::Served { here: true, .. } => ("This window".into(), false),
+            GraphRow::Served { .. } => ("Not in your graphs".into(), false),
             GraphRow::Offered { .. } => ("Add".into(), false),
             GraphRow::Server { failure, .. } => {
                 (Need::Failure(failure.clone()).mark().to_owned(), true)
@@ -673,9 +684,30 @@ fn graph_rows(
             candidate,
         ));
     }
+    // The environment's server's graphs, opened where they are named, never added (rule 6).
+    for (address, connection) in registry.environment_graphs(cx) {
+        let place = place_at(&address.at, None, Some(connection.read(cx)), registry, cx);
+        let candidate = Candidate {
+            label: format!("{} · {}", address.graph, place_words(&place)),
+            key: format!("graph:{}", address.key()),
+            group: Group::Graph,
+        };
+        let here = here == Some(&address);
+        out.push((
+            GraphRow::Served {
+                address,
+                place,
+                here,
+            },
+            candidate,
+        ));
+    }
     // Every list of graphs takes one order: by place, then by graph (spec 053).
     out.sort_by_cached_key(|(row, _)| match row {
         GraphRow::Listed { place, name, .. } => graph_list::order_key(&place_words(place), name),
+        GraphRow::Served { place, address, .. } => {
+            graph_list::order_key(&place_words(place), &address.graph)
+        }
         _ => Default::default(),
     });
     sign_in_rows(registry, cx, out);
@@ -1121,7 +1153,9 @@ impl CommandPalette {
             return Some(("Save", false));
         }
         Some(match self.selected_graph_row()? {
-            GraphRow::Listed { .. } | GraphRow::ClusterGraph { listed: true, .. } => ("Open", true),
+            GraphRow::Listed { .. }
+            | GraphRow::Served { .. }
+            | GraphRow::ClusterGraph { listed: true, .. } => ("Open", true),
             GraphRow::Offered { .. } | GraphRow::ClusterGraph { listed: false, .. } => {
                 ("Add and open", true)
             }
@@ -1149,7 +1183,9 @@ impl CommandPalette {
     ) {
         let registry = ConnectionRegistry::global(cx);
         match row {
-            GraphRow::Listed { address, .. } => self.open_address(&address, keep, window, cx),
+            GraphRow::Listed { address, .. } | GraphRow::Served { address, .. } => {
+                self.open_address(&address, keep, window, cx)
+            }
             GraphRow::Offered { entry, .. } => {
                 let address = entry.address.clone();
                 registry.update(cx, |registry, cx| registry.add_entry(entry, cx));
@@ -1800,6 +1836,16 @@ impl CommandPalette {
             GraphRow::Offered { .. } => lines.push(text(
                 "↵ adds it to your graphs and opens it; ⌘↵ in a window of its own.".into(),
             )),
+            GraphRow::Served { here, .. } => {
+                if *here {
+                    status = Some("Open in this window".into());
+                }
+                lines.push(text(
+                    "Served by Studio's environment server (OMNIGRAPH_STUDIO_SERVER), and not in \
+                     your graphs: ↵ opens it, ⌘↵ in a window of its own, and adds nothing."
+                        .into(),
+                ));
+            }
             GraphRow::AddAddress { .. } => lines.push(text(
                 "↵ looks at what answers there: a server's graphs are then listed here, a \
                  control plane asks you to sign in."
