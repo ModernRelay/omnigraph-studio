@@ -12,7 +12,9 @@
 //!
 //! - `graph`
 //! - `node`: `type`, `id`, and `view`, `at=<commit>`
-//! - `type`: `type`, and `at=<commit>`
+//! - `type`: `type`, and `view` (`table` or `cards`), `at=<commit>`, and the rows a tab of the
+//!   type shows: `filters` (a JSON list, as a table keeps them) and `sort` (`{"property",
+//!   "descending"}`)
 //! - `schema`: `view`
 //! - `review`: `name` (the branch reviewed), `view` (`history` for its commits)
 //! - `commit`: `id`
@@ -25,7 +27,7 @@
 
 use graph_store::ClusterIdentity;
 use graph_store::graph_list::{Address, At};
-use studio_actions::{Link, Thing, ViewKind};
+use studio_actions::{Link, Rows, Thing, ViewKind};
 use url::Url;
 
 pub const SCHEME: &str = "omnigraph-studio";
@@ -64,12 +66,14 @@ pub struct Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLink {
     Graph(Target),
-    /// A thing, in a view and held at a commit or not: what a tab of it shows.
+    /// A thing, in a view and held at a commit or not, and for a type the rows its tab shows:
+    /// what a tab of it shows.
     Thing {
         target: Target,
         thing: studio_actions::Thing,
         view: Option<studio_actions::ViewKind>,
         at_commit: Option<String>,
+        rows: Option<Rows>,
     },
     Query {
         target: Target,
@@ -130,6 +134,7 @@ pub fn link_to(target: &Target, link: Option<&Link>) -> String {
                 thing,
                 view,
                 at_commit,
+                rows,
             }) => {
                 match thing {
                     Thing::Schema => {}
@@ -151,6 +156,15 @@ pub fn link_to(target: &Target, link: Option<&Link>) -> String {
                 }
                 if let Some(commit) = at_commit {
                     query.append_pair("at", commit);
+                }
+                // A tab of a type's rows: which rows, and their order (spec 020, Set).
+                if let Some(rows) = rows {
+                    if let Some(filters) = &rows.filters {
+                        query.append_pair("filters", &filters.to_string());
+                    }
+                    if let Some(sort) = &rows.sort {
+                        query.append_pair("sort", &sort.to_string());
+                    }
                 }
             }
         }
@@ -211,11 +225,16 @@ pub fn parse(link: &str) -> Result<DeepLink, String> {
             // A view this Studio does not know is the thing's first view, not a refusal: a link
             // made by a later one still opens.
             let view = get("view").and_then(|view| ViewKind::from_slug(&view));
+            let rows = match &thing {
+                Thing::Type(_) => rows(&get)?,
+                _ => None,
+            };
             Ok(DeepLink::Thing {
                 target: target()?,
                 thing,
                 view,
                 at_commit: get("at"),
+                rows,
             })
         }
         "query" => {
@@ -241,6 +260,29 @@ pub fn parse(link: &str) -> Result<DeepLink, String> {
         ),
         other => Err(format!("Studio cannot open “{other}” links.")),
     }
+}
+
+/// The rows a type's link names, `filters` and `sort`, each as a table keeps them (spec 020,
+/// Set), or what is wrong with them; none for all the type's rows in their stored order.
+fn rows(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Rows>, String> {
+    let filters = get("filters")
+        .map(|text| {
+            serde_json::from_str::<Vec<gq_language::Filter>>(&text)
+                .ok()
+                .and_then(|filters| serde_json::to_value(filters).ok())
+                .ok_or_else(|| "The link's filters do not read as a table's filters.".to_owned())
+        })
+        .transpose()?;
+    let sort = get("sort")
+        .map(|text| {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .filter(|sort| sort["property"].is_string() && sort["descending"].is_boolean())
+                .ok_or_else(|| "The link's sort does not read as a table's order.".to_owned())
+        })
+        .transpose()?;
+    let rows = Rows { filters, sort };
+    Ok((!rows.is_all()).then_some(rows))
 }
 
 /// The address a link names: a server by `server`, or a managed cluster by `api`,
@@ -346,7 +388,8 @@ mod tests {
                 Some(&Link::Thing {
                     thing: node.clone(),
                     view: None,
-                    at_commit: None
+                    at_commit: None,
+                    rows: None,
                 })
             )),
             Ok(DeepLink::Thing {
@@ -354,10 +397,81 @@ mod tests {
                 thing: node,
                 view: None,
                 at_commit: None,
+                rows: None,
             })
         );
         let on_main = Target { branch: None, ..at };
         assert!(!link_to(&on_main, None).contains("branch"));
+    }
+
+    /// A tab of a type's rows links to the rows it shows and their order (spec 020, Set): its
+    /// filters and sort come back from the link as they went in, in its view and at its commit,
+    /// and open the tab that shows them; all the rows in stored order are the type's own link;
+    /// rows that do not read are refused.
+    #[test]
+    fn a_set_links_to_its_rows_and_their_order() {
+        use studio_actions::graph::{ShowSetInCards, ShowSetInTable};
+        let at = target();
+        let rows = Rows {
+            filters: Some(serde_json::json!([
+                {"property": "status", "op": "Eq", "value": "active & due?"},
+            ])),
+            sort: Some(serde_json::json!({"property": "name", "descending": true})),
+        };
+        for view in [ViewKind::Table, ViewKind::Cards] {
+            let link = Link::set("Project", view, rows.clone(), Some("c7".into()));
+            let parsed = parse(&link_to(&at, Some(&link)));
+            assert_eq!(
+                parsed,
+                Ok(DeepLink::Thing {
+                    target: at.clone(),
+                    thing: Thing::Type("Project".into()),
+                    view: Some(view),
+                    at_commit: Some("c7".into()),
+                    rows: Some(rows.clone()),
+                })
+            );
+            let opens = crate::link_action(&parsed.unwrap()).expect("an action");
+            match view {
+                ViewKind::Cards => assert!(opens.partial_eq(&ShowSetInCards {
+                    title: "Project".into(),
+                    type_name: "Project".into(),
+                    filters: rows.filters.clone(),
+                    sort: rows.sort.clone(),
+                    ids: None,
+                    at_commit: Some("c7".into()),
+                    snapshot: None,
+                    select: None,
+                    preview: true,
+                })),
+                _ => assert!(opens.partial_eq(&ShowSetInTable {
+                    type_name: "Project".into(),
+                    filters: rows.filters.clone(),
+                    sort: rows.sort.clone(),
+                    at_commit: Some("c7".into()),
+                    preview: true,
+                })),
+            }
+        }
+        let all = Link::set("Project", ViewKind::Table, Rows::default(), None);
+        assert_eq!(
+            all,
+            Link::thing(Thing::Type("Project".into()), Some(ViewKind::Table), None)
+        );
+        let link = link_to(
+            &at,
+            Some(&Link::set("Project", ViewKind::Table, rows, None)),
+        );
+        assert!(
+            parse(&link.replace("Eq", "Equals"))
+                .unwrap_err()
+                .contains("filters do not read")
+        );
+        assert!(
+            parse(&link.replace("descending", "down"))
+                .unwrap_err()
+                .contains("sort does not read")
+        );
     }
 
     /// Every thing that can be a tab has a link that opens it again, in its view and held at its
@@ -372,6 +486,7 @@ mod tests {
             thing,
             view,
             at_commit: at_commit.map(str::to_owned),
+            rows: None,
         };
         for link in [
             thing(Thing::Schema, Some(ViewKind::Source), None),
@@ -395,6 +510,7 @@ mod tests {
                 thing,
                 view,
                 at_commit,
+                rows,
             } = link.clone()
             else {
                 unreachable!()
@@ -406,6 +522,7 @@ mod tests {
                     thing,
                     view,
                     at_commit,
+                    rows,
                 })
             );
         }
@@ -450,6 +567,7 @@ mod tests {
                 },
                 view: None,
                 at_commit: None,
+                rows: None,
             })
         );
         assert_eq!(
@@ -517,6 +635,7 @@ mod tests {
             },
             view: None,
             at_commit: None,
+            rows: None,
         };
         let copied = link_to(&managed, Some(&node));
         assert!(

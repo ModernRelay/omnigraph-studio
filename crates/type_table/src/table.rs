@@ -628,9 +628,6 @@ pub struct Opening {
     pub layout: ColumnLayout,
     /// The saved view the tab is (spec 024), by id: what it saves to and is named by.
     pub view: Option<String>,
-    /// The tab's own key, for a filtered table opened beside the type's own: it is
-    /// not the type's table, which stays as the person has it.
-    pub own_key: Option<String>,
 }
 
 pub struct TypeTable {
@@ -855,10 +852,11 @@ pub struct TypeTable {
     diff_owed: bool,
     diff_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
-    /// The saved view this tab is (spec 024), by id; `None` is the type's own table.
+    /// The saved view this tab is (spec 024), by id; `None` is a table of the rows it shows.
     view_id: Option<String>,
-    /// The key of a filtered table opened beside the type's own.
-    own_key: Option<String>,
+    /// The tab's key when it last read its rows ([`Self::note_rows`]): rows its filters select
+    /// otherwise make it another tab (spec 020, Tab identity).
+    noted_key: Option<SharedString>,
     /// How often the table drew, for the test that moving through the offers draws it and
     /// leaves the grid alone.
     #[cfg(test)]
@@ -1179,11 +1177,19 @@ impl Item for TypeTable {
         true
     }
 
+    /// A saved view's name, or the rows the tab shows in words, as a Cards tab names them: its
+    /// type, then what its filters keep (`Project, active`), so two tables of one type are told
+    /// apart (spec 020, Tab identity).
     fn tab_title(&self, cx: &App) -> SharedString {
         let name = self
             .saved_self(cx)
             .map(|view| view.name)
-            .unwrap_or_else(|| self.type_name.clone());
+            .unwrap_or_else(|| {
+                crate::model::set_title(
+                    &self.type_name,
+                    &crate::model::filters_summary(&self.filters),
+                )
+            });
         match &self.at_commit {
             Some(commit) => format!("{name} @ {}", studio_ui::short_commit_id(commit)).into(),
             None => name.into(),
@@ -1194,17 +1200,29 @@ impl Item for TypeTable {
         Some(IconName::Table)
     }
 
+    /// The tab that shows what this one shows now (spec 020, Tab identity): a saved view's, or
+    /// the table of these rows.
     fn dedupe_key(&self, _cx: &App) -> Option<SharedString> {
-        if let (Some(key), None) = (&self.own_key, &self.view_id) {
-            return Some(key.clone().into());
-        }
-        Some(
-            match &self.view_id {
-                Some(view) => crate::view_key(view, self.at_commit.as_deref()),
-                None => crate::table_key(&self.type_name, self.at_commit.as_deref()),
-            }
-            .into(),
-        )
+        Some(self.key())
+    }
+
+    /// Opens the rows this tab shows, in their order (spec 020, Set): its filters and sort, as
+    /// a table opened from the link shows them. Its grouping and columns are the tab's own.
+    fn link(&self, _cx: &App) -> Option<studio_actions::Link> {
+        let rows = studio_actions::Rows {
+            filters: (!self.filters.is_empty())
+                .then(|| serde_json::to_value(&self.filters).ok())
+                .flatten(),
+            sort: self.sort.as_ref().map(|sort| {
+                serde_json::json!({"property": sort.property, "descending": sort.descending})
+            }),
+        };
+        Some(studio_actions::Link::set(
+            &self.type_name,
+            ViewKind::Table,
+            rows,
+            self.at_commit.clone(),
+        ))
     }
 
     fn serialize(&self, _cx: &App) -> Option<SavedItem> {
@@ -1224,7 +1242,6 @@ impl Item for TypeTable {
                 "order": self.layout.order,
                 "widths": self.layout.widths,
                 "view": self.view_id,
-                "own_key": self.own_key,
             }),
         })
     }
@@ -1445,7 +1462,7 @@ impl TypeTable {
             diff_task: None,
             _subscriptions: subscriptions,
             view_id: opening.view,
-            own_key: opening.own_key,
+            noted_key: None,
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -1656,6 +1673,8 @@ impl TypeTable {
         {
             self.grouping = None;
         }
+        // What the schema left of the rows asked for is what the tab shows from the start.
+        self.noted_key = Some(self.key());
         self.owe_reload(cx);
     }
 
@@ -2061,8 +2080,8 @@ impl TypeTable {
     /// Makes this tab the saved view `id`: one saved from it as a new view.
     pub(crate) fn become_view(&mut self, id: String, cx: &mut Context<Self>) {
         self.view_id = Some(id);
-        // A filtered table saved as a view is that view's tab, found by the view's key.
-        self.own_key = None;
+        // A table saved as a view is that view's tab, found by the view's key.
+        self.noted_key = Some(self.key());
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
     }
@@ -3515,10 +3534,40 @@ impl TypeTable {
         if self.view_id.is_some() {
             cx.emit(ItemEvent::UpdateTab);
         }
+        self.note_rows(cx);
         if self.forget_rows(keep_pin, cx) {
             self.rows_owed = false;
             self.read_rows(cx);
         }
+    }
+
+    /// The tab's key (spec 020, Tab identity): the saved view's it is, or the type's, the commit
+    /// held and the rows its filters select, so opening those rows finds this tab.
+    fn key(&self) -> SharedString {
+        match &self.view_id {
+            Some(view) => crate::view_key(view, self.at_commit.as_deref()),
+            None => crate::table_key(&self.type_name, self.at_commit.as_deref(), &self.filters),
+        }
+        .into()
+    }
+
+    /// Notes the rows the table reads: rows its filters select otherwise than before make it
+    /// another tab, titled by them, and one of the person's, so a preview is kept and the next
+    /// preview opens beside it, as a Cards tab the person changed is (spec 020, Tab identity).
+    /// Told to the workspace once the update in hand has ended, since a table changes from
+    /// inside the workspace's own update too (an open that narrows it).
+    fn note_rows(&mut self, cx: &mut Context<Self>) {
+        let key = self.key();
+        if self.noted_key.as_ref().is_some_and(|noted| *noted != key) {
+            cx.emit(ItemEvent::UpdateTab);
+            let (workspace, id) = (self.workspace.clone(), cx.entity_id());
+            cx.defer(move |cx| {
+                workspace
+                    .update(cx, |workspace, _| workspace.keep_tab(id))
+                    .ok();
+            });
+        }
+        self.noted_key = Some(key);
     }
 
     /// [`Self::reload`] at the branch head, its reads made when the table is next drawn
@@ -17271,7 +17320,8 @@ mod tests {
             assert!(!table.is_dirty(cx));
         });
 
-        // Renamed in the sidebar, the tab follows; deleted, it is the type's table again.
+        // Renamed in the sidebar, the tab follows; deleted, it is a table of the rows it shows,
+        // titled by what its filters keep (spec 020, Tab identity).
         table_cx.update(|_, cx| {
             let graph = graph.clone();
             studio_settings::update(cx, move |settings| {
@@ -17288,7 +17338,7 @@ mod tests {
             });
         });
         table.read_with(table_cx, |table, cx| {
-            assert_eq!(table.tab_title(cx), "Person");
+            assert_eq!(table.tab_title(cx), "Person, Ada");
             assert!(!table.is_dirty(cx), "nothing to save into");
         });
     }

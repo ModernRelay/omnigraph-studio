@@ -40,7 +40,7 @@ use graph_store::GraphSession;
 use serde_json::Value;
 use studio_actions::graph::{
     OpenBlob, OpenNode, OpenNodePage, OpenSavedView, OpenTextEditor, OpenType, RestoreSavedView,
-    ShowSetInCards, UndoDelete,
+    ShowSetInCards, ShowSetInTable, UndoDelete,
 };
 use studio_settings::CardFormat;
 use studio_workspace::{PanelPosition, ToastKind, Workspace};
@@ -127,8 +127,35 @@ pub fn init(cx: &mut App) {
             restore_saved_view(workspace, action, cx);
         });
         workspace.register_action(|workspace, action: &ShowSetInCards, window, cx| {
-            // A new tab: it starts from the type's format in the settings.
-            open_cards(workspace, action.clone(), None, window, cx);
+            // A new tab starts from the type's format in the settings. The tab that shows these
+            // rows already shows them in the set's order (spec 020, Tab identity).
+            let sort = sort_from(action.sort.as_ref());
+            if let Some(cards) = open_cards(workspace, action.clone(), None, window, cx) {
+                // Once this update has ended: an order the cards take keeps their tab, which
+                // updates the workspace.
+                cx.defer(move |cx| cards.update(cx, |cards, cx| cards.set_sort(sort, cx)));
+            }
+        });
+        workspace.register_action(|workspace, action: &ShowSetInTable, window, cx| {
+            let opening = Opening {
+                filters: filters_from(action.filters.as_ref()),
+                sort: sort_from(action.sort.as_ref()),
+                ..Opening::default()
+            };
+            let sort = opening.sort.clone();
+            let table = open_type(
+                workspace,
+                &action.type_name,
+                action.at_commit.clone(),
+                opening,
+                action.preview,
+                window,
+                cx,
+            );
+            // The tab that shows these rows shows them in the set's order.
+            if let Some(table) = table {
+                table.update(cx, |table, cx| table.set_sort(sort, cx));
+            }
         });
         workspace.register_action(|workspace, action: &OpenBlob, window, cx| {
             open_blob(workspace, action, None, window, cx);
@@ -146,34 +173,29 @@ pub fn init(cx: &mut App) {
                     value: Value::String(id),
                 },
             });
-            // Filters that come with the action: a captured set's table, reopened (spec 020).
-            let captured: Vec<Filter> = action
-                .filters
-                .clone()
-                .and_then(|filters| serde_json::from_value(filters).ok())
-                .unwrap_or_default();
-            // A filtered table opened beside the type's own (a view's) has a key of
-            // its own, so the type's table, as the person has it, is left alone.
-            let own_key = (action.separate && filter.is_some()).then(|| {
-                format!(
-                    "{}#{}{}",
-                    table_key(&action.type_name, action.at_commit.as_deref()),
-                    action
-                        .via
-                        .as_deref()
-                        .map(|via| format!("{via}:"))
-                        .unwrap_or_default(),
-                    action.filter_id.as_deref().unwrap_or_default()
-                )
-            });
-            let separate = own_key.is_some();
+            // The rows the action names: a captured set's, reopened (spec 020). Their tab is the
+            // one that shows exactly them, beside the type's other tables (Tab identity).
+            let captured = filters_from(action.filters.as_ref());
             let opening = Opening {
-                filters: filter.clone().into_iter().chain(captured).collect(),
-                own_key,
+                filters: filter.clone().into_iter().chain(captured.clone()).collect(),
                 ..Opening::default()
             };
-            let table = open_type(
+            // The node named narrows the tab of the captured rows when it is open, or opens a
+            // tab of its own when asked to be separate, which leaves that tab as it is.
+            let key = match (&filter, action.separate) {
+                (Some(_), false) => {
+                    table_key(&action.type_name, action.at_commit.as_deref(), &captured)
+                }
+                _ => table_key(
+                    &action.type_name,
+                    action.at_commit.as_deref(),
+                    &opening.filters,
+                ),
+            };
+            let before: Vec<_> = workspace.all_items().map(|item| item.item_id()).collect();
+            let table = open_type_at(
                 workspace,
+                key,
                 &action.type_name,
                 action.at_commit.clone(),
                 opening,
@@ -181,9 +203,9 @@ pub fn init(cx: &mut App) {
                 window,
                 cx,
             );
-            // A tab open already shows only it now; a new one opened with it. A filtered table of
-            // its own opened with it, or is shown as it is.
-            if let (Some(table), Some(filter), false) = (table, filter, separate) {
+            if let (Some(table), Some(filter), false) = (table, filter, action.separate)
+                && before.contains(&table.entity_id())
+            {
                 table.update(cx, |table, cx| table.show_only(filter, cx));
             }
         });
@@ -208,9 +230,30 @@ pub fn init(cx: &mut App) {
 }
 
 /// Opens a type's table, at the branch head or read-only at a commit, showing what `opening`
-/// says, or activates it when it is open.
+/// says, or activates the tab that shows those rows (spec 020, Tab identity).
 fn open_type(
     workspace: &mut Workspace,
+    type_name: &str,
+    at_commit: Option<String>,
+    opening: Opening,
+    preview: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<Entity<TypeTable>> {
+    let key = match &opening.view {
+        Some(view) => view_key(view, at_commit.as_deref()),
+        None => table_key(type_name, at_commit.as_deref(), &opening.filters),
+    };
+    open_type_at(
+        workspace, key, type_name, at_commit, opening, preview, window, cx,
+    )
+}
+
+/// Opens a type's table as [`open_type`] does, or activates the tab whose key is `key`.
+#[allow(clippy::too_many_arguments)]
+fn open_type_at(
+    workspace: &mut Workspace,
+    key: String,
     type_name: &str,
     at_commit: Option<String>,
     opening: Opening,
@@ -232,11 +275,6 @@ fn open_type(
     }
     let handle = cx.entity().downgrade();
     let name = type_name.to_owned();
-    let key = match (&opening.own_key, &opening.view) {
-        (Some(own), _) => own.clone(),
-        (None, Some(view)) => view_key(view, at_commit.as_deref()),
-        (None, None) => table_key(type_name, at_commit.as_deref()),
-    };
     workspace.open_item_with::<TypeTable>(key, preview, window, cx, move |window, cx| {
         TypeTable::opening(handle, session, name, at_commit, opening, window, cx)
     })
@@ -296,12 +334,12 @@ fn open_cards(
     })
 }
 
-/// A Cards tab's key: its type, the commit it holds, and the set it reads (spec 020, "Tab
-/// identity"); not its format, which a person changes in the tab.
+/// A Cards tab's key: its type, the commit it holds, and the rows it shows, by the filters that
+/// select them or listed (spec 020, "Tab identity"); not their order, nor its format, which
+/// change how the tab shows its rows, not which.
 pub(crate) fn cards_key(opening: &ShowSetInCards) -> String {
     let set = serde_json::json!({
-        "filters": opening.filters,
-        "sort": opening.sort,
+        "filters": filters_from(opening.filters.as_ref()),
         "ids": opening.ids,
     });
     format!(
@@ -311,7 +349,6 @@ pub(crate) fn cards_key(opening: &ShowSetInCards) -> String {
     )
 }
 
-/// What every type table's tab key starts with ([`table_key`]).
 /// A type table tab as `TypeTable::serialize` saved it: its type, the commit it is held at, and
 /// how it opens again.
 pub(crate) fn saved_table(data: &Value) -> Option<(String, Option<String>, Opening)> {
@@ -371,11 +408,9 @@ pub(crate) fn saved_table(data: &Value) -> Option<(String, Option<String>, Openi
         sort,
         group_by,
         layout,
+        // A tab saved with a key of its own (`own_key`, before a tab's key was the rows it
+        // shows) is found by its filters now.
         view: data.get("view").and_then(Value::as_str).map(str::to_owned),
-        own_key: data
-            .get("own_key")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
     };
     Some((type_name, at_commit, opening))
 }
@@ -402,8 +437,25 @@ pub(crate) fn view_opening(view: &studio_settings::SavedView) -> Opening {
         group_by: view.group_by.clone(),
         layout: model::ColumnLayout::new(view.hidden.clone(), view.order.clone()),
         view: Some(view.key()),
-        own_key: None,
     }
+}
+
+/// Filters as an action carries them (`OpenType`, `ShowSetInTable`, `ShowSetInCards`), a list
+/// as a table keeps them; none, or a value that does not read as one, is no filter.
+pub(crate) fn filters_from(filters: Option<&Value>) -> Vec<Filter> {
+    filters
+        .and_then(|filters| serde_json::from_value(filters.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// An order as an action carries it, `{"property", "descending"}`; none, or a value that does
+/// not read as one, is the order the rows are stored in.
+pub(crate) fn sort_from(sort: Option<&Value>) -> Option<gq_language::Sort> {
+    let sort = sort?;
+    Some(gq_language::Sort {
+        property: sort.get("property")?.as_str()?.to_owned(),
+        descending: sort.get("descending")?.as_bool()?,
+    })
 }
 
 /// A node type's view as a stored query (spec 024), ready to paste into a `.gq` file in the
@@ -656,12 +708,19 @@ pub(crate) fn view_key(id: &str, at_commit: Option<&str>) -> String {
 
 pub(crate) const TABLE_KEY_PREFIX: &str = "type:";
 
-/// One tab per type at the head, and one per type and commit.
-pub(crate) fn table_key(type_name: &str, at_commit: Option<&str>) -> String {
-    match at_commit {
-        Some(commit) => format!("{TABLE_KEY_PREFIX}{type_name}@{commit}"),
-        None => format!("{TABLE_KEY_PREFIX}{type_name}"),
-    }
+/// A table's key (spec 020, Tab identity): its type, the commit it holds, and the rows its
+/// filters select. One tab per set of rows at the head, and one per set and commit; their
+/// order, grouping and columns change how a tab shows its rows, not which tab it is.
+pub(crate) fn table_key(type_name: &str, at_commit: Option<&str>, filters: &[Filter]) -> String {
+    let at = at_commit
+        .map(|commit| format!("@{commit}"))
+        .unwrap_or_default();
+    let rows = if filters.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", serde_json::to_string(filters).unwrap_or_default())
+    };
+    format!("{TABLE_KEY_PREFIX}{type_name}{at}{rows}")
 }
 
 /// The inspector's view of a node a tab of another crate has selected (a tree's row, a canvas's
