@@ -132,7 +132,7 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(|workspace, action: &ShowNodeOnCanvas, window, cx| {
             let node = NodeRef::new(action.type_name.clone(), action.id.clone());
-            open_canvas(
+            show_node_on_canvas(
                 workspace,
                 node,
                 action.at_commit.clone(),
@@ -156,6 +156,87 @@ fn open_ontology(
     workspace.open_item_with::<ontology::OntologyPage>(key, preview, window, cx, |_window, cx| {
         ontology::OntologyPage::new(session, cx)
     })
+}
+
+/// `ShowNodeOnCanvas`: a canvas walking from `root`, which opens once the node is read, so a
+/// canvas never opens on a node that does not exist: the read's words say why in a toast, and
+/// nothing opens (spec 006). The read is the walk's own root read (`Exploration::for_walk`),
+/// which the canvas then draws, so the node is read once; a walk that read it already opens at
+/// once.
+fn show_node_on_canvas(
+    workspace: &mut Workspace,
+    root: NodeRef,
+    at_commit: Option<String>,
+    preview: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(session) = workspace.session().cloned() else {
+        return;
+    };
+    let walk = Exploration::for_walk(&session, root.clone(), at_commit.clone(), cx);
+    match root_read(&walk, cx) {
+        Some(Ok(())) => {
+            open_canvas(workspace, root, at_commit, preview, window, cx);
+        }
+        Some(Err(message)) => {
+            workspace.show_toast(studio_workspace::ToastKind::Error, message, cx);
+        }
+        None => {
+            let (workspace, window) = (cx.entity().downgrade(), window.window_handle());
+            when_root_read(walk, cx, move |read, cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |workspace, cx| match read {
+                            Ok(()) => {
+                                open_canvas(workspace, root, at_commit, preview, window, cx);
+                            }
+                            Err(message) => workspace.show_toast(
+                                studio_workspace::ToastKind::Error,
+                                message,
+                                cx,
+                            ),
+                        })
+                    })
+                    .ok();
+            });
+        }
+    }
+}
+
+/// What a walk's read of its root said: `Ok` when the graph has the node, else the read's words;
+/// none while it is out.
+fn root_read(walk: &Entity<Exploration>, cx: &App) -> Option<Result<(), String>> {
+    match &walk.read(cx).state().root_status {
+        Loadable::Loaded(()) => Some(Ok(())),
+        Loadable::Failed(message) => Some(Err(message.clone())),
+        Loadable::NotLoaded | Loadable::Loading => None,
+    }
+}
+
+/// Calls `then` once `walk` has read its root ([`root_read`]). The observer keeps the walk, and
+/// itself, until the read lands, so a canvas opened then draws the walk read.
+fn when_root_read(
+    walk: Entity<Exploration>,
+    cx: &mut App,
+    then: impl FnOnce(Result<(), String>, &mut App) + 'static,
+) {
+    let observer: Rc<RefCell<Option<Subscription>>> = Rc::default();
+    let slot = observer.clone();
+    let mut then = Some(then);
+    let held = walk.clone();
+    let subscription = cx.observe(&walk, move |_, cx| {
+        let Some(read) = root_read(&held, cx) else {
+            return;
+        };
+        if let Some(then) = then.take() {
+            then(read, cx);
+        }
+        // Let go once this notification has been handled: the walk lives on in the canvas.
+        let slot = slot.clone();
+        cx.defer(move |_| drop(slot.borrow_mut().take()));
+    });
+    *observer.borrow_mut() = Some(subscription);
 }
 
 fn open_canvas(
@@ -4685,6 +4766,82 @@ mod tests {
                 .advance_clock(std::time::Duration::from_millis(50));
         }
         cx.run_until_parked();
+    }
+
+    /// A canvas of a node reads the node before it opens (spec 006): one the graph has opens,
+    /// on the walk that read it; one it does not have opens no canvas, and a toast says so.
+    /// Before, a canvas opened on a node that does not exist and said so inside itself.
+    #[gpui::test]
+    async fn a_canvas_opens_only_on_a_node_that_exists(cx: &mut gpui::TestAppContext) {
+        cx.update(studio_theme::init_test);
+        let (session, _) = graph_store::test_server::followed_session(
+            CHAIN_SCHEMA,
+            |asked| {
+                let id = asked["params"]["id"].as_str().unwrap_or_default();
+                match (asked["name"].as_str(), id) {
+                    (Some("studio_node"), "p1") => {
+                        serde_json::json!([{ "id": id, "label": "Ada" }])
+                    }
+                    _ => serde_json::json!([]),
+                }
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        cx.update(crate::init);
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.start_with_no_saved_tabs();
+            workspace.set_session(session, window, cx)
+        });
+        settle(cx);
+        let show = |id: &str| ShowNodeOnCanvas {
+            type_name: "Person".into(),
+            id: id.into(),
+            at_commit: None,
+            preview: false,
+        };
+        let tabs = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                (
+                    workspace.items().len(),
+                    workspace
+                        .toast_messages()
+                        .last()
+                        .map(|toast| toast.to_string()),
+                )
+            })
+        };
+
+        workspace.update_in(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(show("p404")), cx)
+        });
+        settle(cx);
+        let (count, toast) = tabs(cx);
+        assert_eq!(count, 0, "no canvas of nothing");
+        assert!(
+            toast.as_deref().is_some_and(|toast| toast.contains("p404")),
+            "and it says so: {toast:?}"
+        );
+
+        workspace.update_in(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(show("p1")), cx)
+        });
+        settle(cx);
+        let canvas = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .active_item()
+                .and_then(|item| item.to_any().downcast::<GraphCanvas>().ok())
+        });
+        let canvas = canvas.expect("a canvas of the node that exists");
+        canvas.read_with(cx, |canvas, cx| {
+            assert_eq!(
+                canvas.exploration.read(cx).state().root_status,
+                Loadable::Loaded(()),
+                "on the walk that read it"
+            );
+        });
+        assert_eq!(tabs(cx).0, 1);
     }
 
     /// The node a single-target relationship reaches expands on a click and on ↵, as the
