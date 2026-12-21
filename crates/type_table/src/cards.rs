@@ -2718,6 +2718,7 @@ impl TypeCards {
         // the whole toolbar, after the sentence field, cut at its end, so the controls after it, and the chip that offers
         // newer data, stay whole and inside the tab (Codex review of #175).
         let what = h_flex()
+            .debug_selector(|| "cards-what".into())
             .min_w_0()
             // Last to give way: the sentence field shrinks to its least first (its weight is
             // a thousand times this, base sizes alike).
@@ -2726,14 +2727,24 @@ impl TypeCards {
             .gap(px(space::CONTROLS))
             .items_center()
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
-            .child(studio_ui::kind_swatch(
-                &self.type_name,
-                false,
-                self.session.read(cx).type_tints(),
-                cx,
-            ))
-            .child(studio_ui::ds::text::title(self.type_name.clone()))
-            .child(studio_ui::ds::text::muted(self.count_text()))
+            .child(
+                div()
+                    .debug_selector(|| "cards-swatch".into())
+                    .flex_none()
+                    .child(studio_ui::kind_swatch(
+                        &self.type_name,
+                        false,
+                        self.session.read(cx).type_tints(),
+                        cx,
+                    )),
+            )
+            .child(studio_ui::ds::toolbar_title(self.type_name.clone(), cx))
+            .child(
+                div()
+                    .debug_selector(|| "cards-count".into())
+                    .flex_none()
+                    .child(studio_ui::ds::text::muted(self.count_text())),
+            )
             .children(self.render_without_file(cx))
             .children(self.render_diff_counts())
             .when_some(self.at_commit.as_ref(), |bar, commit| {
@@ -2875,13 +2886,17 @@ impl TypeCards {
             ),
         };
         Some(
-            studio_ui::ds::button("cards-without-file", label)
-                .style(ButtonStyle::Subtle)
-                .tip(studio_ui::ds::tooltip_for_action(
-                    tip,
-                    &ToggleCardsWithoutFile,
-                ))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_without_file(cx)))
+            div()
+                .debug_selector(|| "cards-without-file".into())
+                .child(
+                    studio_ui::ds::button("cards-without-file", label)
+                        .style(ButtonStyle::Subtle)
+                        .tip(studio_ui::ds::tooltip_for_action(
+                            tip,
+                            &ToggleCardsWithoutFile,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_without_file(cx))),
+                )
                 .into_any_element(),
         )
     }
