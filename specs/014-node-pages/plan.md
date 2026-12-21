@@ -292,7 +292,8 @@ draws what differs).
   or a page is told to every view before the head moves: a table, page or peek at the commit
   it was made on takes the value and moves to the save's commit, and an editor with nothing
   unsaved shows it, so opening the editor again from any of them never shows the old value.
-  Markdown highlighting in the editor (`tree-sitter-md`) is not wired yet.
+  Markdown highlighting in the editor (`tree-sitter-md`) is not wired yet. The tab names its
+  node (`Item::thing`), so Copy Link on it opens the node's page (2026-12-21).
 - Bounds: a value over 256 KB opens read-only with a notice, and every editor saves through the
   ordinary value-bound update.
 
@@ -478,6 +479,10 @@ draws what differs).
 
 ## Corrections
 
+- **The text editor's tab names its node** (2026-12-21). It came with spec 055's step 2 (#229)
+  and went with the control socket (#250); it is back as the person's own. Without it the tab
+  showed no thing, so Copy Link on it gave the bare graph. `type_table` `text_editor::tests::the_tab_names_its_node` checks it, and fails on
+  `7141b83f`.
 - **A page hides groups found empty** (Ragnor, 2026-11-09). This design kept a group read as
   empty in its row, since hiding it pulls the next groups into view and reads them. A page now
   hides them as a tree does, so a node whose groups are mostly empty reads every count, one per
