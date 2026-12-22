@@ -184,7 +184,7 @@ are rules, not five new Rust types.
 | **Subject** | The schema, type, node, edge, query or branch being viewed | Sets the view strip. A view that needs one node narrows a type to that node, and the tab's title says so |
 | **Read context** | The session and branch, and either "head" or a held commit | Always carried to the destination, and part of a tab's identity. A held view is read-only |
 | **Set** | A type's rows under filters, or nodes listed | Carried once, at opening, and never follows its source. A tree reads it as it was; a Cards tab then keeps filters and an order of its own (spec 048) |
-| **Tab identity** | The key that decides whether an open tab is reused | Subject, view and read context; for a set, also what it reads |
+| **Tab identity** | The key that decides whether an open tab is reused | Subject, view and read context; for a set, also the rows it shows: the filters that select them, or the nodes listed. Not their order, grouping or columns, which change how a tab shows its rows, not which. A table's and a Cards tab's key is what it shows now, so opening those rows finds it (2026-12-21) |
 | **Shared walk** | The expansion, selection and commit behind a Tree and a Canvas | One per session, root and read context. Refreshes together |
 
 ### What each view holds
@@ -384,9 +384,17 @@ tab.
 | Change the filter from Berlin to London, then click Tree | A new tab for London. Berlin stays as it was, unless it's an untouched preview |
 | Change the filter and don't click Tree | The Berlin tab doesn't change. It's its own set, not a following view |
 
-**The Table link.** Studio allows one head table per type, so a separate Berlin table can't exist
-beside a London one. The link activates the open table as it stands, even if it now shows London; if
-it has closed, a new one opens with the filters.
+**The Table link** (2026-12-21). A table is the rows it shows, so a Berlin table and a London
+one are two tabs, beside the type's table of all its rows. The link activates the table that shows
+Berlin as it stands, whatever else is open; with none, a new one opens with the filters. From
+Cards, which hold an order, the link carries it too (`ShowSetInTable`): the table of those rows
+shows them in the cards' order, and Cards from that table go back to the cards it came from.
+Before, one head table stood for the type, and the link activated it showing whatever it showed.
+
+**A set's link.** Copy Link on a table or Cards tab carries its rows and their order: `filters`
+and `sort` on the `type` link, as a table keeps them (`Link::set`). The link opens the tab that
+shows those rows, in that order, or a new one; a grouping and columns stay the tab's. A Cards tab
+of rows picked by hand links to the type's cards, since a link names rows by their filters.
 
 **Query results.** Tree shows the result's nodes as a listed set. **Graph** draws the nodes that share
 a row, and exists only when some do: a one-column result links nothing, and a set with no links is
@@ -630,7 +638,8 @@ bar and the message ladder. The environment marking went on 2026-12-19 (Decision
 | Tree of a set keeps its filter and pages | A copy of the loaded rows | The whole filter, at one commit, with nothing partial to explain |
 | Rows ticked stay listed | Rewrite them as a filter | They're exactly what was picked, read or not |
 | A set's identity is what it reads | A new tab each time; reuse and replace the contents | Reopening the same set shouldn't pile up tabs, and a changed filter mustn't overwrite earlier work |
-| The Table link goes to the source table | A separate table for the set | Studio allows one head table per type |
+| ~~The Table link goes to the source table~~ (reversed 2026-12-21) | A separate table for the set | Studio allowed one head table per type |
+| A table is the rows it shows, as a Cards tab is (2026-12-21) | One head table per type, which every Table link and filtered open activates as it stands; order in the key too, as Cards had it | Filtered rows opened from a link, Cards or a type with filters landed in whatever the type's table showed, so the link and the view strip lost the rows. With order in the key, sorting a table would make the sidebar open a second one titled alike; a set carried with an order shows it in the tab found. What this costs: the sidebar opens the type's rows beside a table the person filtered, and that table, titled by its filters, is kept rather than replaced as a preview |
 | Graph only for results that link | Keep Canvas for every result; drop the picture | A result's links are the one picture a table can't give |
 | An untouched preview tree can be replaced | Never replace a set's tree | It holds no work and reopens from the same set, and otherwise each filter change adds a tab |
 | Keep the source tab when a view opens | Let the preview slot take it | The filter and drafts would vanish |
@@ -760,6 +769,7 @@ No engine changes are needed, so nothing goes in `docs/deferred-engine-changes.m
 | 2026-11-15 | One click previews and a double click keeps in the Queries and Conversations lists too | `query_editor` `queries_panel::tests::a_click_previews_a_query_and_a_double_click_or_return_keeps_it` (a saved file and a stored query: one click asks for the preview tab, a double click and ↵ for one that stays); `agent_panel` `sessions_panel::tests::a_click_previews_a_conversation_and_a_double_click_keeps_it` and `panel::tests::a_draft_typed_in_a_conversation_tells_the_workspace` (a draft says the tab holds work, once, so the workspace keeps a preview tab written in); `studio_workspace` `a_tab_kept_by_name_is_not_replaced_by_the_next_preview` (`keep_tab`, which Ask and a conversation opened again to stay use) | Fixed. Both lists opened a tab that stayed on one click, so looking through them left a tab for each, where every other list previews. `OpenQueryFile` and `OpenConversation` gain `preview` (default false, so a key, a link and a restore still open to stay). Not checked in a window: no test here holds a real workspace with these lists, so that a conversation mid-turn in a preview tab stays rests on the three pieces above |
 | 2026-11-18 | A conversation mid-turn in a preview tab is not replaced by the next preview | `agent_panel` `panel::tests::a_conversation_mid_turn_keeps_its_preview_tab` (a real workspace: conversations opened as previews with `open_session`; an idle one gives way, one whose agent is on a turn stays with the next beside it and stays once the turn ends, and its tab does not say it holds unsaved work); `studio_workspace` `a_preview_that_keeps_itself_is_not_replaced` (`Item::keeps_preview`, asked when a preview would be replaced and when the tab says it changed). The first fails with the turn taken out of `AgentPanel::keeps_preview` (checked: the tab mid-turn was replaced) | Fixed. The row above rested the case on the draft: a draft told the workspace the tab held work, and the workspace kept it on that event. A turn that started with no draft seen first was not work, so the next preview took the tab's place and its agent stopped mid-turn. A running turn now keeps the tab through `keeps_preview`, which is not `is_dirty`: closing a conversation mid-turn still does not ask |
 | 2026-12-19 | Without the environment marking the top bar reads server › graph › branch, and a settings file that still says what a server was loads without a word | `studio_workspace` `a_graph_that_did_not_open_has_no_branch_and_is_not_said_connected` (the bar's branch, with no chip beside it); `studio_settings` `a_server_that_still_names_its_environment_loads_and_keeps_its_settings` (three servers as the chip wrote them and one kind it never offered: nothing reported, the certificate authority kept, a change written into the file keeps the line, and another unknown key of a server's is still said); `document` `a_retired_setting_is_matched_whole_from_the_root` | Pass |
+| 2026-12-21 | A table is the rows it shows; Table and Cards keep the rows and their order; a set's link opens its rows | `type_table` `cards::tests::a_type_opened_with_filters_gets_a_tab_of_its_own` (a type with filters beside its table of all rows, titled "Note, 1", each found again), `the_view_strip_keeps_the_rows_and_their_order` (Cards → Table → Cards and back to the same two tabs beside the type's table; a table found reordered takes the cards' order), `a_tabs_link_opens_the_same_rows` (a table's and a Cards tab's link carry their filters and sort, find their tab in their window and open the same rows in another); `studio` `deep_link::tests::a_set_links_to_its_rows_and_their_order` (round trip in both views; rows that do not read refused); the cards test `a_preview_tab_the_person_changed_is_kept`, each round's rows its own | Pass. The first three fail on a worktree of `7141b83f`, the second and third cut to what its API has (no `Link::set`): one tab where two were wanted, two tabs where the rows' own table made three, and a link that opened the type's rows unfiltered elsewhere |
 | | The inspector's rules on Linux and Windows | Real builds | **Not run.** Space and ⌘⌥B are bound in all three keymaps; only macOS drew a frame |
 | | The top bar is right on Linux and Windows | Real builds | **Not run.** Compiled by CI only; whether those platforms draw window controls in it is unknown |
 | | The rule improves prediction | Prediction test | **Not run. No users have seen any of this** |
@@ -814,6 +824,16 @@ The first four record changes to the draft before it was built.
   relationship a field a card can show, read as the table's relationship column is, by code the
   two now share (`relations.rs`). Slice 7 (2026-11-23) gave the tab the table's "Filter in words"
   field (`words_field.rs`), whose answer sets its filters and its order.
+- 2026-12-21 · **A table is the rows it shows, and a set's link carries them.** Spec 055's step 4
+  (#237) made a table's and a Cards tab's key what it shows, the view strip's Table and Cards keep
+  the rows and their order, and a tab's link carry its view, for agents and the person alike; the
+  control socket's removal (#250) took them out with the rest. They are back as the person's own,
+  without the socket or a tab's state for programs: the key is the rows (`table_key`,
+  `cards_key`), Cards' Table link is `ShowSetInTable`, the table's member of the set actions
+  beside `ShowSetInTree` and `ShowSetInCards`, and a link carries `filters` and `sort`. Unlike
+  #237, a link carries no grouping or columns, and a set opened on a table found changes only its
+  order, never its grouping or columns. Tab identity, The Table link, A set's link and Decisions
+  say what holds now.
 - 2026-12-19 · The environment marking went, at the requester's call: the chip after the branch
   (Production, Staging, Development, "Environment not set"), its menu, and the red line under
   the bar for Production. Omnigraph has no notion of an environment, in the server's contract or
@@ -881,8 +901,9 @@ every tab, from its menu and from Copy Link. Routes: `graph`, `node`, `type`, `s
 (a branch; `view=history` for its commits), `commit`, `query`; parameters `view` and `at`. `Thing::views` lists the
 views `go_to` can open for each kind (a type: table and gallery); a link carries only those
 (`Link::thing`), and one with another view, as a later Studio makes, opens the Thing's first
-view. `ViewKind::ALL` lists the kinds for parsing, and a test keeps it whole. Not in links yet:
-filters, sort and group.
+view. `ViewKind::ALL` lists the kinds for parsing, and a test keeps it whole. A table or Cards
+tab adds `filters` and `sort`, its rows and their order (A set's link, above); a grouping and
+columns are not in links.
 
 **Open tabs.** When a pane's strip scrolls, `⌄ N` opens the list of its tabs.
 

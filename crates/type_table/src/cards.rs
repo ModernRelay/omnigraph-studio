@@ -44,7 +44,7 @@ use studio_actions::cards::{
 };
 use studio_actions::graph::{
     OpenAsCanvas, OpenBlob, OpenNodePage, OpenType, ResultNode, ShowNodeOnCanvas, ShowSetInCards,
-    ShowSetInTree,
+    ShowSetInTable, ShowSetInTree,
 };
 use studio_actions::table::{AddFilter, ClearFilters, ConfirmEdit, FilterInWords};
 use studio_actions::workspace::ToggleInspector;
@@ -637,9 +637,7 @@ impl TypeCards {
             filters: (!self.filters.is_empty())
                 .then(|| serde_json::to_value(&self.filters).ok())
                 .flatten(),
-            sort: self.sort.as_ref().map(|sort| {
-                serde_json::json!({"property": sort.property, "descending": sort.descending})
-            }),
+            sort: self.sort_value(),
             ids: self.ids.clone(),
             at_commit: self.at_commit.clone(),
             snapshot: None,
@@ -2691,6 +2689,13 @@ impl TypeCards {
             .flatten()
     }
 
+    /// The order the cards are in, as an action carries it; none is the stored order.
+    fn sort_value(&self) -> Option<Value> {
+        self.sort.as_ref().map(
+            |sort| serde_json::json!({"property": sort.property, "descending": sort.descending}),
+        )
+    }
+
     // ---- drawing ----
 
     fn count_text(&self) -> String {
@@ -4086,13 +4091,22 @@ impl Item for TypeCards {
 
     fn view_action(&self, kind: ViewKind, _cx: &App) -> Option<Box<dyn gpui::Action>> {
         match kind {
+            // The same rows as a table, in their order: the tab that shows them (spec 020).
+            ViewKind::Table if self.ids.is_none() => Some(Box::new(ShowSetInTable {
+                type_name: self.type_name.clone(),
+                filters: self.filters_value(),
+                sort: self.sort_value(),
+                at_commit: self.at_commit.clone(),
+                preview: true,
+            })),
+            // A pick of rows has no table of its own: the type's.
             ViewKind::Table => Some(Box::new(OpenType {
                 type_name: self.type_name.clone(),
                 at_commit: self.at_commit.clone(),
                 filter_id: None,
                 via: None,
                 preview: true,
-                filters: self.filters_value(),
+                filters: None,
                 separate: false,
             })),
             ViewKind::Tree => Some(Box::new(ShowSetInTree {
@@ -4191,8 +4205,31 @@ impl Item for TypeCards {
         Some(IconName::Image)
     }
 
+    /// The tab that shows what this one shows now (spec 020, Tab identity).
     fn dedupe_key(&self, _cx: &App) -> Option<SharedString> {
         Some(crate::cards_key(&self.opening()).into())
+    }
+
+    /// Opens the rows these cards show, in their order (spec 020, Set). A pick of rows, listed
+    /// by id, links to the type's cards: a link names rows by the filters that select them.
+    fn link(&self, _cx: &App) -> Option<studio_actions::Link> {
+        let rows = studio_actions::Rows {
+            filters: self.filters_value(),
+            sort: self.sort_value(),
+        };
+        Some(match self.ids {
+            None => studio_actions::Link::set(
+                &self.type_name,
+                ViewKind::Cards,
+                rows,
+                self.at_commit.clone(),
+            ),
+            Some(_) => studio_actions::Link::thing(
+                studio_actions::Thing::Type(self.type_name.clone()),
+                Some(ViewKind::Cards),
+                self.at_commit.clone(),
+            ),
+        })
     }
 
     /// Saved as kind `cards`: the set, and the tab's format as `format`, which the tab keeps

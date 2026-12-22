@@ -849,11 +849,20 @@ fn link_action(link: &DeepLink) -> Option<Box<dyn gpui::Action>> {
             thing,
             view,
             at_commit,
+            rows,
             ..
-        } => Some(thing.go_to(*view, at_commit.as_deref(), false)),
-        DeepLink::Query { text, .. } => Some(Box::new(studio_actions::graph::NewQueryWithText {
-            text: text.clone(),
-        })),
+        } => Some(
+            studio_actions::Link::Thing {
+                thing: thing.clone(),
+                view: *view,
+                at_commit: at_commit.clone(),
+                rows: rows.clone(),
+            }
+            .go_to(false),
+        ),
+        DeepLink::Query { text, .. } => {
+            Some(studio_actions::Link::Query { text: text.clone() }.go_to(false))
+        }
         DeepLink::Graph(_) | DeepLink::Connect => None,
     }
 }

@@ -148,18 +148,40 @@ impl Thing {
 }
 
 /// What Copy Link carries for a tab, and what a link opens (navigation.md, R6): a thing in a
-/// view, held at a commit or not; or a query by its text, since a scratch query has no name to
-/// find it by.
+/// view, held at a commit or not, and for a tab of a type's rows which rows it shows and in what
+/// order; or a query by its text, since a scratch query has no name to find it by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
     Thing {
         thing: Thing,
         view: Option<ViewKind>,
         at_commit: Option<String>,
+        /// The rows a tab of a type shows, when it shows fewer than all of them or in an order
+        /// (spec 020, Set); `None` for every other thing, and for a type's rows as stored.
+        rows: Option<Rows>,
     },
     Query {
         text: String,
     },
+}
+
+/// Which of a type's rows a tab shows and in what order (spec 020, Set): the filters that select
+/// them and the order they are read in, each as a table keeps it, as the actions that show a set
+/// take them. All rows in their stored order is the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rows {
+    pub filters: Option<serde_json::Value>,
+    pub sort: Option<serde_json::Value>,
+}
+
+impl Rows {
+    /// All of a type's rows, in their stored order: what a link to the type opens anyway.
+    pub fn is_all(&self) -> bool {
+        self.filters
+            .as_ref()
+            .is_none_or(|filters| filters.as_array().is_some_and(Vec::is_empty))
+            && self.sort.is_none()
+    }
 }
 
 impl Link {
@@ -171,6 +193,72 @@ impl Link {
             thing,
             view,
             at_commit,
+            rows: None,
+        }
+    }
+
+    /// A link to a tab of `type_name`'s rows in `view` (a table or cards), held at a commit or
+    /// not, that opens the same rows in the same order (spec 020, Set). Rows that are all of the
+    /// type's in their stored order are the type's own link.
+    pub fn set(type_name: &str, view: ViewKind, rows: Rows, at_commit: Option<String>) -> Self {
+        let link = Self::thing(Thing::Type(type_name.to_owned()), Some(view), at_commit);
+        match link {
+            Link::Thing {
+                thing,
+                view,
+                at_commit,
+                ..
+            } => Link::Thing {
+                thing,
+                view,
+                at_commit,
+                rows: (!rows.is_all()).then_some(rows),
+            },
+            query => query,
+        }
+    }
+
+    /// What opens the link (navigation.md, R6): the thing's tab, as [`Thing::go_to`] goes to it,
+    /// or, for rows of a type, the tab that shows those rows, in their order and in the link's
+    /// view; or a new query tab with the link's text.
+    pub fn go_to(&self, keep: bool) -> Box<dyn gpui::Action> {
+        match self {
+            Link::Thing {
+                thing: Thing::Type(type_name),
+                view,
+                at_commit,
+                rows: Some(rows),
+            } => {
+                let (filters, sort) = (rows.filters.clone(), rows.sort.clone());
+                if *view == Some(ViewKind::Cards) {
+                    Box::new(graph::ShowSetInCards {
+                        title: type_name.clone(),
+                        type_name: type_name.clone(),
+                        filters,
+                        sort,
+                        ids: None,
+                        at_commit: at_commit.clone(),
+                        snapshot: None,
+                        select: None,
+                        preview: !keep,
+                    })
+                } else {
+                    Box::new(graph::ShowSetInTable {
+                        type_name: type_name.clone(),
+                        filters,
+                        sort,
+                        at_commit: at_commit.clone(),
+                        preview: !keep,
+                    })
+                }
+            }
+            Link::Thing {
+                thing,
+                view,
+                at_commit,
+                ..
+            } => thing.go_to(*view, at_commit.as_deref(), keep),
+            Link::Query { text } => Box::new(graph::NewQueryWithText { text: text.clone() }),
         }
     }
 }
@@ -597,12 +685,14 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
-        /// Filters a new table opens with, as a table saves them; an open table is left as it
-        /// is, since it may hold other work.
+        /// The rows to show, by the filters that select them, as a table saves them: the tab
+        /// that shows those rows, as it stands, or a new one beside the type's other tables
+        /// (spec 020, Tab identity).
         #[serde(default)]
         pub filters: Option<serde_json::Value>,
         /// With `filter_id`: open the filtered rows in a tab of their own, which can be closed,
-        /// and leave the type's open table as it is.
+        /// and leave the tab of the other rows as it is. Without it, that tab shows only the
+        /// node named.
         #[serde(default)]
         pub separate: bool,
     }
@@ -672,7 +762,8 @@ pub mod graph {
     entry!(ShowSetInTree: person(Window).unbound());
 
     /// Show a set of a node type's rows as cards (spec 048): the type's rows under filters and
-    /// an order, or the rows listed, as the tab opens.
+    /// an order, or the rows listed. The tab that shows those rows comes to the front, in that
+    /// order; with none open, a new one opens.
     #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
     pub struct ShowSetInCards {
@@ -703,6 +794,29 @@ pub mod graph {
         pub preview: bool,
     }
     entry!(ShowSetInCards: person(Window).unbound());
+
+    /// Show a set of a type's rows as a table (spec 020): the rows its filters select, in its
+    /// order. The tab that shows those rows comes to the front, ordered so; with none open, a
+    /// new one opens.
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct ShowSetInTable {
+        pub type_name: String,
+        /// The filters that select the rows, as a table keeps them.
+        #[serde(default)]
+        pub filters: Option<serde_json::Value>,
+        /// The order to show them in: `{"property", "descending"}`, as a table keeps it; none is
+        /// the order they are stored in.
+        #[serde(default)]
+        pub sort: Option<serde_json::Value>,
+        /// Read held at this commit, read-only; `None` follows the branch head.
+        #[serde(default)]
+        pub at_commit: Option<String>,
+        /// Open as the pane's preview tab, which the next preview replaces (spec 002).
+        #[serde(default)]
+        pub preview: bool,
+    }
+    entry!(ShowSetInTable: person(Window).unbound());
 
     /// Draw a query result's nodes on a canvas of their own, linking the nodes of each row
     ///.

@@ -415,7 +415,8 @@ impl Item for RelationshipTree {
                     preview: true,
                 }))
             }
-            // The type's table: its open tab as it stands, or a new one with these filters.
+            // The table of these rows: its open tab as it stands, or a new one with these
+            // filters, beside the type's other tables (spec 020, Tab identity).
             (Subject::Set(set), ViewKind::Table) => Some(Box::new(OpenType {
                 type_name: set.type_name.clone()?,
                 at_commit,

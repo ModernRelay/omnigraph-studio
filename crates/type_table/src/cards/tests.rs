@@ -11,6 +11,7 @@ use studio_actions::table::{SelectNextSuggestion, SelectPreviousSuggestion};
 use studio_settings::{CardCover, CoverShape};
 
 use super::*;
+use crate::TypeTable;
 use crate::test_support::{changed, session_served, session_with_files};
 use gq_language::FilterOp;
 use graph_store::test_server::snapshot;
@@ -2739,6 +2740,250 @@ async fn typing_a_filter_draws_the_cards_no_times(cx: &mut TestAppContext) {
     assert_eq!(grid_renders(&cards, cx), before + 3, "and no more");
 }
 
+/// A window on `session` with this crate's actions, its tabs its own.
+fn window_on<'a>(
+    session: &Entity<GraphSession>,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    workspace.update_in(cx, |workspace, window, cx| {
+        // The tabs another test of this binary left open for the graph are not this one's.
+        workspace.start_with_no_saved_tabs();
+        workspace.set_session(session.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    (workspace, cx)
+}
+
+/// Runs `action` in the window, as a click on a link or a row does, and settles its reads.
+fn run(workspace: &Entity<Workspace>, action: Box<dyn gpui::Action>, cx: &mut VisualTestContext) {
+    workspace.update_in(cx, |_, window, cx| window.dispatch_action(action, cx));
+    settle(cx);
+}
+
+/// The window's tab in front, of the kind `T`, and how many tabs it has.
+fn in_front<T: 'static>(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> (Entity<T>, usize) {
+    workspace.read_with(cx, |workspace, _| {
+        let tab = workspace
+            .active_item()
+            .and_then(|item| item.to_any().downcast::<T>().ok())
+            .expect("a tab of that kind in front");
+        (tab, workspace.items().len())
+    })
+}
+
+/// Notes whose titles hold "1", newest title first: a set, as a link or the view strip carries it.
+fn titled_one() -> (Value, Value) {
+    (
+        json!([{ "property": "title", "op": "Contains", "value": "1" }]),
+        json!({ "property": "title", "descending": true }),
+    )
+}
+
+/// The table of a type's whole rows, as the sidebar opens it.
+fn the_type(type_name: &str, filters: Option<Value>) -> Box<dyn gpui::Action> {
+    Box::new(OpenType {
+        type_name: type_name.into(),
+        at_commit: None,
+        filter_id: None,
+        via: None,
+        preview: false,
+        filters,
+        separate: false,
+    })
+}
+
+/// A type opened with filters gets a tab of its own beside the table of all its rows, titled by
+/// them, and each is found again by the rows it shows (spec 020, Tab identity). Before, the
+/// filters were dropped and the table of all rows came to the front.
+#[gpui::test]
+async fn a_type_opened_with_filters_gets_a_tab_of_its_own(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(crate::init);
+    let (session, _) = session_with_files(NOTES, notes_under(12), None, cx);
+    cx.run_until_parked();
+    let (workspace, cx) = window_on(&session, cx);
+    let (filters, _) = titled_one();
+    let title = |table: &Entity<TypeTable>, cx: &mut VisualTestContext| {
+        table.read_with(cx, Item::tab_title)
+    };
+
+    run(&workspace, the_type("Note", None), cx);
+    let (all, tabs) = in_front::<TypeTable>(&workspace, cx);
+    assert_eq!((title(&all, cx).as_ref(), tabs), ("Note", 1));
+
+    run(&workspace, the_type("Note", Some(filters.clone())), cx);
+    let (filtered, tabs) = in_front::<TypeTable>(&workspace, cx);
+    assert_ne!(filtered, all, "a tab of their own");
+    assert_eq!(tabs, 2, "beside the table of all the rows");
+    assert_eq!(title(&filtered, cx), "Note, 1", "titled by its rows");
+    assert_eq!(title(&all, cx), "Note", "which is as it was");
+
+    run(&workspace, the_type("Note", None), cx);
+    assert_eq!(in_front::<TypeTable>(&workspace, cx), (all, 2));
+    run(&workspace, the_type("Note", Some(filters)), cx);
+    assert_eq!(in_front::<TypeTable>(&workspace, cx), (filtered, 2));
+}
+
+/// The view strip's Table and Cards keep the rows and their order (spec 020, Set): cards'
+/// Table goes to the table of those rows, in the cards' order, whatever other table of the type
+/// is open, and its Cards back to the cards they came from. A table found reordered takes the
+/// order again. Before, cards' Table went to the table of all the rows.
+#[gpui::test]
+async fn the_view_strip_keeps_the_rows_and_their_order(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(crate::init);
+    let (session, _) = session_with_files(NOTES, notes_under(12), None, cx);
+    cx.run_until_parked();
+    let (workspace, cx) = window_on(&session, cx);
+    let (filters, newest) = titled_one();
+    let rows = studio_actions::Rows {
+        filters: Some(filters.clone()),
+        sort: Some(newest.clone()),
+    };
+    let shown =
+        |table: &Entity<TypeTable>, cx: &mut VisualTestContext| table.read_with(cx, Item::link);
+
+    run(&workspace, the_type("Note", None), cx);
+    run(
+        &workspace,
+        Box::new(ShowSetInCards {
+            filters: Some(filters.clone()),
+            sort: Some(newest.clone()),
+            ..opening("Note")
+        }),
+        cx,
+    );
+    let (cards, _) = in_front::<TypeCards>(&workspace, cx);
+
+    let table = cards.read_with(cx, |cards, cx| {
+        Item::view_action(cards, ViewKind::Table, cx)
+    });
+    let table = table.expect("the cards' rows as a table");
+    run(&workspace, table, cx);
+    let (table, tabs) = in_front::<TypeTable>(&workspace, cx);
+    assert_eq!(tabs, 3, "the rows' own table, beside the type's");
+    assert_eq!(
+        shown(&table, cx),
+        Some(studio_actions::Link::set(
+            "Note",
+            ViewKind::Table,
+            rows.clone(),
+            None
+        )),
+        "the same rows, in the same order"
+    );
+
+    let back = table.read_with(cx, |table, cx| {
+        Item::view_action(table, ViewKind::Cards, cx)
+    });
+    run(&workspace, back.expect("the table's rows as cards"), cx);
+    assert_eq!(in_front::<TypeCards>(&workspace, cx), (cards.clone(), 3));
+
+    table.update(cx, |table, cx| {
+        table.set_sort(
+            Some(Sort {
+                property: "title".into(),
+                descending: false,
+            }),
+            cx,
+        )
+    });
+    settle(cx);
+    let again = cards.read_with(cx, |cards, cx| {
+        Item::view_action(cards, ViewKind::Table, cx)
+    });
+    run(&workspace, again.expect("the cards' rows as a table"), cx);
+    assert_eq!(in_front::<TypeTable>(&workspace, cx), (table.clone(), 3));
+    assert_eq!(
+        shown(&table, cx),
+        Some(studio_actions::Link::set(
+            "Note",
+            ViewKind::Table,
+            rows,
+            None
+        )),
+        "in the cards' order again"
+    );
+}
+
+/// Copy Link on a tab of a type's rows, a table or cards, gives a link to its rows and their
+/// order (spec 020, Set), which opens the same rows in another window, and in its own finds the
+/// tab that shows them. Before, the link named only the type.
+#[gpui::test]
+async fn a_tabs_link_opens_the_same_rows(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(crate::init);
+    let (session, _) = session_with_files(NOTES, notes_under(12), None, cx);
+    cx.run_until_parked();
+    let (filters, newest) = titled_one();
+    let rows = studio_actions::Rows {
+        filters: Some(filters.clone()),
+        sort: Some(newest.clone()),
+    };
+    let link_of = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item().and_then(|item| item.link(cx))
+        })
+    };
+    let sets: [(ViewKind, Box<dyn gpui::Action>); 2] = [
+        (
+            ViewKind::Table,
+            Box::new(ShowSetInTable {
+                type_name: "Note".into(),
+                filters: Some(filters.clone()),
+                sort: Some(newest.clone()),
+                at_commit: None,
+                preview: false,
+            }),
+        ),
+        (
+            ViewKind::Cards,
+            Box::new(ShowSetInCards {
+                filters: Some(filters.clone()),
+                sort: Some(newest.clone()),
+                ..opening("Note")
+            }),
+        ),
+    ];
+    let tab_in_front = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, _| {
+            (
+                workspace.active_item().map(|item| item.item_id()),
+                workspace.items().len(),
+            )
+        })
+    };
+    for (kind, set) in sets {
+        let (workspace, here) = window_on(&session, cx);
+        run(&workspace, set, here);
+        let link = link_of(&workspace, here).expect("a link");
+        assert_eq!(
+            link,
+            studio_actions::Link::set("Note", kind, rows.clone(), None),
+            "{kind:?}: its rows and their order"
+        );
+        let (tab, _) = tab_in_front(&workspace, here);
+        run(&workspace, link.go_to(false), here);
+        assert_eq!(
+            tab_in_front(&workspace, here),
+            (tab, 1),
+            "{kind:?}: in its window, the tab that shows them"
+        );
+
+        let (elsewhere, there) = window_on(&session, cx);
+        run(&elsewhere, link.go_to(false), there);
+        assert_eq!(
+            link_of(&elsewhere, there),
+            Some(link.clone()),
+            "{kind:?}: elsewhere, the same rows in the same order"
+        );
+    }
+}
+
 /// A preview tab is replaced by the next preview until the person changes its filters, its
 /// order or its format: then it is theirs, and the next preview opens beside it (spec 020).
 #[gpui::test]
@@ -2754,9 +2999,14 @@ async fn a_preview_tab_the_person_changed_is_kept(cx: &mut TestAppContext) {
         workspace.set_session(session.clone(), window, cx)
     });
     cx.run_until_parked();
-    let preview = |ids: Option<Vec<String>>, cx: &mut VisualTestContext| {
+    let preview_of = |ids: Option<Vec<String>>, rows: usize, cx: &mut VisualTestContext| {
+        // Each round's rows are its own: a tab is the rows it shows, not their order or its
+        // format (spec 020, Tab identity).
+        let filters = (rows > 0)
+            .then(|| json!([{ "property": "title", "op": "Contains", "value": rows.to_string() }]));
         let opening = ShowSetInCards {
             ids,
+            filters,
             preview: true,
             ..opening("Note")
         };
@@ -2768,6 +3018,7 @@ async fn a_preview_tab_the_person_changed_is_kept(cx: &mut TestAppContext) {
         settle(cx);
         cards
     };
+    let preview = |ids: Option<Vec<String>>, cx: &mut VisualTestContext| preview_of(ids, 0, cx);
     let tabs = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |workspace, _| {
             (workspace.items().len(), workspace.active_tab_is_preview())
@@ -2806,7 +3057,7 @@ async fn a_preview_tab_the_person_changed_is_kept(cx: &mut TestAppContext) {
     ];
     drop(second);
     for (count, (what, change)) in changes.into_iter().enumerate() {
-        let cards = preview(None, cx);
+        let cards = preview_of(None, count + 1, cx);
         assert_eq!(tabs(cx), (count + 1, true), "{what}: a preview opens");
         cards.update(cx, change);
         settle(cx);
