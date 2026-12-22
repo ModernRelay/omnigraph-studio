@@ -8281,16 +8281,23 @@ impl TypeTable {
             .relative()
             .child(self.measure_toolbar(cx))
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
-            .child(studio_ui::kind_swatch(
-                &self.type_name,
-                self.kind == TableKind::Edge,
-                self.session.read(cx).type_tints(),
-                cx,
-            ))
-            .child(studio_ui::ds::text::title(self.type_name.clone()))
+            .child(
+                div()
+                    .debug_selector(|| "table-swatch".into())
+                    .flex_none()
+                    .child(studio_ui::kind_swatch(
+                        &self.type_name,
+                        self.kind == TableKind::Edge,
+                        self.session.read(cx).type_tints(),
+                        cx,
+                    )),
+            )
+            .child(studio_ui::ds::toolbar_title(self.type_name.clone(), cx))
             .child(
                 div()
                     .id("row-count")
+                    .debug_selector(|| "table-count".into())
+                    .flex_none()
                     .when_some(count_error, |d, error| d.tip(studio_ui::ds::tooltip(error)))
                     .child(studio_ui::ds::text::muted(count)),
             )
@@ -14195,6 +14202,22 @@ mod tests {
     /// edge that ends over the button opens nothing. Before, the edge was 6 px inside the
     /// column, the button's hit area met it, the key column's own rule did nothing and a press
     /// just right of a rule sorted the next column.
+    /// With room for it, the toolbar shows the type's name whole: it gives way only in a tab
+    /// too narrow for the toolbar's words (agent stress test, 2026-12-17, where a shrinking
+    /// wrapper showed "P…" with room to spare).
+    #[gpui::test]
+    async fn the_toolbar_shows_the_types_name_whole_with_room(cx: &mut TestAppContext) {
+        let session = session(PEOPLE, cx);
+        let (_table, cx) = people_table(&session, cx);
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        cx.run_until_parked();
+        let swatch = cx.debug_bounds("table-swatch").expect("drawn");
+        let count = cx.debug_bounds("table-count").expect("drawn");
+        let name = count.left() - swatch.right() - px(2. * studio_ui::ds::space::CONTROLS);
+        // "Person" at a title's size is wider than this; cut, it was a letter and an ellipsis.
+        assert!(name > px(40.), "the name is {name:?} wide");
+    }
+
     #[gpui::test]
     async fn a_column_edge_is_the_resize_handles_and_no_control_reaches_it(
         cx: &mut TestAppContext,

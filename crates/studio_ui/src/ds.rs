@@ -1761,6 +1761,17 @@ pub fn meta(icon: IconName, value: impl Into<SharedString>) -> Div {
         .child(text::meta(value).single_line())
 }
 
+/// A toolbar's name for what its tab shows (a type's table or cards): of the toolbar's words,
+/// the first to give way in a narrow tab, cut at its end with an ellipsis, never hidden behind
+/// what follows it (agent stress test, 2026-12-17: "Projec"). It is the row's own item, a line
+/// that asks for its width and gives way when there is less ([`cell_text::CellText::hug`]): in
+/// a wrapper that may shrink, or as a truncating label, it is measured as nothing in a
+/// toolbar's row and shows none of the name, or less than there is room for.
+pub fn toolbar_title(name: impl Into<SharedString>, cx: &App) -> cell_text::CellText {
+    // After the sentence field and the like have given way to their least.
+    cell_text::cell_text(name, cx).title(cx).hug().yields_last()
+}
+
 /// [`meta`] with the value in the buffer font, for commit ids and keys.
 pub fn meta_code(icon: IconName, value: impl Into<SharedString>, cx: &App) -> Div {
     h_flex()

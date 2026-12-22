@@ -587,6 +587,12 @@ and a 97 % fill let the text behind show through.
   only while Undos fill it, each gone after its 10 s (since 2026-10-21; before, such a stack
   grew by every error, so an agent's dozen refused writes pushed what came after them, a
   delete's Undo among it, below the window's edge).
+- The same words about the same graph with no follow-up join the toast already up and count
+  ("×3") rather than stacking; a write's outcome, which has a follow-up, is always its own. The
+  stack sits at the document's right edge, below a tab's toolbar and left of a right dock, so it
+  never covers a tab's controls or a panel there (since 2026-12-17; before, an error the person
+  had to dismiss sat over the active tab's sort, filter and view buttons and over the
+  inspector, and the same error twice stacked twice).
 - A write's follow-up (View commit, Undo, Open history) names the graph written to, by its
   server's address and id as tabs identify it, and the branch, and acts there whatever the
   window shows when it is pressed: the window shows that graph first, bringing it back if it

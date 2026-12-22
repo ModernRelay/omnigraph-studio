@@ -1199,14 +1199,12 @@ pub fn register(workspace: &mut Workspace) {
             );
             return;
         }
-        open_review_with(
-            workspace,
-            action.branch.clone(),
-            TARGET.into(),
-            action.preview,
-            window,
-            cx,
-        );
+        // A branch the graph does not have declines, rather than opening a review that cannot
+        // be read.
+        let (branch, preview) = (action.branch.clone(), action.preview);
+        workspace.open_with_branch(branch.clone(), window, cx, move |workspace, window, cx| {
+            open_review_with(workspace, branch, TARGET.into(), preview, window, cx)
+        });
     });
     workspace.register_action(|workspace, _: &CreateBranch, window, cx| {
         let Some(session) = workspace.session().cloned() else {
@@ -1364,6 +1362,72 @@ mod tests {
         session.update(cx, |session, cx| session.reload_branches(cx));
         cx.run_until_parked();
         assert!(!dotted(cx), "the branch is gone");
+    }
+
+    /// A branch the graph does not have declines with a toast naming the branches it has, and
+    /// opens no review that cannot be read (one opened to say "branch not found (404)"); a branch
+    /// made a moment ago elsewhere (by the CLI), which the list Studio holds does not have yet, is
+    /// asked of the server and opens.
+    #[gpui::test]
+    async fn a_branch_the_graph_does_not_have_declines(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(studio_settings::StudioSettings::default());
+            crate::init(cx);
+        });
+        let listed = std::sync::Arc::new(std::sync::Mutex::new(vec!["main".to_owned()]));
+        let served = listed.clone();
+        let (session, _asked) = fake_server(
+            move |path, _, _| {
+                if path.ends_with("/branches") {
+                    (200, json!({ "branches": *served.lock().unwrap() }))
+                } else {
+                    (404, json!({ "error": "not here" }))
+                }
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.start_with_no_saved_tabs();
+            workspace.set_session(session.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        // As the person opens it (a link to the branch, a branch list not yet read again): what
+        // the window then says, if anything.
+        let open = |branch: &str, cx: &mut gpui::VisualTestContext| {
+            let branch = branch.to_owned();
+            workspace.update_in(cx, |_, window, cx| {
+                window.dispatch_action(
+                    Box::new(OpenBranch {
+                        branch,
+                        preview: false,
+                    }),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, _| {
+                workspace.toast_messages().last().cloned()
+            })
+        };
+        let tabs = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.all_items().count())
+        };
+
+        // Made on the server after Studio read its list.
+        listed.lock().unwrap().push("made-elsewhere".into());
+        assert_eq!(open("made-elsewhere", cx), None, "no toast");
+        assert_eq!(tabs(cx), 1, "its review opens");
+
+        let declined = open("nope", cx);
+        assert_eq!(
+            declined.as_deref(),
+            Some("knowledge has no branch nope. Its branches: main, made-elsewhere."),
+            "the toast names the branches it has"
+        );
+        assert_eq!(tabs(cx), 1, "no review opens for it");
     }
 
     /// The sidebar's branches are a list that builds only the rows in view, however many

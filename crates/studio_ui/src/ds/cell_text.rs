@@ -23,6 +23,8 @@ pub struct CellText {
     text: SharedString,
     align: TextAlign,
     hug: bool,
+    /// How readily a hugging line gives way beside other items that shrink (flex shrink).
+    yields: f32,
     pub(crate) style: TextStyleRefinement,
 }
 
@@ -37,6 +39,7 @@ pub fn cell_text(text: impl Into<SharedString>, cx: &App) -> CellText {
         text: one_line(shown_part(text.into())),
         align: TextAlign::Left,
         hug: false,
+        yields: 1.,
         style: TextStyleRefinement {
             color: Some(ui::Color::Default.color(cx)),
             font_size: Some(crate::ds::text::body_size(cx).into()),
@@ -89,9 +92,23 @@ impl CellText {
         self
     }
 
+    /// At a title's size and weight, as [`crate::ds::text::title`] draws one.
+    pub fn title(mut self, cx: &App) -> Self {
+        self.style.font_size = Some(ui::TextSize::default().rems(cx).into());
+        self.style.font_weight = Some(crate::ds::text::weight::HEADING);
+        self
+    }
+
     /// As wide as its line, narrower (and cut) when its parent has less room, as a tag is.
     pub fn hug(mut self) -> Self {
         self.hug = true;
+        self
+    }
+
+    /// A hugging line that gives way after the items beside it that shrink have, down to their
+    /// least (a toolbar's sentence field), rather than with them: a name before a field's room.
+    pub fn yields_last(mut self) -> Self {
+        self.yields = 0.001;
         self
     }
 }
@@ -150,7 +167,7 @@ impl Element for CellText {
         let mut style = match shaped.whole.as_ref().filter(|_| self.hug) {
             Some(whole) => {
                 let mut style = Style {
-                    flex_shrink: 1.,
+                    flex_shrink: self.yields,
                     ..Style::default()
                 };
                 // Up to a whole device pixel: a size set is rounded to the nearest, which can

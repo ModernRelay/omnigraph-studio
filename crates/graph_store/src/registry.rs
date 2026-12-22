@@ -497,6 +497,26 @@ impl ConnectionRegistry {
         self.list.find(address)
     }
 
+    /// The graphs the environment's server (`OMNIGRAPH_STUDIO_SERVER`) serves that the list
+    /// does not hold, with its connection: opened where they are named, and never added to the
+    /// list (spec 053, rule 6). The graphs it lists, and those known without listing (the one
+    /// `OMNIGRAPH_STUDIO_GRAPH` names).
+    pub fn environment_graphs(&self, cx: &App) -> Vec<(Address, Entity<Connection>)> {
+        self.connections
+            .iter()
+            .filter(|connection| connection.read(cx).server.source == ServerSource::Environment)
+            .flat_map(|connection| {
+                let read = connection.read(cx);
+                let at = read.server.at();
+                read.graph_ids()
+                    .into_iter()
+                    .map(move |graph| (Address::new(at.clone(), graph), connection.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|(address, _)| self.list.find(address).is_none())
+            .collect()
+    }
+
     /// Whether `address` is in the list: what a source's candidate marks "In your graphs".
     pub fn lists(&self, address: &Address) -> bool {
         self.list.contains(address)
