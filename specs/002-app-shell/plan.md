@@ -466,7 +466,13 @@ Its action is not registered, so the palette and the keyboard button's list leav
     `size::SETTING_CONTROL`, and the label column takes the rest, so a wider card gives the
     text more room. Neither is sized by its content, so descriptions wrap at one width and no
     control narrows them: a menu or a field fills the control column and cuts its value short
-    with "…", whole in its tooltip (`ds::select_trigger`). Every control ends on the row's
+    with "…", whole in its tooltip (`ds::select_trigger`). The controls are the ones the rest
+    of Studio draws, at their heights: a menu is the inspector's `ds::value_select` and a button
+    a dialog's `ds::button`, both `size::BAR_BUTTON`; a field is a dialog's `ds::field_frame`,
+    and a choice of up to three and a stepper the table toolbar's view switch
+    (`ds::segmented_track`), all `size::CONTROL`; every label and field text at the body size.
+    A model's menu shows its name without the provider and its price after it, never cut
+    (`Button::detail`); the key row's actions are one line of dialog buttons. Every control ends on the row's
     trailing edge, so the controls line up down the page at any width. Where the two least
     widths do not fit, or a word of the row's text is wider than the label column, the
     control goes under its description, at the leading edge: a word is never broken, and a
@@ -795,11 +801,15 @@ than styling one-off elements.
   select, the composer's agent picker), a filter chip and a property's value, a button whose
   click edits, copies or opens it (an endpoint's node), are pills (`Shape::Pill`); everything
   else takes the scale's corner: icon buttons (`Shape::Rounded`), fields, a labelled button
-  beside a field, or among the buttons of a panel, a graph's page or a table's selection bar
-  that holds one
+  beside a field, or among the buttons of a panel that holds a field row, as a graph's page
+  does
   (`ds::control_button`, a control's height and at least `size::CONTROL_BUTTON` wide, as the
   field is: `ds::field_row` puts a field and its buttons on one line of one height and corner,
-  and `ds::command_field` is a command to copy drawn so), segments and tabs,
+  and `ds::command_field` is a command to copy drawn so). A strip or toolbar that holds a field
+  is not such a panel: its buttons are the toolbar's (`ds::button`, `size::BAR_BUTTON`), and
+  only the field's own button, in its field row, takes the field's height; a table's selection
+  bar and its fill row are drawn so (since 2026-12-22; they had drawn every button at a
+  control's height), segments and tabs,
   the status bar's pickers and panel buttons, floating bars and the buttons set into them
   (`ds::bar_button`), chips, key caps and icon tiles (`xs`), inset panels
   (`Radii::inset_panel`, concentric in their tray) and their rows (`Radii::inset_row`), cards
@@ -1160,6 +1170,7 @@ link carries and no more, so it opens in a Studio that knows the server (since 2
 ## Validation log
 
 | Date | Claim | Check | Result |
+| 2026-12-22 | A table's selection bar and fill row draw the toolbar's buttons; only the button beside a field takes its height (owner's report: Set a property, Fill with a model and Delete much bigger than every other toolbar button) | Every `ds::control_button` use read: of table.rs's nine, two sat beside a field (Set beside the value, Fill beside the instruction) and now go through `ds::field_row`; seven stood in a strip with no field beside them and are `ds::button`. The graph page's (`open_failure.rs`, the Open dialog) hold a field row and stay. `type_table` `the_selection_bar_draws_the_toolbars_buttons`, which fails on `main` (Delete… 28 px, the toolbar's 22 px); snapshots of the bar with no property, with one, and with the fill row, before and after | Pass. The bar and the fill row are `size::STRIP` tall whatever they hold |
 | 2026-12-18 | Controls end on the row's trailing edge and the label column takes the room the control column leaves; text never breaks inside a word or a compound (owner's report: Omnigraph Cloud → Account, "weird alignment", Sign out mid-card and "sign-in" split across lines) | `studio_ui` `ds::tests::the_label_column_has_one_width_and_the_controls_end_on_the_trailing_edge` (at 1400, 720 and 480 px: one label width, each control column ending on the row's edge, a switch-sized control too, and the label column 1104 px at 1400, wider than at 720), `too_narrow_for_two_columns_the_control_goes_under_its_description`, `a_word_too_wide_for_the_label_column_stacks_its_row`, `compounds_stay_whole_on_a_line`; snapshots of Omnigraph Cloud signed in and of Models at 1800 and 1100 px, before and after | Pass. Before: the Account row's controls began where the label column ended, with the card's end empty past them |
 | 2026-12-18 | Settings draws Studio's controls at their heights (owner's report: Settings' buttons and fields bigger than the rest of Studio's) | Each control measured offscreen (`#[gpui::test]`, its bounds): the inspector's menu, a dialog's button, the toolbar's chips, pill field and pill segments 22 px; a dialog's field and History's search 28 px; the view switch's track 28 px; Settings' menus (`control_select`) and Store (`control_button`) 28 px, its search's text at the editor's size rather than the body size. Then `studio` `every_setting_control_takes_its_kinds_height`, which fails on a 28 px menu; snapshots of Models (with a sample model list), Appearance, Omnigraph Cloud and Person's toolbar | Menus and buttons 22 px, fields, choices and steppers 28 px, as elsewhere; a model's price shows whole |
 | 2026-12-18 | Settings rows share one label column and stack when narrow; no control narrows a description (owner's report: Models "inconsistent styling", the OpenRouter key's description one letter per line) | `studio_ui` `ds::tests::the_label_column_has_one_width_and_no_control_narrows_it` (a switch-sized control, a menu whose value is longer than any column and a control four reading widths wide, at 720 and 480 px: one label width, at least `SETTING_LABEL`, each control beside its label within its column, the menu's value inside it), `too_narrow_for_two_columns_the_control_goes_under_its_description`; both fail on the layout before (labels 672, 0 and 0 px wide); offscreen snapshots of Settings → Models and Appearance at 1100 px and of Models at 760 px, before and after | Pass. Before: Fast, Filter and Careful model wrapped at three widths, and the key's description at one letter. After: one width per page, and at 760 px each control under its description |

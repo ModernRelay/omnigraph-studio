@@ -258,7 +258,10 @@ impl Base {
     fn frame(self, paint: Paint, cx: &App) -> Stateful<Div> {
         let focused_border = cx.theme().colors().border_focused;
         let disabled = self.disabled;
+        // Every button by its id, for tests to measure ("button bulk-delete").
+        let named = self.id.clone();
         div()
+            .debug_selector(move || format!("button {named}"))
             .id(self.id)
             .role(Role::Button)
             .when_some(self.aria_label, |this, label| this.aria_label(label))

@@ -1929,8 +1929,11 @@ pub fn field_row(field: Div, buttons: impl IntoIterator<Item = Button>) -> Div {
 }
 
 /// A labelled button at a control's height with the scale's `sm` corner, as a field's: beside a
-/// field ([`field_row`]), and among the buttons of a panel that holds one, so the panel has one
-/// height and one corner (spec 002, "Corners").
+/// field ([`field_row`], which every field with buttons beside it is), and among the buttons of a
+/// panel that holds a field row (a graph's page), so the panel has one height and one corner
+/// (spec 002, "Corners"). Nowhere else: a strip or a toolbar that holds a field is not such a
+/// panel, and its other buttons are [`button`]s, a button's height, as the table's selection
+/// bar's are.
 pub fn control_button(button: Button) -> Button {
     button
         .size(ButtonSize::Medium)

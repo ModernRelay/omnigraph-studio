@@ -2434,10 +2434,13 @@ impl TypeTable {
         let chosen = self.bulk.property.clone();
         let table = cx.entity().downgrade();
         let saving = self.bulk.saving();
+        // A bar across the document, as a write to confirm is (`size::STRIP`): one height whether
+        // or not it holds the value's field. Its buttons are the toolbar's; only the field's own
+        // button takes the field's height (`ds::field_row`).
         let mut bar = h_flex()
             .flex_none()
+            .h(px(studio_ui::ds::size::STRIP))
             .px(px(space::LG))
-            .py(px(space::SM))
             .gap(px(space::MD))
             .items_center()
             .border_b_1()
@@ -2451,26 +2454,23 @@ impl TypeTable {
         } else if let Some(reason) = refused {
             // The set stays in view, disabled, saying what the credential lacks.
             bar = bar.child(
-                studio_ui::ds::control_button(studio_ui::ds::button(
-                    "bulk-property-button",
-                    "Set a property ▾",
-                ))
-                .style(ButtonStyle::Outlined)
-                .disabled(true)
-                .tip(studio_ui::ds::tooltip(reason)),
+                studio_ui::ds::button("bulk-property-button", "Set a property ▾")
+                    .style(ButtonStyle::Outlined)
+                    .disabled(true)
+                    .tip(studio_ui::ds::tooltip(reason)),
             );
         } else {
             bar = bar
                 .child(
                     PopoverMenu::new("bulk-property")
                         .trigger(
-                            studio_ui::ds::control_button(studio_ui::ds::button(
+                            studio_ui::ds::button(
                                 "bulk-property-button",
                                 match &chosen {
                                     Some(name) => format!("Set {name} ▾"),
                                     None => "Set a property ▾".to_owned(),
                                 },
-                            ))
+                            )
                             .style(ButtonStyle::Outlined),
                         )
                         .menu(move |window, cx| {
@@ -2498,52 +2498,55 @@ impl TypeTable {
                         }),
                 )
                 .when(chosen.is_some(), |bar| {
+                    // The value and the button that sets it: one field row, a field wide with
+                    // room for its button.
                     bar.child(
-                        studio_ui::ds::field_frame(false, cx)
-                            .w(px(studio_ui::ds::size::FIELD))
-                            .child(studio_ui::ds::field_input(self.bulk_editor.clone())),
-                    )
-                    .child(
-                        studio_ui::ds::control_button(studio_ui::ds::button(
-                            "bulk-set",
-                            if saving {
-                                format!("Setting {count}…")
-                            } else {
-                                format!("Set on {count} rows")
-                            },
-                        ))
-                        .style(ButtonStyle::Tinted(TintColor::Accent))
-                        .disabled(saving)
-                        .tip(studio_ui::ds::tooltip(format!(
-                            "One commit to {}; each row is bound to the value it shows",
-                            self.branch
-                        )))
-                        .on_click(cx.listener(|this, _, window, cx| this.submit_bulk(window, cx))),
+                        studio_ui::ds::field_row(
+                            studio_ui::ds::field_frame(false, cx)
+                                .child(studio_ui::ds::field_input(self.bulk_editor.clone())),
+                            [studio_ui::ds::button(
+                                "bulk-set",
+                                if saving {
+                                    format!("Setting {count}…")
+                                } else {
+                                    format!("Set on {count} rows")
+                                },
+                            )
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .disabled(saving)
+                            .tip(studio_ui::ds::tooltip(format!(
+                                "One commit to {}; each row is bound to the value it shows",
+                                self.branch
+                            )))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit_bulk(window, cx)),
+                            )],
+                        )
+                        .w(px(studio_ui::ds::size::FIELD
+                            + space::SM
+                            + studio_ui::ds::size::CONTROL_BUTTON)),
                     )
                 });
         }
         // A model fills the chosen property from the row's other columns (spec 019).
         if !read_only && can_fill && chosen.is_some() && self.fill.is_none() {
             bar = bar.child(
-                studio_ui::ds::control_button(studio_ui::ds::button(
-                    "bulk-fill",
-                    "Fill with a model…",
-                ))
-                .style(ButtonStyle::Outlined)
-                .tip_fn(|_, cx| {
-                    studio_ui::ds::tooltip_for_action_view(
-                        "Suggest each selected row's value from its other columns",
-                        &FillColumn,
-                        cx,
-                    )
-                })
-                .on_click(cx.listener(|this, _, window, cx| this.open_fill(window, cx))),
+                studio_ui::ds::button("bulk-fill", "Fill with a model…")
+                    .style(ButtonStyle::Outlined)
+                    .tip_fn(|_, cx| {
+                        studio_ui::ds::tooltip_for_action_view(
+                            "Suggest each selected row's value from its other columns",
+                            &FillColumn,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.open_fill(window, cx))),
             );
         }
         // Deleting asks first, naming the rows, in its own dialog.
         let delete_refused = self.write_refusal(cx);
         bar = bar.child(
-            studio_ui::ds::control_button(studio_ui::ds::button("bulk-delete", "Delete…"))
+            studio_ui::ds::button("bulk-delete", "Delete…")
                 .style(ButtonStyle::Outlined)
                 .disabled(delete_refused.is_some())
                 .tip(studio_ui::ds::tooltip(delete_refused.unwrap_or_else(
@@ -2559,7 +2562,7 @@ impl TypeTable {
             }))
             .child(div().flex_1())
             .child(
-                studio_ui::ds::control_button(studio_ui::ds::button("bulk-clear", "Clear"))
+                studio_ui::ds::button("bulk-clear", "Clear")
                     .style(ButtonStyle::Subtle)
                     .tip(studio_ui::ds::tooltip("Clear the selection (Esc)"))
                     .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
@@ -2853,8 +2856,8 @@ impl TypeTable {
         );
         let mut row = h_flex()
             .flex_none()
+            .h(px(studio_ui::ds::size::STRIP))
             .px(px(space::LG))
-            .py(px(space::SM))
             .gap(px(space::MD))
             .items_center()
             .border_b_1()
@@ -2863,12 +2866,9 @@ impl TypeTable {
             .child(
                 PopoverMenu::new("fill-sources")
                     .trigger(
-                        studio_ui::ds::control_button(studio_ui::ds::button(
-                            "fill-sources-button",
-                            sources_label,
-                        ))
-                        .style(ButtonStyle::Outlined)
-                        .disabled(running),
+                        studio_ui::ds::button("fill-sources-button", sources_label)
+                            .style(ButtonStyle::Outlined)
+                            .disabled(running),
                     )
                     .menu(move |window, cx| {
                         let choices = choices.clone();
@@ -2901,34 +2901,35 @@ impl TypeTable {
                             menu
                         }))
                     }),
-            )
-            .child(
-                studio_ui::ds::field_frame(false, cx)
-                    .w(px(studio_ui::ds::size::FIELD_WIDE))
-                    .child(studio_ui::ds::field_input(self.fill_editor.clone()))
-                    .when(running, |field| field.child(studio_ui::ds::spinner())),
             );
+        let field = studio_ui::ds::field_frame(false, cx)
+            .child(studio_ui::ds::field_input(self.fill_editor.clone()))
+            .when(running, |field| field.child(studio_ui::ds::spinner()));
         match &fill.phase {
+            // The instruction and the button that runs it: one field row.
             FillPhase::Typing => {
                 let count = self.selection.len().min(fill::MAX_ROWS);
-                row = row.child(
-                    studio_ui::ds::control_button(studio_ui::ds::button(
-                        "fill-run",
-                        format!("Fill {}", studio_ui::plural(count, "row", "rows")),
-                    ))
-                    .style(ButtonStyle::Tinted(TintColor::Accent))
-                    .tip(studio_ui::ds::tooltip(if self.words.needs_key {
-                        models::needs_key_tip("Fill with a model")
-                    } else {
-                        format!(
-                            "{} go to {}. Each answer lands as the cell's draft; save the \
+                let run = studio_ui::ds::button(
+                    "fill-run",
+                    format!("Fill {}", studio_ui::plural(count, "row", "rows")),
+                )
+                .style(ButtonStyle::Tinted(TintColor::Accent))
+                .tip(studio_ui::ds::tooltip(if self.words.needs_key {
+                    models::needs_key_tip("Fill with a model")
+                } else {
+                    format!(
+                        "{} go to {}. Each answer lands as the cell's draft; save the \
                              drafts to write them",
-                            fill::TASK.sends,
-                            Models::model_for(fill::TASK.tier, cx)
-                        )
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| this.run_fill(cx))),
-                );
+                        fill::TASK.sends,
+                        Models::model_for(fill::TASK.tier, cx)
+                    )
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.run_fill(cx)));
+                row = row.child(studio_ui::ds::field_row(field, [run]).w(px(
+                    studio_ui::ds::size::FIELD_WIDE
+                        + space::SM
+                        + studio_ui::ds::size::CONTROL_BUTTON,
+                )));
             }
             FillPhase::Running {
                 done,
@@ -2936,6 +2937,7 @@ impl TypeTable {
                 filled,
                 ..
             } => {
+                row = row.child(field.w(px(studio_ui::ds::size::FIELD_WIDE)));
                 row = row.child(studio_ui::ds::text::muted(format!(
                     "{done} of {total} answered · {filled} drafted"
                 )));
@@ -2946,6 +2948,7 @@ impl TypeTable {
                 skipped,
                 failed,
             } => {
+                row = row.child(field.w(px(studio_ui::ds::size::FIELD_WIDE)));
                 let mut text = format!("{} drafted", studio_ui::plural(*filled, "cell", "cells"));
                 if *unsure > 0 {
                     text.push_str(&format!(" · {unsure} unsure, left empty"));
@@ -2963,7 +2966,7 @@ impl TypeTable {
             }
         }
         row.child(div().flex_1()).child(
-            studio_ui::ds::control_button(studio_ui::ds::button("fill-close", "Close"))
+            studio_ui::ds::button("fill-close", "Close")
                 .style(ButtonStyle::Subtle)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.fill = None;
@@ -12311,6 +12314,75 @@ mod tests {
             table.toggle_section(1, cx);
             assert_eq!(table.cursor, None);
         });
+    }
+
+    /// The selection bar and the fill row draw the toolbar's buttons: every button there is as
+    /// tall as the toolbar's (a button's height, `size::BAR_BUTTON`), but the one beside a field,
+    /// which takes the field's height in its field row (`size::CONTROL`), as Set beside the
+    /// value and Fill beside the instruction do (spec 002, "Corners").
+    #[gpui::test]
+    async fn the_selection_bar_draws_the_toolbars_buttons(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let session = session(PEOPLE, cx);
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session,
+                "Person".into(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let height = |cx: &mut VisualTestContext, id: &str| {
+            cx.debug_bounds(Box::leak(format!("button {id}").into_boxed_str()))
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+                .size
+                .height
+        };
+        let toolbar = height(cx, "add-filter");
+        assert_eq!(toolbar, px(studio_ui::ds::size::BAR_BUTTON));
+        table.update(cx, |table, cx| {
+            let ids: Vec<String> = table.rows.iter().map(|row| row.id.clone()).collect();
+            table.selection.extend(ids);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for id in ["bulk-property-button", "bulk-delete", "bulk-clear"] {
+            assert_eq!(height(cx, id), toolbar, "{id}, with no property chosen");
+        }
+        table.update(cx, |table, cx| {
+            table.bulk.property = Some("name".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for id in [
+            "bulk-property-button",
+            "bulk-fill",
+            "bulk-delete",
+            "bulk-clear",
+        ] {
+            assert_eq!(height(cx, id), toolbar, "{id}, beside no field");
+        }
+        assert_eq!(
+            height(cx, "bulk-set"),
+            px(studio_ui::ds::size::CONTROL),
+            "Set takes its field's height"
+        );
+        table.update_in(cx, |table, window, cx| table.open_fill(window, cx));
+        cx.run_until_parked();
+        for id in ["fill-sources-button", "fill-close"] {
+            assert_eq!(height(cx, id), toolbar, "{id}, beside no field");
+        }
+        assert_eq!(
+            height(cx, "fill-run"),
+            px(studio_ui::ds::size::CONTROL),
+            "Fill takes its field's height"
+        );
     }
 
     /// Keys typed into the bulk value are its text: `j` there is a letter, not a step down.
