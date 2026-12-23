@@ -1,7 +1,7 @@
-//! The update manifest Studio's releases publish, `latest.json`, in Tauri's format (spec 017,
-//! "What the releases serve"). Only this platform's entry is decoded, so an entry a later
-//! release adds for another platform, in a format this Studio does not know, never stops it
-//! learning of a newer version.
+//! The update manifest each channel publishes, `latest.json`, in Tauri's format with the build's
+//! commit beside its version (spec 017, "What the releases serve"; spec 057). Only this
+//! platform's entry is decoded, so an entry a later release adds for another platform, in a
+//! format this Studio does not know, never stops it learning of a newer build.
 
 use std::collections::HashMap;
 
@@ -9,11 +9,8 @@ use anyhow::{Context as _, Result, bail};
 use semver::Version;
 use serde::Deserialize;
 
-const RELEASES: &str = "https://github.com/ModernRelay/omnigraph-studio/releases";
-
-/// Where every release build reads the newest release's manifest.
-pub const FEED: &str =
-    "https://github.com/ModernRelay/omnigraph-studio/releases/latest/download/latest.json";
+use crate::build::{Build, Commit};
+use crate::feed::Feed;
 
 /// The most of a manifest Studio reads; today's is under 1 KiB.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -22,10 +19,10 @@ pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// `app` entry is read for.
 const MAC: &str = "macos-aarch64";
 
-/// The newest release, as this platform sees it.
+/// A channel's newest build, as this platform sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
-    pub version: Version,
+    pub build: Build,
     /// The file this platform installs, when Studio installs updates here.
     pub update: Option<PlatformUpdate>,
 }
@@ -41,6 +38,9 @@ pub struct PlatformUpdate {
 #[derive(Deserialize)]
 struct Manifest {
     version: String,
+    /// The commit the build was made from; absent in a manifest from before channels.
+    #[serde(default)]
+    commit: Option<Commit>,
     #[serde(default)]
     platforms: HashMap<String, serde_json::Value>,
 }
@@ -52,11 +52,11 @@ struct Entry {
     format: String,
 }
 
-/// Reads a manifest for `platform` (`macos-aarch64`, `linux-x86_64`, …). Only a macOS bundle
-/// (`format: app`) is installed in place today; other platforms learn the version alone. The
-/// macOS file must be the one the release workflow uploads for that version, under the
-/// release's own address: a manifest naming any other file is refused.
-pub fn parse(bytes: &[u8], platform: &str) -> Result<Release> {
+/// Reads `feed`'s manifest for `platform` (`macos-aarch64`, `linux-x86_64`, …). Only a macOS
+/// bundle (`format: app`) is installed in place today; other platforms learn the build alone.
+/// The macOS file must be the one the release workflow uploads for that version in the
+/// channel's release: a manifest naming any other file is refused.
+pub fn parse(bytes: &[u8], platform: &str, feed: &Feed) -> Result<Release> {
     let manifest: Manifest =
         serde_json::from_slice(bytes).context("the answer is not an update manifest")?;
     let version = Version::parse(&manifest.version).with_context(|| {
@@ -71,7 +71,7 @@ pub fn parse(bytes: &[u8], platform: &str) -> Result<Release> {
                 .with_context(|| format!("the manifest's {platform} entry"))?;
             if entry.format != "app" {
                 None
-            } else if entry.url != update_url(&version) {
+            } else if entry.url != feed.update_url(&version) {
                 bail!("the update for {platform} is not this release's file");
             } else {
                 Some(PlatformUpdate {
@@ -82,41 +82,19 @@ pub fn parse(bytes: &[u8], platform: &str) -> Result<Release> {
         }
         _ => None,
     };
-    Ok(Release { version, update })
-}
-
-/// The macOS update file the release workflow uploads for `version`.
-pub fn update_url(version: &Version) -> String {
-    format!("{RELEASES}/download/v{version}/Omnigraph-Studio-{version}-arm64.app.tar.gz")
-}
-
-/// Whether `release` is newer than the running version, by semver precedence: build metadata
-/// counts for nothing.
-pub fn is_newer(release: &Version, running: &Version) -> bool {
-    release.cmp_precedence(running).is_gt()
-}
-
-/// The version-free download for a platform, which always serves the newest release; the
-/// releases page for a platform Studio does not build.
-pub fn download_url(platform: &str) -> String {
-    let file = match platform {
-        "macos-aarch64" => "Omnigraph-Studio-arm64.dmg",
-        "linux-x86_64" => "omnigraph-studio-linux-x86_64.tar.gz",
-        "linux-aarch64" => "omnigraph-studio-linux-aarch64.tar.gz",
-        "windows-x86_64" => "omnigraph-studio-windows-x86_64-setup.exe",
-        _ => return format!("{RELEASES}/latest"),
-    };
-    format!("{RELEASES}/latest/download/{file}")
-}
-
-/// A release's page, with its notes.
-pub fn release_page(version: &Version) -> String {
-    format!("{RELEASES}/tag/v{version}")
+    Ok(Release {
+        build: Build {
+            version,
+            commit: manifest.commit,
+        },
+        update,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use studio_settings::UpdateChannel;
 
     const MANIFEST: &str = r#"{
       "version": "0.3.0",
@@ -130,10 +108,18 @@ mod tests {
       }
     }"#;
 
+    fn stable() -> Feed {
+        Feed::of(UpdateChannel::Stable)
+    }
+
+    fn edge() -> Feed {
+        Feed::of(UpdateChannel::Edge)
+    }
+
     #[test]
     fn a_platform_with_an_entry_gets_its_update() {
-        let release = parse(MANIFEST.as_bytes(), "macos-aarch64").unwrap();
-        assert_eq!(release.version, Version::new(0, 3, 0));
+        let release = parse(MANIFEST.as_bytes(), "macos-aarch64", &stable()).unwrap();
+        assert_eq!(release.build, Build::of(Version::new(0, 3, 0)));
         let update = release.update.expect("an update for macOS");
         assert!(
             update
@@ -147,8 +133,15 @@ mod tests {
     #[test]
     fn the_manifest_a_release_publishes_is_read() {
         let written = include_str!("../tests/fixtures/latest.json");
-        let release = parse(written.as_bytes(), "macos-aarch64").unwrap();
-        assert_eq!(release.version, Version::new(0, 3, 0));
+        let release = parse(written.as_bytes(), "macos-aarch64", &stable()).unwrap();
+        assert_eq!(release.build.version, Version::new(0, 3, 0));
+        assert_eq!(
+            release.build.commit,
+            Some(Commit {
+                sha: "21c82e48b9236d5e4594c9d483445ed605c2e125".into(),
+                time: 1797505852
+            })
+        );
         let update = release.update.expect("macOS is offered the update");
         assert_eq!(
             update.url,
@@ -156,17 +149,40 @@ mod tests {
         );
         assert_eq!(update.signature, "c2lnbmF0dXJl");
         assert!(
-            parse(written.as_bytes(), "linux-x86_64")
+            parse(written.as_bytes(), "linux-x86_64", &stable())
                 .unwrap()
                 .update
                 .is_none()
         );
     }
 
+    /// The edge job's manifest names its update in the `edge` release, and is read only on the
+    /// edge channel: stable refuses a file outside the version's own release.
     #[test]
-    fn a_platform_without_an_entry_only_learns_the_version() {
-        let release = parse(MANIFEST.as_bytes(), "linux-x86_64").unwrap();
-        assert_eq!(release.version, Version::new(0, 3, 0));
+    fn the_manifest_the_edge_build_publishes_is_read_on_edge() {
+        let written = include_str!("../tests/fixtures/edge.json");
+        let release = parse(written.as_bytes(), "macos-aarch64", &edge()).unwrap();
+        assert_eq!(release.build.version, Version::new(0, 3, 0));
+        assert_eq!(release.build.commit.as_ref().unwrap().time, 1797505852);
+        assert_eq!(
+            release.update.unwrap().url,
+            "https://github.com/ModernRelay/omnigraph-studio/releases/download/edge/Omnigraph-Studio-0.3.0-arm64.app.tar.gz"
+        );
+        let error = parse(written.as_bytes(), "macos-aarch64", &stable()).unwrap_err();
+        assert!(error.to_string().contains("not this release's file"));
+        let error = parse(
+            include_str!("../tests/fixtures/latest.json").as_bytes(),
+            "macos-aarch64",
+            &edge(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not this release's file"));
+    }
+
+    #[test]
+    fn a_platform_without_an_entry_only_learns_the_build() {
+        let release = parse(MANIFEST.as_bytes(), "linux-x86_64", &stable()).unwrap();
+        assert_eq!(release.build.version, Version::new(0, 3, 0));
         assert!(release.update.is_none());
     }
 
@@ -180,7 +196,7 @@ mod tests {
             MANIFEST.replace("download/v0.3.0", "download/v0.2.9"),
             MANIFEST.replace(".app.tar.gz", ".app.tar.gz?x=1"),
         ] {
-            let error = parse(elsewhere.as_bytes(), "macos-aarch64").unwrap_err();
+            let error = parse(elsewhere.as_bytes(), "macos-aarch64", &stable()).unwrap_err();
             assert!(
                 error.to_string().contains("not this release's file"),
                 "{error}"
@@ -198,10 +214,10 @@ mod tests {
               "linux-x86_64": {"format": "deb", "url": "not a url"},
               "windows-x86_64": "an installer, one day","#,
         );
-        let release = parse(later.as_bytes(), "macos-aarch64").unwrap();
+        let release = parse(later.as_bytes(), "macos-aarch64", &stable()).unwrap();
         assert!(release.update.is_some());
-        let linux = parse(later.as_bytes(), "linux-x86_64").unwrap();
-        assert_eq!(linux.version, Version::new(0, 3, 0));
+        let linux = parse(later.as_bytes(), "linux-x86_64", &stable()).unwrap();
+        assert_eq!(linux.build.version, Version::new(0, 3, 0));
         assert!(linux.update.is_none());
     }
 
@@ -209,7 +225,7 @@ mod tests {
     fn an_update_of_another_format_is_not_installed_here() {
         let nsis = MANIFEST.replace(r#""format": "app""#, r#""format": "nsis""#);
         assert!(
-            parse(nsis.as_bytes(), "macos-aarch64")
+            parse(nsis.as_bytes(), "macos-aarch64", &stable())
                 .unwrap()
                 .update
                 .is_none()
@@ -218,57 +234,7 @@ mod tests {
 
     #[test]
     fn a_manifest_that_is_not_one_is_refused() {
-        assert!(parse(b"<html>Not Found</html>", "macos-aarch64").is_err());
-        assert!(parse(br#"{"version": "soon"}"#, "macos-aarch64").is_err());
-    }
-
-    #[test]
-    fn only_a_greater_version_is_newer() {
-        let running = Version::new(0, 2, 1);
-        assert!(is_newer(&Version::new(0, 3, 0), &running));
-        assert!(is_newer(&Version::new(0, 2, 2), &running));
-        assert!(!is_newer(&Version::new(0, 2, 1), &running));
-        assert!(!is_newer(&Version::new(0, 2, 0), &running));
-        assert!(!is_newer(
-            &Version::parse("0.2.2-beta.1").unwrap(),
-            &Version::new(0, 2, 2)
-        ));
-        assert!(
-            !is_newer(&Version::parse("0.2.1+rebuilt").unwrap(), &running),
-            "build metadata is not a newer version"
-        );
-    }
-
-    #[test]
-    fn each_platform_downloads_its_version_free_file() {
-        let base = "https://github.com/ModernRelay/omnigraph-studio/releases/latest/download/";
-        assert_eq!(
-            download_url("macos-aarch64"),
-            format!("{base}Omnigraph-Studio-arm64.dmg")
-        );
-        assert_eq!(
-            download_url("linux-x86_64"),
-            format!("{base}omnigraph-studio-linux-x86_64.tar.gz")
-        );
-        assert_eq!(
-            download_url("linux-aarch64"),
-            format!("{base}omnigraph-studio-linux-aarch64.tar.gz")
-        );
-        assert_eq!(
-            download_url("windows-x86_64"),
-            format!("{base}omnigraph-studio-windows-x86_64-setup.exe")
-        );
-        assert_eq!(
-            download_url("macos-x86_64"),
-            "https://github.com/ModernRelay/omnigraph-studio/releases/latest"
-        );
-    }
-
-    #[test]
-    fn release_notes_are_the_releases_page() {
-        assert_eq!(
-            release_page(&Version::new(0, 3, 0)),
-            "https://github.com/ModernRelay/omnigraph-studio/releases/tag/v0.3.0"
-        );
+        assert!(parse(b"<html>Not Found</html>", "macos-aarch64", &stable()).is_err());
+        assert!(parse(br#"{"version": "soon"}"#, "macos-aarch64", &stable()).is_err());
     }
 }

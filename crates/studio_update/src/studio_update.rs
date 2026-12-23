@@ -1,13 +1,18 @@
-//! Studio checks for, downloads, verifies and installs its own updates (spec 017).
+//! Studio checks for, downloads, verifies and installs its own updates (spec 017), from the
+//! channel the person follows (spec 057).
 //!
 //! Layer 3 (`docs/architecture.md`): the only crate that makes requests not to an Omnigraph
 //! server, and only to Studio's own releases.
 
+pub mod build;
 mod bundle;
+pub mod feed;
 pub mod install;
 pub mod manifest;
 
+pub use build::{Build, Commit};
 pub use bundle::BundleInstaller;
+pub use feed::Feed;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,7 +25,7 @@ use futures::future::BoxFuture;
 use futures::{AsyncReadExt as _, FutureExt as _, StreamExt as _};
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 use http_client::HttpClient;
-use semver::Version;
+use studio_settings::UpdateChannel;
 
 use install::Blocked;
 use manifest::{PlatformUpdate, Release};
@@ -43,23 +48,30 @@ pub enum UpdateState {
     Idle,
     /// Checking because the person asked.
     Checking,
-    /// The person asked, and this is the newest version.
-    UpToDate,
+    /// The person asked, and no build of the channel is newer than this one. `ahead_of` is the
+    /// channel's newest when this build is newer still: an edge build on the stable channel
+    /// keeps running until a stable release newer than it comes out (spec 057).
+    UpToDate {
+        ahead_of: Option<Build>,
+    },
+    /// The person asked, and the channel publishes no manifest: it has no signed build to
+    /// offer (spec 057).
+    NothingSigned,
     Downloading {
-        version: Version,
+        build: Build,
         percent: Option<u8>,
     },
     Installing {
-        version: Version,
+        build: Build,
     },
     /// Installed; the next launch runs it.
     Ready {
-        version: Version,
+        build: Build,
     },
     /// Newer, and not installed here: the person downloads it. `reason` says why, when Studio
     /// would have installed it.
     Available {
-        version: Version,
+        build: Build,
         reason: Option<String>,
     },
     /// A check the person asked for failed.
@@ -73,21 +85,19 @@ pub enum UpdateState {
 /// Where this Studio runs, read once at launch.
 #[derive(Debug, Clone)]
 pub struct Options {
-    pub running: Version,
+    pub running: Build,
     /// `macos-aarch64`, `linux-x86_64`, …; `None` on a platform Studio does not build.
     pub platform: Option<String>,
     /// An installed Studio, not a build or a test: only it checks.
     pub release_build: bool,
     /// The `.app` bundle on macOS.
     pub bundle: Option<PathBuf>,
-    /// The update key's public half; without it Studio installs nothing.
-    pub public_key: Option<String>,
 }
 
 /// One update to download and install.
 #[derive(Debug, Clone)]
 pub struct Job {
-    pub version: Version,
+    pub build: Build,
     pub update: PlatformUpdate,
     pub bundle: PathBuf,
     pub public_key: String,
@@ -119,16 +129,18 @@ pub trait Installer: Send + Sync + 'static {
 /// Checks Studio's releases and installs a newer one (spec 017).
 pub struct Updater {
     options: Options,
+    /// The channel followed, and where its builds are (`update.channel`).
+    feed: Feed,
     http: Arc<dyn HttpClient>,
     installer: Arc<dyn Installer>,
     state: UpdateState,
-    /// The newest version a check found.
-    newest: Option<Version>,
-    /// Versions refused or not installed this run, with what was said: never fetched again.
-    refused: HashMap<Version, String>,
-    /// Installs that did not finish this run, by version: one is tried again at the next check,
+    /// The newest build of the channel a check found.
+    newest: Option<Build>,
+    /// Builds refused or not installed this run, with what was said: never fetched again.
+    refused: HashMap<Build, String>,
+    /// Installs that did not finish this run, by build: one is tried again at the next check,
     /// and one that fails [`INSTALL_TRIES`] times is refused like a bad download.
-    install_failures: HashMap<Version, u32>,
+    install_failures: HashMap<Build, u32>,
     /// Whether the person asked for the work under way, so its outcome is said.
     asked: bool,
     /// What the item shows once nothing is under way or being said: nothing, or a newer
@@ -145,9 +157,15 @@ struct GlobalUpdater(Entity<Updater>);
 impl Global for GlobalUpdater {}
 
 impl Updater {
-    pub fn new(options: Options, http: Arc<dyn HttpClient>, installer: Arc<dyn Installer>) -> Self {
+    pub fn new(
+        options: Options,
+        feed: Feed,
+        http: Arc<dyn HttpClient>,
+        installer: Arc<dyn Installer>,
+    ) -> Self {
         Self {
             options,
+            feed,
             http,
             installer,
             state: UpdateState::Idle,
@@ -172,9 +190,41 @@ impl Updater {
         &self.state
     }
 
-    /// The version running.
-    pub fn running(&self) -> &Version {
+    /// The build running.
+    pub fn running(&self) -> &Build {
         &self.options.running
+    }
+
+    /// The channel followed.
+    pub fn channel(&self) -> UpdateChannel {
+        self.feed.channel
+    }
+
+    /// Follows another channel's builds (`update.channel`). What was found or offered for the
+    /// one before is forgotten, work for it stops, and the new channel is checked at once, its
+    /// outcome said, since the person chose it: an edge build that chose stable hears that it
+    /// is kept until a newer stable release. An install under way finishes, since its thread
+    /// cannot be stopped halfway, and a ready update stays ready.
+    pub fn set_feed(&mut self, feed: Feed, cx: &mut Context<Self>) {
+        if self.feed == feed {
+            return;
+        }
+        self.feed = feed;
+        self.newest = None;
+        self.resting = UpdateState::Idle;
+        if matches!(
+            self.state,
+            UpdateState::Installing { .. } | UpdateState::Ready { .. }
+        ) {
+            return;
+        }
+        self.work = None;
+        self.asked = false;
+        if self.options.release_build {
+            self.start(true, cx);
+        } else {
+            self.rest(cx);
+        }
     }
 
     /// Whether the person asked for the work under way, which the item then shows as busy;
@@ -222,19 +272,26 @@ impl Updater {
         self.start(true, cx);
     }
 
-    /// The release notes of the newer version found, or of this one.
+    /// The release notes of the newer build found, or of this one, in the channel followed.
     pub fn release_notes_url(&self) -> String {
-        let version = self
+        let build = self
             .newest
             .as_ref()
-            .filter(|newest| manifest::is_newer(newest, &self.options.running))
+            .filter(|newest| newest.is_newer_than(&self.options.running))
             .unwrap_or(&self.options.running);
-        manifest::release_page(version)
+        self.feed.release_page(&build.version)
     }
 
-    /// The newest release's download for this platform, under its version-free name.
+    /// The channel's newest download for this platform, under its version-free name.
     pub fn download_url(&self) -> String {
-        manifest::download_url(self.options.platform.as_deref().unwrap_or_default())
+        self.feed
+            .download_url(self.options.platform.as_deref().unwrap_or_default())
+    }
+
+    /// A build's name in what Studio says: its version, with its commit when that version is
+    /// the running one's.
+    fn name(&self, build: &Build) -> String {
+        build.name_beside(&self.options.running)
     }
 
     fn start(&mut self, asked: bool, cx: &mut Context<Self>) {
@@ -253,19 +310,24 @@ impl Updater {
         }
         let http = self.http.clone();
         let platform = self.options.platform.clone().unwrap_or_default();
+        let feed = self.feed.clone();
         let timeout = cx.background_executor().timer(CHECK_TIMEOUT);
         self.work = Some(cx.spawn(async move |this, cx| {
             let fetched = futures::select_biased! {
-                fetched = fetch(http, platform).fuse() => fetched,
+                fetched = fetch(http, feed, platform).fuse() => fetched,
                 _ = timeout.fuse() => Err(anyhow!("no answer in 15 seconds")),
             };
             this.update(cx, |this, cx| this.checked(fetched, cx)).ok();
         }));
     }
 
-    fn checked(&mut self, fetched: Result<Release>, cx: &mut Context<Self>) {
+    fn checked(&mut self, fetched: Result<Option<Release>>, cx: &mut Context<Self>) {
         let release = match fetched {
-            Ok(release) => release,
+            Ok(Some(release)) => release,
+            Ok(None) => {
+                self.newest = None;
+                return self.finish(UpdateState::NothingSigned, cx);
+            }
             Err(error) => {
                 log::warn!("update check failed: {error:#}");
                 return self.finish(
@@ -276,22 +338,19 @@ impl Updater {
                 );
             }
         };
-        let version = release.version.clone();
-        self.newest = Some(version.clone());
-        if !manifest::is_newer(&version, &self.options.running) {
-            return self.finish(UpdateState::UpToDate, cx);
+        let build = release.build;
+        self.newest = Some(build.clone());
+        if !build.is_newer_than(&self.options.running) {
+            let ahead_of = self.options.running.is_newer_than(&build).then_some(build);
+            return self.finish(UpdateState::UpToDate { ahead_of }, cx);
         }
-        if let Some(reason) = self.refused.get(&version) {
+        if let Some(reason) = self.refused.get(&build) {
             let reason = Some(reason.clone());
-            return self.end(UpdateState::Available { version, reason }, cx);
+            return self.end(UpdateState::Available { build, reason }, cx);
         }
-        let job = match (
-            &release.update,
-            &self.options.bundle,
-            &self.options.public_key,
-        ) {
+        let job = match (&release.update, &self.options.bundle, &self.feed.public_key) {
             (Some(update), Some(bundle), Some(key)) => Job {
-                version: version.clone(),
+                build: build.clone(),
                 update: update.clone(),
                 bundle: bundle.clone(),
                 public_key: key.clone(),
@@ -299,7 +358,7 @@ impl Updater {
             _ => {
                 return self.end(
                     UpdateState::Available {
-                        version,
+                        build,
                         reason: None,
                     },
                     cx,
@@ -315,16 +374,17 @@ impl Updater {
                     format!("Studio can't replace itself in {}.", folder.display())
                 }
             });
-            return self.end(UpdateState::Available { version, reason }, cx);
+            return self.end(UpdateState::Available { build, reason }, cx);
         }
         self.download(job, cx);
     }
 
     fn download(&mut self, job: Job, cx: &mut Context<Self>) {
-        let version = job.version.clone();
+        let build = job.build.clone();
+        let name = self.name(&build);
         self.set(
             UpdateState::Downloading {
-                version: version.clone(),
+                build: build.clone(),
                 percent: None,
             },
             cx,
@@ -351,17 +411,17 @@ impl Updater {
             let bytes = match downloaded {
                 Ok(bytes) => bytes,
                 Err(InstallError::Refused(error)) => {
-                    log::warn!("update {version} refused: {error}");
+                    log::warn!("update {name} refused: {error}");
                     let reason = format!(
-                        "The {version} download isn't signed for Omnigraph Studio and was not installed."
+                        "The {name} download isn't signed for Omnigraph Studio and was not installed."
                     );
-                    this.update(cx, |this, cx| this.refuse(version, reason, cx)).ok();
+                    this.update(cx, |this, cx| this.refuse(build, reason, cx)).ok();
                     return;
                 }
                 Err(InstallError::Failed(error)) => {
-                    log::warn!("update {version} download failed: {error}");
+                    log::warn!("update {name} download failed: {error}");
                     let message = format!(
-                        "The download of {version} didn't finish. Studio will try again at the next check."
+                        "The download of {name} didn't finish. Studio will try again at the next check."
                     );
                     this.update(cx, |this, cx| this.finish(UpdateState::Failed { message }, cx))
                         .ok();
@@ -373,46 +433,38 @@ impl Updater {
                 .background_executor()
                 .spawn(async move { (install::bundle_version(&bytes), bytes) })
                 .await;
-            let reason = match found {
-                Ok(found) if found == version.to_string() => None,
-                Ok(found) => Some(format!(
-                    "The {version} download contains {found} and was not installed."
-                )),
-                Err(error) => Some(format!(
-                    "The {version} download is not a Studio update ({error}) and was not installed."
-                )),
-            };
+            let reason = refusal(&build, &name, found);
             if let Some(reason) = reason {
-                this.update(cx, |this, cx| this.refuse(version, reason, cx)).ok();
+                this.update(cx, |this, cx| this.refuse(build, reason, cx)).ok();
                 return;
             }
             let installing = UpdateState::Installing {
-                version: version.clone(),
+                build: build.clone(),
             };
             if this.update(cx, |this, cx| this.set(installing, cx)).is_err() {
                 return;
             }
             let installed = installer.install(&job, bytes).await;
             this.update(cx, |this, cx| match installed {
-                Ok(()) => this.end(UpdateState::Ready { version }, cx),
+                Ok(()) => this.end(UpdateState::Ready { build }, cx),
                 Err(InstallError::Refused(error)) => {
-                    log::warn!("update {version} install refused: {error}");
-                    let reason = format!("Couldn't install {version}: {error}.");
-                    this.refuse(version, reason, cx);
+                    log::warn!("update {name} install refused: {error}");
+                    let reason = format!("Couldn't install {name}: {error}.");
+                    this.refuse(build, reason, cx);
                 }
                 // One that may pass (a full disk) is tried again at the next check, as a
                 // download that did not finish is; one that fails again is refused, rather than
                 // fetched and installed again at every check.
                 Err(InstallError::Failed(error)) => {
-                    log::warn!("update {version} install failed: {error}");
-                    let failures = this.install_failures.entry(version.clone()).or_default();
+                    log::warn!("update {name} install failed: {error}");
+                    let failures = this.install_failures.entry(build.clone()).or_default();
                     *failures += 1;
                     if *failures >= INSTALL_TRIES {
-                        let reason = format!("Couldn't install {version}: {error}.");
-                        this.refuse(version, reason, cx);
+                        let reason = format!("Couldn't install {name}: {error}.");
+                        this.refuse(build, reason, cx);
                     } else {
                         let message = format!(
-                            "Couldn't install {version}: {error}. Studio will try again at the next check."
+                            "Couldn't install {name}: {error}. Studio will try again at the next check."
                         );
                         this.finish(UpdateState::Failed { message }, cx);
                     }
@@ -423,11 +475,11 @@ impl Updater {
     }
 
     fn progress(&mut self, percent: u8, cx: &mut Context<Self>) {
-        if let UpdateState::Downloading { version, .. } = &self.state {
-            let version = version.clone();
+        if let UpdateState::Downloading { build, .. } = &self.state {
+            let build = build.clone();
             self.set(
                 UpdateState::Downloading {
-                    version,
+                    build,
                     percent: Some(percent),
                 },
                 cx,
@@ -435,25 +487,29 @@ impl Updater {
         }
     }
 
-    /// Remembers that `version` is not to be installed this run, and offers its download.
-    fn refuse(&mut self, version: Version, reason: String, cx: &mut Context<Self>) {
-        self.refused.insert(version.clone(), reason.clone());
+    /// Remembers that `build` is not to be installed this run, and offers its download.
+    fn refuse(&mut self, build: Build, reason: String, cx: &mut Context<Self>) {
+        self.refused.insert(build.clone(), reason.clone());
         self.end(
             UpdateState::Available {
-                version,
+                build,
                 reason: Some(reason),
             },
             cx,
         );
     }
 
-    /// Ends the work under way with an outcome said only to a person who asked. Up to date,
-    /// nothing is offered any more; a failure leaves what was offered.
+    /// Ends the work under way with an outcome said only to a person who asked. Up to date, or
+    /// with nothing signed to offer, nothing is offered any more; a failure leaves what was
+    /// offered.
     fn finish(&mut self, said: UpdateState, cx: &mut Context<Self>) {
         let asked = self.asked;
         self.work = None;
         self.asked = false;
-        if said == UpdateState::UpToDate {
+        if matches!(
+            said,
+            UpdateState::UpToDate { .. } | UpdateState::NothingSigned
+        ) {
             self.resting = UpdateState::Idle;
         }
         if asked {
@@ -500,18 +556,38 @@ impl Updater {
     }
 }
 
-/// The update key's public half: base64 of the minisign public key, as `cargo packager signer
-/// generate` writes it to its `.pub` file. Empty until the release key is made (spec 017, open
-/// question 2): Studio then tells of a newer version and installs nothing.
-const UPDATE_KEY: &str = include_str!("../update-key.pub");
-
-fn key_from(text: &str) -> Option<String> {
-    let key = text.trim();
-    (!key.is_empty()).then(|| key.to_owned())
+/// Why a downloaded update is not the build its manifest named, if it is not: its bundle must
+/// say the manifest's version and, when the manifest names the build's commit, that commit's
+/// time as its build, so an older signed build is never installed under a newer name (spec 017,
+/// "Check the version"; spec 057).
+fn refusal(build: &Build, name: &str, found: Result<install::BundleVersion>) -> Option<String> {
+    let found = match found {
+        Ok(found) => found,
+        Err(error) => {
+            return Some(format!(
+                "The {name} download is not a Studio update ({error}) and was not installed."
+            ));
+        }
+    };
+    if found.version != build.version.to_string() {
+        return Some(format!(
+            "The {name} download contains {} and was not installed.",
+            found.version
+        ));
+    }
+    let expected = build.commit.as_ref().map(|commit| commit.time.to_string());
+    match expected {
+        Some(expected) if found.build.as_deref() != Some(expected.as_str()) => Some(format!(
+            "The {name} download is another build of {} and was not installed.",
+            found.version
+        )),
+        _ => None,
+    }
 }
 
 /// Starts the updater for this Studio: after `graph_store::init`, whose HTTP client it sends
-/// through, and `studio_settings::init`, whose `studio.auto_update` it follows.
+/// through, and `studio_settings::init`, whose `studio.auto_update` and `update.channel` it
+/// follows.
 pub fn init(cx: &mut App) {
     let installed = std::env::current_exe()
         .ok()
@@ -524,12 +600,10 @@ pub fn init(cx: &mut App) {
         .filter(|path| path.extension().is_some_and(|extension| extension == "app"));
     let release_build = installed && (cfg!(not(target_os = "macos")) || bundle.is_some());
     let options = Options {
-        running: Version::parse(env!("CARGO_PKG_VERSION"))
-            .expect("the workspace version is semver"),
+        running: Build::this(),
         platform: platform(),
         release_build,
         bundle,
-        public_key: key_from(UPDATE_KEY),
     };
     if let Some(folder) = options.bundle.as_ref().and_then(|bundle| bundle.parent()) {
         let folder = folder.to_path_buf();
@@ -563,25 +637,39 @@ fn init_with(
     installer: Arc<dyn Installer>,
     cx: &mut App,
 ) {
-    let updater = cx.new(|_| Updater::new(options, http, installer));
-    cx.set_global(GlobalUpdater(updater.clone()));
     let automatic = |cx: &App| {
         cx.try_global::<studio_settings::StudioSettings>()
             .is_none_or(|settings| settings.studio.auto_update)
     };
+    let channel = |cx: &App| {
+        cx.try_global::<studio_settings::StudioSettings>()
+            .map(|settings| settings.update.channel)
+            .unwrap_or_default()
+    };
+    let feed = Feed::of(channel(cx));
+    let updater = cx.new(|_| Updater::new(options, feed, http, installer));
+    cx.set_global(GlobalUpdater(updater.clone()));
     let on = automatic(cx);
     updater.update(cx, |updater, cx| updater.set_automatic(on, cx));
     cx.observe_global::<studio_settings::StudioSettings>(move |cx| {
         let on = automatic(cx);
-        updater.update(cx, |updater, cx| updater.set_automatic(on, cx));
+        let feed = Feed::of(channel(cx));
+        updater.update(cx, |updater, cx| {
+            updater.set_feed(feed, cx);
+            updater.set_automatic(on, cx);
+        });
     })
     .detach();
 }
 
-/// Reads the newest release's manifest through Studio's HTTP client, at most
-/// [`manifest::MAX_MANIFEST_BYTES`].
-async fn fetch(http: Arc<dyn HttpClient>, platform: String) -> Result<Release> {
-    let mut response = bundle::get_over_https(&http, manifest::FEED, None).await?;
+/// Reads the channel's newest manifest through Studio's HTTP client, at most
+/// [`manifest::MAX_MANIFEST_BYTES`]; `None` when the channel publishes none (spec 057): the
+/// release host has no such file, as when the edge build could not be signed.
+async fn fetch(http: Arc<dyn HttpClient>, feed: Feed, platform: String) -> Result<Option<Release>> {
+    let mut response = bundle::get_over_https(&http, &feed.manifest_url(), None).await?;
+    if response.status() == http_client::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !response.status().is_success() {
         bail!("the release host answered {}", response.status());
     }
@@ -594,7 +682,7 @@ async fn fetch(http: Arc<dyn HttpClient>, platform: String) -> Result<Release> {
     if bytes.len() > manifest::MAX_MANIFEST_BYTES {
         bail!("the manifest is larger than 64 KiB");
     }
-    manifest::parse(&bytes, &platform)
+    manifest::parse(&bytes, &platform, &feed).map(Some)
 }
 
 #[cfg(test)]
@@ -604,6 +692,7 @@ mod tests {
     use futures::future::BoxFuture;
     use gpui::{BorrowAppContext as _, TestAppContext};
     use http_client::{AsyncBody, FakeHttpClient, Response};
+    use semver::Version;
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -620,10 +709,42 @@ mod tests {
         )
     }
 
+    /// The edge job's manifest for a build of `version` at commit time `time`.
+    fn edge_manifest(version: &str, time: u64) -> String {
+        format!(
+            r#"{{"version": "{version}", "commit": {{"sha": "{time:0>40}", "time": {time}}},
+                "platforms": {{"{MAC}": {{
+                "url": "https://github.com/ModernRelay/omnigraph-studio/releases/download/edge/Omnigraph-Studio-{version}-arm64.app.tar.gz",
+                "signature": "c2ln", "format": "app"}}}}}}"#
+        )
+    }
+
+    /// A build of `version` at commit time `time`.
+    fn built(version: &str, time: u64) -> Build {
+        Build {
+            version: Version::parse(version).unwrap(),
+            commit: Some(Commit {
+                sha: format!("{time:0>40}"),
+                time,
+            }),
+        }
+    }
+
+    fn version(version: &str) -> Build {
+        Build::of(Version::parse(version).unwrap())
+    }
+
     /// An update archive whose bundle says `version`.
     fn archive(version: &str) -> Vec<u8> {
+        archive_of(version, version)
+    }
+
+    /// An update archive whose bundle says `version` and `build`, as `script/bundle-mac` writes
+    /// them.
+    fn archive_of(version: &str, build: &str) -> Vec<u8> {
         let plist = format!(
-            "<plist><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
+            "<plist><dict><key>CFBundleShortVersionString</key><string>{version}</string>\
+             <key>CFBundleVersion</key><string>{build}</string></dict></plist>"
         );
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -714,12 +835,18 @@ mod tests {
 
     fn options(platform: &str, bundle: &Path) -> Options {
         Options {
-            running: Version::new(0, 2, 1),
+            running: version("0.2.1"),
             platform: Some(platform.into()),
             release_build: true,
             bundle: Some(bundle.to_path_buf()),
-            public_key: Some("a-key".into()),
         }
+    }
+
+    /// A channel's row with a key, as a release carries one.
+    fn feed(channel: UpdateChannel) -> Feed {
+        let mut feed = Feed::of(channel);
+        feed.public_key = Some("a-key".into());
+        feed
     }
 
     fn updater(
@@ -728,7 +855,17 @@ mod tests {
         installer: Arc<FakeInstaller>,
         cx: &mut TestAppContext,
     ) -> Entity<Updater> {
-        cx.new(|_| Updater::new(options, http, installer))
+        updater_on(UpdateChannel::Stable, options, http, installer, cx)
+    }
+
+    fn updater_on(
+        channel: UpdateChannel,
+        options: Options,
+        http: Arc<dyn HttpClient>,
+        installer: Arc<FakeInstaller>,
+        cx: &mut TestAppContext,
+    ) -> Entity<Updater> {
+        cx.new(|_| Updater::new(options, feed(channel), http, installer))
     }
 
     fn state(updater: &Entity<Updater>, cx: &mut TestAppContext) -> UpdateState {
@@ -788,7 +925,10 @@ mod tests {
         updater.update(cx, |updater, cx| updater.check(cx));
         cx.run_until_parked();
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert_eq!(state(&updater, cx), UpdateState::UpToDate);
+        assert_eq!(
+            state(&updater, cx),
+            UpdateState::UpToDate { ahead_of: None }
+        );
         cx.executor().advance_clock(SAID_FOR);
         cx.run_until_parked();
         assert_eq!(state(&updater, cx), UpdateState::Idle);
@@ -825,7 +965,7 @@ mod tests {
         assert_eq!(
             state(&updater, cx),
             UpdateState::Downloading {
-                version: Version::new(0, 3, 0),
+                build: version("0.3.0"),
                 percent: Some(50)
             }
         );
@@ -834,7 +974,7 @@ mod tests {
         assert_eq!(
             state(&updater, cx),
             UpdateState::Ready {
-                version: Version::new(0, 3, 0)
+                build: version("0.3.0")
             }
         );
         assert_eq!(*installer.installed.lock().unwrap(), [app]);
@@ -854,10 +994,10 @@ mod tests {
         );
         updater.update(cx, |updater, cx| updater.check(cx));
         cx.run_until_parked();
-        let UpdateState::Available { version, reason } = state(&updater, cx) else {
+        let UpdateState::Available { build, reason } = state(&updater, cx) else {
             panic!("{:?}", state(&updater, cx));
         };
-        assert_eq!(version, Version::new(0, 3, 0));
+        assert_eq!(build, version("0.3.0"));
         assert_eq!(
             reason.as_deref(),
             Some("The 0.3.0 download contains 0.2.9 and was not installed.")
@@ -1006,7 +1146,7 @@ mod tests {
         assert_eq!(
             state(&updater, cx),
             UpdateState::Ready {
-                version: Version::new(0, 3, 0)
+                build: version("0.3.0")
             }
         );
     }
@@ -1026,7 +1166,7 @@ mod tests {
             cx,
         );
         let offered = UpdateState::Available {
-            version: Version::new(0, 3, 0),
+            build: version("0.3.0"),
             reason: None,
         };
         updater.update(cx, |updater, cx| updater.set_automatic(true, cx));
@@ -1082,18 +1222,21 @@ mod tests {
     async fn linux_and_a_build_without_the_update_key_only_tell(cx: &mut TestAppContext) {
         let folder = bundle();
         let app = folder.path().join("Omnigraph Studio.app");
-        let mut no_key = options(MAC, &app);
+        let mut no_key = feed(UpdateChannel::Stable);
         no_key.public_key = None;
-        for options in [options("linux-x86_64", &app), no_key] {
+        for (options, feed) in [
+            (options("linux-x86_64", &app), feed(UpdateChannel::Stable)),
+            (options(MAC, &app), no_key),
+        ] {
             let (http, _) = host(|| manifest("0.3.0"));
             let installer = Arc::new(FakeInstaller::default());
-            let updater = updater(options, http, installer.clone(), cx);
+            let updater = cx.new(|_| Updater::new(options, feed, http, installer.clone()));
             updater.update(cx, |updater, cx| updater.check(cx));
             cx.run_until_parked();
             assert_eq!(
                 state(&updater, cx),
                 UpdateState::Available {
-                    version: Version::new(0, 3, 0),
+                    build: version("0.3.0"),
                     reason: None
                 }
             );
@@ -1211,13 +1354,6 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 1, "off stops the schedule");
     }
 
-    #[test]
-    fn an_empty_key_file_means_no_key() {
-        assert_eq!(key_from(""), None);
-        assert_eq!(key_from(" \n"), None);
-        assert_eq!(key_from("dW50cnVzdGVk\n").as_deref(), Some("dW50cnVzdGVk"));
-    }
-
     #[gpui::test]
     async fn the_release_notes_and_download_follow_the_newer_version(cx: &mut TestAppContext) {
         let (http, _) = host(|| manifest("0.3.0"));
@@ -1248,5 +1384,273 @@ mod tests {
                     .ends_with("/omnigraph-studio-linux-x86_64.tar.gz")
             );
         });
+    }
+
+    /// A release host answering each address as `answer` says, a status and a body, and
+    /// recording the addresses asked.
+    fn host_by_address(
+        answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (Arc<dyn HttpClient>, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let answer = Arc::new(answer);
+        let http = FakeHttpClient::create(move |request| {
+            let url = request.uri().to_string();
+            seen.lock().unwrap().push(url.clone());
+            let (status, body) = answer(&url);
+            async move {
+                Ok(Response::builder()
+                    .status(status)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        (http, asked)
+    }
+
+    const STABLE_MANIFEST: &str =
+        "https://github.com/ModernRelay/omnigraph-studio/releases/latest/download/latest.json";
+    const EDGE_MANIFEST: &str =
+        "https://github.com/ModernRelay/omnigraph-studio/releases/download/edge/latest.json";
+
+    /// The channel is only which manifest is read: the same check reads stable's or edge's.
+    #[gpui::test]
+    async fn the_channel_picks_the_manifest(cx: &mut TestAppContext) {
+        let folder = bundle();
+        let (http, asked) = host_by_address(|_| (200, manifest("0.2.1")));
+        let updater = updater_on(
+            UpdateChannel::Edge,
+            options(MAC, &folder.path().join("Omnigraph Studio.app")),
+            http,
+            Arc::default(),
+            cx,
+        );
+        updater.update(cx, |updater, cx| updater.check(cx));
+        cx.run_until_parked();
+        updater.update(cx, |updater, cx| {
+            updater.set_feed(feed(UpdateChannel::Stable), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(*asked.lock().unwrap(), [EDGE_MANIFEST, STABLE_MANIFEST]);
+        assert_eq!(
+            updater.read_with(cx, |updater, _| updater.channel()),
+            UpdateChannel::Stable
+        );
+    }
+
+    /// Edge's version may stay put: a later build of the running version is an update, and
+    /// the bundle must be that build.
+    #[gpui::test]
+    async fn on_edge_a_later_build_of_one_version_is_an_update(cx: &mut TestAppContext) {
+        let folder = bundle();
+        let app = folder.path().join("Omnigraph Studio.app");
+        let mut on_edge = options(MAC, &app);
+        on_edge.running = built("0.5.0", 100);
+        let (http, _) = host(|| edge_manifest("0.5.0", 200));
+        let installer = Arc::new(FakeInstaller::default());
+        *installer.archive.lock().unwrap() = Some(archive_of("0.5.0", "200"));
+        let updater = updater_on(UpdateChannel::Edge, on_edge, http, installer.clone(), cx);
+        updater.update(cx, |updater, cx| updater.check(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state(&updater, cx),
+            UpdateState::Ready {
+                build: built("0.5.0", 200)
+            }
+        );
+        assert_eq!(*installer.installed.lock().unwrap(), [app]);
+    }
+
+    #[gpui::test]
+    async fn on_edge_the_same_or_an_earlier_build_is_up_to_date(cx: &mut TestAppContext) {
+        let folder = bundle();
+        for (published, ahead_of) in [(200, None), (150, Some(built("0.5.0", 150)))] {
+            let mut on_edge = options(MAC, &folder.path().join("Omnigraph Studio.app"));
+            on_edge.running = built("0.5.0", 200);
+            let (http, _) = host(move || edge_manifest("0.5.0", published));
+            let installer = Arc::new(FakeInstaller::default());
+            let updater = updater_on(UpdateChannel::Edge, on_edge, http, installer.clone(), cx);
+            updater.update(cx, |updater, cx| updater.check(cx));
+            cx.run_until_parked();
+            assert_eq!(state(&updater, cx), UpdateState::UpToDate { ahead_of });
+            assert_eq!(installer.downloads.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// A signed bundle of an earlier build, served under a later build's manifest, is not
+    /// installed: the bundle's build must be the manifest's.
+    #[gpui::test]
+    async fn an_edge_download_of_another_build_is_refused(cx: &mut TestAppContext) {
+        let folder = bundle();
+        let mut on_edge = options(MAC, &folder.path().join("Omnigraph Studio.app"));
+        on_edge.running = built("0.5.0", 100);
+        let (http, _) = host(|| edge_manifest("0.5.0", 200));
+        let installer = Arc::new(FakeInstaller::default());
+        *installer.archive.lock().unwrap() = Some(archive_of("0.5.0", "150"));
+        let updater = updater_on(UpdateChannel::Edge, on_edge, http, installer.clone(), cx);
+        updater.update(cx, |updater, cx| updater.check(cx));
+        cx.run_until_parked();
+        let UpdateState::Available { build, reason } = state(&updater, cx) else {
+            panic!("{:?}", state(&updater, cx));
+        };
+        assert_eq!(build, built("0.5.0", 200));
+        assert_eq!(
+            reason.as_deref(),
+            Some("The 0.5.0 (0000000) download is another build of 0.5.0 and was not installed.")
+        );
+        assert!(installer.installed.lock().unwrap().is_empty());
+    }
+
+    /// Choosing stable on an edge build checks stable at once and says what it found: a stable
+    /// release older than this build is not offered, and the next one newer than it is.
+    #[gpui::test]
+    async fn switching_from_edge_to_stable_never_downgrades_and_says_so(cx: &mut TestAppContext) {
+        let folder = bundle();
+        let stable = Arc::new(Mutex::new(manifest("0.4.17")));
+        let served = stable.clone();
+        let (http, _) = host_by_address(move |url| {
+            if url == STABLE_MANIFEST {
+                (200, served.lock().unwrap().clone())
+            } else {
+                (200, edge_manifest("0.5.0", 200))
+            }
+        });
+        let installer = Arc::new(FakeInstaller::default());
+        *installer.archive.lock().unwrap() = Some(archive("0.5.1"));
+        let mut on_edge = options(MAC, &folder.path().join("Omnigraph Studio.app"));
+        on_edge.running = built("0.5.0", 200);
+        let updater = updater_on(UpdateChannel::Edge, on_edge, http, installer.clone(), cx);
+        updater.update(cx, |updater, cx| updater.set_automatic(true, cx));
+        updater.update(cx, |updater, cx| {
+            updater.set_feed(feed(UpdateChannel::Stable), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            state(&updater, cx),
+            UpdateState::UpToDate {
+                ahead_of: Some(version("0.4.17"))
+            },
+            "said at once, though the person did not press Check for Updates"
+        );
+        // A stable release of this build's version from an earlier commit is no update either.
+        *stable.lock().unwrap() = manifest("0.5.0").replacen(
+            "{",
+            r#"{"commit": {"sha": "0000000000000000000000000000000000000100", "time": 100},"#,
+            1,
+        );
+        updater.update(cx, |updater, cx| updater.check(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state(&updater, cx),
+            UpdateState::UpToDate {
+                ahead_of: Some(built("0.5.0", 100))
+            }
+        );
+        // Nor is one of this version whose manifest, from before channels, names no commit: it
+        // cannot be told newer, so it is not offered.
+        *stable.lock().unwrap() = manifest("0.5.0");
+        updater.update(cx, |updater, cx| updater.check(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state(&updater, cx),
+            UpdateState::UpToDate { ahead_of: None }
+        );
+        assert_eq!(
+            installer.downloads.load(Ordering::SeqCst),
+            0,
+            "no downgrade"
+        );
+        cx.executor().advance_clock(SAID_FOR);
+        cx.run_until_parked();
+        assert_eq!(state(&updater, cx), UpdateState::Idle);
+        *stable.lock().unwrap() = manifest("0.5.1");
+        cx.executor().advance_clock(FIRST_CHECK + CHECK_EVERY);
+        cx.run_until_parked();
+        assert_eq!(
+            state(&updater, cx),
+            UpdateState::Ready {
+                build: version("0.5.1")
+            },
+            "the next stable release newer than this build"
+        );
+    }
+
+    /// A channel with no manifest, as edge is when its build could not be signed, offers
+    /// nothing, says so when asked, and takes back what an earlier check offered.
+    #[gpui::test]
+    async fn no_manifest_means_nothing_is_offered(cx: &mut TestAppContext) {
+        let folder = bundle();
+        let published = Arc::new(Mutex::new(Some(edge_manifest("0.5.0", 200))));
+        let served = published.clone();
+        let (http, _) = host_by_address(move |_| match served.lock().unwrap().clone() {
+            Some(manifest) => (200, manifest),
+            None => (404, "Not Found".into()),
+        });
+        let mut on_edge = options("linux-x86_64", &folder.path().join("Omnigraph Studio.app"));
+        on_edge.running = built("0.5.0", 100);
+        let installer = Arc::new(FakeInstaller::default());
+        let updater = updater_on(UpdateChannel::Edge, on_edge, http, installer.clone(), cx);
+        updater.update(cx, |updater, cx| updater.set_automatic(true, cx));
+        cx.executor().advance_clock(FIRST_CHECK);
+        cx.run_until_parked();
+        assert!(matches!(state(&updater, cx), UpdateState::Available { .. }));
+        *published.lock().unwrap() = None;
+        cx.executor().advance_clock(CHECK_EVERY);
+        cx.run_until_parked();
+        assert_eq!(
+            state(&updater, cx),
+            UpdateState::Idle,
+            "nothing offered, and nothing said unasked"
+        );
+        updater.update(cx, |updater, cx| updater.check(cx));
+        cx.run_until_parked();
+        assert_eq!(state(&updater, cx), UpdateState::NothingSigned);
+        cx.executor().advance_clock(SAID_FOR);
+        cx.run_until_parked();
+        assert_eq!(state(&updater, cx), UpdateState::Idle);
+        assert_eq!(installer.downloads.load(Ordering::SeqCst), 0);
+    }
+
+    /// `update.channel` picks the feed: changing it checks the new channel once, and other
+    /// settings' changes check nothing.
+    #[gpui::test]
+    async fn the_setting_picks_the_channel(cx: &mut TestAppContext) {
+        cx.update(studio_settings::init_test);
+        let folder = bundle();
+        let (http, asked) = host_by_address(|_| (200, manifest("0.2.1")));
+        cx.update(|cx| {
+            cx.update_global::<studio_settings::StudioSettings, _>(|settings, _| {
+                settings.studio.auto_update = false;
+            });
+            init_with(
+                options(MAC, &folder.path().join("Omnigraph Studio.app")),
+                http,
+                Arc::new(FakeInstaller::default()),
+                cx,
+            )
+        });
+        let updater = cx.update(|cx| Updater::global(cx).unwrap());
+        assert_eq!(
+            updater.read_with(cx, |updater, _| updater.channel()),
+            UpdateChannel::Stable,
+            "stable by default"
+        );
+        cx.update(|cx| {
+            cx.update_global::<studio_settings::StudioSettings, _>(|settings, _| {
+                settings.update.channel = UpdateChannel::Edge;
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            cx.update_global::<studio_settings::StudioSettings, _>(|settings, _| {
+                settings.studio.show_performance = false;
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(*asked.lock().unwrap(), [EDGE_MANIFEST]);
+        assert_eq!(
+            updater.read_with(cx, |updater, _| updater.channel()),
+            UpdateChannel::Edge
+        );
     }
 }

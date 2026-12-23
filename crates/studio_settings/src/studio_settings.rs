@@ -593,6 +593,39 @@ impl Default for ModelSettings {
     }
 }
 
+/// Which builds Studio's updater follows (spec 057): which signed manifest it reads, and
+/// nothing else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Full releases, each with a version of its own.
+    #[default]
+    Stable,
+    /// A build of main, made once a day after its checks pass. Choosing stable again keeps this
+    /// build until a stable release newer than it comes out.
+    Edge,
+}
+
+impl UpdateChannel {
+    /// The channel's name, as the setting writes it: `stable`, `edge`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Edge => "edge",
+        }
+    }
+}
+
+/// How Studio updates itself (spec 057).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// Which builds Studio updates to. Edge brings changes as soon as they are made, and may
+    /// break more often; every build either channel installs is signed.
+    #[schemars(title = "Channel")]
+    pub channel: UpdateChannel,
+}
+
 /// Omnigraph Cloud's control plane, which Studio offers by default (spec 021).
 pub const OMNIGRAPH_CLOUD: &str = "https://platform.omnigraph.dev";
 
@@ -640,6 +673,8 @@ pub struct StudioSettings {
     #[schemars(title = "Density", extend("x-section" = "Appearance"))]
     pub ui_density: Density,
     pub studio: StudioOptions,
+    #[schemars(extend("x-section" = "Updates"))]
+    pub update: UpdateSettings,
     /// Each server's own settings, by its address.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-hidden" = true))]
@@ -693,6 +728,7 @@ impl Default for StudioSettings {
             buffer_font_size: 14.,
             ui_density: Density::default(),
             studio: StudioOptions::default(),
+            update: UpdateSettings::default(),
             servers: BTreeMap::new(),
             default_control_plane: OMNIGRAPH_CLOUD.to_owned(),
             models: ModelSettings::default(),
