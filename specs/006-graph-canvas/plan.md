@@ -49,6 +49,11 @@ V (layout of the schema view never depends on counts), VII (camera motion only o
 - **Follow key** (2026-11-14): ⌥↵ follows a single-target relationship all the way
   (`studio_canvas::FollowRelationship`, below).
 - **Query results:** a query whose result has node or edge columns can open as a canvas.
+- **A node's canvas opens once the node is read** (2026-12-21): `ShowNodeOnCanvas` reads the
+  node first, by the walk's own root read (`Exploration::for_walk`), which the canvas then
+  draws, so it is read once. A node the graph has opens a canvas on that walk; one it does not
+  have, or a read that fails, opens nothing and says why in a toast ("No Person with key p404 at
+  this commit."). A walk already read, such as an open canvas's, opens at once.
 
 ## Decisions
 
@@ -57,6 +62,7 @@ V (layout of the schema view never depends on counts), VII (camera motion only o
 | Custom GPUI canvas | WebView with a JS renderer | WebView embedding needs a GPUI fork; not on Zed's lineage |
 | The ontology is walked on the canvas, a type at a time, as data is | A picture of every type: a web of every relationship (2026-10-20), domain cards, and a day of schema maps (copies in frames, connected columns, property cards, a type in focus with chips, chips in columns and in islands; 2026-11-02); a column browser | One canvas for data and schema: the person learns one way to walk, and a schema shows only what is asked for, so it never becomes a web; its relationships are one step each, since each reaches one type |
 | Grow by relationship group | Show the whole neighbourhood | Counts first keep large hubs from flooding the view |
+| A node's canvas reads the node before it opens (2026-12-21) | Open at once and say inside the canvas that the node is missing (2026-10-12); open, then close the tab if the read fails | A canvas of a node that does not exist is a tab of nothing. The read is the walk's own, kept by the canvas, so a canvas that opens costs no second read, only a round trip before its tab appears |
 
 ## Ontology page, canvas and placed nodes
 
@@ -319,6 +325,14 @@ V (layout of the schema view never depends on counts), VII (camera motion only o
 | 2026-11-02 | The ontology canvas on a large schema | `schema_walk` tests (both ways is one pill, ⇄, on the right; pills name their first relationship and how many more), `layout` (below the root a branch grows outward); graph_canvas tests; offscreen snapshots of the personal graph (100 types, 551 relationships): opened from Task, Agent expanded | One pill per related type, each named; no line across the canvas from a pill per direction; Agent's column grows outward and the view glides to show it; lines to types drawn elsewhere faint |
 
 ## Corrections
+
+- 2026-12-21 · **A canvas of a node opens only on a node that exists.** It came with spec 055's
+  step 4 (#237), for agents and the person alike, and went with the control socket (#250); it
+  is back as the person's own, without the socket. The validation row of 2026-10-12, "Errors and
+  loading show in the canvas", is so superseded for a node that does not exist: the toast says
+  what the banner said, and no tab opens. `graph_canvas`
+  `a_canvas_opens_only_on_a_node_that_exists` checks it, and fails on `7141b83f`, where the
+  canvas opened.
 
 - 2026-10-13 · A resize redrew the whole window on the next frame (`window.refresh`), which
   turns off every cached tab and dock, on each frame of a dock's glide. It now asks for the

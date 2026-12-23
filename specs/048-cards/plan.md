@@ -155,6 +155,13 @@ configuration describes a view, a layout or a card.
   it came from, and the table does not follow it (spec 020, amended: a set is carried once).
 - The tab is titled "Cards: Note", or "Cards: Note, design" with its filters as they are now,
   and comes back after a restart (`cards` item kind) at the commit it held, or at the head.
+- The tab is the rows it shows (spec 020, Tab identity): its type, commit and filters, or the
+  rows listed; not its order or format. Cards of rows already shown as cards bring that tab to
+  the front, in the order they were asked in (2026-12-21).
+- Its strip's Table goes to the table of the same rows, in the cards' order (`ShowSetInTable`),
+  beside the type's table of all its rows; Cards from that table come back to this tab. Cards of
+  rows picked by hand go to the type's table. Copy Link carries the filters and order
+  (2026-12-21).
 
 ### A card
 
@@ -686,6 +693,12 @@ main, Andrew Altshuler's authorship kept, then the fixes and the amendment. A Li
 
 ## Corrections
 
+- 2026-12-21 · **A Cards tab is the rows it shows, and its Table link keeps them.** Its key
+  held its order too, and its Table link (`OpenType` with its filters) went to the type's table
+  as it stood, so the rows and their order were lost on the way. Spec 055's step 4 (#237) fixed
+  both for agents and the person; #250 removed it with the control socket; it is back as the
+  person's own (What it opens). A tab whose order the person changed is found again by its rows,
+  which `a_preview_tab_the_person_changed_is_kept` now opens each round with rows of its own.
 - 2026-12-11 · **Gallery's names no longer load.** Studio is not yet stable, and it keeps no
   shims, so the compatibility kept for Gallery's tabs, keymaps and links was removed:
   - the `studio_gallery::…`, `OpenAsGallery` and `ShowSetInGallery` aliases;

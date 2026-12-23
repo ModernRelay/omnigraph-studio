@@ -9,7 +9,12 @@ a tab's state, and the status bar's control item. With them went the registry's 
 availability, and says nothing of who may run it, since only the person can. The sections
 below on the snapshot, the control socket, the client, the command, the skill, tab state and
 agent tasks are kept as the record of what existed; no code, setting or dependency of them
-remains. Earlier status: step 1 built 2026-12-11; step 2 built 2026-12-14 (the snapshot, its revision, the view and
+remains. **Four behaviours the person had from steps 2 and 4 are back** (2026-12-21), as the
+person's own code with no snapshot, socket or tab state for programs: a table or Cards tab's
+link carries its rows and their order; the view strip's Table and Cards keep them, and a type
+opened with filters gets a tab of its own (spec 020, Tab identity and A set's link); a node's
+canvas reads the node before it opens, and opens none for a node that does not exist (spec 006);
+the text editor's tab names its node (spec 014). Earlier status: step 1 built 2026-12-11; step 2 built 2026-12-14 (the snapshot, its revision, the view and
 text actions, and the actions Agent tasks offers); step 3 built 2026-12-14 (the control socket, the gate, the
 client, `events`, the skill and `CloseTab`; the live check with Claude Code in the Validation log),
 and its review's twelve findings fixed 2026-12-15 (Corrections); 2026-12-16: the gate on by

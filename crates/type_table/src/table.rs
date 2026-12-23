@@ -628,9 +628,6 @@ pub struct Opening {
     pub layout: ColumnLayout,
     /// The saved view the tab is (spec 024), by id: what it saves to and is named by.
     pub view: Option<String>,
-    /// The tab's own key, for a filtered table opened beside the type's own: it is
-    /// not the type's table, which stays as the person has it.
-    pub own_key: Option<String>,
 }
 
 pub struct TypeTable {
@@ -855,10 +852,11 @@ pub struct TypeTable {
     diff_owed: bool,
     diff_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
-    /// The saved view this tab is (spec 024), by id; `None` is the type's own table.
+    /// The saved view this tab is (spec 024), by id; `None` is a table of the rows it shows.
     view_id: Option<String>,
-    /// The key of a filtered table opened beside the type's own.
-    own_key: Option<String>,
+    /// The tab's key when it last read its rows ([`Self::note_rows`]): rows its filters select
+    /// otherwise make it another tab (spec 020, Tab identity).
+    noted_key: Option<SharedString>,
     /// How often the table drew, for the test that moving through the offers draws it and
     /// leaves the grid alone.
     #[cfg(test)]
@@ -1179,11 +1177,19 @@ impl Item for TypeTable {
         true
     }
 
+    /// A saved view's name, or the rows the tab shows in words, as a Cards tab names them: its
+    /// type, then what its filters keep (`Project, active`), so two tables of one type are told
+    /// apart (spec 020, Tab identity).
     fn tab_title(&self, cx: &App) -> SharedString {
         let name = self
             .saved_self(cx)
             .map(|view| view.name)
-            .unwrap_or_else(|| self.type_name.clone());
+            .unwrap_or_else(|| {
+                crate::model::set_title(
+                    &self.type_name,
+                    &crate::model::filters_summary(&self.filters),
+                )
+            });
         match &self.at_commit {
             Some(commit) => format!("{name} @ {}", studio_ui::short_commit_id(commit)).into(),
             None => name.into(),
@@ -1194,17 +1200,29 @@ impl Item for TypeTable {
         Some(IconName::Table)
     }
 
+    /// The tab that shows what this one shows now (spec 020, Tab identity): a saved view's, or
+    /// the table of these rows.
     fn dedupe_key(&self, _cx: &App) -> Option<SharedString> {
-        if let (Some(key), None) = (&self.own_key, &self.view_id) {
-            return Some(key.clone().into());
-        }
-        Some(
-            match &self.view_id {
-                Some(view) => crate::view_key(view, self.at_commit.as_deref()),
-                None => crate::table_key(&self.type_name, self.at_commit.as_deref()),
-            }
-            .into(),
-        )
+        Some(self.key())
+    }
+
+    /// Opens the rows this tab shows, in their order (spec 020, Set): its filters and sort, as
+    /// a table opened from the link shows them. Its grouping and columns are the tab's own.
+    fn link(&self, _cx: &App) -> Option<studio_actions::Link> {
+        let rows = studio_actions::Rows {
+            filters: (!self.filters.is_empty())
+                .then(|| serde_json::to_value(&self.filters).ok())
+                .flatten(),
+            sort: self.sort.as_ref().map(|sort| {
+                serde_json::json!({"property": sort.property, "descending": sort.descending})
+            }),
+        };
+        Some(studio_actions::Link::set(
+            &self.type_name,
+            ViewKind::Table,
+            rows,
+            self.at_commit.clone(),
+        ))
     }
 
     fn serialize(&self, _cx: &App) -> Option<SavedItem> {
@@ -1224,7 +1242,6 @@ impl Item for TypeTable {
                 "order": self.layout.order,
                 "widths": self.layout.widths,
                 "view": self.view_id,
-                "own_key": self.own_key,
             }),
         })
     }
@@ -1445,7 +1462,7 @@ impl TypeTable {
             diff_task: None,
             _subscriptions: subscriptions,
             view_id: opening.view,
-            own_key: opening.own_key,
+            noted_key: None,
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -1656,6 +1673,8 @@ impl TypeTable {
         {
             self.grouping = None;
         }
+        // What the schema left of the rows asked for is what the tab shows from the start.
+        self.noted_key = Some(self.key());
         self.owe_reload(cx);
     }
 
@@ -2061,8 +2080,8 @@ impl TypeTable {
     /// Makes this tab the saved view `id`: one saved from it as a new view.
     pub(crate) fn become_view(&mut self, id: String, cx: &mut Context<Self>) {
         self.view_id = Some(id);
-        // A filtered table saved as a view is that view's tab, found by the view's key.
-        self.own_key = None;
+        // A table saved as a view is that view's tab, found by the view's key.
+        self.noted_key = Some(self.key());
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
     }
@@ -2415,10 +2434,13 @@ impl TypeTable {
         let chosen = self.bulk.property.clone();
         let table = cx.entity().downgrade();
         let saving = self.bulk.saving();
+        // A bar across the document, as a write to confirm is (`size::STRIP`): one height whether
+        // or not it holds the value's field. Its buttons are the toolbar's; only the field's own
+        // button takes the field's height (`ds::field_row`).
         let mut bar = h_flex()
             .flex_none()
+            .h(px(studio_ui::ds::size::STRIP))
             .px(px(space::LG))
-            .py(px(space::SM))
             .gap(px(space::MD))
             .items_center()
             .border_b_1()
@@ -2432,26 +2454,23 @@ impl TypeTable {
         } else if let Some(reason) = refused {
             // The set stays in view, disabled, saying what the credential lacks.
             bar = bar.child(
-                studio_ui::ds::control_button(studio_ui::ds::button(
-                    "bulk-property-button",
-                    "Set a property ▾",
-                ))
-                .style(ButtonStyle::Outlined)
-                .disabled(true)
-                .tip(studio_ui::ds::tooltip(reason)),
+                studio_ui::ds::button("bulk-property-button", "Set a property ▾")
+                    .style(ButtonStyle::Outlined)
+                    .disabled(true)
+                    .tip(studio_ui::ds::tooltip(reason)),
             );
         } else {
             bar = bar
                 .child(
                     PopoverMenu::new("bulk-property")
                         .trigger(
-                            studio_ui::ds::control_button(studio_ui::ds::button(
+                            studio_ui::ds::button(
                                 "bulk-property-button",
                                 match &chosen {
                                     Some(name) => format!("Set {name} ▾"),
                                     None => "Set a property ▾".to_owned(),
                                 },
-                            ))
+                            )
                             .style(ButtonStyle::Outlined),
                         )
                         .menu(move |window, cx| {
@@ -2479,52 +2498,55 @@ impl TypeTable {
                         }),
                 )
                 .when(chosen.is_some(), |bar| {
+                    // The value and the button that sets it: one field row, a field wide with
+                    // room for its button.
                     bar.child(
-                        studio_ui::ds::field_frame(false, cx)
-                            .w(px(studio_ui::ds::size::FIELD))
-                            .child(studio_ui::ds::field_input(self.bulk_editor.clone())),
-                    )
-                    .child(
-                        studio_ui::ds::control_button(studio_ui::ds::button(
-                            "bulk-set",
-                            if saving {
-                                format!("Setting {count}…")
-                            } else {
-                                format!("Set on {count} rows")
-                            },
-                        ))
-                        .style(ButtonStyle::Tinted(TintColor::Accent))
-                        .disabled(saving)
-                        .tip(studio_ui::ds::tooltip(format!(
-                            "One commit to {}; each row is bound to the value it shows",
-                            self.branch
-                        )))
-                        .on_click(cx.listener(|this, _, window, cx| this.submit_bulk(window, cx))),
+                        studio_ui::ds::field_row(
+                            studio_ui::ds::field_frame(false, cx)
+                                .child(studio_ui::ds::field_input(self.bulk_editor.clone())),
+                            [studio_ui::ds::button(
+                                "bulk-set",
+                                if saving {
+                                    format!("Setting {count}…")
+                                } else {
+                                    format!("Set on {count} rows")
+                                },
+                            )
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .disabled(saving)
+                            .tip(studio_ui::ds::tooltip(format!(
+                                "One commit to {}; each row is bound to the value it shows",
+                                self.branch
+                            )))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit_bulk(window, cx)),
+                            )],
+                        )
+                        .w(px(studio_ui::ds::size::FIELD
+                            + space::SM
+                            + studio_ui::ds::size::CONTROL_BUTTON)),
                     )
                 });
         }
         // A model fills the chosen property from the row's other columns (spec 019).
         if !read_only && can_fill && chosen.is_some() && self.fill.is_none() {
             bar = bar.child(
-                studio_ui::ds::control_button(studio_ui::ds::button(
-                    "bulk-fill",
-                    "Fill with a model…",
-                ))
-                .style(ButtonStyle::Outlined)
-                .tip_fn(|_, cx| {
-                    studio_ui::ds::tooltip_for_action_view(
-                        "Suggest each selected row's value from its other columns",
-                        &FillColumn,
-                        cx,
-                    )
-                })
-                .on_click(cx.listener(|this, _, window, cx| this.open_fill(window, cx))),
+                studio_ui::ds::button("bulk-fill", "Fill with a model…")
+                    .style(ButtonStyle::Outlined)
+                    .tip_fn(|_, cx| {
+                        studio_ui::ds::tooltip_for_action_view(
+                            "Suggest each selected row's value from its other columns",
+                            &FillColumn,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.open_fill(window, cx))),
             );
         }
         // Deleting asks first, naming the rows, in its own dialog.
         let delete_refused = self.write_refusal(cx);
         bar = bar.child(
-            studio_ui::ds::control_button(studio_ui::ds::button("bulk-delete", "Delete…"))
+            studio_ui::ds::button("bulk-delete", "Delete…")
                 .style(ButtonStyle::Outlined)
                 .disabled(delete_refused.is_some())
                 .tip(studio_ui::ds::tooltip(delete_refused.unwrap_or_else(
@@ -2540,7 +2562,7 @@ impl TypeTable {
             }))
             .child(div().flex_1())
             .child(
-                studio_ui::ds::control_button(studio_ui::ds::button("bulk-clear", "Clear"))
+                studio_ui::ds::button("bulk-clear", "Clear")
                     .style(ButtonStyle::Subtle)
                     .tip(studio_ui::ds::tooltip("Clear the selection (Esc)"))
                     .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
@@ -2834,8 +2856,8 @@ impl TypeTable {
         );
         let mut row = h_flex()
             .flex_none()
+            .h(px(studio_ui::ds::size::STRIP))
             .px(px(space::LG))
-            .py(px(space::SM))
             .gap(px(space::MD))
             .items_center()
             .border_b_1()
@@ -2844,12 +2866,9 @@ impl TypeTable {
             .child(
                 PopoverMenu::new("fill-sources")
                     .trigger(
-                        studio_ui::ds::control_button(studio_ui::ds::button(
-                            "fill-sources-button",
-                            sources_label,
-                        ))
-                        .style(ButtonStyle::Outlined)
-                        .disabled(running),
+                        studio_ui::ds::button("fill-sources-button", sources_label)
+                            .style(ButtonStyle::Outlined)
+                            .disabled(running),
                     )
                     .menu(move |window, cx| {
                         let choices = choices.clone();
@@ -2882,34 +2901,35 @@ impl TypeTable {
                             menu
                         }))
                     }),
-            )
-            .child(
-                studio_ui::ds::field_frame(false, cx)
-                    .w(px(studio_ui::ds::size::FIELD_WIDE))
-                    .child(studio_ui::ds::field_input(self.fill_editor.clone()))
-                    .when(running, |field| field.child(studio_ui::ds::spinner())),
             );
+        let field = studio_ui::ds::field_frame(false, cx)
+            .child(studio_ui::ds::field_input(self.fill_editor.clone()))
+            .when(running, |field| field.child(studio_ui::ds::spinner()));
         match &fill.phase {
+            // The instruction and the button that runs it: one field row.
             FillPhase::Typing => {
                 let count = self.selection.len().min(fill::MAX_ROWS);
-                row = row.child(
-                    studio_ui::ds::control_button(studio_ui::ds::button(
-                        "fill-run",
-                        format!("Fill {}", studio_ui::plural(count, "row", "rows")),
-                    ))
-                    .style(ButtonStyle::Tinted(TintColor::Accent))
-                    .tip(studio_ui::ds::tooltip(if self.words.needs_key {
-                        models::needs_key_tip("Fill with a model")
-                    } else {
-                        format!(
-                            "{} go to {}. Each answer lands as the cell's draft; save the \
+                let run = studio_ui::ds::button(
+                    "fill-run",
+                    format!("Fill {}", studio_ui::plural(count, "row", "rows")),
+                )
+                .style(ButtonStyle::Tinted(TintColor::Accent))
+                .tip(studio_ui::ds::tooltip(if self.words.needs_key {
+                    models::needs_key_tip("Fill with a model")
+                } else {
+                    format!(
+                        "{} go to {}. Each answer lands as the cell's draft; save the \
                              drafts to write them",
-                            fill::TASK.sends,
-                            Models::model_for(fill::TASK.tier, cx)
-                        )
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| this.run_fill(cx))),
-                );
+                        fill::TASK.sends,
+                        Models::model_for(fill::TASK.tier, cx)
+                    )
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.run_fill(cx)));
+                row = row.child(studio_ui::ds::field_row(field, [run]).w(px(
+                    studio_ui::ds::size::FIELD_WIDE
+                        + space::SM
+                        + studio_ui::ds::size::CONTROL_BUTTON,
+                )));
             }
             FillPhase::Running {
                 done,
@@ -2917,6 +2937,7 @@ impl TypeTable {
                 filled,
                 ..
             } => {
+                row = row.child(field.w(px(studio_ui::ds::size::FIELD_WIDE)));
                 row = row.child(studio_ui::ds::text::muted(format!(
                     "{done} of {total} answered · {filled} drafted"
                 )));
@@ -2927,6 +2948,7 @@ impl TypeTable {
                 skipped,
                 failed,
             } => {
+                row = row.child(field.w(px(studio_ui::ds::size::FIELD_WIDE)));
                 let mut text = format!("{} drafted", studio_ui::plural(*filled, "cell", "cells"));
                 if *unsure > 0 {
                     text.push_str(&format!(" · {unsure} unsure, left empty"));
@@ -2944,7 +2966,7 @@ impl TypeTable {
             }
         }
         row.child(div().flex_1()).child(
-            studio_ui::ds::control_button(studio_ui::ds::button("fill-close", "Close"))
+            studio_ui::ds::button("fill-close", "Close")
                 .style(ButtonStyle::Subtle)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.fill = None;
@@ -3515,10 +3537,40 @@ impl TypeTable {
         if self.view_id.is_some() {
             cx.emit(ItemEvent::UpdateTab);
         }
+        self.note_rows(cx);
         if self.forget_rows(keep_pin, cx) {
             self.rows_owed = false;
             self.read_rows(cx);
         }
+    }
+
+    /// The tab's key (spec 020, Tab identity): the saved view's it is, or the type's, the commit
+    /// held and the rows its filters select, so opening those rows finds this tab.
+    fn key(&self) -> SharedString {
+        match &self.view_id {
+            Some(view) => crate::view_key(view, self.at_commit.as_deref()),
+            None => crate::table_key(&self.type_name, self.at_commit.as_deref(), &self.filters),
+        }
+        .into()
+    }
+
+    /// Notes the rows the table reads: rows its filters select otherwise than before make it
+    /// another tab, titled by them, and one of the person's, so a preview is kept and the next
+    /// preview opens beside it, as a Cards tab the person changed is (spec 020, Tab identity).
+    /// Told to the workspace once the update in hand has ended, since a table changes from
+    /// inside the workspace's own update too (an open that narrows it).
+    fn note_rows(&mut self, cx: &mut Context<Self>) {
+        let key = self.key();
+        if self.noted_key.as_ref().is_some_and(|noted| *noted != key) {
+            cx.emit(ItemEvent::UpdateTab);
+            let (workspace, id) = (self.workspace.clone(), cx.entity_id());
+            cx.defer(move |cx| {
+                workspace
+                    .update(cx, |workspace, _| workspace.keep_tab(id))
+                    .ok();
+            });
+        }
+        self.noted_key = Some(key);
     }
 
     /// [`Self::reload`] at the branch head, its reads made when the table is next drawn
@@ -8281,16 +8333,23 @@ impl TypeTable {
             .relative()
             .child(self.measure_toolbar(cx))
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
-            .child(studio_ui::kind_swatch(
-                &self.type_name,
-                self.kind == TableKind::Edge,
-                self.session.read(cx).type_tints(),
-                cx,
-            ))
-            .child(studio_ui::ds::text::title(self.type_name.clone()))
+            .child(
+                div()
+                    .debug_selector(|| "table-swatch".into())
+                    .flex_none()
+                    .child(studio_ui::kind_swatch(
+                        &self.type_name,
+                        self.kind == TableKind::Edge,
+                        self.session.read(cx).type_tints(),
+                        cx,
+                    )),
+            )
+            .child(studio_ui::ds::toolbar_title(self.type_name.clone(), cx))
             .child(
                 div()
                     .id("row-count")
+                    .debug_selector(|| "table-count".into())
+                    .flex_none()
                     .when_some(count_error, |d, error| d.tip(studio_ui::ds::tooltip(error)))
                     .child(studio_ui::ds::text::muted(count)),
             )
@@ -12257,6 +12316,75 @@ mod tests {
         });
     }
 
+    /// The selection bar and the fill row draw the toolbar's buttons: every button there is as
+    /// tall as the toolbar's (a button's height, `size::BAR_BUTTON`), but the one beside a field,
+    /// which takes the field's height in its field row (`size::CONTROL`), as Set beside the
+    /// value and Fill beside the instruction do (spec 002, "Corners").
+    #[gpui::test]
+    async fn the_selection_bar_draws_the_toolbars_buttons(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+        });
+        let session = session(PEOPLE, cx);
+        let (table, cx) = cx.add_window_view(|window, cx| {
+            TypeTable::new(
+                WeakEntity::new_invalid(),
+                session,
+                "Person".into(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let height = |cx: &mut VisualTestContext, id: &str| {
+            cx.debug_bounds(Box::leak(format!("button {id}").into_boxed_str()))
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+                .size
+                .height
+        };
+        let toolbar = height(cx, "add-filter");
+        assert_eq!(toolbar, px(studio_ui::ds::size::BAR_BUTTON));
+        table.update(cx, |table, cx| {
+            let ids: Vec<String> = table.rows.iter().map(|row| row.id.clone()).collect();
+            table.selection.extend(ids);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for id in ["bulk-property-button", "bulk-delete", "bulk-clear"] {
+            assert_eq!(height(cx, id), toolbar, "{id}, with no property chosen");
+        }
+        table.update(cx, |table, cx| {
+            table.bulk.property = Some("name".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for id in [
+            "bulk-property-button",
+            "bulk-fill",
+            "bulk-delete",
+            "bulk-clear",
+        ] {
+            assert_eq!(height(cx, id), toolbar, "{id}, beside no field");
+        }
+        assert_eq!(
+            height(cx, "bulk-set"),
+            px(studio_ui::ds::size::CONTROL),
+            "Set takes its field's height"
+        );
+        table.update_in(cx, |table, window, cx| table.open_fill(window, cx));
+        cx.run_until_parked();
+        for id in ["fill-sources-button", "fill-close"] {
+            assert_eq!(height(cx, id), toolbar, "{id}, beside no field");
+        }
+        assert_eq!(
+            height(cx, "fill-run"),
+            px(studio_ui::ds::size::CONTROL),
+            "Fill takes its field's height"
+        );
+    }
+
     /// Keys typed into the bulk value are its text: `j` there is a letter, not a step down.
     #[gpui::test]
     async fn keys_typed_in_the_bulk_value_are_its_text(cx: &mut TestAppContext) {
@@ -14195,6 +14323,22 @@ mod tests {
     /// edge that ends over the button opens nothing. Before, the edge was 6 px inside the
     /// column, the button's hit area met it, the key column's own rule did nothing and a press
     /// just right of a rule sorted the next column.
+    /// With room for it, the toolbar shows the type's name whole: it gives way only in a tab
+    /// too narrow for the toolbar's words (agent stress test, 2026-12-17, where a shrinking
+    /// wrapper showed "P…" with room to spare).
+    #[gpui::test]
+    async fn the_toolbar_shows_the_types_name_whole_with_room(cx: &mut TestAppContext) {
+        let session = session(PEOPLE, cx);
+        let (_table, cx) = people_table(&session, cx);
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        cx.run_until_parked();
+        let swatch = cx.debug_bounds("table-swatch").expect("drawn");
+        let count = cx.debug_bounds("table-count").expect("drawn");
+        let name = count.left() - swatch.right() - px(2. * studio_ui::ds::space::CONTROLS);
+        // "Person" at a title's size is wider than this; cut, it was a letter and an ellipsis.
+        assert!(name > px(40.), "the name is {name:?} wide");
+    }
+
     #[gpui::test]
     async fn a_column_edge_is_the_resize_handles_and_no_control_reaches_it(
         cx: &mut TestAppContext,
@@ -17271,7 +17415,8 @@ mod tests {
             assert!(!table.is_dirty(cx));
         });
 
-        // Renamed in the sidebar, the tab follows; deleted, it is the type's table again.
+        // Renamed in the sidebar, the tab follows; deleted, it is a table of the rows it shows,
+        // titled by what its filters keep (spec 020, Tab identity).
         table_cx.update(|_, cx| {
             let graph = graph.clone();
             studio_settings::update(cx, move |settings| {
@@ -17288,7 +17433,7 @@ mod tests {
             });
         });
         table.read_with(table_cx, |table, cx| {
-            assert_eq!(table.tab_title(cx), "Person");
+            assert_eq!(table.tab_title(cx), "Person, Ada");
             assert!(!table.is_dirty(cx), "nothing to save into");
         });
     }

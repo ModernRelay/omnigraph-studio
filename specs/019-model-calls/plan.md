@@ -274,10 +274,11 @@ The key row writes the key to the keychain and shows "Stored" or "None"; `key_st
 mirrors that, so the row reads right at start, and the key itself is never in the file.
 **Test** makes the smallest call there is with the stored key and the fast model (the word
 "ping", a one-field schema) and says "Connected: {model} answered in {s} s" or why not
-(`Models::test_connection`). The row's description names what each task sends, and explains
-BYOK in one line ("Your own Anthropic, OpenAI or Google key, set in
-your OpenRouter workspace, is used for that provider's models and billed to that account")
-and a **Provider keys…** button opens `https://openrouter.ai/settings/integrations`. Studio
+(`Models::test_connection`). **Store**'s tooltip names what each task sends (since
+2026-12-18; before, the row's description did, Corrections), and **Provider keys…**, which
+opens `https://openrouter.ai/settings/integrations`, explains BYOK in its tooltip ("Your own
+Anthropic, OpenAI or Google key, set in your OpenRouter workspace, is used for that
+provider's models and billed to that account"). Studio
 holds no provider key: OpenRouter is the one place they live, and a request never carries one.
 The model picker lists `GET /api/v1/models` filtered to `structured_outputs`, as "name · $in/$out
 per million", read at most once a day while a key is stored and kept in the data directory.
@@ -296,7 +297,7 @@ there. Gemini Flash Lite is a cheaper fast choice the picker offers.
 
 ### What is sent is said once, in Settings
 
-No call asks first. The key row's description names what each task sends, each control's
+No call asks first. Store, where the key is given, names what each task sends, each control's
 tooltip says the same for its task and the model it goes to, and storing a key is the consent:
 nothing is sent without one. While no key is stored a control says that instead, before it is
 used (VI): a sentence field, empty, reads "OpenRouter key needed · Filter in words", what is
@@ -444,6 +445,16 @@ stored.
 | 2026-10-29 | A condensed 294-change branch summarizes well in ~10 s | `direct_summary.py` on Sonnet and Flash Lite; `claude -p` Sonnet; `codex exec` Astra | Sonnet 9.5 s and best; Astra 15 s; `claude -p` 28 s at 7.3¢; Flash Lite 2.5 s but generic |
 
 ## Corrections
+
+- 2026-12-18: The key row's description named what each task sends, explained provider keys,
+  and each model's description gave its measurements, three to five sentences in all, which
+  `setting_row` cannot hold in one line beside a control. Each description is now one
+  sentence that says what the setting does, keeping only the measurement a person chooses by
+  ("in about 3 s"): the key row says "Kept in the system keychain; without it, Studio sends
+  nothing to OpenRouter." What each task sends is said on Store, where the person gives the
+  key (its tooltip, `KEY_SENDS` in `settings_view.rs`), and on each task's control as before;
+  provider keys are said on Provider keys…. The measurements stay here, under "What exists
+  today" and the defaults above.
 
 - 2026-11-23: "Table filter from a sentence" named the table alone. A Cards tab has the field
   too (spec 048, slice 7): the field, the question and the call are `type_table`'s

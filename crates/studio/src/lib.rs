@@ -850,11 +850,20 @@ fn link_action(link: &DeepLink) -> Option<Box<dyn gpui::Action>> {
             thing,
             view,
             at_commit,
+            rows,
             ..
-        } => Some(thing.go_to(*view, at_commit.as_deref(), false)),
-        DeepLink::Query { text, .. } => Some(Box::new(studio_actions::graph::NewQueryWithText {
-            text: text.clone(),
-        })),
+        } => Some(
+            studio_actions::Link::Thing {
+                thing: thing.clone(),
+                view: *view,
+                at_commit: at_commit.clone(),
+                rows: rows.clone(),
+            }
+            .go_to(false),
+        ),
+        DeepLink::Query { text, .. } => {
+            Some(studio_actions::Link::Query { text: text.clone() }.go_to(false))
+        }
         DeepLink::Graph(_) | DeepLink::Connect => None,
     }
 }
@@ -2585,6 +2594,38 @@ mod start_tests {
             [shown],
             "the graph shown stays until its window closes it"
         );
+    }
+
+    /// A graph Studio's environment server serves that no list holds (one other than the graph
+    /// `OMNIGRAPH_STUDIO_GRAPH` named, say) opens by its key, as the Open dialog's row for it
+    /// asks, and is not added to the list (spec 053, rule 6). Before, the key was refused, so the
+    /// person had no way to the server's other graphs.
+    #[gpui::test]
+    fn a_graph_the_environment_server_serves_opens_and_is_not_listed(cx: &mut TestAppContext) {
+        let (registry, servers, _asked) = studio_with_servers(cx);
+        cx.update(listed_graphs::init);
+        servers[0].update(cx, |server, _| {
+            server.server.known_graphs.push("served".into())
+        });
+        let address = cx.update(|cx| Address::new(servers[0].read(cx).server.at(), "served"));
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.dispatch_action(studio_actions::workspace::OpenListedGraph {
+            key: address.key(),
+            new_window: false,
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let shown = workspace
+                .session()
+                .map(|session| session.read(cx).graph_id.clone());
+            assert_eq!(shown.as_deref(), Some("served"));
+        });
+        let entries = registry.read_with(cx, |registry, _| registry.entries().len());
+        assert_eq!(entries, 0, "nothing is added to the list");
     }
 }
 

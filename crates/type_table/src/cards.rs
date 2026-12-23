@@ -44,7 +44,7 @@ use studio_actions::cards::{
 };
 use studio_actions::graph::{
     OpenAsCanvas, OpenBlob, OpenNodePage, OpenType, ResultNode, ShowNodeOnCanvas, ShowSetInCards,
-    ShowSetInTree,
+    ShowSetInTable, ShowSetInTree,
 };
 use studio_actions::table::{AddFilter, ClearFilters, ConfirmEdit, FilterInWords};
 use studio_actions::workspace::ToggleInspector;
@@ -637,9 +637,7 @@ impl TypeCards {
             filters: (!self.filters.is_empty())
                 .then(|| serde_json::to_value(&self.filters).ok())
                 .flatten(),
-            sort: self.sort.as_ref().map(|sort| {
-                serde_json::json!({"property": sort.property, "descending": sort.descending})
-            }),
+            sort: self.sort_value(),
             ids: self.ids.clone(),
             at_commit: self.at_commit.clone(),
             snapshot: None,
@@ -2691,6 +2689,13 @@ impl TypeCards {
             .flatten()
     }
 
+    /// The order the cards are in, as an action carries it; none is the stored order.
+    fn sort_value(&self) -> Option<Value> {
+        self.sort.as_ref().map(
+            |sort| serde_json::json!({"property": sort.property, "descending": sort.descending}),
+        )
+    }
+
     // ---- drawing ----
 
     fn count_text(&self) -> String {
@@ -2718,6 +2723,7 @@ impl TypeCards {
         // the whole toolbar, after the sentence field, cut at its end, so the controls after it, and the chip that offers
         // newer data, stay whole and inside the tab (Codex review of #175).
         let what = h_flex()
+            .debug_selector(|| "cards-what".into())
             .min_w_0()
             // Last to give way: the sentence field shrinks to its least first (its weight is
             // a thousand times this, base sizes alike).
@@ -2726,14 +2732,24 @@ impl TypeCards {
             .gap(px(space::CONTROLS))
             .items_center()
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
-            .child(studio_ui::kind_swatch(
-                &self.type_name,
-                false,
-                self.session.read(cx).type_tints(),
-                cx,
-            ))
-            .child(studio_ui::ds::text::title(self.type_name.clone()))
-            .child(studio_ui::ds::text::muted(self.count_text()))
+            .child(
+                div()
+                    .debug_selector(|| "cards-swatch".into())
+                    .flex_none()
+                    .child(studio_ui::kind_swatch(
+                        &self.type_name,
+                        false,
+                        self.session.read(cx).type_tints(),
+                        cx,
+                    )),
+            )
+            .child(studio_ui::ds::toolbar_title(self.type_name.clone(), cx))
+            .child(
+                div()
+                    .debug_selector(|| "cards-count".into())
+                    .flex_none()
+                    .child(studio_ui::ds::text::muted(self.count_text())),
+            )
             .children(self.render_without_file(cx))
             .children(self.render_diff_counts())
             .when_some(self.at_commit.as_ref(), |bar, commit| {
@@ -2875,13 +2891,17 @@ impl TypeCards {
             ),
         };
         Some(
-            studio_ui::ds::button("cards-without-file", label)
-                .style(ButtonStyle::Subtle)
-                .tip(studio_ui::ds::tooltip_for_action(
-                    tip,
-                    &ToggleCardsWithoutFile,
-                ))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_without_file(cx)))
+            div()
+                .debug_selector(|| "cards-without-file".into())
+                .child(
+                    studio_ui::ds::button("cards-without-file", label)
+                        .style(ButtonStyle::Subtle)
+                        .tip(studio_ui::ds::tooltip_for_action(
+                            tip,
+                            &ToggleCardsWithoutFile,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_without_file(cx))),
+                )
                 .into_any_element(),
         )
     }
@@ -4071,13 +4091,22 @@ impl Item for TypeCards {
 
     fn view_action(&self, kind: ViewKind, _cx: &App) -> Option<Box<dyn gpui::Action>> {
         match kind {
+            // The same rows as a table, in their order: the tab that shows them (spec 020).
+            ViewKind::Table if self.ids.is_none() => Some(Box::new(ShowSetInTable {
+                type_name: self.type_name.clone(),
+                filters: self.filters_value(),
+                sort: self.sort_value(),
+                at_commit: self.at_commit.clone(),
+                preview: true,
+            })),
+            // A pick of rows has no table of its own: the type's.
             ViewKind::Table => Some(Box::new(OpenType {
                 type_name: self.type_name.clone(),
                 at_commit: self.at_commit.clone(),
                 filter_id: None,
                 via: None,
                 preview: true,
-                filters: self.filters_value(),
+                filters: None,
                 separate: false,
             })),
             ViewKind::Tree => Some(Box::new(ShowSetInTree {
@@ -4176,8 +4205,31 @@ impl Item for TypeCards {
         Some(IconName::Image)
     }
 
+    /// The tab that shows what this one shows now (spec 020, Tab identity).
     fn dedupe_key(&self, _cx: &App) -> Option<SharedString> {
         Some(crate::cards_key(&self.opening()).into())
+    }
+
+    /// Opens the rows these cards show, in their order (spec 020, Set). A pick of rows, listed
+    /// by id, links to the type's cards: a link names rows by the filters that select them.
+    fn link(&self, _cx: &App) -> Option<studio_actions::Link> {
+        let rows = studio_actions::Rows {
+            filters: self.filters_value(),
+            sort: self.sort_value(),
+        };
+        Some(match self.ids {
+            None => studio_actions::Link::set(
+                &self.type_name,
+                ViewKind::Cards,
+                rows,
+                self.at_commit.clone(),
+            ),
+            Some(_) => studio_actions::Link::thing(
+                studio_actions::Thing::Type(self.type_name.clone()),
+                Some(ViewKind::Cards),
+                self.at_commit.clone(),
+            ),
+        })
     }
 
     /// Saved as kind `cards`: the set, and the tab's format as `format`, which the tab keeps

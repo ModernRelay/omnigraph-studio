@@ -637,6 +637,15 @@ impl Item for TextEditor {
         Some(Self::key(&self.type_name, &self.id, &self.property).into())
     }
 
+    /// The node whose text it edits, so Copy Link opens the node's page rather than the bare
+    /// graph (spec 014).
+    fn thing(&self, _cx: &App) -> Option<studio_actions::Thing> {
+        Some(studio_actions::Thing::Node {
+            type_name: self.type_name.clone(),
+            id: self.id.clone(),
+        })
+    }
+
     fn set_focus_mode(&mut self, on: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if self.focus_mode != on {
             self.focus_mode = on;
@@ -797,6 +806,24 @@ mod tests {
     fn save(view: &Entity<TextEditor>, cx: &mut VisualTestContext) {
         view.update_in(cx, |view, window, cx| view.save(&SaveText, window, cx));
         cx.run_until_parked();
+    }
+
+    /// The editor's tab names its node (spec 014), so Copy Link opens the node's page, not the
+    /// bare graph.
+    #[gpui::test]
+    async fn the_tab_names_its_node(cx: &mut TestAppContext) {
+        let (view, cx) = editor_answering(200, json!({}), cx);
+        view.read_with(cx, |view, cx| {
+            let node = studio_actions::Thing::Node {
+                type_name: "Person".into(),
+                id: "p1".into(),
+            };
+            assert_eq!(Item::thing(view, cx), Some(node.clone()));
+            assert_eq!(
+                Item::link(view, cx),
+                Some(studio_actions::Link::thing(node, None, None))
+            );
+        });
     }
 
     /// The property written elsewhere in Studio while the editor is open: with nothing unsaved

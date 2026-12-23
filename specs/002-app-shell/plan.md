@@ -446,7 +446,7 @@ Its action is not registered, so the palette and the keyboard button's list leav
   - Built: `studio_settings::fields` walks the `schemars` schema of `StudioSettings`. A field's
     doc comment is its description; `title`, `range` and the extensions `x-section`,
     `x-control` (`theme`, `font`, `agent`), `x-step` and `x-hidden` give the rest. The tab
-    draws a control per kind (segmented choice up to four, a menu above that, a stepper in
+    draws a control per kind (segmented choice up to three, a menu above that, a stepper in
     range, a switch, a text field, the theme and font menus, the agent presets) and writes by
     path, so a new setting is a field and its attributes. The font menus list the system's
     fonts, read off the main thread once when the first Settings tab opens (the platform
@@ -458,6 +458,32 @@ Its action is not registered, so the palette and the keyboard button's list leav
     doc comment's lines read as one paragraph. Only `agent.env` (a map) and `graphs` stay in
     `settings.json` alone. The nav counts changed settings per section;
     search spans every section; the search box has focus when the tab opens.
+  - A row is two columns with the same widths in every row of a page (`ds::setting_row`,
+    since 2026-12-18): each row measures the width it is drawn at and lays itself out from
+    that alone (`ds::SettingColumns::for_width`), so every row of a page, all one width, has
+    the same columns, whatever its content. The title and description are at least
+    `size::SETTING_LABEL` wide; the control column runs from `size::SETTING_CONTROL_MIN` to
+    `size::SETTING_CONTROL`, and the label column takes the rest, so a wider card gives the
+    text more room. Neither is sized by its content, so descriptions wrap at one width and no
+    control narrows them: a menu or a field fills the control column and cuts its value short
+    with "…", whole in its tooltip (`ds::select_trigger`). The controls are the ones the rest
+    of Studio draws, at their heights: a menu is the inspector's `ds::value_select` and a button
+    a dialog's `ds::button`, both `size::BAR_BUTTON`; a field is a dialog's `ds::field_frame`,
+    and a choice of up to three and a stepper the table toolbar's view switch
+    (`ds::segmented_track`), all `size::CONTROL`; every label and field text at the body size.
+    A model's menu shows its name without the provider and its price after it, never cut
+    (`Button::detail`); the key row's actions are one line of dialog buttons. Every control ends on the row's
+    trailing edge, so the controls line up down the page at any width. Where the two least
+    widths do not fit, or a word of the row's text is wider than the label column, the
+    control goes under its description, at the leading edge: a word is never broken, and a
+    hyphen between letters is a non-breaking one (`ds::keep_compounds`), so "sign-in" stays on
+    one line. Until a row has been measured, its first frame, it is drawn beside with the
+    widest control column. Settings keeps its reading width (`size::READING_WIDTH`), so a card
+    is at most 720 px wide however wide the window. The narrowest
+    column holds a three-way segmented control, so four choices or more are a menu. A
+    description is one sentence that says what the setting does, with a measurement only
+    where it helps choose; what a choice was measured on lives in its spec (019 for the
+    models).
   - Per-graph overrides: `graphs."<target>/<graph id>"`, the graph's one key (its CLI target's
     name and its id), which also files its saved queries (spec 007), agent conversations (spec
     011), tabs and drafts, as saved windows name the graph (since 2026-10-22; from 2026-10-20,
@@ -587,6 +613,12 @@ and a 97 % fill let the text behind show through.
   only while Undos fill it, each gone after its 10 s (since 2026-10-21; before, such a stack
   grew by every error, so an agent's dozen refused writes pushed what came after them, a
   delete's Undo among it, below the window's edge).
+- The same words about the same graph with no follow-up join the toast already up and count
+  ("×3") rather than stacking; a write's outcome, which has a follow-up, is always its own. The
+  stack sits at the document's right edge, below a tab's toolbar and left of a right dock, so it
+  never covers a tab's controls or a panel there (since 2026-12-17; before, an error the person
+  had to dismiss sat over the active tab's sort, filter and view buttons and over the
+  inspector, and the same error twice stacked twice).
 - A write's follow-up (View commit, Undo, Open history) names the graph written to, by its
   server's address and id as tabs identify it, and the branch, and acts there whatever the
   window shows when it is pressed: the window shows that graph first, bringing it back if it
@@ -769,17 +801,20 @@ than styling one-off elements.
   select, the composer's agent picker), a filter chip and a property's value, a button whose
   click edits, copies or opens it (an endpoint's node), are pills (`Shape::Pill`); everything
   else takes the scale's corner: icon buttons (`Shape::Rounded`), fields, a labelled button
-  beside a field, or among the buttons of a panel, a graph's page or a table's selection bar
-  that holds one
+  beside a field, or among the buttons of a panel that holds a field row, as a graph's page
+  does
   (`ds::control_button`, a control's height and at least `size::CONTROL_BUTTON` wide, as the
   field is: `ds::field_row` puts a field and its buttons on one line of one height and corner,
-  and `ds::command_field` is a command to copy drawn so), segments and tabs,
+  and `ds::command_field` is a command to copy drawn so). A strip or toolbar that holds a field
+  is not such a panel: its buttons are the toolbar's (`ds::button`, `size::BAR_BUTTON`), and
+  only the field's own button, in its field row, takes the field's height; a table's selection
+  bar and its fill row are drawn so (since 2026-12-22; they had drawn every button at a
+  control's height), segments and tabs,
   the status bar's pickers and panel buttons, floating bars and the buttons set into them
   (`ds::bar_button`), chips, key caps and icon tiles (`xs`), inset panels
   (`Radii::inset_panel`, concentric in their tray) and their rows (`Radii::inset_row`), cards
-  and grid cards (`md`), drag previews. Dots and count badges stay round. A pill among controls
-  that line up at a control's height, as a setting's do, stays a pill at that height
-  (`ds::control_pill`, `ds::control_select`). A labelled button set into a sidebar row's fill
+  and grid cards (`md`), drag previews. Dots and count badges stay round. A
+  labelled button set into a sidebar row's fill
   (`ds::row_action_button`, `Shape::InRow`: a row's Switch) is concentric with it,
   `space::ROW_ACTION` in from its top and its end (`Radii::row_action`).
 - **Trays, inset panels, tiles and key caps** (since 2026-10-21, after the reference command
@@ -1135,6 +1170,10 @@ link carries and no more, so it opens in a Studio that knows the server (since 2
 ## Validation log
 
 | Date | Claim | Check | Result |
+| 2026-12-22 | A table's selection bar and fill row draw the toolbar's buttons; only the button beside a field takes its height (owner's report: Set a property, Fill with a model and Delete much bigger than every other toolbar button) | Every `ds::control_button` use read: of table.rs's nine, two sat beside a field (Set beside the value, Fill beside the instruction) and now go through `ds::field_row`; seven stood in a strip with no field beside them and are `ds::button`. The graph page's (`open_failure.rs`, the Open dialog) hold a field row and stay. `type_table` `the_selection_bar_draws_the_toolbars_buttons`, which fails on `main` (Delete… 28 px, the toolbar's 22 px); snapshots of the bar with no property, with one, and with the fill row, before and after | Pass. The bar and the fill row are `size::STRIP` tall whatever they hold |
+| 2026-12-18 | Controls end on the row's trailing edge and the label column takes the room the control column leaves; text never breaks inside a word or a compound (owner's report: Omnigraph Cloud → Account, "weird alignment", Sign out mid-card and "sign-in" split across lines) | `studio_ui` `ds::tests::the_label_column_has_one_width_and_the_controls_end_on_the_trailing_edge` (at 1400, 720 and 480 px: one label width, each control column ending on the row's edge, a switch-sized control too, and the label column 1104 px at 1400, wider than at 720), `too_narrow_for_two_columns_the_control_goes_under_its_description`, `a_word_too_wide_for_the_label_column_stacks_its_row`, `compounds_stay_whole_on_a_line`; snapshots of Omnigraph Cloud signed in and of Models at 1800 and 1100 px, before and after | Pass. Before: the Account row's controls began where the label column ended, with the card's end empty past them |
+| 2026-12-18 | Settings draws Studio's controls at their heights (owner's report: Settings' buttons and fields bigger than the rest of Studio's) | Each control measured offscreen (`#[gpui::test]`, its bounds): the inspector's menu, a dialog's button, the toolbar's chips, pill field and pill segments 22 px; a dialog's field and History's search 28 px; the view switch's track 28 px; Settings' menus (`control_select`) and Store (`control_button`) 28 px, its search's text at the editor's size rather than the body size. Then `studio` `every_setting_control_takes_its_kinds_height`, which fails on a 28 px menu; snapshots of Models (with a sample model list), Appearance, Omnigraph Cloud and Person's toolbar | Menus and buttons 22 px, fields, choices and steppers 28 px, as elsewhere; a model's price shows whole |
+| 2026-12-18 | Settings rows share one label column and stack when narrow; no control narrows a description (owner's report: Models "inconsistent styling", the OpenRouter key's description one letter per line) | `studio_ui` `ds::tests::the_label_column_has_one_width_and_no_control_narrows_it` (a switch-sized control, a menu whose value is longer than any column and a control four reading widths wide, at 720 and 480 px: one label width, at least `SETTING_LABEL`, each control beside its label within its column, the menu's value inside it), `too_narrow_for_two_columns_the_control_goes_under_its_description`; both fail on the layout before (labels 672, 0 and 0 px wide); offscreen snapshots of Settings → Models and Appearance at 1100 px and of Models at 760 px, before and after | Pass. Before: Fast, Filter and Careful model wrapped at three widths, and the key's description at one letter. After: one width per page, and at 760 px each control under its description |
 | 2026-12-15 | One endpoint gets one window whichever address asks; Remove and Update wait for a window opening with the graph; a reopened window keeps its saved panel (second Codex review of #221) | `studio` `one_endpoint_gets_one_window_whichever_address_asks` (a cluster's notes and notes listed by hand at the cluster's endpoint, both opened in new windows in one turn), `remove_waits_for_a_window_opening_with_the_graph` and `update_waits_for_a_window_opening_with_the_graph` (Open in a new window, then Remove or Update, in one turn), `a_reopened_window_keeps_its_saved_panel` (a saved state with Branches in the sidebar, reopened, then past the save delay; then the person's own choice); `studio_workspace` `panels::tests::a_panel_chosen_before_it_is_added_is_applied_when_it_is` | Pass. Each failed with its fix taken out: two windows (`[["notes"], ["notes"]]`) with opening windows keyed by address; the entry removed and the entry moved with Remove and Update asking for built windows alone; the sidebar on `types` (Data), and `types` saved over `branches`, with the dock not holding the choice |
 | 2026-12-14 | A graph asked for while its window opens gets that window, and one session (Codex review of #221) | `studio` `a_graph_asked_for_while_its_window_opens_gets_that_window`: from a window showing strategy, the list's Open of knowledge in a new window twice, then its link, in one turn | Pass. Before, the graph had three windows (`[[strategy], [knowledge], [knowledge], [knowledge]]`), each with a session saving under knowledge's key |
 | 2026-12-11 | A sidebar row is flat: one hover fill, one selected fill, crisp, apart from its neighbours', and its Switch reads as a button | `studio_ui` `ds::button::tests::sidebar_rows_keep_apart_and_set_their_actions_concentric` (a selected row over a hovered one with an action: each 26 px, fills `space::ROW_GAP` apart, the action 18 px and `space::ROW_ACTION` in from the fill's top and end; fails with the fill at the row's full height, 0 against 2) and `ds::tests::nested_radii_are_concentric` (`Radii::row_action`, 3 px at the default base); GPUI's `shadow_fragment` at the Zed pin (`crates/gpui_apple/src/shaders.metal`) cuts no hole for an outer shadow; offscreen snapshots (`crates/studio/examples/snapshot.rs`, 1100×640) against `script/dev-server` (Omnigraph `0.18.1`) with three branches besides main, the window on main and agent/feed-prompt-context's review in front, glass and flat, light and dark, before (21ffa20) and after, with the pointer on main, on another branch and on the lit row; and the Data panel with Person's table in front | Before, on glass in a light theme: the sheet 245–247, the hovered row 238, the lit row 210–212 with a 6 px blurred ramp at its edge, its fill touching the hovered row's; the selected Person in the Data panel the same. The drops of `elevation::raised`, kept from the raised white pill of before "Ink on glass", were drawn under the translucent 5 % ink. A ghost Switch stood on every other branch's row at the label's ink. After: hovered 238, lit 232 (5 % ink), crisp, 2 px apart; flat and dark unchanged but for the gap; Switch shows on the row under the pointer, filled and concentric with its corner |
