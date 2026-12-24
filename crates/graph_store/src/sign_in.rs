@@ -121,6 +121,20 @@ pub(crate) async fn forgotten(keychain: &dyn Keychain, key: String) -> Kept {
     }
 }
 
+/// What is said of what the keychain holds, `signed_in` or not, when it differs from what the
+/// person would assume (spec 016, Custody): a sign-in the keychain did not keep lasts until
+/// Studio quits, and an item it would not delete may be read back by the next launch. `None`
+/// when it holds the sign-in, or nothing with none held.
+pub fn keychain_words(kept: &Kept, signed_in: bool) -> Option<String> {
+    let lasts = "The keychain did not keep the sign-in, so it lasts until Studio quits.";
+    match (kept, signed_in) {
+        (Kept::This, _) | (Kept::Nothing, false) => None,
+        (Kept::Nothing, true) => Some(lasts.to_owned()),
+        (Kept::Left(refused), true) => Some(format!("{lasts} {}", left_in_keychain(refused))),
+        (Kept::Left(refused), false) => Some(left_in_keychain(refused)),
+    }
+}
+
 /// What is said of a keychain item left at a target, `refused` being the keychain's refusal to
 /// delete it: Studio reads it again when the server next offers a sign-in.
 pub fn left_in_keychain(refused: &str) -> String {

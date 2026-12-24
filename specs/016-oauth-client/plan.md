@@ -237,8 +237,10 @@ same way.
 - The access token stays in memory, per target, for at most its lifetime. Neither
   token is written to disk, logs, saved state, links, crash reports or any agent's environment;
   the agent gateway uses Studio's connection, and the agent never sees the token.
-- A keychain that refuses the write leaves the sign-in good for this run and says so ("Signed
-  in for this session; the keychain did not keep it"); there is no file fallback. A sign-in the
+- A keychain that refuses the write leaves the sign-in good for this run and says so ("The
+  keychain did not keep the sign-in, so it lasts until Studio quits", beside "Signed in" on the
+  Omnigraph Cloud settings page, `graph_store::sign_in::keychain_words`); there is no file
+  fallback. A sign-in the
   keychain keeps nothing of deletes the item at its target, so the next launch does not read an
   earlier account's; one the keychain does not delete is said with it. A delete is done when the
   key holds no item afterwards: macOS and Windows refuse to delete an item that is not there.
