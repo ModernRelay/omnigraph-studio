@@ -19,7 +19,7 @@ use crate::graph_list::At;
 use crate::sign_in::{
     self, End, Kept, KeychainTurn, OAuthSource, Refusal, Service, SignIn, SignInContext,
 };
-use crate::token::{Lease, NoToken, Token, TokenSource};
+use crate::token::{Lease, NoToken, Token, TokenSource, renewal_retry};
 
 /// How Studio reaches a server and where its credential comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,10 +465,6 @@ enum Ask {
     /// changed connects again.
     Again,
 }
-
-/// A renewal that failed for a reason that may pass is asked again halfway to the end of the
-/// token held, while that is this far away or more.
-const RENEWAL_RETRY_MIN: Duration = Duration::from_secs(5);
 
 /// Health re-check interval after a failure (spec 003).
 pub(crate) const FAILED_CHECK_INTERVAL: Duration = Duration::from_secs(120);
@@ -1044,15 +1040,9 @@ impl Connection {
         if matches!(ask, Ask::Renewal | Ask::Again)
             && let Some(lease) = &mut self.lease
         {
-            let now = SystemTime::now();
-            let left = lease.expires_at.duration_since(now).unwrap_or_default();
             // The health check waits for the next renewal too: too near the token's end for
             // another, none before it ends.
-            lease.renew_at = if left / 2 >= RENEWAL_RETRY_MIN {
-                now + left / 2
-            } else {
-                lease.expires_at
-            };
+            lease.renew_at = renewal_retry(SystemTime::now(), lease.expires_at);
             let at = (lease.renew_at < lease.expires_at).then_some(lease.renew_at);
             if let Some(at) = at {
                 self.schedule_renewal(at, cx);
