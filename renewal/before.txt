@@ -1,0 +1,6 @@
+test sign_in::tests::a_renewal_its_service_cannot_answer_is_asked_again_a_bounded_number_of_times ... ok
+test control_plane::tests::a_sign_out_the_keychain_would_not_delete_is_said ... ok
+test sign_in::tests::a_token_its_service_cannot_renew_stands_until_it_ends ... FAILED
+test sign_in::tests::a_refused_token_is_not_given_back_while_its_service_does_not_answer ... ok
+thread 'sign_in::tests::a_token_its_service_cannot_renew_stands_until_it_ends' (34476) panicked at crates/graph_store/src/sign_in.rs:4465:26:
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 339 filtered out; finished in 0.12s
