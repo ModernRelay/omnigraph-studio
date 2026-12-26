@@ -901,6 +901,10 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
+        /// The person asked for the answer (spec 060): the view of a read that is ready runs as
+        /// it opens. A browsing click and a restored tab never do.
+        #[serde(default)]
+        pub run: bool,
     }
     entry!(OpenSavedView: person(Window).unbound());
 
@@ -1047,8 +1051,30 @@ pub mod graph {
         /// Open as the pane's preview tab, which the next preview replaces.
         #[serde(default)]
         pub preview: bool,
+        /// The person asked to see the answer (spec 060): a read that is ready, with every
+        /// value it needs, runs as it opens. Never set by a preview, a restored tab or a link.
+        /// A stored query that changes data never runs by this: it asks which branch first.
+        #[serde(default)]
+        pub run: bool,
+        /// A node whose key fills one parameter, the rest left empty (spec 060). The tab then
+        /// shows this node and no other's values.
+        #[serde(default)]
+        pub node: Option<StoredNode>,
+        /// Read at this commit instead of the branch head, as the node page it was opened
+        /// from does.
+        #[serde(default)]
+        pub at_commit: Option<String>,
     }
     entry!(OpenStoredQuery: person(Window).unbound());
+
+    /// A node, by the key a stored query's parameter takes (spec 060).
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+    pub struct StoredNode {
+        /// The parameter the node's key fills.
+        pub param: String,
+        /// The node's key: its id, for a type keyed by one `String` property.
+        pub key: String,
+    }
 
     /// Show a node's history: who changed it, when and how, newest first (spec 046).
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -1382,6 +1408,9 @@ pub mod node {
             PreviousInList: person(Window),
             /// Open the page of the node after this one in the list it was opened from.
             NextInList: person(Window),
+            /// List the stored queries linked to this node's type: its questions, which show
+            /// answers, and its actions, which change data and ask first.
+            ShowStoredQueries: person(Window),
         ]
     );
 }
@@ -1490,6 +1519,14 @@ pub mod query {
             PreviousProblem: person(Window),
             /// Apply the compiler's suggested fix for the problem gone to or under the cursor.
             ApplyFix: person(Window),
+            /// Open the node the selected result row names, in a page of its own.
+            OpenRowNode: person(Window),
+            /// Say which node types a stored query's result columns and parameters hold the
+            /// keys of, kept for this graph.
+            LinkNodes: person(Outside),
+            /// Put the saved view of this stored read in or out of branch review, which shows
+            /// how its answer changes between the commits reviewed.
+            ToggleReviewView: person(Views),
         ]
     );
 }

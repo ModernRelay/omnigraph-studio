@@ -1915,6 +1915,7 @@ targets:
                 let open = studio_actions::graph::OpenSavedView {
                     id: EVERYONE.to_owned(),
                     preview: true,
+                    run: false,
                 };
                 window.dispatch_action(Box::new(open), cx);
             })

@@ -538,6 +538,7 @@ impl TypesList {
         let open = OpenSavedView {
             id: id.to_owned(),
             preview: true,
+            run: false,
         };
         let (icon, tip) = match (&view.query, view.gone) {
             (Some(query), true) => (
@@ -570,6 +571,8 @@ impl TypesList {
                     .on_click(move |event, window, cx| {
                         let mut action = open.clone();
                         action.preview = !studio_ui::ds::keeps_tab(event, cx);
+                        // A click only looks; keeping the tab asks for the answer (spec 060).
+                        action.run = !action.preview;
                         window.dispatch_action(Box::new(action), cx)
                     })
             }
@@ -584,6 +587,7 @@ impl TypesList {
                     let keep = OpenSavedView {
                         id: id.clone(),
                         preview: false,
+                        run: true,
                     };
                     let on =
                         |f: fn(&mut TypesList, String, &mut Window, &mut Context<TypesList>)| {

@@ -27,6 +27,7 @@ pub mod scope;
 pub mod server_token;
 mod session;
 pub mod sign_in;
+pub mod stored_links;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_server;
 pub mod token;

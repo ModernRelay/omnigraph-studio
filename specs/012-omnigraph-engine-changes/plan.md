@@ -326,6 +326,16 @@ high bit set, which is no `int64`: the edge server answered one with
 format), so a client generated from it decodes every answer the server sends. *Waits:* 004,
 007. *Today:* Studio decodes them as `u64`; its contract tests compare field names only.
 
+**E68. Which node a stored query's parameter or result column holds the key of.** A catalog
+entry's parameter says `string` and a result column is only a name, so Studio cannot tell that
+`slug` of `close_task` is a `Task`'s key, or that a read's `t.slug` is. The entry could say, for
+each parameter and each result column, the node type whose key it holds (a column's, from the
+query's own `$t.slug` of a `Task`), so every client offers the query on those nodes and opens a
+row's node, as one graph declaration. Engine rule: no query text is exposed; the descriptor is
+the compiler's, and a parameter names a type only where the query binds it to that type's key.
+Extends E43's descriptor. *Waits:* 060. *Today:* the person links each once per graph in
+Studio's settings (`row_nodes`, `node_params`), and nothing is read into a name.
+
 **E67. An insert that never replaces.** A GQ `insert` of a node or an edge whose `@key` an
 entity already holds is an upsert by its derived id (`docs/user/mutations/index.md:84-85` at
 `v0.18.1`): the server answers 200 with one entity affected, and the row keeps its id and its

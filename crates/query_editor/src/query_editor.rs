@@ -102,21 +102,42 @@ fn open_file(
     Some(editor)
 }
 
-/// Opens the tab running the stored query `name`, or the one already open (spec 007). `values`,
-/// a remembered tab's, fill the parameters. A query the catalog has not been read for yet opens
-/// and takes its parameters when it is. With `view`, it is that saved view's tab (spec 024),
-/// and with `preview` the pane's preview tab.
-#[allow(clippy::too_many_arguments)]
+/// What opens a stored query's tab (spec 007, 024, 060).
+#[derive(Default)]
+pub(crate) struct StoredOpen {
+    pub name: String,
+    /// A remembered tab's or a saved view's values for the parameters.
+    pub values: Option<Map<String, Value>>,
+    /// Read at this commit instead of the branch head.
+    pub at_commit: Option<String>,
+    /// The saved view (spec 024) it is the tab of.
+    pub view: Option<String>,
+    /// The pane's preview tab, which the next preview replaces.
+    pub preview: bool,
+    /// The person asked for the answer: a ready read shows it as the tab opens
+    /// ([`QueryEditor::show_when_ready`]). Never a preview, a restored tab or a link.
+    pub run: bool,
+    /// A node whose key fills one parameter, the rest cleared ([`QueryEditor::show_node`]).
+    pub node: Option<studio_actions::graph::StoredNode>,
+}
+
+/// Opens the tab running the stored query `open.name`, or the one already open (spec 007). A
+/// query the catalog has not been read for yet opens and takes its parameters when it is.
 pub(crate) fn open_stored(
     workspace: &mut Workspace,
-    name: String,
-    values: Option<Map<String, Value>>,
-    at_commit: Option<String>,
-    view: Option<String>,
-    preview: bool,
+    open: StoredOpen,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<QueryEditor>> {
+    let StoredOpen {
+        name,
+        values,
+        at_commit,
+        view,
+        preview,
+        run,
+        node,
+    } = open;
     let Some(session) = workspace.session().cloned() else {
         workspace.show_toast(
             ToastKind::Info,
@@ -140,7 +161,7 @@ pub(crate) fn open_stored(
     let number = view::next_number();
     let key = match &view {
         Some(id) => view::view_key(id, at_commit.as_deref()),
-        None => view::stored_key(&name),
+        None => view::stored_key(&name, at_commit.as_deref()),
     };
     let mut made = false;
     let opened = workspace.open_item_with(key, preview, window, cx, |window, cx| {
@@ -155,6 +176,23 @@ pub(crate) fn open_stored(
     // A view's tab already open keeps the values it shows, saved or not.
     if let Some(values) = values.filter(|_| made) {
         editor.update(cx, |editor, cx| editor.fill_params(&values, window, cx));
+    }
+    // A node's key replaces what the tab held, so no other node's value stays in it.
+    if let Some(node) = node {
+        let shown = editor.update(cx, |editor, cx| {
+            editor.show_node(&node.param, &node.key, window, cx)
+        });
+        if !shown {
+            workspace.show_toast(
+                ToastKind::Info,
+                "A write from this tab is still going out. Open it again once its outcome is in.",
+                cx,
+            );
+            return Some(editor);
+        }
+    }
+    if run {
+        editor.update(cx, |editor, cx| editor.show_when_ready(window, cx));
     }
     Some(editor)
 }
@@ -268,13 +306,16 @@ pub fn init(cx: &mut App) {
         };
         let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_owned);
         let values = data.get("values").and_then(Value::as_object).cloned();
+        // A tab that comes back with the window shows what it was; it never runs by itself.
         let opened = open_stored(
             workspace,
-            name.to_owned(),
-            values,
-            text("at_commit"),
-            text("view"),
-            false,
+            StoredOpen {
+                name: name.to_owned(),
+                values,
+                at_commit: text("at_commit"),
+                view: text("view"),
+                ..StoredOpen::default()
+            },
             window,
             cx,
         );
@@ -403,11 +444,15 @@ pub fn init(cx: &mut App) {
             });
             open_stored(
                 workspace,
-                action.name.clone(),
-                values,
-                None,
-                action.view.clone(),
-                action.preview,
+                StoredOpen {
+                    name: action.name.clone(),
+                    values,
+                    at_commit: action.at_commit.clone(),
+                    view: action.view.clone(),
+                    preview: action.preview,
+                    run: action.run,
+                    node: action.node.clone(),
+                },
                 window,
                 cx,
             );

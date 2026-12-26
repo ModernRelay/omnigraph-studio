@@ -122,6 +122,20 @@ impl NodeType {
         self.key.as_deref()
     }
 
+    /// The key property whose value is the node's id: a key of one `String` property, whose
+    /// spelling the engine keeps as the id. `None` for a type with no key, a key of several
+    /// properties or a key of another type. A stored query's `String` parameter or result
+    /// column can hold only such a key (spec 060).
+    pub fn id_key(&self) -> Option<&str> {
+        let mut keys = self.key_properties();
+        let key = keys.next()?;
+        (keys.next().is_none()
+            && key.kind == ScalarKind::Text
+            && !key.list
+            && key.base_type == "String")
+            .then_some(key.name.as_str())
+    }
+
     /// The properties a node can be named by, in schema order: its single text values.
     pub fn label_candidates(&self) -> impl Iterator<Item = &Property> {
         self.properties.iter().filter(|p| p.can_name())

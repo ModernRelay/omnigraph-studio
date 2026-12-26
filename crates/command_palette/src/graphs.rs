@@ -790,6 +790,7 @@ fn show_row(view: View, typed: &str, attention: usize, group: Group) -> (GraphRo
             label,
             key: key.into(),
             group,
+            also: String::new(),
         },
     )
 }
@@ -809,6 +810,7 @@ fn sign_in_rows(registry: &ConnectionRegistry, cx: &App, out: &mut Vec<(GraphRow
                 label: format!("Sign in to {}", p.name()),
                 key: format!("sign-in:{}", p.key()),
                 group: Group::Way,
+                also: String::new(),
             },
         ));
     }
@@ -965,6 +967,7 @@ fn server_rows(registry: &ConnectionRegistry, cx: &App) -> Vec<(GraphRow, Candid
                 label: place_words(&place),
                 key: format!("server:{}", c.server.url),
                 group: Group::Offer,
+                also: String::new(),
             },
         ));
     }
@@ -1042,6 +1045,7 @@ fn graph_rows(
             label: graph_label(&name, &place, &aliases(registry, address)),
             key: format!("graph:{key}"),
             group: Group::Graph,
+            also: String::new(),
         };
         let order = (
             section,
@@ -1073,6 +1077,7 @@ fn graph_rows(
             label: graph_label(&address.graph, &place, &[]),
             key: format!("graph:{}", address.key()),
             group: Group::Graph,
+            also: String::new(),
         };
         let order = (
             Section::Place,
@@ -1109,6 +1114,7 @@ fn graph_rows(
             label: graph_label(&name, &place, &aliases(registry, &entry.address)),
             key: format!("offer:{key}"),
             group: Group::Graph,
+            also: String::new(),
         };
         let order = (
             section,
@@ -1162,6 +1168,7 @@ fn connection_rows(
                 label: format!("Look up {typed}"),
                 key: "add-address".into(),
                 group: Group::Offer,
+                also: String::new(),
             },
         ));
     }
@@ -1200,6 +1207,7 @@ fn connection_rows(
                     label,
                     key: format!("open-by-id:{}", c.server.url),
                     group: Group::Offer,
+                    also: String::new(),
                 },
             ));
         }
@@ -1210,6 +1218,7 @@ fn connection_rows(
             label: "Make a graph on this computer".into(),
             key: "local-graph".into(),
             group: Group::Way,
+            also: String::new(),
         },
     ));
 }
@@ -1242,6 +1251,7 @@ fn cluster_rows(
                 label: title,
                 key,
                 group: Group::Cluster,
+                also: String::new(),
             },
         )
     };
@@ -1333,6 +1343,7 @@ fn cluster_rows(
                         label: cluster.name.clone(),
                         key: key.clone(),
                         group: Group::Cluster,
+                        also: String::new(),
                     },
                 ));
                 if !expanded {
@@ -1368,6 +1379,7 @@ fn cluster_rows(
                             label: graph.clone(),
                             key: format!("{key}/{graph}"),
                             group: Group::Cluster,
+                            also: String::new(),
                         },
                     ));
                 }

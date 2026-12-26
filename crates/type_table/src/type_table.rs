@@ -601,6 +601,9 @@ fn open_saved_view(
                     name: query.stored.clone(),
                     view: Some(view.key()),
                     preview: action.preview,
+                    run: action.run,
+                    node: None,
+                    at_commit: None,
                 }),
                 cx,
             );

@@ -232,6 +232,9 @@ pub enum Group {
     Other,
 }
 
+/// What a match in a row's other words (`Candidate::also`) costs against one in its label.
+const ALSO_PENALTY: f32 = 3.0;
+
 /// The facts ranking needs about one row.
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -239,6 +242,9 @@ pub struct Candidate {
     /// The stable key recency is remembered by: the action name, or `type:<name>`.
     pub key: String,
     pub group: Group,
+    /// More words the row is found by, which the label does not show: a stored query's
+    /// technical name and description (spec 060). A match here ranks below any in the label.
+    pub also: String,
 }
 
 /// A row to show: the candidate's index and the label positions to highlight.
@@ -299,7 +305,17 @@ pub fn rank(
         .enumerate()
         .filter(|(_, candidate)| include(candidate))
         .filter_map(|(index, candidate)| {
-            let found = pattern.find(&candidate.label)?;
+            let found = pattern.find(&candidate.label).or_else(|| {
+                // Found by the words the label leaves out: each word of the query is one of
+                // them, whole or begun, never scattered letters of a long text. Listed below
+                // what the label holds.
+                let also = candidate.also.to_lowercase();
+                (!query.is_empty() && query.split_whitespace().all(|word| also.contains(word)))
+                    .then(|| FuzzyMatch {
+                        score: -ALSO_PENALTY,
+                        positions: Vec::new(),
+                    })
+            })?;
             let recent_at = recent.of(candidate);
             let bonus = recent_at.map_or(0.0, |(_, at)| 4.0 * (1.0 - (at.min(20) as f32) / 20.0));
             Some((found.score + bonus, recent_at, index, found.positions))
@@ -401,21 +417,25 @@ mod tests {
                 label: "Editor: select all".into(),
                 key: "editor::SelectAll".into(),
                 group: Group::Other,
+                also: String::new(),
             },
             Candidate {
                 label: "Graph: new query".into(),
                 key: "studio_graph::NewQuery".into(),
                 group: Group::Studio,
+                also: String::new(),
             },
             Candidate {
                 label: "Studio: toggle sidebar".into(),
                 key: "studio::ToggleSidebar".into(),
                 group: Group::Studio,
+                also: String::new(),
             },
             Candidate {
                 label: "Person".into(),
                 key: "type:Person".into(),
                 group: Group::NodeType,
+                also: String::new(),
             },
         ]
     }

@@ -228,6 +228,17 @@ pub struct GraphOverrides {
     /// types show the default card (spec 048, "Format").
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub cards: BTreeMap<String, CardFormat>,
+    /// For a stored read, the node type each of its result columns holds the key of, by
+    /// column, where the person said so (spec 060): `{"outstanding_tasks": {"t.slug": "Task"}}`.
+    /// The catalog does not say which node a column names until Omnigraph adds it (E43).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub row_nodes: BTreeMap<String, BTreeMap<String, String>>,
+    /// For a stored query, the node type each of its `String` parameters takes the key of, by
+    /// parameter, where the person said so (spec 060): `{"close_task": {"slug": "Task"}}`. The
+    /// query is then offered on that type's nodes, with the node's key filled in. The catalog
+    /// does not say which node a parameter names until Omnigraph adds it (E64).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_params: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// What a type's cards show (spec 048, "Format"): their fields in order, their cover, the
@@ -396,6 +407,10 @@ pub struct SavedView {
     /// Column keys in the order the table shows them; empty is schema order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+    /// A query view of a stored read the person put into branch review (spec 060): a branch's
+    /// review shows how its answer, with these values, changes between the commits reviewed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_review: bool,
 }
 
 /// The query a view runs (spec 024): a stored query the server serves by name, or one query of
@@ -511,6 +526,25 @@ pub struct SavedFilter {
 pub struct SavedSort {
     pub property: String,
     pub descending: bool,
+}
+
+/// Sets or clears one entry of a two-level map, leaving no empty level.
+fn set_link(
+    links: &mut BTreeMap<String, BTreeMap<String, String>>,
+    outer: &str,
+    inner: &str,
+    value: Option<String>,
+) {
+    let level = links.entry(outer.to_owned()).or_default();
+    match value {
+        Some(value) => {
+            level.insert(inner.to_owned(), value);
+        }
+        None => {
+            level.remove(inner);
+        }
+    }
+    links.retain(|_, level| !level.is_empty());
 }
 
 impl GraphOverrides {
@@ -1031,6 +1065,9 @@ impl StudioSettings {
             id: view.key(),
             name: view.name.clone(),
             shape: view.shape,
+            // Whether a review shows it is the person's choice about the view, not part of
+            // what the tab changed.
+            in_review: view.in_review,
             ..shown.clone()
         };
         true
@@ -1152,6 +1189,63 @@ impl StudioSettings {
             }
         }
         self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
+    /// The node type each column of the stored read `query` holds the key of, by column
+    /// (spec 060).
+    pub fn row_nodes(&self, graph: &str, query: &str) -> BTreeMap<String, String> {
+        self.graphs
+            .get(graph)
+            .and_then(|overrides| overrides.row_nodes.get(query))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Says column `column` of the stored read `query` holds the key of `type_name`'s nodes, or
+    /// nothing with `None`.
+    pub fn set_row_node(
+        &mut self,
+        graph: &str,
+        query: &str,
+        column: &str,
+        type_name: Option<String>,
+    ) {
+        let overrides = self.graphs.entry(graph.to_owned()).or_default();
+        set_link(&mut overrides.row_nodes, query, column, type_name);
+        self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
+    /// Every stored query's parameters that take a node's key, by query, then parameter, with
+    /// the node type each names (spec 060).
+    pub fn node_params(&self, graph: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+        self.graphs
+            .get(graph)
+            .map(|overrides| overrides.node_params.clone())
+            .unwrap_or_default()
+    }
+
+    /// Says parameter `param` of the stored query `query` takes the key of `type_name`'s
+    /// nodes, or nothing with `None`.
+    pub fn set_node_param(
+        &mut self,
+        graph: &str,
+        query: &str,
+        param: &str,
+        type_name: Option<String>,
+    ) {
+        let overrides = self.graphs.entry(graph.to_owned()).or_default();
+        set_link(&mut overrides.node_params, query, param, type_name);
+        self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
+    /// Puts the view with `id` into branch review, or takes it out (spec 060). False when the
+    /// graph has no such view.
+    pub fn set_view_in_review(&mut self, graph: &str, id: &str, in_review: bool) -> bool {
+        let Some(view) = self.view_mut(graph, id) else {
+            return false;
+        };
+        view.in_review = in_review;
+        true
     }
 
     /// Removes a graph's view of a type by name.
@@ -2340,6 +2434,52 @@ mod tests {
         let cleared = document::edit(&rewritten, &moved, &reset).unwrap();
         assert_eq!(read_clean(&cleared), before, "{cleared}");
         assert!(!cleared.contains("written"), "{cleared}");
+    }
+
+    /// Spec 060: what the person said of a graph's stored queries is kept per graph, and taking
+    /// it back leaves no entry; a view's place in review survives a change of its values.
+    #[test]
+    fn node_links_and_review_are_kept_per_graph() {
+        let mut settings = StudioSettings::default();
+        settings.set_row_node("local/tasks", "outstanding", "t.slug", Some("Task".into()));
+        settings.set_node_param("local/tasks", "close_task", "slug", Some("Task".into()));
+        assert_eq!(
+            settings.row_nodes("local/tasks", "outstanding")["t.slug"],
+            "Task"
+        );
+        assert!(settings.row_nodes("local/other", "outstanding").is_empty());
+        assert_eq!(
+            settings.node_params("local/tasks")["close_task"]["slug"],
+            "Task"
+        );
+        let text = serde_json::to_string(&settings).unwrap();
+        assert_eq!(read_clean(&text), settings);
+        settings.set_row_node("local/tasks", "outstanding", "t.slug", None);
+        settings.set_node_param("local/tasks", "close_task", "slug", None);
+        assert!(settings.graphs.is_empty(), "nothing said leaves no entry");
+
+        let id = settings
+            .save_query_view(
+                "local/tasks",
+                "Outstanding",
+                ViewQuery {
+                    stored: "outstanding".into(),
+                    ..ViewQuery::default()
+                },
+            )
+            .expect("a view");
+        assert!(!settings.view("local/tasks", &id).unwrap().in_review);
+        assert!(settings.set_view_in_review("local/tasks", &id, true));
+        let shown = SavedView {
+            query: Some(ViewQuery {
+                stored: "outstanding".into(),
+                ..ViewQuery::default()
+            }),
+            ..SavedView::default()
+        };
+        assert!(settings.update_view("local/tasks", &id, &shown));
+        assert!(settings.view("local/tasks", &id).unwrap().in_review);
+        assert!(!settings.set_view_in_review("local/tasks", "nope", true));
     }
 
     #[test]

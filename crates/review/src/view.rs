@@ -494,6 +494,9 @@ impl SearchIndex {
 /// from here.
 pub struct ReviewView {
     session: Entity<GraphSession>,
+    /// The saved questions the person put into review and how their answers differ between the
+    /// commits reviewed (spec 060).
+    answers: Entity<crate::answers::ReviewAnswers>,
     branch: String,
     target: String,
     /// `None` reviews everything since the fork; `Some` one commit of the branch.
@@ -765,7 +768,14 @@ impl ReviewView {
             session.read_access(AccessScope::branch_into(&branch, &target), cx)
         });
         let target_watch = session.update(cx, |session, cx| session.watch_head(&target, cx));
+        let answers = {
+            let session = session.clone();
+            cx.new(|_| crate::answers::ReviewAnswers::new(session))
+        };
+        // The answers draw themselves; the review draws them again when they change.
+        let answers_subscription = cx.observe(&answers, |_, _, cx| cx.notify());
         let mut view = Self {
+            answers,
             session,
             branch,
             target,
@@ -837,6 +847,7 @@ impl ReviewView {
             _subscriptions: vec![
                 subscription,
                 search_subscription,
+                answers_subscription,
                 // The inspector shows the selected change's node (spec 020).
                 cx.observe_self(|this, cx| this.report_selection(cx)),
             ],
@@ -1163,6 +1174,11 @@ impl ReviewView {
                 // Typed while the changes were gone through: gone through again for the text.
                 let typed_since = searched.query != self.search_text(cx);
                 self.searched = searched;
+                // Asked at the commits reviewed: the fork, and the head the cards show.
+                let (whole, fork, reviewed) =
+                    (self.scope.is_none(), data.fork.clone(), data.head.clone());
+                self.answers
+                    .update(cx, |answers, cx| answers.compare(whole, fork, reviewed, cx));
                 self.data = Some(data);
                 self.load = LoadState::Ready;
                 self.selected = None;
@@ -2890,6 +2906,9 @@ impl ReviewView {
             )
             .children(self.render_ai_summary(cx))
             .children(self.render_notices(cx))
+            .when(self.answers.read(cx).shown(), |header| {
+                header.child(self.answers.clone())
+            })
             .into_any_element()
     }
 

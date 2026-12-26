@@ -31,8 +31,9 @@ use graph_client::{ReadError, Unauthorized, WriteOutcome};
 use graph_store::{GraphSession, SessionEvent};
 use serde_json::{Map, Value};
 use studio_actions::query::{
-    ApplyFix, CopyCell, CopyRow, Explain, NextPage, NextProblem, PreviousProblem, Run, Save,
-    SaveAs, SelectNextColumn, SelectPreviousColumn, ToggleResultsFocus,
+    ApplyFix, CopyCell, CopyRow, Explain, LinkNodes, NextPage, NextProblem, OpenRowNode,
+    PreviousProblem, Run, Save, SaveAs, SelectNextColumn, SelectPreviousColumn, ToggleResultsFocus,
+    ToggleReviewView,
 };
 use studio_actions::table::RevertView;
 use studio_actions::workspace::Refresh;
@@ -46,7 +47,7 @@ use studio_ui::{
 };
 use studio_workspace::{Inspected, InspectedNode, Item, ItemEvent, ItemStatus, KeyHint, SavedItem};
 use ui::prelude::*;
-use ui::{KeyBinding, PopoverMenu};
+use ui::{KeyBinding, PopoverMenu, PopoverMenuHandle};
 
 use crate::analysis::Analysis;
 use crate::completion::GqCompletionProvider;
@@ -143,6 +144,12 @@ struct Stored {
     /// Whether the tab showed other values than the view as saved when it last said so, so a
     /// keystroke in a parameter redraws the tab only when that changes.
     view_changed: bool,
+    /// `entry` is the graph's catalog's own, not the placeholder a tab opened before the catalog
+    /// was read holds: only then is it known whether the query changes data and what it takes.
+    known: bool,
+    /// The person asked for the answer when the tab opened ([`QueryEditor::show_when_ready`]):
+    /// it comes once the catalog is known and every value the query needs is in.
+    show_pending: bool,
 }
 
 /// The saved view (spec 024) a file's tab shows: one of its queries, run with the view's values.
@@ -690,6 +697,8 @@ pub struct QueryEditor {
     /// The plan row under the pointer; its parts of the query are lit.
     plan_hovered: Option<usize>,
     pending_write: Option<PendingWrite>,
+    /// The toolbar's "Link nodes" menu (spec 060).
+    link_menu: PopoverMenuHandle<ContextMenu>,
     writing: bool,
     selected: Option<(usize, usize)>,
     /// What the selected cell shows in the inspector, as the workspace was last told of it
@@ -819,7 +828,7 @@ impl Item for QueryEditor {
             (Some(stored), _) => self
                 .saved_self(_cx)
                 .map(|view| view.name)
-                .unwrap_or_else(|| stored.entry.name.clone()),
+                .unwrap_or_else(|| stored.entry.title()),
             // A file showing a view is named by the view.
             (None, Some(_)) if let Some(view) = self.saved_self(_cx) => view.name,
             (None, path) => match path {
@@ -876,7 +885,7 @@ impl Item for QueryEditor {
             return Some(
                 match &stored.view {
                     Some(id) => view_key(id, self.at_commit.as_deref()),
-                    None => stored_key(&stored.entry.name),
+                    None => stored_key(&stored.entry.name, self.at_commit.as_deref()),
                 }
                 .into(),
             );
@@ -1038,6 +1047,8 @@ impl QueryEditor {
             pending: Map::new(),
             view,
             view_changed: false,
+            known: false,
+            show_pending: false,
         };
         // A restored tab is made before anything asked for the catalog it reads its query from.
         session.update(cx, |session, cx| session.want_stored_queries(cx));
@@ -1184,6 +1195,7 @@ impl QueryEditor {
             output: Output::Empty,
             plan_hovered: None,
             pending_write: None,
+            link_menu: PopoverMenuHandle::default(),
             writing: false,
             selected: None,
             inspected: None,
@@ -1406,6 +1418,267 @@ impl QueryEditor {
                     .ok();
                 Some(menu)
             })
+    }
+
+    /// The toolbar's "Link nodes" menu: which node type each result column and each `String`
+    /// parameter of this stored query holds the key of (spec 060). Only the person's pick makes
+    /// a link, and only types whose key can hold the value are offered.
+    fn render_link_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = cx.entity().downgrade();
+        let focus = self.main_focus(cx);
+        PopoverMenu::new("link-nodes")
+            .anchor(gpui::Anchor::TopRight)
+            .with_handle(self.link_menu.clone())
+            .trigger(
+                studio_ui::ds::button("link-nodes-button", "Link nodes")
+                    .style(ButtonStyle::Subtle)
+                    .start_icon(Icon::new(IconName::ArrowUpRight))
+                    .end_icon(Icon::new(IconName::ChevronDown))
+                    .tip_fn(move |_window, cx| {
+                        studio_ui::ds::tooltip_for_action_in_view(
+                            "Say which nodes a result column or a parameter holds the key of, \
+                             so rows open their node and nodes offer this query",
+                            &LinkNodes,
+                            &focus,
+                            cx,
+                        )
+                    }),
+            )
+            .menu(move |window, cx| {
+                let editor = editor.clone();
+                Some(ContextMenu::build_persistent(
+                    window,
+                    cx,
+                    move |menu, _, cx| match editor.upgrade() {
+                        Some(this) => this.read(cx).link_entries(menu, editor.clone(), cx),
+                        None => menu,
+                    },
+                ))
+            })
+    }
+
+    fn link_nodes(&mut self, _: &LinkNodes, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stored.is_some() {
+            // The menu reads the tab as it opens: after this handler, not inside it.
+            let menu = self.link_menu.clone();
+            window.defer(cx, move |window, cx| menu.show(window, cx));
+        }
+    }
+
+    /// The menu's entries: a submenu of the node types for each column and parameter that can
+    /// hold a key, the one linked checked.
+    fn link_entries(
+        &self,
+        mut menu: ContextMenu,
+        editor: WeakEntity<Self>,
+        cx: &App,
+    ) -> ContextMenu {
+        let Some(stored) = &self.stored else {
+            return menu;
+        };
+        let session = self.session.read(cx);
+        let query = stored.entry.name.clone();
+        let graph = session.overrides_key();
+        if !stored.entry.mutation {
+            let links = session.row_nodes(&query, cx);
+            menu = menu.header("A result column opens a node");
+            let columns: Vec<(String, Vec<String>)> = match &self.output {
+                Output::Rows(rows) => rows
+                    .table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| {
+                        // Text, never a whole node, which already is one.
+                        rows.table.node_types[*at].is_none()
+                            && rows
+                                .table
+                                .rows
+                                .iter()
+                                .filter_map(|row| row.get(*at))
+                                .filter(|value| !value.is_null())
+                                .all(Value::is_string)
+                    })
+                    .map(|(_, column)| {
+                        let candidates = session
+                            .link_candidates(graph_store::stored_links::column_property(column));
+                        (column.clone(), candidates)
+                    })
+                    .filter(|(_, candidates)| !candidates.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if columns.is_empty() {
+                menu = menu.item(
+                    ContextMenuEntry::new(if matches!(self.output, Output::Rows(_)) {
+                        "No column holds a node's key"
+                    } else {
+                        "Run it to link its columns"
+                    })
+                    .disabled(true),
+                );
+            }
+            for (column, candidates) in columns {
+                let linked = links.get(&column).cloned();
+                let label = match &linked {
+                    Some(type_name) => format!("{column} · {type_name}"),
+                    None => column.clone(),
+                };
+                let (editor, graph, query) = (editor.clone(), graph.clone(), query.clone());
+                menu = menu.submenu(label, move |menu, _, _| {
+                    type_choices(
+                        menu,
+                        &candidates,
+                        linked.clone(),
+                        Link {
+                            editor: editor.clone(),
+                            graph: graph.clone(),
+                            query: query.clone(),
+                            name: column.clone(),
+                            kind: LinkKind::Column,
+                        },
+                    )
+                });
+            }
+            menu = menu.separator();
+        }
+        menu = menu.header("A parameter takes a node's key");
+        let links = session.node_params(&query, cx);
+        let candidates = session.link_candidates(None);
+        let params: Vec<&ParamDescriptor> = stored
+            .entry
+            .params
+            .iter()
+            .filter(|param| graph_store::stored_links::can_take_key(param))
+            .collect();
+        if params.is_empty() || candidates.is_empty() {
+            menu = menu.item(ContextMenuEntry::new("No text parameter to link").disabled(true));
+        }
+        if !candidates.is_empty() {
+            for param in params {
+                let linked = links.get(&param.name).cloned();
+                let label = match &linked {
+                    Some(type_name) => format!("{} · {type_name}", param.label()),
+                    None => param.label(),
+                };
+                let (editor, graph, query) = (editor.clone(), graph.clone(), query.clone());
+                let (name, candidates) = (param.name.clone(), candidates.clone());
+                menu = menu.submenu(label, move |menu, _, _| {
+                    type_choices(
+                        menu,
+                        &candidates,
+                        linked.clone(),
+                        Link {
+                            editor: editor.clone(),
+                            graph: graph.clone(),
+                            query: query.clone(),
+                            name: name.clone(),
+                            kind: LinkKind::Param,
+                        },
+                    )
+                });
+            }
+        }
+        menu
+    }
+
+    /// Puts this tab's saved view in or out of branch review (spec 060). A view of a read only,
+    /// and the saved values are what a review runs, not what the tab shows unsaved.
+    fn toggle_review_view(
+        &mut self,
+        _: &ToggleReviewView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.review_view_id(cx) else {
+            self.say(
+                studio_workspace::ToastKind::Info,
+                "Save this question as a view first; a branch review runs saved views.".into(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let graph = self.session.read(cx).overrides_key();
+        let on = !studio_settings::StudioSettings::get(cx)
+            .view(&graph, &id)
+            .is_some_and(|view| view.in_review);
+        studio_settings::update(cx, |settings| {
+            settings.set_view_in_review(&graph, &id, on);
+        });
+        cx.notify();
+    }
+
+    /// This tab's saved view's id, when it is the view of a stored read.
+    fn review_view_id(&self, _cx: &App) -> Option<String> {
+        let stored = self
+            .stored
+            .as_ref()
+            .filter(|stored| !stored.entry.mutation)?;
+        stored.view.clone()
+    }
+
+    /// The toolbar's controls for the answers a stored read keeps (spec 060): Link nodes, and
+    /// either Save as view… or the view's place in branch review.
+    fn render_workflow_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let stored = self.stored.as_ref()?;
+        let focus = self.main_focus(cx);
+        let mut controls = h_flex().gap(px(space::XS)).child(self.render_link_menu(cx));
+        if !stored.entry.mutation {
+            controls = match &stored.view {
+                Some(id) => {
+                    let graph = self.session.read(cx).overrides_key();
+                    let on = studio_settings::StudioSettings::get(cx)
+                        .view(&graph, id)
+                        .is_some_and(|view| view.in_review);
+                    controls.child(
+                        studio_ui::ds::button(
+                            "review-view",
+                            if on {
+                                "In branch review"
+                            } else {
+                                "Add to branch review"
+                            },
+                        )
+                        .style(if on {
+                            ButtonStyle::Tinted(ui::TintColor::Accent)
+                        } else {
+                            ButtonStyle::Subtle
+                        })
+                        .start_icon(Icon::new(IconName::GitBranch))
+                        .tip_fn(move |_window, cx| {
+                            studio_ui::ds::tooltip_for_action_in_view(
+                                if on {
+                                    "A branch's review shows how this answer changes between the \
+                                     commits reviewed. Click to take it out"
+                                } else {
+                                    "Show how this answer changes between the commits of a branch \
+                                     under review, with the values saved in this view"
+                                },
+                                &ToggleReviewView,
+                                &focus,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_review_view(&ToggleReviewView, window, cx)
+                        })),
+                    )
+                }
+                None => controls.child(
+                    studio_ui::ds::button("save-as-view", "Save as view…")
+                        .style(ButtonStyle::Subtle)
+                        .tip(studio_ui::ds::tooltip(
+                            "Keep this question with the values below in the sidebar's views"
+                                .to_owned(),
+                        ))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_name_view(window, cx)),
+                        ),
+                ),
+            };
+        }
+        Some(controls.into_any_element())
     }
 
     /// Result columns' dragged widths, by name, from a remembered tab.
@@ -2673,11 +2946,13 @@ impl QueryEditor {
             if self.params.contains_key(&param.name) {
                 continue;
             }
+            // What it takes, in words: "a whole number", "a date, like 2026-12-31" (spec 060).
             let placeholder = if param.nullable {
-                "empty leaves it out"
+                format!("{}, or leave empty", param.expects())
             } else {
-                "value"
+                param.expects().to_owned()
             };
+            let placeholder = placeholder.as_str();
             let text = stored
                 .pending
                 .remove(&param.name)
@@ -2735,6 +3010,7 @@ impl QueryEditor {
         let entry = session.stored_query(&name);
         if let Some(stored) = &mut self.stored {
             stored.gone = entry.is_none();
+            stored.known = entry.is_some();
             if let Some(entry) = entry {
                 stored.entry = entry;
             }
@@ -2742,7 +3018,79 @@ impl QueryEditor {
         self.sync_stored_params(window, cx);
         // Before a run, the result area says whether the query writes.
         self.redraw_expected(cx);
+        self.show_pending_answer(window, cx);
         cx.notify();
+    }
+
+    /// The person asked for this stored query's answer as its tab opened (spec 060). A read
+    /// with every value it needs runs now, or as soon as the catalog says it is one. Nothing
+    /// runs before the catalog is read, since only it says whether the query changes data;
+    /// a query that does is never run from here without its confirm bar, which asks which
+    /// branch. A read still missing a value waits for the person, with the keyboard on its
+    /// first field.
+    pub fn show_when_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(stored) = &mut self.stored {
+            stored.show_pending = true;
+        }
+        self.show_pending_answer(window, cx);
+    }
+
+    fn show_pending_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(stored) = &self.stored else {
+            return;
+        };
+        if !stored.show_pending || !stored.known || stored.gone {
+            return;
+        }
+        let ready = self.prepare_stored(stored, false, cx).is_ok();
+        if let Some(stored) = &mut self.stored {
+            stored.show_pending = false;
+        }
+        if ready {
+            self.run(&Run, window, cx);
+        } else {
+            let focus = self.main_focus(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    /// Shows the stored query for one node (spec 060): `key` fills `param` and every other
+    /// parameter is cleared, so no value of another node, or of an earlier look, stays in the
+    /// tab. What the tab showed of an earlier node goes too: its rows, its error and a write
+    /// waiting for its confirmation, and a read still out lands nowhere. False, and nothing
+    /// changed, while a write is in flight, whose outcome belongs to the values it was sent
+    /// with.
+    pub fn show_node(
+        &mut self,
+        param: &str,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.writing {
+            return false;
+        }
+        let Some(stored) = &mut self.stored else {
+            return false;
+        };
+        self.run_task = None;
+        self.pending_write = None;
+        stored.pending.clear();
+        stored.show_pending = false;
+        for (name, input) in &self.params {
+            let text = if name == param { key } else { "" };
+            input.update(cx, |input, cx| input.set_text(text, window, cx));
+        }
+        // Before the catalog is read the inputs do not exist yet: the value waits for its own.
+        if !self.params.contains_key(param) {
+            stored
+                .pending
+                .insert(param.to_owned(), Value::String(key.to_owned()));
+        }
+        self.replace_output(Output::Empty, cx);
+        cx.emit(ItemEvent::UpdateTab);
+        cx.notify();
+        true
     }
 
     fn prepare_stored(&self, stored: &Stored, explain: bool, cx: &App) -> Result<Prepared, String> {
@@ -3855,6 +4203,62 @@ impl QueryEditor {
         }
     }
 
+    /// The node type each column of this stored read holds the key of, by column index, where
+    /// the person linked it (spec 060). Nothing for a query written in the editor, whose
+    /// columns the compiler already types, and nothing for a write.
+    fn linked_columns(&self, table: &ResultTable, cx: &App) -> BTreeMap<usize, String> {
+        let Some(stored) = self.stored.as_ref().filter(|stored| !stored.entry.mutation) else {
+            return BTreeMap::new();
+        };
+        let links = self.session.read(cx).row_nodes(&stored.entry.name, cx);
+        table
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(at, column)| Some((at, links.get(column)?.clone())))
+            .collect()
+    }
+
+    /// Opens the page of the node the selected row names: through the selected cell when its
+    /// column is linked, else the row's first linked column (spec 060). A tab held at a commit
+    /// opens the page held at it, so the page and the rows agree.
+    fn open_row_node(&mut self, _: &OpenRowNode, window: &mut Window, cx: &mut Context<Self>) {
+        let (Output::Rows(rows), Some((row, column))) = (&self.output, self.selected) else {
+            return;
+        };
+        let links = self.linked_columns(&rows.table, cx);
+        let Some((column, type_name)) = links
+            .get_key_value(&column)
+            .or_else(|| links.iter().next())
+            .map(|(column, type_name)| (*column, type_name.clone()))
+        else {
+            return;
+        };
+        let key = rows
+            .table
+            .rows
+            .get(row)
+            .and_then(|values| values.get(column))
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        let held = rows.held_at().map(str::to_owned);
+        match key {
+            Some(key) => window.dispatch_action(
+                Box::new(studio_actions::graph::OpenNodePage::new(
+                    type_name, key, held, false,
+                )),
+                cx,
+            ),
+            None => self.say(
+                studio_workspace::ToastKind::Info,
+                "This row has no key in the linked column, so there is no node to open.".into(),
+                window,
+                cx,
+            ),
+        }
+    }
+
     fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
         if let (Output::Rows(rows), Some((row, column))) = (&self.output, self.selected)
             && let Some(value) = rows.table.rows.get(row).and_then(|r| r.get(column))
@@ -4136,13 +4540,14 @@ impl QueryEditor {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.main_focus(cx);
         let (icon, title, kind): (IconName, Option<String>, Option<&str>) = match &self.stored {
+            // Said in words; the technical name is in the tip (spec 060).
             Some(stored) => (
                 IconName::Server,
-                Some(stored.entry.name.clone()),
+                Some(stored.entry.title()),
                 Some(if stored.entry.mutation {
-                    "writes"
+                    "action · changes data"
                 } else {
-                    "reads"
+                    "question"
                 }),
             ),
             None => match self.current_query() {
@@ -4158,8 +4563,11 @@ impl QueryEditor {
             },
         };
         let tip = match &self.stored {
-            Some(_) => "A stored query: the server runs it by name, and its text stays there",
-            None => "The query under the cursor",
+            Some(stored) => format!(
+                "Stored query {}: the server runs it by name, and its text stays there",
+                stored.entry.name
+            ),
+            None => "The query under the cursor".to_owned(),
         };
         let busy = self.writing;
         let run_tip = match &self.stored {
@@ -4203,6 +4611,7 @@ impl QueryEditor {
             })
             .children(self.render_view_changes(cx))
             .child(div().flex_1())
+            .children(self.render_workflow_controls(cx))
             .child(self.render_snapshot_picker(cx))
             // A stored query's plan needs its text, which the server does not send.
             .when(self.stored.is_none(), |toolbar| {
@@ -4524,6 +4933,11 @@ impl QueryEditor {
         if params.is_empty() {
             return None;
         }
+        let node_links = self
+            .stored
+            .as_ref()
+            .map(|stored| self.session.read(cx).node_params(&stored.entry.name, cx))
+            .unwrap_or_default();
         Some(
             v_flex()
                 .flex_none()
@@ -4534,9 +4948,32 @@ impl QueryEditor {
                 .child(
                     ds::fields().children(params.iter().filter_map(|(name, ty, nullable)| {
                         let input = self.params.get(name)?.clone();
-                        let ty = format!("{ty}{}", if *nullable { "?" } else { "" });
+                        // A stored query's person never sees its code: the parameter is named
+                        // in words, and what it takes is the field's hint. A node's key says
+                        // which node it is (spec 060).
+                        let (label, ty) = match &self.stored {
+                            Some(stored) => {
+                                let label = stored
+                                    .entry
+                                    .params
+                                    .iter()
+                                    .find(|param| param.name == *name)
+                                    .map(|param| param.label())
+                                    .unwrap_or_else(|| name.clone());
+                                let note = match node_links.get(name) {
+                                    Some(type_name) => format!("{type_name} key"),
+                                    None if *nullable => "optional".to_owned(),
+                                    None => String::new(),
+                                };
+                                (label, note)
+                            }
+                            None => (
+                                format!("${name}"),
+                                format!("{ty}{}", if *nullable { "?" } else { "" }),
+                            ),
+                        };
                         Some(ds::field(
-                            format!("${name}"),
+                            label,
                             h_flex()
                                 .gap(px(space::MD))
                                 .items_center()
@@ -4775,6 +5212,7 @@ impl QueryEditor {
     ) -> AnyElement {
         let places = self.result_places(rows, window);
         let table = &rows.table;
+        let linked = self.linked_columns(table, cx);
         let columns: Vec<GridColumn> = table
             .columns
             .iter()
@@ -4790,6 +5228,15 @@ impl QueryEditor {
                     .as_ref()
                     .is_some_and(|ranking| ranking.score_columns.contains(name));
                 match (ty, score) {
+                    // A linked column says which node its keys open.
+                    _ if linked.contains_key(&i) => {
+                        let detail = format!("→ {}", linked[&i]);
+                        // Said in the header where it fits beside the name; the links' colour
+                        // says it where the column is narrow.
+                        if rows.widths[i] >= crate::results::header_width(name, Some(&detail)) {
+                            column = column.detail(detail)
+                        }
+                    }
                     (Some(ty), true) => column = column.detail(format!("{ty} · score")),
                     (None, true) => column = column.detail("score"),
                     (Some(ty), false) => column = column.detail(ty),
@@ -4856,6 +5303,7 @@ impl QueryEditor {
             .track_focus(&self.results_focus)
             .on_action(cx.listener(Self::copy_cell))
             .on_action(cx.listener(Self::copy_row))
+            .on_action(cx.listener(Self::open_row_node))
             .on_action(
                 cx.listener(|this, _: &menu::SelectNext, _, cx| this.move_selection(1, 0, cx)),
             )
@@ -4995,6 +5443,8 @@ impl QueryEditor {
             Color::Default.color(cx),
         );
         let selected = self.selected;
+        let linked = self.linked_columns(&rows.table, cx);
+        let accent = Color::Accent.color(cx);
         range
             .filter_map(|ix| {
                 let values = rows.table.rows.get(ix)?;
@@ -5026,9 +5476,13 @@ impl QueryEditor {
                             };
                             let cell_selected = selected == Some((ix, column));
                             let right = rows.right_aligned[column];
+                            let is_link =
+                                linked.contains_key(&column) && values[column].is_string();
                             let text = studio_ui::cell_text(shown[column].clone(), cx).color(
                                 if values[column].is_null() {
                                     disabled
+                                } else if is_link {
+                                    accent
                                 } else {
                                     default
                                 },
@@ -5038,8 +5492,12 @@ impl QueryEditor {
                                 .child(if right { text.align_end() } else { text })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.select_cell(ix, column, window, cx)
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        this.select_cell(ix, column, window, cx);
+                                        // A double click on a key opens its node, as ↵ does.
+                                        if is_link && event.click_count == 2 {
+                                            this.open_row_node(&OpenRowNode, window, cx);
+                                        }
                                     }),
                                 )
                                 .into_any_element()
@@ -5481,6 +5939,8 @@ impl Render for QueryEditor {
         v_flex()
             .key_context("QueryEditor")
             .on_action(cx.listener(Self::run))
+            .on_action(cx.listener(Self::link_nodes))
+            .on_action(cx.listener(Self::toggle_review_view))
             .on_action(cx.listener(Self::explain))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_as))
@@ -5535,6 +5995,70 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 /// A parameter's input: one line, its text at the size of the labels beside it.
+/// Whether a link is for a result column or a parameter.
+#[derive(Clone, Copy)]
+enum LinkKind {
+    Column,
+    Param,
+}
+
+/// One column or parameter of a stored query that a menu's pick links to a node type.
+#[derive(Clone)]
+struct Link {
+    editor: WeakEntity<QueryEditor>,
+    graph: String,
+    query: String,
+    name: String,
+    kind: LinkKind,
+}
+
+impl Link {
+    /// Keeps the pick in the settings, per graph, and draws the tab again. `None` takes the
+    /// link back.
+    fn set(&self, type_name: Option<String>, cx: &mut App) {
+        studio_settings::update(cx, |settings| match self.kind {
+            LinkKind::Column => {
+                settings.set_row_node(&self.graph, &self.query, &self.name, type_name)
+            }
+            LinkKind::Param => {
+                settings.set_node_param(&self.graph, &self.query, &self.name, type_name)
+            }
+        });
+        self.editor
+            .update(cx, |editor, cx| {
+                editor.redraw_results(cx);
+                cx.notify();
+            })
+            .ok();
+    }
+}
+
+/// A submenu's entries: each node type that can hold the key, the linked one checked, and a way
+/// to take the link back.
+fn type_choices(
+    mut menu: ContextMenu,
+    candidates: &[String],
+    linked: Option<String>,
+    link: Link,
+) -> ContextMenu {
+    for type_name in candidates {
+        let (pick, link) = (type_name.clone(), link.clone());
+        menu = menu.toggleable_entry(
+            type_name.clone(),
+            linked.as_deref() == Some(type_name.as_str()),
+            IconPosition::Start,
+            None,
+            move |_, cx| link.set(Some(pick.clone()), cx),
+        );
+    }
+    if linked.is_some() {
+        menu = menu
+            .separator()
+            .entry("Not linked", None, move |_, cx| link.set(None, cx));
+    }
+    menu
+}
+
 fn param_input(
     placeholder: &str,
     text: Option<String>,
@@ -5561,9 +6085,13 @@ pub fn view_key(id: &str, at_commit: Option<&str>) -> String {
     }
 }
 
-/// The dedupe key of the tab running the stored query `name`, so it opens once.
-pub fn stored_key(name: &str) -> String {
-    format!("stored-query:{name}")
+/// The dedupe key of the tab running the stored query `name`, so it opens once, and once for
+/// each commit it is held at.
+pub fn stored_key(name: &str, at_commit: Option<&str>) -> String {
+    match at_commit {
+        Some(commit) => format!("stored-query:{name}@{commit}"),
+        None => format!("stored-query:{name}"),
+    }
 }
 
 /// The type a stored-query parameter is read as, in the spelling `gq_language::param_value`
@@ -8295,6 +8823,319 @@ mod tests {
                 editor.unsaved = false;
                 assert!(editor.serialize(cx).unwrap().data.get("text").is_none());
             });
+        }
+
+        const TASKS: &str =
+            "node Task {\n  slug: String @key\n  title: String\n  status: String\n}\n";
+
+        /// The stored queries of the workflow tests: a read with no parameters, a read of one
+        /// person's tasks with an optional note, and a write that takes a task's key.
+        fn catalog() -> String {
+            json!({"queries": [
+                {"name": "outstanding_tasks", "description": "Tasks nobody has finished"},
+                {"name": "owned_by", "params": [
+                    {"name": "owner", "kind": "string"},
+                    {"name": "note", "kind": "string", "nullable": true},
+                ]},
+                {"name": "close_task", "mutation": true,
+                 "params": [{"name": "slug", "kind": "string"}]},
+            ]})
+            .to_string()
+        }
+
+        /// A read's answer of the task keys `slugs`.
+        fn answer(name: &str, slugs: &[&str]) -> String {
+            json!({
+                "query_name": name,
+                "target": {"branch": "main", "snapshot": null},
+                "row_count": slugs.len(),
+                "columns": ["t.slug"],
+                "rows": slugs.iter().map(|slug| json!({"t.slug": slug})).collect::<Vec<_>>(),
+                "graph_commit_id": "c1",
+            })
+            .to_string()
+        }
+
+        /// A session whose graph serves [`catalog`], its catalog read, and the requests asked.
+        fn workflow(
+            cx: &mut TestAppContext,
+        ) -> (Entity<GraphSession>, Arc<std::sync::Mutex<Vec<String>>>) {
+            let (session, asked) = served(
+                cx,
+                vec![
+                    schema_route(TASKS),
+                    ("/queries", catalog()),
+                    (
+                        "/queries/outstanding_tasks",
+                        answer("outstanding_tasks", &["t-1", "t-2"]),
+                    ),
+                    ("/queries/owned_by", answer("owned_by", &["t-1"])),
+                ],
+            );
+            session.update(cx, |session, cx| session.want_stored_queries(cx));
+            cx.run_until_parked();
+            (session, asked)
+        }
+
+        /// How many times the stored query `name` was invoked.
+        fn invoked(asked: &Arc<std::sync::Mutex<Vec<String>>>, name: &str) -> usize {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.starts_with("POST") && request.ends_with(name))
+                .count()
+        }
+
+        /// The rows a tab shows, as their first cells.
+        fn first_cells(editor: &QueryEditor) -> Option<Vec<String>> {
+            match &editor.output {
+                Output::Rows(rows) => Some(
+                    rows.table
+                        .rows
+                        .iter()
+                        .map(|row| value_text(&row[0]))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        }
+
+        /// Spec 060: opening a ready read on request shows its answer. A tab that only
+        /// previews, one restored and one opened before the catalog is read run nothing; the
+        /// last runs once the catalog says the query reads. A query that changes data only asks
+        /// which branch, and a read missing a value waits for it.
+        #[gpui::test]
+        async fn a_ready_read_runs_only_when_asked_and_a_write_only_asks(cx: &mut TestAppContext) {
+            init(cx);
+            let (session, asked) = workflow(cx);
+            let entry = |name: &str| session.read_with(cx, |s, _| s.stored_query(name).unwrap());
+            let (outstanding, owned_by, close) = (
+                entry("outstanding_tasks"),
+                entry("owned_by"),
+                entry("close_task"),
+            );
+
+            // Previewed or restored: nothing is asked of the server.
+            let previewed = outstanding.clone();
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, previewed, None, window, cx)
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert!(matches!(editor.output, Output::Empty))
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 0);
+
+            // Asked for: it runs, once, and shows its rows.
+            editor.update_in(cx, |editor, window, cx| editor.show_when_ready(window, cx));
+            cx.run_until_parked();
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1);
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(first_cells(editor), Some(vec!["t-1".into(), "t-2".into()]));
+            });
+
+            // A read missing a value runs nothing and leaves the keyboard on its field.
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(2, session, owned_by, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.show_when_ready(window, cx));
+            cx.run_until_parked();
+            assert_eq!(invoked(&asked, "owned_by"), 0, "the owner is not given");
+            editor.read_with(cx, |editor, _| {
+                assert!(matches!(editor.output, Output::Empty))
+            });
+
+            // A write asks which branch; nothing is written until the person confirms.
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(3, session, close, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.show_node("slug", "t-1", window, cx));
+                editor.show_when_ready(window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                invoked(&asked, "close_task"),
+                0,
+                "no write without the confirm bar"
+            );
+            editor.read_with(cx, |editor, _| {
+                let pending = editor.pending_write.as_ref().expect("it asks first");
+                assert_eq!(pending.branch, "main");
+            });
+        }
+
+        /// Spec 060: a tab opened before the catalog is read does not know whether its query
+        /// changes data, so it runs nothing; the run it was asked for comes with the catalog.
+        #[gpui::test]
+        async fn a_tab_opened_before_the_catalog_runs_when_the_catalog_says_it_reads(
+            cx: &mut TestAppContext,
+        ) {
+            init(cx);
+            let (session, asked) = served(
+                cx,
+                vec![
+                    schema_route(TASKS),
+                    ("/queries", catalog()),
+                    (
+                        "/queries/outstanding_tasks",
+                        answer("outstanding_tasks", &["t-1"]),
+                    ),
+                ],
+            );
+            let placeholder = QueryCatalogEntry {
+                name: "outstanding_tasks".into(),
+                tool_name: None,
+                description: None,
+                instruction: None,
+                mutation: false,
+                params: Vec::new(),
+            };
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, placeholder, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.show_when_ready(window, cx));
+            // The catalog is still being read: no run.
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 0);
+            cx.run_until_parked();
+            assert_eq!(
+                invoked(&asked, "outstanding_tasks"),
+                1,
+                "once the catalog is read"
+            );
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(first_cells(editor), Some(vec!["t-1".into()]));
+            });
+        }
+
+        /// Spec 060: a node's key fills its parameter and every other value, the rows of an
+        /// earlier node and a write waiting for its confirmation go, so nothing of one node
+        /// crosses to another; while a write is out the tab is left alone.
+        #[gpui::test]
+        async fn a_nodes_key_replaces_what_the_tab_held(cx: &mut TestAppContext) {
+            init(cx);
+            let (session, asked) = workflow(cx);
+            let owned_by = session.read_with(cx, |s, _| s.stored_query("owned_by").unwrap());
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, owned_by, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.fill_params(
+                    json!({"owner": "someone", "note": "typed by hand"})
+                        .as_object()
+                        .unwrap(),
+                    window,
+                    cx,
+                );
+                assert!(editor.show_node("owner", "ada", window, cx));
+                assert_eq!(editor.params["owner"].read(cx).text(cx), "ada");
+                assert_eq!(
+                    editor.params["note"].read(cx).text(cx),
+                    "",
+                    "the rest is clear"
+                );
+                editor.show_when_ready(window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(invoked(&asked, "owned_by"), 1);
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(first_cells(editor).is_some());
+                // Another node: the rows and the value of the first are gone.
+                assert!(editor.show_node("owner", "grace", window, cx));
+                assert!(matches!(editor.output, Output::Empty), "no row of ada's");
+                assert_eq!(editor.params["owner"].read(cx).text(cx), "grace");
+                // A write still out belongs to the values it was sent with.
+                editor.writing = true;
+                assert!(!editor.show_node("owner", "alan", window, cx));
+                assert_eq!(editor.params["owner"].read(cx).text(cx), "grace");
+            });
+        }
+
+        /// Spec 060: a result column the person linked to a node type opens that node's page
+        /// from the selected row, at the commit a held tab reads; a column linked to a type that
+        /// cannot hold it, or not linked, opens nothing.
+        #[gpui::test]
+        async fn a_linked_result_column_opens_its_nodes_page(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = workflow(cx);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            type Opened = Vec<(String, String, Option<String>)>;
+            let opened: Arc<std::sync::Mutex<Opened>> = Arc::default();
+            cx.update(|cx| {
+                let opened = opened.clone();
+                cx.on_action(move |open: &studio_actions::graph::OpenNodePage, _| {
+                    opened.lock().unwrap().push((
+                        open.type_name.clone(),
+                        open.id.clone(),
+                        open.at_commit.clone(),
+                    ));
+                });
+            });
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, entry, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+
+            // Not linked: ↵ opens nothing.
+            editor.update_in(cx, |editor, window, cx| {
+                editor.select_cell(1, 0, window, cx);
+                editor.open_row_node(&OpenRowNode, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(opened.lock().unwrap().is_empty());
+
+            // Linked to a type the schema lacks: still nothing, and the link says so.
+            cx.update(|_, cx| {
+                studio_settings::update(cx, |settings| {
+                    settings.set_row_node(
+                        &graph,
+                        "outstanding_tasks",
+                        "t.slug",
+                        Some("Nope".into()),
+                    )
+                })
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.open_row_node(&OpenRowNode, window, cx)
+            });
+            cx.run_until_parked();
+            assert!(
+                opened.lock().unwrap().is_empty(),
+                "a type that cannot hold the key"
+            );
+
+            // Linked to Task: the selected row's key is the node's id.
+            cx.update(|_, cx| {
+                studio_settings::update(cx, |settings| {
+                    settings.set_row_node(
+                        &graph,
+                        "outstanding_tasks",
+                        "t.slug",
+                        Some("Task".into()),
+                    )
+                })
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.open_row_node(&OpenRowNode, window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                *opened.lock().unwrap(),
+                [("Task".to_owned(), "t-2".to_owned(), None)]
+            );
         }
     }
 }

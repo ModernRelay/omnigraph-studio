@@ -192,6 +192,71 @@ pub struct QueryCatalogEntry {
     pub params: Vec<ParamDescriptor>,
 }
 
+impl QueryCatalogEntry {
+    /// The query's name in words, for a person who never sees its code (spec 060):
+    /// `outstanding_tasks` → "Outstanding tasks". The technical name stays the identity; this
+    /// is only how it is read.
+    pub fn title(&self) -> String {
+        humanize(&self.name)
+    }
+}
+
+/// A technical name in words: `close_task` → "Close task", `addMember` → "Add member",
+/// `link-blocks` → "Link blocks". Underscores, hyphens and spaces separate words, and so does
+/// a capital after a lower-case letter or digit; a run of capitals stays one word (`HTTPRoute`
+/// → "HTTP route"). The first letter is a capital and the rest is as written, so an acronym
+/// keeps its case.
+pub fn humanize(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    for (at, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-' | ' ') {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        let before = at.checked_sub(1).map(|b| chars[b]);
+        let after = chars.get(at + 1).copied();
+        let starts_word = ch.is_uppercase()
+            && !word.is_empty()
+            && (before.is_some_and(|b| b.is_lowercase() || b.is_ascii_digit())
+                || (before.is_some_and(char::is_uppercase)
+                    && after.is_some_and(char::is_lowercase)));
+        if starts_word {
+            words.push(std::mem::take(&mut word));
+        }
+        word.push(ch);
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    // Words that are not all capitals read in lower case after the first.
+    let mut text = String::new();
+    for (at, word) in words.iter().enumerate() {
+        if at > 0 {
+            text.push(' ');
+        }
+        let all_capitals = word.chars().count() > 1 && word.chars().all(char::is_uppercase);
+        let word = if all_capitals {
+            word.clone()
+        } else {
+            word.to_lowercase()
+        };
+        if at == 0 {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                text.extend(first.to_uppercase());
+                text.push_str(chars.as_str());
+            }
+        } else {
+            text.push_str(&word);
+        }
+    }
+    text
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ParamDescriptor {
     pub name: String,
@@ -205,6 +270,27 @@ pub struct ParamDescriptor {
     /// The parameter may be left out.
     #[serde(default)]
     pub nullable: bool,
+}
+
+impl ParamDescriptor {
+    /// The parameter's name in words ([`humanize`]).
+    pub fn label(&self) -> String {
+        humanize(&self.name)
+    }
+
+    /// What a person types or picks for it, in words: a whole number, a date, yes or no.
+    pub fn expects(&self) -> &'static str {
+        match self.kind {
+            ParamKind::String => "text",
+            ParamKind::Bool => "true or false",
+            ParamKind::Int | ParamKind::BigInt => "a whole number",
+            ParamKind::Float => "a number",
+            ParamKind::Date => "a date, like 2026-12-31",
+            ParamKind::DateTime => "a date and time, like 2026-12-31T09:00:00Z",
+            ParamKind::List => "a list, one value per line",
+            ParamKind::Blob | ParamKind::Vector | ParamKind::Other => "a value",
+        }
+    }
 }
 
 /// A stored-query parameter's kind, as the catalog names it. One Studio does not know
@@ -1002,6 +1088,23 @@ pub struct PreconditionFailureOutput {
     pub expected: String,
     #[serde(default)]
     pub actual: Option<String>,
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::humanize;
+
+    /// Spec 060: a technical name reads as words, never guessed further than its spelling.
+    #[test]
+    fn names_read_as_words() {
+        assert_eq!(humanize("outstanding_tasks"), "Outstanding tasks");
+        assert_eq!(humanize("addMember"), "Add member");
+        assert_eq!(humanize("link-blocks"), "Link blocks");
+        assert_eq!(humanize("HTTPRoute"), "HTTP route");
+        assert_eq!(humanize("close"), "Close");
+        assert_eq!(humanize("tasks_by_owner2"), "Tasks by owner2");
+        assert_eq!(humanize("__"), "");
+    }
 }
 
 #[cfg(test)]

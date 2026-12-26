@@ -385,6 +385,8 @@ enum Row {
     /// A stored query the server serves for this graph.
     Stored {
         action: Opens,
+        /// The technical name, which the row's detail line gives.
+        name: String,
         mutation: bool,
         description: Option<String>,
     },
@@ -681,6 +683,7 @@ impl CommandPalette {
                     // By the tab, not its title: two files of one name are two tabs.
                     key: format!("query-tab:{}", id.as_u64()),
                     group: Group::Query,
+                    also: String::new(),
                 });
                 rows.push(Row::Tab { id, first_line });
             }
@@ -813,6 +816,7 @@ impl CommandPalette {
                     label: name,
                     key: format!("query-file:{path}"),
                     group: Group::Query,
+                    also: String::new(),
                 };
                 let opens = path.clone();
                 let row = Row::Saved {
@@ -1048,6 +1052,7 @@ impl CommandPalette {
                 label: shown,
                 key: node_key(type_name, &hit.id),
                 group: Group::Node,
+                also: String::new(),
             });
             self.rows.push(Row::Node {
                 action: {
@@ -1077,6 +1082,7 @@ impl CommandPalette {
                 label: format!("More in {type_name}…"),
                 key: format!("{MORE_IN}{type_name}"),
                 group: Group::Node,
+                also: String::new(),
             });
             self.rows.push(Row::MoreIn {
                 type_name: type_name.clone(),
@@ -1090,6 +1096,7 @@ impl CommandPalette {
                 label: format!("{type_name} could not be searched"),
                 key: format!("{RETRY}{type_name}"),
                 group: Group::Node,
+                also: String::new(),
             });
             self.rows.push(Row::Retry {
                 type_name: type_name.clone(),
@@ -1577,9 +1584,9 @@ impl CommandPalette {
             } => muted(format!("view · {query}")),
             Row::View { type_name, .. } => muted(format!("view · {type_name}")),
             Row::Stored { mutation, .. } => muted(if *mutation {
-                "stored · writes".into()
+                "action · changes data".into()
             } else {
-                "stored".into()
+                "question".into()
             }),
             Row::MoreIn { .. } => muted(format!("up to {NODES_EXPANDED}")),
             Row::Retry { .. } => muted("Retry".into()),
@@ -1683,11 +1690,22 @@ impl CommandPalette {
                 Some(format!("Open view: its filters, order and columns of {type_name}.").into())
             }
             Row::Stored {
-                description: Some(description),
+                name,
+                mutation,
+                description,
                 ..
-            } => Some(description.clone().into()),
-            Row::Stored { .. } => {
-                Some("Open this stored query in a tab, to run on the server.".into())
+            } => {
+                let what = match (mutation, description) {
+                    (true, Some(description)) => format!(
+                        "{description} Changes data: it asks which branch before it writes."
+                    ),
+                    (true, None) => {
+                        "Changes data: it asks which branch before it writes.".to_owned()
+                    }
+                    (false, Some(description)) => format!("{description} Shows its answer."),
+                    (false, None) => "Shows its answer.".to_owned(),
+                };
+                Some(format!("{what} Stored query {name}.").into())
             }
             Row::MoreIn { type_name } => Some(
                 format!(
@@ -1746,6 +1764,7 @@ fn add_action_rows(
             } else {
                 Group::Other
             },
+            also: String::new(),
         });
         rows.push(Row::Action {
             description: documentation.get(name).copied(),
@@ -1770,6 +1789,7 @@ fn add_branch_rows(
             label: name.clone(),
             key: format!("branch:{name}"),
             group: Group::Branch,
+            also: String::new(),
         });
         rows.push(Row::Branch {
             current: *name == session.branch,
@@ -1790,6 +1810,9 @@ fn add_stored_rows(
         name: name.to_owned(),
         view: None,
         preview: false,
+        run: false,
+        node: None,
+        at_commit: None,
     };
     if !window.is_action_available(&open(""), cx) {
         return;
@@ -1799,21 +1822,38 @@ fn add_stored_rows(
         return;
     };
     for query in queries.iter() {
+        // Found by what it is called in words, then by its technical name and what the graph
+        // says it is for (spec 060).
+        let also = [
+            Some(query.name.as_str()),
+            query.description.as_deref(),
+            query.instruction.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
         candidates.push(Candidate {
-            label: query.name.clone(),
+            label: query.title(),
             key: format!("stored-query:{}", query.name),
             group: Group::Query,
+            also,
         });
+        // A person who picks a read asked for its answer, wherever its tab opens; a write only
+        // opens, and asks which branch before it changes anything.
+        let run = !query.mutation;
         rows.push(Row::Stored {
             action: {
                 let open = open(&query.name);
                 Opens::new(move |keep| {
                     Box::new(OpenStoredQuery {
                         preview: !keep,
+                        run,
                         ..open.clone()
                     })
                 })
             },
+            name: query.name.clone(),
             mutation: query.mutation,
             description: query.description.clone(),
         });
@@ -1850,7 +1890,12 @@ fn add_view_rows(
     rows: &mut Vec<Row>,
     candidates: &mut Vec<Candidate>,
 ) {
-    let open = |id: String| OpenSavedView { id, preview: false };
+    // Choosing a view in the palette asks for its answer, in whichever tab it opens.
+    let open = |id: String| OpenSavedView {
+        id,
+        preview: false,
+        run: true,
+    };
     if !window.is_action_available(&open(String::new()), cx) {
         return;
     }
@@ -1863,6 +1908,7 @@ fn add_view_rows(
             label: view.name.clone(),
             key: format!("view:{}", view.key()),
             group: Group::View,
+            also: String::new(),
         });
         rows.push(Row::View {
             action: {
@@ -1923,6 +1969,7 @@ fn add_type_rows(
                 graph_store::EntityKind::Node => Group::NodeType,
                 graph_store::EntityKind::Edge => Group::EdgeType,
             },
+            also: String::new(),
         });
         rows.push(Row::Type {
             count: session.count_of(entity, &name),
@@ -2791,6 +2838,7 @@ mod tests {
                 Some(&OpenSavedView {
                     id: "v1".into(),
                     preview: false,
+                    run: true,
                 })
             );
         });
@@ -2825,11 +2873,71 @@ mod tests {
                     name: "people_titled".into(),
                     view: None,
                     preview: false,
+                    // Choosing a read asks for its answer; a write never runs by being opened.
+                    run: true,
+                    node: None,
+                    at_commit: None,
                 })
             );
             assert_eq!(
                 palette.selected_description().as_deref(),
-                Some("People with a title")
+                Some("People with a title Shows its answer. Stored query people_titled.")
+            );
+            let Row::Stored { action, .. } = &palette.rows[palette.matches[1].index] else {
+                panic!("a stored query's row");
+            };
+            let open = action.open(true);
+            let open = open.as_any().downcast_ref::<OpenStoredQuery>().unwrap();
+            assert!(!open.run, "a write opens and asks; it does not run");
+        });
+    }
+
+    /// Spec 060: a stored query is found by its name in words, its technical name and what the
+    /// graph says it is for; a match in the label ranks first; a write is said to change data.
+    #[gpui::test]
+    async fn stored_queries_are_found_by_title_name_and_description(cx: &mut TestAppContext) {
+        let catalog = json!([
+            {"name": "outstanding_tasks", "description": "Tasks nobody has finished"},
+            {"name": "close_task", "mutation": true, "description": "Mark one task done"},
+            {"name": "people_titled"},
+        ]);
+        let find: Find = Box::new(|_, _| (json!([]), Duration::ZERO));
+        let (session, _) = served(PEOPLE, catalog, find, cx);
+        let (palette, cx) = palette(Scope::Queries, session, cx);
+        let search = |text: &str, cx: &mut VisualTestContext| {
+            let text = text.to_owned();
+            palette.update_in(cx, |palette, window, cx| {
+                palette
+                    .query
+                    .update(cx, |query, cx| query.set_text(text, window, cx))
+            });
+            cx.run_until_parked();
+            listed(&palette, cx)
+        };
+        assert_eq!(
+            search("outstanding tasks", cx),
+            ["stored-query:outstanding_tasks"]
+        );
+        assert_eq!(search("finished", cx), ["stored-query:outstanding_tasks"]);
+        assert_eq!(search("close_task", cx), ["stored-query:close_task"]);
+        assert_eq!(
+            search("task", cx),
+            ["stored-query:close_task", "stored-query:outstanding_tasks"],
+            "a word in the label ranks above one only the description holds"
+        );
+        palette.read_with(cx, |palette, _| {
+            let titles: Vec<_> = palette
+                .matches
+                .iter()
+                .map(|ranked| palette.candidates[ranked.index].label.clone())
+                .collect();
+            assert_eq!(titles, ["Close task", "Outstanding tasks"]);
+            assert_eq!(
+                palette.selected_description().as_deref(),
+                Some(
+                    "Mark one task done Changes data: it asks which branch before it writes. \
+                     Stored query close_task."
+                )
             );
         });
     }
@@ -4099,11 +4207,13 @@ mod tests {
                 label: "Studio: toggle sidebar".into(),
                 key: "studio::ToggleSidebar".into(),
                 group: Group::Studio,
+                also: String::new(),
             },
             Candidate {
                 label: "Studio: toggle theme".into(),
                 key: "studio::ToggleTheme".into(),
                 group: Group::Studio,
+                also: String::new(),
             },
         ];
         let graph_keys: Vec<String> = (0..20)
@@ -4114,6 +4224,7 @@ mod tests {
                 label: format!("{key} · h.test"),
                 key: format!("graph:{key}"),
                 group: Group::Graph,
+                also: String::new(),
             });
         }
         let actions = vec!["studio::ToggleSidebar".to_owned()];
