@@ -51,7 +51,12 @@ impl GraphSlot<'_> {
 
     /// Shows the graph in the window: the session the window has open, moved to `branch` when
     /// one is named, else a new one on `branch` (main when none is).
-    pub(crate) fn show(self, branch: Option<String>, window: &mut Window, cx: &mut App) {
+    pub(crate) fn show(
+        self,
+        branch: Option<String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<GraphSession> {
         match self.session(cx) {
             Some(session) => {
                 if let Some(branch) = branch {
@@ -60,6 +65,7 @@ impl GraphSlot<'_> {
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.show_graph(session.entity_id(), window, cx)
                 });
+                session
             }
             None => {
                 let connection = self.connection;
@@ -67,8 +73,9 @@ impl GraphSlot<'_> {
                 let branch = branch.unwrap_or_else(|| "main".into());
                 let session = open_session(connection, self.graph, branch, cx);
                 self.workspace.update(cx, |workspace, cx| {
-                    workspace.set_session(session, window, cx)
+                    workspace.set_session(session.clone(), window, cx)
                 });
+                session
             }
         }
     }
