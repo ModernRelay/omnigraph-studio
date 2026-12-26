@@ -1223,6 +1223,14 @@ impl Connection {
         }
     }
 
+    /// Whether the server answered, and refused to list or discover its graphs to the credential
+    /// held (`GraphListing::NotAllowed`): a graph on it is then named by its id, which the
+    /// person types in (spec 058, Open by ID). A server that did not answer, or whose listing
+    /// failed, is not this: its failure is the connection's.
+    pub fn listing_denied(&self) -> bool {
+        self.state == ConnectionState::Ready && self.graphs == GraphListing::NotAllowed
+    }
+
     pub fn remember_graph(&mut self, graph_id: &str) {
         if !self.server.known_graphs.iter().any(|g| g == graph_id) {
             self.server.known_graphs.push(graph_id.to_owned());

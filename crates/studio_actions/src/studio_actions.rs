@@ -611,6 +611,9 @@ pub mod palette {
             NextScope: person(Window),
             /// Show the palette's previous scope.
             PreviousScope: person(Window),
+            /// Pin the highlighted graph at the top of Open a graph, or unpin it. A pin is a
+            /// place in the picker: it adds no graph and removes none.
+            TogglePinnedGraph: person(Window),
         ]
     );
 

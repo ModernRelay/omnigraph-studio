@@ -2,9 +2,12 @@
 //! address its source names now. The palette's Graphs scope offers them by an address's key;
 //! Studio runs them here, where its windows and what it saves of a graph are known.
 
-use gpui::{AnyWindowHandle, App, Entity};
-use graph_store::ConnectionRegistry;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{AnyWindowHandle, App, Entity, Subscription};
 use graph_store::graph_list::Address;
+use graph_store::{Connection, ConnectionRegistry, ConnectionState};
 use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
 use studio_workspace::{ToastKind, Workspace};
 
@@ -81,17 +84,50 @@ fn open_listed(
         return refuse(&workspace, message, cx);
     };
     let place = (!action.new_window).then_some(here);
+    let opened = (connection.clone(), address.clone());
     crate::graph_windows::with_graph_window(
         connection,
         address.graph,
         move |_| place,
         move |message, cx| refuse(&workspace, message, cx),
-        |slot, window, cx| {
+        move |slot, window, cx| {
             slot.show(None, window, cx);
             window.activate_window();
+            remember_when_ready(opened.0, &opened.1, cx);
         },
         cx,
     );
+}
+
+/// Puts the graph at `address` among the picker's recent graphs once its server has answered:
+/// an open that did not get that far (a refused token, a server that does not answer) is not a
+/// success and is not remembered. A graph of the environment's server is in no list and is never
+/// remembered (spec 053, rule 6; spec 058).
+fn remember_when_ready(connection: Entity<Connection>, address: &Address, cx: &mut App) {
+    if !ConnectionRegistry::global(cx).read(cx).lists(address) {
+        return;
+    }
+    let key = address.key();
+    match connection.read(cx).state {
+        ConnectionState::Ready => {
+            command_palette::graph_prefs::record_open(&key, cx);
+            return;
+        }
+        ConnectionState::Idle | ConnectionState::Connecting => {}
+        _ => return,
+    }
+    let waiting: Rc<RefCell<Option<Subscription>>> = Rc::new(RefCell::new(None));
+    let held = waiting.clone();
+    let subscription = cx.observe(&connection, move |connection, cx| {
+        match connection.read(cx).state {
+            ConnectionState::Idle | ConnectionState::Connecting => return,
+            ConnectionState::Ready => command_palette::graph_prefs::record_open(&key, cx),
+            _ => {}
+        }
+        // Answered, one way or the other: nothing more to wait for.
+        held.borrow_mut().take();
+    });
+    *waiting.borrow_mut() = Some(subscription);
 }
 
 /// Why the graph at `address` cannot leave its address now: a window has it open, or is
@@ -112,6 +148,8 @@ fn remove_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
         return refuse(workspace, message, cx);
     }
     ConnectionRegistry::global(cx).update(cx, |registry, cx| registry.remove_entry(&address, cx));
+    // A pin or a recent place for a graph the person removed would bring it back unasked.
+    command_palette::graph_prefs::forget(&address.key(), cx);
     if let Err(error) =
         crate::graph_move::delete_saved_state(&crate::graph_move::Places::real(), &address.key())
     {
