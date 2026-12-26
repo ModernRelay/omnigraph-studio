@@ -1,0 +1,6 @@
+test sign_in::tests::a_late_refusal_of_a_replaced_token_leaves_its_replacement ... ok
+test connection::tests::a_read_refused_for_its_token_asks_the_source_once ... ok
+test control_plane::tests::a_sign_in_the_control_plane_refuses_is_said_to_be_refused ... ok
+test sign_in::tests::an_ask_answered_late_takes_the_tokens_as_they_are_then ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 341 filtered out; finished in 0.19s
+full graph_store suite: test result: ok. 344 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 10.05s

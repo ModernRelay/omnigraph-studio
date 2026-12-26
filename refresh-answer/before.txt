@@ -1,0 +1,5 @@
+test sign_in::tests::a_late_refusal_of_a_replaced_token_leaves_its_replacement ... FAILED
+test sign_in::tests::an_ask_answered_late_takes_the_tokens_as_they_are_then ... FAILED
+thread 'sign_in::tests::a_late_refusal_of_a_replaced_token_leaves_its_replacement' (3545) panicked at crates/graph_store/src/sign_in.rs:4663:9:
+thread 'sign_in::tests::an_ask_answered_late_takes_the_tokens_as_they_are_then' (3546) panicked at crates/graph_store/src/sign_in.rs:4623:43:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 343 filtered out; finished in 0.07s
