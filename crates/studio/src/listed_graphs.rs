@@ -142,14 +142,20 @@ fn remember_when_opened(session: Entity<GraphSession>, address: &Address, cx: &m
 /// and stops watching when it has failed to read it, or when the session is released first:
 /// nothing watches past its answer, so no observer is left behind by an open that never ends
 /// well.
+///
+/// A graph tried by its ID is different on failure: its window keeps the session, and Refresh
+/// can read it later (a server that blipped, access granted since). It is watched until it
+/// has loaded or the session is released, and only then is it listed; a 404 never loads and
+/// saves nothing. The watch is one observer pair per open, ended by the session, as for any
+/// other.
 fn watch_open(session: Entity<GraphSession>, address: Address, cx: &mut App) {
-    fn settled(session: &Entity<GraphSession>, cx: &App) -> Option<bool> {
-        match session.read(cx).schema {
-            Loadable::Loaded(_) => Some(true),
-            Loadable::Failed(_) => Some(false),
-            Loadable::NotLoaded | Loadable::Loading => None,
-        }
-    }
+    let tried = ConnectionRegistry::try_global(cx)
+        .is_some_and(|registry| registry.read(cx).tried(&address.key()).is_some());
+    let settled = move |session: &Entity<GraphSession>, cx: &App| match session.read(cx).schema {
+        Loadable::Loaded(_) => Some(true),
+        Loadable::Failed(_) if !tried => Some(false),
+        Loadable::Failed(_) | Loadable::NotLoaded | Loadable::Loading => None,
+    };
     fn answered(address: &Address, opened: bool, cx: &mut App) {
         if !opened {
             return forget_tried(address, cx);
@@ -240,6 +246,8 @@ fn update_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+
     use gpui::TestAppContext;
 
     use super::*;
@@ -313,43 +321,118 @@ mod tests {
         assert!(recent(cx).is_empty());
     }
 
-    /// A graph typed by its ID that opens joins the list, and is remembered; one the server
-    /// does not have (404) saves nothing and is let go, as one whose window is released first.
+    /// A graph typed by its ID, tried on a server, with the session its window would show it by.
+    /// Each case runs in a test of its own: the registry is a global.
+    fn tried_graph(
+        status: Option<u16>,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<GraphSession>,
+        Entity<ConnectionRegistry>,
+        Address,
+        Box<dyn Any>,
+    ) {
+        let (session, served) =
+            graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
+        served.lock().unwrap().schema_status = status;
+        let address = address("typed");
+        let registry = cx.update(|cx| {
+            let (registry, _) = ConnectionRegistry::init_for_tests(cx);
+            registry.update(cx, |registry, cx| {
+                let connection = registry
+                    .server_connection("https://a.test", cx)
+                    .expect("a server");
+                registry.try_graph(&connection, "typed", cx);
+            });
+            registry
+        });
+        cx.update(|cx| {
+            let registry = registry.read(cx);
+            assert!(registry.tried(&address.key()).is_some());
+            assert!(!registry.lists(&address), "tried, not listed");
+            remember_when_opened(session.clone(), &address, cx);
+        });
+        cx.run_until_parked();
+        (session, registry, address, Box::new(served) as Box<dyn Any>)
+    }
+
+    /// A graph typed by its ID that opens joins the list, and is remembered.
     #[gpui::test]
-    async fn a_graph_typed_by_id_joins_the_list_only_when_it_opens(cx: &mut TestAppContext) {
-        for (status, opens) in [(None, true), (Some(404), false)] {
-            let (session, served) =
-                graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
-            served.lock().unwrap().schema_status = status;
-            let address = address("typed");
-            let registry = cx.update(|cx| {
-                let (registry, _) = ConnectionRegistry::init_for_tests(cx);
-                registry.update(cx, |registry, cx| {
-                    let connection = registry
-                        .server_connection("https://a.test", cx)
-                        .expect("a server");
-                    registry.try_graph(&connection, "typed", cx);
-                });
-                registry
+    async fn a_graph_typed_by_id_joins_the_list_when_it_opens(cx: &mut TestAppContext) {
+        let (_session, registry, address, _served) = tried_graph(None, cx);
+        cx.update(|cx| {
+            let registry = registry.read(cx);
+            assert!(registry.lists(&address));
+            assert!(registry.tried(&address.key()).is_none(), "no longer tried");
+        });
+        assert_eq!(recent(cx), [address.key()]);
+    }
+
+    /// One the server does not have (404) saves nothing, stays only tried while its window is
+    /// open (a read that failed may be read again), and is let go with the window.
+    #[gpui::test]
+    async fn a_graph_typed_by_id_the_server_does_not_have_saves_nothing(cx: &mut TestAppContext) {
+        let (session, registry, address, served) = tried_graph(Some(404), cx);
+        cx.update(|cx| {
+            let registry = registry.read(cx);
+            assert!(!registry.lists(&address));
+            assert!(registry.tried(&address.key()).is_some());
+        });
+        assert!(recent(cx).is_empty());
+        drop((session, served));
+        // Dropped entities are released at the next turn of the app.
+        cx.update(|_| {});
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let registry = registry.read(cx);
+            assert!(registry.tried(&address.key()).is_none(), "its window gone");
+            assert!(!registry.lists(&address));
+        });
+        assert!(recent(cx).is_empty());
+    }
+
+    /// A graph typed by its ID whose first read fails (a server that blipped, access not yet
+    /// granted) is listed, and remembered, once its window reads it after Refresh.
+    #[gpui::test]
+    async fn a_graph_typed_by_id_that_first_failed_is_listed_once_it_loads(
+        cx: &mut TestAppContext,
+    ) {
+        let (session, served) =
+            graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
+        served.lock().unwrap().schema_status = Some(503);
+        let address = address("typed");
+        let registry = cx.update(|cx| {
+            let (registry, _) = ConnectionRegistry::init_for_tests(cx);
+            registry.update(cx, |registry, cx| {
+                let connection = registry
+                    .server_connection("https://a.test", cx)
+                    .expect("a server");
+                registry.try_graph(&connection, "typed", cx);
             });
-            cx.update(|cx| {
-                let registry = registry.read(cx);
-                assert!(registry.tried(&address.key()).is_some());
-                assert!(!registry.lists(&address), "tried, not listed");
-                remember_when_opened(session.clone(), &address, cx);
-            });
-            cx.run_until_parked();
-            cx.update(|cx| {
-                let registry = registry.read(cx);
-                assert_eq!(registry.lists(&address), opens, "{status:?}");
-                assert!(
-                    registry.tried(&address.key()).is_none(),
-                    "settled either way"
-                );
-            });
-            assert_eq!(recent(cx), if opens { vec![address.key()] } else { vec![] });
-            cx.update(|cx| command_palette::graph_prefs::forget(&address.key(), cx));
-        }
+            registry
+        });
+        cx.update(|cx| remember_when_opened(session.clone(), &address, cx));
+        cx.run_until_parked();
+        let failed = session.read_with(cx, |session, _| {
+            matches!(session.schema, Loadable::Failed(_))
+        });
+        assert!(failed, "the first read failed");
+        cx.update(|cx| {
+            let registry = registry.read(cx);
+            assert!(!registry.lists(&address));
+            assert!(registry.tried(&address.key()).is_some(), "still tried");
+        });
+        assert!(recent(cx).is_empty());
+        // The server answers now: Refresh reads the schema.
+        served.lock().unwrap().schema_status = None;
+        session.update(cx, |session, cx| session.refresh(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let registry = registry.read(cx);
+            assert!(registry.lists(&address), "listed once it loaded");
+            assert!(registry.tried(&address.key()).is_none());
+        });
+        assert_eq!(recent(cx), [address.key()]);
     }
 
     /// A pin and a place in Recent follow a graph that moved to another address.

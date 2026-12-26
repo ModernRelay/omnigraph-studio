@@ -2071,6 +2071,15 @@ impl Connection {
         self.lease.as_ref().map(|lease| lease.expires_at)
     }
 
+    /// Ready, and owing the health check that fell due while nothing watched it
+    /// ([`Self::watch`] makes it at once): what a server left answered by an earlier picker is
+    /// once its interval has passed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ready_and_owing_a_check_for_tests(&mut self) {
+        self.state = ConnectionState::Ready;
+        self.check_missed = true;
+    }
+
     /// Says what a sign-in that ended left in the keychain, as a test's state.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_left_for_tests(&mut self, left: Kept) {

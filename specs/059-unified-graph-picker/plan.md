@@ -121,7 +121,12 @@ control plane, Studio looks into clusters without the person expanding them
 - **reopening**: a cluster connection that only a control plane's listing opened (no graph of the
   list and no managed target of the operator file names its cluster; `ConnectionRegistry::backs_list`)
   is not watched when a picker starts, whatever its scope (P and B included). Discovery reaches
-  it again through the window. Entering Graphs or All by Tab starts discovery at once
+  it again through the window. A cluster an earlier picker left answered (ready, refused,
+  unreachable) is counted as looked into and takes no place and no watch: watching it would send
+  its owed renewal and lapsed health check at once, and the answers would free the whole window at
+  once. Only clusters never started (idle) take places, so the window holds clusters that need
+  it; Connections' Try again is the retry of one that failed. Each connection is observed and
+  watched once however many ways reach it. Entering Graphs or All by Tab starts discovery at once
   (`set_scope`); no other notification is waited for;
 - **no sign-in or token prompt**: a control plane with no sign-in is not signed in to, a cluster's
   token is the control plane's, and a server that wants a token, a sign-in or access is marked
@@ -147,7 +152,10 @@ as "Connect <address>…" and is looked at at once) holds what is not a graph:
   what is typed is the graph's id; ↵ opens it there. The graph is only *tried*
   (`ConnectionRegistry::try_graph`): it joins the list, and Recent, once its window has read its
   schema, and is let go when that fails (404, unreadable, window failed, session released), so a
-  mistyped id saves nothing. These rows follow every row that names something the person has (a
+  mistyped id saves nothing. A first read that fails (a server that blipped, access granted
+  since) does not end the watch of a tried graph: its window keeps the session and Refresh can
+  read it, so it is listed on the first read that loads, and let go only when its session is
+  released; a 404 never loads and saves nothing. These rows follow every row that names something the person has (a
   cluster, a server, a sign-in): the text typed to find those also reads as an id, and must not
   take the highlight. No field is added: the search field takes the id, so the keyboard does not move;
 - "Make a graph on this computer", the recipe (spec 029), always, not only while the list is
@@ -252,6 +260,25 @@ its row leaves the list it lands on a row that is there. The whole list is one d
    "Your graphs" (nothing says membership). The review's suggestion to watch only graphs that
    back "a list entry, an operator target or an added server" is kept, and its alternative of
    releasing on close is not needed: the window already releases its watches on close.
+
+2. **2026-12-26, second review.** (a) A reopened Graphs or All picker still took a place, and a
+   watch, for every cluster an earlier picker left answered, so their owed checks went out
+   together and their answers freed the window at once. Such clusters now take no place
+   (`discover_clusters` passes over them and fills the window with idle ones). Observers and
+   watches are held once per connection (`GraphsState::observe`/`watch`), as discovery, a cluster
+   expanded twice and the start of the picker each reached the same connection. (b) A graph typed
+   by its ID was let go at its first failed schema read, though its window keeps the session and
+   Refresh can read it later, leaving an open graph unlisted (and not reopened at the next start,
+   nor in its window's list); it is now watched through failure and let go with its session.
+
+Validation of Correction 2 (2026-12-26):
+
+| Claim | Check | Result |
+|---|---|---|
+| A reopened Graphs, All or Tab-entered picker over answered clusters takes no place and sends at most a window of health checks | `a_reopened_graphs_picker_asks_no_more_than_its_window`, `a_reopened_all_picker_asks_no_more_than_its_window`, `tabbing_into_graphs_over_answered_clusters_asks_no_more_than_its_window` (19 clusters ready and owing a check) | Pass; all fail with the pass-over taken out |
+| Answered clusters do not starve idle ones | `answered_clusters_do_not_hold_back_those_not_yet_looked_into` (12 answered, 5 idle: 5 places, all started) | Pass |
+| One observer and one watch per connection | `a_connection_is_observed_and_watched_once` | Pass; fails with the once-guards taken out |
+| A tried graph whose first read fails is listed once Refresh loads it; a 404 saves nothing and is let go with its window | `studio` `a_graph_typed_by_id_that_first_failed_is_listed_once_it_loads`, `a_graph_typed_by_id_the_server_does_not_have_saves_nothing`, `a_graph_typed_by_id_joins_the_list_when_it_opens` | Pass; the first two fail with the old rule |
 
 Validation of Correction 1 (2026-12-26; baseline `48c13179`: `command_palette` 53 and `studio`
 90 tests passed):

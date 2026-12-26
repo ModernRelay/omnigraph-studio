@@ -4251,4 +4251,212 @@ mod tests {
             graph_prefs::PIN_CAP
         );
     }
+
+    /// A registry whose servers answer `/healthz` and refuse the rest, and the count of the
+    /// health checks they were asked.
+    fn counting_registry(cx: &mut TestAppContext) -> Arc<std::sync::atomic::AtomicUsize> {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_owned();
+            let healthy = path.ends_with("/healthz");
+            if healthy {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            async move {
+                let (status, body) = if healthy {
+                    (
+                        200,
+                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16})
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        403,
+                        json!({"error": "forbidden", "code": "forbidden"}).to_string(),
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| {
+            ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+        });
+        asked
+    }
+
+    fn places_taken(palette: &Entity<CommandPalette>, cx: &mut VisualTestContext) -> usize {
+        palette.read_with(cx, |palette, _| {
+            palette
+                .graphs
+                .as_ref()
+                .map_or(0, |graphs| graphs.places_taken())
+        })
+    }
+
+    /// Opens the connections of `plane`'s clusters, the first `ready` of which an earlier
+    /// picker left answered and owing a health check, and the rest never started.
+    fn hold_clusters(
+        plane: &Entity<graph_store::ControlPlane>,
+        ready: usize,
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for (n, cluster) in clusters.into_iter().enumerate() {
+                let connection = registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection");
+                if n < ready {
+                    connection.update(cx, |c, _| c.ready_and_owing_a_check_for_tests());
+                }
+            }
+        });
+    }
+
+    /// Reopening the Graphs or All picker over clusters an earlier one left answered sends no
+    /// more health checks than the window holds: they take no place, and their answers free
+    /// none, so the window is not refilled by the same answers it was waiting for.
+    async fn reopened_picker_asks_no_more_than_its_window(scope: Scope, cx: &mut TestAppContext) {
+        let asked = counting_registry(cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, total, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(scope, session, cx);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        let asked = asked.load(Ordering::SeqCst);
+        assert!(
+            asked <= graphs::DISCOVERY_WINDOW,
+            "{asked} health checks for {total} clusters held"
+        );
+        assert_eq!(
+            places_taken(&palette, cx),
+            0,
+            "clusters already answered take no place and no watch"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_reopened_graphs_picker_asks_no_more_than_its_window(cx: &mut TestAppContext) {
+        reopened_picker_asks_no_more_than_its_window(Scope::Graphs, cx).await;
+    }
+
+    #[gpui::test]
+    async fn a_reopened_all_picker_asks_no_more_than_its_window(cx: &mut TestAppContext) {
+        reopened_picker_asks_no_more_than_its_window(Scope::All, cx).await;
+    }
+
+    /// Entering Graphs by Tab from another scope, over the same clusters, asks no more either.
+    #[gpui::test]
+    async fn tabbing_into_graphs_over_answered_clusters_asks_no_more_than_its_window(
+        cx: &mut TestAppContext,
+    ) {
+        let asked = counting_registry(cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, total, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Nodes, session, cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.set_scope(Scope::Graphs, window, cx)
+        });
+        cx.run_until_parked();
+        let asked = asked.load(Ordering::SeqCst);
+        assert!(asked <= graphs::DISCOVERY_WINDOW, "{asked}");
+        assert_eq!(places_taken(&palette, cx), 0);
+    }
+
+    /// Clusters passed over as answered do not starve the ones that were never looked into:
+    /// more than a window of the first, and each of the rest is started, once.
+    #[gpui::test]
+    async fn answered_clusters_do_not_hold_back_those_not_yet_looked_into(cx: &mut TestAppContext) {
+        counting_registry(cx);
+        let answered = graphs::DISCOVERY_WINDOW + 4;
+        let total = answered + 5;
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, answered, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            discovery(&palette, cx).1,
+            total,
+            "every cluster accounted for once"
+        );
+        let started = cx.update(|_, cx| {
+            ConnectionRegistry::global(cx)
+                .read(cx)
+                .connections
+                .iter()
+                .filter(|c| c.read(cx).server.cluster.is_some())
+                .filter(|c| !matches!(c.read(cx).state, graph_store::ConnectionState::Idle))
+                .count()
+        });
+        assert_eq!(started, total, "the five never looked into were started");
+        assert_eq!(
+            places_taken(&palette, cx),
+            5,
+            "a place for each of those, none for the answered"
+        );
+    }
+
+    /// However many ways reach a connection (the registry's at start, a cluster discovery
+    /// starts, one asked for again), the picker holds one observer of it, and one watch.
+    #[gpui::test]
+    async fn a_connection_is_observed_and_watched_once(cx: &mut TestAppContext) {
+        counting_registry(cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        // Never started: discovery starts them, and each is already in the registry.
+        hold_clusters(&plane, 0, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        let (connections, planes) = cx.update(|_, cx| {
+            let registry = ConnectionRegistry::global(cx).read(cx);
+            (registry.connections.clone(), registry.control_planes.len())
+        });
+        let held = |cx: &mut VisualTestContext| {
+            palette.read_with(cx, |palette, _| palette.graphs.as_ref().unwrap().held())
+        };
+        assert_eq!(
+            held(cx).0,
+            1 + connections.len() + planes,
+            "the registry, each connection and each control plane, once"
+        );
+        // Asked for again, as expanding the same cluster twice does: one watch, the first time.
+        let before = held(cx).1;
+        for _ in 0..3 {
+            palette.update(cx, |palette, cx| {
+                let state = palette.graphs.as_mut().unwrap();
+                state.watch_for_tests(&connections[0], cx);
+            });
+        }
+        let after = held(cx).1;
+        assert!(after <= before + 1, "{before} then {after}");
+    }
 }

@@ -468,6 +468,9 @@ pub(crate) struct GraphsState {
     read_planes: HashSet<gpui::EntityId>,
     /// The clusters holding a place in the window now.
     discovering: std::collections::HashMap<String, Discovering>,
+    /// How many places the window has given out in all, which a picker's work is bounded by.
+    #[cfg(test)]
+    places_taken: usize,
     /// The token the chosen graph's server asks for.
     token: Entity<Editor>,
     /// The name typed for the chosen graph.
@@ -485,6 +488,12 @@ pub(crate) struct GraphsState {
     /// Keeps the health of each server and cluster listed checked while the palette shows it.
     watches: Vec<ConnectionWatch>,
     _subscriptions: Vec<Subscription>,
+    /// What is observed, and what is watched, by entity: each once however many ways reach it
+    /// (the registry's connections at start, a cluster discovery starts, one expanded, a server
+    /// found), so a reopened picker holds one observer and one watch of a connection, and a
+    /// notification refreshes the rows once.
+    observed: HashSet<gpui::EntityId>,
+    watched: HashSet<gpui::EntityId>,
 }
 
 impl GraphsState {
@@ -500,10 +509,28 @@ impl GraphsState {
             editor.set_placeholder_text("Name", window, cx);
             editor
         });
-        let mut subscriptions = Vec::new();
-        let mut watches = Vec::new();
+        let mut state = Self {
+            view: View::Graphs,
+            expanded: HashSet::new(),
+            discovered: HashSet::new(),
+            read_planes: HashSet::new(),
+            discovering: std::collections::HashMap::new(),
+            #[cfg(test)]
+            places_taken: 0,
+            token,
+            label,
+            removing: None,
+            naming: None,
+            said: None,
+            probing: None,
+            answered: None,
+            watches: Vec::new(),
+            _subscriptions: Vec::new(),
+            observed: HashSet::new(),
+            watched: HashSet::new(),
+        };
         if let Some(registry) = ConnectionRegistry::try_global(cx) {
-            subscriptions.push(cx.observe(&registry, |this, _, cx| this.refresh_graphs(cx)));
+            state.observe(&registry, cx);
             let (connections, planes) = {
                 let registry = registry.read(cx);
                 (
@@ -519,33 +546,56 @@ impl GraphsState {
             // `DISCOVERY_WINDOW` at a time.
             for connection in connections {
                 if registry.read(cx).backs_list(&connection, cx) {
-                    watches.push(connection.update(cx, |c, cx| {
-                        c.connect_if_idle(cx);
-                        c.watch(cx)
-                    }));
+                    state.watch(&connection, cx);
                 }
-                subscriptions.push(cx.observe(&connection, |this, _, cx| this.refresh_graphs(cx)));
+                state.observe(&connection, cx);
             }
             for plane in planes {
-                subscriptions.push(cx.observe(&plane, |this, _, cx| this.refresh_graphs(cx)));
+                state.observe(&plane, cx);
             }
         }
-        Self {
-            view: View::Graphs,
-            expanded: HashSet::new(),
-            discovered: HashSet::new(),
-            read_planes: HashSet::new(),
-            discovering: std::collections::HashMap::new(),
-            token,
-            label,
-            removing: None,
-            naming: None,
-            said: None,
-            probing: None,
-            answered: None,
-            watches,
-            _subscriptions: subscriptions,
+        state
+    }
+
+    /// Refreshes the rows when `entity` changes, once however often it is asked for.
+    fn observe<T: 'static>(&mut self, entity: &Entity<T>, cx: &mut Context<CommandPalette>) {
+        if self.observed.insert(entity.entity_id()) {
+            self._subscriptions
+                .push(cx.observe(entity, |this, _, cx| this.refresh_graphs(cx)));
         }
+    }
+
+    /// Starts `connection` if it has not been and keeps its health checked while the picker
+    /// shows, once however often it is asked for.
+    fn watch(&mut self, connection: &Entity<Connection>, cx: &mut Context<CommandPalette>) {
+        if self.watched.insert(connection.entity_id()) {
+            let watch = connection.update(cx, |c, cx| {
+                c.connect_if_idle(cx);
+                c.watch(cx)
+            });
+            self.watches.push(watch);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_for_tests(
+        &mut self,
+        connection: &Entity<Connection>,
+        cx: &mut Context<CommandPalette>,
+    ) {
+        self.watch(connection, cx);
+    }
+
+    /// How many observers and watches the panel holds.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, usize) {
+        (self._subscriptions.len(), self.watches.len())
+    }
+
+    /// How many places the discovery window has given out, in all.
+    #[cfg(test)]
+    pub(crate) fn places_taken(&self) -> usize {
+        self.places_taken
     }
 
     /// What the panel says of the last thing done.
@@ -1352,98 +1402,120 @@ impl CommandPalette {
                 }
             }
         }
-        let planes = registry.read(cx).control_planes.clone();
-        let mut open: Vec<(Entity<ControlPlane>, String, ClusterView, String)> = Vec::new();
-        let mut unread: Vec<Entity<ControlPlane>> = Vec::new();
-        {
-            let Some(state) = self.graphs.as_ref() else {
-                return;
-            };
-            let mut room = DISCOVERY_WINDOW.saturating_sub(state.discovering.len());
-            'planes: for plane in &planes {
-                let p = plane.read(cx);
-                if !signed_in(p) {
-                    continue;
-                }
-                let Some(Organizations::Listed(organizations)) = p.organizations() else {
-                    if p.organizations().is_none()
-                        && !state.read_planes.contains(&plane.entity_id())
-                    {
-                        unread.push(plane.clone());
-                    }
-                    continue;
+        // Clusters passed over as already answered take no place, so the pass is made again
+        // for the next: the window is filled with clusters that need looking into.
+        loop {
+            let planes = registry.read(cx).control_planes.clone();
+            let mut open: Vec<(Entity<ControlPlane>, String, ClusterView, String)> = Vec::new();
+            let mut unread: Vec<Entity<ControlPlane>> = Vec::new();
+            {
+                let Some(state) = self.graphs.as_ref() else {
+                    return;
                 };
-                for organization in organizations {
-                    let id = &organization.organization_id;
-                    let Some(Listing::Listed(listed)) = p.listing(id) else {
+                let mut room = DISCOVERY_WINDOW.saturating_sub(state.discovering.len());
+                'planes: for plane in &planes {
+                    let p = plane.read(cx);
+                    if !signed_in(p) {
+                        continue;
+                    }
+                    let Some(Organizations::Listed(organizations)) = p.organizations() else {
+                        if p.organizations().is_none()
+                            && !state.read_planes.contains(&plane.entity_id())
+                        {
+                            unread.push(plane.clone());
+                        }
                         continue;
                     };
-                    for cluster in &listed.data.clusters {
-                        if room == 0 {
-                            break 'planes;
-                        }
-                        if crate::organizations::is_purged(cluster)
-                            || cluster.data_endpoint.is_none()
-                        {
+                    for organization in organizations {
+                        let id = &organization.organization_id;
+                        let Some(Listing::Listed(listed)) = p.listing(id) else {
                             continue;
+                        };
+                        for cluster in &listed.data.clusters {
+                            if room == 0 {
+                                break 'planes;
+                            }
+                            if crate::organizations::is_purged(cluster)
+                                || cluster.data_endpoint.is_none()
+                            {
+                                continue;
+                            }
+                            let key = cluster_key(p, id, &cluster.cluster_id);
+                            if state.discovered.contains(&key) {
+                                continue;
+                            }
+                            room -= 1;
+                            open.push((plane.clone(), id.clone(), cluster.clone(), key));
                         }
-                        let key = cluster_key(p, id, &cluster.cluster_id);
-                        if state.discovered.contains(&key) {
-                            continue;
-                        }
-                        room -= 1;
-                        open.push((plane.clone(), id.clone(), cluster.clone(), key));
                     }
                 }
             }
-        }
-        if let Some(state) = self.graphs.as_mut() {
-            for plane in &unread {
-                state.read_planes.insert(plane.entity_id());
-            }
-        }
-        for plane in unread {
-            plane.update(cx, |plane, cx| plane.read_clusters(cx));
-        }
-        for (plane, organization, cluster, key) in open {
-            let connection = registry.update(cx, |registry, cx| {
-                registry.open_cluster(&plane, &organization, &cluster, cx)
-            });
             if let Some(state) = self.graphs.as_mut() {
-                state.discovered.insert(key.clone());
+                for plane in &unread {
+                    state.read_planes.insert(plane.entity_id());
+                }
             }
-            let Some(connection) = connection else {
-                continue;
-            };
-            let watch = connection.update(cx, |c, cx| {
-                c.connect_if_idle(cx);
-                c.watch(cx)
-            });
-            let held = key.clone();
-            let timeout = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(DISCOVERY_TIMEOUT).await;
-                this.update(cx, |this, cx| {
-                    if let Some(state) = this.graphs.as_mut() {
-                        state.discovering.remove(&held);
-                    }
-                    this.refresh_graphs(cx);
-                })
-                .ok();
-            });
-            let Some(state) = self.graphs.as_mut() else {
-                return;
-            };
-            state
-                ._subscriptions
-                .push(cx.observe(&connection, |this, _, cx| this.refresh_graphs(cx)));
-            state.discovering.insert(
-                key,
-                Discovering {
-                    connection,
-                    _watch: watch,
-                    _timeout: timeout,
-                },
-            );
+            for plane in unread {
+                plane.update(cx, |plane, cx| plane.read_clusters(cx));
+            }
+            let mut skipped = false;
+            for (plane, organization, cluster, key) in open {
+                let connection = registry.update(cx, |registry, cx| {
+                    registry.open_cluster(&plane, &organization, &cluster, cx)
+                });
+                if let Some(state) = self.graphs.as_mut() {
+                    state.discovered.insert(key.clone());
+                }
+                let Some(connection) = connection else {
+                    continue;
+                };
+                // A cluster an earlier picker left answered (ready, refused, unreachable) has its
+                // graphs listed or its mark held already: looking again would send its owed
+                // renewal and lapsed health check at once, and the answers would free the whole
+                // window at once, so every cluster held would be asked together. It takes no
+                // place and no watch; Connections' Try again is its retry.
+                if !matches!(
+                    connection.read(cx).state,
+                    graph_store::ConnectionState::Idle | graph_store::ConnectionState::Connecting
+                ) {
+                    skipped = true;
+                    continue;
+                }
+                let watch = connection.update(cx, |c, cx| {
+                    c.connect_if_idle(cx);
+                    c.watch(cx)
+                });
+                let held = key.clone();
+                let timeout = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(DISCOVERY_TIMEOUT).await;
+                    this.update(cx, |this, cx| {
+                        if let Some(state) = this.graphs.as_mut() {
+                            state.discovering.remove(&held);
+                        }
+                        this.refresh_graphs(cx);
+                    })
+                    .ok();
+                });
+                let Some(state) = self.graphs.as_mut() else {
+                    return;
+                };
+                state.observe(&connection, cx);
+                #[cfg(test)]
+                {
+                    state.places_taken += 1;
+                }
+                state.discovering.insert(
+                    key,
+                    Discovering {
+                        connection,
+                        _watch: watch,
+                        _timeout: timeout,
+                    },
+                );
+            }
+            if !skipped {
+                break;
+            }
         }
     }
 
@@ -1616,14 +1688,8 @@ impl CommandPalette {
                         registry.open_cluster(&plane, &organization, &cluster, cx)
                     });
                     if let Some(connection) = connection {
-                        let watch = connection.update(cx, |c, cx| {
-                            c.connect_if_idle(cx);
-                            c.watch(cx)
-                        });
-                        state.watches.push(watch);
-                        state
-                            ._subscriptions
-                            .push(cx.observe(&connection, |this, _, cx| this.refresh_graphs(cx)));
+                        state.watch(&connection, cx);
+                        state.observe(&connection, cx);
                     }
                 }
                 self.refresh_graphs(cx);
@@ -1715,12 +1781,8 @@ impl CommandPalette {
                         if let Some(connection) = connection {
                             connection.update(cx, |c, cx| c.connect_if_idle(cx));
                             if let Some(state) = this.graphs.as_mut() {
-                                state
-                                    .watches
-                                    .push(connection.update(cx, |c, cx| c.watch(cx)));
-                                state._subscriptions.push(
-                                    cx.observe(&connection, |this, _, cx| this.refresh_graphs(cx)),
-                                );
+                                state.watch(&connection, cx);
+                                state.observe(&connection, cx);
                             }
                         }
                         (
@@ -1735,9 +1797,7 @@ impl CommandPalette {
                         let plane = registry
                             .update(cx, |registry, cx| registry.add_control_plane(&route, cx));
                         if let Some((plane, state)) = plane.zip(this.graphs.as_mut()) {
-                            state
-                                ._subscriptions
-                                .push(cx.observe(&plane, |this, _, cx| this.refresh_graphs(cx)));
+                            state.observe(&plane, cx);
                         }
                         (
                             format!(
