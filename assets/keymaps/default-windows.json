@@ -380,6 +380,8 @@
       "space": "studio::ToggleInspector",
       "ctrl-enter": "studio_canvas::OpenSelectedPage",
       "f": "studio_canvas::FocusSelected",
+      "i": "studio_canvas::IsolateNeighbourhood",
+      "p": "studio_canvas::FindConnection",
       "alt-enter": "studio_canvas::FollowRelationship",
       "[": "studio_canvas::WalkBack",
       "]": "studio_canvas::WalkForward",

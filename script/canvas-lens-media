@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Record the canvas lenses (spec 058) offscreen against the development graph.
+
+    script/dev-server &                       # once, in another shell
+    script/canvas-lens-media OUT_DIR          # writes OUT_DIR/<name>.mp4, .gif and .png
+
+One short film per lens, each a real run of the snapshot tool (`crates/studio/examples/
+snapshot.rs`, its `record:` step) on synthetic data: the development graph's people, companies
+and projects. Two commits are written to it first (once; a graph that has them is left
+alone), so the comparison has something to compare: Radia Knuth (`person-000000`) gains a
+friend, a company and a project and loses another friend and her old company.
+
+Needs ffmpeg (a `drawtext` with DejaVu Sans for the captions, which `mark:` steps write) and a
+built snapshot tool: `cargo build -p studio --example snapshot`. The films are 30 fps; the
+GIFs are the same at 12 fps and 960 px, for places that cannot play a video.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SERVER = os.environ.get("OMNIGRAPH_STUDIO_SERVER", "http://127.0.0.1:8787")
+TOKEN = os.environ.get("OMNIGRAPH_STUDIO_TOKEN", "dev-token")
+GRAPH = os.environ.get("OMNIGRAPH_STUDIO_GRAPH", "knowledge")
+SNAPSHOT = os.environ.get("STUDIO_SNAPSHOT", str(ROOT / "target/debug/examples/snapshot"))
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+HEADERS = {
+    "Authorization": f"Bearer {TOKEN}",
+    "Omnigraph-Http-Api": "0.14",
+    "Content-Type": "application/json",
+}
+
+RADIA = "person-000000"
+WIRTH = "person-000005"
+DAHL = "person-000155"
+PERLMAN = "company-00014"
+ALLEN_WORKS = "company-00009"
+
+
+def call(path, body=None):
+    request = urllib.request.Request(
+        f"{SERVER}/graphs/{GRAPH}/{path}",
+        data=None if body is None else json.dumps(body).encode(),
+        headers=HEADERS,
+        method="GET" if body is None else "POST",
+    )
+    return json.load(urllib.request.urlopen(request))
+
+
+def mutate(query, params):
+    return call("mutate", {"branch": "main", "query": query, "params": params})
+
+
+def commits():
+    return call("commits?branch=main&limit=10")["commits"]
+
+
+def tell_the_story():
+    """Two commits on main, an insert and a delete (one query cannot be both)."""
+    found = call(
+        "query",
+        {
+            "query": "query a() { match { $p: Person { slug: \"person-000000\" } $p knows $q } "
+            "return { $q.slug } }",
+            "params": {},
+        },
+    )["rows"]
+    if any(row["q.slug"] == "person-000099" for row in found):
+        return
+    mutate(
+        """query story_add($p: String, $friend: String, $company: String, $project: String) {
+          insert Knows { from: $p, to: $friend }
+          insert WorksAt { from: $p, to: $company, role: "lead" }
+          insert Contributes { from: $p, to: $project, hours: 12 }
+        }""",
+        {"p": RADIA, "friend": "person-000099", "company": "company-00008", "project": "project-00039"},
+    )
+    mutate(
+        """query story_remove($p: String, $friend: String, $company: String) {
+          delete Knows where @src = $p and @dst = $friend
+          delete WorksAt where @src = $p and @dst = $company
+        }""",
+        {"p": RADIA, "friend": "person-000024", "company": "company-00002"},
+    )
+
+
+def node(type_name, id):
+    return json.dumps({"type_name": type_name, "id": id})
+
+
+def act(name, **args):
+    return f"{name}={json.dumps(args)}" if args else name
+
+
+def open_walk(depth=1, limit=8):
+    return [
+        act("studio_graph::ShowNodeOnCanvas", type_name="Person", id=RADIA),
+        "studio_canvas::ExpandNeighbourhood="
+        + json.dumps(
+            {
+                "nodes": [{"type_name": "Person", "id": RADIA}],
+                "depth": depth,
+                "limit_per_relationship": limit,
+            }
+        ),
+        "studio_canvas::FitToWindow",
+    ]
+
+
+def films(base):
+    select = lambda id: act("studio_canvas::SelectNode", type_name="Person", id=id)
+    expand = lambda *ids: "studio_canvas::ExpandNeighbourhood=" + json.dumps(
+        {"nodes": [{"type_name": "Person", "id": id} for id in ids], "limit_per_relationship": 3}
+    )
+    toggle = lambda key: act("studio_canvas::ToggleRelationship", relationship=key)
+    connect = lambda a, b: "studio_canvas::ConnectNodes=" + json.dumps(
+        {"from": {"type_name": a[0], "id": a[1]}, "to": {"type_name": b[0], "id": b[1]}}
+    )
+    return {
+        "isolate": (
+            open_walk(1) + [expand(WIRTH), "studio_canvas::FitToWindow"],
+            [
+                "mark:Select a node",
+                select(WIRTH),
+                "wait:900",
+                "mark:I isolates its neighbourhood. Nothing moves.",
+                "key:i",
+                "wait:1400",
+                "mark:I again puts everything back, view included",
+                "key:i",
+                "wait:1400",
+            ],
+        ),
+        "connection": (
+            open_walk(1) + [expand(WIRTH, DAHL), "studio_canvas::FitToWindow"],
+            [
+                "mark:Connection between two nodes, among the nodes drawn",
+                connect(("Company", PERLMAN), ("Company", ALLEN_WORKS)),
+                "wait:1800",
+                "mark:Filter out Knows: the connection is gone, and the bar says what was looked at",
+                toggle("out:Knows"),
+                "wait:1800",
+                "mark:Show it again: the connection is found again",
+                toggle("out:Knows"),
+                "wait:1800",
+            ],
+        ),
+        "filter": (
+            open_walk(1) + ["studio_canvas::FitToWindow"],
+            [
+                "mark:Place a node by hand",
+                "drag:986,474,1010,300",
+                "wait:800",
+                "mark:Filter relationships: what stays does not move",
+                toggle("out:Contributes"),
+                "wait:700",
+                toggle("in:Knows"),
+                "wait:1200",
+                "mark:Expanding while filtered: the placed node stays where it was put",
+                expand(WIRTH),
+                "wait:1400",
+                "mark:Show all relationships",
+                "studio_canvas::ShowAllRelationships",
+                "wait:1400",
+            ],
+        ),
+        "semantic-zoom": (
+            open_walk(2, 8),
+            [
+                "mark:Far: leaves of a relationship gather into a count",
+                "studio_canvas::ZoomOut",
+                "wait:1200",
+                "studio_canvas::ZoomOut",
+                "wait:1400",
+                "mark:Press a count to draw nearer to it",
+                "click:812,395",
+                "wait:1400",
+                "mark:Near: names; closer, the type above each name",
+                select(RADIA),
+                "studio_canvas::FocusSelected",
+                "wait:1400",
+                "studio_canvas::ZoomIn",
+                "wait:1400",
+            ],
+        ),
+        "compare": (
+            open_walk(1),
+            [
+                "mark:Compare with an earlier commit",
+                "click:826,88",
+                "wait:1200",
+                "click:875,154",
+                "wait:2200",
+                "mark:Green: added since. Red ghosts: gone since. Others unmoved",
+                "wait:2600",
+                "mark:Stop comparing: the ghosts leave, nothing else moves",
+                "studio_canvas::StopComparing",
+                "wait:1400",
+            ],
+        ),
+    }
+
+
+def caption_filter(timeline):
+    """A drawtext chain that shows each `mark:` step's text from its slot to the next mark's."""
+    fps = timeline["fps"]
+    marks = [(s["step"][5:], s["frame"]) for s in timeline["steps"] if s["step"].startswith("mark:")]
+    total = len(timeline["frames"])
+    parts = []
+    for index, (text, start) in enumerate(marks):
+        end = marks[index + 1][1] if index + 1 < len(marks) else total
+        safe = text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "’").replace("%", "\\%")
+        parts.append(
+            f"drawtext=fontfile={FONT}:text='{safe}':fontsize=30:fontcolor=white:"
+            f"box=1:boxcolor=0x1a1a1acc:boxborderw=14:x=(w-text_w)/2:y=h-90:"
+            f"enable='between(t,{start / fps:.3f},{end / fps:.3f})'"
+        )
+    return ",".join(parts) or "null"
+
+
+def encode(film_dir, out, name):
+    timeline = json.loads((film_dir / "timeline.json").read_text())
+    listing = film_dir / "frames.txt"
+    listing.write_text(
+        "".join(f"file '{film_dir / frame}'\nduration {1 / timeline['fps']:.6f}\n" for frame in timeline["frames"])
+    )
+    captions = caption_filter(timeline)
+    base = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(listing)]
+    scale = "scale=1440:-2:flags=lanczos"
+    subprocess.run(
+        base + ["-vf", f"{scale},{captions},format=yuv420p", "-r", "30", "-c:v", "libx264", "-crf", "20",
+                "-movflags", "+faststart", str(out / f"{name}.mp4")],
+        check=True,
+    )
+    subprocess.run(
+        base + ["-vf", f"{scale},{captions},fps=12,scale=960:-2:flags=lanczos,split[a][b];"
+                f"[a]palettegen=max_colors=96[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
+                str(out / f"{name}.gif")],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-ss", "2", "-i", str(out / f"{name}.mp4"),
+         "-frames:v", "1", str(out / f"{name}.png")],
+        check=True,
+    )
+
+
+def main():
+    out = Path(sys.argv[1] if len(sys.argv) > 1 else "canvas-lens-media").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if not shutil.which("ffmpeg"):
+        sys.exit("canvas-lens-media needs ffmpeg")
+    tell_the_story()
+    # The commit before the story's two: the seed.
+    base = commits()[2]["graph_commit_id"]
+    work = out / "frames"
+    env = {
+        **os.environ,
+        "OMNIGRAPH_STUDIO_SERVER": SERVER,
+        "OMNIGRAPH_STUDIO_TOKEN": TOKEN,
+        "OMNIGRAPH_STUDIO_GRAPH": GRAPH,
+        "SNAPSHOT_WAIT_MS": "2500",
+    }
+    only = set(sys.argv[2:])
+    for name, (setup, story) in films(base).items():
+        if only and name not in only:
+            continue
+        film = work / name
+        shutil.rmtree(film, ignore_errors=True)
+        steps = setup + [f"record:{film},fps=30,ms=700"] + story
+        subprocess.run([SNAPSHOT, str(work / f"{name}-final.png"), *steps], check=True, env=env)
+        encode(film, out, name)
+        print(f"{name}: {out / name}.mp4")
+
+
+if __name__ == "__main__":
+    main()

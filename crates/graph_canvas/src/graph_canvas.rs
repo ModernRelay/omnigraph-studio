@@ -13,8 +13,12 @@
 mod by_id;
 mod domains;
 mod layout;
+mod lens;
+mod looking;
 #[cfg(feature = "bench-support")]
 pub use layout::{explore_positions, result_like};
+#[cfg(test)]
+mod looking_tests;
 mod model;
 #[cfg(test)]
 mod motion_tests;
@@ -568,6 +572,18 @@ pub(crate) struct GraphCanvas {
     /// Nodes hidden from the canvas, with what hangs off them (`HideNodes`), until
     /// Show hidden.
     hidden: HashSet<NodeRef>,
+    /// The lenses that are on (spec 058), what they come to on the scene drawn, the marks of a
+    /// comparison with an earlier commit and the comparison itself.
+    lenses: lens::Lenses,
+    looked: Arc<lens::Resolved>,
+    marks: lens::Marks,
+    compare: Option<looking::Compare>,
+    /// Why a lens could not be turned on, until the next one is.
+    lens_note: Option<String>,
+    /// Where the view was before a lens framed what it left, which turning it off returns to.
+    view_before_lens: Option<Camera>,
+    /// The groups of leaves the last frame drew as bubbles, by place in the scene.
+    bubbles: Rc<RefCell<Vec<Vec<usize>>>>,
     /// How many times the canvas was drawn, for the drawing-cost guards (docs/drawing.md).
     #[cfg(test)]
     renders: Cell<usize>,
@@ -824,6 +840,7 @@ impl GraphCanvas {
                 ExplorationEvent::Changed => {
                     this._loaded = None;
                     cx.emit(ItemEvent::UpdateTab);
+                    this.sync_compare(cx);
                     this.owe_layout(cx);
                     this.follow_still_wanted(cx);
                     this.advance_follow(cx);
@@ -915,6 +932,13 @@ impl GraphCanvas {
             _open: None,
             _loaded: None,
             hidden: HashSet::new(),
+            lenses: lens::Lenses::default(),
+            looked: Arc::default(),
+            marks: lens::Marks::default(),
+            compare: None,
+            lens_note: None,
+            view_before_lens: None,
+            bubbles: Rc::new(RefCell::new(Vec::new())),
             scene_index: HashMap::new(),
             drawn: None,
             char_widths: CharWidths::default(),
@@ -1026,7 +1050,7 @@ impl GraphCanvas {
 
     /// The explorer's scene as the exploration stands, under the node cap; none without a
     /// schema.
-    fn explore_scene(&self, cx: &App) -> Option<Scene> {
+    fn explore_scene(&self, cx: &App) -> Option<(Scene, lens::Marks)> {
         self.session.read(cx).schema_model()?;
         let exploration = self.exploration.read(cx);
         let entries = exploration.entries();
@@ -1037,10 +1061,11 @@ impl GraphCanvas {
             let drawn = limits.entry(key.clone()).or_insert(*limit);
             *drawn = (*drawn).max(*limit);
         }
-        Some(model::without(
+        let scene = model::without(
             model::explore_scene(&entries, exploration.state(), &limits, self.node_cap(cx)),
             &self.hidden,
-        ))
+        );
+        Some(self.compared(scene, cx))
     }
 
     /// Lays the walk out when the canvas is next drawn ([`Self::layout_owed`]).
@@ -1069,14 +1094,17 @@ impl GraphCanvas {
             && self.layout_task.is_none()
             && self.next_layout.is_none()
             && !self.drag.as_ref().is_some_and(|drag| drag.moved);
-        if settled && let Some(scene) = self.explore_scene(cx) {
+        if settled && let Some((scene, marks)) = self.explore_scene(cx) {
             let root = self.exploration.read(cx).root().cloned();
-            if self.layout_key == Some((Mode::Explore, root)) && *self.scene == scene {
+            if self.layout_key == Some((Mode::Explore, root))
+                && *self.scene == scene
+                && self.marks == marks
+            {
                 self.layout_owed = false;
                 return;
             }
             self.layout_owed = false;
-            self.lay_out_explore(scene, cx);
+            self.lay_out_explore(scene, marks, cx);
             return;
         }
         self.rebuild(cx);
@@ -1104,8 +1132,8 @@ impl GraphCanvas {
             self.rebuild_schema(cx);
             return;
         }
-        if let Some(scene) = self.explore_scene(cx) {
-            self.lay_out_explore(scene, cx);
+        if let Some((scene, marks)) = self.explore_scene(cx) {
+            self.lay_out_explore(scene, marks, cx);
         }
     }
 
@@ -1132,7 +1160,8 @@ impl GraphCanvas {
 
     /// Lays out `scene`, the exploration's as it stands, off the main thread: drawn chips keep
     /// their places, and what is new grows from beside them.
-    fn lay_out_explore(&mut self, scene: Scene, cx: &mut Context<Self>) {
+    fn lay_out_explore(&mut self, scene: Scene, marks: lens::Marks, cx: &mut Context<Self>) {
+        self.marks = marks;
         let root = self.exploration.read(cx).root().cloned();
         self.lay_out_scene(scene, (Mode::Explore, root), cx);
     }
@@ -1456,7 +1485,7 @@ impl GraphCanvas {
                 .collect();
             self.reveal(&new, now, cx);
         }
-        cx.notify();
+        self.resolve_lenses(cx);
     }
 
     /// Moves the view just enough to show the chips `indices`, and zooms out as far as it
@@ -2017,6 +2046,19 @@ impl GraphCanvas {
         self.context_menu = None;
         self.settle_camera(cx);
         let hit = self.hit(event.position);
+        // From afar a bubble stands for the leaves of a relationship: a press on one draws
+        // nearer to them, as far as their chips show (semantic zoom).
+        let bubble = hit.and_then(|index| {
+            self.bubbles
+                .borrow()
+                .iter()
+                .find(|group| group.contains(&index))
+                .cloned()
+        });
+        if let Some(group) = bubble {
+            self.zoom_into(&group, cx);
+            return;
+        }
         // Chips are taken from where they are drawn: one still gliding to its place stays
         // under the pointer, rather than jumping to where it was going.
         let now = motion::now(cx);
@@ -2880,7 +2922,9 @@ impl GraphCanvas {
             .scene
             .nodes
             .iter()
-            .map(|node| node.id.clone())
+            .enumerate()
+            .filter(|(index, _)| self.is_shown(*index))
+            .map(|(_, node)| node.id.clone())
             .collect();
         cx.notify();
     }
@@ -2892,7 +2936,19 @@ impl GraphCanvas {
             return;
         }
         if self.marked.is_empty() {
-            cx.propagate();
+            // Then the lenses that look at one place: a connection, then an isolation.
+            if self.lenses.connection.take().is_some() {
+                self.lens_note = None;
+                self.resolve_lenses(cx);
+            } else if self.lenses.isolated.take().is_some() {
+                self.lens_note = None;
+                self.resolve_lenses(cx);
+                if self.lenses.hidden_relationships.is_empty() {
+                    self.restore_view(cx);
+                }
+            } else {
+                cx.propagate();
+            }
             return;
         }
         self.marked.clear();
@@ -3196,7 +3252,7 @@ impl GraphCanvas {
         // scene would leave out is not followed to. The follow ends at the last node drawn,
         // and the cap's banner says what is not drawn.
         let id = SceneId::Node(target.node.clone());
-        let (drawn, full) = self.explore_scene(cx).map_or((false, true), |scene| {
+        let (drawn, full) = self.explore_scene(cx).map_or((false, true), |(scene, _)| {
             (
                 scene.nodes.iter().any(|node| node.id == id),
                 scene.nodes.len() >= scene.cap,
@@ -3236,8 +3292,20 @@ impl GraphCanvas {
     fn move_selection(&mut self, direction: Vec2, cx: &mut Context<Self>) {
         let from = self.selected_index();
         let next = match from {
+            Some(from) if self.looked.hides_any() => {
+                // Among the chips shown: a lens never lets a key land on one it left out.
+                let shown: Vec<usize> = (0..self.positions.len())
+                    .filter(|index| self.is_shown(*index) || *index == from)
+                    .collect();
+                let places: Vec<Vec2> = shown.iter().map(|index| self.positions[*index]).collect();
+                shown
+                    .iter()
+                    .position(|index| *index == from)
+                    .and_then(|at| layout::nearest_in_direction(&places, at, direction))
+                    .map(|at| shown[at])
+            }
             Some(from) => layout::nearest_in_direction(&self.positions, from, direction),
-            None => (!self.scene.nodes.is_empty()).then_some(0),
+            None => (0..self.scene.nodes.len()).find(|index| self.is_shown(*index)),
         };
         if let Some(next) = next {
             self.select(Some(next), cx);
@@ -3273,7 +3341,12 @@ impl GraphCanvas {
             hub_dot: studio_ui::ds::surface::canvas_hub(cx),
             font: theme::theme_settings(cx).ui_font(cx).clone(),
             tints: self.session.read(cx).type_tints().clone(),
+            added: Color::Created.color(cx),
+            removed: Color::Deleted.color(cx),
+            changed: Color::Modified.color(cx),
         };
+        let looked = self.looked.clone();
+        let bubbles = self.bubbles.clone();
         let scene = self.scene.clone();
         let texts = self.texts.clone();
         let positions: Arc<Vec<Vec2>> = if self.appear.is_empty() {
@@ -3318,9 +3391,17 @@ impl GraphCanvas {
                         half_widths: &half_widths,
                         origin: to_screen(Vec2::default(), bounds, center, zoom),
                     };
+                    let look = paint::Look {
+                        shown: &looked.shown,
+                        on_path: &looked.on_path,
+                        path_lines: &looked.path_lines,
+                        chip_marks: &looked.chip_marks,
+                        line_marks: &looked.line_marks,
+                        clusters: &bubbles,
+                    };
                     paint::paint(
                         &scene, &texts, &screen, &lines, bounds, zoom, selected, &marked, hovered,
-                        opened, &palette, &chips, window, cx,
+                        opened, &look, &palette, &chips, window, cx,
                     );
                 });
             },
@@ -3441,6 +3522,8 @@ impl GraphCanvas {
         // the caption.
         let dragging = self.drag.is_some();
         let schema_root = self.render_schema_root(cx);
+        let lens_buttons = self.render_lens_buttons(cx);
+        let lens_rows = self.render_lenses(cx);
         let panel = |id: &'static str| {
             studio_ui::ds::float_bar(id, cx).when(!dragging, |bar| bar.occlude())
         };
@@ -3491,6 +3574,7 @@ impl GraphCanvas {
                             ),
                         )
                     })
+                    .children(lens_buttons)
                     .child(div().flex_1())
                     .child(
                         panel("canvas-zoom")
@@ -3546,6 +3630,7 @@ impl GraphCanvas {
                             ),
                     ),
             )
+            .children(lens_rows)
             .children(root_error.map(|message| {
                 h_flex().child(
                     panel("canvas-error")
@@ -3876,6 +3961,13 @@ impl Render for GraphCanvas {
             .on_action(cx.listener(Self::show_more_of))
             .on_action(cx.listener(Self::hide_nodes))
             .on_action(cx.listener(Self::show_hidden))
+            .on_action(cx.listener(Self::isolate_neighbourhood))
+            .on_action(cx.listener(Self::find_connection))
+            .on_action(cx.listener(Self::connect_nodes))
+            .on_action(cx.listener(Self::toggle_relationship))
+            .on_action(cx.listener(Self::show_all_relationships))
+            .on_action(cx.listener(Self::compare_with_commit))
+            .on_action(cx.listener(Self::stop_comparing))
             .on_action(cx.listener(Self::pin_nodes))
             .on_action(cx.listener(Self::unpin_nodes))
             .on_action(cx.listener(Self::reroot_here))
