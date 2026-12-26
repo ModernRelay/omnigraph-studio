@@ -3610,7 +3610,9 @@ mod tests {
     #[gpui::test]
     async fn a_graph_is_found_by_name_place_or_alias(cx: &mut TestAppContext) {
         let operator = graph_store::operator_file::OperatorFile::parse(
-            std::path::PathBuf::from("/tmp/omnigraph-test/config.yaml"),
+            std::env::temp_dir()
+                .join("omnigraph-home")
+                .join("config.yaml"),
             "version: 1\ntargets:\n  staging:\n    kind: server\n    endpoint: https://server.test/\n    \
              auth: {provider: anonymous}\n    default_graph: notes\n",
         );
@@ -3651,7 +3653,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let operator = graph_store::operator_file::OperatorFile::parse(
-            std::path::PathBuf::from("/tmp/omnigraph-test/config.yaml"),
+            std::env::temp_dir()
+                .join("omnigraph-home")
+                .join("config.yaml"),
             "version: 1\ntargets:\n  a:\n    kind: server\n    endpoint: HTTPS://Server.test:443/\n    \
              auth: {provider: anonymous}\n    default_graph: notes\n  b:\n    kind: server\n    \
              endpoint: https://other.test/\n    auth: {provider: anonymous}\n    default_graph: notes\n",
