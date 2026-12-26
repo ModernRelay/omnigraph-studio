@@ -377,7 +377,8 @@ impl GraphRow {
             GraphRow::Server { failure, .. } => {
                 (Need::Failure(failure.clone()).mark().to_owned(), true)
             }
-            GraphRow::OpenById { .. } => ("Open".into(), false),
+            GraphRow::OpenById { graph: Some(_), .. } => ("Open".into(), false),
+            GraphRow::OpenById { graph: None, .. } => (String::new(), false),
             GraphRow::AddAddress { .. } => ("Look up".into(), false),
             GraphRow::SignIn { .. } => ("Sign in".into(), false),
             GraphRow::Show(_) | GraphRow::Local => (String::new(), false),
