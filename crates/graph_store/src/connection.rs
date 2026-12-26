@@ -1223,6 +1223,14 @@ impl Connection {
         }
     }
 
+    /// Whether the server answered, and refused to list or discover its graphs to the credential
+    /// held (`GraphListing::NotAllowed`): a graph on it is then named by its id, which the
+    /// person types in (spec 059, Open by ID). A server that did not answer, or whose listing
+    /// failed, is not this: its failure is the connection's.
+    pub fn listing_denied(&self) -> bool {
+        self.state == ConnectionState::Ready && self.graphs == GraphListing::NotAllowed
+    }
+
     pub fn remember_graph(&mut self, graph_id: &str) {
         if !self.server.known_graphs.iter().any(|g| g == graph_id) {
             self.server.known_graphs.push(graph_id.to_owned());
@@ -1235,6 +1243,11 @@ impl Connection {
         if self.state == ConnectionState::Idle {
             self.connect(cx);
         }
+    }
+
+    /// Whether a read of the graph list ([`Self::list_graphs_again`]) is under way.
+    pub fn listing_in_flight(&self) -> bool {
+        self._listing.is_some()
     }
 
     /// Replaces the token with one given to it, typed in after the server refused the old one
@@ -2061,6 +2074,15 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn lease_ends(&self) -> Option<SystemTime> {
         self.lease.as_ref().map(|lease| lease.expires_at)
+    }
+
+    /// Ready, and owing the health check that fell due while nothing watched it
+    /// ([`Self::watch`] makes it at once): what a server left answered by an earlier picker is
+    /// once its interval has passed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ready_and_owing_a_check_for_tests(&mut self) {
+        self.state = ConnectionState::Ready;
+        self.check_missed = true;
     }
 
     /// Says what a sign-in that ended left in the keychain, as a test's state.

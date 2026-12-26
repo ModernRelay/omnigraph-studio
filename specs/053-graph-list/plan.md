@@ -2,7 +2,8 @@
 
 Status: built · 2026-12-04. Its `omnigraph-config` is ModernRelay/omnigraph#1664, merged as
 `140d90bd` on `main` (2026-12-09) and released in `v0.18.1` (2026-12-10), the tag Studio links.
-Corrections below.
+Corrections below. The Open a graph picker's three views (Graphs, Add, Clusters) are replaced by
+[059](../059-unified-graph-picker/plan.md)'s one list and Connections.
 
 Supersedes, once accepted: in [003](../003-connections/plan.md), servers from the CLI's targets,
 a server added through the CLI, tokens from `credentials export`, and "Links from the CLI"; in

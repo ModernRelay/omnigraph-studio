@@ -575,7 +575,8 @@
     "bindings": {
       "tab": "studio_palette::NextScope",
       "shift-tab": "studio_palette::PreviousScope",
-      "ctrl-enter": "menu::SecondaryConfirm"
+      "ctrl-enter": "menu::SecondaryConfirm",
+      "ctrl-d": "studio_palette::TogglePinnedGraph"
     }
   }
 ]
