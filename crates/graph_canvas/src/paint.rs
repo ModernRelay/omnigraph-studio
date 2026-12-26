@@ -43,6 +43,56 @@ pub(crate) struct Palette {
     pub font: Font,
     /// The tints of the graph's types, which a chip's mark is drawn in.
     pub tints: TypeTints,
+    /// A comparison of two commits: a relationship that is new, one that is gone, and one
+    /// whose neighbours changed where the chip shows none of them.
+    pub added: Hsla,
+    pub removed: Hsla,
+    pub changed: Hsla,
+}
+
+/// What the canvas's lenses (`lens.rs`) ask of a frame. Each is read off the scene as laid
+/// out, so a lens moves no chip.
+pub(crate) struct Look<'a> {
+    /// The chips shown, by place in the scene; empty shows every chip.
+    pub shown: &'a [bool],
+    /// A connection's chips and lines: while there is one, the rest of the scene is dimmed.
+    pub on_path: &'a HashSet<usize>,
+    pub path_lines: &'a HashSet<usize>,
+    /// A comparison's marks, by chip and by line; empty marks none.
+    pub chip_marks: &'a [Option<crate::lens::Mark>],
+    pub line_marks: &'a [Option<crate::lens::Mark>],
+    /// Out: the groups of chips the frame drew as one bubble from afar, by place in the scene.
+    pub clusters: &'a RefCell<Vec<Vec<usize>>>,
+}
+
+impl Look<'_> {
+    fn is_shown(&self, index: usize) -> bool {
+        self.shown.get(index).copied().unwrap_or(true)
+    }
+
+    fn dims(&self, index: usize) -> bool {
+        !self.on_path.is_empty() && !self.on_path.contains(&index)
+    }
+
+    fn chip_mark(&self, index: usize) -> Option<crate::lens::Mark> {
+        self.chip_marks.get(index).copied().flatten()
+    }
+
+    fn line_mark(&self, index: usize) -> Option<crate::lens::Mark> {
+        self.line_marks.get(index).copied().flatten()
+    }
+}
+
+/// Below this zoom the leaves of one relationship are drawn as one bubble with their count:
+/// from this far a column of thirty marks is a smear, and the number is what it says.
+const CLUSTER_BELOW: f32 = 0.34;
+/// The fewest leaves that make a bubble.
+const CLUSTER_MIN: usize = 3;
+/// From this zoom a node's chip says what type it is above its name.
+const DETAIL_FROM: f32 = 1.4;
+/// A bubble's radius for `count` leaves, in screen pixels.
+fn bubble_radius(count: usize) -> f32 {
+    (7. + 2.4 * (count as f32).sqrt()).min(26.)
 }
 
 /// The dot grid's dots, across.
@@ -350,12 +400,14 @@ pub(crate) fn paint(
     marked: &HashSet<usize>,
     hovered: Option<usize>,
     opened: Option<usize>,
+    look: &Look,
     palette: &Palette,
     chips: &RefCell<Vec<Bounds<Pixels>>>,
     window: &mut Window,
     cx: &mut App,
 ) {
     paint_dots(bounds, palette, window);
+    look.clusters.borrow_mut().clear();
     if screen.len() != scene.nodes.len() || texts.len() != scene.nodes.len() {
         return;
     }
@@ -378,6 +430,69 @@ pub(crate) fn paint(
         let root = matches!(node.kind, SceneKind::Node { root: true, .. });
         text_size < MARK_ONLY_BELOW && !focus && hovered != Some(index) && !root
     };
+    // From afar the leaves of one relationship are one bubble with their count (semantic zoom):
+    // a column of thirty marks is a smear, and the number is what it says. A chip you are on,
+    // that a lens marks, or that is open stays itself.
+    let mut bubbles: Vec<Bubble> = Vec::new();
+    let mut bubble_of: Vec<Option<usize>> = vec![None; scene.nodes.len()];
+    if zoom < CLUSTER_BELOW {
+        let mut has_child = vec![false; scene.nodes.len()];
+        for node in &scene.nodes {
+            if let Some(parent) = node.parent {
+                has_child[parent] = true;
+            }
+        }
+        let mut groups: BTreeMap<(usize, &str), Vec<usize>> = BTreeMap::new();
+        for (index, node) in scene.nodes.iter().enumerate() {
+            let (
+                SceneKind::Node {
+                    root: false,
+                    expanded: false,
+                    ..
+                },
+                Some(parent),
+            ) = (&node.kind, node.parent)
+            else {
+                continue;
+            };
+            let on = selected == Some(index)
+                || marked.contains(&index)
+                || hovered == Some(index)
+                || look.chip_mark(index).is_some()
+                || look.on_path.contains(&index);
+            if on
+                || has_child[index]
+                || !look.is_shown(index)
+                || !matches!(scene.nodes[parent].kind, SceneKind::Hub { .. })
+            {
+                continue;
+            }
+            groups
+                .entry((parent, node.color_key.as_str()))
+                .or_default()
+                .push(index);
+        }
+        for ((_, type_name), members) in groups {
+            if members.len() < CLUSTER_MIN {
+                continue;
+            }
+            let count = members.len() as f32;
+            let at = point(
+                px(members.iter().map(|m| f32::from(screen[*m].x)).sum::<f32>() / count),
+                px(members.iter().map(|m| f32::from(screen[*m].y)).sum::<f32>() / count),
+            );
+            for member in &members {
+                bubble_of[*member] = Some(bubbles.len());
+            }
+            bubbles.push(Bubble {
+                at,
+                radius: bubble_radius(members.len()),
+                tint: palette.tints.color(type_name),
+                members,
+            });
+        }
+        *look.clusters.borrow_mut() = bubbles.iter().map(|b| b.members.clone()).collect();
+    }
     // How far from its centre each node's lines meet it: its chip's side, or its mark's.
     let reach: Vec<f32> = (0..scene.nodes.len())
         .map(|index| {
@@ -439,6 +554,11 @@ pub(crate) fn paint(
     // middle however tall the name makes it.
     let mut anchor: Vec<Point<Pixels>> = screen.to_vec();
     let mut reach = reach;
+    for bubble in &bubbles {
+        for member in &bubble.members {
+            (anchor[*member], reach[*member]) = (bubble.at, bubble.radius);
+        }
+    }
     if let Some((index, open)) = &open {
         (anchor[*index], reach[*index]) = meets(open.rect);
     }
@@ -449,7 +569,14 @@ pub(crate) fn paint(
     let lit = way_back(scene, hovered);
     let mut drawn: Vec<(usize, Vec<Point<Pixels>>, Tone)> = Vec::new();
     for (index, edge) in scene.edges.iter().enumerate() {
-        let tone = line_tone(scene, edge.from, edge.to, hovered, selected, &lit);
+        if !look.is_shown(edge.from) || !look.is_shown(edge.to) {
+            continue;
+        }
+        let mut tone = line_tone(scene, edge.from, edge.to, hovered, selected, &lit);
+        // Beside a connection, the rest of the lines step back.
+        if !look.path_lines.is_empty() && !look.path_lines.contains(&index) {
+            tone.alpha = (f32::from(tone.alpha) * 0.4) as u16;
+        }
         let (parent, child) = line_ends(scene, index);
         let ends = (
             (anchor[parent], reach[parent]),
@@ -462,7 +589,33 @@ pub(crate) fn paint(
         drawn.push((index, points, tone));
     }
     window.paint_layer(|window| {
-        paint_runs(&drawn, bounds, lines.origin, palette.text, window);
+        // A connection's lines and a comparison's each in their own colour, over the rest.
+        let class = |index: usize| -> usize {
+            if look.path_lines.contains(&index) {
+                return 1;
+            }
+            match look.line_mark(index) {
+                Some(crate::lens::Mark::Added) => 2,
+                Some(crate::lens::Mark::Removed) => 3,
+                _ => 0,
+            }
+        };
+        let strong = |_: Tone| Tone {
+            alpha: 900,
+            dotted: false,
+        };
+        let mut classes: [Vec<DrawnLine>; 4] = Default::default();
+        for (index, points, tone) in &drawn {
+            let at = class(*index);
+            let tone = if at == 0 { *tone } else { strong(*tone) };
+            classes[at].push((*index, points.clone(), tone));
+        }
+        let inks = [palette.text, palette.here, palette.added, palette.removed];
+        for (lines_of, ink) in classes.iter().zip(inks) {
+            if !lines_of.is_empty() {
+                paint_runs(lines_of, bounds, lines.origin, ink, window);
+            }
+        }
         // Each line end's ring, once where ends meet, in its strongest tone; none at a mark.
         let mut rings: BTreeMap<(i64, i64), (Point<Pixels>, u16)> = BTreeMap::new();
         for (index, points, tone) in &drawn {
@@ -503,16 +656,60 @@ pub(crate) fn paint(
     let mut rects = chips.borrow_mut();
     rects.clear();
     rects.resize(scene.nodes.len(), Bounds::default());
-    for (index, node) in scene.nodes.iter().enumerate() {
-        let p = screen[index];
-        if !visible(p, 300.) {
+    // A lens marks a chip in a colour: a connection's, a comparison's.
+    let emphasis = |index: usize| -> Option<(Hsla, Hsla)> {
+        match look.chip_mark(index) {
+            Some(crate::lens::Mark::Added) => {
+                Some((palette.added, palette.added.opacity(MARK_HALO)))
+            }
+            Some(crate::lens::Mark::Removed) => {
+                Some((palette.removed, palette.removed.opacity(MARK_HALO)))
+            }
+            Some(crate::lens::Mark::Changed) => {
+                Some((palette.changed, palette.changed.opacity(MARK_HALO)))
+            }
+            None => look
+                .on_path
+                .contains(&index)
+                .then_some((palette.here, palette.here_halo)),
+        }
+    };
+    for bubble in &bubbles {
+        if !visible(bubble.at, 60.) {
             continue;
         }
+        let rect = paint_bubble(bubble, palette, &mut letters, window, cx);
+        for member in &bubble.members {
+            rects[*member] = rect;
+        }
+    }
+    for (index, node) in scene.nodes.iter().enumerate() {
+        let p = screen[index];
+        if !visible(p, 300.) || !look.is_shown(index) || bubble_of[index].is_some() {
+            continue;
+        }
+        // A ghost (a relationship gone since the earlier commit) and what a connection leaves
+        // out step back behind a veil of the canvas.
+        let veil = if look.chip_mark(index) == Some(crate::lens::Mark::Removed) {
+            Some(0.5)
+        } else if look.dims(index) {
+            Some(0.62)
+        } else {
+            None
+        };
         // A marked chip is drawn as the selected one is.
         let focus = selected == Some(index) || marked.contains(&index);
         // The pointed chip, and the chips it was reached through, lift together.
         let pointed = hovered == Some(index) || lit.contains(&index);
         if mark_only(index) {
+            if let Some((ink, _)) = emphasis(index) {
+                paint_dot(
+                    p,
+                    MARK_SIZE / 2. + 3.,
+                    ink.opacity(MARK_HALO_FROM_AFAR),
+                    window,
+                );
+            }
             rects[index] = match node.kind {
                 SceneKind::Hub { .. } | SceneKind::More { .. } | SceneKind::Note { .. } => {
                     paint_dot(p, HUB_DOT, palette.hub_dot, window)
@@ -533,6 +730,9 @@ pub(crate) fn paint(
                     )
                 }
             };
+            if let Some(veil) = veil {
+                paint_dot(p, MARK_SIZE / 2. + 3., palette.canvas.opacity(veil), window);
+            }
             continue;
         }
         // An opened chip is drawn once, opened, over its neighbours below: not also cut here,
@@ -551,18 +751,36 @@ pub(crate) fn paint(
             size,
             PillStyle {
                 fill: palette.card,
-                border: focus.then_some(palette.here),
+                border: focus
+                    .then_some(palette.here)
+                    .or(emphasis(index).map(|(ink, _)| ink)),
                 shadow: if pointed {
                     &palette.pointed
                 } else {
                     &palette.shadow
                 },
-                ring: focus.then_some(palette.here_halo),
+                ring: focus
+                    .then_some(palette.here_halo)
+                    .or(emphasis(index).map(|(_, halo)| halo)),
             },
             palette,
             window,
             cx,
         );
+        if let Some(veil) = veil {
+            window.paint_quad(quad(
+                rects[index],
+                Corners::all(px(f32::from(rects[index].size.height) / 4.)),
+                palette.canvas.opacity(veil),
+                px(0.),
+                gpui::transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
+        // Close in, a node's chip says what type it is above its name.
+        if zoom >= DETAIL_FROM && matches!(node.kind, SceneKind::Node { .. }) {
+            paint_type_caption(rects[index], &node.color_key, palette, window, cx);
+        }
     }
     // The opened chip, over its neighbours, hit where it is drawn.
     if let Some((index, open)) = &open {
@@ -586,6 +804,94 @@ pub(crate) fn paint(
         );
         rects[*index] = open.rect;
     }
+}
+
+/// How strong the halo of a lens's mark is around a chip, and around a mark from afar.
+const MARK_HALO: f32 = 0.28;
+const MARK_HALO_FROM_AFAR: f32 = 0.4;
+
+/// A line as drawn: its place in the scene, its points on screen and its tone.
+type DrawnLine = (usize, Vec<Point<Pixels>>, Tone);
+
+/// The leaves of one relationship drawn as one bubble from afar.
+struct Bubble {
+    members: Vec<usize>,
+    at: Point<Pixels>,
+    radius: f32,
+    tint: Hsla,
+}
+
+/// A bubble: a disc in the leaves' type tint with their count in it.
+fn paint_bubble(
+    bubble: &Bubble,
+    palette: &Palette,
+    letters: &mut HashMap<SharedString, ShapedLine>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Bounds<Pixels> {
+    let rect = paint_dot(bubble.at, bubble.radius, bubble.tint, window);
+    let count = SharedString::from(bubble.members.len().to_string());
+    let size_px = (bubble.radius * 1.1).clamp(MARK_SIZE, 20.);
+    let line = letters
+        .entry(count.clone())
+        .or_insert_with(|| shape_letter(&count, size_px * 16. / 9., palette, window))
+        .clone();
+    let text_size = size_px;
+    line.paint(
+        point(
+            bubble.at.x - line.width / 2.,
+            bubble.at.y - px(text_size * 0.7),
+        ),
+        px(text_size * 1.4),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    )
+    .ok();
+    rect
+}
+
+/// A muted word above a chip: what close in says of a node that its mark only hints at.
+fn paint_type_caption(
+    rect: Bounds<Pixels>,
+    text: &str,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let size_px = CHIP_TEXT * 0.8;
+    let font = Font {
+        weight: studio_ui::ds::text::weight::BODY,
+        ..palette.font.clone()
+    };
+    let text = SharedString::from(text.to_owned());
+    let line = window.text_system().shape_line(
+        text.clone(),
+        px(size_px),
+        &[TextRun {
+            len: text.len(),
+            font,
+            color: palette.muted,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    );
+    let at = point(
+        rect.center().x - line.width / 2.,
+        rect.top() - px(line_height(size_px)),
+    );
+    line.paint(
+        at,
+        px(line_height(size_px)),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    )
+    .ok();
 }
 
 /// Where lines meet a chip drawn in `rect`: at its centre's height, `reach` either side of it.

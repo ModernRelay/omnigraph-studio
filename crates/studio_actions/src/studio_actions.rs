@@ -1639,8 +1639,58 @@ pub mod canvas {
             RerootHere: person(Window).unbound(),
             /// Draw again the nodes hidden from the canvas.
             ShowHidden: person(Window).unbound(),
+            /// Show only the selected chip's neighbourhood: its relationships and the nodes
+            /// they reach. Again, show the whole canvas as it was.
+            IsolateNeighbourhood: person(Window),
+            /// Find the shortest connection between the two marked nodes among the nodes
+            /// drawn, and light its path. Again, put the canvas back.
+            FindConnection: person(Window),
+            /// Draw every relationship again after some were filtered out.
+            ShowAllRelationships: person(Window).unbound(),
+            /// Stop comparing the canvas with an earlier commit.
+            StopComparing: person(Window).unbound(),
         ]
     );
+
+    /// Find the shortest connection between two nodes among the nodes the canvas draws, and
+    /// light its path; none named, the two marked nodes.
+    #[derive(
+        Clone, Debug, Default, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action,
+    )]
+    #[action(namespace = studio_canvas)]
+    pub struct ConnectNodes {
+        #[serde(default)]
+        pub from: Option<crate::NodeId>,
+        #[serde(default)]
+        pub to: Option<crate::NodeId>,
+    }
+    entry!(ConnectNodes: person(Window).unbound());
+
+    /// Filter a relationship out of the canvas, or draw it again: the nodes only it reaches go,
+    /// and none of the others moves.
+    #[derive(
+        Clone, Debug, Default, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action,
+    )]
+    #[action(namespace = studio_canvas)]
+    pub struct ToggleRelationship {
+        /// The relationship with its direction from the node: `out:WorksAt`, `in:Knows`.
+        #[serde(default)]
+        pub relationship: String,
+    }
+    entry!(ToggleRelationship: person(Window).unbound());
+
+    /// Compare the canvas with an earlier commit: relationships added since are lit, and
+    /// those gone are drawn as ghosts. The canvas keeps the commit it is held at.
+    #[derive(
+        Clone, Debug, Default, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action,
+    )]
+    #[action(namespace = studio_canvas)]
+    pub struct CompareWithCommit {
+        /// The commit to compare with.
+        #[serde(default)]
+        pub commit: String,
+    }
+    entry!(CompareWithCommit: person(Window).unbound());
 
     /// Select a node on the canvas by its type and id, as a click does; with none
     /// named, the node it starts from.

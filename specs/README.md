@@ -75,6 +75,7 @@ Add tasks, contracts or data-model files only for large features.
 | 054 | [Deciding a branch's changes, in context](054-review-decisions/plan.md) | step 1 built 2026-12-05 |
 | 055 | [One action registry, and a control socket to it](055-action-registry/plan.md) | the registry (step 1) built; the control socket, its client and the snapshot (steps 2 to 4) removed 2026-12-19 |
 | 057 | [Update channels](057-update-channels/plan.md) | built 2026-12-18; edge installs wait on edge's key |
+| 058 | [Canvas lenses](058-canvas-lenses/plan.md) | prototype |
 
 Each plan's first line holds its full status. 012 is not scheduled: it records every Omnigraph change Studio would use, what Studio does
 without it, and which plan waits on it. Each feature plan's Deferred section names its IDs.
