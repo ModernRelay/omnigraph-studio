@@ -527,66 +527,34 @@ pub fn view_strip(views: Vec<ViewLink>, cx: &App) -> Option<AnyElement> {
     }
     Some(
         studio_ui::ds::segmented_track(cx)
-            .children(view_links(views, cx, studio_ui::ds::segment))
+            .children(views.into_iter().enumerate().map(|(index, link)| {
+                let segment =
+                    studio_ui::ds::segment(("view", index), link.kind.label(), link.current, cx);
+                match link.disabled {
+                    Some(reason) => segment
+                        .opacity(studio_ui::ds::opacity::DIMMED)
+                        .cursor_default()
+                        .tip(studio_ui::ds::tooltip(reason))
+                        .into_any_element(),
+                    None if link.current => segment.into_any_element(),
+                    None => segment
+                        .when_some(link.says, |segment, says| {
+                            segment.tip(studio_ui::ds::tooltip(says))
+                        })
+                        .on_click(move |event: &ClickEvent, window, cx| {
+                            window.dispatch_action(
+                                Box::new(OpenViewAt {
+                                    index,
+                                    beside: event.modifiers().alt,
+                                }),
+                                cx,
+                            )
+                        })
+                        .into_any_element(),
+                }
+            }))
             .into_any_element(),
     )
-}
-
-/// [`view_strip`] flat, for a toolbar with no controls of its own around it: the views as
-/// labels on the toolbar, the current one underlined. The strip is as tall as its toolbar.
-pub fn view_tabs(views: Vec<ViewLink>, cx: &App) -> Option<AnyElement> {
-    if views.len() < 2 {
-        return None;
-    }
-    Some(
-        h_flex()
-            .h_full()
-            .flex_none()
-            .children(view_links(views, cx, studio_ui::ds::flat_tab))
-            .into_any_element(),
-    )
-}
-
-/// What each view of a strip does, on the element `draw` makes for it.
-fn view_links(
-    views: Vec<ViewLink>,
-    cx: &App,
-    draw: fn(ElementId, SharedString, bool, &App) -> Stateful<Div>,
-) -> Vec<AnyElement> {
-    views
-        .into_iter()
-        .enumerate()
-        .map(|(index, link)| {
-            let segment = draw(
-                ("view", index).into(),
-                link.kind.label().into(),
-                link.current,
-                cx,
-            );
-            match link.disabled {
-                Some(reason) => segment
-                    .opacity(studio_ui::ds::opacity::DIMMED)
-                    .cursor_default()
-                    .tip(studio_ui::ds::tooltip(reason))
-                    .into_any_element(),
-                None if link.current => segment.into_any_element(),
-                None => segment
-                    .when_some(link.says, |segment, says| {
-                        segment.tip(studio_ui::ds::tooltip(says))
-                    })
-                    .on_click(move |event: &ClickEvent, window, cx| {
-                        window.dispatch_action(
-                            Box::new(OpenViewAt {
-                                index,
-                                beside: event.modifiers().alt,
-                            }),
-                            cx,
-                        )
-                    })
-                    .into_any_element(),
-            }
-        })
-        .collect()
 }
 
 /// A toolbar's eye over a node's relationships, as a tree and a node's page show it: hides the

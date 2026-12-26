@@ -3535,18 +3535,12 @@ impl GraphCanvas {
             .id("canvas-toolbar")
             .w_full()
             .overflow_hidden()
-            // The first view's label stands where the canvas's caption and the lens notes do,
-            // an edge in from the column's.
-            .pl(px(space::EDGE - space::MD))
-            .pr(px(space::EDGE))
-            .gap(px(space::SM))
-            .children(studio_workspace::view_tabs(Item::views(self, cx), cx))
+            .children(studio_workspace::view_strip(Item::views(self, cx), cx))
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .gap(px(space::SM))
-                    .pl(px(space::MD))
                     .children(schema_root)
                     // Too little room for a sentence: the overflow menu says it instead.
                     .when(tier != Tier::Narrow, |row| {

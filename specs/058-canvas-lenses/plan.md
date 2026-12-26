@@ -58,13 +58,12 @@ They are now what the page's and the tree's controls are, **one toolbar** (`ds::
 the canvas is the rest of the tab under it, so the graph area holds no control until a lens
 speaks.
 
-- Left to right: the views as flat labels with the current one underlined (`ds::flat_tab`,
-  `studio_workspace::view_tabs`; `view_strip` is unchanged for the other views), what is drawn as
-  one line of muted text that truncates (a schema canvas's root picker stays beside it), "Newer
+- Left to right: the views as the standard `studio_workspace::view_strip` (the segmented chips every
+  other view's toolbar has, History included; shared code unchanged), what is drawn as one line of muted text that truncates (a schema canvas's root picker stays beside it), "Newer
   data · Refresh" when the branch moved, Relationships and Compare, a hairline, and zoom out, Fit
-  and zoom in (Reset layout first while chips are placed by hand). No control has a fill, a
-  shadow or a pill except the hover and toggled fill of ghost buttons, and the toggled state of
-  an icon button standing for a lens that is on.
+  and zoom in (Reset layout first while chips are placed by hand). No other control has a fill,
+  a shadow or a pill except the view strip's chips, the hover and toggled fill of ghost buttons,
+  and the toggled state of an icon button standing for a lens that is on.
 - The caption (what a click does) is plain muted text bottom left: no surface, no border, no
   hitbox, so a press or drag over it is the canvas's. It wraps in a narrow pane and stops at the
   right edge. The count of nodes stays in the toolbar's sentence; moving it to the status bar
@@ -176,3 +175,13 @@ Recorded here, not in spec 012: no gap blocks this prototype.
   result stacked (medium dark), the overflow menu and its Relationships hand-off (narrow).
   `Tier::of`'s thresholds and the caption's wording are unit tests; `cargo test -p graph_canvas`
   108 pass. Films re-recorded with the new toolbar (`script/canvas-lens-media`).
+- 2026-12-26 (view strip): the toolbar's underlined labels (`ds::flat_tab`,
+  `studio_workspace::view_tabs`, `view_links`) were a second view strip, against the design
+  system's chips. Removed; `ds.rs` and `studio_workspace.rs` are as before the chrome commit, and
+  the canvas calls `view_strip`. Offscreen captures of the canvas toolbar wide light, narrow dark
+  and the overflow menu, beside the Page tab's toolbar at the same sizes: the strip is the same
+  chips (Page, Tree, Canvas, History) in the same place; the canvas keeps its sentence, buttons and
+  overflow. The underline captures are kept as `underline-*` for the before. `cargo test -p
+  graph_canvas -p studio_ui` pass; the one `studio_workspace` failure
+  (`a_state_write_that_failed_is_remembered_until_one_lands`) fails the same on the commit before
+  this change, as these runs are root and a 0500 folder does not refuse root.

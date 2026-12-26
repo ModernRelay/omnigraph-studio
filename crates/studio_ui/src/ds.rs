@@ -2860,43 +2860,6 @@ pub fn segment(
         )
 }
 
-/// One choice of a flat strip of views: a label with no fill, no shadow and no corner, the
-/// selected one in ink over a rule as thick as a tab's, the others muted until hovered. It is
-/// as tall as the toolbar it sits in, so the rule lies on the toolbar's own edge; every tab
-/// keeps a clear rule of the same thickness, so choosing one moves no label.
-pub fn flat_tab(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    cx: &App,
-) -> Stateful<Div> {
-    let ink = Color::Default.color(cx);
-    h_flex()
-        .id(id.into())
-        .h_full()
-        .flex_none()
-        .px(px(space::MD))
-        .items_center()
-        .border_b_2()
-        .border_color(if selected {
-            ink
-        } else {
-            gpui::transparent_black()
-        })
-        .cursor_pointer()
-        .child(
-            Label::new(label.into())
-                .size(LabelSize::Small)
-                .weight(text::weight::BODY)
-                .color(if selected {
-                    Color::Default
-                } else {
-                    Color::Muted
-                })
-                .single_line(),
-        )
-}
-
 /// A setting: its title (with a reset button once changed) and one-line description in a label
 /// column, and its control in a control column, as Zed's settings rows ([`SettingRow`]).
 pub fn setting_row(
