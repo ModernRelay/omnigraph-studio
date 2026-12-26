@@ -1,5 +1,5 @@
-//! What the lenses say (spec 058): one quiet card under the canvas's controls, whatever lenses
-//! are on. Each lens is a block of the same shape: an icon, a headline that gives way when the
+//! What the lenses say (spec 058): one flat band across the canvas under the toolbar, whatever
+//! lenses are on. Each lens is a block of the same shape: an icon, a headline that gives way when the
 //! card is narrow (its full text is the tooltip), a figure, the one action that takes the lens
 //! back, and under them a muted line for what it was computed from. A connection leads with its
 //! two ends and how many relationships join them; its steps, in order and each with the way the
@@ -16,10 +16,12 @@ use studio_actions::canvas::{
 };
 use studio_ui::ds::{self, Tipped, size};
 
-/// The card's width when there is room: wide enough for two names and a relationship in a step.
-const CARD_WIDTH: f32 = 520.;
-/// The room the controls above the card and the hint below it take.
-const BELOW_CONTROLS: f32 = 64.;
+/// The band's content column when there is room: wide enough for two names and a relationship
+/// in a step. The band's rules run the canvas's width; what it says stays in a column the eye
+/// can follow.
+const CARD_WIDTH: f32 = 560.;
+/// The room under the band, for the canvas and its caption.
+const BELOW_CONTROLS: f32 = 96.;
 /// The columns of a step: its number, and the relationship between its two nodes.
 const STEP_NUMBER: f32 = 18.;
 const STEP_RELATIONSHIP: f32 = 120.;
@@ -452,41 +454,47 @@ impl GraphCanvas {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let viewport = self.bounds.get().map(|bounds| bounds.size);
-        let available_width = viewport.map_or(CARD_WIDTH, |size| f32::from(size.width));
-        let width = CARD_WIDTH.min((available_width - 2. * space::EDGE).max(240.));
-        let top = (size::TOOLBAR - size::CONTROL) / 2. + size::CONTROL + space::CONTROLS;
-        let height = viewport.map(|size| (f32::from(size.height) - top - BELOW_CONTROLS).max(120.));
+        let height = viewport.map(|size| (f32::from(size.height) - BELOW_CONTROLS).max(120.));
         let dragging = self.drag.is_some();
         let divider = ds::surface::divider(cx);
 
-        let mut card = ds::float_bar("canvas-lenses", cx)
-            .when(!dragging, |card| card.occlude())
-            .h_auto()
-            .flex_col()
-            .items_stretch()
-            .gap(px(0.))
-            .py(px(space::XXS))
-            .w(px(width))
-            .when_some(height, |card, height| card.max_h(px(height)))
-            .overflow_hidden();
+        let mut column = v_flex().w_full().max_w(px(CARD_WIDTH)).min_w_0();
         let count = blocks.len();
         for (index, block) in blocks.into_iter().enumerate() {
-            card = card.child(render_block(block));
+            column = column.child(render_block(block));
             if index + 1 < count || steps.is_some() {
-                card = card.child(
-                    div()
-                        .flex_none()
-                        .h(px(size::HAIRLINE))
-                        .mx(px(space::MD))
-                        .bg(divider),
-                );
+                column = column.child(div().flex_none().h(px(size::HAIRLINE)).bg(divider));
             }
         }
         if let Some(steps) = steps {
-            card = card.child(render_steps(&steps));
+            column = column.child(render_steps(&steps));
         }
-        h_flex().child(card).into_any_element()
+        band("canvas-lenses", dragging, cx)
+            .items_start()
+            .py(px(space::XXS))
+            .when_some(height, |band, height| band.max_h(px(height)))
+            .child(column)
+            .into_any_element()
     }
+}
+
+/// A flat band across the top of the canvas, under the toolbar, for what the canvas has to say:
+/// the canvas's own ground, the toolbar's hairline under it, no shadow and no corner. It holds
+/// the pointer while it covers the canvas, and lets a drag pass.
+pub(super) fn band(id: &'static str, dragging: bool, cx: &App) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .flex_none()
+        .min_h(px(size::BAR_BUTTON + 2. * space::XS))
+        .px(px(space::EDGE))
+        .gap(px(space::MD))
+        .items_center()
+        .overflow_hidden()
+        .bg(ds::surface::canvas(cx))
+        .border_b_1()
+        .border_color(ds::surface::rule(cx))
+        .when(!dragging, |band| band.occlude())
 }
 
 /// The muted line under a connection: what it was found among, and in the ink of the text
@@ -537,7 +545,6 @@ fn render_block(block: Block) -> AnyElement {
         .min_w_0()
         .items_start()
         .gap(px(space::MD))
-        .pl(px(space::MD))
         .child(
             div()
                 .h(px(size::BAR_BUTTON))
@@ -556,7 +563,6 @@ fn render_block(block: Block) -> AnyElement {
                         .h(px(size::BAR_BUTTON - 4.))
                         .min_w_0()
                         .items_start()
-                        .pr(px(space::MD))
                         .child(detail)
                 })),
         )
@@ -624,7 +630,6 @@ fn render_steps(steps: &[Step]) -> AnyElement {
             LEAST_STEPS_HEIGHT.min(steps.len() as f32 * size::BAR_BUTTON)
         ))
         .overflow_y_scroll()
-        .px(px(space::MD))
         .py(px(space::XS))
         .child(v_flex().children(rows))
         .into_any_element()

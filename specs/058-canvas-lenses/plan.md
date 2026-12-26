@@ -49,13 +49,48 @@ say which chips are shown, and a connection is looked for among what is shown.
 | Semantic zoom | zoom | Below zoom 0.34 the leaves of one relationship gather into one bubble with their count (a press draws nearer); from 0.65 down it is marks (as before); from 1.4 a node's chip says its type above its name | |
 | Compare | the Compare button, or `CompareWithCommit` | Reads the diff from the chosen commit to the one the canvas is held at, and marks each relationship it names that the walk draws: added in green, gone as a ghost chip under its relationship (a relationship with none left gets a ghost relationship) in red | "Comparing 6ERQ5J3G → WAGA6X7G · +3 added · −2 gone · N not drawn", and "partial" when more pages remain |
 
+### Chrome: one flat toolbar, one flat band
+
+The canvas's controls were floating groups: a segmented view strip, a pill for what is drawn, a
+pill for Relationships and Compare, a pill for zoom, a caption pill, and then the lenses' card.
+They are now what the page's and the tree's controls are, **one toolbar** (`ds::toolbar`,
+`size::TOOLBAR`, the column's edge inset, a hairline under it) across the top of the tab, and
+the canvas is the rest of the tab under it, so the graph area holds no control until a lens
+speaks.
+
+- Left to right: the views as flat labels with the current one underlined (`ds::flat_tab`,
+  `studio_workspace::view_tabs`; `view_strip` is unchanged for the other views), what is drawn as
+  one line of muted text that truncates (a schema canvas's root picker stays beside it), "Newer
+  data · Refresh" when the branch moved, Relationships and Compare, a hairline, and zoom out, Fit
+  and zoom in (Reset layout first while chips are placed by hand). No control has a fill, a
+  shadow or a pill except the hover and toggled fill of ghost buttons, and the toggled state of
+  an icon button standing for a lens that is on.
+- The caption (what a click does) is plain muted text bottom left: no surface, no border, no
+  hitbox, so a press or drag over it is the canvas's. It wraps in a narrow pane and stops at the
+  right edge. The count of nodes stays in the toolbar's sentence; moving it to the status bar
+  needs the tab's facts (`Item`), which no other canvas fact uses, and is left.
+- The lenses' card is a flat **band** under the toolbar (`lens_bar::band`): the canvas's own
+  ground, a hairline under it, full width, content in a column of at most 560 px (a block is an
+  icon, a headline that gives way, a figure, the one action, and under them the muted scope; the
+  connection's steps are the same disclosure, `D`). A failed root and the cap on nodes are bands
+  of the same shape. A band covers the canvas under it and holds the pointer there (a drag
+  passes), and never changes the canvas's bounds, so a lens still moves no chip and asks for no
+  layout; it is as tall as its content, no taller than the canvas less 96 px, and scrolls inside.
+- **Width** is the canvas's own (an inspector beside it counts), in three tiers (`Tier`):
+  from 820 px labelled buttons and the sentence; from 560 px the lenses' buttons are icons with
+  the same tooltips and keys; below that the sentence and every control but the views are one
+  overflow menu (`…`: what is drawn as its header, Relationships…, Compare…, Zoom in, Zoom out,
+  Fit to window with their keys, Reset layout). Nothing is dropped; the same actions run.
+- The pointer's handlers belong to the canvas under the toolbar (`canvas-viewport`); keys and
+  actions stay on the tab, so keymaps and menus are as they were.
+
 ### How the lenses are presented
 
-Whatever lenses are on, they share **one card** under the canvas's controls (`lens_bar.rs`), a
-`float_bar` grown to rows: no pill per lens, no second pill for coverage. Each lens is a block of
+Whatever lenses are on, they share **one band** under the toolbar (`lens_bar.rs`): no pill per
+lens, no second pill for coverage. Each lens is a block of
 one shape, separated by a hairline: an icon, a headline that gives way to what is beside it (its
 full text is the tooltip), a muted figure, the one action that takes the lens back, and under
-them a muted line for what it was computed from. The card is 520 px wide, or the canvas less its
+them a muted line for what it was computed from. The column is 560 px, or the canvas less its
 edges when narrower, and never taller than the canvas; so it is the same width whether the steps
 are open or not.
 
@@ -134,3 +169,10 @@ Recorded here, not in spec 012: no gap blocks this prototype.
   for the steps' direction (against, toward and away from a relationship's owner), a step
   between two nodes without a chip, the scope's wording, and the disclosure closing with its
   connection. `script/canvas-lens-media` records the connection film with the steps.
+- 2026-12-26 (chrome): baseline captures of the floating pills (1440×900 light and dark, 760×620
+  with the inspector: the summary pill ran under the inspector and the strip clipped), then the
+  same captures of the flat toolbar: wide light and dark, narrow light and dark, medium (1280×800),
+  a connection with its steps open (wide light, narrow dark), a filter with a "no connection"
+  result stacked (medium dark), the overflow menu and its Relationships hand-off (narrow).
+  `Tier::of`'s thresholds and the caption's wording are unit tests; `cargo test -p graph_canvas`
+  108 pass. Films re-recorded with the new toolbar (`script/canvas-lens-media`).

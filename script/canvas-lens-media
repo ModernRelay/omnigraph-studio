@@ -3,6 +3,9 @@
 
     script/dev-server &                       # once, in another shell
     script/canvas-lens-media OUT_DIR          # writes OUT_DIR/<name>.mp4, .gif and .png
+    script/canvas-lens-media OUT_DIR chrome   # writes OUT_DIR/chrome/<name>.png: the canvas's
+                                              # toolbar wide, medium and narrow, light and dark,
+                                              # and with lenses on
 
 One short film per lens, each a real run of the snapshot tool (`crates/studio/examples/
 snapshot.rs`, its `record:` step) on synthetic data: the development graph's people, companies
@@ -184,7 +187,7 @@ def films(base):
                 "studio_canvas::ZoomOut",
                 "wait:1400",
                 "mark:Press a count to draw nearer to it",
-                "click:812,395",
+                "click:812,419",
                 "wait:1400",
                 "mark:Near: names; closer, the type above each name",
                 select(RADIA),
@@ -198,9 +201,9 @@ def films(base):
             open_walk(1),
             [
                 "mark:Compare with an earlier commit",
-                "click:826,88",
+                "click:952,87",
                 "wait:1200",
-                "click:875,154",
+                "click:1001,153",
                 "wait:2200",
                 "mark:Green: added since. Red ghosts: gone since. Others unmoved",
                 "wait:2600",
@@ -223,7 +226,7 @@ def caption_filter(timeline):
         safe = text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "’").replace("%", "\\%")
         parts.append(
             f"drawtext=fontfile={FONT}:text='{safe}':fontsize=30:fontcolor=white:"
-            f"box=1:boxcolor=0x1a1a1acc:boxborderw=14:x=(w-text_w)/2:y=h-90:"
+            f"box=1:boxcolor=0x1a1a1acc:boxborderw=14:x=(w-text_w)/2:y=h-140:"
             f"enable='between(t,{start / fps:.3f},{end / fps:.3f})'"
         )
     return ",".join(parts) or "null"
@@ -256,12 +259,60 @@ def encode(film_dir, out, name):
     )
 
 
+def chrome_stills(out):
+    """The canvas's chrome (spec 058, Chrome) as stills: a size and a theme each, offscreen."""
+    import tempfile
+
+    out = out / "chrome"
+    out.mkdir(parents=True, exist_ok=True)
+    open_it = open_walk(1)
+    deeper = [
+        "studio_canvas::ExpandNeighbourhood="
+        + json.dumps({"nodes": [{"type_name": "Person", "id": id} for id in (WIRTH, DAHL)],
+                      "limit_per_relationship": 3}),
+        "wait:800",
+        "studio_canvas::FitToWindow",
+    ]
+    connect = "studio_canvas::ConnectNodes=" + json.dumps(
+        {"from": {"type_name": "Company", "id": PERLMAN}, "to": {"type_name": "Company", "id": ALLEN_WORKS}}
+    )
+    knows = act("studio_canvas::ToggleRelationship", relationship="out:Knows")
+    cases = {
+        "wide-light": ("1440x900", "light", []),
+        "wide-dark": ("1440x900", "dark", []),
+        "medium-light": ("1280x800", "light", []),
+        "narrow-light": ("760x620", "light", []),
+        "narrow-dark": ("760x620", "dark", []),
+        "connection-steps-wide": ("1440x900", "light", deeper + [connect, "wait:1500", "key:d"]),
+        "connection-steps-narrow": ("760x620", "dark", deeper + [connect, "wait:1500", "key:d"]),
+        "filter-medium": ("1280x800", "dark", [knows]),
+        "overflow-menu-narrow": ("760x620", "light", ["click:508,87"]),
+    }
+    for name, (size, mode, steps) in cases.items():
+        data = tempfile.mkdtemp(prefix="canvas-chrome-")
+        Path(data, "settings.json").write_text(json.dumps({"theme": {"mode": mode}}))
+        env = {
+            **os.environ,
+            "OMNIGRAPH_STUDIO_DATA": data,
+            "OMNIGRAPH_STUDIO_SERVER": SERVER,
+            "OMNIGRAPH_STUDIO_TOKEN": TOKEN,
+            "OMNIGRAPH_STUDIO_GRAPH": GRAPH,
+            "SNAPSHOT_WAIT_MS": "2500",
+            "SNAPSHOT_SIZE": size,
+        }
+        subprocess.run([SNAPSHOT, str(out / f"{name}.png"), *open_it, "wait:800", *steps], check=True, env=env)
+        print(f"{name}: {out / name}.png")
+
+
 def main():
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "canvas-lens-media").resolve()
     out.mkdir(parents=True, exist_ok=True)
     if not shutil.which("ffmpeg"):
         sys.exit("canvas-lens-media needs ffmpeg")
     tell_the_story()
+    if "chrome" in sys.argv[2:]:
+        chrome_stills(out)
+        return
     # The commit before the story's two: the seed.
     base = commits()[2]["graph_commit_id"]
     work = out / "frames"

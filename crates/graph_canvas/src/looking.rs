@@ -566,7 +566,7 @@ impl GraphCanvas {
     }
 
     /// Shows `menu` at `at` as the canvas's context menu.
-    fn show_menu(
+    pub(super) fn show_menu(
         &mut self,
         menu: Entity<ContextMenu>,
         at: Point<Pixels>,
@@ -587,59 +587,70 @@ impl GraphCanvas {
         cx.notify();
     }
 
-    /// The Relationships and Compare buttons, shown on a walk of data.
-    pub(super) fn render_lens_buttons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The Relationships and Compare buttons, on a walk of data: labelled when the toolbar has
+    /// room, else icons with the same tooltips. Nothing on any other canvas.
+    pub(super) fn render_lens_actions(
+        &self,
+        tier: Tier,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         if self.mode() != Mode::Explore {
-            return None;
+            return Vec::new();
         }
-        let dragging = self.drag.is_some();
         let hidden = self.lenses.hidden_relationships.len();
         let comparing = self.compare.is_some();
-        Some(
-            studio_ui::ds::float_bar("canvas-lens-buttons", cx)
-                .when(!dragging, |bar| bar.occlude())
-                .child(
-                    studio_ui::ds::bar_button(
-                        "canvas-relationships",
-                        if hidden == 0 {
-                            "Relationships".to_owned()
-                        } else {
-                            format!("Relationships · {hidden} hidden")
-                        },
-                    )
-                    .tip_fn(|_, cx| {
-                        studio_ui::ds::tooltip_view(
-                            "Choose which relationships the canvas draws; nothing moves",
-                            cx,
-                        )
-                    })
-                    .on_click(cx.listener(
-                        |this, event: &gpui::ClickEvent, window, cx| {
-                            let at = event.position();
-                            this.open_relationships_menu(at, window, cx)
-                        },
-                    )),
+        let relationships_tip = |_: &mut Window, cx: &mut App| {
+            studio_ui::ds::tooltip_view(
+                "Choose which relationships the canvas draws; nothing moves",
+                cx,
+            )
+        };
+        let compare_tip = |_: &mut Window, cx: &mut App| {
+            studio_ui::ds::tooltip_view("Compare relationships with an earlier commit", cx)
+        };
+        let relationships_click = cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+            let at = event.position();
+            this.open_relationships_menu(at, window, cx)
+        });
+        let compare_click = cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+            let at = event.position();
+            this.open_compare_menu(at, window, cx)
+        });
+        if tier == Tier::Wide {
+            vec![
+                studio_ui::ds::bar_button(
+                    "canvas-relationships",
+                    if hidden == 0 {
+                        "Relationships".to_owned()
+                    } else {
+                        format!("Relationships · {hidden} hidden")
+                    },
                 )
-                .child(
-                    studio_ui::ds::bar_button(
-                        "canvas-compare-menu",
-                        if comparing { "Compare…" } else { "Compare" },
-                    )
-                    .tip_fn(|_, cx| {
-                        studio_ui::ds::tooltip_view(
-                            "Compare relationships with an earlier commit",
-                            cx,
-                        )
-                    })
-                    .on_click(cx.listener(
-                        |this, event: &gpui::ClickEvent, window, cx| {
-                            let at = event.position();
-                            this.open_compare_menu(at, window, cx)
-                        },
-                    )),
-                )
+                .tip_fn(relationships_tip)
+                .on_click(relationships_click)
                 .into_any_element(),
-        )
+                studio_ui::ds::bar_button(
+                    "canvas-compare-menu",
+                    if comparing { "Compare…" } else { "Compare" },
+                )
+                .tip_fn(compare_tip)
+                .on_click(compare_click)
+                .into_any_element(),
+            ]
+        } else {
+            vec![
+                studio_ui::ds::icon_button("canvas-relationships", IconName::Filter)
+                    .toggle_state(hidden > 0)
+                    .tip_fn(relationships_tip)
+                    .on_click(relationships_click)
+                    .into_any_element(),
+                studio_ui::ds::icon_button("canvas-compare-menu", IconName::GitCommit)
+                    .toggle_state(comparing)
+                    .tip_fn(compare_tip)
+                    .on_click(compare_click)
+                    .into_any_element(),
+            ]
+        }
     }
 }
 
