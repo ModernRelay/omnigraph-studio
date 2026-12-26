@@ -1,0 +1,17 @@
+test tests::a_reopened_all_picker_asks_no_more_than_its_window ... ok
+test tests::a_closed_picker_starts_no_more_clusters ... ok
+test tests::a_reopened_graphs_picker_asks_no_more_than_its_window ... ok
+test tests::a_reopened_picker_watches_no_more_than_its_window ... ok
+test tests::a_connection_is_observed_and_watched_once ... ok
+test tests::answered_clusters_do_not_hold_back_those_not_yet_looked_into ... ok
+test tests::clusters_that_fail_do_not_stall_the_rest ... ok
+test tests::tabbing_into_graphs_over_answered_clusters_asks_no_more_than_its_window ... ok
+test tests::silent_clusters_hold_the_window_only_for_their_time ... ok
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+test listed_graphs::tests::a_graph_typed_by_id_the_server_does_not_have_saves_nothing ... ok
+test listed_graphs::tests::a_graph_typed_by_id_joins_the_list_when_it_opens ... ok
+test listed_graphs::tests::a_graph_typed_by_id_that_first_failed_is_listed_once_it_loads ... ok
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

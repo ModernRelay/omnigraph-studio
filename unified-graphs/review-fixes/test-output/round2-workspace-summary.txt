@@ -1,0 +1,42 @@
+      1 test install::tests::a_bundle_in_a_folder_the_person_cannot_write_is_not_replaced ... FAILED
+      1 test persistence::tests::a_state_write_that_failed_is_remembered_until_one_lands ... FAILED
+      1 test result: FAILED. 105 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+      1 test result: FAILED. 62 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     28 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+      1 test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+      1 test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+      1 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+      1 test result: ok. 338 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 11.61s
+      1 test result: ok. 431 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.88s
+      1 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+      1 test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+      1 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+      1 test result: ok. 64 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.77s
+      1 test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+      1 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+      1 test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.85s
+      1 test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
+      1 test result: ok. 78 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+      1 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+      1 test result: ok. 83 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.85s
+      1 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+      1 test result: ok. 93 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.95s
+      1 test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+      1 test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+      1 test results::tests::a_diff_continues_at_its_next_page ... ok
+      1 test results::tests::a_ranked_read_says_how_it_ranked ... ok
+      1 test results::tests::a_suggested_edit_lands_in_the_editors_text ... ok
+      1 test results::tests::column_widths_follow_content_within_bounds ... ok
+      1 test results::tests::copied_cells_are_plain_text ... ok
+      1 test results::tests::details_read_as_facts ... ok
+      1 test results::tests::node_columns_become_a_graph_of_distinct_nodes_linked_by_row ... ok
+      1 test results::tests::plans_become_an_indented_list_under_tree_headers ... ok
+      1 test results::tests::server_positions_map_back_into_the_editor ... ok
+      1 test results::tests::small_formats ... ok
+      1 test results::tests::tables_fill_missing_cells_and_take_types_by_name ... ok
+      1 test results::tests::write_effects_say_what_moved ... ok
