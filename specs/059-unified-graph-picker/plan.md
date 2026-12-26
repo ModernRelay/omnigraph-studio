@@ -30,7 +30,9 @@ signing in, trying again and managing clusters stay available, in a place of the
 - VII: loudness matches cost. Discovery is silent; a server that needs the person is a mark and a
   count on the way to Connections, never a prompt.
 - VIII: Pin and Unpin are one action with a binding (`studio_palette::TogglePinnedGraph`).
-- IX: work is bounded. Discovery has at most 8 clusters in flight, each once, while the picker is open.
+- IX: work is bounded. Discovery has at most 8 clusters in flight, each once, while the picker is open,
+  and a picker watches only what something names plus that window: connections an earlier picker
+  discovered stay in the registry and are not watched again at start (Correction 1).
 - XII: the validation log.
 
 ## What exists today (checked)
@@ -79,6 +81,10 @@ still says what goes with it and asks.)
 names the operator file gives a graph (a target on the same server or cluster whose default graph
 it is, or that names no default) follow the place, muted: "notes · server.test · staging".
 
+In the All scope (K) the graphs are one group, "Graphs", among the types and commands; sections
+and place titles belong to the Graphs tab alone, since All orders graphs by label and a title per
+place would make a heading and a panel for nearly every graph.
+
 **Search** matches the whole row text, so a graph is found by its name, a word of where it lives,
 or an alias. Results rank by score, with a pinned graph and then a recent one ahead of equals.
 
@@ -112,6 +118,11 @@ control plane, Studio looks into clusters without the person expanding them
 - **cancellation**: a picker that closes stops the window: nothing not yet started is started,
   and the places held (watches, timers) are let go. A connection already started finishes by its
   own time limits and is not cancelled, since a graph opened from the picker may be using it;
+- **reopening**: a cluster connection that only a control plane's listing opened (no graph of the
+  list and no managed target of the operator file names its cluster; `ConnectionRegistry::backs_list`)
+  is not watched when a picker starts, whatever its scope (P and B included). Discovery reaches
+  it again through the window. Entering Graphs or All by Tab starts discovery at once
+  (`set_scope`); no other notification is waited for;
 - **no sign-in or token prompt**: a control plane with no sign-in is not signed in to, a cluster's
   token is the control plane's, and a server that wants a token, a sign-in or access is marked
   and counted; its fix is in Connections;
@@ -133,8 +144,12 @@ as "Connect <address>…" and is looked at at once) holds what is not a graph:
 - each signed-in control plane's organizations and clusters, a cluster's panel copying its MCP
   link, endpoint and id (cluster management, as 053's Clusters);
 - **Open by ID**, for a server that lists no graphs to the credential held (`listing_denied`):
-  what is typed is the graph's id; ↵ opens it there and keeps it in the list. No field is added: the search
-  field takes the id, so the keyboard does not move;
+  what is typed is the graph's id; ↵ opens it there. The graph is only *tried*
+  (`ConnectionRegistry::try_graph`): it joins the list, and Recent, once its window has read its
+  schema, and is let go when that fails (404, unreadable, window failed, session released), so a
+  mistyped id saves nothing. These rows follow every row that names something the person has (a
+  cluster, a server, a sign-in): the text typed to find those also reads as an id, and must not
+  take the highlight. No field is added: the search field takes the id, so the keyboard does not move;
 - "Make a graph on this computer", the recipe (spec 029), always, not only while the list is
   empty.
 
@@ -155,7 +170,12 @@ remembered. Removing a graph from the list forgets its pin and its place in Rece
   cannot be read, a refused token or an unreachable server is not an open and is not recorded. One
   observer per open watches the session, and lets go when it has answered or the session is
   released (`listed_graphs::watch_open`).
-- Up to 64 pins and 8 recents.
+- Up to 64 pins and 8 recents. A pin refused at the cap says so ("Not pinned: 64 graphs are.
+  Unpin one…"), never "Unpinned". A pin and a place in Recent follow a graph that moved to the
+  address its target names now (`graph_prefs::rekey`, beside 053's move of saved state).
+- Ranking keeps two recencies apart (`matching::Recency`): commands and types by `command-palette.json`,
+  graphs by pins then recents. A graph's use never moves a command's bonus, and a command run last
+  stays first with nothing typed in All, ahead of pinned and recent graphs.
 
 ### What stays
 
@@ -200,6 +220,7 @@ its row leaves the list it lands on a row that is there. The whole list is one d
 
 ## Validation log
 
+
 | Date | Claim | Check | Result |
 |---|---|---|---|
 | 2026-12-26 | One list holds the list's graph, the offered graph and the way to Connections; an address typed carries to Connections | `command_palette` `graphs_is_one_list_of_what_is_known_and_what_is_offered` | Pass |
@@ -219,4 +240,29 @@ its row leaves the list it lands on a row that is there. The whole list is one d
 
 ## Corrections
 
-None yet.
+1. **2026-12-26, review of #258 at `48c13179`.** (a) The bound held for the first picker of a run
+   only: `GraphsState::new` watched every registry connection, and discovered clusters stay there.
+   Now only backed connections are watched. (b) Pins and recents were prepended to the commands'
+   recent list, two keys per graph, which zeroed commands' recency bonus; the lists are separate.
+   (c) Open by ID was first in Connections and added the id before any server said it exists;
+   now last of the matching rows and only tried. (d) The Graphs tab's section titles applied in
+   All; now the Graphs tab only. (e) Tab to Graphs did not start discovery; it does. (f) A moved
+   graph left its pin and recent place on the old key, and a refused pin said "Unpinned"; pins
+   are re-keyed and the refusal is its own message. Also: the All group heading is "Graphs", not
+   "Your graphs" (nothing says membership). The review's suggestion to watch only graphs that
+   back "a list entry, an operator target or an added server" is kept, and its alternative of
+   releasing on close is not needed: the window already releases its watches on close.
+
+Validation of Correction 1 (2026-12-26; baseline `48c13179`: `command_palette` 53 and `studio`
+90 tests passed):
+
+| Claim | Check | Result |
+|---|---|---|
+| A reopened picker of any scope watches at most its window and the connections something names | `a_reopened_picker_watches_no_more_than_its_window` (19 clusters held, first picker closed, a Nodes picker opened) | Pass; fails with `backs_list` always true |
+| A command's recency does not depend on graph pins and recents | `graph_use_leaves_a_commands_recency_alone`, `graphs_pinned_and_opened_do_not_outrank_what_was_run` | Pass |
+| A cluster found by name takes the highlight over Open by ID; the row follows the others | `a_cluster_found_by_name_outranks_opening_it_by_id` | Pass |
+| Open by ID saves nothing until the graph opens; a 404 saves nothing | `a_graph_is_opened_by_id_where_listing_is_denied`; `studio` `a_graph_typed_by_id_joins_the_list_only_when_it_opens` | Pass |
+| All lists graphs under one heading | `all_lists_graphs_under_one_heading` | Pass; fails with the title rule unscoped |
+| Tab to Graphs starts discovery | `entering_graphs_by_tab_starts_discovery` | Pass; fails without the call in `set_scope` |
+| A refused pin says why; a moved graph keeps its pin | `a_full_pin_list_says_why_a_graph_is_not_pinned`, `a_moved_graph_keeps_its_place`, `pins_follow_a_moved_graph` | Pass |
+| What the person sees | Offscreen snapshots before and after, synthetic servers (HTTP stand-ins, no real Omnigraph Cloud): All, Open by ID, refused pin | See #258's `…-screenshots` branch, `unified-graphs/review-fixes/` |

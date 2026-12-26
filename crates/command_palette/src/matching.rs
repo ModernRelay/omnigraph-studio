@@ -248,6 +248,38 @@ pub struct Ranked {
     pub positions: Vec<usize>,
 }
 
+/// What each kind of row is remembered by, kept apart so one kind's use never pushes another's
+/// down: the actions and types run (by candidate key, most recent first), and the graphs the
+/// person pinned or opened (by address key, pinned first, then most recent first).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Recency<'a> {
+    pub actions: &'a [String],
+    pub graphs: &'a [String],
+}
+
+impl<'a> Recency<'a> {
+    /// The place of `candidate` in the list of its kind, with that list's tier: what was run
+    /// ranks ahead of what was pinned or opened, whatever the place each holds. A graph's
+    /// candidate key is `graph:<address key>` or `offer:<address key>`.
+    fn of(&self, candidate: &Candidate) -> Option<(u8, usize)> {
+        if candidate.group == Group::Graph {
+            let key = candidate
+                .key
+                .strip_prefix("graph:")
+                .or_else(|| candidate.key.strip_prefix("offer:"))?;
+            self.graphs
+                .iter()
+                .position(|held| held == key)
+                .map(|at| (1, at))
+        } else {
+            self.actions
+                .iter()
+                .position(|held| *held == candidate.key)
+                .map(|at| (0, at))
+        }
+    }
+}
+
 /// Orders the candidates `include` keeps for a query. With no query: recently run first (most
 /// recent first), then each kind in [`Group`]'s order (the graphs and what is in the graph
 /// before the commands), each alphabetically. With a query:
@@ -255,20 +287,21 @@ pub struct Ranked {
 pub fn rank(
     candidates: &[Candidate],
     query: &str,
-    recent: &[String],
+    recent: &Recency,
     include: impl Fn(&Candidate) -> bool,
 ) -> Vec<Ranked> {
     let query = normalize_query(query);
     let pattern = Pattern::new(&query);
-    let recency = |key: &str| recent.iter().position(|r| r == key);
-    let mut rows: Vec<(f32, Option<usize>, usize, Vec<usize>)> = candidates
+    // Score with its bonus, place in its recency list, candidate index, match positions.
+    type Scored = (f32, Option<(u8, usize)>, usize, Vec<usize>);
+    let mut rows: Vec<Scored> = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| include(candidate))
         .filter_map(|(index, candidate)| {
             let found = pattern.find(&candidate.label)?;
-            let recent_at = recency(&candidate.key);
-            let bonus = recent_at.map_or(0.0, |at| 4.0 * (1.0 - (at.min(20) as f32) / 20.0));
+            let recent_at = recent.of(candidate);
+            let bonus = recent_at.map_or(0.0, |(_, at)| 4.0 * (1.0 - (at.min(20) as f32) / 20.0));
             Some((found.score + bonus, recent_at, index, found.positions))
         })
         .collect();
@@ -399,7 +432,18 @@ mod tests {
         let candidates = candidates();
         let recent = vec!["studio::ToggleSidebar".to_owned()];
         assert_eq!(
-            labels(&rank(&candidates, "", &recent, |_| true), &candidates),
+            labels(
+                &rank(
+                    &candidates,
+                    "",
+                    &Recency {
+                        actions: &recent,
+                        graphs: &[]
+                    },
+                    |_| true
+                ),
+                &candidates
+            ),
             [
                 "Studio: toggle sidebar",
                 "Person",
@@ -413,20 +457,48 @@ mod tests {
     fn a_query_ranks_by_score_with_a_bonus_for_recent_use() {
         let candidates = candidates();
         assert_eq!(
-            labels(&rank(&candidates, "se", &[], |_| true), &candidates)[0],
+            labels(
+                &rank(&candidates, "se", &Recency::default(), |_| true),
+                &candidates
+            )[0],
             "Editor: select all"
         );
         let recent = vec!["studio::ToggleSidebar".to_owned()];
-        let ranked = labels(&rank(&candidates, "s", &recent, |_| true), &candidates);
+        let ranked = labels(
+            &rank(
+                &candidates,
+                "s",
+                &Recency {
+                    actions: &recent,
+                    graphs: &[],
+                },
+                |_| true,
+            ),
+            &candidates,
+        );
         assert_eq!(ranked[0], "Studio: toggle sidebar");
         // A scope ranks only what it includes.
         let types = |c: &Candidate| c.group == Group::NodeType;
         assert_eq!(
-            labels(&rank(&candidates, "", &recent, types), &candidates),
+            labels(
+                &rank(
+                    &candidates,
+                    "",
+                    &Recency {
+                        actions: &recent,
+                        graphs: &[]
+                    },
+                    types
+                ),
+                &candidates
+            ),
             ["Person"]
         );
         assert_eq!(
-            labels(&rank(&candidates, "pers", &[], |_| true), &candidates),
+            labels(
+                &rank(&candidates, "pers", &Recency::default(), |_| true),
+                &candidates
+            ),
             ["Person"]
         );
     }

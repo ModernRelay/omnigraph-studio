@@ -59,6 +59,9 @@ pub struct ConnectionRegistry {
     /// is on yet.
     added_routes: Vec<String>,
     added_servers: Vec<String>,
+    /// Graphs typed by their ID to be opened, not yet known to exist and so not in the list
+    /// ([`Self::try_graph`]). Each leaves when its window has opened it or failed to.
+    tried: Vec<(Address, Entity<Connection>)>,
     /// Why the environment's server could not be added at start, which stays one of the
     /// [`Self::notices`] for the run.
     environment_notice: Option<String>,
@@ -313,6 +316,7 @@ impl ConnectionRegistry {
             default_route: String::new(),
             added_routes: Vec::new(),
             added_servers: Vec::new(),
+            tried: Vec::new(),
             environment_notice: None,
             notices: Vec::new(),
             http,
@@ -520,6 +524,27 @@ impl ConnectionRegistry {
     /// Whether `address` is in the list: what a source's candidate marks "In your graphs".
     pub fn lists(&self, address: &Address) -> bool {
         self.list.contains(address)
+    }
+
+    /// Whether something the person or a source named stands behind `connection`: a server
+    /// (the list's, the operator file's, typed in or the environment's), or a cluster that a graph
+    /// of the list or a managed target of the operator file names. A cluster connection that only
+    /// a control plane's listing opened (discovery, a page that expanded it) is not backed: it is
+    /// reached through a bounded window, and nothing keeps watching it when that window closes.
+    pub fn backs_list(&self, connection: &Entity<Connection>, cx: &App) -> bool {
+        let server = &connection.read(cx).server;
+        let Some(cluster) = &server.cluster else {
+            return true;
+        };
+        self.list
+            .graphs
+            .iter()
+            .any(|entry| matches!(&entry.address.at, At::Cluster(held) if held.is(cluster)))
+            || self
+                .operator
+                .managed()
+                .iter()
+                .any(|target| target.cluster.is(cluster))
     }
 
     /// Brings the control planes and the connections in line with the list and the sources:
@@ -1067,6 +1092,50 @@ impl ConnectionRegistry {
         }
         self.add_entry(entry, cx);
         address
+    }
+
+    /// Names `graph` on `connection` to be opened without listing it: a graph typed by its ID on
+    /// a server that lists none to the person's credential, which nothing says exists. Its
+    /// address either way. The graph joins the list through [`Self::keep_tried`] once a window
+    /// has read its schema, and is let go by [`Self::forget_tried`] when that fails, so a
+    /// mistyped ID saves nothing. The environment's server adds nothing, as for
+    /// [`Self::add_graph`].
+    pub fn try_graph(
+        &mut self,
+        connection: &Entity<Connection>,
+        graph: &str,
+        cx: &mut Context<Self>,
+    ) -> Address {
+        let address = Address::new(connection.read(cx).server.at(), graph);
+        if !self.list.contains(&address)
+            && connection.read(cx).server.source != ServerSource::Environment
+            && !self.tried.iter().any(|(held, _)| *held == address)
+        {
+            self.tried.push((address.clone(), connection.clone()));
+        }
+        address
+    }
+
+    /// The graph tried at `key` ([`Self::try_graph`]).
+    pub fn tried(&self, key: &str) -> Option<Address> {
+        self.tried
+            .iter()
+            .find(|(address, _)| address.key() == key)
+            .map(|(address, _)| address.clone())
+    }
+
+    /// Lists the graph tried at `address`, which a window has opened: it exists.
+    pub fn keep_tried(&mut self, address: &Address, cx: &mut Context<Self>) {
+        let Some(at) = self.tried.iter().position(|(held, _)| held == address) else {
+            return;
+        };
+        let (address, connection) = self.tried.remove(at);
+        self.add_graph(&connection, &address.graph, cx);
+    }
+
+    /// Lets go of the graph tried at `address`: it did not open, or nothing waits for it.
+    pub fn forget_tried(&mut self, address: &Address) {
+        self.tried.retain(|(held, _)| held != address);
     }
 
     /// Adds `entry` to the list, unless its address is listed, and writes the list. Whether it

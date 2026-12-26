@@ -61,7 +61,13 @@ fn served(key: &str, cx: &App) -> Option<Address> {
         .find(|address| address.key() == key)
 }
 
-/// Opens the list's graph `action` names, or one the environment's server serves: shown where a
+/// The address of the graph typed by its ID whose key is `key`, not yet in the list
+/// ([`ConnectionRegistry::try_graph`]).
+fn tried(key: &str, cx: &App) -> Option<Address> {
+    ConnectionRegistry::global(cx).read(cx).tried(key)
+}
+
+/// Opens the list's graph `action` names, a graph tried by its ID, or one the environment's server serves: shown where a
 /// window has it open or is opening with it, else opened in `workspace`'s window, `here`, or with
 /// `new_window` in a window of its own ([`crate::graph_windows::with_graph_window`]).
 fn open_listed(
@@ -70,7 +76,10 @@ fn open_listed(
     action: &OpenListedGraph,
     cx: &mut App,
 ) {
-    let Some(address) = listed(&action.key, cx).or_else(|| served(&action.key, cx)) else {
+    let Some(address) = listed(&action.key, cx)
+        .or_else(|| served(&action.key, cx))
+        .or_else(|| tried(&action.key, cx))
+    else {
         return;
     };
     let registry = ConnectionRegistry::global(cx);
@@ -81,15 +90,19 @@ fn open_listed(
             "Studio cannot reach {}: sign in to its control plane first.",
             address.graph
         );
+        forget_tried(&address, cx);
         return refuse(&workspace, message, cx);
     };
     let place = (!action.new_window).then_some(here);
-    let opened = address.clone();
+    let (opened, failed) = (address.clone(), address.clone());
     crate::graph_windows::with_graph_window(
         connection,
         address.graph,
         move |_| place,
-        move |message, cx| refuse(&workspace, message, cx),
+        move |message, cx| {
+            forget_tried(&failed, cx);
+            refuse(&workspace, message, cx)
+        },
         move |slot, window, cx| {
             let session = slot.show(None, window, cx);
             window.activate_window();
@@ -99,21 +112,37 @@ fn open_listed(
     );
 }
 
+/// Lets go of a graph tried by its ID that did not open.
+fn forget_tried(address: &Address, cx: &mut App) {
+    if let Some(registry) = ConnectionRegistry::try_global(cx) {
+        registry.update(cx, |registry, _| registry.forget_tried(address));
+    }
+}
+
 /// Puts the graph at `address` among the picker's recent graphs once it has opened: its session
 /// read the graph's schema. A server that answers but has no such graph, a graph that cannot be
 /// read, or a token refused is not an open, and is not remembered; nor is the environment's
-/// graph, which is in no list (spec 053, rule 6; spec 059).
+/// graph, which is in no list (spec 053, rule 6; spec 059). A graph tried by its ID joins the
+/// list when it opens, and not before: what was typed is not known to exist until then.
 fn remember_when_opened(session: Entity<GraphSession>, address: &Address, cx: &mut App) {
-    if !ConnectionRegistry::global(cx).read(cx).lists(address) {
-        return;
+    let registry = ConnectionRegistry::global(cx);
+    let (listed, tried) = {
+        let registry = registry.read(cx);
+        (
+            registry.lists(address),
+            registry.tried(&address.key()).is_some(),
+        )
+    };
+    if listed || tried {
+        watch_open(session, address.clone(), cx);
     }
-    watch_open(session, address.key(), cx);
 }
 
-/// Records `key` as opened when `session` has its schema, and stops watching when it has failed
-/// to read it, or when the session is released first: nothing watches past its answer, so no
-/// observer is left behind by an open that never ends well.
-fn watch_open(session: Entity<GraphSession>, key: String, cx: &mut App) {
+/// Records `address` as opened when `session` has its schema (and lists a graph tried by its ID),
+/// and stops watching when it has failed to read it, or when the session is released first:
+/// nothing watches past its answer, so no observer is left behind by an open that never ends
+/// well.
+fn watch_open(session: Entity<GraphSession>, address: Address, cx: &mut App) {
     fn settled(session: &Entity<GraphSession>, cx: &App) -> Option<bool> {
         match session.read(cx).schema {
             Loadable::Loaded(_) => Some(true),
@@ -121,29 +150,38 @@ fn watch_open(session: Entity<GraphSession>, key: String, cx: &mut App) {
             Loadable::NotLoaded | Loadable::Loading => None,
         }
     }
-    match settled(&session, cx) {
-        Some(true) => return command_palette::graph_prefs::record_open(&key, cx),
-        Some(false) => return,
-        None => {}
+    fn answered(address: &Address, opened: bool, cx: &mut App) {
+        if !opened {
+            return forget_tried(address, cx);
+        }
+        if let Some(registry) = ConnectionRegistry::try_global(cx) {
+            registry.update(cx, |registry, cx| registry.keep_tried(address, cx));
+        }
+        command_palette::graph_prefs::record_open(&address.key(), cx);
+    }
+    if let Some(opened) = settled(&session, cx) {
+        return answered(&address, opened, cx);
     }
     let watching: Rc<RefCell<Vec<Subscription>>> = Rc::default();
     let on_change = {
         let watching = watching.clone();
-        let key = key.clone();
+        let address = address.clone();
         cx.observe(&session, move |session, cx| {
             let Some(opened) = settled(&session, cx) else {
                 return;
             };
-            if opened {
-                command_palette::graph_prefs::record_open(&key, cx);
-            }
+            answered(&address, opened, cx);
             // Answered, one way or the other: nothing more to wait for.
             watching.borrow_mut().clear();
         })
     };
     let on_release = {
         let watching = watching.clone();
-        cx.observe_release(&session, move |_, _| watching.borrow_mut().clear())
+        cx.observe_release(&session, move |_, cx| {
+            // Released unanswered: a graph only tried is let go.
+            forget_tried(&address, cx);
+            watching.borrow_mut().clear()
+        })
     };
     watching.borrow_mut().extend([on_change, on_release]);
 }
@@ -187,14 +225,16 @@ fn update_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
     }
     let moved = ConnectionRegistry::global(cx)
         .update(cx, |registry, cx| registry.update_entry(&address, cx));
-    if let Some((from, to)) = moved
-        && let Err(error) = crate::graph_move::move_saved_state(
+    if let Some((from, to)) = moved {
+        // The pin and the place in Recent are the graph's, and the graph is the same one.
+        command_palette::graph_prefs::rekey(&from.key(), &to.key(), cx);
+        if let Err(error) = crate::graph_move::move_saved_state(
             &crate::graph_move::Places::real(),
             &from.key(),
             &to.key(),
-        )
-    {
-        log::warn!("Studio could not move what it kept of a graph updated: {error}");
+        ) {
+            log::warn!("Studio could not move what it kept of a graph updated: {error}");
+        }
     }
 }
 
@@ -206,6 +246,10 @@ mod tests {
 
     const SCHEMA: &str = "node Person {\n  slug: String @key\n}\n";
 
+    fn address(graph: &str) -> Address {
+        Address::server("https://a.test", graph).expect("a server address")
+    }
+
     fn recent(cx: &mut TestAppContext) -> Vec<String> {
         cx.update(|cx| command_palette::graph_prefs::recent(cx))
     }
@@ -216,19 +260,16 @@ mod tests {
     async fn a_graph_that_opened_is_remembered(cx: &mut TestAppContext) {
         let (session, _) =
             graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
-        cx.update(|cx| watch_open(session.clone(), "server:https://a.test/g".into(), cx));
+        cx.update(|cx| watch_open(session.clone(), address("g"), cx));
         assert!(
             recent(cx).is_empty(),
             "nothing is remembered before the graph is read"
         );
         cx.run_until_parked();
-        assert_eq!(recent(cx), ["server:https://a.test/g"]);
+        assert_eq!(recent(cx), [address("g").key()]);
         // Already open: remembered at once.
-        cx.update(|cx| watch_open(session, "server:https://a.test/h".into(), cx));
-        assert_eq!(
-            recent(cx),
-            ["server:https://a.test/h", "server:https://a.test/g"]
-        );
+        cx.update(|cx| watch_open(session, address("h"), cx));
+        assert_eq!(recent(cx), [address("h").key(), address("g").key()]);
     }
 
     /// A graph that did not open is not remembered, though its server answered.
@@ -240,7 +281,7 @@ mod tests {
             served.schema_status = status;
             served.schema_fails = fails;
         }
-        cx.update(|cx| watch_open(session.clone(), "server:https://a.test/g".into(), cx));
+        cx.update(|cx| watch_open(session.clone(), address("g"), cx));
         cx.run_until_parked();
         let failed = session.read_with(cx, |session, _| {
             matches!(session.schema, Loadable::Failed(_))
@@ -266,9 +307,61 @@ mod tests {
     async fn a_session_released_first_is_forgotten(cx: &mut TestAppContext) {
         let (session, _) =
             graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
-        cx.update(|cx| watch_open(session.clone(), "server:https://a.test/g".into(), cx));
+        cx.update(|cx| watch_open(session.clone(), address("g"), cx));
         drop(session);
         cx.run_until_parked();
         assert!(recent(cx).is_empty());
+    }
+
+    /// A graph typed by its ID that opens joins the list, and is remembered; one the server
+    /// does not have (404) saves nothing and is let go, as one whose window is released first.
+    #[gpui::test]
+    async fn a_graph_typed_by_id_joins_the_list_only_when_it_opens(cx: &mut TestAppContext) {
+        for (status, opens) in [(None, true), (Some(404), false)] {
+            let (session, served) =
+                graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
+            served.lock().unwrap().schema_status = status;
+            let address = address("typed");
+            let registry = cx.update(|cx| {
+                let (registry, _) = ConnectionRegistry::init_for_tests(cx);
+                registry.update(cx, |registry, cx| {
+                    let connection = registry
+                        .server_connection("https://a.test", cx)
+                        .expect("a server");
+                    registry.try_graph(&connection, "typed", cx);
+                });
+                registry
+            });
+            cx.update(|cx| {
+                let registry = registry.read(cx);
+                assert!(registry.tried(&address.key()).is_some());
+                assert!(!registry.lists(&address), "tried, not listed");
+                remember_when_opened(session.clone(), &address, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let registry = registry.read(cx);
+                assert_eq!(registry.lists(&address), opens, "{status:?}");
+                assert!(
+                    registry.tried(&address.key()).is_none(),
+                    "settled either way"
+                );
+            });
+            assert_eq!(recent(cx), if opens { vec![address.key()] } else { vec![] });
+            cx.update(|cx| command_palette::graph_prefs::forget(&address.key(), cx));
+        }
+    }
+
+    /// A pin and a place in Recent follow a graph that moved to another address.
+    #[gpui::test]
+    async fn pins_follow_a_moved_graph(cx: &mut TestAppContext) {
+        let (from, to) = (address("old"), address("new"));
+        cx.update(|cx| {
+            command_palette::graph_prefs::toggle_pin(&from.key(), cx);
+            command_palette::graph_prefs::record_open(&from.key(), cx);
+            command_palette::graph_prefs::rekey(&from.key(), &to.key(), cx);
+            assert_eq!(command_palette::graph_prefs::pinned(cx), [to.key()]);
+            assert_eq!(command_palette::graph_prefs::recent(cx), [to.key()]);
+        });
     }
 }

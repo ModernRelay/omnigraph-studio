@@ -114,22 +114,60 @@ pub fn recent(cx: &App) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What [`toggle_pin`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pinning {
+    Pinned,
+    Unpinned,
+    /// Not pinned: [`PIN_CAP`] graphs are, whether or not a source still offers each.
+    Full,
+}
+
 /// Pins `key`, or unpins it when it is pinned. Nothing else changes: a pin is a place in the
-/// picker, never a claim on the graph. Whether `key` is pinned now.
-pub fn toggle_pin(key: &str, cx: &mut App) -> bool {
+/// picker, never a claim on the graph.
+pub fn toggle_pin(key: &str, cx: &mut App) -> Pinning {
     let prefs = cx.default_global::<Prefs>();
     let pinned = &mut prefs.saved.pinned;
     let now = if let Some(at) = pinned.iter().position(|held| held == key) {
         pinned.remove(at);
-        false
+        Pinning::Unpinned
     } else if pinned.len() < PIN_CAP {
         pinned.push(key.to_owned());
-        true
+        Pinning::Pinned
     } else {
-        false
+        Pinning::Full
     };
-    save(cx);
+    if now != Pinning::Full {
+        save(cx);
+    }
     now
+}
+
+/// Moves what is kept for the graph at `from` to `to`, its place in each list unchanged: the
+/// graph is the same one at another address, as when the operator file's target for it moved
+/// (spec 053). A `to` already held keeps its own place and `from` leaves.
+pub fn rekey(from: &str, to: &str, cx: &mut App) {
+    if from == to {
+        return;
+    }
+    let prefs = cx.default_global::<Prefs>();
+    let moved =
+        rekeyed(&mut prefs.saved.pinned, from, to) | rekeyed(&mut prefs.saved.recent, from, to);
+    if moved {
+        save(cx);
+    }
+}
+
+fn rekeyed(keys: &mut Vec<String>, from: &str, to: &str) -> bool {
+    let Some(at) = keys.iter().position(|held| held == from) else {
+        return false;
+    };
+    if keys.iter().any(|held| held == to) {
+        keys.remove(at);
+    } else {
+        keys[at] = to.to_owned();
+    }
+    true
 }
 
 /// Records that the graph at `key` opened: it leads the recent list, which keeps the last
@@ -192,6 +230,18 @@ mod tests {
         );
         assert_eq!(held.pinned.len(), PIN_CAP);
         assert_eq!(held.recent.len(), RECENT_CAP);
+    }
+
+    /// A moved graph keeps its place in each list; a key already held keeps its own.
+    #[test]
+    fn a_moved_graph_keeps_its_place() {
+        let mut keys_ = keys(&["a", "old", "b"]);
+        assert!(rekeyed(&mut keys_, "old", "new"));
+        assert_eq!(keys_, ["a", "new", "b"]);
+        let mut keys_ = keys(&["old", "new"]);
+        assert!(rekeyed(&mut keys_, "old", "new"));
+        assert_eq!(keys_, ["new"]);
+        assert!(!rekeyed(&mut keys_, "gone", "x"));
     }
 
     /// A file written by a later Studio with more fields still reads.

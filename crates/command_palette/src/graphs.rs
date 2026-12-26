@@ -272,15 +272,16 @@ impl GraphRow {
         }
     }
 
-    /// What titles the row's group, in place of its kind's heading: in the list of graphs its
+    /// What titles the row's group, in place of its kind's heading: in the Graphs tab's list its
     /// section (Pinned, Recent, else the place it lives), and in Connections what the row is
-    /// for.
-    pub(crate) fn title(&self, view: View, cx: &App) -> Option<SharedString> {
+    /// for. In the All scope the graphs are one group among the types and commands, under the
+    /// graphs' own heading: a heading and a panel for every place would push the rest far down.
+    pub(crate) fn title(&self, view: View, graphs_tab: bool, cx: &App) -> Option<SharedString> {
         match self {
             GraphRow::Listed { place, .. }
             | GraphRow::Offered { place, .. }
             | GraphRow::Served { place, .. }
-                if view == View::Graphs =>
+                if view == View::Graphs && graphs_tab =>
             {
                 let section = match self.pinnable() {
                     Some(address) => {
@@ -510,13 +511,19 @@ impl GraphsState {
                     registry.control_planes.clone(),
                 )
             };
-            // Every server and cluster Studio holds is checked while the scope lists it, as a
-            // start would leave one it reached for nothing yet.
+            // Every server and cluster something names (the list, a source, a typed address) is
+            // checked while the scope lists it, as a start would leave one it reached for
+            // nothing yet. A cluster that only an earlier picker's discovery opened is not: it
+            // stays in the registry, and watching all of them would put every one of them
+            // outside the discovery window (spec 059, principle IX). Discovery reaches it again,
+            // `DISCOVERY_WINDOW` at a time.
             for connection in connections {
-                watches.push(connection.update(cx, |c, cx| {
-                    c.connect_if_idle(cx);
-                    c.watch(cx)
-                }));
+                if registry.read(cx).backs_list(&connection, cx) {
+                    watches.push(connection.update(cx, |c, cx| {
+                        c.connect_if_idle(cx);
+                        c.watch(cx)
+                    }));
+                }
                 subscriptions.push(cx.observe(&connection, |this, _, cx| this.refresh_graphs(cx)));
             }
             for plane in planes {
@@ -539,6 +546,12 @@ impl GraphsState {
             watches,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// What the panel says of the last thing done.
+    #[cfg(test)]
+    pub(crate) fn said_for_tests(&self) -> Option<String> {
+        self.said.as_ref().map(|(said, _)| said.to_string())
     }
 
     /// How many clusters hold a place in the discovery window, and how many have been started.
@@ -660,16 +673,13 @@ fn looks_like_address(text: &str) -> bool {
     !graph_list::typed_addresses(text).is_empty()
 }
 
-/// The candidate keys of the graphs the person pinned, then those opened lately: what a search
-/// ranks first among equal matches. A graph listed is `graph:<key>` and one a source offers
-/// `offer:<key>`, so each key stands for both.
+/// The address keys of the graphs the person pinned, then those opened lately: what a search
+/// ranks first among equal graph matches ([`matching::Recency`]). Commands are ranked by their own
+/// list.
 pub(crate) fn boosted(cx: &App) -> Vec<String> {
-    let keys: Vec<String> = crate::graph_prefs::pinned(cx)
+    crate::graph_prefs::pinned(cx)
         .into_iter()
         .chain(crate::graph_prefs::recent(cx))
-        .collect();
-    keys.iter()
-        .flat_map(|key| [format!("graph:{key}"), format!("offer:{key}")])
         .collect()
 }
 
@@ -1077,8 +1087,18 @@ fn connection_rows(
             },
         ));
     }
+    let mut servers = server_rows(registry, cx);
+    servers.sort_by_cached_key(|(row, candidate)| match row {
+        GraphRow::Server { source, .. } => (source.clone(), candidate.label.to_lowercase()),
+        _ => Default::default(),
+    });
+    out.extend(servers);
+    sign_in_rows(registry, cx, out);
+    cluster_rows(state, registry, cx, out);
     // A server that lists no graphs to the person's credential is asked for the graph by its
-    // id: what was typed names it, else the row says to type it.
+    // id: what was typed names it, else the row says to type it. These rows come after every
+    // row that names something the person has (a cluster, a server, a sign-in): what is typed
+    // to find one of those also reads as an id, and must not take the highlight from it.
     if !looks_like_address(typed) {
         let graph =
             (!typed.is_empty() && !typed.contains(char::is_whitespace)).then(|| typed.to_owned());
@@ -1106,14 +1126,6 @@ fn connection_rows(
             ));
         }
     }
-    let mut servers = server_rows(registry, cx);
-    servers.sort_by_cached_key(|(row, candidate)| match row {
-        GraphRow::Server { source, .. } => (source.clone(), candidate.label.to_lowercase()),
-        _ => Default::default(),
-    });
-    out.extend(servers);
-    sign_in_rows(registry, cx, out);
-    cluster_rows(state, registry, cx, out);
     out.push((
         GraphRow::Local,
         Candidate {
@@ -1573,8 +1585,10 @@ impl CommandPalette {
                 graph: Some(graph),
                 ..
             } => {
+                // Only tried: the list takes the graph once its window has read its schema, so a
+                // mistyped id, or a server that has no such graph, saves nothing.
                 let address = registry.update(cx, |registry, cx| {
-                    registry.add_graph(&connection, &graph, cx)
+                    registry.try_graph(&connection, &graph, cx)
                 });
                 self.open_address(&address, keep, window, cx);
             }
@@ -1864,13 +1878,17 @@ impl CommandPalette {
     /// Pins the graph at `address`, or unpins it. A place in the picker and nothing more: the
     /// graph stays where it is, in the list or on its source, whichever the person does here.
     pub(crate) fn toggle_pin(&mut self, address: &Address, cx: &mut Context<Self>) {
+        use crate::graph_prefs::{PIN_CAP, Pinning};
         let now = crate::graph_prefs::toggle_pin(&address.key(), cx);
         if let Some(state) = self.graphs.as_mut() {
             state.said = Some((
-                if now {
-                    format!("Pinned {} at the top.", address.graph)
-                } else {
-                    format!("Unpinned {}.", address.graph)
+                match now {
+                    Pinning::Pinned => format!("Pinned {} at the top.", address.graph),
+                    Pinning::Unpinned => format!("Unpinned {}.", address.graph),
+                    Pinning::Full => format!(
+                        "Not pinned: {PIN_CAP} graphs are. Unpin one to pin {}.",
+                        address.graph
+                    ),
                 }
                 .into(),
                 false,
