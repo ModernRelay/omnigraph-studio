@@ -4459,4 +4459,312 @@ mod tests {
         let after = held(cx).1;
         assert!(after <= before + 1, "{before} then {after}");
     }
+
+    /// A registry whose servers answer `/healthz` and list one graph, `knowledge`, and every
+    /// request made to them, as (host, path).
+    fn recording_registry(cx: &mut TestAppContext) -> Arc<std::sync::Mutex<Vec<(String, String)>>> {
+        recording_registry_holding(false, cx)
+    }
+
+    /// [`recording_registry`], whose servers never answer a list of graphs when `silent`.
+    fn recording_registry_holding(
+        silent: bool,
+        cx: &mut TestAppContext,
+    ) -> Arc<std::sync::Mutex<Vec<(String, String)>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_owned();
+            let host = request.uri().host().unwrap_or_default().to_owned();
+            recorded.lock().unwrap().push((host, path.clone()));
+            async move {
+                if silent && path.ends_with("/graphs") {
+                    futures::future::pending::<()>().await;
+                }
+                let (status, body) = if path.ends_with("/healthz") {
+                    (
+                        200,
+                        json!({"status": "ok", "version": "0.14.0", "internal_schema_version": 16})
+                            .to_string(),
+                    )
+                } else if path.ends_with("/graphs") {
+                    (
+                        200,
+                        json!({"graphs": [graph_info("knowledge")]}).to_string(),
+                    )
+                } else {
+                    (
+                        403,
+                        json!({"error": "forbidden", "code": "forbidden"}).to_string(),
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| {
+            ConnectionRegistry::init_with_for_tests(
+                http,
+                Arc::new(graph_store::sign_in::MemoryKeychain::default()),
+                graph_store::graph_list::GraphList::new(),
+                graph_store::operator_file::OperatorFile::default(),
+                cx,
+            );
+        });
+        seen
+    }
+
+    /// The first request of a kind to `host`, counted.
+    fn asked(
+        seen: &Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        host: &str,
+        route: &str,
+    ) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(h, path)| h == host && path.ends_with(route))
+            .count()
+    }
+
+    /// A reopened picker over more clusters than its window, as a network failure left them:
+    /// some answered and listed (left alone), some ready with a graph list that failed (their
+    /// list read again, nothing else asked), some unreachable (connected again), and some never
+    /// started (looked into). Each is recovered once, no more than a window is in flight, and
+    /// the ones left alone are asked nothing.
+    #[gpui::test]
+    async fn a_reopened_picker_recovers_what_a_network_failure_left(cx: &mut TestAppContext) {
+        use graph_store::{ConnectionState, GraphListing};
+        let seen = recording_registry(cx);
+        let (clean, failed_lists, unreachable, idle) = (4, 4, 4, 8);
+        let total = clean + failed_lists + unreachable + idle;
+        assert!(total > graphs::DISCOVERY_WINDOW * 2);
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, 0, cx);
+        cx.update(|cx| {
+            let connections: Vec<_> = ConnectionRegistry::global(cx)
+                .read(cx)
+                .connections
+                .iter()
+                .filter(|c| c.read(cx).server.cluster.is_some())
+                .cloned()
+                .collect();
+            assert_eq!(connections.len(), total);
+            let host = |c: &Entity<Connection>, cx: &App| c.read(cx).server.url.clone();
+            let mut by_host: Vec<_> = connections
+                .iter()
+                .map(|c| (host(c, cx), c.clone()))
+                .collect();
+            by_host.sort_by(|a, b| a.0.cmp(&b.0));
+            // Hosts sort as c0, c1, c10…, so name them by the number in the host.
+            for (url, connection) in by_host {
+                let n: usize = url
+                    .trim_start_matches("https://c")
+                    .trim_end_matches(".test")
+                    .parse()
+                    .unwrap();
+                connection.update(cx, |c, _| {
+                    if n < clean {
+                        c.state = ConnectionState::Ready;
+                        c.graphs = GraphListing::Listed(Vec::new());
+                    } else if n < clean + failed_lists {
+                        c.state = ConnectionState::Ready;
+                        c.graphs = GraphListing::Failed("unreachable".into());
+                    } else if n < clean + failed_lists + unreachable {
+                        c.state = ConnectionState::Unreachable("down".into());
+                    }
+                });
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        let mut most = 0;
+        for _ in 0..6 {
+            cx.run_until_parked();
+            most = most.max(discovery(&palette, cx).0);
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(21));
+        }
+        cx.run_until_parked();
+        assert!(most <= graphs::DISCOVERY_WINDOW, "{most} in flight");
+        let state_of = |n: usize, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let registry = ConnectionRegistry::global(cx).read(cx);
+                let url = format!("https://c{n}.test");
+                let c = registry
+                    .connections
+                    .iter()
+                    .find(|c| c.read(cx).server.url == url)
+                    .unwrap()
+                    .read(cx);
+                (c.state.clone(), matches!(c.graphs, GraphListing::Listed(_)))
+            })
+        };
+        let host = |n: usize| format!("c{n}.test");
+        for n in 0..clean {
+            assert_eq!(state_of(n, cx), (ConnectionState::Ready, true), "clean {n}");
+            assert_eq!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(h, _)| *h == host(n))
+                    .count(),
+                0,
+                "left alone {n}"
+            );
+        }
+        for n in clean..clean + failed_lists {
+            assert_eq!(
+                state_of(n, cx),
+                (ConnectionState::Ready, true),
+                "relisted {n}"
+            );
+            assert_eq!(asked(&seen, &host(n), "/graphs"), 1, "its list, once: {n}");
+            assert_eq!(
+                asked(&seen, &host(n), "/healthz"),
+                0,
+                "no health check: {n}"
+            );
+        }
+        for n in clean + failed_lists..clean + failed_lists + unreachable {
+            let (state, _) = state_of(n, cx);
+            assert!(
+                !matches!(
+                    state,
+                    ConnectionState::Unreachable(_) | ConnectionState::Idle
+                ),
+                "connected again {n}: {state:?}"
+            );
+        }
+        for n in clean + failed_lists + unreachable..total {
+            assert_ne!(state_of(n, cx).0, ConnectionState::Idle, "looked into {n}");
+        }
+        // Each once: no place was taken twice, and later turns of the clock take none.
+        let taken = places_taken(&palette, cx);
+        assert_eq!(taken, failed_lists + unreachable + idle);
+        let requests = seen.lock().unwrap().len();
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(60));
+            cx.run_until_parked();
+        }
+        assert_eq!(places_taken(&palette, cx), taken, "no repeated retries");
+        // Passed over or not, each connection is observed, once.
+        let (connections, planes) = cx.update(|_, cx| {
+            let registry = ConnectionRegistry::global(cx).read(cx);
+            (registry.connections.len(), registry.control_planes.len())
+        });
+        let observers =
+            palette.read_with(cx, |palette, _| palette.graphs.as_ref().unwrap().held().0);
+        assert_eq!(observers, 1 + connections + planes);
+        assert_eq!(seen.lock().unwrap().len(), requests, "no further requests");
+    }
+
+    /// A list read that is under way holds its place until it answers or has had its time, so a
+    /// window of such clusters is a window of reads and the rest wait their turn.
+    #[gpui::test]
+    async fn a_list_read_under_way_holds_its_place(cx: &mut TestAppContext) {
+        use graph_store::{ConnectionState, GraphListing};
+        let seen = recording_registry_holding(true, cx);
+        let total = graphs::DISCOVERY_WINDOW + 4;
+        let plane = plane_with_clusters(total, cx);
+        hold_clusters(&plane, 0, cx);
+        cx.update(|cx| {
+            for c in ConnectionRegistry::global(cx).read(cx).connections.clone() {
+                if c.read(cx).server.cluster.is_some() {
+                    c.update(cx, |c, _| {
+                        c.state = ConnectionState::Ready;
+                        c.graphs = GraphListing::Failed("down".into());
+                    });
+                }
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        assert_eq!(discovery(&palette, cx).0, graphs::DISCOVERY_WINDOW);
+        assert_eq!(places_taken(&palette, cx), graphs::DISCOVERY_WINDOW);
+        let reads = |seen: &Arc<std::sync::Mutex<Vec<(String, String)>>>| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, p)| p.ends_with("/graphs"))
+                .count()
+        };
+        assert_eq!(
+            reads(&seen),
+            graphs::DISCOVERY_WINDOW,
+            "a window of reads, no health checks"
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p.ends_with("/healthz"))
+        );
+        // Another answer, or any change, comes: the reads under way still hold their places.
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        cx.run_until_parked();
+        assert_eq!(discovery(&palette, cx).0, graphs::DISCOVERY_WINDOW);
+        assert_eq!(places_taken(&palette, cx), graphs::DISCOVERY_WINDOW);
+        assert_eq!(
+            reads(&seen),
+            graphs::DISCOVERY_WINDOW,
+            "no read started past the window"
+        );
+        // Never answered: each place ends at its time, and the rest start, once.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(21));
+        cx.run_until_parked();
+        assert_eq!(places_taken(&palette, cx), total);
+        assert!(discovery(&palette, cx).0 <= graphs::DISCOVERY_WINDOW);
+        assert_eq!(reads(&seen), total, "each read once");
+    }
+
+    /// A connection that appears after the picker opened, and that discovery passes over because
+    /// it was answered, is observed (once) all the same: a change to it refreshes the rows.
+    #[gpui::test]
+    async fn a_passed_over_connection_is_observed(cx: &mut TestAppContext) {
+        use graph_store::{ConnectionState, GraphListing};
+        recording_registry(cx);
+        let plane = plane_with_clusters(3, cx);
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Nodes, session, cx);
+        // The connections come after the picker started, and are answered.
+        cx.update(|_, cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for cluster in clusters {
+                registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(&plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection")
+                    .update(cx, |c, _| {
+                        c.state = ConnectionState::Ready;
+                        c.graphs = GraphListing::Listed(Vec::new());
+                    });
+            }
+        });
+        let held = |cx: &mut VisualTestContext| {
+            palette.read_with(cx, |palette, _| palette.graphs.as_ref().unwrap().held().0)
+        };
+        let before = held(cx);
+        palette.update_in(cx, |palette, window, cx| {
+            palette.set_scope(Scope::Graphs, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(places_taken(&palette, cx), 0, "answered: no place");
+        assert_eq!(held(cx), before + 3, "each observed, once");
+        palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
+        assert_eq!(held(cx), before + 3);
+    }
 }

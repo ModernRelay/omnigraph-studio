@@ -121,11 +121,16 @@ control plane, Studio looks into clusters without the person expanding them
 - **reopening**: a cluster connection that only a control plane's listing opened (no graph of the
   list and no managed target of the operator file names its cluster; `ConnectionRegistry::backs_list`)
   is not watched when a picker starts, whatever its scope (P and B included). Discovery reaches
-  it again through the window. A cluster an earlier picker left answered (ready, refused,
-  unreachable) is counted as looked into and takes no place and no watch: watching it would send
-  its owed renewal and lapsed health check at once, and the answers would free the whole window at
-  once. Only clusters never started (idle) take places, so the window holds clusters that need
-  it; Connections' Try again is the retry of one that failed. Each connection is observed and
+  it again through the window. What an earlier picker left decides what is done, once per picker
+  (`Looking::of`): never started, connected and watched; **unreachable** (the network failed),
+  connected again, which reads its list; **ready with a graph list that failed**, the list read
+  again (`Connection::list_graphs_again`) and nothing else, with no watch and no health check;
+  anything else (a list read or refused, a token, sign-in or access wanted, a release Studio does
+  not speak) has its graphs or its mark already and takes no place and no watch, since watching
+  it would send its owed renewal and lapsed health check at once and the answers would free the
+  window at once. A place is held through a connect or a list read under way (or its 20 s), so
+  recoveries are bounded like first looks, and nothing is retried in the same picker; Connections'
+  Try again is the person's retry. Every connection is observed once, passed over or not, and
   watched once however many ways reach it. Entering Graphs or All by Tab starts discovery at once
   (`set_scope`); no other notification is waited for;
 - **no sign-in or token prompt**: a control plane with no sign-in is not signed in to, a cluster's
@@ -280,7 +285,22 @@ Validation of Correction 2 (2026-12-26):
 | One observer and one watch per connection | `a_connection_is_observed_and_watched_once` | Pass; fails with the once-guards taken out |
 | A tried graph whose first read fails is listed once Refresh loads it; a 404 saves nothing and is let go with its window | `studio` `a_graph_typed_by_id_that_first_failed_is_listed_once_it_loads`, `a_graph_typed_by_id_the_server_does_not_have_saves_nothing`, `a_graph_typed_by_id_joins_the_list_when_it_opens` | Pass; the first two fail with the old rule |
 
-Validation of Correction 1 (2026-12-26; baseline `48c13179`: `command_palette` 53 and `studio`
+3. **2026-12-26, third review.** Passing over every answered cluster (Correction 2) left a
+   cluster unreachable, or ready with a failed graph list, that way for good: a network failure
+   before the picker closed was never recovered at reopen. Those two are now recovered once per
+   picker within the window as above; clean and refused states and those needing the person stay
+   skipped, and passed-over connections are observed.
+
+Validation of Correction 3 (2026-12-26; no UI change):
+
+| Claim | Check | Result |
+|---|---|---|
+| Over 20 clusters (a window is 8) left as a network failure leaves them (4 listed, 4 ready with a failed list, 4 unreachable, 8 never started), the failed lists are read again once with no health check, the unreachable connected again, the idle started, the listed left unasked, at most a window in flight, nothing retried afterwards | `a_reopened_picker_recovers_what_a_network_failure_left` | Pass; fails with unreachable and failed-list cases passed over |
+| A list read under way holds its place through other changes and ends at its time | `a_list_read_under_way_holds_its_place` | Pass; fails without the hold |
+| A passed-over connection is observed once | `a_passed_over_connection_is_observed` | Pass; fails without the observe |
+| Corrections 1 and 2's tests | `command_palette` 69 tests, `studio` 94 | Pass |
+
+Validation of Correction 2 (2026-12-26): baseline `48c13179`: `command_palette` 53 and `studio`
 90 tests passed):
 
 | Claim | Check | Result |

@@ -1245,6 +1245,11 @@ impl Connection {
         }
     }
 
+    /// Whether a read of the graph list ([`Self::list_graphs_again`]) is under way.
+    pub fn listing_in_flight(&self) -> bool {
+        self._listing.is_some()
+    }
+
     /// Replaces the token with one given to it, typed in after the server refused the old one
     /// (spec 003): a token source is not asked over it until [`Self::refresh_token`] (the
     /// person's Refresh, or a change to the CLI) or a new source. Requests made after this use

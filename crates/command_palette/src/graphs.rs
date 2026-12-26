@@ -447,11 +447,39 @@ pub(crate) const DISCOVERY_WINDOW: usize = 8;
 /// answer in this time gives the place to the next; its own connection goes on as it would.
 const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// What discovery does with a cluster's connection as an earlier picker left it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Looking {
+    /// Never started.
+    Start,
+    /// Unreachable: connect again.
+    Reconnect,
+    /// Ready, but its list of graphs failed: read the list again.
+    Relist,
+    /// Has its graphs or its mark, or needs the person.
+    Skip,
+}
+
+impl Looking {
+    fn of(connection: &Connection) -> Self {
+        use graph_store::ConnectionState::*;
+        match &connection.state {
+            Idle | Connecting => Self::Start,
+            Unreachable(_) => Self::Reconnect,
+            Ready if matches!(connection.graphs, graph_store::GraphListing::Failed(_)) => {
+                Self::Relist
+            }
+            Ready | ContractMismatch { .. } | Unauthorized | Incompatible { .. } => Self::Skip,
+        }
+    }
+}
+
 /// A cluster Studio is looking into: held while it holds a place in the window.
 struct Discovering {
     connection: Entity<Connection>,
-    /// Keeps the cluster's health and graph list read while it holds its place.
-    _watch: ConnectionWatch,
+    /// Keeps the cluster's health and graph list read while it holds its place. None for one
+    /// that is only asked again: a failed connect or list is retried, and nothing is watched.
+    _watch: Option<ConnectionWatch>,
     /// Ends its place when it has had [`DISCOVERY_TIMEOUT`].
     _timeout: Task<()>,
 }
@@ -1388,11 +1416,14 @@ impl CommandPalette {
                 .discovering
                 .iter()
                 .filter(|(_, held)| {
-                    !matches!(
-                        held.connection.read(cx).state,
-                        graph_store::ConnectionState::Idle
-                            | graph_store::ConnectionState::Connecting
-                    )
+                    let connection = held.connection.read(cx);
+                    // Held through the connect or the list read it is waiting for.
+                    !connection.listing_in_flight()
+                        && !matches!(
+                            connection.state,
+                            graph_store::ConnectionState::Idle
+                                | graph_store::ConnectionState::Connecting
+                        )
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -1469,21 +1500,38 @@ impl CommandPalette {
                 let Some(connection) = connection else {
                     continue;
                 };
-                // A cluster an earlier picker left answered (ready, refused, unreachable) has its
-                // graphs listed or its mark held already: looking again would send its owed
-                // renewal and lapsed health check at once, and the answers would free the whole
-                // window at once, so every cluster held would be asked together. It takes no
-                // place and no watch; Connections' Try again is its retry.
-                if !matches!(
-                    connection.read(cx).state,
-                    graph_store::ConnectionState::Idle | graph_store::ConnectionState::Connecting
-                ) {
+                // What an earlier picker left decides what is done, once in this picker:
+                // - never started: connected and watched, as a first look;
+                // - unreachable (the network failed): connected again, which reads its list;
+                // - ready with a graph list that failed: the list read again, and nothing
+                //   else: no health check is made for it;
+                // - anything else (a list read or refused, a token or sign-in wanted, a
+                //   release this Studio does not speak) has its graphs or its mark already.
+                //   Looking again would send its owed renewal and lapsed health check at once,
+                //   and the answers would free the whole window at once, so every cluster held
+                //   would be asked together: no place, no watch; Connections' Try again is
+                //   its retry. It is still observed, so a change to it refreshes the rows.
+                let looking = Looking::of(connection.read(cx));
+                if looking == Looking::Skip {
                     skipped = true;
+                    if let Some(state) = self.graphs.as_mut() {
+                        state.observe(&connection, cx);
+                    }
                     continue;
                 }
-                let watch = connection.update(cx, |c, cx| {
-                    c.connect_if_idle(cx);
-                    c.watch(cx)
+                let watch = connection.update(cx, |c, cx| match looking {
+                    Looking::Start => {
+                        c.connect_if_idle(cx);
+                        Some(c.watch(cx))
+                    }
+                    Looking::Reconnect => {
+                        c.connect(cx);
+                        None
+                    }
+                    Looking::Relist | Looking::Skip => {
+                        c.list_graphs_again(cx);
+                        None
+                    }
                 });
                 let held = key.clone();
                 let timeout = cx.spawn(async move |this, cx| {
