@@ -14,6 +14,7 @@ mod by_id;
 mod domains;
 mod layout;
 mod lens;
+mod lens_bar;
 mod looking;
 #[cfg(feature = "bench-support")]
 pub use layout::{explore_positions, result_like};
@@ -580,6 +581,8 @@ pub(crate) struct GraphCanvas {
     compare: Option<looking::Compare>,
     /// Why a lens could not be turned on, until the next one is.
     lens_note: Option<String>,
+    /// Whether the connection's steps are listed under its summary.
+    steps_open: bool,
     /// Where the view was before a lens framed what it left, which turning it off returns to.
     view_before_lens: Option<Camera>,
     /// The groups of leaves the last frame drew as bubbles, by place in the scene.
@@ -937,6 +940,7 @@ impl GraphCanvas {
             marks: lens::Marks::default(),
             compare: None,
             lens_note: None,
+            steps_open: false,
             view_before_lens: None,
             bubbles: Rc::new(RefCell::new(Vec::new())),
             scene_index: HashMap::new(),
@@ -3963,6 +3967,7 @@ impl Render for GraphCanvas {
             .on_action(cx.listener(Self::show_hidden))
             .on_action(cx.listener(Self::isolate_neighbourhood))
             .on_action(cx.listener(Self::find_connection))
+            .on_action(cx.listener(Self::toggle_connection_steps))
             .on_action(cx.listener(Self::connect_nodes))
             .on_action(cx.listener(Self::toggle_relationship))
             .on_action(cx.listener(Self::show_all_relationships))

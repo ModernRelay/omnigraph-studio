@@ -1645,6 +1645,9 @@ pub mod canvas {
             /// Find the shortest connection between the two marked nodes among the nodes
             /// drawn, and light its path. Again, put the canvas back.
             FindConnection: person(Window),
+            /// Show or hide the steps of the connection shown, each relationship in order with
+            /// the way it runs.
+            ToggleConnectionSteps: person(Window),
             /// Draw every relationship again after some were filtered out.
             ShowAllRelationships: person(Window).unbound(),
             /// Stop comparing the canvas with an earlier commit.

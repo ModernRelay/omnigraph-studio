@@ -382,6 +382,7 @@
       "f": "studio_canvas::FocusSelected",
       "i": "studio_canvas::IsolateNeighbourhood",
       "p": "studio_canvas::FindConnection",
+      "d": "studio_canvas::ToggleConnectionSteps",
       "alt-enter": "studio_canvas::FollowRelationship",
       "[": "studio_canvas::WalkBack",
       "]": "studio_canvas::WalkForward",

@@ -6,7 +6,8 @@ use super::*;
 use crate::lens::tests::scene;
 use gpui::VisualTestContext;
 use studio_actions::canvas::{
-    ConnectNodes, FindConnection, IsolateNeighbourhood, ShowAllRelationships, ToggleRelationship,
+    ConnectNodes, FindConnection, IsolateNeighbourhood, ShowAllRelationships,
+    ToggleConnectionSteps, ToggleRelationship,
 };
 
 fn canvas_with_scene(
@@ -169,5 +170,31 @@ async fn a_lens_on_a_chip_no_longer_drawn_lets_go(cx: &mut gpui::TestAppContext)
             "let go of a chip that is gone"
         );
         assert!(!canvas.looked.hides_any());
+    });
+}
+
+#[gpui::test]
+async fn the_steps_of_a_connection_open_and_close_with_it(cx: &mut gpui::TestAppContext) {
+    let (canvas, cx) = canvas_with_scene(cx);
+    canvas.update_in(cx, |canvas, window, cx| {
+        // Nothing to disclose before there is a connection.
+        canvas.toggle_connection_steps(&ToggleConnectionSteps, window, cx);
+        assert!(!canvas.steps_open);
+        let node = |id: &str| studio_actions::NodeId {
+            type_name: "Person".into(),
+            id: id.into(),
+        };
+        canvas.connect_nodes(
+            &ConnectNodes {
+                from: Some(node("di")),
+                to: Some(node("cy")),
+            },
+            window,
+            cx,
+        );
+        canvas.toggle_connection_steps(&ToggleConnectionSteps, window, cx);
+        assert!(canvas.steps_open);
+        canvas.toggle_connection_steps(&ToggleConnectionSteps, window, cx);
+        assert!(!canvas.steps_open);
     });
 }

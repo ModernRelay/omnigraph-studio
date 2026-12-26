@@ -5,7 +5,7 @@
 //! on the scene drawn is [`lens::Resolved`], made again whenever either changes.
 
 use super::*;
-use crate::lens::{self, Coverage, Search};
+use crate::lens;
 use studio_actions::canvas::{
     CompareWithCommit, ConnectNodes, FindConnection, IsolateNeighbourhood, ShowAllRelationships,
     StopComparing, ToggleRelationship,
@@ -57,6 +57,10 @@ impl GraphCanvas {
         } else {
             resolved
         });
+        // The steps are a connection's: they close with it, and a later one starts closed.
+        if !matches!(self.looked.search, Some(lens::Search::Found(_))) {
+            self.steps_open = false;
+        }
         cx.notify();
     }
 
@@ -583,217 +587,6 @@ impl GraphCanvas {
         cx.notify();
     }
 
-    // ---- what the lenses say ----
-
-    /// The lens bar's rows: what each lens that is on has done to the canvas, and how to take
-    /// it back. Empty when none is on.
-    pub(super) fn render_lenses(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let dragging = self.drag.is_some();
-        let panel = |id: &'static str| {
-            studio_ui::ds::float_bar(id, cx).when(!dragging, |bar| bar.occlude())
-        };
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let exploration = self.exploration.read(cx);
-        let label_of = |index: usize| -> String {
-            match &self.scene.nodes[index].kind {
-                SceneKind::Hub { key, .. } => {
-                    format!("{} {}", key.group.direction.arrow(), key.group.edge)
-                }
-                _ => self.scene.nodes[index].label.clone(),
-            }
-        };
-        let _ = exploration;
-
-        if let Some(id) = &self.lenses.isolated {
-            let name = self.index_of(id).map(label_of).unwrap_or_default();
-            let text = format!(
-                "Isolated · {name} · {} of {}",
-                self.looked.shown_nodes,
-                studio_ui::plural(self.looked.total_nodes, "node", "nodes")
-            );
-            rows.push(
-                h_flex()
-                    .child(
-                        panel("canvas-isolated")
-                            .child(studio_ui::ds::icon::lead(IconName::Crosshair))
-                            .child(studio_ui::ds::text::body(text).single_line())
-                            .child(
-                                studio_ui::ds::bar_button("canvas-isolated-end", "Show all")
-                                    .tip_fn(|_, cx| {
-                                        studio_ui::ds::tooltip_for_action_view(
-                                            "Show the whole canvas again",
-                                            &IsolateNeighbourhood,
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.isolate_neighbourhood(
-                                            &IsolateNeighbourhood,
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        if !self.lenses.hidden_relationships.is_empty() {
-            let text = format!(
-                "{} hidden · {} of {} shown",
-                studio_ui::plural(
-                    self.lenses.hidden_relationships.len(),
-                    "relationship",
-                    "relationships"
-                ),
-                studio_ui::plural(self.looked.shown_nodes, "node", "nodes"),
-                self.looked.total_nodes
-            );
-            rows.push(
-                h_flex()
-                    .child(
-                        panel("canvas-filtered")
-                            .child(studio_ui::ds::icon::lead(IconName::Filter))
-                            .child(studio_ui::ds::text::body(text).single_line())
-                            .child(
-                                studio_ui::ds::bar_button("canvas-filtered-end", "Show all")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_all_relationships(
-                                            &ShowAllRelationships,
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        if let Some(search) = &self.looked.search {
-            let (headline, color) = match search {
-                Search::Found(found) => (path_text(&self.scene, &found.chips), Color::Default),
-                Search::Unconnected(coverage) => (
-                    format!(
-                        "No connection among the {} drawn",
-                        studio_ui::plural(coverage.nodes, "node", "nodes")
-                    ),
-                    Color::Warning,
-                ),
-            };
-            rows.push(
-                h_flex()
-                    .child(
-                        panel("canvas-connection")
-                            .child(studio_ui::ds::icon::lead(IconName::ArrowRight).color(color))
-                            .child(studio_ui::ds::text::body(headline).single_line())
-                            .child(
-                                studio_ui::ds::bar_button("canvas-connection-end", "Clear")
-                                    .tip_fn(|_, cx| {
-                                        studio_ui::ds::tooltip_for_action_view(
-                                            "Stop showing the connection",
-                                            &FindConnection,
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.find_connection(&FindConnection, window, cx)
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        // What the search looked at, on a line of its own: a long chain leaves no room beside it.
-        if let Some(search) = &self.looked.search {
-            let detail = match search {
-                Search::Found(found) => coverage_text(&found.coverage, true),
-                Search::Unconnected(coverage) => coverage_text(coverage, false),
-            };
-            rows.push(
-                h_flex()
-                    .child(
-                        panel("canvas-coverage")
-                            .child(studio_ui::ds::text::muted(detail).single_line()),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        if let Some(compare) = &self.compare {
-            let tally = self.marks.tally;
-            let short = studio_ui::short_commit_id(&compare.from);
-            let to = studio_ui::short_commit_id(&compare.to);
-            let mut bar = panel("canvas-compare")
-                .child(studio_ui::ds::icon::lead(IconName::GitBranch))
-                .child(
-                    studio_ui::ds::text::body(format!("Comparing {short} → {to}")).single_line(),
-                );
-            bar = match &compare.state {
-                CompareState::Reading => {
-                    bar.child(studio_ui::ds::text::muted("Reading the difference…"))
-                }
-                CompareState::Failed(error) => bar.child(
-                    studio_ui::ds::text::error(format!("Couldn't compare: {error}")).single_line(),
-                ),
-                CompareState::Done => bar
-                    .child(
-                        studio_ui::ds::text::body(format!("+{} added", tally.added))
-                            .color(Color::Created),
-                    )
-                    .child(
-                        studio_ui::ds::text::body(format!("−{} gone", tally.removed))
-                            .color(Color::Deleted),
-                    )
-                    .when(tally.unseen > 0, |bar| {
-                        bar.child(
-                            studio_ui::ds::text::muted(format!(
-                                "{} not drawn (closed, or behind “+K more”)",
-                                tally.unseen
-                            ))
-                            .single_line(),
-                        )
-                    })
-                    .when(compare.changes.partial, |bar| {
-                        bar.child(
-                            studio_ui::ds::text::muted(format!(
-                                "partial · first {} changes read",
-                                compare.changes.read
-                            ))
-                            .color(Color::Warning)
-                            .single_line(),
-                        )
-                    }),
-            };
-            rows.push(
-                h_flex()
-                    .child(bar.child(
-                        studio_ui::ds::bar_button("canvas-compare-end", "Stop comparing").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.stop_comparing(&StopComparing, window, cx)
-                            }),
-                        ),
-                    ))
-                    .into_any_element(),
-            );
-        }
-
-        if let Some(note) = &self.lens_note {
-            rows.push(
-                h_flex()
-                    .child(
-                        panel("canvas-lens-note")
-                            .child(studio_ui::ds::icon::lead(IconName::Info))
-                            .child(studio_ui::ds::text::body(note.clone()).single_line()),
-                    )
-                    .into_any_element(),
-            );
-        }
-        rows
-    }
-
     /// The Relationships and Compare buttons, shown on a walk of data.
     pub(super) fn render_lens_buttons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.mode() != Mode::Explore {
@@ -858,53 +651,3 @@ fn relationship_label(key: &str) -> String {
         _ => key.to_owned(),
     }
 }
-
-/// A connection's chain in words: each node, and the relationship crossed, with the way it runs.
-fn path_text(scene: &Scene, chips: &[usize]) -> String {
-    let mut text = String::new();
-    let mut at = 0;
-    while at < chips.len() {
-        let node = &scene.nodes[chips[at]];
-        if at > 0 && !text.is_empty() {
-            // A relationship chip between two nodes is the step itself.
-        }
-        match &node.kind {
-            SceneKind::Hub { key, .. } => {
-                // Walked from its owner, a relationship runs the way its arrow says; walked
-                // from a neighbour toward the owner, the other way.
-                let owner = node.parent;
-                let from_owner = chips
-                    .get(at.wrapping_sub(1))
-                    .is_some_and(|previous| Some(*previous) == owner);
-                let forward = (key.group.direction == Direction::Outgoing) == from_owner;
-                if forward {
-                    text.push_str(&format!(" —{}→ ", key.group.edge));
-                } else {
-                    text.push_str(&format!(" ←{}— ", key.group.edge));
-                }
-            }
-            _ => text.push_str(&node.label),
-        }
-        at += 1;
-    }
-    text
-}
-
-/// What a search looked at, in words.
-fn coverage_text(coverage: &Coverage, found: bool) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if coverage.closed > 0 {
-        parts.push(format!("{} not expanded", coverage.closed));
-    }
-    if coverage.undrawn > 0 {
-        parts.push(format!("{} neighbours not drawn", coverage.undrawn));
-    }
-    match (found, !coverage.is_partial()) {
-        (true, true) => "shortest among the nodes drawn".to_owned(),
-        (true, false) => format!("shortest among the nodes drawn · {}", parts.join(", ")),
-        (false, true) => "nothing beyond what is drawn".to_owned(),
-        (false, false) => format!("{} · expand them to look further", parts.join(", ")),
-    }
-}
-
-use gq_language::Direction;

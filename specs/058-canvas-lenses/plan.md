@@ -43,11 +43,32 @@ say which chips are shown, and a connection is looked for among what is shown.
 
 | Lens | Turn on | What it does | What it says |
 |---|---|---|---|
-| Isolate | `I` on a selected node (chip menu context: the Canvas keys), again or ⎋ to end | Shows the chip, its relationships and the nodes they reach; the view frames them (or centres on the chip at a readable zoom when they are spread) and goes back when it ends | "Isolated · name · 9 of 53 nodes" with Show all |
+| Isolate | `I` on a selected node (chip menu context: the Canvas keys), again or ⎋ to end | Shows the chip, its relationships and the nodes they reach; the view frames them (or centres on the chip at a readable zoom when they are spread) and goes back when it ends | "Isolated · name", "9 of 53 nodes", Show all |
 | Connection | mark two nodes (⇧-click) or select one and mark one, `P`; or `ConnectNodes` by id | The shortest chain of relationships among the shown nodes, lit with its lines, the rest dimmed. Two neighbours of one relationship are joined through its owner, never to each other | The chain in words; how many nodes it looked at, how many are not expanded and how many neighbours "+K more" stand for; "No connection among the 41 drawn" says the same |
 | Relationships | the Relationships button, or `ToggleRelationship` | Hides a relationship's chips and what only it reaches; a node another relationship reaches stays | "2 relationships hidden · 9 of 13 nodes shown" |
 | Semantic zoom | zoom | Below zoom 0.34 the leaves of one relationship gather into one bubble with their count (a press draws nearer); from 0.65 down it is marks (as before); from 1.4 a node's chip says its type above its name | |
 | Compare | the Compare button, or `CompareWithCommit` | Reads the diff from the chosen commit to the one the canvas is held at, and marks each relationship it names that the walk draws: added in green, gone as a ghost chip under its relationship (a relationship with none left gets a ghost relationship) in red | "Comparing 6ERQ5J3G → WAGA6X7G · +3 added · −2 gone · N not drawn", and "partial" when more pages remain |
+
+### How the lenses are presented
+
+Whatever lenses are on, they share **one card** under the canvas's controls (`lens_bar.rs`), a
+`float_bar` grown to rows: no pill per lens, no second pill for coverage. Each lens is a block of
+one shape, separated by a hairline: an icon, a headline that gives way to what is beside it (its
+full text is the tooltip), a muted figure, the one action that takes the lens back, and under
+them a muted line for what it was computed from. The card is 520 px wide, or the canvas less its
+edges when narrower, and never taller than the canvas; so it is the same width whether the steps
+are open or not.
+
+A connection leads with its two ends and how many relationships join them ("Perlman Group to
+Allen Works · 4 relationships"); the scope sits under it, muted, and what stands between that
+and the whole graph ("· 12 not expanded") in body ink, so incomplete coverage is not lost.
+The count is the disclosure of the **steps**: a numbered list, one row for each relationship in
+the order walked, as *node walked from · relationship with an arrow toward the end it runs to ·
+node reached* (`← WorksAt` means the relationship runs from the right-hand node into the left),
+with the same facts as a sentence in its tooltip ("Leslie Wirth WorksAt Perlman Group"). The list
+scrolls inside the card when the canvas is short. Keys: `D` shows or hides the steps
+(`ToggleConnectionSteps`), `P` clears the connection; both are in the palette, and the buttons'
+tooltips name them. Steps close with their connection.
 
 **Stable positions.** A lens never asks for a layout. A comparison does (its ghosts are scene
 chips), and a layout keeps every chip drawn before where it was (`known`) and every chip the
@@ -106,3 +127,10 @@ Recorded here, not in spec 012: no gap blocks this prototype.
   Radia Knuth's walk, with two commits written for the comparison.
 - 2026-12-26: against Omnigraph 0.18.1's server, `GET /diff?from&to` answered each edge change
   with `kind`, `type.name`, `op` and `endpoints {from, to}` as keys of the ends.
+- 2026-12-26 (presentation): offscreen captures at 1440×900, 1100×420 and 760×620, on the
+  development graph: a connection collapsed and with its steps open, the narrow pane (names
+  clipped, full in tooltips), and isolate, filter, a no-connection result and a comparison on at
+  once. Before: a one-line chain of arrows in a pill and a second pill for coverage. Unit tests
+  for the steps' direction (against, toward and away from a relationship's owner), a step
+  between two nodes without a chip, the scope's wording, and the disclosure closing with its
+  connection. `script/canvas-lens-media` records the connection film with the steps.
