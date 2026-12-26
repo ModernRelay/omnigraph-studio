@@ -74,6 +74,11 @@ impl Token {
         self.secret
     }
 
+    /// The token itself, to name it in a refusal ([`TokenSource::note_refused`]).
+    pub(crate) fn secret(&self) -> &str {
+        &self.secret
+    }
+
     #[cfg(test)]
     pub(crate) fn new(token: &str) -> Self {
         Self::typed(token.to_owned())
@@ -147,9 +152,9 @@ pub trait TokenSource: Send + Sync + 'static {
         None
     }
 
-    /// The server refused the last token this source gave (a 401 that refused it, not one that
-    /// found none),
-    /// said before the source is asked again: a source that keeps a token it can renew renews it
-    /// rather than giving the same one back.
-    fn note_refused(&self) {}
+    /// The server refused `refused`, a token this source gave (a 401 that refused it, not one
+    /// that found none), said before the source is asked again: a source that keeps a token it
+    /// can renew renews it rather than giving the same one back. The refusal names its token, so
+    /// one answered late, to a token replaced since, drops nothing the source holds now.
+    fn note_refused(&self, _refused: &str) {}
 }

@@ -506,8 +506,10 @@ pub(crate) enum End {
 /// One turn's wait at a keychain item ([`KeychainTurns`]): the work before it, done.
 pub(crate) type KeychainTurn = Shared<BoxFuture<'static, ()>>;
 
-/// A refresh's answer, its token, which every ask waiting for it shares.
-type Refreshing = Shared<oneshot::Receiver<Result<Token, NoToken>>>;
+/// A refresh's answer, which every ask waiting for it shares: that it ended, and why it failed.
+/// Never its token: each ask reads the tokens held once it is answered ([`Inner::delivered`]),
+/// as another holder may have had them refused, or the sign-in ended, by then.
+type Refreshing = Shared<oneshot::Receiver<Result<(), NoToken>>>;
 
 /// A sign-in's refreshes: the one under way, which every ask joins without waiting for the
 /// tokens it holds, and how many have ended, with the last one's failure.
@@ -536,10 +538,10 @@ struct Inner {
     account: Mutex<Account>,
     /// What the keychain holds for the target.
     kept: Mutex<Kept>,
-    /// The server refused the access token held: it is given to nobody again. The next ask that
-    /// finds no refresh under way drops it and refreshes; a refresh under way answers for it
-    /// ([`Inner::refresh`]).
-    refused: AtomicBool,
+    /// The access tokens the server refused, said since the tokens were last read: each is given
+    /// to nobody again. Each names its token, so a refusal answered late, of a token a refresh
+    /// has replaced since, leaves the replacement in use ([`Inner::take_refusals`]).
+    refused: Mutex<Vec<String>>,
     /// The sign-in ended ([`OAuthSource::end`], or the service ended its grant): no refresh
     /// begins, and one under way runs to its end, its retry included, touching the keychain no
     /// more.
@@ -706,7 +708,7 @@ impl OAuthSource {
                 held: smol::lock::Mutex::new(held),
                 account: Mutex::new(account),
                 kept: Mutex::new(kept),
-                refused: AtomicBool::new(false),
+                refused: Mutex::new(Vec::new()),
                 ended: AtomicBool::new(false),
                 ending: Mutex::new(None),
                 refreshes: Mutex::new(Refreshes::default()),
@@ -1041,8 +1043,12 @@ impl TokenSource for OAuthSource {
         Inner::token(self.inner.clone()).boxed()
     }
 
-    fn note_refused(&self) {
-        self.inner.refused.store(true, Ordering::SeqCst);
+    fn note_refused(&self, refused: &str) {
+        self.inner
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(refused.to_owned());
     }
 }
 
@@ -1080,9 +1086,10 @@ impl Inner {
         (held.refresh.take(), held.stale.take())
     }
 
-    /// The access token held while it is fresh; otherwise the one the refresh under way gives,
-    /// starting it when none is. The refresh is not this ask's: dropped, the ask leaves it running.
-    /// A refresh that did not end may pass; a sign-in that ended does not.
+    /// The access token held while it is fresh; otherwise, once the refresh under way has
+    /// answered (started when none is), the one held then ([`Inner::delivered`]). The refresh is
+    /// not this ask's: dropped, the ask leaves it running. A refresh that did not end may pass; a
+    /// sign-in that ended does not.
     async fn token(self: Arc<Self>) -> Result<Token, NoToken> {
         let (under_way, seen) = {
             let refreshes = self
@@ -1092,19 +1099,13 @@ impl Inner {
             (refreshes.running.clone(), refreshes.ended)
         };
         let running = match under_way {
-            // Its answer is a new token, or, should it fail, the token held unless the server
-            // refused it meanwhile ([`Inner::refresh`]).
             Some(running) => running,
             None => {
                 let mut held = self.held.lock().await;
                 if self.ended.load(Ordering::SeqCst) {
                     return Err(NoToken::lasting("Signed out."));
                 }
-                // A token the server refused is given to nobody again, whatever a refresh
-                // answers.
-                if self.refused.swap(false, Ordering::SeqCst) {
-                    held.access = None;
-                }
+                self.take_refusals(&mut held);
                 if let Some(access) = &held.access
                     && SystemTime::now() < access.renew_at
                 {
@@ -1146,35 +1147,65 @@ impl Inner {
                 }
             }
         };
-        match running.await {
-            // Ended since the refresh answered: its token is not handed out.
-            Ok(Ok(_)) if self.ended.load(Ordering::SeqCst) => Err(NoToken::lasting("Signed out.")),
-            Ok(answer) => answer,
-            Err(_) => Err(NoToken::passing(
+        let answer = running.await.unwrap_or_else(|_| {
+            Err(NoToken::passing(
                 "The sign-in's refresh stopped before it answered.",
-            )),
+            ))
+        });
+        let mut held = self.held.lock().await;
+        self.delivered(&mut held, answer)
+    }
+
+    /// What an ask is given once the refresh it waited for has answered `answer`: the access
+    /// token held now, read under the lock, while the sign-in stands, the server has not refused
+    /// it and it has not ended; otherwise the refresh's failure, or, after one that renewed, that
+    /// its token went before this ask was answered. Never a token the refresh left for another
+    /// ask, which that ask's server may have refused since.
+    fn delivered(&self, held: &mut Held, answer: Result<(), NoToken>) -> Result<Token, NoToken> {
+        // Ended: why, as the refresh said it when it ended the sign-in (the service ended the
+        // grant), else signed out.
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(match answer {
+                Err(no) if !no.passing => no,
+                _ => NoToken::lasting("Signed out."),
+            });
+        }
+        self.take_refusals(held);
+        if let Some(access) = &held.access
+            && SystemTime::now() < access.expires_at
+        {
+            return Ok(self.leased(access));
+        }
+        answer.and(Err(NoToken::passing(
+            "The sign-in's new token was refused or ended before it was used.",
+        )))
+    }
+
+    /// Drops the access token held when the server refused it, and forgets the refusals said:
+    /// any other names a token replaced already, which is never held again.
+    fn take_refusals(&self, held: &mut Held) {
+        let refused =
+            std::mem::take(&mut *self.refused.lock().unwrap_or_else(PoisonError::into_inner));
+        if held
+            .access
+            .as_ref()
+            .is_some_and(|access| refused.contains(&access.token))
+        {
+            held.access = None;
         }
     }
 
     /// Refreshes the access token from the refresh token held, keeping what the service gives.
-    /// A refresh that fails for a reason that may pass answers with the access token held while
-    /// it lives and the server has not refused it, its renewal asked again later
+    /// A refresh that fails for a reason that may pass leaves the access token held while it
+    /// lives and the server has not refused it, its renewal asked again later
     /// ([`renewal_retry`]): every holder (a connection, the control plane's requests, a cluster's
     /// data token) goes on with it, and the end, once reached, is said (spec 016, Refresh).
-    async fn refresh(&self) -> Result<Token, NoToken> {
+    async fn refresh(&self) -> Result<(), NoToken> {
         let mut held = self.held.lock().await;
-        let refreshed = match self.refresh_held(&mut held).await {
-            Ok(()) => {
-                // The new token answers a refusal of the one before, said while this ran.
-                self.refused.store(false, Ordering::SeqCst);
-                held.access
-                    .as_ref()
-                    .map(|access| self.leased(access))
-                    .ok_or_else(|| NoToken::lasting("The sign-in has ended. Sign in again."))
-            }
-            Err(no) if no.passing => self.standing(&mut held).ok_or(no),
-            Err(no) => Err(no),
-        };
+        let refreshed = self.refresh_held(&mut held).await;
+        if matches!(&refreshed, Err(no) if no.passing) {
+            self.stand(&mut held);
+        }
         // Over while the tokens are still held, so an ask after it finds what it left.
         let mut refreshes = self
             .refreshes
@@ -1186,20 +1217,20 @@ impl Inner {
         refreshed
     }
 
-    /// The access token held, once a refresh could not answer: while it lives, the sign-in
+    /// Keeps the access token held once a refresh could not answer: while it lives, the sign-in
     /// stands and the server did not refuse it, with its renewal put off to
     /// [`renewal_retry`]'s time, so asks before then take it without asking the service.
     /// A token refused or past its end is dropped.
-    fn standing(&self, held: &mut Held) -> Option<Token> {
+    fn stand(&self, held: &mut Held) {
         let now = SystemTime::now();
-        let refused = self.refused.swap(false, Ordering::SeqCst);
+        self.take_refusals(held);
         let ended = self.ended.load(Ordering::SeqCst);
-        if refused || ended || held.access.as_ref().is_some_and(|a| now >= a.expires_at) {
+        if ended || held.access.as_ref().is_some_and(|a| now >= a.expires_at) {
             held.access = None;
         }
-        let access = held.access.as_mut()?;
-        access.renew_at = renewal_retry(now, access.expires_at);
-        Some(self.leased(access))
+        if let Some(access) = held.access.as_mut() {
+            access.renew_at = renewal_retry(now, access.expires_at);
+        }
     }
 
     /// Says what the keychain holds for the target now. An earlier item's token this sign-in
@@ -3897,7 +3928,7 @@ mod tests {
             served.lock().unwrap().refresh.insert(refresh.to_owned());
             // The access token held is set aside, as after the server refused it: the next ask
             // refreshes.
-            source.note_refused();
+            source.note_refused("held");
             let token = smol::block_on(source.token(Arc::default()));
             assert!(token.is_ok(), "{token:?}");
             assert!(
@@ -4376,7 +4407,7 @@ mod tests {
         while refreshes() == 2 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        source.note_refused();
+        source.note_refused("earlier");
         let mut second = source.token(Arc::default());
         smol::block_on(async {
             assert!(futures::poll!(&mut second).is_pending());
@@ -4530,7 +4561,7 @@ mod tests {
             keychain.clone(),
             SystemTime::now() + Duration::from_secs(120),
         );
-        source.note_refused();
+        source.note_refused("held");
         let none = smol::block_on(source.token(Arc::default())).expect_err("no token");
         assert!(none.passing, "{none:?}");
         assert!(!source.has_ended());
@@ -4551,7 +4582,7 @@ mod tests {
         while refreshes_of(&served) == asked {
             std::thread::sleep(Duration::from_millis(5));
         }
-        source.note_refused();
+        source.note_refused("held");
         let mut after_refusal = source.token(Arc::default());
         smol::block_on(async {
             assert!(futures::poll!(&mut after_refusal).is_pending());
@@ -4562,6 +4593,113 @@ mod tests {
             assert!(none.passing, "{none:?}");
         }
         assert_eq!(refreshes_of(&served), asked + 2, "one refresh for both");
+    }
+
+    /// The server refused `token`, which `source` gave.
+    fn refuse(source: &OAuthSource, token: &str) {
+        source.note_refused(token);
+    }
+
+    /// Two asks of a sign-in whose renewal is due and whose service does not answer, the second
+    /// joining the first's refresh while it is held: the first's answer, and the second, not yet
+    /// polled to its end.
+    fn two_asks_of_a_failing_refresh(
+        served: &Arc<Mutex<Served>>,
+        source: &OAuthSource,
+    ) -> (
+        Result<Token, NoToken>,
+        BoxFuture<'static, Result<Token, NoToken>>,
+    ) {
+        slept_past(source, SystemTime::now() - Duration::from_secs(1), None);
+        served.lock().unwrap().hold_token = true;
+        let asked = refreshes_of(served);
+        let first = {
+            let source = source.clone();
+            smol::spawn(async move { source.token(Arc::default()).await })
+        };
+        while refreshes_of(served) == asked {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut second = source.token(Arc::default());
+        smol::block_on(async {
+            assert!(futures::poll!(&mut second).is_pending());
+        });
+        served.lock().unwrap().hold_token = false;
+        let first = smol::block_on(first);
+        assert_eq!(refreshes_of(served), asked + 2, "one refresh for both");
+        (first, second)
+    }
+
+    /// An ask that joined a refresh takes the tokens as they are when it is answered, not as
+    /// the refresh left them for the first: a token the server refused since, one past its end,
+    /// or a sign-in ended since gives it nothing. Before, every ask took the refresh's own
+    /// answer, so one polled late was given a token another holder had just had refused.
+    #[test]
+    fn an_ask_answered_late_takes_the_tokens_as_they_are_then() {
+        let fresh = |served: &Arc<Mutex<Served>>| {
+            held_until(
+                served,
+                Arc::new(MemoryKeychain::default()),
+                SystemTime::now() + Duration::from_secs(120),
+            )
+        };
+        let served = Arc::new(Mutex::new(Served {
+            token_down: true,
+            ..Served::default()
+        }));
+
+        // Refused by the server between the two answers.
+        let source = fresh(&served);
+        let (first, second) = two_asks_of_a_failing_refresh(&served, &source);
+        assert_eq!(first.expect("the token held stands").into_string(), "held");
+        refuse(&source, "held");
+        let none = smol::block_on(second).expect_err("never the refused token");
+        assert!(none.passing, "{none:?}");
+
+        // Past its end between the two answers.
+        let source = fresh(&served);
+        let (first, second) = two_asks_of_a_failing_refresh(&served, &source);
+        assert_eq!(first.expect("the token held stands").into_string(), "held");
+        let ended = SystemTime::now() - Duration::from_secs(1);
+        slept_past(&source, ended, Some(ended));
+        let none = smol::block_on(second).expect_err("never an ended token");
+        assert!(none.passing, "{none:?}");
+
+        // Signed out between the two answers.
+        let source = fresh(&served);
+        let (first, second) = two_asks_of_a_failing_refresh(&served, &source);
+        assert!(first.is_ok());
+        smol::block_on(source.end(End::SignOut, None));
+        let none = smol::block_on(second).expect_err("nothing once signed out");
+        assert!(!none.passing, "{none:?}");
+    }
+
+    /// A refusal names the token refused: one answered late, to a token a refresh has replaced
+    /// since, leaves the replacement in use, and the replacement's own refusal drops it. Before,
+    /// any refusal dropped whatever token was held, so a late 401 to the old token revoked the
+    /// new one and asked the service again.
+    #[test]
+    fn a_late_refusal_of_a_replaced_token_leaves_its_replacement() {
+        let served = Arc::new(Mutex::new(Served::default()));
+        let source = held_until(
+            &served,
+            Arc::new(MemoryKeychain::default()),
+            SystemTime::now() + Duration::from_secs(120),
+        );
+        let ask = || smol::block_on(source.token(Arc::default()));
+        slept_past(&source, SystemTime::now() - Duration::from_secs(1), None);
+        let renewed = ask().expect("renewed").into_string();
+        assert_ne!(renewed, "held");
+        assert_eq!(refreshes_of(&served), 1);
+
+        refuse(&source, "held");
+        assert_eq!(ask().expect("still renewed").into_string(), renewed);
+        assert_eq!(refreshes_of(&served), 1, "the service is not asked again");
+
+        refuse(&source, &renewed);
+        let next = ask().expect("refreshed after its refusal").into_string();
+        assert_ne!(next, renewed);
+        assert_eq!(refreshes_of(&served), 2);
     }
 
     /// A refresh the service answers after its sign-in was signed out keeps nothing in the

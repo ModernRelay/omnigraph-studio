@@ -1062,6 +1062,16 @@ impl GraphClient {
 
     /// Whether the token held has ended, as its lease says. One in its last moments is sent: its
     /// renewal came before, and a refusal of it asks again.
+    /// The token held, for the connection to tell its source which token the server refused:
+    /// never logged, and sent nowhere but this client's requests.
+    pub fn held_token(&self) -> Option<Arc<str>> {
+        self.token
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .value
+            .clone()
+    }
+
     pub fn holds_ended_token(&self) -> bool {
         let held = self
             .token

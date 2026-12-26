@@ -913,7 +913,7 @@ where
                     ControlError::Unauthenticated(None)
                 }
             })?;
-        let mut client = ControlClient::new(http.clone(), route, token.into_string())?;
+        let mut client = ControlClient::new(http.clone(), route, token.secret().to_owned())?;
         if let Some(organization) = organization {
             client = client.in_organization(organization);
         }
@@ -921,7 +921,7 @@ where
         match answer {
             Err(ControlError::Unauthenticated(_)) if !refreshed => {
                 refreshed = true;
-                source.note_refused();
+                source.note_refused(token.secret());
             }
             Err(ControlError::Unauthenticated(problem)) => {
                 return Err(ControlError::SignInRefused(problem));
@@ -1574,7 +1574,8 @@ mod tests {
             assert_eq!(error.remedy(), control_client::Remedy::AnotherAccount);
             assert!(p.holds_sign_in());
         });
-        // Asked once, and once more with the refreshed token: then it stops.
+        // Asked once, and once more with the refreshed token: then it stops. The 401 names the
+        // token the plane sent, so it is that token the sign-in drops and refreshes.
         let served = served.lock().unwrap();
         let asked = served
             .log
@@ -1582,6 +1583,16 @@ mod tests {
             .filter(|line| line.starts_with("refused"))
             .count();
         assert_eq!(asked, 2, "{:?}", served.log);
+        let first = served
+            .log
+            .iter()
+            .position(|l| l.starts_with("refused"))
+            .unwrap();
+        let refreshes = served.log[first..]
+            .iter()
+            .filter(|l| l.starts_with("token refresh_token"))
+            .count();
+        assert_eq!(refreshes, 1, "refreshed between the two: {:?}", served.log);
     }
 
     /// The control plane's refusal of a data token reaches the connection as it came, with who
@@ -1698,7 +1709,7 @@ mod tests {
         assert!(!refused.passing);
 
         // Refused by the cluster, the next is not asked for within the minute.
-        source.note_refused();
+        source.note_refused("data-token");
         let paused = smol::block_on(source.token(Arc::default())).unwrap_err();
         assert!(paused.passing);
 
