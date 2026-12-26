@@ -13,8 +13,13 @@
 mod by_id;
 mod domains;
 mod layout;
+mod lens;
+mod lens_bar;
+mod looking;
 #[cfg(feature = "bench-support")]
 pub use layout::{explore_positions, result_like};
+#[cfg(test)]
+mod looking_tests;
 mod model;
 #[cfg(test)]
 mod motion_tests;
@@ -568,6 +573,20 @@ pub(crate) struct GraphCanvas {
     /// Nodes hidden from the canvas, with what hangs off them (`HideNodes`), until
     /// Show hidden.
     hidden: HashSet<NodeRef>,
+    /// The lenses that are on (spec 058), what they come to on the scene drawn, the marks of a
+    /// comparison with an earlier commit and the comparison itself.
+    lenses: lens::Lenses,
+    looked: Arc<lens::Resolved>,
+    marks: lens::Marks,
+    compare: Option<looking::Compare>,
+    /// Why a lens could not be turned on, until the next one is.
+    lens_note: Option<String>,
+    /// Whether the connection's steps are listed under its summary.
+    steps_open: bool,
+    /// Where the view was before a lens framed what it left, which turning it off returns to.
+    view_before_lens: Option<Camera>,
+    /// The groups of leaves the last frame drew as bubbles, by place in the scene.
+    bubbles: Rc<RefCell<Vec<Vec<usize>>>>,
     /// How many times the canvas was drawn, for the drawing-cost guards (docs/drawing.md).
     #[cfg(test)]
     renders: Cell<usize>,
@@ -824,6 +843,7 @@ impl GraphCanvas {
                 ExplorationEvent::Changed => {
                     this._loaded = None;
                     cx.emit(ItemEvent::UpdateTab);
+                    this.sync_compare(cx);
                     this.owe_layout(cx);
                     this.follow_still_wanted(cx);
                     this.advance_follow(cx);
@@ -915,6 +935,14 @@ impl GraphCanvas {
             _open: None,
             _loaded: None,
             hidden: HashSet::new(),
+            lenses: lens::Lenses::default(),
+            looked: Arc::default(),
+            marks: lens::Marks::default(),
+            compare: None,
+            lens_note: None,
+            steps_open: false,
+            view_before_lens: None,
+            bubbles: Rc::new(RefCell::new(Vec::new())),
             scene_index: HashMap::new(),
             drawn: None,
             char_widths: CharWidths::default(),
@@ -1026,7 +1054,7 @@ impl GraphCanvas {
 
     /// The explorer's scene as the exploration stands, under the node cap; none without a
     /// schema.
-    fn explore_scene(&self, cx: &App) -> Option<Scene> {
+    fn explore_scene(&self, cx: &App) -> Option<(Scene, lens::Marks)> {
         self.session.read(cx).schema_model()?;
         let exploration = self.exploration.read(cx);
         let entries = exploration.entries();
@@ -1037,10 +1065,11 @@ impl GraphCanvas {
             let drawn = limits.entry(key.clone()).or_insert(*limit);
             *drawn = (*drawn).max(*limit);
         }
-        Some(model::without(
+        let scene = model::without(
             model::explore_scene(&entries, exploration.state(), &limits, self.node_cap(cx)),
             &self.hidden,
-        ))
+        );
+        Some(self.compared(scene, cx))
     }
 
     /// Lays the walk out when the canvas is next drawn ([`Self::layout_owed`]).
@@ -1069,14 +1098,17 @@ impl GraphCanvas {
             && self.layout_task.is_none()
             && self.next_layout.is_none()
             && !self.drag.as_ref().is_some_and(|drag| drag.moved);
-        if settled && let Some(scene) = self.explore_scene(cx) {
+        if settled && let Some((scene, marks)) = self.explore_scene(cx) {
             let root = self.exploration.read(cx).root().cloned();
-            if self.layout_key == Some((Mode::Explore, root)) && *self.scene == scene {
+            if self.layout_key == Some((Mode::Explore, root))
+                && *self.scene == scene
+                && self.marks == marks
+            {
                 self.layout_owed = false;
                 return;
             }
             self.layout_owed = false;
-            self.lay_out_explore(scene, cx);
+            self.lay_out_explore(scene, marks, cx);
             return;
         }
         self.rebuild(cx);
@@ -1104,8 +1136,8 @@ impl GraphCanvas {
             self.rebuild_schema(cx);
             return;
         }
-        if let Some(scene) = self.explore_scene(cx) {
-            self.lay_out_explore(scene, cx);
+        if let Some((scene, marks)) = self.explore_scene(cx) {
+            self.lay_out_explore(scene, marks, cx);
         }
     }
 
@@ -1132,7 +1164,8 @@ impl GraphCanvas {
 
     /// Lays out `scene`, the exploration's as it stands, off the main thread: drawn chips keep
     /// their places, and what is new grows from beside them.
-    fn lay_out_explore(&mut self, scene: Scene, cx: &mut Context<Self>) {
+    fn lay_out_explore(&mut self, scene: Scene, marks: lens::Marks, cx: &mut Context<Self>) {
+        self.marks = marks;
         let root = self.exploration.read(cx).root().cloned();
         self.lay_out_scene(scene, (Mode::Explore, root), cx);
     }
@@ -1456,7 +1489,7 @@ impl GraphCanvas {
                 .collect();
             self.reveal(&new, now, cx);
         }
-        cx.notify();
+        self.resolve_lenses(cx);
     }
 
     /// Moves the view just enough to show the chips `indices`, and zooms out as far as it
@@ -2017,6 +2050,19 @@ impl GraphCanvas {
         self.context_menu = None;
         self.settle_camera(cx);
         let hit = self.hit(event.position);
+        // From afar a bubble stands for the leaves of a relationship: a press on one draws
+        // nearer to them, as far as their chips show (semantic zoom).
+        let bubble = hit.and_then(|index| {
+            self.bubbles
+                .borrow()
+                .iter()
+                .find(|group| group.contains(&index))
+                .cloned()
+        });
+        if let Some(group) = bubble {
+            self.zoom_into(&group, cx);
+            return;
+        }
         // Chips are taken from where they are drawn: one still gliding to its place stays
         // under the pointer, rather than jumping to where it was going.
         let now = motion::now(cx);
@@ -2880,7 +2926,9 @@ impl GraphCanvas {
             .scene
             .nodes
             .iter()
-            .map(|node| node.id.clone())
+            .enumerate()
+            .filter(|(index, _)| self.is_shown(*index))
+            .map(|(_, node)| node.id.clone())
             .collect();
         cx.notify();
     }
@@ -2892,7 +2940,19 @@ impl GraphCanvas {
             return;
         }
         if self.marked.is_empty() {
-            cx.propagate();
+            // Then the lenses that look at one place: a connection, then an isolation.
+            if self.lenses.connection.take().is_some() {
+                self.lens_note = None;
+                self.resolve_lenses(cx);
+            } else if self.lenses.isolated.take().is_some() {
+                self.lens_note = None;
+                self.resolve_lenses(cx);
+                if self.lenses.hidden_relationships.is_empty() {
+                    self.restore_view(cx);
+                }
+            } else {
+                cx.propagate();
+            }
             return;
         }
         self.marked.clear();
@@ -3196,7 +3256,7 @@ impl GraphCanvas {
         // scene would leave out is not followed to. The follow ends at the last node drawn,
         // and the cap's banner says what is not drawn.
         let id = SceneId::Node(target.node.clone());
-        let (drawn, full) = self.explore_scene(cx).map_or((false, true), |scene| {
+        let (drawn, full) = self.explore_scene(cx).map_or((false, true), |(scene, _)| {
             (
                 scene.nodes.iter().any(|node| node.id == id),
                 scene.nodes.len() >= scene.cap,
@@ -3236,8 +3296,20 @@ impl GraphCanvas {
     fn move_selection(&mut self, direction: Vec2, cx: &mut Context<Self>) {
         let from = self.selected_index();
         let next = match from {
+            Some(from) if self.looked.hides_any() => {
+                // Among the chips shown: a lens never lets a key land on one it left out.
+                let shown: Vec<usize> = (0..self.positions.len())
+                    .filter(|index| self.is_shown(*index) || *index == from)
+                    .collect();
+                let places: Vec<Vec2> = shown.iter().map(|index| self.positions[*index]).collect();
+                shown
+                    .iter()
+                    .position(|index| *index == from)
+                    .and_then(|at| layout::nearest_in_direction(&places, at, direction))
+                    .map(|at| shown[at])
+            }
             Some(from) => layout::nearest_in_direction(&self.positions, from, direction),
-            None => (!self.scene.nodes.is_empty()).then_some(0),
+            None => (0..self.scene.nodes.len()).find(|index| self.is_shown(*index)),
         };
         if let Some(next) = next {
             self.select(Some(next), cx);
@@ -3273,7 +3345,12 @@ impl GraphCanvas {
             hub_dot: studio_ui::ds::surface::canvas_hub(cx),
             font: theme::theme_settings(cx).ui_font(cx).clone(),
             tints: self.session.read(cx).type_tints().clone(),
+            added: Color::Created.color(cx),
+            removed: Color::Deleted.color(cx),
+            changed: Color::Modified.color(cx),
         };
+        let looked = self.looked.clone();
+        let bubbles = self.bubbles.clone();
         let scene = self.scene.clone();
         let texts = self.texts.clone();
         let positions: Arc<Vec<Vec2>> = if self.appear.is_empty() {
@@ -3318,9 +3395,17 @@ impl GraphCanvas {
                         half_widths: &half_widths,
                         origin: to_screen(Vec2::default(), bounds, center, zoom),
                     };
+                    let look = paint::Look {
+                        shown: &looked.shown,
+                        on_path: &looked.on_path,
+                        path_lines: &looked.path_lines,
+                        chip_marks: &looked.chip_marks,
+                        line_marks: &looked.line_marks,
+                        clusters: &bubbles,
+                    };
                     paint::paint(
                         &scene, &texts, &screen, &lines, bounds, zoom, selected, &marked, hovered,
-                        opened, &palette, &chips, window, cx,
+                        opened, &look, &palette, &chips, window, cx,
                     );
                 });
             },
@@ -3328,22 +3413,17 @@ impl GraphCanvas {
         .size_full()
     }
 
-    /// The caption, bottom left: what is drawn, and what a click does.
-    fn render_caption(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // What a click does; the summary at the top says what is drawn.
+    /// The caption, bottom left: what a click does, as plain muted text on the canvas. It has
+    /// no surface and holds no pointer, so a press or a drag over it is the canvas's; it wraps
+    /// in a narrow pane and stops short of the right edge.
+    fn render_caption(&self) -> impl IntoElement {
         let text = caption(self.mode());
-        // A floating bar as the summary and zoom are: one height, surface and corner.
-        studio_ui::ds::float_bar("canvas-caption", cx)
+        div()
             .absolute()
             .bottom(px(space::EDGE))
             .left(px(space::EDGE))
-            // A press on the caption is not one on a chip drawn under it; a drag passes over it.
-            .when(self.drag.is_none(), |caption| caption.occlude())
-            .child(
-                div()
-                    .px(px(space::MD))
-                    .child(studio_ui::ds::text::meta(text).single_line()),
-            )
+            .right(px(space::EDGE))
+            .child(studio_ui::ds::text::meta(text))
     }
 
     /// A schema canvas's root as a menu of every type, by name: picking one walks the schema
@@ -3393,11 +3473,11 @@ impl GraphCanvas {
         self.session.read(cx).options(cx).canvas_max_nodes.max(1) as usize
     }
 
-    fn render_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// What the toolbar says is drawn: the walk's root and its nodes, a result's title, or the
+    /// schema's types.
+    fn summary(&self, cx: &App) -> String {
         let exploration = self.exploration.read(cx);
-        let state = exploration.state();
-        let newer = exploration.newer_available();
-        let summary = match self.mode() {
+        match self.mode() {
             Mode::Results => {
                 let count = self.scene.nodes.len();
                 let title = self
@@ -3411,7 +3491,8 @@ impl GraphCanvas {
                 let root = exploration
                     .root()
                     .map(|root| {
-                        state
+                        exploration
+                            .state()
                             .label(root)
                             .map(str::to_owned)
                             .unwrap_or_else(|| root.id.clone())
@@ -3427,193 +3508,318 @@ impl GraphCanvas {
             }
             // The root is the picker's label, beside this.
             Mode::Schema => studio_ui::plural(self.node_count, "type", "types"),
+        }
+    }
+
+    /// The canvas's controls as one flat toolbar across the top of the tab, as the page's and
+    /// the tree's are (spec 058, Chrome): the views, what is drawn, then what acts on it. No
+    /// control has a fill, a shadow or a pill of its own, so what is drawn under the rest of the
+    /// tab is the canvas alone. What does not fit a narrow pane moves into one overflow menu
+    /// whole ([`Tier`]); no action is left out.
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let newer = self.exploration.read(cx).newer_available() && self.mode() != Mode::Results;
+        let tier = Tier::of(self.bounds.get().map(|bounds| f32::from(bounds.size.width)));
+        let summary = self.summary(cx);
+        let schema_root = self.render_schema_root(cx);
+        let lens_actions = self.render_lens_actions(tier, cx);
+        let divider = studio_ui::ds::divider_v(cx);
+        let mut actions: Vec<AnyElement> = Vec::new();
+        if tier != Tier::Narrow {
+            actions.extend(lens_actions);
+            if !actions.is_empty() {
+                actions.push(divider.into_any_element());
+            }
+            actions.extend(self.zoom_controls(cx));
+        }
+        studio_ui::ds::toolbar(cx)
+            .id("canvas-toolbar")
+            .w_full()
+            .overflow_hidden()
+            .children(studio_workspace::view_strip(Item::views(self, cx), cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(space::SM))
+                    .children(schema_root)
+                    // Too little room for a sentence: the overflow menu says it instead.
+                    .when(tier != Tier::Narrow, |row| {
+                        row.child(
+                            div().min_w_0().overflow_hidden().child(
+                                studio_ui::ds::text::muted(summary).single_line().truncate(),
+                            ),
+                        )
+                    }),
+            )
+            .when(newer, |bar| bar.child(self.render_refresh(tier, cx)))
+            .children(actions)
+            .when(tier == Tier::Narrow, |bar| {
+                bar.child(self.render_overflow(cx))
+            })
+            .into_any_element()
+    }
+
+    /// Zoom out, Fit and zoom in, and Reset layout while chips are placed by hand.
+    fn zoom_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut controls: Vec<AnyElement> = Vec::new();
+        if !self.pinned.is_empty() {
+            controls.push(
+                studio_ui::ds::icon_button("reset-layout", IconName::RotateCcw)
+                    .tip_fn(|_window, cx| {
+                        studio_ui::ds::tooltip_for_action_view(
+                            "Reset the layout: forget the nodes you placed",
+                            &ResetLayout,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reset_layout(&ResetLayout, window, cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        controls.push(
+            studio_ui::ds::icon_button("zoom-out", IconName::Dash)
+                .tip_fn(|_window, cx| {
+                    studio_ui::ds::tooltip_for_action_view("Zoom out", &ZoomOut, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.zoom_out(&ZoomOut, window, cx)))
+                .into_any_element(),
+        );
+        controls.push(
+            studio_ui::ds::bar_button("zoom-fit", "Fit")
+                .tip_fn(|_window, cx| {
+                    studio_ui::ds::tooltip_for_action_view("Fit to window", &FitToWindow, cx)
+                })
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.fit_to_window(&FitToWindow, window, cx)),
+                )
+                .into_any_element(),
+        );
+        controls.push(
+            studio_ui::ds::icon_button("zoom-in", IconName::Plus)
+                .tip_fn(|_window, cx| {
+                    studio_ui::ds::tooltip_for_action_view("Zoom in", &ZoomIn, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.zoom_in(&ZoomIn, window, cx)))
+                .into_any_element(),
+        );
+        controls
+    }
+
+    /// "Newer data · Refresh": a label when there is room, else an icon with the same tooltip.
+    fn render_refresh(&self, tier: Tier, cx: &mut Context<Self>) -> AnyElement {
+        let tip = |_: &mut Window, cx: &mut App| {
+            studio_ui::ds::tooltip_for_action_view(
+                "The branch moved since this exploration was read",
+                &Refresh,
+                cx,
+            )
         };
+        let on_click = cx.listener(|this, _, _, cx| {
+            this.exploration.update(cx, |e, cx| e.refresh(cx));
+        });
+        if tier == Tier::Wide {
+            studio_ui::ds::bar_button("canvas-refresh", "Newer data · Refresh")
+                .tip_fn(tip)
+                .on_click(on_click)
+                .into_any_element()
+        } else {
+            studio_ui::ds::icon_button("canvas-refresh", IconName::RotateCw)
+                .tip_fn(tip)
+                .on_click(on_click)
+                .into_any_element()
+        }
+    }
+
+    /// The overflow menu of a narrow pane: what is drawn, then every control the toolbar has
+    /// no room for.
+    fn render_overflow(&self, cx: &mut Context<Self>) -> AnyElement {
+        let summary = self.summary(cx);
+        let explore = self.mode() == Mode::Explore;
+        let hidden = self.lenses.hidden_relationships.len();
+        let placed = !self.pinned.is_empty();
+        let weak = cx.weak_entity();
+        studio_ui::ds::icon_button("canvas-overflow", IconName::Ellipsis)
+            .tip_fn(|_, cx| studio_ui::ds::tooltip_view("More canvas controls", cx))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    let at = event.position();
+                    let (summary, weak) = (summary.clone(), weak.clone());
+                    let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        menu = menu.header(summary.clone());
+                        if explore {
+                            let (relationships, compare) = (weak.clone(), weak.clone());
+                            menu = menu
+                                .entry(
+                                    if hidden == 0 {
+                                        "Relationships…".to_owned()
+                                    } else {
+                                        format!("Relationships · {hidden} hidden…")
+                                    },
+                                    None,
+                                    move |window, cx| {
+                                        let relationships = relationships.clone();
+                                        // After this menu has gone, which would close the next.
+                                        window.defer(cx, move |window, cx| {
+                                            relationships
+                                                .update(cx, |canvas, cx| {
+                                                    canvas.open_relationships_menu(at, window, cx)
+                                                })
+                                                .ok();
+                                        });
+                                    },
+                                )
+                                .entry("Compare…", None, move |window, cx| {
+                                    let compare = compare.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        compare
+                                            .update(cx, |canvas, cx| {
+                                                canvas.open_compare_menu(at, window, cx)
+                                            })
+                                            .ok();
+                                    });
+                                })
+                                .separator();
+                        }
+                        menu = menu
+                            .entry("Zoom in", Some(Box::new(ZoomIn)), open_action(ZoomIn))
+                            .entry("Zoom out", Some(Box::new(ZoomOut)), open_action(ZoomOut))
+                            .entry(
+                                "Fit to window",
+                                Some(Box::new(FitToWindow)),
+                                open_action(FitToWindow),
+                            );
+                        if placed {
+                            menu = menu.entry(
+                                "Reset layout",
+                                Some(Box::new(ResetLayout)),
+                                open_action(ResetLayout),
+                            );
+                        }
+                        menu
+                    });
+                    this.show_menu(menu, at, window, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// What sits over the canvas under the toolbar, each as a flat band across it: the lenses
+    /// that are on, a root that failed to read, and the cap on the nodes drawn. They hold the
+    /// pointer while they cover the canvas, and let a drag pass.
+    fn render_notes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.exploration.read(cx).state();
         let root_error = match (&state.root_status, self.mode()) {
             (Loadable::Failed(message), Mode::Explore) => Some(message.clone()),
             _ => None,
         };
         let capped = self.scene.capped.clone();
         let cap = self.scene.cap;
-        // Floating pills are white cards in the light theme, like the chips. The canvas's
-        // floating controls (what is drawn, search and zoom) read as one family, each
-        // concentric around what it holds.
-        // A press on one is not one on a chip drawn under it; a drag passes over them, as over
-        // the caption.
-        let dragging = self.drag.is_some();
-        let schema_root = self.render_schema_root(cx);
-        let panel = |id: &'static str| {
-            studio_ui::ds::float_bar(id, cx).when(!dragging, |bar| bar.occlude())
-        };
         let mode = self.mode();
+        let dragging = self.drag.is_some();
+        let lenses = self.render_lenses(cx);
+        let band = |id: &'static str| lens_bar::band(id, dragging, cx);
         v_flex()
             .absolute()
-            // The canvas's controls stand in from its edges as a toolbar's do from its column's,
-            // apart as controls are: their first row where a toolbar centres its controls, so the
-            // view strip is where the page's and the tree's are.
-            .top(px((studio_ui::ds::size::TOOLBAR
-                - studio_ui::ds::size::CONTROL)
-                / 2.))
-            .left(px(space::EDGE))
-            .right(px(space::EDGE))
-            .gap(px(space::CONTROLS))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(space::CONTROLS))
-                    // The view strip first, at the top left as every tab has it, so switching
-                    // views leaves it where it is; what is drawn follows it, its width changing
-                    // as nodes open.
-                    .children(studio_workspace::view_strip(Item::views(self, cx), cx))
-                    // What is drawn, in a floating pill: the walk's root and its nodes, or the
-                    // query.
-                    .child(
-                        panel("canvas-summary").children(schema_root).child(
-                            div()
-                                .px(px(space::MD))
-                                .when(mode == Mode::Schema, |d| d.pl(px(space::XS)))
-                                .child(studio_ui::ds::text::muted(summary).single_line()),
-                        ),
-                    )
-                    .when(newer && mode != Mode::Results, |d| {
-                        d.child(
-                            panel("canvas-newer").child(
-                                studio_ui::ds::bar_button("canvas-refresh", "Newer data · Refresh")
-                                    .tip_fn(|_, cx| {
-                                        studio_ui::ds::tooltip_for_action_view(
-                                            "The branch moved since this exploration was read",
-                                            &Refresh,
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.exploration.update(cx, |e, cx| e.refresh(cx));
-                                    })),
-                            ),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        panel("canvas-zoom")
-                            .when(!self.pinned.is_empty(), |panel| {
-                                panel.child(
-                                    studio_ui::ds::icon_button("reset-layout", IconName::RotateCcw)
-                                        .tip_fn(|_window, cx| {
-                                            studio_ui::ds::tooltip_for_action_view(
-                                                "Reset the layout: forget the nodes you placed",
-                                                &ResetLayout,
-                                                cx,
-                                            )
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.reset_layout(&ResetLayout, window, cx)
-                                        })),
-                                )
-                            })
-                            .child(
-                                studio_ui::ds::icon_button("zoom-out", IconName::Dash)
-                                    .tip_fn(|_window, cx| {
-                                        studio_ui::ds::tooltip_for_action_view(
-                                            "Zoom out", &ZoomOut, cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.zoom_out(&ZoomOut, window, cx)
-                                    })),
-                            )
-                            .child(
-                                studio_ui::ds::bar_button("zoom-fit", "Fit")
-                                    .tip_fn(|_window, cx| {
-                                        studio_ui::ds::tooltip_for_action_view(
-                                            "Fit to window",
-                                            &FitToWindow,
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.fit_to_window(&FitToWindow, window, cx)
-                                    })),
-                            )
-                            .child(
-                                studio_ui::ds::icon_button("zoom-in", IconName::Plus)
-                                    .tip_fn(|_window, cx| {
-                                        studio_ui::ds::tooltip_for_action_view(
-                                            "Zoom in", &ZoomIn, cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.zoom_in(&ZoomIn, window, cx)
-                                    })),
-                            ),
-                    ),
-            )
+            .top_0()
+            .left_0()
+            .right_0()
+            .children(lenses)
             .children(root_error.map(|message| {
-                h_flex().child(
-                    panel("canvas-error")
-                        .child(studio_ui::ds::icon::lead(IconName::Warning).color(Color::Error))
-                        .child(studio_ui::ds::text::error(message))
-                        .child(studio_ui::ds::bar_button("canvas-retry", "Retry").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.exploration.update(cx, |e, cx| {
-                                    e.retry(&graph_store::LoadTarget::Root, cx)
-                                });
-                            }),
-                        )),
-                )
+                band("canvas-error")
+                    .child(studio_ui::ds::icon::lead(IconName::Warning).color(Color::Error))
+                    .child(studio_ui::ds::text::error(message))
+                    .child(studio_ui::ds::bar_button("canvas-retry", "Retry").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.exploration
+                                .update(cx, |e, cx| e.retry(&graph_store::LoadTarget::Root, cx));
+                        }),
+                    ))
             }))
             .children(capped.map(|(hidden, type_name)| {
-                h_flex().child(
-                    panel("canvas-capped")
-                        .child(studio_ui::ds::icon::lead(IconName::Warning).color(Color::Warning))
-                        .child(studio_ui::ds::text::body(format!(
-                            "Too many nodes to draw · {hidden} not shown (limit {cap})"
-                        )))
-                        // The tree shows the walk, which a results canvas does not draw.
-                        .when(mode == Mode::Explore, |banner| {
-                            banner.child(
-                                studio_ui::ds::bar_button("canvas-tree", "Show in tree")
-                                    .style(ButtonStyle::Outlined)
-                                    .on_click({
-                                        let walk = self.walk.clone();
-                                        move |_, window, cx| {
-                                            let Some((root, at_commit)) = walk.clone() else {
-                                                return;
-                                            };
-                                            window.dispatch_action(
-                                                Box::new(ShowNodeInTree {
-                                                    type_name: root.type_name,
-                                                    id: root.id,
-                                                    at_commit,
-                                                    preview: false,
-                                                }),
-                                                cx,
-                                            )
-                                        }
-                                    }),
-                            )
-                        })
-                        .child(
-                            studio_ui::ds::bar_button("canvas-table", "Open as table")
-                                .style(ButtonStyle::Filled)
+                band("canvas-capped")
+                    .child(studio_ui::ds::icon::lead(IconName::Warning).color(Color::Warning))
+                    .child(studio_ui::ds::text::body(format!(
+                        "Too many nodes to draw · {hidden} not shown (limit {cap})"
+                    )))
+                    // The tree shows the walk, which a results canvas does not draw.
+                    .when(mode == Mode::Explore, |banner| {
+                        banner.child(
+                            studio_ui::ds::bar_button("canvas-tree", "Show in tree")
+                                .style(ButtonStyle::Outlined)
                                 .on_click({
-                                    let at_commit = self.held_at();
+                                    let walk = self.walk.clone();
                                     move |_, window, cx| {
+                                        let Some((root, at_commit)) = walk.clone() else {
+                                            return;
+                                        };
                                         window.dispatch_action(
-                                            Box::new(OpenType {
-                                                type_name: type_name.clone(),
-                                                at_commit: at_commit.clone(),
-                                                filter_id: None,
-                                                via: None,
+                                            Box::new(ShowNodeInTree {
+                                                type_name: root.type_name,
+                                                id: root.id,
+                                                at_commit,
                                                 preview: false,
-                                                filters: None,
-                                                separate: false,
                                             }),
                                             cx,
                                         )
                                     }
                                 }),
-                        ),
-                )
+                        )
+                    })
+                    .child(
+                        studio_ui::ds::bar_button("canvas-table", "Open as table")
+                            .style(ButtonStyle::Filled)
+                            .on_click({
+                                let at_commit = self.held_at();
+                                move |_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(OpenType {
+                                            type_name: type_name.clone(),
+                                            at_commit: at_commit.clone(),
+                                            filter_id: None,
+                                            via: None,
+                                            preview: false,
+                                            filters: None,
+                                            separate: false,
+                                        }),
+                                        cx,
+                                    )
+                                }
+                            }),
+                    )
             }))
+            .into_any_element()
+    }
+}
+
+/// How much of the toolbar a canvas this wide shows (spec 058, Chrome). The width is the
+/// canvas's own, so an inspector beside it counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// Labelled buttons, and the sentence of what is drawn.
+    Wide,
+    /// The lenses' buttons are icons with the same tooltips.
+    Medium,
+    /// The sentence and every control but the views go into one overflow menu.
+    Narrow,
+}
+
+impl Tier {
+    /// Where the toolbar's words stop fitting beside its views: the first is the width at which
+    /// the labelled controls and a summary of a short name fit, the second the least that holds
+    /// the controls as icons with a summary after them.
+    const WIDE_FROM: f32 = 820.;
+    const MEDIUM_FROM: f32 = 560.;
+
+    fn of(width: Option<f32>) -> Tier {
+        match width {
+            // Before the first paint the canvas has no width; wide is what a window opens at.
+            None => Tier::Wide,
+            Some(width) if width >= Self::WIDE_FROM => Tier::Wide,
+            Some(width) if width >= Self::MEDIUM_FROM => Tier::Medium,
+            Some(_) => Tier::Narrow,
+        }
     }
 }
 
@@ -3832,7 +4038,8 @@ impl Render for GraphCanvas {
         }
         let background = studio_ui::ds::surface::canvas(cx);
         let canvas = self.render_canvas(now, cx).into_any_element();
-        let overlay = self.render_overlay(cx).into_any_element();
+        let toolbar = self.render_toolbar(cx);
+        let notes = self.render_notes(cx);
         // The area being drawn: a tinted rectangle from where the drag began to the pointer.
         let area = self
             .area
@@ -3854,7 +4061,8 @@ impl Render for GraphCanvas {
             .key_context("Canvas")
             .track_focus(&self.focus_handle)
             .size_full()
-            .relative()
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .bg(background)
             .on_action(cx.listener(Self::fit_to_window))
@@ -3876,6 +4084,14 @@ impl Render for GraphCanvas {
             .on_action(cx.listener(Self::show_more_of))
             .on_action(cx.listener(Self::hide_nodes))
             .on_action(cx.listener(Self::show_hidden))
+            .on_action(cx.listener(Self::isolate_neighbourhood))
+            .on_action(cx.listener(Self::find_connection))
+            .on_action(cx.listener(Self::toggle_connection_steps))
+            .on_action(cx.listener(Self::connect_nodes))
+            .on_action(cx.listener(Self::toggle_relationship))
+            .on_action(cx.listener(Self::show_all_relationships))
+            .on_action(cx.listener(Self::compare_with_commit))
+            .on_action(cx.listener(Self::stop_comparing))
             .on_action(cx.listener(Self::pin_nodes))
             .on_action(cx.listener(Self::unpin_nodes))
             .on_action(cx.listener(Self::reroot_here))
@@ -3902,39 +4118,75 @@ impl Render for GraphCanvas {
             .on_action(
                 cx.listener(|this, _: &MoveDown, _, cx| this.move_selection(Vec2::new(0., 1.), cx)),
             )
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::secondary_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            // Keys pressed do not count as the pointer leaving.
-            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered {
-                    this.pointer_left(cx);
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up_out))
-            .on_scroll(cx.listener(Self::scroll))
-            .on_pinch(cx.listener(Self::pinch))
-            .child(canvas)
-            .children(area)
-            .children(body.map(|body| div().absolute().size_full().top_0().left_0().child(body)))
-            .child(overlay)
-            .children(
-                self.context_menu
-                    .as_ref()
-                    .map(|(menu, position, _)| studio_ui::ds::menu_at(menu.clone(), *position)),
+            // The toolbar is the tab's, across the top. The canvas is the rest, and the
+            // pointer's handlers are its alone, so a press on the toolbar is none on a chip.
+            .child(toolbar)
+            .child(
+                div()
+                    .id("canvas-viewport")
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::secondary_down))
+                    .on_mouse_move(cx.listener(Self::mouse_move))
+                    // Keys pressed do not count as the pointer leaving.
+                    .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            this.pointer_left(cx);
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up_out))
+                    .on_scroll(cx.listener(Self::scroll))
+                    .on_pinch(cx.listener(Self::pinch))
+                    .child(canvas)
+                    .children(area)
+                    .children(
+                        body.map(|body| div().absolute().size_full().top_0().left_0().child(body)),
+                    )
+                    .child(notes)
+                    .children(
+                        self.context_menu.as_ref().map(|(menu, position, _)| {
+                            studio_ui::ds::menu_at(menu.clone(), *position)
+                        }),
+                    )
+                    // Nothing drawn yet: the start state says it all.
+                    .when(!self.scene.nodes.is_empty(), |canvas| {
+                        canvas.child(self.render_caption())
+                    }),
             )
-            // Nothing drawn yet: the start state says it all.
-            .when(!self.scene.nodes.is_empty(), |canvas| {
-                canvas.child(self.render_caption(cx))
-            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The toolbar's tiers follow the canvas's own width (an inspector beside it counts), widest
+    /// first, and a canvas not yet painted is drawn as a window opens: wide.
+    #[test]
+    fn the_toolbar_gives_up_words_before_controls() {
+        assert_eq!(Tier::of(None), Tier::Wide);
+        assert_eq!(Tier::of(Some(1400.)), Tier::Wide);
+        assert_eq!(Tier::of(Some(Tier::WIDE_FROM)), Tier::Wide);
+        assert_eq!(Tier::of(Some(Tier::WIDE_FROM - 1.)), Tier::Medium);
+        assert_eq!(Tier::of(Some(Tier::MEDIUM_FROM)), Tier::Medium);
+        assert_eq!(Tier::of(Some(Tier::MEDIUM_FROM - 1.)), Tier::Narrow);
+        assert_eq!(Tier::of(Some(0.)), Tier::Narrow);
+    }
+
+    /// Every mode says what a click does, in words short enough to be one plain caption.
+    #[test]
+    fn every_mode_has_a_caption() {
+        for mode in [Mode::Explore, Mode::Results, Mode::Schema] {
+            let text = caption(mode);
+            assert!(text.starts_with("click to "), "{text}");
+            assert!(text.chars().count() < 80, "{text}");
+        }
+    }
 
     /// Reads that finish during a drag lay the canvas out again: the drag keeps moving the
     /// chips it took, wherever they now are, and stops moving one that is gone.

@@ -18,6 +18,7 @@ studio_settings = { workspace = true }
 studio_workspace = { workspace = true }
 graph_store = { workspace = true }
 gq_language = { workspace = true }
+graph_client = { workspace = true }
 theme = { workspace = true }
 
 [dev-dependencies]

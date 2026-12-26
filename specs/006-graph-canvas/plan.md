@@ -45,7 +45,8 @@ V (layout of the schema view never depends on counts), VII (camera motion only o
   names the cap its drawn scene was built under (`Scene::cap`), never a newer setting.
 - **Keys (context `Canvas`):** arrows move to the nearest node; ↵ expand; Space show or hide the
   inspector, which follows the selected chip (spec 020); ⌫ collapse;
-  `0` fit; `+`/`-` zoom; F focus; `[`/`]` walk the expansion path.
+  `0` fit; `+`/`-` zoom; F focus; `[`/`]` walk the expansion path; `I` isolate the selected
+  neighbourhood and `P` find the connection between two marked nodes (spec 058, prototype).
 - **Follow key** (2026-11-14): ⌥↵ follows a single-target relationship all the way
   (`studio_canvas::FollowRelationship`, below).
 - **Query results:** a query whose result has node or edge columns can open as a canvas.
