@@ -1,0 +1,13 @@
+test tests::a_reopened_all_picker_asks_no_more_than_its_window ... ok
+test tests::a_reopened_graphs_picker_asks_no_more_than_its_window ... ok
+test tests::a_closed_picker_starts_no_more_clusters ... ok
+test tests::a_passed_over_connection_is_observed ... ok
+test tests::a_list_read_under_way_holds_its_place ... ok
+test tests::a_reopened_picker_recovers_what_a_network_failure_left ... ok
+test tests::a_connection_is_observed_and_watched_once ... ok
+test tests::a_reopened_picker_watches_no_more_than_its_window ... ok
+test tests::answered_clusters_do_not_hold_back_those_not_yet_looked_into ... ok
+test tests::clusters_that_fail_do_not_stall_the_rest ... ok
+test tests::tabbing_into_graphs_over_answered_clusters_asks_no_more_than_its_window ... ok
+test tests::silent_clusters_hold_the_window_only_for_their_time ... ok
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
