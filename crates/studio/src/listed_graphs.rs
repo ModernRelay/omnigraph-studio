@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gpui::{AnyWindowHandle, App, Entity, Subscription};
 use graph_store::graph_list::Address;
-use graph_store::{Connection, ConnectionRegistry, ConnectionState};
+use graph_store::{ConnectionRegistry, GraphSession, Loadable};
 use studio_actions::workspace::{OpenListedGraph, RemoveListedGraph, UpdateListedGraph};
 use studio_workspace::{ToastKind, Workspace};
 
@@ -84,50 +84,68 @@ fn open_listed(
         return refuse(&workspace, message, cx);
     };
     let place = (!action.new_window).then_some(here);
-    let opened = (connection.clone(), address.clone());
+    let opened = address.clone();
     crate::graph_windows::with_graph_window(
         connection,
         address.graph,
         move |_| place,
         move |message, cx| refuse(&workspace, message, cx),
         move |slot, window, cx| {
-            slot.show(None, window, cx);
+            let session = slot.show(None, window, cx);
             window.activate_window();
-            remember_when_ready(opened.0, &opened.1, cx);
+            remember_when_opened(session, &opened, cx);
         },
         cx,
     );
 }
 
-/// Puts the graph at `address` among the picker's recent graphs once its server has answered:
-/// an open that did not get that far (a refused token, a server that does not answer) is not a
-/// success and is not remembered. A graph of the environment's server is in no list and is never
-/// remembered (spec 053, rule 6; spec 058).
-fn remember_when_ready(connection: Entity<Connection>, address: &Address, cx: &mut App) {
+/// Puts the graph at `address` among the picker's recent graphs once it has opened: its session
+/// read the graph's schema. A server that answers but has no such graph, a graph that cannot be
+/// read, or a token refused is not an open, and is not remembered; nor is the environment's
+/// graph, which is in no list (spec 053, rule 6; spec 059).
+fn remember_when_opened(session: Entity<GraphSession>, address: &Address, cx: &mut App) {
     if !ConnectionRegistry::global(cx).read(cx).lists(address) {
         return;
     }
-    let key = address.key();
-    match connection.read(cx).state {
-        ConnectionState::Ready => {
-            command_palette::graph_prefs::record_open(&key, cx);
-            return;
+    watch_open(session, address.key(), cx);
+}
+
+/// Records `key` as opened when `session` has its schema, and stops watching when it has failed
+/// to read it, or when the session is released first: nothing watches past its answer, so no
+/// observer is left behind by an open that never ends well.
+fn watch_open(session: Entity<GraphSession>, key: String, cx: &mut App) {
+    fn settled(session: &Entity<GraphSession>, cx: &App) -> Option<bool> {
+        match session.read(cx).schema {
+            Loadable::Loaded(_) => Some(true),
+            Loadable::Failed(_) => Some(false),
+            Loadable::NotLoaded | Loadable::Loading => None,
         }
-        ConnectionState::Idle | ConnectionState::Connecting => {}
-        _ => return,
     }
-    let waiting: Rc<RefCell<Option<Subscription>>> = Rc::new(RefCell::new(None));
-    let held = waiting.clone();
-    let subscription = cx.observe(&connection, move |connection, cx| {
-        match connection.read(cx).state {
-            ConnectionState::Idle | ConnectionState::Connecting => return,
-            ConnectionState::Ready => command_palette::graph_prefs::record_open(&key, cx),
-            _ => {}
-        }
-        // Answered, one way or the other: nothing more to wait for.
-        held.borrow_mut().take();
-    });
-    *waiting.borrow_mut() = Some(subscription);
+    match settled(&session, cx) {
+        Some(true) => return command_palette::graph_prefs::record_open(&key, cx),
+        Some(false) => return,
+        None => {}
+    }
+    let watching: Rc<RefCell<Vec<Subscription>>> = Rc::default();
+    let on_change = {
+        let watching = watching.clone();
+        let key = key.clone();
+        cx.observe(&session, move |session, cx| {
+            let Some(opened) = settled(&session, cx) else {
+                return;
+            };
+            if opened {
+                command_palette::graph_prefs::record_open(&key, cx);
+            }
+            // Answered, one way or the other: nothing more to wait for.
+            watching.borrow_mut().clear();
+        })
+    };
+    let on_release = {
+        let watching = watching.clone();
+        cx.observe_release(&session, move |_, _| watching.borrow_mut().clear())
+    };
+    watching.borrow_mut().extend([on_change, on_release]);
 }
 
 /// Why the graph at `address` cannot leave its address now: a window has it open, or is
@@ -177,5 +195,80 @@ fn update_listed(workspace: &Entity<Workspace>, key: &str, cx: &mut App) {
         )
     {
         log::warn!("Studio could not move what it kept of a graph updated: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    const SCHEMA: &str = "node Person {\n  slug: String @key\n}\n";
+
+    fn recent(cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| command_palette::graph_prefs::recent(cx))
+    }
+
+    /// A graph is a recent one when its session has read its schema: asked before the read
+    /// ends, and asked after it.
+    #[gpui::test]
+    async fn a_graph_that_opened_is_remembered(cx: &mut TestAppContext) {
+        let (session, _) =
+            graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
+        cx.update(|cx| watch_open(session.clone(), "server:https://a.test/g".into(), cx));
+        assert!(
+            recent(cx).is_empty(),
+            "nothing is remembered before the graph is read"
+        );
+        cx.run_until_parked();
+        assert_eq!(recent(cx), ["server:https://a.test/g"]);
+        // Already open: remembered at once.
+        cx.update(|cx| watch_open(session, "server:https://a.test/h".into(), cx));
+        assert_eq!(
+            recent(cx),
+            ["server:https://a.test/h", "server:https://a.test/g"]
+        );
+    }
+
+    /// A graph that did not open is not remembered, though its server answered.
+    async fn not_remembered_when(status: Option<u16>, fails: bool, cx: &mut TestAppContext) {
+        let (session, served) =
+            graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
+        {
+            let mut served = served.lock().unwrap();
+            served.schema_status = status;
+            served.schema_fails = fails;
+        }
+        cx.update(|cx| watch_open(session.clone(), "server:https://a.test/g".into(), cx));
+        cx.run_until_parked();
+        let failed = session.read_with(cx, |session, _| {
+            matches!(session.schema, Loadable::Failed(_))
+        });
+        assert!(failed, "the schema read failed");
+        assert!(recent(cx).is_empty(), "{:?}", recent(cx));
+    }
+
+    /// A server that answers but has no such graph (404) is not an open.
+    #[gpui::test]
+    async fn a_graph_the_server_does_not_have_is_not_remembered(cx: &mut TestAppContext) {
+        not_remembered_when(Some(404), false, cx).await;
+    }
+
+    /// A graph whose schema cannot be read is not an open.
+    #[gpui::test]
+    async fn a_graph_that_cannot_be_read_is_not_remembered(cx: &mut TestAppContext) {
+        not_remembered_when(None, true, cx).await;
+    }
+
+    /// A session released before its schema arrives leaves nothing watching.
+    #[gpui::test]
+    async fn a_session_released_first_is_forgotten(cx: &mut TestAppContext) {
+        let (session, _) =
+            graph_store::test_server::followed_session(SCHEMA, |_| serde_json::json!([]), cx);
+        cx.update(|cx| watch_open(session.clone(), "server:https://a.test/g".into(), cx));
+        drop(session);
+        cx.run_until_parked();
+        assert!(recent(cx).is_empty());
     }
 }

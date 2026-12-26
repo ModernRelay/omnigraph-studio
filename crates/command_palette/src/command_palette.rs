@@ -3789,19 +3789,14 @@ mod tests {
         let after = palette.read_with(cx, |palette, _| palette.selected_key());
         assert_eq!(before, after, "the highlight stays on its graph");
     }
-    /// The picker looks into each ready cluster of a control plane signed in to without the
-    /// person opening it, and into no more than the cap, saying so.
-    #[gpui::test]
-    async fn clusters_are_looked_into_without_expansion_and_within_the_cap(
-        cx: &mut TestAppContext,
-    ) {
-        listed_server(false, cx);
+    /// Signs a control plane in to one organization of `n` ready clusters, `c0.test` and on.
+    fn plane_with_clusters(n: usize, cx: &mut TestAppContext) -> Entity<graph_store::ControlPlane> {
         let plane = cx.update(|cx| {
             ConnectionRegistry::global(cx).update(cx, |registry, cx| {
                 registry.hold_cloud_for_tests("https://control.test", cx)
             })
         });
-        let clusters: Vec<Value> = (0..graphs::DISCOVERY_CLUSTERS + 3)
+        let clusters: Vec<Value> = (0..n)
             .map(|n| {
                 json!({
                     "cluster_id": format!("01C{n:03}"), "name": format!("c{n}"),
@@ -3831,41 +3826,139 @@ mod tests {
                 cx,
             )
         });
+        plane
+    }
+
+    fn discovery(palette: &Entity<CommandPalette>, cx: &mut VisualTestContext) -> (usize, usize) {
+        palette.read_with(cx, |palette, _| {
+            palette
+                .graphs
+                .as_ref()
+                .map_or((0, 0), |graphs| graphs.discovery())
+        })
+    }
+
+    /// Clusters that fail at once (here, no sign-in to get their token with) hold no place: every
+    /// cluster is looked into, without the person opening one, and each once.
+    #[gpui::test]
+    async fn clusters_that_fail_do_not_stall_the_rest(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        plane_with_clusters(total, cx);
         let session = session(cx);
         let (palette, cx) = palette(Scope::Graphs, session, cx);
         cx.run_until_parked();
-        let held = cx.update(|_, cx| {
-            ConnectionRegistry::global(cx)
-                .read(cx)
-                .connections
-                .iter()
-                .filter(|connection| connection.read(cx).server.cluster.is_some())
-                .count()
-        });
-        assert_eq!(held, graphs::DISCOVERY_CLUSTERS, "no cluster was expanded");
-        assert!(
-            listed_keys_contain(&palette, "note:capped", cx),
-            "the list says not every cluster is searched"
+        assert_eq!(
+            discovery(&palette, cx),
+            (0, total),
+            "all started, none waiting"
         );
-        // Looked into once each: opening the picker again adds none.
         palette.update_in(cx, |palette, _, cx| palette.refresh_graphs(cx));
         cx.run_until_parked();
-        let again = cx.update(|_, cx| {
-            ConnectionRegistry::global(cx)
-                .read(cx)
-                .connections
-                .iter()
-                .filter(|connection| connection.read(cx).server.cluster.is_some())
-                .count()
-        });
-        assert_eq!(again, held);
+        assert_eq!(discovery(&palette, cx).1, total, "each once");
     }
 
-    fn listed_keys_contain(
-        palette: &Entity<CommandPalette>,
-        key: &str,
-        cx: &mut VisualTestContext,
-    ) -> bool {
-        listed(palette, cx).iter().any(|listed| listed == key)
+    /// Clusters that never answer hold places for their time and no longer, so no more than the
+    /// window are in flight, and every cluster is looked into in the end.
+    #[gpui::test]
+    async fn silent_clusters_hold_the_window_only_for_their_time(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let total = graphs::DISCOVERY_WINDOW * 2 + 3;
+        let plane = plane_with_clusters(total, cx);
+        // Their connections are made and left waiting, as a cluster that does not answer is.
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for cluster in clusters {
+                let connection = registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(&plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection");
+                connection.update(cx, |c, _| {
+                    c.state = graph_store::ConnectionState::Connecting
+                });
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            discovery(&palette, cx),
+            (graphs::DISCOVERY_WINDOW, graphs::DISCOVERY_WINDOW)
+        );
+        let mut rounds = 0;
+        while discovery(&palette, cx).1 < total && rounds < 5 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(21));
+            cx.run_until_parked();
+            let (in_window, _) = discovery(&palette, cx);
+            assert!(in_window <= graphs::DISCOVERY_WINDOW, "{in_window}");
+            rounds += 1;
+        }
+        assert_eq!(
+            discovery(&palette, cx).1,
+            total,
+            "every cluster was looked into"
+        );
+        assert_eq!(rounds, 2, "a window at a time: 8, 16, then the last 3");
+    }
+
+    /// A picker closed before a cluster is started never starts it.
+    #[gpui::test]
+    async fn a_closed_picker_starts_no_more_clusters(cx: &mut TestAppContext) {
+        listed_server(false, cx);
+        let total = graphs::DISCOVERY_WINDOW * 2;
+        let plane = plane_with_clusters(total, cx);
+        cx.update(|cx| {
+            let registry = ConnectionRegistry::global(cx);
+            let clusters = match plane.read(cx).listing("org_1") {
+                Some(graph_store::Listing::Listed(listed)) => listed.data.clusters.clone(),
+                _ => panic!("the clusters"),
+            };
+            for cluster in clusters {
+                let connection = registry
+                    .update(cx, |registry, cx| {
+                        registry.open_cluster(&plane, "org_1", &cluster, cx)
+                    })
+                    .expect("a cluster's connection");
+                connection.update(cx, |c, _| {
+                    c.state = graph_store::ConnectionState::Connecting
+                });
+            }
+        });
+        let session = session(cx);
+        let (palette, cx) = palette(Scope::Graphs, session, cx);
+        cx.run_until_parked();
+        let watched = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                ConnectionRegistry::global(cx)
+                    .read(cx)
+                    .connections
+                    .iter()
+                    .filter(|c| c.read(cx).watched())
+                    .count()
+            })
+        };
+        assert!(watched(cx) >= graphs::DISCOVERY_WINDOW);
+        // Closed: the host lets go of it, and so does the test.
+        let host = cx.update(|window, _| window.root::<Host>().flatten().expect("the host"));
+        host.update(cx, |host, cx| {
+            host.palette = None;
+            cx.notify();
+        });
+        drop(palette);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(
+            watched(cx),
+            0,
+            "no place is held and nothing is watched after it closes"
+        );
     }
 }

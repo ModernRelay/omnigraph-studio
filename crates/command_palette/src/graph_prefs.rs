@@ -1,4 +1,4 @@
-//! What the person keeps of the graph picker (spec 058): the graphs they pinned, and the graphs
+//! What the person keeps of the graph picker (spec 059): the graphs they pinned, and the graphs
 //! they opened last that opened. Each is an address's key (`Address::key`, which holds a managed
 //! cluster's incarnation), so the same name on two servers, or a cluster made again, is never
 //! one graph. Neither list holds a graph: the picker derives its rows from the registry and

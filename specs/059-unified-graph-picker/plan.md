@@ -1,6 +1,6 @@
-# 058: One list of graphs, and Connections apart
+# 059: One list of graphs, and Connections apart
 
-Status: built 2026-12-26 (branch `feat/unified-graphs-b7`). Builds on [053](../053-graph-list/plan.md)
+Status: built 2026-12-26 (renumbered from 058, which spec 058 of #257 takes) (branch `feat/unified-graphs-b7`). Builds on [053](../053-graph-list/plan.md)
 (its "Open a graph" is replaced by this plan's); leaves its list, sources, credentials, links and
 moves as they are.
 
@@ -30,7 +30,7 @@ signing in, trying again and managing clusters stay available, in a place of the
 - VII: loudness matches cost. Discovery is silent; a server that needs the person is a mark and a
   count on the way to Connections, never a prompt.
 - VIII: Pin and Unpin are one action with a binding (`studio_palette::TogglePinnedGraph`).
-- IX: work is bounded. Discovery looks into at most 32 clusters, each once, while the picker is open.
+- IX: work is bounded. Discovery has at most 8 clusters in flight, each once, while the picker is open.
 - XII: the validation log.
 
 ## What exists today (checked)
@@ -63,13 +63,16 @@ graph and the old entry keeps its drift mark):
 |---|---|---|
 | The person's list (`graphs.json`) | `Listed`, with the same marks, panel, Rename… and Remove… as before | Opens it |
 | The environment's server | `Served`, never added, never pinned, never remembered (rule 6) | Opens it |
-| A target of the operator file that names a `default_graph` | `Offered` | Opens it, keeps it in the list |
-| A server Studio holds (the file's, typed in, a cluster's), once it lists its graphs | `Offered` | Opens it, keeps it in the list |
-| A cluster of a control plane signed in to | `Offered`, through the cluster's connection | Opens it, keeps it in the list |
+| A target of the operator file that names a `default_graph` | `Offered` | Opens it |
+| A server Studio holds (the file's, typed in, a cluster's), once it lists its graphs | `Offered` | Opens it |
+| A cluster of a control plane signed in to | `Offered`, through the cluster's connection | Opens it |
 
 The first row that holds an address wins: the list, then the environment's, then a source.
 Nothing is copied: a row is derived each time from the registry (`offered_graphs`), so a graph a
-server stops serving leaves the list, and one the person opened stays, as in 053.
+server stops serving leaves the list, and one the person opened stays, as in 053. The list says
+nothing of membership: a graph is opened, not added, and a row never says whether it is "in" a
+list. (A graph opened is remembered in `graphs.json` as 053 has it; forgetting it is Remove…, which
+still says what goes with it and asks.)
 
 **Where a graph lives is on every row**, after its name: "knowledge · Acme · prod" for a cluster,
 "knowledge · 127.0.0.1:8787" for a server. Two graphs of one name are two rows that say where. The
@@ -98,11 +101,17 @@ control plane, Studio looks into clusters without the person expanding them
 - each control plane **signed in to** whose organizations are unread is asked to read them once
   (`read_clusters`), as opening Clusters did;
 - each ready cluster with a data endpoint, in a signed-in control plane's lists, gets its
-  connection (`open_cluster`) and one health check and graph listing, off the main thread, watched
-  while the picker is open (`Connection::watch`), then released with it;
-- each cluster once per picker, at most **32** (`DISCOVERY_CLUSTERS`); past that the list says so
-  ("Not every cluster is searched") and Connections lists every cluster, a cluster's graphs after
-  ↵ opens it there, as in 053;
+  connection (`open_cluster`) and one health check and graph listing, off the main thread,
+  watched while it holds a place in the window (`Connection::watch`);
+- **a window of 8** (`DISCOVERY_WINDOW`) slides over the clusters in list order: a cluster leaves
+  the window when it has answered, failed (an unauthorized or unreachable connection is
+  settled) or had 20 s (`DISCOVERY_TIMEOUT`), and the next starts. So every eligible cluster is looked
+  into eventually, a cluster that never answers costs 20 s of one place and no more, and no more
+  than 8 are in flight at any time, however many clusters a control plane holds. Each cluster is
+  started once per picker; what it listed stays in its connection, so its graphs stay in the list;
+- **cancellation**: a picker that closes stops the window: nothing not yet started is started,
+  and the places held (watches, timers) are let go. A connection already started finishes by its
+  own time limits and is not cancelled, since a graph opened from the picker may be using it;
 - **no sign-in or token prompt**: a control plane with no sign-in is not signed in to, a cluster's
   token is the control plane's, and a server that wants a token, a sign-in or access is marked
   and counted; its fix is in Connections;
@@ -141,8 +150,11 @@ remembered. Removing a graph from the list forgets its pin and its place in Rece
 - ⌘D (Ctrl+D) in the picker, or the Pin / Unpin button of the chosen graph's panel, toggles the
   pin of the highlighted graph, listed or offered. The highlight follows the graph to its new
   place. Unpinning changes only the section: nothing is removed or added.
-- A graph enters Recent when its server **answers** after the picker opened it
-  (`ConnectionState::Ready`): an open that ends refused, unreachable or unreadable is not recorded.
+- A graph enters Recent when it has **opened**: its session has read the graph's schema, which is
+  what a window shows it by. A server that answers but has no such graph (404), a graph whose schema
+  cannot be read, a refused token or an unreachable server is not an open and is not recorded. One
+  observer per open watches the session, and lets go when it has answered or the session is
+  released (`listed_graphs::watch_open`).
 - Up to 64 pins and 8 recents.
 
 ### What stays
@@ -165,23 +177,26 @@ its row leaves the list it lands on a row that is there. The whole list is one d
 - **One view for graphs, one for connections** over keeping Add and Clusters: Add held both a
   step (find a graph) and a task (connect a server); the first is now the list and the second is
   what is left, so Connections takes Add's tasks and Clusters' management together.
-- **Offer, not add, in the list**: a graph a source offers is shown as itself and kept only when
-  opened (↵), as 053 already did. A separate "Add" would make a step the engine does not need.
-  Trade: opening is the act that remembers; a person who only wants it in the list pins it, which
-  does not add it, and an unopened, unpinned graph from a source leaves with the source.
+- **Open, not add, in the list**: a graph a source offers is shown as itself and opened with ↵.
+  Opening it keeps it, as 053 did, but no row, button or panel says "add" or "your graphs" about
+  an ordinary open. Trade: opening is the act that remembers; a person who only wants a graph at
+  hand pins it, which adds nothing, and an unopened, unpinned graph from a source leaves with the
+  source.
 - **Alias text in the label** rather than a second field on the palette's candidates: 26 sites build
   candidates and none needs it. Trade: the muted text after the name reads as place and alias together.
 - **Pins in their own file** over the palette's `command-palette.json`: that file is written as a
   whole by `recent.rs`, and a second writer of it would race.
-- **Discovery cap of 32 clusters**: each is a connection and a listing. Trade: a control plane of
-  more clusters shows the first 32 in list order, and says so.
+- **A sliding window of 8 clusters** over a permanent cap: a cap leaves later clusters out for
+  good and a failed early one would count against it. Trade: a control plane of many clusters
+  fills the list over time (8 at a time, at least 20 s for each window of silent ones) instead of
+  at once, and the rows arrive while the picker is open (they do not take the highlight).
 
 ## Deferred
 
 - Pin/unpin from the sidebar and the status bar graph menu.
 - Reordering pins by hand.
-- Searching a cluster's graphs past the cap without opening it (an engine change would list a
-  control plane's graphs: [012](../012-omnigraph-engine-changes/plan.md)).
+- A control plane's graphs in one request instead of one listing per cluster (an engine change:
+  [012](../012-omnigraph-engine-changes/plan.md)).
 
 ## Validation log
 
@@ -194,7 +209,10 @@ its row leaves the list it lands on a row that is there. The whole list is one d
 | 2026-12-26 | Found by name, place and alias | `a_graph_is_found_by_name_place_or_alias` | Pass |
 | 2026-12-26 | One row per canonical address, the same name says where | `a_graph_is_listed_once_by_address_and_the_same_name_says_where` (`HTTPS://Server.test:443/` and `https://server.test` are one) | Pass |
 | 2026-12-26 | Open by ID where listing is denied | `a_graph_is_opened_by_id_where_listing_is_denied` | Pass |
-| 2026-12-26 | Clusters are looked into without expansion, each once, within the cap | `clusters_are_looked_into_without_expansion_and_within_the_cap` | Pass |
+| 2026-12-26 | Clusters that fail at once do not stall the rest, each is looked into once, none expanded | `clusters_that_fail_do_not_stall_the_rest` (19 clusters, none can get a token) | Pass |
+| 2026-12-26 | Clusters that never answer hold a place for their time only; never more than 8 in flight; all looked into in the end | `silent_clusters_hold_the_window_only_for_their_time` (19 clusters held connecting: 8, 16, 19 over two 21 s steps) | Pass |
+| 2026-12-26 | A closed picker starts no more clusters and holds no watch | `a_closed_picker_starts_no_more_clusters` | Pass |
+| 2026-12-26 | Recent means the graph opened: schema read, not a ready server | `listed_graphs` `a_graph_that_opened_is_remembered`, `a_graph_the_server_does_not_have_is_not_remembered`, `a_graph_that_cannot_be_read_is_not_remembered`, `a_session_released_first_is_forgotten` | Pass |
 | 2026-12-26 | Connections lists a server that needs a token and a cluster, and keeps local creation | `connections_lists_a_server_that_asks_for_a_token`, `connections_lists_clusters_and_manages_one` | Pass |
 | 2026-12-26 | A row that arrives later does not take the highlight | `a_row_arriving_later_does_not_take_the_highlight` | Pass |
 | 2026-12-26 | The environment's graphs are listed and never added | `graphs_lists_the_environment_servers_graphs_and_adds_none` | Pass |

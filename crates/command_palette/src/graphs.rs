@@ -190,14 +190,13 @@ pub(crate) enum GraphRow {
         /// What ends it, when the person can: ↵ runs it.
         act: Option<NoteAct>,
     },
-    /// A graph of a cluster shown: ↵ adds it when it is not listed, and opens it.
+    /// A graph of a cluster shown: ↵ opens it.
     ClusterGraph {
         plane: Entity<ControlPlane>,
         organization: String,
         organization_name: String,
         cluster: ClusterView,
         graph: String,
-        listed: bool,
     },
 }
 
@@ -371,7 +370,7 @@ impl GraphRow {
                 None => (String::new(), false),
             },
             GraphRow::Served { here: true, .. } => ("This window".into(), false),
-            GraphRow::Served { .. } => ("Not in your graphs".into(), false),
+            GraphRow::Served { .. } => (String::new(), false),
             GraphRow::Offered { pinned: true, .. } => ("Pinned".into(), false),
             GraphRow::Offered { .. } => (String::new(), false),
             GraphRow::Server { failure, .. } => {
@@ -384,14 +383,7 @@ impl GraphRow {
             GraphRow::Show(_) | GraphRow::Local => (String::new(), false),
             GraphRow::Cluster { shown, .. } => (shown.meta.clone(), false),
             GraphRow::Note { .. } => (String::new(), false),
-            GraphRow::ClusterGraph { listed, .. } => (
-                if *listed {
-                    "In your graphs".into()
-                } else {
-                    "Add".into()
-                },
-                false,
-            ),
+            GraphRow::ClusterGraph { .. } => (String::new(), false),
         }
     }
 }
@@ -444,10 +436,24 @@ impl GraphRow {
     }
 }
 
-/// The most clusters Studio looks into by itself while the picker is open, so that the work
-/// it starts (one connection and one graph listing each) is bounded however many clusters the
-/// control planes hold. Connections lists every cluster, and opens one when asked.
-pub(crate) const DISCOVERY_CLUSTERS: usize = 32;
+/// How many clusters Studio looks into at once while the picker is open: each is a connection
+/// and a graph listing. The window slides: as one answers, fails or runs out of time, the next
+/// starts, so every eligible cluster is looked into eventually and no more than this are in
+/// flight, however many clusters the control planes hold.
+pub(crate) const DISCOVERY_WINDOW: usize = 8;
+
+/// How long a cluster holds a place in the window without answering. A cluster that does not
+/// answer in this time gives the place to the next; its own connection goes on as it would.
+const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A cluster Studio is looking into: held while it holds a place in the window.
+struct Discovering {
+    connection: Entity<Connection>,
+    /// Keeps the cluster's health and graph list read while it holds its place.
+    _watch: ConnectionWatch,
+    /// Ends its place when it has had [`DISCOVERY_TIMEOUT`].
+    _timeout: Task<()>,
+}
 
 /// What the Graphs scope keeps while the palette is open.
 pub(crate) struct GraphsState {
@@ -455,12 +461,12 @@ pub(crate) struct GraphsState {
     pub(crate) view: View,
     /// The clusters whose graphs are shown, by row key.
     expanded: HashSet<String>,
-    /// The clusters Studio has looked into for graphs while the picker has been open, by row
-    /// key, and the control planes whose clusters it has asked to be read: each once.
+    /// The clusters Studio has started to look into while the picker has been open, by row key,
+    /// each once, and the control planes whose clusters it has asked to be read.
     discovered: HashSet<String>,
     read_planes: HashSet<gpui::EntityId>,
-    /// There are more clusters than [`DISCOVERY_CLUSTERS`].
-    pub(crate) capped: bool,
+    /// The clusters holding a place in the window now.
+    discovering: std::collections::HashMap<String, Discovering>,
     /// The token the chosen graph's server asks for.
     token: Entity<Editor>,
     /// The name typed for the chosen graph.
@@ -522,7 +528,7 @@ impl GraphsState {
             expanded: HashSet::new(),
             discovered: HashSet::new(),
             read_planes: HashSet::new(),
-            capped: false,
+            discovering: std::collections::HashMap::new(),
             token,
             label,
             removing: None,
@@ -533,6 +539,12 @@ impl GraphsState {
             watches,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// How many clusters hold a place in the discovery window, and how many have been started.
+    #[cfg(test)]
+    pub(crate) fn discovery(&self) -> (usize, usize) {
+        (self.discovering.len(), self.discovered.len())
     }
 
     /// Whether one of the panel's fields has the keyboard.
@@ -675,7 +687,7 @@ pub(crate) fn rows(
     let registry = registry.read(cx);
     let typed = text.trim();
     match state.view {
-        View::Graphs => graph_rows(state, registry, typed, here, cx, &mut out),
+        View::Graphs => graph_rows(registry, typed, here, cx, &mut out),
         View::Connections => connection_rows(state, registry, typed, cx, &mut out),
     }
     out.into_iter().unzip()
@@ -889,7 +901,6 @@ fn attention(registry: &ConnectionRegistry, cx: &App) -> usize {
 /// source offers. Without text they take the order the sections give: pinned, recent, then by
 /// place and graph (the one order of every list of graphs).
 fn graph_rows(
-    state: &GraphsState,
     registry: &ConnectionRegistry,
     typed: &str,
     here: Option<&Address>,
@@ -1034,26 +1045,6 @@ fn graph_rows(
             .into_iter()
             .map(|(_, row, candidate)| (row, candidate)),
     );
-    if state.capped {
-        out.push((
-            GraphRow::Note {
-                organization_name: "Clusters".into(),
-                says: format!(
-                    "Studio looks for graphs in the first {DISCOVERY_CLUSTERS} clusters of your \
-                     control planes. Connections lists every cluster, and a cluster's graphs show \
-                     there once you open it."
-                ),
-                command: None,
-                waitlist: false,
-                act: None,
-            },
-            Candidate {
-                label: "Not every cluster is searched".into(),
-                key: "note:capped".into(),
-                group: Group::Way,
-            },
-        ));
-    }
     out.push(show_row(
         View::Connections,
         typed,
@@ -1274,7 +1265,6 @@ fn cluster_rows(
                     .and_then(|c| c.read(cx).listed_graph_ids())
                     .unwrap_or_default();
                 for graph in graphs {
-                    let listed = registry.lists(&Address::new(at.clone(), graph.clone()));
                     out.push((
                         GraphRow::ClusterGraph {
                             plane: plane.clone(),
@@ -1282,7 +1272,6 @@ fn cluster_rows(
                             organization_name: organization_name.clone(),
                             cluster: cluster.clone(),
                             graph: graph.clone(),
-                            listed,
                         },
                         Candidate {
                             // Under its cluster, a graph is named alone.
@@ -1312,13 +1301,15 @@ impl CommandPalette {
     /// while the picker lists graphs, so a cluster's graphs are in the list without the person
     /// opening the cluster.
     ///
-    /// Bounded: each cluster once, the first [`DISCOVERY_CLUSTERS`] of them, each with one
-    /// connection and one listing that run off the main thread, and watched only while the picker
-    /// is open. It asks for nothing the person did not already give: a control plane with no
-    /// sign-in is not signed in to (its row in Connections offers it), a cluster's data token
-    /// comes from the sign-in held, and a server that wants a token or a sign-in is not given one
-    /// (it is marked, and Connections holds the field). It reads no disk and scans no network:
-    /// only the clusters a control plane lists.
+    /// Bounded: at most [`DISCOVERY_WINDOW`] clusters at a time, each with one connection and one
+    /// listing that run off the main thread. A cluster leaves the window when it has answered,
+    /// failed or had [`DISCOVERY_TIMEOUT`], and the next starts, so every eligible cluster is
+    /// looked into once, however slowly some answer and whatever fails. It asks for nothing the
+    /// person did not already give: a control plane with no sign-in is not signed in to (its
+    /// row in Connections offers it), a cluster's data token comes from the sign-in held, and a
+    /// server that wants a token or a sign-in is marked and counted, not given one. It reads no
+    /// disk and scans no network: only the clusters a control plane lists. It stops when the
+    /// picker closes: no cluster not yet started is started, and the places held are let go.
     pub(crate) fn discover_clusters(&mut self, cx: &mut Context<Self>) {
         if !matches!(
             self.mode.scope(),
@@ -1329,27 +1320,45 @@ impl CommandPalette {
         let Some(registry) = ConnectionRegistry::try_global(cx) else {
             return;
         };
+        // A cluster that has settled gives up its place.
+        if let Some(state) = self.graphs.as_ref() {
+            let settled: Vec<String> = state
+                .discovering
+                .iter()
+                .filter(|(_, held)| {
+                    !matches!(
+                        held.connection.read(cx).state,
+                        graph_store::ConnectionState::Idle
+                            | graph_store::ConnectionState::Connecting
+                    )
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            if let Some(state) = self.graphs.as_mut() {
+                for key in settled {
+                    state.discovering.remove(&key);
+                }
+            }
+        }
         let planes = registry.read(cx).control_planes.clone();
         let mut open: Vec<(Entity<ControlPlane>, String, ClusterView, String)> = Vec::new();
         let mut unread: Vec<Entity<ControlPlane>> = Vec::new();
-        let mut capped = false;
         {
             let Some(state) = self.graphs.as_ref() else {
                 return;
             };
-            let mut taken = state.discovered.len();
-            for plane in &planes {
+            let mut room = DISCOVERY_WINDOW.saturating_sub(state.discovering.len());
+            'planes: for plane in &planes {
                 let p = plane.read(cx);
                 if !signed_in(p) {
                     continue;
                 }
-                if p.organizations().is_none() {
-                    if !state.read_planes.contains(&plane.entity_id()) {
+                let Some(Organizations::Listed(organizations)) = p.organizations() else {
+                    if p.organizations().is_none()
+                        && !state.read_planes.contains(&plane.entity_id())
+                    {
                         unread.push(plane.clone());
                     }
-                    continue;
-                }
-                let Some(Organizations::Listed(organizations)) = p.organizations() else {
                     continue;
                 };
                 for organization in organizations {
@@ -1358,6 +1367,9 @@ impl CommandPalette {
                         continue;
                     };
                     for cluster in &listed.data.clusters {
+                        if room == 0 {
+                            break 'planes;
+                        }
                         if crate::organizations::is_purged(cluster)
                             || cluster.data_endpoint.is_none()
                         {
@@ -1367,18 +1379,13 @@ impl CommandPalette {
                         if state.discovered.contains(&key) {
                             continue;
                         }
-                        if taken >= DISCOVERY_CLUSTERS {
-                            capped = true;
-                            continue;
-                        }
-                        taken += 1;
+                        room -= 1;
                         open.push((plane.clone(), id.clone(), cluster.clone(), key));
                     }
                 }
             }
         }
         if let Some(state) = self.graphs.as_mut() {
-            state.capped = capped || state.capped;
             for plane in &unread {
                 state.read_planes.insert(plane.entity_id());
             }
@@ -1390,20 +1397,41 @@ impl CommandPalette {
             let connection = registry.update(cx, |registry, cx| {
                 registry.open_cluster(&plane, &organization, &cluster, cx)
             });
+            if let Some(state) = self.graphs.as_mut() {
+                state.discovered.insert(key.clone());
+            }
+            let Some(connection) = connection else {
+                continue;
+            };
+            let watch = connection.update(cx, |c, cx| {
+                c.connect_if_idle(cx);
+                c.watch(cx)
+            });
+            let held = key.clone();
+            let timeout = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(DISCOVERY_TIMEOUT).await;
+                this.update(cx, |this, cx| {
+                    if let Some(state) = this.graphs.as_mut() {
+                        state.discovering.remove(&held);
+                    }
+                    this.refresh_graphs(cx);
+                })
+                .ok();
+            });
             let Some(state) = self.graphs.as_mut() else {
                 return;
             };
-            state.discovered.insert(key);
-            if let Some(connection) = connection {
-                let watch = connection.update(cx, |c, cx| {
-                    c.connect_if_idle(cx);
-                    c.watch(cx)
-                });
-                state.watches.push(watch);
-                state
-                    ._subscriptions
-                    .push(cx.observe(&connection, |this, _, cx| this.refresh_graphs(cx)));
-            }
+            state
+                ._subscriptions
+                .push(cx.observe(&connection, |this, _, cx| this.refresh_graphs(cx)));
+            state.discovering.insert(
+                key,
+                Discovering {
+                    connection,
+                    _watch: watch,
+                    _timeout: timeout,
+                },
+            );
         }
     }
 
@@ -1504,10 +1532,8 @@ impl CommandPalette {
         Some(match self.selected_graph_row()? {
             GraphRow::Listed { .. }
             | GraphRow::Served { .. }
-            | GraphRow::ClusterGraph { listed: true, .. } => ("Open", true),
-            GraphRow::Offered { .. } | GraphRow::ClusterGraph { listed: false, .. } => {
-                ("Open", true)
-            }
+            | GraphRow::Offered { .. }
+            | GraphRow::ClusterGraph { .. } => ("Open", true),
             GraphRow::OpenById { graph: Some(_), .. } => ("Open", true),
             GraphRow::OpenById { graph: None, .. } => return None,
             GraphRow::AddAddress { .. } => ("Look up", false),
@@ -1844,7 +1870,7 @@ impl CommandPalette {
                 if now {
                     format!("Pinned {} at the top.", address.graph)
                 } else {
-                    format!("Unpinned {}. It stays in your graphs.", address.graph)
+                    format!("Unpinned {}.", address.graph)
                 }
                 .into(),
                 false,
@@ -2055,7 +2081,7 @@ impl CommandPalette {
             let pinned = crate::graph_prefs::pinned(cx).contains(&address.key());
             let address = address.clone();
             let (label, tip) = if pinned {
-                ("Unpin", "Unpin: the graph stays in your graphs")
+                ("Unpin", "Unpin: the graph stays where it is")
             } else {
                 ("Pin", "Pin to the top of Open a graph")
             };
@@ -2246,15 +2272,12 @@ impl CommandPalette {
             }
             GraphRow::Offered { entry, source, .. } => {
                 status = Some(source.clone().into());
-                lines.push(text(
-                    "↵ opens it and keeps it in your graphs; ⌘↵ in a window of its own.".into(),
-                ));
+                lines.push(text("↵ opens it; ⌘↵ in a window of its own.".into()));
                 buttons.push(pin_button(&entry.address, cx));
             }
             GraphRow::OpenById { place, graph, .. } => lines.push(text(match graph {
                 Some(graph) => format!(
-                    "{} does not list its graphs to you. ↵ opens {graph} there if it is there, \
-                     and keeps it in your graphs.",
+                    "{} does not list its graphs to you. ↵ opens {graph} there if it is there.",
                     place_words(place)
                 ),
                 None => format!(
@@ -2267,8 +2290,8 @@ impl CommandPalette {
                     status = Some("Open in this window".into());
                 }
                 lines.push(text(
-                    "Served by Studio's environment server (OMNIGRAPH_STUDIO_SERVER), and not in \
-                     your graphs: ↵ opens it, ⌘↵ in a window of its own, and adds nothing."
+                    "Served by Studio's environment server (OMNIGRAPH_STUDIO_SERVER). ↵ opens it, \
+                     ⌘↵ in a window of its own."
                         .into(),
                 ));
             }
@@ -2370,11 +2393,7 @@ impl CommandPalette {
                     );
                 }
             }
-            GraphRow::ClusterGraph { listed, .. } => lines.push(text(if *listed {
-                "↵ opens it.".into()
-            } else {
-                "↵ adds it to your graphs and opens it.".into()
-            })),
+            GraphRow::ClusterGraph { .. } => lines.push(text("↵ opens it.".into())),
         }
         let said = state.said.clone().map(|(words, error)| {
             if error {
