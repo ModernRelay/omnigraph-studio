@@ -19,7 +19,7 @@ use crate::graph_list::At;
 use crate::sign_in::{
     self, End, Kept, KeychainTurn, OAuthSource, Refusal, Service, SignIn, SignInContext,
 };
-use crate::token::{Lease, NoToken, Token, TokenSource};
+use crate::token::{Lease, NoToken, Token, TokenSource, renewal_retry};
 
 /// How Studio reaches a server and where its credential comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,10 +466,6 @@ enum Ask {
     Again,
 }
 
-/// A renewal that failed for a reason that may pass is asked again halfway to the end of the
-/// token held, while that is this far away or more.
-const RENEWAL_RETRY_MIN: Duration = Duration::from_secs(5);
-
 /// Health re-check interval after a failure (spec 003).
 pub(crate) const FAILED_CHECK_INTERVAL: Duration = Duration::from_secs(120);
 /// Interval when settings are not loaded, as in tests.
@@ -766,10 +762,18 @@ impl Connection {
             return;
         }
         self.client.note_refusal_asked(Some(generation));
-        if let Some(source) = &self.token_source {
-            source.note_refused();
-        }
+        self.tell_refused();
         self.ask_for_token(Ask::AfterRefusal, cx);
+    }
+
+    /// Tells the token source the server refused the token held, naming it, so a source that
+    /// has renewed it since keeps the renewal ([`TokenSource::note_refused`]).
+    fn tell_refused(&self) {
+        if let Some(source) = &self.token_source
+            && let Some(refused) = self.client.held_token()
+        {
+            source.note_refused(&refused);
+        }
     }
 
     /// Whether requests sent now carry the token they would carry once the token source has
@@ -1044,15 +1048,9 @@ impl Connection {
         if matches!(ask, Ask::Renewal | Ask::Again)
             && let Some(lease) = &mut self.lease
         {
-            let now = SystemTime::now();
-            let left = lease.expires_at.duration_since(now).unwrap_or_default();
             // The health check waits for the next renewal too: too near the token's end for
             // another, none before it ends.
-            lease.renew_at = if left / 2 >= RENEWAL_RETRY_MIN {
-                now + left / 2
-            } else {
-                lease.expires_at
-            };
+            lease.renew_at = renewal_retry(SystemTime::now(), lease.expires_at);
             let at = (lease.renew_at < lease.expires_at).then_some(lease.renew_at);
             if let Some(at) = at {
                 self.schedule_renewal(at, cx);
@@ -1546,9 +1544,7 @@ impl Connection {
             // nothing: the next token would fare no better.
             if refused && !self.asked_after_refusal && self.asks_token_source() {
                 self.asked_after_refusal = true;
-                if let Some(source) = &self.token_source {
-                    source.note_refused();
-                }
+                self.tell_refused();
                 self.ask_for_token(Ask::AfterRefusal, cx);
             }
             match failed
@@ -3581,7 +3577,7 @@ mod tests {
         struct Renewing {
             given: std::sync::Mutex<Vec<&'static str>>,
             asked: AtomicUsize,
-            refused: AtomicUsize,
+            refused: std::sync::Mutex<Vec<String>>,
         }
         impl TokenSource for Renewing {
             fn token(
@@ -3597,8 +3593,8 @@ mod tests {
                 };
                 Box::pin(async move { Ok(Token::new(token)) })
             }
-            fn note_refused(&self) {
-                self.refused.fetch_add(1, Ordering::SeqCst);
+            fn note_refused(&self, refused: &str) {
+                self.refused.lock().unwrap().push(refused.to_owned());
             }
         }
         let http = FakeHttpClient::create(move |request| {
@@ -3634,7 +3630,7 @@ mod tests {
         connection.update(cx, |connection, cx| connection.connect(cx));
         cx.run_until_parked();
         let asked = || source.asked.load(Ordering::SeqCst);
-        let refused = || source.refused.load(Ordering::SeqCst);
+        let refused = || source.refused.lock().unwrap().len();
         let changes = |cx: &mut TestAppContext| {
             connection.read_with(cx, |connection, _| connection.client().credential_changes())
         };
@@ -3644,6 +3640,11 @@ mod tests {
         connection.update(cx, |connection, cx| connection.request_refused(cx));
         cx.run_until_parked();
         assert_eq!((asked(), refused()), (2, 1));
+        assert_eq!(
+            *source.refused.lock().unwrap(),
+            ["lapsed"],
+            "the source is told which token was refused"
+        );
         assert_eq!(changes(cx), lapsed + 1, "the renewed token replaced it");
 
         // Refused again under the renewed token, read again after it came: asked nothing more.

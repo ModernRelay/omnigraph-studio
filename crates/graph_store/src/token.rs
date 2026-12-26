@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, SystemTime};
 
 use control_client::ControlError;
 use futures::future::BoxFuture;
@@ -27,6 +28,24 @@ pub struct Lease {
     pub renew_at: std::time::SystemTime,
     /// The account the token was issued to.
     pub holder: String,
+}
+
+/// A renewal that failed for a reason that may pass is asked again halfway to the end of the
+/// token held, while that is this far away or more.
+const RENEWAL_RETRY_MIN: Duration = Duration::from_secs(5);
+
+/// When a renewal the source could not answer is asked again, the token held still living until
+/// `expires_at`: halfway to its end, and at its end once that is nearer than twice
+/// [`RENEWAL_RETRY_MIN`] (spec 016, Refresh). The one rule for the sign-in that keeps the token
+/// and for the connection that holds it, so a service that does not answer is asked a bounded
+/// number of times before the token ends, and the end is said, never passed in silence.
+pub(crate) fn renewal_retry(now: SystemTime, expires_at: SystemTime) -> SystemTime {
+    let left = expires_at.duration_since(now).unwrap_or_default();
+    if left / 2 >= RENEWAL_RETRY_MIN {
+        now + left / 2
+    } else {
+        expires_at
+    }
 }
 
 impl Token {
@@ -53,6 +72,11 @@ impl Token {
 
     pub(crate) fn into_string(self) -> String {
         self.secret
+    }
+
+    /// The token itself, to name it in a refusal ([`TokenSource::note_refused`]).
+    pub(crate) fn secret(&self) -> &str {
+        &self.secret
     }
 
     #[cfg(test)]
@@ -128,9 +152,9 @@ pub trait TokenSource: Send + Sync + 'static {
         None
     }
 
-    /// The server refused the last token this source gave (a 401 that refused it, not one that
-    /// found none),
-    /// said before the source is asked again: a source that keeps a token it can renew renews it
-    /// rather than giving the same one back.
-    fn note_refused(&self) {}
+    /// The server refused `refused`, a token this source gave (a 401 that refused it, not one
+    /// that found none), said before the source is asked again: a source that keeps a token it
+    /// can renew renews it rather than giving the same one back. The refusal names its token, so
+    /// one answered late, to a token replaced since, drops nothing the source holds now.
+    fn note_refused(&self, _refused: &str) {}
 }
