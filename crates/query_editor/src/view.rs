@@ -43,7 +43,7 @@ use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_ui::ds::space;
 use studio_ui::{
     ColumnDrag, ColumnEdge, ColumnResize, GridColumn, GridPlace, columns_in_view, format_elapsed,
-    format_value, grid_cell, grid_gutter, grid_header, grid_line, grid_places, is_numeric,
+    format_value, grid_cell, grid_gutter, grid_header, grid_line, grid_places,
     resizable_grid_header, short_commit_id, value_text,
 };
 use studio_workspace::{Inspected, InspectedNode, Item, ItemEvent, ItemStatus, KeyHint, SavedItem};
@@ -263,7 +263,7 @@ struct BuiltRows {
 /// table, or the refusal.
 enum Answer {
     Plan(ReadOutput),
-    Rows(ReadOutput, BuiltRows),
+    Rows(ReadOutput, Box<BuiltRows>),
     Refused(ReadError),
 }
 
@@ -278,7 +278,7 @@ impl Answer {
             Ok(output) if explain && is_plan(&output.columns) => Answer::Plan(output),
             Ok(mut output) => {
                 let built = BuiltRows::new(&mut output, columns, schema);
-                Answer::Rows(output, built)
+                Answer::Rows(output, Box::new(built))
             }
             Err(error) => Answer::Refused(error),
         }
@@ -297,15 +297,7 @@ impl BuiltRows {
         let widths = (0..table.columns.len())
             .map(|i| table.column_width(i))
             .collect();
-        let right_aligned = (0..table.columns.len())
-            .map(|i| {
-                table
-                    .rows
-                    .iter()
-                    .find(|row| !row[i].is_null())
-                    .is_some_and(|row| is_numeric(&row[i]))
-            })
-            .collect();
+        let right_aligned = table.numeric.clone();
         let graph = schema
             .and_then(|schema| table.graph(&schema, &BTreeMap::new(), &BTreeMap::new()))
             .map(Arc::new);
@@ -3814,7 +3806,7 @@ impl QueryEditor {
                     right_aligned,
                     graph,
                     shown,
-                } = built;
+                } = *built;
                 // A width the person dragged a column to wins over the one from its content.
                 let widths = widths
                     .into_iter()
@@ -5462,6 +5454,7 @@ impl QueryEditor {
                             .width(px(crate::results::header_width(
                                 &c.column,
                                 Some(&type_label(c)),
+                                crate::results::kind_icon(&c.kind, c.node_type.is_some()).is_some(),
                             )))
                     })
                     .collect();
@@ -5519,7 +5512,13 @@ impl QueryEditor {
                         let detail = format!("→ {}", linked[&i]);
                         // Said in the header where it fits beside the name; the links' colour
                         // says it where the column is narrow.
-                        if rows.widths[i] >= crate::results::header_width(name, Some(&detail)) {
+                        if rows.widths[i]
+                            >= crate::results::header_width(
+                                name,
+                                Some(&detail),
+                                table.column_icon(i).is_some(),
+                            )
+                        {
                             column = column.detail(detail)
                         }
                     }

@@ -25,6 +25,11 @@ pub struct ResultTable {
     pub types: Vec<Option<String>>,
     /// The node type of each column that returns whole nodes.
     pub node_types: Vec<Option<String>>,
+    /// The icon each column's header shows ([`kind_icon`], else what its first value is),
+    /// worked out once with the table so a frame never scans rows for it.
+    pub icons: Vec<Option<IconName>>,
+    /// Whether each column's first value is a number: its cells are right-aligned.
+    pub numeric: Vec<bool>,
     pub rows: Vec<Vec<Value>>,
 }
 
@@ -57,37 +62,65 @@ impl ResultTable {
                 .iter()
                 .find(|expected| expected.column == *column)
         };
-        let types = columns
+        let types: Vec<Option<String>> = columns
             .iter()
             .map(|column| described(column).map(type_label))
             .collect();
-        let node_types = columns
+        let node_types: Vec<Option<String>> = columns
             .iter()
             .map(|column| described(column).and_then(|c| c.node_type.clone()))
             .collect();
+        let (icons, numeric) = Self::observe(&columns, &types, &node_types, &rows);
         Self {
             columns,
             types,
             node_types,
+            icons,
+            numeric,
             rows,
         }
     }
 
-    /// The icon a column's header shows for what it holds, as the type table's headers show a
-    /// property's (`property_icon`): from the compiler's type when it knew the query, and
-    /// otherwise from what the column's first value is, which the answer itself says. A column
-    /// with no value, or one of whole nodes, lists or objects, has none: nothing is guessed.
-    pub fn column_icon(&self, column: usize) -> Option<IconName> {
-        let node = self.node_types.get(column).is_some_and(Option::is_some);
-        match self.types.get(column).and_then(Option::as_deref) {
-            Some(label) => kind_icon(label, node),
-            None => self
-                .rows
-                .iter()
-                .map(|row| &row[column])
-                .find(|value| !value.is_null())
-                .and_then(observed_icon),
+    /// Each column's header icon and whether it reads as numbers, in one pass that stops once
+    /// every column has shown a value (a column of nulls reads the rows once, here, and never
+    /// again). A compiler type decides the icon where there is one; otherwise it is what the
+    /// column's first value is: a number, a truth value or text. A column with no value, or of
+    /// whole nodes, lists or objects, has none: nothing is guessed from a column's name.
+    fn observe(
+        columns: &[String],
+        types: &[Option<String>],
+        node_types: &[Option<String>],
+        rows: &[Vec<Value>],
+    ) -> (Vec<Option<IconName>>, Vec<bool>) {
+        let mut first: Vec<Option<&Value>> = vec![None; columns.len()];
+        let mut missing = columns.len();
+        for row in rows {
+            if missing == 0 {
+                break;
+            }
+            for (slot, value) in first.iter_mut().zip(row) {
+                if slot.is_none() && !value.is_null() {
+                    *slot = Some(value);
+                    missing -= 1;
+                }
+            }
         }
+        let icons = (0..columns.len())
+            .map(|at| match types.get(at).and_then(Option::as_deref) {
+                Some(label) => kind_icon(label, node_types.get(at).is_some_and(Option::is_some)),
+                None => first[at].and_then(observed_icon),
+            })
+            .collect();
+        let numeric = first
+            .iter()
+            .map(|v| v.is_some_and(studio_ui::is_numeric))
+            .collect();
+        (icons, numeric)
+    }
+
+    /// The icon column `column`'s header shows (see [`Self::observe`]).
+    pub fn column_icon(&self, column: usize) -> Option<IconName> {
+        self.icons.get(column).copied().flatten()
     }
 
     /// The node a cell holds, as (type, id, the whole node's value when the cell has it): a
@@ -226,7 +259,11 @@ impl ResultTable {
     /// screen.
     pub fn column_width(&self, column: usize) -> f32 {
         let ty = self.types.get(column).and_then(Option::as_deref);
-        let header = header_text_width(&self.columns[column], ty);
+        let header = header_text_width(
+            &self.columns[column],
+            ty,
+            self.column_icon(column).is_some(),
+        );
         let values = self
             .rows
             .iter()
@@ -251,12 +288,19 @@ const MAX_WIDTH: f32 = 360.;
 /// A column's width for its header alone: the title, then its type beside it in smaller text,
 /// within the bounds every column keeps. The columns a query will return are this wide before
 /// it runs, so a run whose values fit leaves them as they were.
-pub fn header_width(title: &str, ty: Option<&str>) -> f32 {
-    (header_text_width(title, ty) + PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
+/// `icon` says the header leads with a kind icon, which takes its own room and the gap after it
+/// ([`studio_ui::ds::HEADER_ICON_WIDTH`]) as the header cell lays it out.
+pub fn header_width(title: &str, ty: Option<&str>, icon: bool) -> f32 {
+    (header_text_width(title, ty, icon) + PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
-fn header_text_width(title: &str, ty: Option<&str>) -> f32 {
-    let title = title.chars().count() as f32 * CHAR;
+fn header_text_width(title: &str, ty: Option<&str>, icon: bool) -> f32 {
+    let lead = if icon {
+        studio_ui::ds::HEADER_ICON_WIDTH
+    } else {
+        0.
+    };
+    let title = lead + title.chars().count() as f32 * CHAR;
     match ty {
         Some(ty) => title + GAP + ty.chars().count() as f32 * TYPE_CHAR,
         None => title,
@@ -272,8 +316,9 @@ pub fn type_label(column: &ResultColumn) -> String {
     }
 }
 
-/// The icon of a type as the compiler writes it (`Int?`, `[Date]`, `Vector(3)`), the one
-/// [`property_icon`](studio_workspace::property_icon) gives the same kind of property. `None`
+/// The icon of a type as the compiler writes it (`Int?`, `[Date]`, `Vector(3)`): the kind's
+/// [`scalar_icon`](studio_workspace::scalar_icon), the one a property of it shows in the type
+/// table. `None`
 /// for a whole node (`node`), whose type is a node type's name.
 pub fn kind_icon(label: &str, node: bool) -> Option<IconName> {
     if node {
@@ -284,23 +329,28 @@ pub fn kind_icon(label: &str, node: bool) -> Option<IconName> {
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(kind);
-    Some(match kind {
-        "String" => IconName::CaseSensitive,
-        "Bool" => IconName::Check,
-        "Int" | "BigInt" | "Float" => IconName::Hash,
-        "Date" | "DateTime" => IconName::Clock,
-        "Blob" => IconName::File,
-        _ if kind.starts_with("Vector") => IconName::Sparkle,
+    use gq_language::ScalarKind;
+    let scalar = match kind {
+        "String" => ScalarKind::Text,
+        "Bool" => ScalarKind::Bool,
+        "Int" | "BigInt" => ScalarKind::Integer,
+        "Float" => ScalarKind::Float,
+        "Date" => ScalarKind::Date,
+        "DateTime" => ScalarKind::DateTime,
+        "Blob" => ScalarKind::Blob,
+        _ if kind.starts_with("Vector") => ScalarKind::Vector,
         _ => return None,
-    })
+    };
+    Some(studio_workspace::scalar_icon(scalar))
 }
 
 /// The icon for a value the answer holds, where its JSON kind says what the column is.
 fn observed_icon(value: &Value) -> Option<IconName> {
+    use gq_language::ScalarKind;
     match value {
-        Value::Number(_) => Some(IconName::Hash),
-        Value::Bool(_) => Some(IconName::Check),
-        Value::String(_) => Some(IconName::CaseSensitive),
+        Value::Number(_) => Some(studio_workspace::scalar_icon(ScalarKind::Integer)),
+        Value::Bool(_) => Some(studio_workspace::scalar_icon(ScalarKind::Bool)),
+        Value::String(_) => Some(studio_workspace::scalar_icon(ScalarKind::Text)),
         _ => None,
     }
 }
@@ -1076,6 +1126,65 @@ mod tests {
 
     use super::*;
 
+    /// A header that leads with a kind icon is as wider as the icon and its gap
+    /// (`ds::HEADER_ICON_WIDTH`), whether the table is empty and typed (`header_width`) or holds
+    /// rows (`column_width`), so the title is not cut by what the icon takes. The bounds every
+    /// column keeps still hold, and a long name still gives way at the maximum.
+    #[test]
+    fn a_header_reserves_the_room_of_its_icon() {
+        let icon = studio_ui::ds::HEADER_ICON_WIDTH;
+        let with = header_width("priority", Some("Int?"), true);
+        let without = header_width("priority", Some("Int?"), false);
+        assert!((with - without - icon).abs() < 0.001);
+        // Typed and empty, then populated with the same header: one width.
+        let column = ResultColumn {
+            name: "priority".into(),
+            column: "priority".into(),
+            kind: "Int".into(),
+            nullable: true,
+            node_type: None,
+        };
+        let typed = ResultTable::new(
+            vec!["priority".into()],
+            json!([{"priority": 3}]),
+            Some(&[column]),
+        );
+        assert_eq!(typed.column_icon(0), Some(IconName::Hash));
+        assert_eq!(typed.column_width(0), with);
+        // A short name stays at the minimum, a long one at the maximum, icon or not.
+        assert_eq!(header_width("a", None, true), MIN_WIDTH);
+        let long = "x".repeat(80);
+        assert_eq!(header_width(&long, Some("String"), true), MAX_WIDTH);
+        let table = ResultTable::new(vec![long.clone()], json!([{ long.clone(): "v" }]), None);
+        assert_eq!(table.column_width(0), MAX_WIDTH);
+        // The column's own title fits whenever the width is not capped: the name, the icon, the
+        // gap and both insets.
+        let natural = header_width("owner_name", None, true);
+        assert!(natural >= 10. * CHAR + icon + PADDING);
+    }
+
+    /// Icons and right alignment come from one pass at the table's making, which reads no more
+    /// rows than it takes for every column to show a value, so drawing a frame scans nothing.
+    #[test]
+    fn icons_and_alignment_are_observed_once_with_the_table() {
+        let table = ResultTable::new(
+            vec!["n".into(), "gap".into(), "late".into()],
+            json!([
+                {"n": 1, "gap": null, "late": null},
+                {"n": 2, "gap": null, "late": "x"},
+                {"n": 3, "gap": null, "late": "y"},
+            ]),
+            None,
+        );
+        assert_eq!(table.numeric, [true, false, false]);
+        assert_eq!(
+            table.icons,
+            [Some(IconName::Hash), None, Some(IconName::CaseSensitive)]
+        );
+        // Reading the icon later is a lookup.
+        assert_eq!(table.column_icon(2), table.icons[2]);
+    }
+
     /// A result column's header shows the icon the type table shows for a property of the
     /// same kind (spec 062): the two tables are one design, so the mapping may not drift.
     #[test]
@@ -1396,7 +1505,10 @@ mod tests {
         // never cut.
         let mut counted = ResultTable::new(vec!["friends".into()], json!([{"friends": 1}]), None);
         counted.types = vec![Some("BigInt?".into())];
-        assert!(counted.column_width(0) >= 7. * 7.5 + 6. + 7. * 6.6 + 24.);
+        assert!(
+            counted.column_width(0)
+                >= 7. * 7.5 + studio_ui::ds::HEADER_ICON_WIDTH + 6. + 7. * 6.6 + 24.
+        );
     }
 
     #[test]

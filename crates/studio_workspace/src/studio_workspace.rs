@@ -6823,11 +6823,17 @@ pub fn connection_color(state: &ConnectionState) -> Color {
 /// the tree's Filter buttons show it: an enum's values, text, a truth value, a number, a
 /// time, a vector or a Blob.
 pub fn property_icon(property: &gq_language::Property) -> IconName {
-    use gq_language::ScalarKind;
     if property.enum_values.is_some() {
         return IconName::ListTodo;
     }
-    match property.kind {
+    scalar_icon(property.kind)
+}
+
+/// The icon of a scalar kind: what [`property_icon`] gives a property of it, and what a query
+/// result's column of that kind shows, so the type table's headers and a result's are one set.
+pub fn scalar_icon(kind: gq_language::ScalarKind) -> IconName {
+    use gq_language::ScalarKind;
+    match kind {
         ScalarKind::Text => IconName::CaseSensitive,
         ScalarKind::Bool => IconName::Check,
         ScalarKind::Integer | ScalarKind::Float => IconName::Hash,

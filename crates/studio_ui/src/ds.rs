@@ -219,6 +219,8 @@ pub mod size {
     /// The slot a sidebar row's icon or type mark sits in, so every label of a list starts on
     /// one edge whatever leads it.
     pub const ROW_ICON: f32 = 16.;
+    /// An [`icon::meta`](super::icon::meta) icon's side (Zed's `IconSize::XSmall`).
+    pub const META_ICON: f32 = 12.;
     /// A control: a field, a segmented track, a floating bar, a tile.
     pub const CONTROL: f32 = 28.;
     /// A [`super::control_button`]'s least width: field rows stacked in a panel (a token with
@@ -4073,6 +4075,9 @@ pub fn inset_label(label: impl Into<SharedString>, height: f32) -> Div {
 pub fn cell_rule<E: Styled>(cell: E, cx: &App) -> E {
     cell.border_r_1().border_color(surface::rule(cx))
 }
+
+/// What a [`header_cell`]'s icon takes of its width: the icon and the gap after it.
+pub const HEADER_ICON_WIDTH: f32 = size::META_ICON + space::SM;
 
 /// A grid's header cell, after the reference table: the property's kind icon, then its name,
 /// muted, or in ink while it is `active` (the column the rows are ordered by), [`size::HEADER`]

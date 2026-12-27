@@ -54,16 +54,25 @@ query view calls them. Data is untouched.
 - `grid_gutter(width, number, cx)`: the row number, muted, set off by the same rule. Row numbers
   stay (a result has no key column to stand in the gutter, as Data's rows do).
 - The selected cell is ringed with `ds::cell_cursor`, as Data's cursor cell is.
-- Header icons are the ones Data's headers show for a property of the same kind: from the
-  compiler's type when the query was checked (`results::kind_icon`; a test holds it equal to
-  `studio_workspace::property_icon` for every scalar kind), and otherwise from the first value
+- Header icons are the ones Data's headers show for a property of the same kind, through one
+  function: `studio_workspace::scalar_icon`, which `property_icon` also calls (an enum property
+  is its one exception). A result column maps the compiler's type name to a `ScalarKind`
+  (`results::kind_icon`, a test holds it equal to `property_icon` for every kind) and otherwise from the first value
   the answer holds (number, truth value, text). A column of nulls, lists, objects or whole nodes
-  has no icon: nothing is guessed from a column's name, and no schema is invented. A stored read
+  has no icon: the icons are worked out once, with the table (`ResultTable::observe`, one
+  pass that also decides right alignment and stops once every column has shown a value), and a
+  frame only reads them; nothing is guessed from a column's name, and no schema is invented. A stored read
   is invoked by name and its catalog entry carries no result types, so its headers show an icon
   from the values and no type text, where Data shows the declared type.
 
 ## Decisions
 
+- *Sizing counts the icon.* A header that leads with an icon is `ds::HEADER_ICON_WIDTH` (the
+  icon and its gap, from the same tokens `header_cell` lays out) wider, in `header_width` (an
+  empty typed result, and the check whether a linked key's detail fits) and `column_width` (a
+  populated one), so an untouched column shows its name whole. The bounds (72–360 px) and a
+  width the person dragged are as before; a narrower column cuts the name and the cell text
+  with an ellipsis beside the icon.
 - *Build the query grid on `studio_ui`'s helpers, not on `type_table`.* Feature crates never
   depend on each other, and `type_table`'s grid is a writable one (editing, pinned key column,
   drafts). The shared part is the read-only chrome, which lives in `studio_ui`, so both sides
@@ -88,7 +97,9 @@ icons from values only.
   (synthetic): Data `Task` and the stored `outstanding_tasks`, before and after, light and dark,
   with a cell selected, at 860×640, 1440×900 and 1800×700. Data's frames are the same before and
   after pixel for pixel except the status bar's memory readout.
-- `query_editor` `a_result_columns_icon_is_its_propertys_icon`,
+- `query_editor` `a_header_reserves_the_room_of_its_icon`,
+  `icons_and_alignment_are_observed_once_with_the_table`,
+  `a_result_columns_icon_is_its_propertys_icon`,
   `a_column_without_a_type_is_iconed_by_its_first_value`,
   `a_known_type_gives_the_icon_before_the_values_do`; the existing result-grid tests (keys,
   selection, copy, linked keys, draw counts) pass unchanged.
