@@ -1,8 +1,8 @@
 # Omnigraph Studio constitution
 
-Version 1.7.2 · ratified 2026-10-11 · amended 2026-10-17 (IV: ↵ and Undo for what Studio can
+Version 1.7.3 · ratified 2026-10-11 · amended 2026-10-17 (IV: ↵ and Undo for what Studio can
 put back) · amended 2026-10-18 (IV: ↵ for what loses no data) · amended 2026-10-22 (I: the
-updater's requests) · amended 2026-10-24 (X: Omnigraph `v0.14.0` and later) · amended 2026-10-30 (I: model calls) · amended 2026-11-01 (XIII: one rule for what a pick does) · amended 2026-11-05 (I: control-plane calls) · amended 2026-11-10 (II, V: a view in front may take new data itself) · amended 2026-11-11 (I: telemetry's uploads) · amended 2026-11-14 (I: telemetry removed) · amended 2026-11-24 (IV: nothing is confirmed by typing) · amended 2026-12-02 (X: the supported range has one owner; a server declares what it serves; newer routes no longer wait on its OpenAPI document) · amended 2026-12-04 (I: the operator file's reader) · amended 2026-12-09 (XIII: Cards holds a set)
+updater's requests) · amended 2026-10-24 (X: Omnigraph `v0.14.0` and later) · amended 2026-10-30 (I: model calls) · amended 2026-11-01 (XIII: one rule for what a pick does) · amended 2026-11-05 (I: control-plane calls) · amended 2026-11-10 (II, V: a view in front may take new data itself) · amended 2026-11-11 (I: telemetry's uploads) · amended 2026-11-14 (I: telemetry removed) · amended 2026-11-24 (IV: nothing is confirmed by typing) · amended 2026-12-02 (X: the supported range has one owner; a server declares what it serves; newer routes no longer wait on its OpenAPI document) · amended 2026-12-04 (I: the operator file's reader) · amended 2026-12-09 (XIII: Cards holds a set) · amended 2026-12-27 (X: more than one contract, read from the server before a protected request)
 
 Omnigraph Studio is a native desktop app for exploring and changing Omnigraph graphs: type
 tables, a relationship tree, a graph canvas, a `.gq` query editor, branches, review, merge and
@@ -82,8 +82,13 @@ thread. A frame does no I/O.
 
 ## X. The engine moves at its own pace
 
-Studio speaks Omnigraph's HTTP admission contract (`omnigraph-http-api`, 0.14 today) and refuses
-a server that speaks another. Within it, what a server serves is decided from one value, the
+Studio speaks Omnigraph's HTTP admission contract (`omnigraph-http-api`) in each version it
+names (`graph_client::Contract`: 0.14 and 1 today) and refuses a server that speaks another. A
+server speaks exactly one and refuses a request that names any other, so Studio reads which
+from the server's public `/healthz` before its first protected request, matches the value
+exactly (no numeric reading, no alias), sends that value and no other to that server, and sends
+nothing protected to one whose answer names none it speaks. A newer contract is a reason to
+support it, with its own document and tests, never to relax the match. Within it, what a server serves is decided from one value, the
 server's profile: from the server's own declaration when it makes one (`/healthz`
 `capabilities`, `gq_language`), and for a server that predates it from the legacy table in
 `graph_store::compat`, which is frozen. A feature is used only where it is present, and a rule a

@@ -1686,9 +1686,10 @@ mod tests {
                         smol::Timer::after(Duration::from_millis(10)).await;
                     }
                 }
-                let mut response = Response::builder()
-                    .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT);
+                let mut response = Response::builder().status(status).header(
+                    graph_client::CONTRACT_HEADER,
+                    graph_client::Contract::V0_14.header_value(),
+                );
                 for (name, value) in headers {
                     response = response.header(name, value);
                 }

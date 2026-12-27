@@ -838,7 +838,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body.to_string()))
                     .unwrap())
             }

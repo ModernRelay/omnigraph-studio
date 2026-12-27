@@ -107,6 +107,9 @@ it, but a result needs the catalog to exist at all, so the difference is not rea
 
 ## Limits
 
+- *Update 2026-12-27:* the engine side exists (Omnigraph#1813, unreleased) and answers in HTTP
+  contract 1, which spec [065](../065-http-contract-1/plan.md) teaches Studio; the integration
+  is checked there against a real server.
 - **No released server sends `param_nodes` or `row_nodes`.** Against `v0.18.1` and earlier every
   catalog declares nothing, so Studio behaves exactly as 060. The behavior here is checked against
   fixtures of the agreed contract, not a server. The engine change is E68; when it ships, record

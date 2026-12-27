@@ -40,7 +40,7 @@ tempfile = { workspace = true }
 
 [features]
 # The fake server (`test_server`), for the tests of crates that show a session.
-test-support = ["gpui/test-support"]
+test-support = ["gpui/test-support", "graph_client/test-support"]
 
 [lints]
 workspace = true

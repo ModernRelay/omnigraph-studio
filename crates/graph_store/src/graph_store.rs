@@ -43,7 +43,8 @@ pub use changes::{
     REVIEW_CHANGE_CAP, TypeCounts, contains_merge_of, summary_sentence,
 };
 pub use compat::{
-    FEATURES, FLOOR, Served, ServerFeature, ServerFeatures, TESTED, legacy_capabilities,
+    FEATURES, FLOOR, Served, ServerFeature, ServerFeatures, TESTED, UNRELEASED, Unreleased,
+    legacy_capabilities,
 };
 pub use connection::{
     Connection, ConnectionEvent, ConnectionState, ConnectionWatch, GraphListing, HeldRefusal,

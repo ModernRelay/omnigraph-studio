@@ -16,8 +16,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use graph_client::api::{BranchCreateRequest, ChangeRequest, QueryRequest};
-use graph_client::{GraphClient, WriteOutcome};
+use graph_client::api::{BranchCreateRequest, BranchMergeRequest, ChangeRequest, QueryRequest};
+use graph_client::{Contract, FeedAt, GraphClient, MergePreview, WriteOutcome};
 use graph_store::{ServerFeature, ServerFeatures};
 
 /// What a release is expected to answer. The features Studio takes it to serve are not repeated
@@ -26,6 +26,8 @@ use graph_store::{ServerFeature, ServerFeatures};
 /// served). The rest of the table is Studio's claim, not verified by this test.
 struct Row {
     version: &'static str,
+    /// The contract the release's server answers in, and the CLI the script runs reports.
+    contract: Contract,
     /// `internal_schema_version` of `/healthz`: the highest storage format the server writes.
     storage: i32,
 }
@@ -38,33 +40,49 @@ use ServerFeature::*;
 const ROWS: &[Row] = &[
     Row {
         version: "0.14.0",
+        contract: Contract::V0_14,
         storage: 16,
     },
     Row {
         version: "0.15.0",
+        contract: Contract::V0_14,
         storage: 16,
     },
     Row {
         version: "0.16.0",
+        contract: Contract::V0_14,
         storage: 17,
     },
     Row {
         version: "0.17.0",
+        contract: Contract::V0_14,
         storage: 18,
     },
     Row {
         version: "0.17.1",
+        contract: Contract::V0_14,
         storage: 18,
     },
     Row {
         version: "0.18.0",
+        contract: Contract::V0_14,
         storage: 20,
     },
     Row {
         version: "0.18.1",
+        contract: Contract::V0_14,
         storage: 20,
     },
 ];
+
+/// Builds that speak a contract no release does yet, which Studio has been run against from the
+/// engine's source tree (`graph_store::compat::UNRELEASED`, spec 065). Not releases, so not
+/// `graph_store::TESTED`, and CI does not run them: a person with that tree's binaries does.
+const UNRELEASED: &[Row] = &[Row {
+    version: "0.19.0",
+    contract: Contract::V1,
+    storage: 20,
+}];
 
 const TOKEN: &str = "dev-token";
 
@@ -125,6 +143,7 @@ fn studio_reads_and_writes_a_real_server() {
     let expect = env("STUDIO_COMPAT_EXPECT");
     let row = ROWS
         .iter()
+        .chain(UNRELEASED)
         .find(|row| row.version == expect)
         .unwrap_or_else(|| panic!("ROWS has no row for {expect}; add one"));
     let mut server = DevServer::start(free_port());
@@ -149,8 +168,12 @@ fn studio_reads_and_writes_a_real_server() {
         };
 
         // S1, profile: what the server says of itself, and what Studio makes of it.
-        assert_eq!(health.contract.as_deref(), Some("0.14"), "contract header");
-        assert!(health.contract_supported());
+        assert_eq!(
+            health.contract.as_deref(),
+            Some(row.contract.header_value()),
+            "contract header"
+        );
+        assert_eq!(health.contract(), Some(row.contract));
         assert_eq!(health.health.status, "ok");
         assert_eq!(health.health.version, row.version);
         assert_eq!(health.health.internal_schema_version, Some(row.storage));
@@ -173,7 +196,18 @@ fn studio_reads_and_writes_a_real_server() {
                     .all(|g| ids.contains(&g.graph_id.as_str()))
             );
         }
-        let schema = client.schema("knowledge").await.expect("schema");
+        // A server answers health before its graphs have opened (503 `graph_unavailable`, which a
+        // read may retry): the first protected read waits for them.
+        let schema = loop {
+            match client.schema("knowledge").await {
+                Err(graph_client::ReadError::Refused(refused))
+                    if refused.status == 503 && started.elapsed() < Duration::from_secs(180) =>
+                {
+                    smol::Timer::after(Duration::from_millis(500)).await;
+                }
+                other => break other.expect("schema"),
+            }
+        };
         assert!(!schema.schema_source.is_empty());
         let snapshot = client
             .snapshot("knowledge", "main")
@@ -250,6 +284,99 @@ fn studio_reads_and_writes_a_real_server() {
             WriteOutcome::Committed(out) => assert!(out.commit.is_some()),
             other => panic!("mutate: {other:?}"),
         }
+        // The key read Studio makes before it inserts a keyed row finds the row by its meta-field,
+        // under the alias it asked for, on every contract.
+        let key = client
+            .query(
+                "knowledge",
+                &QueryRequest {
+                    query: "query k() { match { $c: Company { slug: \"compat-probe\" } } return { $c.@id as id } limit 1 }".into(),
+                    branch: Some(branch.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the key read");
+        assert_eq!(key.rows[0]["id"], "compat-probe");
+        // What an insert of a key a row holds does is what Studio's read before it is for: a
+        // server of contract 1 refuses it (nothing written), the floor's replaces the row.
+        let again = client
+            .mutate(
+                "knowledge",
+                &ChangeRequest {
+                    query:
+                        "query add() { insert Company { slug: \"compat-probe\", name: \"Other\" } }"
+                            .into(),
+                    branch: Some(branch.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        match (row.contract, &again) {
+            (Contract::V1, WriteOutcome::Refused(_)) => {}
+            (Contract::V1, other) => panic!("an insert of a held key on contract 1: {other:?}"),
+            (Contract::V0_14, _) => {}
+        }
+        // The reads a review makes of the branch and a merge of it, and the merge itself: every
+        // route's query string and body is one the contract accepts (it refuses a stray field).
+        let history = client
+            .commit_page("knowledge", branch, 50, None)
+            .await
+            .expect("history of the branch");
+        let (newest, oldest) = (
+            history.commits.first().expect("a commit"),
+            history.commits.last().expect("a commit"),
+        );
+        client
+            .commit("knowledge", &newest.graph_commit_id)
+            .await
+            .expect("GET a commit");
+        client
+            .commit_changes("knowledge", &newest.graph_commit_id, None, 20)
+            .await
+            .expect("a commit's changes");
+        client
+            .diff(
+                "knowledge",
+                &oldest.graph_commit_id,
+                &newest.graph_commit_id,
+                None,
+                20,
+            )
+            .await
+            .expect("a diff");
+        client
+            .merge_base("knowledge", branch, "main")
+            .await
+            .expect("merge-base");
+        match client
+            .merge_preview("knowledge", branch, "main")
+            .await
+            .expect("a merge preview")
+        {
+            MergePreview::Merges(_) => {}
+            MergePreview::Conflicts(conflicts) => panic!("conflicts: {conflicts:?}"),
+        }
+        client
+            .changes("knowledge", "main", FeedAt::Start("now"), &[], 10)
+            .await
+            .expect("the change feed");
+        match client
+            .merge(
+                "knowledge",
+                &BranchMergeRequest {
+                    source: branch.into(),
+                    target: Some("main".into()),
+                    delete_branch: false,
+                    dry_run: false,
+                },
+            )
+            .await
+        {
+            WriteOutcome::Committed(_) => {}
+            other => panic!("merge: {other:?}"),
+        }
         match client.delete_branch("knowledge", branch).await {
             WriteOutcome::Committed(_) => {}
             other => panic!("delete_branch: {other:?}"),
@@ -260,7 +387,7 @@ fn studio_reads_and_writes_a_real_server() {
 /// Every row names a release the feature table can place, so a typo in a row fails offline.
 #[test]
 fn every_row_is_a_release_studio_reads() {
-    for row in ROWS {
+    for row in ROWS.iter().chain(UNRELEASED) {
         assert!(
             ServerFeatures::of(Some(row.version)).version_read(),
             "{}",

@@ -29,7 +29,7 @@ intelligence. See `README.md`.
 | Zed crates | tag `v1.33.0` (`3b41dc26161f`) | `Cargo.toml` `[workspace.dependencies]` |
 | GPUI | zed-industries/gpui at rev `72729192efec`, the revision Zed's tag pins (`script/check-zed-pin.py`) | `Cargo.toml` `[workspace.dependencies]` |
 | Rust | `1.100.0`, Zed's toolchain at that tag | `rust-toolchain.toml` |
-| Omnigraph HTTP contract | `0.14`, as the `v0.18.1` release documents it (`v0.14.0` is the oldest server, `graph_store::compat::FLOOR`) | `crates/graph_client/openapi/omnigraph-0.18.1.json` |
+| Omnigraph HTTP contract | `0.14`, as the `v0.18.1` release documents it (`v0.14.0` is the oldest server, `graph_store::compat::FLOOR`); `1`, which no release speaks yet (`graph_store::compat::UNRELEASED`, spec 065) | `crates/graph_client/openapi/omnigraph-0.18.1.json` |
 | `omnigraph-compiler` | tag `v0.18.1`, the one source of the release Studio reads (`script/check-pins.py`) | `Cargo.toml` |
 | `omnigraph-config` | the same tag, `v0.18.1`, the first release that carries it (spec 053) | `Cargo.toml` |
 

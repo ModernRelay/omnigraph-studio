@@ -1030,9 +1030,10 @@ fn serve_blobs(
                         .body(AsyncBody::from("gateway timeout"))
                         .unwrap());
                 }
-                let mut response = Response::builder()
-                    .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT);
+                let mut response = Response::builder().status(status).header(
+                    graph_client::CONTRACT_HEADER,
+                    graph_client::Contract::V0_14.header_value(),
+                );
                 for (name, value) in headers {
                     response = response.header(name, value);
                 }
@@ -1132,7 +1133,7 @@ fn serve_blobs(
                     };
                     return Ok(Response::builder()
                         .status(status)
-                        .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                        .header(graph_client::CONTRACT_HEADER, graph_client::Contract::V0_14.header_value())
                         .body(AsyncBody::from(
                             json!({ "error": message, "code": code, "disposition": { "action": "fix", "effects": "none" } }).to_string(),
                         ))
@@ -1228,7 +1229,10 @@ fn serve_blobs(
             };
             Ok(Response::builder()
                 .status(status)
-                .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                .header(
+                    graph_client::CONTRACT_HEADER,
+                    graph_client::Contract::V0_14.header_value(),
+                )
                 .body(AsyncBody::from(body.to_string()))
                 .unwrap())
         }

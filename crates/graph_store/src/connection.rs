@@ -2081,8 +2081,17 @@ impl Connection {
     /// once its interval has passed.
     #[cfg(any(test, feature = "test-support"))]
     pub fn ready_and_owing_a_check_for_tests(&mut self) {
+        self.speaks_for_tests();
         self.state = ConnectionState::Ready;
         self.check_missed = true;
+    }
+
+    /// Takes the server's contract as read, as a connection made ready by hand would have read it
+    /// to be ready (a test sets the state a probe would have reached).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn speaks_for_tests(&mut self) {
+        self.client
+            .note_contract_for_tests(graph_client::Contract::V0_14);
     }
 
     /// Says what a sign-in that ended left in the keychain, as a test's state.
@@ -2506,19 +2515,18 @@ fn served(
     }
 }
 
-/// Health and the graph list, asked together: the list is dropped when the server cannot be
-/// used.
+/// Health, then the graph list: the list is a protected request, which names the server's
+/// contract, and health is what says which it is (`GraphClient::contract`), so the list waits for
+/// it, and is not asked of a server that cannot be used.
 async fn probe(client: &GraphClient) -> Probe {
-    let timed_health = async {
-        let started = Instant::now();
-        let health = client.health().await;
-        (health, started.elapsed())
-    };
-    let ((health, latency), graphs) = futures::join!(timed_health, list_graphs(client));
+    let started = Instant::now();
+    let health = client.health().await;
+    let latency = started.elapsed();
     let health = match served(health) {
         Ok(health) => health,
         Err(state) => return Probe::Failed(state.into()),
     };
+    let graphs = list_graphs(client).await;
     let graphs = match graphs {
         Ok(graphs) => graphs,
         // The health answer read beside it still says what the server serves, which is how
@@ -2656,7 +2664,10 @@ mod tests {
                     };
                     Ok(Response::builder()
                         .status(status)
-                        .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                        .header(
+                            graph_client::CONTRACT_HEADER,
+                            graph_client::Contract::V0_14.header_value(),
+                        )
                         .body(AsyncBody::from(body))
                         .unwrap())
                 }
@@ -2845,7 +2856,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -2888,7 +2902,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -2959,7 +2976,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3007,7 +3027,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3068,7 +3091,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3143,7 +3169,10 @@ mod tests {
                     };
                     Ok(Response::builder()
                         .status(status)
-                        .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                        .header(
+                            graph_client::CONTRACT_HEADER,
+                            graph_client::Contract::V0_14.header_value(),
+                        )
                         .body(AsyncBody::from(body.to_string()))
                         .unwrap())
                 }
@@ -3200,7 +3229,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body.to_string()))
                     .unwrap())
             }
@@ -3289,7 +3321,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3371,7 +3406,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3439,7 +3477,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3498,7 +3539,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3550,14 +3594,31 @@ mod tests {
         assert_eq!(refused.label(), "Server too old (contract 0.13)");
         let said = refused.explain().unwrap();
         assert!(said.contains("older") && said.contains("upgrade it to Omnigraph 0.14.0"));
+        // An edge build's contract before 1 was one no release served: the server's to upgrade.
         assert_eq!(
             connect_to("0.15", cx).label(),
-            "Server newer than Studio (contract 0.15)"
+            "Server too old (contract 0.15)"
         );
         assert_eq!(
-            connect_to(graph_client::CONTRACT, cx),
-            ConnectionState::Ready
+            connect_to("2", cx).label(),
+            "Server newer than Studio (contract 2)"
         );
+        // Another spelling of a contract Studio speaks is none: the server refuses it as well.
+        for odd in ["1.0", "01", "v1", " 1", "1, 1", "0.14.0", ""] {
+            assert_eq!(
+                connect_to(odd, cx).label(),
+                "Server did not say which contract it speaks",
+                "{odd:?}"
+            );
+        }
+        // Each contract Studio speaks connects.
+        for contract in graph_client::Contract::ALL {
+            assert_eq!(
+                connect_to(contract.header_value(), cx),
+                ConnectionState::Ready,
+                "{contract}"
+            );
+        }
     }
 
     /// A health answer Studio cannot read is not an unreachable server: the server answered, and
@@ -3568,7 +3629,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let state = connect_to_health(
-            graph_client::CONTRACT,
+            graph_client::Contract::V0_14.header_value(),
             r#"{"status":"ok","release":"0.18.0"}"#,
             cx,
         );
@@ -3580,7 +3641,7 @@ mod tests {
         assert_eq!(state.label(), "Studio cannot read GET /healthz");
         assert_eq!(
             connect_to_health(
-                graph_client::CONTRACT,
+                graph_client::Contract::V0_14.header_value(),
                 r#"{"status":"ok","version":"0.18.0"}"#,
                 cx
             ),
@@ -3633,7 +3694,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3807,7 +3871,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3894,7 +3961,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -4025,7 +4095,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -4565,7 +4638,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .header("www-authenticate", "Bearer")
                     .body(AsyncBody::from(body))
                     .unwrap())
@@ -5023,7 +5099,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -5385,7 +5464,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }

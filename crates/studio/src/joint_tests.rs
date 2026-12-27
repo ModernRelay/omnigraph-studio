@@ -239,7 +239,10 @@ fn studio(
     let http = http_client::FakeHttpClient::create(|_| async {
         Ok(http_client::Response::builder()
             .status(200)
-            .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+            .header(
+                graph_client::CONTRACT_HEADER,
+                graph_client::Contract::V0_14.header_value(),
+            )
             .body(http_client::AsyncBody::from(
                 r#"{"status":"ok","version":"0.18.0","internal_schema_version":20}"#,
             ))

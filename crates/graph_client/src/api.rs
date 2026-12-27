@@ -104,6 +104,15 @@ pub enum GraphStartupFailure {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SchemaOutput {
     pub schema_source: String,
+    /// Contract 1 sends the engine catalogue's built-in `@` types as read-only declarations. Not
+    /// shown: a graph's schema is its own `schema_source`.
+    #[serde(default)]
+    pub catalogue_source: Option<String>,
+    /// Contract 1 sends the physical spellings of the system columns (`__id`, `__src`, `__dst`).
+    /// Not read: queries Studio builds use the meta-fields (`@id`), which every contract has.
+    /// Kept as the server sent it, so a change of its shape cannot lose a schema.
+    #[serde(default)]
+    pub system_columns: Option<serde_json::Value>,
 }
 
 /// `GET /graphs/{id}/snapshot?branch=`.
@@ -767,6 +776,10 @@ pub struct CommitOutput {
     #[serde(default)]
     pub actor_id: Option<String>,
     pub kind: CommitKind,
+    /// Contract 1 sends it too: always `kind == published`. Studio reads `kind`, which every
+    /// contract sends, and never this.
+    #[serde(default)]
+    pub published: Option<bool>,
 }
 
 /// Which kind of commit a commit is (`CommitKindOutput`).
@@ -1209,6 +1222,37 @@ mod declared_nodes_tests {
         assert!(!entry.param_nodes.contains_key("Slug"), "exact, not folded");
     }
 
+    /// The catalog a real contract 1 server answered (Omnigraph's `main` at omnigraph#1813, for
+    /// `queries/tasks.gq` with `@param_node` and `@row_node`; synthetic tasks) is the contract
+    /// spec 064 agreed: the maps are keyed by the exact parameter name and result column
+    /// (`t.slug`, and the alias `owner`), omitted when empty, and a mutation has parameters only.
+    #[test]
+    fn a_real_contract_1_catalog_declares_what_the_agreed_contract_reads() {
+        let catalog: QueriesCatalogOutput =
+            serde_json::from_str(include_str!("../tests/fixtures/contract-1-catalog.json"))
+                .unwrap();
+        let entry = |name: &str| catalog.queries.iter().find(|q| q.name == name).unwrap();
+        let task = || DeclaredNode::Type("Task".into());
+        let person = || DeclaredNode::Type("Person".into());
+        let close = entry("close_task");
+        assert!(close.mutation && close.row_nodes.is_empty());
+        assert_eq!(close.param_nodes["slug"], task());
+        let owners = entry("open_tasks_with_owners");
+        assert_eq!(owners.row_nodes["t.slug"], task());
+        assert_eq!(owners.row_nodes["owner"], person());
+        assert!(owners.param_nodes.is_empty());
+        let details = entry("task_details");
+        assert_eq!(details.param_nodes["slug"], task());
+        assert_eq!(details.row_nodes["t.slug"], task());
+        assert_eq!(
+            details.row_nodes.len(),
+            1,
+            "the owner column is not declared"
+        );
+        let plain = entry("outstanding_tasks");
+        assert!(plain.param_nodes.is_empty() && plain.row_nodes.is_empty());
+    }
+
     /// Decoding stays tolerant: a declaration that is not a type name is kept as one Studio
     /// cannot read, and a map that is no object declares nothing; neither loses the catalog.
     #[test]
@@ -1283,7 +1327,10 @@ mod contract_tests {
                 "failure",
             ],
         ),
-        ("SchemaOutput", &["schema_source"]),
+        (
+            "SchemaOutput",
+            &["schema_source", "catalogue_source", "system_columns"],
+        ),
         (
             "SnapshotOutput",
             &[
@@ -1421,6 +1468,7 @@ mod contract_tests {
                 "merged_parent_commit_id",
                 "actor_id",
                 "kind",
+                "published",
             ],
         ),
         (
@@ -1653,6 +1701,18 @@ mod contract_tests {
         schemas_of(serde_json::from_str(&contract()).expect("contract parses"))
     }
 
+    /// Every contract's document Studio reads, with its name: the pinned release's (contract
+    /// 0.14) and the commit that introduced contract 1.
+    fn documents() -> Vec<(&'static str, serde_json::Map<String, Value>)> {
+        vec![
+            ("contract 0.14", schemas()),
+            (
+                "contract 1",
+                schemas_of(crate::pinned::contract_1_document()),
+            ),
+        ]
+    }
+
     /// What the floor release's document names under `schema`: its fields, or its values. A
     /// field or value a later release took back is still sent by the servers before it, so
     /// Studio still declares it, and it is checked against the floor's document instead.
@@ -1673,67 +1733,71 @@ mod contract_tests {
 
     #[test]
     fn object_types_match_the_contract() {
-        let (schemas, floor) = (schemas(), floor_schemas());
-        for (name, ours) in OBJECTS {
-            let schema = schemas
-                .get(*name)
-                .unwrap_or_else(|| panic!("{name} not in contract"));
-            let theirs: BTreeSet<&str> = schema["properties"]
-                .as_object()
-                .unwrap_or_else(|| panic!("{name} has no properties"))
-                .keys()
-                .map(String::as_str)
-                .collect();
-            let required: BTreeSet<&str> = schema["required"]
-                .as_array()
-                .map(|r| r.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let ours: BTreeSet<&str> = ours.iter().copied().collect();
-            let floor = named_by_the_floor(&floor, name);
-            let unknown: Vec<_> = ours
-                .difference(&theirs)
-                .filter(|field| !floor.contains(**field))
-                .collect();
-            assert!(
-                unknown.is_empty(),
-                "{name}: fields not in the contract: {unknown:?}"
-            );
-            let missing: Vec<_> = required.difference(&ours).collect();
-            assert!(
-                missing.is_empty(),
-                "{name}: required fields not declared: {missing:?}"
-            );
+        let floor = floor_schemas();
+        for (document, schemas) in documents() {
+            for (name, ours) in OBJECTS {
+                let schema = schemas
+                    .get(*name)
+                    .unwrap_or_else(|| panic!("{name} not in contract"));
+                let theirs: BTreeSet<&str> = schema["properties"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{name} has no properties"))
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                let required: BTreeSet<&str> = schema["required"]
+                    .as_array()
+                    .map(|r| r.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let ours: BTreeSet<&str> = ours.iter().copied().collect();
+                let floor = named_by_the_floor(&floor, name);
+                let unknown: Vec<_> = ours
+                    .difference(&theirs)
+                    .filter(|field| !floor.contains(**field))
+                    .collect();
+                assert!(
+                    unknown.is_empty(),
+                    "{document}, {name}: fields not in the contract: {unknown:?}"
+                );
+                let missing: Vec<_> = required.difference(&ours).collect();
+                assert!(
+                    missing.is_empty(),
+                    "{document}, {name}: required fields not declared: {missing:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn enum_types_match_the_contract() {
-        let (schemas, floor) = (schemas(), floor_schemas());
-        for (name, ours) in ENUMS {
-            let schema = schemas
-                .get(*name)
-                .unwrap_or_else(|| panic!("{name} not in contract"));
-            let theirs: BTreeSet<&str> = schema["enum"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{name} is not an enum"))
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            let ours: BTreeSet<&str> = ours.iter().copied().collect();
-            let missing: Vec<_> = theirs.difference(&ours).collect();
-            assert!(
-                missing.is_empty(),
-                "{name}: variants not declared: {missing:?}"
-            );
-            let floor = named_by_the_floor(&floor, name);
-            let unknown: Vec<_> = ours
-                .difference(&theirs)
-                .filter(|value| !floor.contains(**value))
-                .collect();
-            assert!(
-                unknown.is_empty(),
-                "{name}: variants not in the contract: {unknown:?}"
-            );
+        let floor = floor_schemas();
+        for (document, schemas) in documents() {
+            for (name, ours) in ENUMS {
+                let schema = schemas
+                    .get(*name)
+                    .unwrap_or_else(|| panic!("{name} not in contract"));
+                let theirs: BTreeSet<&str> = schema["enum"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{name} is not an enum"))
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let ours: BTreeSet<&str> = ours.iter().copied().collect();
+                let missing: Vec<_> = theirs.difference(&ours).collect();
+                assert!(
+                    missing.is_empty(),
+                    "{document}, {name}: variants not declared: {missing:?}"
+                );
+                let floor = named_by_the_floor(&floor, name);
+                let unknown: Vec<_> = ours
+                    .difference(&theirs)
+                    .filter(|value| !floor.contains(**value))
+                    .collect();
+                assert!(
+                    unknown.is_empty(),
+                    "{document}, {name}: variants not in the contract: {unknown:?}"
+                );
+            }
         }
     }
 

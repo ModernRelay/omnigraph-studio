@@ -7,7 +7,8 @@
 //! tests pass Zed's fake client. The contract is the Omnigraph document in `openapi/`
 //! (MIT), copied from the release the workspace pins `omnigraph-compiler` at (`pinned`). It
 //! describes contract `0.14`, which `v0.14.0` fixed; that release is the oldest server Studio
-//! supports, so what a later release adds is read as optional.
+//! supports, so what a later release adds is read as optional. Contract `1` is read from
+//! Omnigraph's own document at the commit that introduced it (spec 065).
 
 pub mod api;
 mod client;
@@ -29,14 +30,57 @@ pub use http_client::{
 /// (`omnigraph-api-types` `HTTP_API_CONTRACT_HEADER`).
 pub const CONTRACT_HEADER: &str = "omnigraph-http-api";
 
-/// The contract this client speaks: `HTTP_API_CONTRACT`. A server refuses a request that does
-/// not send exactly this value, and an earlier 0.14 build, which still speaks `0.13`, is told
-/// apart by its header alone.
-pub const CONTRACT: &str = "0.14";
+/// An HTTP contract Studio speaks, named by the exact header value its server answers with
+/// (`omnigraph-api-types` `HTTP_API_CONTRACT`).
+///
+/// A server speaks one contract and refuses a request that does not send exactly that value
+/// (missing, repeated and alternate spellings such as `1.0` or `01` included), so a client does
+/// not choose one: it reads which the server speaks from `/healthz`, a public route, before its
+/// first protected request ([`GraphClient::contract`]), and sends that. A value that is not one
+/// of these is a server Studio cannot read, however near it looks.
+///
+/// - [`Contract::V0_14`]: Omnigraph `v0.14.0` to `v0.18.1`, the releases `compat::TESTED` names.
+///   Its document is `openapi/`'s.
+/// - [`Contract::V1`]: the contract Omnigraph's `main` has spoken since #1796, with no release
+///   yet. What it changes for Studio is in spec 065.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Contract {
+    V0_14,
+    V1,
+}
 
-/// Whether a response's contract header names the contract Studio speaks.
-pub fn speaks_contract(served: Option<&str>) -> bool {
-    served == Some(CONTRACT)
+impl Contract {
+    /// Every contract Studio speaks, oldest first.
+    pub const ALL: [Contract; 2] = [Contract::V0_14, Contract::V1];
+
+    /// The header value, exactly as the server writes it.
+    pub const fn header_value(self) -> &'static str {
+        match self {
+            Contract::V0_14 => "0.14",
+            Contract::V1 => "1",
+        }
+    }
+
+    /// The contract a header value names: an exact match of one in [`Contract::ALL`], never a
+    /// numeric reading (`01`, `1.0`, ` 1` and `1,1` are none of them).
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|contract| contract.header_value() == value)
+    }
+}
+
+impl std::fmt::Display for Contract {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.header_value())
+    }
+}
+
+/// Whether a response's contract header names `contract`, the one the request that drew it
+/// sent. A server answers in the contract it speaks, so another value is not an answer to this
+/// request.
+pub fn speaks_contract(served: Option<&str>, contract: Contract) -> bool {
+    served == Some(contract.header_value())
 }
 
 /// Header that binds a write to the commit it was read at.

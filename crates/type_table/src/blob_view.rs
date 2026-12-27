@@ -1621,8 +1621,10 @@ mod tests {
             let seen = seen.clone();
             async move {
                 let ok = || {
-                    Response::builder()
-                        .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    Response::builder().header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                 };
                 let response = if !request.uri().path().ends_with("/blob") {
                     ok().status(404).body(AsyncBody::empty())
@@ -1966,8 +1968,10 @@ mod tests {
             let state = state.clone();
             async move {
                 let ok = || {
-                    Response::builder()
-                        .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    Response::builder().header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                 };
                 let path = request.uri().path().to_owned();
                 let query = request.uri().query().unwrap_or_default().to_owned();

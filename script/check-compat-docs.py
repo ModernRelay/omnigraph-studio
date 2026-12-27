@@ -42,14 +42,15 @@ STATEMENTS = [
     (
         "AGENTS.md",
         "| Omnigraph HTTP contract | `0.14`, as the `v{pin}` release documents it (`v{floor}` is "
-        "the oldest server, `graph_store::compat::FLOOR`) |",
+        "the oldest server, `graph_store::compat::FLOOR`); `1`, which no release speaks yet "
+        "(`graph_store::compat::UNRELEASED`, spec 065) |",
     ),
     ("README.md", "The server needs to run Omnigraph {floor_minor} or later."),
     (
         "docs/development.md",
-        "- An Omnigraph server of `v{floor}` or later (HTTP contract 0.14). Studio refuses a "
-        "server that speaks another contract, such as Omnigraph 0.13, and its query checks "
-        "follow `v{pin}`.",
+        "- An Omnigraph server of `v{floor}` or later (HTTP contract 0.14, or 1 for a build of "
+        "Omnigraph's main, spec 065). Studio refuses a server that speaks another contract, "
+        "such as Omnigraph 0.13, and its query checks follow `v{pin}`.",
     ),
     (
         "docs/development.md",
@@ -86,11 +87,36 @@ for path, sentence in STATEMENTS:
 # check off.
 live = ROOT / "crates/graph_store/tests/live_compat.rs"
 if live.exists():
-    rows = re.findall(r'version: "([0-9.]+)",', live.read_text())
+    live_text = live.read_text()
+    table = re.search(r"const ROWS: &\[Row\] = &\[(.*?)\n\];", live_text, re.S)
+    rows = re.findall(r'version: "([0-9.]+)",', table.group(1) if table else "")
     if rows != tested:
         problems.append("%s's rows %s are not TESTED %s" % (live.relative_to(ROOT), rows, tested))
 else:
     problems.append("%s is missing: its rows are the TESTED names" % live.relative_to(ROOT))
+
+# The builds no release carries (spec 065): the live test names the same ones, and each has its
+# contract's OpenAPI document, named for its commit.
+unreleased = re.search(r"pub const UNRELEASED: &\[Unreleased\] = &\[(.*?)\n\];", COMPAT, re.S)
+builds = re.findall(
+    r'version: "([^"]+)",\s*source: "[^"]+",\s*commit: "([^"]+)"', unreleased.group(1) if unreleased else ""
+)
+if not builds:
+    problems.append("compat.rs lists no UNRELEASED build, or in a shape this check does not read")
+if live.exists():
+    table = re.search(r"const UNRELEASED: &\[Row\] = &\[(.*?)\];", live_text, re.S)
+    named = re.findall(r'version: "([0-9.]+)",', table.group(1) if table else "")
+    if named != [version for version, _ in builds]:
+        problems.append(
+            "%s's UNRELEASED rows %s are not compat.rs's %s"
+            % (live.relative_to(ROOT), named, [version for version, _ in builds])
+        )
+for version, commit in builds:
+    document = ROOT / ("crates/graph_client/openapi/contract-1/omnigraph-%s.json" % commit)
+    if not document.exists():
+        problems.append("%s is missing: the document of the UNRELEASED build %s" % (document.relative_to(ROOT), version))
+    elif '"version": "%s"' % version not in document.read_text()[:600]:
+        problems.append("%s is not the document of build %s" % (document.relative_to(ROOT), version))
 
 workflow = ROOT / ".github/workflows/compat.yml"
 if workflow.exists():

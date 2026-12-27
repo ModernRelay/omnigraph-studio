@@ -2441,7 +2441,10 @@ mod tests {
                 }
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body.to_string()))
                     .unwrap())
             }
@@ -3856,6 +3859,7 @@ mod tests {
             merged_parent_commit_id: None,
             actor_id: Some("act-Dev".into()),
             kind: graph_client::api::CommitKind::Published,
+            published: None,
         };
         let text = CommitText::of(&commit);
         assert!(text.matches("hb1.01m4r"));
