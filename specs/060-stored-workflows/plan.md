@@ -154,4 +154,6 @@ wait on E43. Sharing links and review marks between people waits on E42.
 
 ## Corrections
 
-None yet.
+- **A result's Tree and Graph buttons are the view strip's modes** (2026-12-27,
+  [061](../061-views-and-result-modes/plan.md)): the linked key columns this plan introduced name a
+  result's nodes too, and the result's tree and canvas share one walk and go back to the table.

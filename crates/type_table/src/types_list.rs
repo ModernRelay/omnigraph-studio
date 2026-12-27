@@ -13,7 +13,7 @@ use gpui::{
 use gq_language::SchemaModel;
 use graph_store::{GraphSession, Loadable, SessionEvent};
 use studio_actions::Thing;
-use studio_actions::graph::{OpenMap, OpenSavedView, OpenType};
+use studio_actions::graph::{NewView, OpenMap, OpenSavedView, OpenType};
 use studio_settings::StudioSettings;
 use studio_ui::ds::Prose as _;
 use studio_ui::ds::Tipped;
@@ -21,8 +21,6 @@ use studio_ui::ds::menu::ContextMenu;
 use studio_workspace::{ToastKind, Workspace, WorkspaceEvent};
 use ui::prelude::*;
 use ui::right_click_menu;
-
-use crate::table::TypeTable;
 
 /// What the Data panel says while the graph's page says why it did not open.
 const UNOPENED: &str = "Types show once the graph opens.";
@@ -39,6 +37,8 @@ struct ViewEntry {
     query: Option<String>,
     /// The graph's catalog, read, no longer has that stored query.
     gone: bool,
+    /// It runs a query of a `.gq` file, which opens in the file's own tab.
+    file: bool,
 }
 
 /// One row of the sidebar's list.
@@ -48,6 +48,8 @@ enum Row {
     Section(&'static str),
     /// The Views section's label, with its "+".
     ViewsSection,
+    /// The Views section with none yet: says what a view is and how to make one.
+    NoViews,
     /// A saved view.
     View(ViewEntry),
     Type {
@@ -180,17 +182,6 @@ impl TypesList {
         Some(id.split_once('@').map_or(id, |(id, _)| id).to_owned())
     }
 
-    /// The type table the active tab is, if it is one.
-    fn active_table(&self, cx: &App) -> Option<Entity<TypeTable>> {
-        let workspace = self.workspace.upgrade()?;
-        workspace
-            .read(cx)
-            .active_item()?
-            .to_any()
-            .downcast::<TypeTable>()
-            .ok()
-    }
-
     /// The graph's settings key, which its views are kept under.
     fn graph(&self, cx: &App) -> Option<String> {
         Some(self.session.as_ref()?.read(cx).overrides_key())
@@ -269,11 +260,26 @@ impl TypesList {
         crate::delete_view(&self.workspace, graph, id, cx);
     }
 
-    /// Saves what the active table shows as a new view.
-    fn new_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(table) = self.active_table(cx) {
-            table.update(cx, |table, cx| table.open_save_view(window, cx));
-        }
+    /// Opens the view `id` to be looked at in `shape`: the mode is the view's from now on, as
+    /// it is when the person chooses it in the strip (spec 061). Its answer is asked for, since
+    /// choosing a mode of a view is choosing to see it.
+    fn open_as(
+        &mut self,
+        id: String,
+        shape: studio_settings::ViewShape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(graph) = self.graph(cx) else { return };
+        let open = OpenSavedView {
+            id: id.clone(),
+            preview: false,
+            run: true,
+        };
+        studio_settings::update(cx, move |settings| {
+            settings.set_view_shape(&graph, &id, shape)
+        });
+        window.dispatch_action(Box::new(open), cx);
     }
 
     fn toast(&self, kind: ToastKind, message: String, cx: &mut Context<Self>) {
@@ -286,11 +292,13 @@ impl TypesList {
 /// The rows for a schema and the graph's views: the schema itself, the views by name, then the
 /// types.
 fn rows_of(schema: &SchemaModel, views: &[ViewEntry]) -> Vec<Row> {
-    let mut rows = vec![Row::Schema];
-    if !views.is_empty() {
-        rows.push(Row::ViewsSection);
-        rows.extend(views.iter().cloned().map(Row::View));
+    // Views come first and are always there: with none, the section says how to make one
+    // (spec 061), so the way to start a view is never found only by having one.
+    let mut rows = vec![Row::Schema, Row::ViewsSection];
+    if views.is_empty() {
+        rows.push(Row::NoViews);
     }
+    rows.extend(views.iter().cloned().map(Row::View));
     // A graph whose schema has no types yet says so, rather than a heading with nothing under
     // it.
     if schema.nodes.is_empty() && schema.edges.is_empty() {
@@ -359,6 +367,7 @@ impl Render for TypesList {
                 ViewEntry {
                     id: view.key(),
                     name: view.name.clone(),
+                    file: view.query.as_ref().is_some_and(|query| query.is_file()),
                     gone: query.as_ref().is_some_and(|name| {
                         catalog.is_some_and(|queries| !queries.iter().any(|q| &q.name == name))
                     }),
@@ -430,32 +439,36 @@ impl TypesList {
                     .debug_selector(|| "no-types".into()),
                 )
                 .into_any_element(),
-            Row::ViewsSection => {
-                let table = self.active_table(cx);
-                let from = table
-                    .as_ref()
-                    .map(|table| table.read(cx).type_name().to_owned());
-                let tip = match &from {
-                    Some(type_name) => format!("New view from this table of {type_name}"),
-                    None => "Open a type's table to save a view of it".to_owned(),
-                };
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .pr(px(studio_ui::ds::space::SM))
-                    .child(studio_ui::ds::section_label("Views").pt(px(studio_ui::ds::space::LG)))
-                    .child(
-                        div().pt(px(studio_ui::ds::space::LG)).child(
-                            studio_ui::ds::row_icon_button("new-view", IconName::Plus)
-                                .disabled(from.is_none())
-                                .tip(studio_ui::ds::tooltip(tip))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.new_view(window, cx)),
-                                ),
-                        ),
-                    )
-                    .into_any_element()
-            }
+            Row::ViewsSection => h_flex()
+                .justify_between()
+                .items_center()
+                .pr(px(studio_ui::ds::space::SM))
+                .child(studio_ui::ds::section_label("Views").pt(px(studio_ui::ds::space::LG)))
+                .child(
+                    div().pt(px(studio_ui::ds::space::LG)).child(
+                        studio_ui::ds::row_icon_button("new-view", IconName::Plus)
+                            .tip_fn(|_, cx| {
+                                studio_ui::ds::tooltip_for_action_view(
+                                    "New view from a type or a stored question",
+                                    &NewView,
+                                    cx,
+                                )
+                            })
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(NewView), cx)
+                            }),
+                    ),
+                )
+                .into_any_element(),
+            Row::NoViews => studio_ui::ds::sidebar_placeholder(
+                "no-views",
+                IconName::Table,
+                "No views yet",
+                "A view keeps a table's filters, or a stored question's answer, here. Press + \
+                 to make one.",
+            )
+            .debug_selector(|| "no-views".into())
+            .into_any_element(),
             Row::View(view) => self.render_view_row(ix, view, cx),
             Row::Type { name, is_edge } => {
                 let s = session.read(cx);
@@ -559,6 +572,7 @@ impl TypesList {
         };
         let gone = view.gone;
         let is_query = view.query.is_some();
+        let is_file = view.file;
         let row = {
             let (name, open) = (name.to_owned(), open.clone());
             move |_: &mut Window, _: &mut App| {
@@ -597,9 +611,37 @@ impl TypesList {
                                     .ok();
                             }
                         };
-                    menu.entry("Open as Table", None, move |window, cx| {
+                    use studio_settings::ViewShape;
+                    // What the view is shown as is the view's: it opens so next time (spec 061).
+                    // A file's query opens in its file's tab, which has the one table.
+                    let shapes = |menu: ContextMenu| {
+                        if is_file {
+                            return menu;
+                        }
+                        let mut menu = menu.separator();
+                        for (label, shape) in [
+                            ("Open as Table", ViewShape::Table),
+                            ("Open as Tree", ViewShape::Tree),
+                            ("Open as Canvas", ViewShape::Canvas),
+                        ] {
+                            // A type's rows are a table or a tree; a canvas draws nodes a
+                            // question returned.
+                            if shape == ViewShape::Canvas && !is_query {
+                                continue;
+                            }
+                            let (list, id) = (list.clone(), id.clone());
+                            menu = menu.entry(label, None, move |window, cx| {
+                                list.update(cx, |this, cx| {
+                                    this.open_as(id.clone(), shape, window, cx)
+                                })
+                                .ok();
+                            });
+                        }
+                        menu
+                    };
+                    shapes(menu.entry("Open", None, move |window, cx| {
                         window.dispatch_action(Box::new(keep.clone()), cx)
-                    })
+                    }))
                     .separator()
                     .entry(
                         "Rename",
@@ -634,8 +676,8 @@ impl TypesList {
 mod tests {
     use super::*;
 
-    /// A graph's saved views list first, by name, under their own label; with none, the label
-    /// does not show (spec 024).
+    /// A graph's saved views list first, under their own label, which is always there: with none
+    /// it says how to make one (spec 061).
     #[test]
     fn saved_views_list_before_the_types() {
         let schema = SchemaModel::parse("node Person {\n  slug: String @key\n}\n")
@@ -645,6 +687,7 @@ mod tests {
             name: "Founders".into(),
             query: None,
             gone: false,
+            file: false,
         }];
         assert_eq!(
             rows_of(&schema, &views),
@@ -666,7 +709,10 @@ mod tests {
     #[test]
     fn a_schema_with_no_types_says_so() {
         let schema = SchemaModel::parse("").expect("an empty schema parses");
-        assert_eq!(rows_of(&schema, &[]), vec![Row::Schema, Row::NoTypes]);
+        assert_eq!(
+            rows_of(&schema, &[]),
+            vec![Row::Schema, Row::ViewsSection, Row::NoViews, Row::NoTypes]
+        );
     }
 
     /// Every row names a thing: the schema, or a type. Table, Tree and Canvas
@@ -681,6 +727,8 @@ mod tests {
             rows_of(&schema, &[]),
             vec![
                 Row::Schema,
+                Row::ViewsSection,
+                Row::NoViews,
                 Row::Section("Node types"),
                 Row::Type {
                     name: "Person".into(),

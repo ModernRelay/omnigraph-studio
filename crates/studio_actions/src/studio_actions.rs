@@ -735,7 +735,7 @@ pub mod graph {
     /// Show a set of nodes in a tree, each a row that opens to its relationships: a table's rows
     /// under its filters, read a page at a time, or the nodes listed. It stays this set, whatever
     /// the table it came from does next.
-    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, Action)]
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
     pub struct ShowSetInTree {
         /// The set in words, as its tab names it: "Person, Berlin".
@@ -758,9 +758,26 @@ pub mod graph {
         /// The row selected at opening, by id.
         #[serde(default)]
         pub select: Option<String>,
+        /// The type of the selected row, when ids of several types could be the same (spec
+        /// 061); none matches any type.
+        #[serde(default)]
+        pub select_type: Option<String>,
         /// Open as the pane's preview tab, which the next preview replaces (spec 002).
         #[serde(default)]
         pub preview: bool,
+        /// The query tab whose result this set is, by its key (spec 061): the tree and the
+        /// canvas of one result are one tab each, share one walk, and go back to that tab's
+        /// table. None for a set that is not a result.
+        #[serde(default)]
+        pub from: Option<String>,
+        /// The commit a result's rows were read at while its tab follows its branch: what
+        /// opens a row reads there, so the tree shows the answer's own snapshot.
+        #[serde(default)]
+        pub snapshot: Option<String>,
+        /// Pairs of indices into `nodes` that share a row of the result, for the canvas of the
+        /// same result.
+        #[serde(default)]
+        pub links: Vec<(usize, usize)>,
     }
     entry!(ShowSetInTree: person(Window).unbound());
 
@@ -823,7 +840,7 @@ pub mod graph {
 
     /// Draw a query result's nodes on a canvas of their own, linking the nodes of each row
     ///.
-    #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = studio_graph)]
     pub struct ShowResultsOnCanvas {
         pub title: String,
@@ -835,8 +852,31 @@ pub mod graph {
         /// branch head, which the canvas follows.
         #[serde(default)]
         pub at_commit: Option<String>,
+        /// The query tab whose result this is, by its key (spec 061): the canvas and the tree
+        /// of one result share one walk, and go back to that tab's table.
+        #[serde(default)]
+        pub from: Option<String>,
+        /// The node selected at opening, as the mode it was left from had it.
+        #[serde(default)]
+        pub select: Option<crate::NodeId>,
+        /// As [`ShowSetInTree::snapshot`].
+        #[serde(default)]
+        pub snapshot: Option<String>,
     }
     entry!(ShowResultsOnCanvas: person(Window).unbound());
+
+    /// Go back to the table of a query result (spec 061): the tab that read it comes to the
+    /// front, as it was, with the node the tree or the canvas had selected selected in it.
+    /// Nothing is read again.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct ShowResultTable {
+        /// The query tab's key.
+        pub key: String,
+        #[serde(default)]
+        pub select: Option<crate::NodeId>,
+    }
+    entry!(ShowResultTable: person(Window).unbound());
 
     /// Open a Blob value in a tab of its own, read at a commit or the branch head.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
@@ -907,6 +947,15 @@ pub mod graph {
         pub run: bool,
     }
     entry!(OpenSavedView: person(Window).unbound());
+
+    /// Make a view from a node type or a stored question, chosen in a search (spec 061): the
+    /// one way to start a view, from the Views list in the sidebar or the palette. The view is
+    /// named as what it shows and opens to be looked at; a question that is ready runs, since
+    /// the person chose to see it.
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = studio_graph)]
+    pub struct NewView;
+    entry!(NewView: person(Views).unbound());
 
     /// Put back a view that was deleted, where it was in its graph's list (spec 024). Offered
     /// by the toast a delete leaves.

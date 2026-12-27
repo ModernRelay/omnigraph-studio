@@ -27,7 +27,7 @@ studio_theme = { workspace = true, features = ["test-support"] }
 studio_workspace = { workspace = true, features = ["test-support"] }
 
 [features]
-# `explore_positions` and a result's layout input (`result_like`), for `studio_bench`'s
+# `walk_positions` and a result's layout input (`result_like`), for `studio_bench`'s
 # `canvas_layout`.
 bench-support = []
 

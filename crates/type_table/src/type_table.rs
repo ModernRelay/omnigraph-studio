@@ -17,6 +17,7 @@ mod filter_bar;
 mod grouping;
 mod masonry;
 mod model;
+mod new_view;
 mod node_page;
 mod offers;
 mod pdf;
@@ -123,6 +124,22 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, action: &OpenSavedView, window, cx| {
             open_saved_view(workspace, action, window, cx);
         });
+        workspace.register_action(
+            |workspace, _: &studio_actions::graph::NewView, window, cx| {
+                let Some(session) = workspace.session().cloned() else {
+                    workspace.show_toast(
+                        ToastKind::Info,
+                        "Open a graph first; views belong to one.",
+                        cx,
+                    );
+                    return;
+                };
+                let handle = cx.entity().downgrade();
+                workspace.toggle_modal(window, cx, move |window, cx| {
+                    new_view::NewViewModal::new(handle, session, window, cx)
+                });
+            },
+        );
         workspace.register_action(|workspace, action: &RestoreSavedView, _window, cx| {
             restore_saved_view(workspace, action, cx);
         });
@@ -626,7 +643,8 @@ fn open_saved_view(
     }
     let handle = cx.entity().downgrade();
     let opening = view_opening(&view);
-    workspace.open_item_with::<TypeTable>(
+    let shape = view.shape;
+    let table = workspace.open_item_with::<TypeTable>(
         view_key(&view.key(), None),
         action.preview,
         window,
@@ -634,7 +652,23 @@ fn open_saved_view(
         move |window, cx| {
             TypeTable::opening(handle, session, view.type_name, None, opening, window, cx)
         },
-    )
+    );
+    // Opened to be looked at, a view goes to the mode it was last shown in (spec 061). Its tree
+    // is the same rows; nothing is read that the table did not read. A click only looks, and
+    // a restored tab never comes here.
+    if action.run
+        && shape == studio_settings::ViewShape::Tree
+        && let Some(table) = &table
+    {
+        use studio_workspace::Item as _;
+        if let Some(tree) = table
+            .read(cx)
+            .view_action(studio_actions::ViewKind::Tree, cx)
+        {
+            window.dispatch_action(tree, cx);
+        }
+    }
+    table
 }
 
 /// Deletes the view `id` of `graph`, with Undo on the toast, wherever it is deleted from: a view

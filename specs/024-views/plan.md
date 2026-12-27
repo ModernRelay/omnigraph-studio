@@ -271,3 +271,7 @@ in the Views section.
   ([spec 053](../053-graph-list/plan.md), Moving what Studio saved before, Correction 37). A
   view of a file anywhere else is never rewritten: a file moved or deleted there is said when
   the view opens ("… could not be read.").
+- **The Views section is always there, and `shape` is read and written** (2026-12-27,
+  [061](../061-views-and-result-modes/plan.md)): one list for both kinds of view, made from a
+  searchable choice of types and stored questions, each remembering the mode it was last shown
+  in. The canvas of a type view is still not a mode.

@@ -1155,6 +1155,24 @@ impl Item for TypeTable {
         views
     }
 
+    /// Selects the row that is `node`, when this table holds it (spec 061): the node a view's
+    /// tree had selected, when the person goes back to the table.
+    fn select_result_node(
+        &mut self,
+        node: &studio_actions::NodeId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if node.type_name != self.type_name {
+            return;
+        }
+        let Some(row) = self.rows.iter().position(|row| row.id == node.id) else {
+            return;
+        };
+        let col = self.cursor.map_or(0, |cursor| cursor.col);
+        self.set_cursor(Cursor { row, col }, cx);
+    }
+
     fn view_action(&self, kind: ViewKind, cx: &App) -> Option<Box<dyn gpui::Action>> {
         match kind {
             ViewKind::Tree => Some(self.tree_action(cx)),
@@ -1988,11 +2006,6 @@ impl TypeTable {
         self.show_columns(cx);
         self.bar_mut().draft = None;
         self.reload(true, cx);
-    }
-
-    /// The type this table shows.
-    pub(crate) fn type_name(&self) -> &str {
-        &self.type_name
     }
 
     /// Asks for a name and saves what the table shows as a view.
@@ -7981,6 +7994,10 @@ impl TypeTable {
             at_commit: self.at_commit.clone(),
             select: self.cursor_row().map(|row| row.id.clone()),
             preview: true,
+            // A saved view's tree is a mode of the view (spec 061): it goes back to this tab, and
+            // the view opens in it next time.
+            from: self.view_id.is_some().then(|| self.key().to_string()),
+            ..Default::default()
         })
     }
 
@@ -17435,6 +17452,96 @@ mod tests {
         table.read_with(table_cx, |table, cx| {
             assert_eq!(table.tab_title(cx), "Person, Ada");
             assert!(!table.is_dirty(cx), "nothing to save into");
+        });
+    }
+
+    /// A saved view's tree is a mode of the view (spec 061): it names the view's tab, which its
+    /// strip goes back to, and the view's table selects the row a tree or a canvas of the same
+    /// rows had selected, when it holds it; a table that is not a view starts no such tie.
+    #[gpui::test]
+    async fn a_views_tree_goes_back_to_its_tab_and_selects_what_it_had(cx: &mut TestAppContext) {
+        use studio_actions::graph::ShowSetInTree;
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            editor::init(cx);
+            studio_settings::init_test(cx);
+            studio_settings::keep_changes_in_memory(cx);
+        });
+        let (session, _names) = crate::test_support::session_routing(
+            PEOPLE,
+            |_| {
+                serde_json::json!([
+                    {"n": {"@id": "p1", "slug": "p1", "name": "Ada"}},
+                    {"n": {"@id": "p2", "slug": "p2", "name": "Grace"}}
+                ])
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        let graph = session.read_with(cx, |session, _| session.overrides_key());
+        let saved = studio_settings::SavedView {
+            id: "v1".into(),
+            name: "Everyone".into(),
+            type_name: "Person".into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            let (graph, saved) = (graph.clone(), saved.clone());
+            studio_settings::update(cx, move |settings| settings.save_view(&graph, saved));
+        });
+        fn open<'a>(
+            session: &Entity<graph_store::GraphSession>,
+            view: Option<studio_settings::SavedView>,
+            cx: &'a mut TestAppContext,
+        ) -> (Entity<TypeTable>, &'a mut gpui::VisualTestContext) {
+            let session = session.clone();
+            let opening = view.as_ref().map(crate::view_opening).unwrap_or_default();
+            cx.add_window_view(move |window, cx| {
+                TypeTable::opening(
+                    WeakEntity::new_invalid(),
+                    session,
+                    "Person".into(),
+                    None,
+                    opening,
+                    window,
+                    cx,
+                )
+            })
+        }
+        let (view, view_cx) = open(&session, Some(saved), cx);
+        view_cx.run_until_parked();
+        view.read_with(view_cx, |table, cx| {
+            let tree = table.view_action(ViewKind::Tree, cx).expect("a tree");
+            let tree = tree
+                .as_any()
+                .downcast_ref::<ShowSetInTree>()
+                .expect("a set");
+            assert_eq!(tree.from.as_deref(), Some("view:v1"), "the view's own tab");
+        });
+        view.update_in(view_cx, |table, window, cx| {
+            let grace = studio_actions::NodeId {
+                type_name: "Person".into(),
+                id: "p2".into(),
+            };
+            table.select_result_node(&grace, window, cx);
+            assert_eq!(table.cursor_row().map(|row| row.id.as_str()), Some("p2"));
+            // Another type's node, or one this table does not hold, leaves the cursor.
+            let company = studio_actions::NodeId {
+                type_name: "Company".into(),
+                id: "p1".into(),
+            };
+            table.select_result_node(&company, window, cx);
+            assert_eq!(table.cursor_row().map(|row| row.id.as_str()), Some("p2"));
+        });
+        let (plain, plain_cx) = open(&session, None, cx);
+        plain_cx.run_until_parked();
+        plain.read_with(plain_cx, |table, cx| {
+            let tree = table.view_action(ViewKind::Tree, cx).expect("a tree");
+            let tree = tree
+                .as_any()
+                .downcast_ref::<ShowSetInTree>()
+                .expect("a set");
+            assert_eq!(tree.from, None, "a type's own table is no view's mode");
         });
     }
 

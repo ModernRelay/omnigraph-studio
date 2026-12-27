@@ -518,6 +518,17 @@ pub fn traffic_light_position() -> Point<Pixels> {
     point(px(TRAFFIC_LIGHTS_LEFT), px(TRAFFIC_LIGHTS_TOP))
 }
 
+/// What a saved view's tab key starts with (`view:<id>`, then `@<commit>` when held): the key a
+/// view's table, tree and canvas are kept under (spec 024, 061).
+pub const SAVED_VIEW_KEY_PREFIX: &str = "view:";
+
+/// The saved view a tab key names (`view:<id>`, then `@<commit>` when the tab is held), whichever
+/// of the view's tabs it is the key of (spec 061).
+pub fn saved_view_of_key(key: &str) -> Option<&str> {
+    let id = key.strip_prefix(SAVED_VIEW_KEY_PREFIX)?;
+    Some(id.split_once('@').map_or(id, |(id, _)| id))
+}
+
 /// A tab's view strip (spec 020): links to the other views of what it shows, the first thing in
 /// its toolbar. Nothing to choose between draws nothing. A view that cannot open stays, with why,
 /// so the strip does not shift.
@@ -808,6 +819,11 @@ impl Workspace {
         // The inspector is in its dock from the start, as the sidebar's panels are: a new
         // window shows it, saying nothing is selected until something is (spec 020).
         this.show_inspector(None, cx);
+        this.register_action(
+            |workspace, action: &studio_actions::graph::ShowResultTable, window, cx| {
+                workspace.show_result_table(&action.key, action.select.as_ref(), window, cx);
+            },
+        );
         this.register_view_action::<OpenAsTable>(ViewKind::Table);
         this.register_view_action::<OpenAsPage>(ViewKind::Page);
         this.register_view_action::<OpenAsTree>(ViewKind::Tree);
@@ -1768,6 +1784,32 @@ impl Workspace {
         Some(self.add_new(preview, window, cx, build))
     }
 
+    /// Goes back to a query result's table (spec 061): the open tab with `key` comes to the
+    /// front, with `select` selected in it. A tab that was closed is not opened again from
+    /// here: going back to a table never reads what the person did not ask for.
+    fn show_result_table(
+        &mut self,
+        key: &str,
+        select: Option<&studio_actions::NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pane, index)) = self.find_key(&SharedString::from(key.to_owned()), cx) else {
+            self.show_toast(
+                ToastKind::Info,
+                "That table was closed. Open it again to see it; nothing is read until you ask.",
+                cx,
+            );
+            return;
+        };
+        self.activate_in(pane, index, true, window, cx);
+        if let Some(node) = select
+            && let Some(item) = self.pane(pane).map(|pane| &pane.items[index])
+        {
+            item.select_result_node(node, window, cx);
+        }
+    }
+
     /// Opens an item of type `T` in a new tab whatever is open: one that has no key yet.
     #[cfg(test)]
     fn add_item<T: Item>(
@@ -1946,11 +1988,41 @@ impl Workspace {
         }) else {
             return;
         };
+        self.remember_shape(kind, cx);
         self.keep_active_tab(cx);
         self.open_beside = beside;
         window.dispatch_action(action, cx);
         // After the action, which the dispatch defers too: a tab it did not add takes no pane.
         cx.defer_in(window, |this, _, _| this.open_beside = false);
+    }
+
+    /// A saved view opens in the mode it was last shown in (spec 024, 061): choosing a mode in
+    /// the strip of any tab of a view's result, its table, tree or canvas, is the view's.
+    fn remember_shape(&self, kind: ViewKind, cx: &mut Context<Self>) {
+        let shape = match kind {
+            ViewKind::Table => studio_settings::ViewShape::Table,
+            ViewKind::Tree => studio_settings::ViewShape::Tree,
+            ViewKind::Canvas => studio_settings::ViewShape::Canvas,
+            _ => return,
+        };
+        let (Some(session), Some(family)) = (
+            self.session(),
+            self.active_item().and_then(|item| item.view_family(cx)),
+        ) else {
+            return;
+        };
+        let Some(id) = saved_view_of_key(&family).map(str::to_owned) else {
+            return;
+        };
+        let graph = session.read(cx).overrides_key();
+        if studio_settings::StudioSettings::get(cx)
+            .view(&graph, &id)
+            .is_some_and(|view| view.shape != shape)
+        {
+            studio_settings::update(cx, move |settings| {
+                settings.set_view_shape(&graph, &id, shape)
+            });
+        }
     }
 
     /// The views the active tab offers to open: neither the one it is nor one that cannot open.
@@ -8088,6 +8160,111 @@ mod tests {
             assert!(nothing.is_some());
             assert_eq!(inspector_view(workspace), nothing, "the note it began with");
             assert!(!hosted(workspace, &second), "and the removed one's");
+        });
+    }
+
+    /// A tab key names a saved view when it is `view:<id>`, held or not; no other does.
+    #[test]
+    fn a_saved_views_key_names_the_view() {
+        assert_eq!(saved_view_of_key("view:abc"), Some("abc"));
+        assert_eq!(saved_view_of_key("view:abc@01JC"), Some("abc"));
+        assert_eq!(saved_view_of_key("type:Person"), None);
+        assert_eq!(saved_view_of_key("stored-query:tasks"), None);
+    }
+
+    /// A tab that holds nodes and says which one was selected elsewhere.
+    struct Holds {
+        focus_handle: FocusHandle,
+        key: &'static str,
+        selected: std::rc::Rc<std::cell::RefCell<Vec<studio_actions::NodeId>>>,
+    }
+
+    impl EventEmitter<ItemEvent> for Holds {}
+
+    impl Focusable for Holds {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for Holds {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle)
+        }
+    }
+
+    impl Item for Holds {
+        fn tab_title(&self, _: &App) -> SharedString {
+            self.key.into()
+        }
+
+        fn dedupe_key(&self, _: &App) -> Option<SharedString> {
+            Some(self.key.into())
+        }
+
+        fn select_result_node(
+            &mut self,
+            node: &studio_actions::NodeId,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+            self.selected.borrow_mut().push(node.clone());
+        }
+    }
+
+    /// Going back to a result's table (spec 061) brings the tab that read it to the front and
+    /// tells it the node selected where the person was; a table that was closed is not opened,
+    /// which would read what nobody asked for: the person is told.
+    #[gpui::test]
+    fn going_back_to_a_result_table_finds_the_open_tab_and_never_opens_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            studio_theme::init_test(cx);
+            cx.set_global(StudioSettings::default());
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        let selected: std::rc::Rc<std::cell::RefCell<Vec<studio_actions::NodeId>>> =
+            Default::default();
+        let (table, other) = workspace.update_in(cx, |workspace, window, cx| {
+            let mut open = |key: &'static str, window: &mut Window, cx: &mut Context<Workspace>| {
+                let selected = selected.clone();
+                workspace
+                    .open_item_with(key.to_owned(), false, window, cx, move |_, cx| Holds {
+                        focus_handle: cx.focus_handle(),
+                        key,
+                        selected,
+                    })
+                    .expect("opened")
+                    .entity_id()
+            };
+            let table = open("stored-query:tasks", window, cx);
+            let other = open("stored-query:other", window, cx);
+            (table, other)
+        });
+        cx.run_until_parked();
+        let node = studio_actions::NodeId {
+            type_name: "Task".into(),
+            id: "t-2".into(),
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(
+                workspace.active_item().map(|item| item.item_id()),
+                Some(other)
+            );
+            workspace.show_result_table("stored-query:tasks", Some(&node), window, cx);
+            assert_eq!(
+                workspace.active_item().map(|item| item.item_id()),
+                Some(table)
+            );
+        });
+        assert_eq!(*selected.borrow(), std::slice::from_ref(&node));
+        // Closed since: nothing opens, and nothing is selected anywhere.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let before = workspace.all_items().count();
+            workspace.show_result_table("stored-query:closed", Some(&node), window, cx);
+            assert_eq!(workspace.all_items().count(), before, "no tab opened");
+            assert_eq!(selected.borrow().len(), 1);
         });
     }
 

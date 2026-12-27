@@ -30,6 +30,7 @@ use graph_client::api::{ErrorCode, RankingOutput};
 use graph_client::{ReadError, Unauthorized, WriteOutcome};
 use graph_store::{GraphSession, SessionEvent};
 use serde_json::{Map, Value};
+use studio_actions::NodeId;
 use studio_actions::query::{
     ApplyFix, CopyCell, CopyRow, Explain, LinkNodes, NextPage, NextProblem, OpenRowNode,
     PreviousProblem, Run, Save, SaveAs, SelectNextColumn, SelectPreviousColumn, ToggleResultsFocus,
@@ -188,11 +189,17 @@ enum Output {
     Failed(Failure),
 }
 
+/// A result's graph with the links it was made under.
+type GraphCache = (BTreeMap<usize, String>, Option<Arc<ResultGraph>>);
+
 struct RowsOutput {
     label: String,
     table: ResultTable,
-    /// The result's nodes and links for the canvas, built once when the result arrived.
-    graph: Option<Arc<ResultGraph>>,
+    /// The result's nodes and the links between those that share a row, for its tree and its
+    /// canvas (spec 061): built once when the result arrived from the columns that return
+    /// whole nodes, and again when the person links a key column, which is what the map in
+    /// front names ([`QueryEditor::result_graph`]).
+    graph: std::cell::RefCell<GraphCache>,
     widths: Vec<f32>,
     right_aligned: Vec<bool>,
     /// What each row's cells show, made the first time the row is drawn rather than every
@@ -230,53 +237,6 @@ impl RowsOutput {
         match &self.read_at {
             ReadAt::Commit(commit) => Some(commit),
             ReadAt::Branch(_) | ReadAt::Statement => None,
-        }
-    }
-
-    /// What the views of the result's nodes are opened from, for rows that hold some: their
-    /// title, the nodes, and the commit the views hold. Read at a commit the tab was held at,
-    /// they hold it, and what they open reads there (constitution XIII), whatever the tab is
-    /// pinned to since; read at the branch head, they follow it.
-    fn views(&self) -> Option<ResultViews> {
-        Some(ResultViews {
-            title: format!("{} · result", self.label),
-            graph: self.graph.clone()?,
-            at_commit: self.held_at().map(str::to_owned),
-        })
-    }
-}
-
-/// A result's views as its status bar offers them ([`RowsOutput::views`]). Cheap to make each
-/// frame: the nodes are shared, and copied into an action only when a button is pressed.
-#[derive(Clone)]
-struct ResultViews {
-    title: String,
-    graph: Arc<ResultGraph>,
-    at_commit: Option<String>,
-}
-
-impl ResultViews {
-    /// Its nodes as a tree, each opening to its relationships.
-    fn tree(&self) -> studio_actions::graph::ShowSetInTree {
-        results_set(
-            self.title.clone(),
-            self.graph.0.clone(),
-            self.at_commit.clone(),
-        )
-    }
-
-    /// Whether any of its nodes share a row, which the canvas draws.
-    fn links(&self) -> bool {
-        !self.graph.1.is_empty()
-    }
-
-    /// Its nodes on a canvas of their own, linking those in the same row.
-    fn canvas(&self) -> studio_actions::graph::ShowResultsOnCanvas {
-        studio_actions::graph::ShowResultsOnCanvas {
-            title: self.title.clone(),
-            nodes: self.graph.0.clone(),
-            links: self.graph.1.clone(),
-            at_commit: self.at_commit.clone(),
         }
     }
 }
@@ -338,7 +298,9 @@ impl BuiltRows {
                     .is_some_and(|row| is_numeric(&row[i]))
             })
             .collect();
-        let graph = schema.and_then(|schema| table.graph(&schema)).map(Arc::new);
+        let graph = schema
+            .and_then(|schema| table.graph(&schema, &BTreeMap::new()))
+            .map(Arc::new);
         let shown = table.rows.iter().map(|_| Default::default()).collect();
         Self {
             table,
@@ -710,6 +672,11 @@ pub struct QueryEditor {
     /// The inspector's view of the selected value's row, made when the inspector asks and kept
     /// while that row stays selected.
     row_note: Option<Entity<RowNote>>,
+    /// The mode the saved view this tab is was last shown in, when the person opened the view
+    /// to see its answer (spec 061): once the answer is in, the tab goes to it if the answer
+    /// holds nodes, and stays a table if it does not. A preview, a restored tab and a link
+    /// never set it.
+    present: Option<(studio_settings::ViewShape, gpui::AnyWindowHandle)>,
     /// Result columns dragged to a width, by name: they keep it in later results and come back
     /// with the tab.
     column_widths: BTreeMap<String, f32>,
@@ -776,6 +743,10 @@ impl Render for Part {
         (self.draw)(window, cx)
     }
 }
+
+/// The most nodes a result hands to its tree and its canvas (spec 061): the rest stay in its
+/// table, and the mode's tooltip says how many were left out.
+const MAX_RESULT_NODES: usize = 5_000;
 
 /// How many problem rows show before the list scrolls.
 const PROBLEM_ROWS: usize = 4;
@@ -873,6 +844,22 @@ impl Item for QueryEditor {
     fn link(&self, cx: &App) -> Option<studio_actions::Link> {
         let text = self.editor.read(cx).text(cx);
         (!text.trim().is_empty()).then_some(studio_actions::Link::Query { text })
+    }
+
+    fn views(&self, cx: &App) -> Vec<studio_actions::ViewLink> {
+        self.result_views(cx)
+    }
+
+    fn select_result_node(&mut self, node: &NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_node(node, window, cx);
+    }
+
+    fn view_action(
+        &self,
+        kind: studio_actions::ViewKind,
+        cx: &App,
+    ) -> Option<Box<dyn gpui::Action>> {
+        self.result_view_action(kind, cx)
     }
 
     fn tab_icon(&self, _cx: &App) -> Option<IconName> {
@@ -1204,6 +1191,7 @@ impl QueryEditor {
             selected: None,
             inspected: None,
             row_note: None,
+            present: None,
             column_widths: BTreeMap::new(),
             resizing: None,
             filled_example: false,
@@ -3036,6 +3024,11 @@ impl QueryEditor {
         if let Some(stored) = &mut self.stored {
             stored.show_pending = true;
         }
+        self.present = self
+            .saved_self(cx)
+            .map(|view| view.shape)
+            .filter(|shape| *shape != studio_settings::ViewShape::Table)
+            .map(|shape| (shape, window.window_handle()));
         self.show_pending_answer(window, cx);
     }
 
@@ -3053,6 +3046,8 @@ impl QueryEditor {
         if ready {
             self.run(&Run, window, cx);
         } else {
+            // Not asked for yet: a later run is the person's own and goes where it likes.
+            self.present = None;
             let focus = self.main_focus(cx);
             window.focus(&focus, cx);
         }
@@ -3682,19 +3677,28 @@ impl QueryEditor {
                     async move { Answer::of(result, columns.as_deref(), schema, explain) },
                 )
                 .await;
-            this.update(cx, |this, cx| {
-                // A new output replaces the plan whose operator lit the text.
-                this.light_plan_parts(None, cx);
-                let sent = prepared.sent.clone();
-                this.show_read(prepared, read_at, answer, elapsed);
-                this.hold_diagnostic(sent.as_ref(), cx);
-                this.rows_against_head(head_before, cx);
-                cx.emit(ItemEvent::UpdateTab);
-                this.run_task = None;
-                this.redraw_results(cx);
-                cx.notify();
-            })
-            .ok();
+            let present = this
+                .update(cx, |this, cx| {
+                    // A new output replaces the plan whose operator lit the text.
+                    this.light_plan_parts(None, cx);
+                    let sent = prepared.sent.clone();
+                    this.show_read(prepared, read_at, answer, elapsed);
+                    this.hold_diagnostic(sent.as_ref(), cx);
+                    this.rows_against_head(head_before, cx);
+                    cx.emit(ItemEvent::UpdateTab);
+                    this.run_task = None;
+                    this.redraw_results(cx);
+                    cx.notify();
+                    this.take_presentation(cx)
+                })
+                .ok()
+                .flatten();
+            // The mode the view was last shown in, asked for as the strip asks for it.
+            if let Some((handle, action)) = present {
+                handle
+                    .update(cx, |_, window, cx| window.dispatch_action(action, cx))
+                    .ok();
+            }
         }));
     }
 
@@ -3790,7 +3794,7 @@ impl QueryEditor {
                     .then(|| prepared.clone());
                 Output::Rows(Box::new(RowsOutput {
                     label: prepared.label,
-                    graph,
+                    graph: std::cell::RefCell::new((BTreeMap::new(), graph)),
                     table,
                     widths,
                     right_aligned,
@@ -4224,6 +4228,180 @@ impl QueryEditor {
             .collect()
     }
 
+    /// What a saved view opened to see its answer does when the answer is in (spec 061): the
+    /// action for the mode it was last shown in, when the answer holds nodes to show there.
+    /// Otherwise the tab stays the table, which every answer can be, with nothing said: the
+    /// strip says why a mode is not offered.
+    fn take_presentation(
+        &mut self,
+        cx: &App,
+    ) -> Option<(gpui::AnyWindowHandle, Box<dyn gpui::Action>)> {
+        let (shape, handle) = self.present.take()?;
+        let kind = match shape {
+            studio_settings::ViewShape::Table => return None,
+            studio_settings::ViewShape::Tree => studio_actions::ViewKind::Tree,
+            studio_settings::ViewShape::Canvas => studio_actions::ViewKind::Canvas,
+        };
+        let offered = self
+            .result_views(cx)
+            .into_iter()
+            .any(|link| link.kind == kind && link.disabled.is_none());
+        let action = offered
+            .then(|| self.result_view_action(kind, cx))
+            .flatten()?;
+        Some((handle, action))
+    }
+
+    /// The result's nodes and the links between those that share a row, for its tree and its
+    /// canvas (spec 061): the columns that return whole nodes and the key columns the person
+    /// linked to a node type (spec 060), as of now. Built again only when the links change.
+    fn result_graph(&self, cx: &App) -> Option<Arc<ResultGraph>> {
+        let Output::Rows(rows) = &self.output else {
+            return None;
+        };
+        let linked = self.linked_columns(&rows.table, cx);
+        let mut cache = rows.graph.borrow_mut();
+        if cache.0 != linked
+            && let Some(schema) = self.session.read(cx).schema_model()
+        {
+            cache.1 = rows.table.graph(&schema, &linked).map(Arc::new);
+            cache.0 = linked;
+        }
+        cache.1.clone()
+    }
+
+    /// The node the selected cell's row stands for: the cell's own when it holds one.
+    fn selected_node(&self, cx: &App) -> Option<NodeId> {
+        let (row, column) = self.selected?;
+        let Output::Rows(rows) = &self.output else {
+            return None;
+        };
+        let linked = self.linked_columns(&rows.table, cx);
+        rows.table.node_of_row(row, Some(column), &linked)
+    }
+
+    /// Selects the cell that holds `node`, scrolled into view: the node a tree or a canvas of
+    /// this result had selected, when it comes back to the table (spec 061). A node the rows do
+    /// not hold leaves the selection as it was.
+    fn select_node(&mut self, node: &NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Output::Rows(rows) = &self.output else {
+            return;
+        };
+        let linked = self.linked_columns(&rows.table, cx);
+        let Some((row, column)) = rows.table.find_node(node, &linked) else {
+            return;
+        };
+        self.select_cell(row, column, window, cx);
+        self.results_scroll
+            .scroll_to_item(row, ScrollStrategy::Nearest);
+        self.scroll_column_into_view(column);
+    }
+
+    /// The modes of the result this tab holds (spec 061): its table, which is this tab, and its
+    /// nodes as a tree and as a canvas, each in a tab of its own that shares the walk and
+    /// goes back here. Nothing before a read has answered; a mode that cannot show the result
+    /// stays, with why.
+    fn result_views(&self, cx: &App) -> Vec<studio_actions::ViewLink> {
+        use studio_actions::{ViewKind, ViewLink};
+        let Output::Rows(rows) = &self.output else {
+            return Vec::new();
+        };
+        let graph = self.result_graph(cx);
+        let linked = self.linked_columns(&rows.table, cx);
+        let modes = [ViewKind::Tree, ViewKind::Canvas];
+        let why = match &graph {
+            _ if !rows.table.has_node_columns(&linked) => Some(
+                "This result holds no nodes: return whole nodes, or link a key column with Link nodes",
+            ),
+            Some(graph) if graph.0.is_empty() => Some("No row of this result holds a node"),
+            None => Some("The nodes of this result can be shown once the schema is read"),
+            Some(_) => None,
+        };
+        let shown = graph
+            .as_ref()
+            .map_or(0, |graph| graph.0.len().min(MAX_RESULT_NODES));
+        let total = graph.as_ref().map_or(0, |graph| graph.0.len());
+        let says = |what: &str| {
+            if total > shown {
+                format!("Show the first {shown} of {total} nodes {what}")
+            } else {
+                format!(
+                    "Show the {} {what}",
+                    studio_ui::plural(total, "node", "nodes")
+                )
+            }
+        };
+        std::iter::once(ViewLink::current(ViewKind::Table))
+            .chain(modes.into_iter().map(|kind| match why {
+                Some(reason) => ViewLink::disabled_because(kind, reason),
+                None => ViewLink::to(kind).saying(says(if kind == ViewKind::Tree {
+                    "as a tree"
+                } else {
+                    "on a canvas"
+                })),
+            }))
+            .collect()
+    }
+
+    /// What opens a mode of this result: its nodes, in the order its rows first name them,
+    /// the commit they were read at, the node selected here and this tab's key, which is what
+    /// every mode of it is named by.
+    fn result_view_action(
+        &self,
+        kind: studio_actions::ViewKind,
+        cx: &App,
+    ) -> Option<Box<dyn gpui::Action>> {
+        use studio_actions::graph::{ShowResultsOnCanvas, ShowSetInTree};
+        let Output::Rows(rows) = &self.output else {
+            return None;
+        };
+        let graph = self.result_graph(cx)?;
+        let keep = graph.0.len().min(MAX_RESULT_NODES);
+        let nodes: Vec<_> = graph.0[..keep].to_vec();
+        let links: Vec<(usize, usize)> = graph
+            .1
+            .iter()
+            .copied()
+            .filter(|(from, to)| *from < keep && *to < keep)
+            .collect();
+        let from = Item::dedupe_key(self, cx)?.to_string();
+        // Named as the tab is, in words: the view's name, or the question's title.
+        let name = match &self.stored {
+            Some(stored) => self
+                .saved_self(cx)
+                .map(|view| view.name)
+                .unwrap_or_else(|| stored.entry.title()),
+            None => rows.label.clone(),
+        };
+        let title = format!("{name} · result");
+        let at_commit = rows.held_at().map(str::to_owned);
+        let (_, snapshot) = self.rows_read_at(rows, cx);
+        let selected = self.selected_node(cx);
+        match kind {
+            studio_actions::ViewKind::Tree => Some(Box::new(ShowSetInTree {
+                title,
+                nodes: Some(nodes),
+                at_commit,
+                snapshot,
+                select: selected.as_ref().map(|node| node.id.clone()),
+                select_type: selected.map(|node| node.type_name),
+                from: Some(from),
+                links,
+                ..Default::default()
+            })),
+            studio_actions::ViewKind::Canvas => Some(Box::new(ShowResultsOnCanvas {
+                title,
+                nodes,
+                links,
+                at_commit,
+                snapshot,
+                from: Some(from),
+                select: selected,
+            })),
+            _ => None,
+        }
+    }
+
     /// Opens the page of the node the selected row names: through the selected cell when its
     /// column is linked, else the row's first linked column (spec 060). A tab held at a commit
     /// opens the page held at it, so the page and the rows agree.
@@ -4434,40 +4612,6 @@ impl QueryEditor {
                     );
                 }
 
-                if let Some(views) = rows.views() {
-                    let tree = views.clone();
-                    end.push(
-                        ds::button("result-tree", "Tree")
-                            .style(ButtonStyle::Subtle)
-                            .start_icon(Icon::new(IconName::ListTree))
-                            .tip(studio_ui::ds::tooltip(format!(
-                                "Show the result's {} as a tree",
-                                studio_ui::plural(views.graph.0.len(), "node", "nodes")
-                            )))
-                            .on_click(move |_, window, cx| {
-                                window.dispatch_action(Box::new(tree.tree()), cx)
-                            })
-                            .into_any_element(),
-                    );
-                    // A picture only of what the result links: nodes that share a row. A result
-                    // with one node column links nothing, and has none to draw.
-                    if views.links() {
-                        let canvas = views.clone();
-                        end.push(
-                            ds::button("result-graph", "Graph")
-                                .style(ButtonStyle::Subtle)
-                                .start_icon(Icon::new(IconName::GitGraph))
-                                .tip(studio_ui::ds::tooltip(format!(
-                                    "Draw the result's {} nodes, linking those in the same row",
-                                    views.graph.0.len()
-                                )))
-                                .on_click(move |_, window, cx| {
-                                    window.dispatch_action(Box::new(canvas.canvas()), cx)
-                                })
-                                .into_any_element(),
-                        );
-                    }
-                }
                 if self.selected.is_some() {
                     let focus = &self.results_focus;
                     keys.push(KeyHint::new("Copy cell", &CopyCell, focus));
@@ -4580,6 +4724,7 @@ impl QueryEditor {
             None => "Run the query under the cursor".to_owned(),
         };
         studio_ui::ds::toolbar(cx)
+            .children(studio_workspace::view_strip(Item::views(self, cx), cx))
             .children(title.map(|title| {
                 h_flex()
                     .id("query-title")
@@ -6339,25 +6484,6 @@ fn confirm_words(prepared: &Prepared, branch: &str) -> (String, String) {
     }
 }
 
-/// A result's nodes as the set a Tree opens to (spec 020): listed, and held at the commit the
-/// result was read at when its tab was held at one, so a view opened from a held tab stays held.
-fn results_set(
-    title: String,
-    nodes: Vec<studio_actions::graph::ResultNode>,
-    at_commit: Option<String>,
-) -> studio_actions::graph::ShowSetInTree {
-    studio_actions::graph::ShowSetInTree {
-        title,
-        type_name: None,
-        filters: None,
-        nodes: Some(nodes),
-        total: None,
-        at_commit,
-        select: None,
-        preview: true,
-    }
-}
-
 /// Opens the commit a write's result names, so the write is checked against what it was meant
 /// to do (spec 033): a preview takes the pane's preview slot, not the query's place, since the
 /// source tab is never replaced (spec 020), as History keeps itself.
@@ -6712,33 +6838,6 @@ mod tests {
             .unwrap();
             let at = ReadAt::Branch("main".into());
             editor.finish_read(people(), at, Ok(output), Duration::ZERO, None);
-        }
-
-        /// A result's Tree holds its nodes at the tab's commit when the tab is held, so a view
-        /// opened from a held tab stays held (spec 020); at the head it is at the head.
-        #[gpui::test]
-        async fn a_results_tree_keeps_the_tabs_commit(cx: &mut TestAppContext) {
-            init(cx);
-            let session = session(cx);
-            let (editor, cx) =
-                cx.add_window_view(|window, cx| QueryEditor::new(1, session, window, cx));
-            let nodes = vec![studio_actions::graph::ResultNode {
-                type_name: "Person".into(),
-                id: "p1".into(),
-                label: Some("Ada".into()),
-            }];
-            editor.update(cx, |editor, cx| {
-                let set = results_set(
-                    "people · result".into(),
-                    nodes.clone(),
-                    editor.at_commit.clone(),
-                );
-                assert_eq!(set.at_commit, None, "a tab at the head");
-                assert_eq!(set.nodes.as_ref().map(Vec::len), Some(1));
-                editor.pin_to("c1".into(), cx);
-                let set = results_set("people · result".into(), nodes, editor.at_commit.clone());
-                assert_eq!(set.at_commit.as_deref(), Some("c1"), "a held tab");
-            });
         }
 
         fn widths(editor: &QueryEditor) -> Vec<f32> {
@@ -7398,34 +7497,42 @@ mod tests {
                     editor.run(&Run, window, cx);
                 });
                 cx.run_until_parked();
-                editor.read_with(cx, |editor, _| {
-                    let Output::Rows(rows) = &editor.output else {
-                        panic!("no rows: {held:?}");
-                    };
-                    let views = rows.views().expect("the result holds nodes");
-                    assert_eq!(views.graph.0.len(), 2);
-                    assert!(views.links(), "the two share a row");
-                    assert_eq!(views.tree().at_commit.as_deref(), held, "the tree");
-                    assert_eq!(views.canvas().at_commit.as_deref(), held, "the canvas");
+                // The result's modes ask for what the tab read, in the commit it read it at.
+                let modes = |editor: &QueryEditor, cx: &App| {
+                    use studio_actions::ViewKind;
+                    use studio_actions::graph::{ShowResultsOnCanvas, ShowSetInTree};
+                    let tree = Item::view_action(editor, ViewKind::Tree, cx).expect("a tree");
+                    let canvas = Item::view_action(editor, ViewKind::Canvas, cx).expect("a canvas");
+                    let tree = tree
+                        .as_any()
+                        .downcast_ref::<ShowSetInTree>()
+                        .cloned()
+                        .unwrap();
+                    let canvas = canvas
+                        .as_any()
+                        .downcast_ref::<ShowResultsOnCanvas>()
+                        .cloned()
+                        .unwrap();
+                    (tree, canvas)
+                };
+                editor.read_with(cx, |editor, cx| {
+                    let (tree, canvas) = modes(editor, cx);
+                    assert_eq!(tree.nodes.as_ref().map(Vec::len), Some(2));
+                    assert_eq!(canvas.links, [(0, 1)], "the two share a row");
+                    assert_eq!(tree.at_commit.as_deref(), held, "the tree");
+                    assert_eq!(canvas.at_commit.as_deref(), held, "the canvas");
+                    // Both name this tab, which is what makes them its modes.
+                    let key = Item::dedupe_key(editor, cx).map(|key| key.to_string());
+                    assert_eq!(tree.from, key);
+                    assert_eq!(canvas.from, key);
                 });
                 // The tab let go of its commit since: the rows shown are still the commit's,
-                // and so are their views.
+                // and so are their modes.
                 editor.update(cx, |editor, cx| editor.unpin(cx));
-                editor.read_with(cx, |editor, _| {
-                    let Output::Rows(rows) = &editor.output else {
-                        panic!("the rows stay");
-                    };
-                    let views = rows.views().expect("the result holds nodes");
-                    assert_eq!(
-                        views.tree().at_commit.as_deref(),
-                        held,
-                        "the tree, unpinned"
-                    );
-                    assert_eq!(
-                        views.canvas().at_commit.as_deref(),
-                        held,
-                        "the canvas, unpinned"
-                    );
+                editor.read_with(cx, |editor, cx| {
+                    let (tree, canvas) = modes(editor, cx);
+                    assert_eq!(tree.at_commit.as_deref(), held, "the tree, unpinned");
+                    assert_eq!(canvas.at_commit.as_deref(), held, "the canvas, unpinned");
                 });
             }
         }
@@ -9185,6 +9292,139 @@ mod tests {
                 *opened.lock().unwrap(),
                 [("Task".to_owned(), "t-2".to_owned(), None)]
             );
+        }
+
+        /// Spec 061: a stored read's answer is one result in three modes. Until a column is
+        /// linked to a node type nothing in it is a node, whatever it is called, so Tree and
+        /// Canvas stay in the strip with why; linking the key column makes its nodes the
+        /// result's, each once, and takes them back when the link goes. Each mode names this
+        /// tab and the commit the rows were read at; the node selected in the table goes with
+        /// it, and the node selected elsewhere is selected here. A saved view that was last
+        /// shown as a tree goes there once its answer is in, and stays a table when it has no
+        /// nodes to show.
+        #[gpui::test]
+        async fn a_stored_reads_modes_follow_its_linked_columns(cx: &mut TestAppContext) {
+            use studio_actions::graph::{ShowResultsOnCanvas, ShowSetInTree};
+            use studio_actions::{NodeId, ViewKind};
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = workflow(cx);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, entry, None, window, cx)
+            });
+            // Nothing answered yet: no modes to choose between.
+            editor.read_with(cx, |editor, cx| assert!(Item::views(editor, cx).is_empty()));
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            let modes = |editor: &QueryEditor, cx: &App| -> Vec<(ViewKind, bool, bool)> {
+                Item::views(editor, cx)
+                    .iter()
+                    .map(|link| (link.kind, link.current, link.disabled.is_some()))
+                    .collect()
+            };
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    modes(editor, cx),
+                    [
+                        (ViewKind::Table, true, false),
+                        (ViewKind::Tree, false, true),
+                        (ViewKind::Canvas, false, true)
+                    ],
+                    "no column holds a node until one is linked"
+                );
+                assert!(Item::view_action(editor, ViewKind::Tree, cx).is_none());
+            });
+            let link = |type_name: Option<&str>, cx: &mut gpui::VisualTestContext| {
+                let (graph, type_name) = (graph.clone(), type_name.map(str::to_owned));
+                cx.update(|_, cx| {
+                    studio_settings::update(cx, |settings| {
+                        settings.set_row_node(&graph, "outstanding_tasks", "t.slug", type_name)
+                    })
+                })
+            };
+            link(Some("Task"), cx);
+            let key = editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    modes(editor, cx),
+                    [
+                        (ViewKind::Table, true, false),
+                        (ViewKind::Tree, false, false),
+                        (ViewKind::Canvas, false, false)
+                    ]
+                );
+                Item::dedupe_key(editor, cx).unwrap().to_string()
+            });
+            // The node the selected row stands for goes with the mode.
+            editor.update_in(cx, |editor, window, cx| {
+                editor.select_cell(1, 0, window, cx)
+            });
+            editor.read_with(cx, |editor, cx| {
+                let tree = Item::view_action(editor, ViewKind::Tree, cx).unwrap();
+                let tree = tree.as_any().downcast_ref::<ShowSetInTree>().unwrap();
+                assert_eq!(tree.from.as_deref(), Some(key.as_str()));
+                assert_eq!(tree.select.as_deref(), Some("t-2"));
+                assert_eq!(tree.select_type.as_deref(), Some("Task"));
+                let ids: Vec<&str> = tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .map(|node| node.id.as_str())
+                    .collect();
+                assert!(ids.len() >= 2 && ids.contains(&"t-2"), "{ids:?}");
+                let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+                assert_eq!(unique.len(), ids.len(), "each node once");
+                let canvas = Item::view_action(editor, ViewKind::Canvas, cx).unwrap();
+                let canvas = canvas
+                    .as_any()
+                    .downcast_ref::<ShowResultsOnCanvas>()
+                    .unwrap();
+                assert_eq!(canvas.from.as_deref(), Some(key.as_str()));
+                assert_eq!(canvas.nodes, tree.nodes.clone().unwrap());
+            });
+            // Back from a tree or a canvas that selected another node: the table selects it.
+            editor.update_in(cx, |editor, window, cx| {
+                let node = NodeId {
+                    type_name: "Task".into(),
+                    id: "t-1".into(),
+                };
+                Item::select_result_node(editor, &node, window, cx);
+                let (row, _) = editor.selected.expect("selected");
+                let Output::Rows(rows) = &editor.output else {
+                    panic!("rows")
+                };
+                assert_eq!(rows.table.rows[row][0].as_str(), Some("t-1"));
+                // A node the rows do not hold leaves the selection where it is.
+                let gone = NodeId {
+                    type_name: "Task".into(),
+                    id: "nowhere".into(),
+                };
+                let before = editor.selected;
+                Item::select_result_node(editor, &gone, window, cx);
+                assert_eq!(editor.selected, before);
+            });
+            // A view last shown as a tree goes there when its answer is in; one with no nodes
+            // to show stays a table, with nothing said.
+            editor.update_in(cx, |editor, window, cx| {
+                editor.present = Some((studio_settings::ViewShape::Tree, window.window_handle()));
+                let (_, action) = editor.take_presentation(cx).expect("goes to the tree");
+                assert!(action.as_any().downcast_ref::<ShowSetInTree>().is_some());
+                assert!(editor.present.is_none(), "asked for once");
+            });
+            link(None, cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.present = Some((studio_settings::ViewShape::Canvas, window.window_handle()));
+                assert!(editor.take_presentation(cx).is_none(), "no node to draw");
+                assert!(editor.present.is_none());
+            });
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(modes(editor, cx)[1], (ViewKind::Tree, false, true));
+            });
         }
     }
 }

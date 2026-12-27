@@ -1,13 +1,14 @@
 //! What the editor shows after a run, as plain data: result tables, explain plans, server
 //! diagnostics mapped back into the editor's text, and the small formats they use (spec 007).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gq_language::{ResultColumn, SchemaModel, TokenKind};
 use graph_client::api::{
     BranchMergeOutcome, ChangeOutput, CommitKind, RankOrder, RankingOutput, SearchFunction,
 };
 use serde_json::{Map, Value};
+use studio_actions::NodeId;
 use studio_actions::graph::ResultNode;
 use studio_ui::short_commit_id;
 
@@ -71,35 +72,66 @@ impl ResultTable {
         }
     }
 
-    /// The result's nodes, each once, and which of them share a row, for drawing on a canvas
-    /// (specs 006, 007). `None` when no column returns whole nodes.
-    pub fn graph(&self, schema: &SchemaModel) -> Option<ResultGraph> {
-        if self.node_types.iter().all(Option::is_none) {
+    /// The node a cell holds, as (type, id, the whole node's value when the cell has it): a
+    /// column that returns whole nodes holds one by its `@id`, and a column the person linked to
+    /// a node type (spec 060) holds the key of one of that type. Nothing is read from a
+    /// column's name or a value's look: a column is a node's only by the compiler's type or by
+    /// the person's link (spec 061).
+    fn node_at<'a>(
+        &'a self,
+        value: &'a Value,
+        column: usize,
+        linked: &'a BTreeMap<usize, String>,
+    ) -> Option<(&'a str, &'a str, Option<&'a Value>)> {
+        if let Some(type_name) = self.node_types.get(column).and_then(Option::as_deref) {
+            let id = value.get("@id").and_then(Value::as_str)?;
+            return Some((type_name, id, Some(value)));
+        }
+        let type_name = linked.get(&column)?;
+        let key = value.as_str().filter(|key| !key.is_empty())?;
+        Some((type_name, key, None))
+    }
+
+    /// Whether any column holds nodes: returns whole nodes, or was linked to a node type.
+    pub fn has_node_columns(&self, linked: &BTreeMap<usize, String>) -> bool {
+        self.node_types.iter().any(Option::is_some) || !linked.is_empty()
+    }
+
+    /// The result's nodes, each once, and which of them share a row, for a tree or a canvas
+    /// (specs 006, 007, 061). `None` when no column holds nodes. A node that comes again, in
+    /// another row or another column, is the one drawn already: a duplicate key is one node.
+    pub fn graph(
+        &self,
+        schema: &SchemaModel,
+        linked: &BTreeMap<usize, String>,
+    ) -> Option<ResultGraph> {
+        if !self.has_node_columns(linked) {
             return None;
         }
         let mut nodes: Vec<ResultNode> = Vec::new();
         let mut index: HashMap<(String, String), usize> = HashMap::new();
         let mut links: Vec<(usize, usize)> = Vec::new();
-        let mut linked: HashSet<(usize, usize)> = HashSet::new();
+        let mut linked_pairs: HashSet<(usize, usize)> = HashSet::new();
         for row in &self.rows {
             let mut previous: Option<usize> = None;
-            for (value, node_type) in row.iter().zip(&self.node_types) {
-                let (Some(type_name), Some(id)) =
-                    (node_type, value.get("@id").and_then(Value::as_str))
-                else {
+            for (column, value) in row.iter().enumerate() {
+                let Some((type_name, id, whole)) = self.node_at(value, column, linked) else {
                     continue;
                 };
-                let key = (type_name.clone(), id.to_owned());
+                let key = (type_name.to_owned(), id.to_owned());
                 let at = *index.entry(key).or_insert_with(|| {
-                    let label = schema
-                        .node(type_name)
-                        .and_then(|node| node.label_property())
-                        .and_then(|label| value.get(label))
+                    let label = whole
+                        .zip(
+                            schema
+                                .node(type_name)
+                                .and_then(|node| node.label_property()),
+                        )
+                        .and_then(|(value, label)| value.get(label))
                         .and_then(Value::as_str)
                         .filter(|label| *label != id)
                         .map(str::to_owned);
                     nodes.push(ResultNode {
-                        type_name: type_name.clone(),
+                        type_name: type_name.to_owned(),
                         id: id.to_owned(),
                         label,
                     });
@@ -107,7 +139,7 @@ impl ResultTable {
                 });
                 if let Some(previous) = previous
                     && previous != at
-                    && linked.insert((previous, at))
+                    && linked_pairs.insert((previous, at))
                 {
                     links.push((previous, at));
                 }
@@ -115,6 +147,40 @@ impl ResultTable {
             }
         }
         Some((nodes, links))
+    }
+
+    /// The node a row stands for: the one in `column` when it holds one, else the row's first.
+    pub fn node_of_row(
+        &self,
+        row: usize,
+        column: Option<usize>,
+        linked: &BTreeMap<usize, String>,
+    ) -> Option<NodeId> {
+        let values = self.rows.get(row)?;
+        let at = |column: usize| {
+            let (type_name, id, _) = self.node_at(values.get(column)?, column, linked)?;
+            Some(NodeId {
+                type_name: type_name.to_owned(),
+                id: id.to_owned(),
+            })
+        };
+        column
+            .and_then(at)
+            .or_else(|| (0..values.len()).find_map(at))
+    }
+
+    /// Where a node first stands in the rows: its row, and the column that holds it.
+    pub fn find_node(
+        &self,
+        node: &NodeId,
+        linked: &BTreeMap<usize, String>,
+    ) -> Option<(usize, usize)> {
+        self.rows.iter().enumerate().find_map(|(row, values)| {
+            values.iter().enumerate().find_map(|(column, value)| {
+                let (type_name, id, _) = self.node_at(value, column, linked)?;
+                (type_name == node.type_name && id == node.id).then_some((row, column))
+            })
+        })
     }
 
     /// One row as a JSON object, for copying.
@@ -975,13 +1041,108 @@ mod tests {
             {"p": {"@id": "p1", "name": "Ada"}, "c": {"@id": "c1", "name": "Acme"}}
         ]);
         let table = ResultTable::new(vec!["p".into(), "c".into()], rows, Some(&[person, company]));
-        let (nodes, links) = table.graph(&schema).unwrap();
+        let (nodes, links) = table.graph(&schema, &BTreeMap::new()).unwrap();
         let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, ["p1", "c1", "p2"]);
         assert_eq!(nodes[0].label.as_deref(), Some("Ada"));
         assert_eq!(links, [(0, 1), (2, 1)]);
         let plain = ResultTable::new(vec!["n".into()], serde_json::json!([{"n": 1}]), None);
-        assert!(plain.graph(&schema).is_none());
+        assert!(plain.graph(&schema, &BTreeMap::new()).is_none());
+    }
+
+    /// The nodes of a stored read are named by the columns the person linked, never by what a
+    /// column or a value looks like (spec 061): a key column, aliased or not, holds nodes of the
+    /// type it was linked to; a key that comes again is the node already there; an empty or
+    /// missing key is no node; the same columns unlinked name none.
+    #[test]
+    fn linked_key_columns_name_the_nodes_of_a_result() {
+        let schema = SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg")).unwrap();
+        let rows = serde_json::json!([
+            {"person": "ada", "firm": "acme", "n": 1},
+            {"person": "bob", "firm": "acme", "n": 2},
+            {"person": "ada", "firm": "acme", "n": 3},
+            {"person": "", "firm": null, "n": 4},
+            {"person": "cy", "n": 5}
+        ]);
+        let table = ResultTable::new(
+            vec!["person".into(), "firm".into(), "n".into()],
+            rows,
+            Some(&[
+                column("person", "String", false),
+                column("firm", "String", true),
+                column("n", "I32", false),
+            ]),
+        );
+        // Nothing linked: no column holds a node, whatever it is called.
+        assert!(table.graph(&schema, &BTreeMap::new()).is_none());
+        assert!(!table.has_node_columns(&BTreeMap::new()));
+        let linked = BTreeMap::from([(0, "Person".to_owned()), (1, "Company".to_owned())]);
+        let (nodes, links) = table.graph(&schema, &linked).unwrap();
+        let named: Vec<(&str, &str)> = nodes
+            .iter()
+            .map(|n| (n.type_name.as_str(), n.id.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("Person", "ada"),
+                ("Company", "acme"),
+                ("Person", "bob"),
+                ("Person", "cy")
+            ],
+            "each once, in the order the rows first name them; empty and missing keys are none"
+        );
+        // Those that share a row are joined, once however many rows say so.
+        assert_eq!(links, [(0, 1), (2, 1)]);
+        // The row's node: the cell's own, else the row's first.
+        assert_eq!(
+            table.node_of_row(1, Some(1), &linked).map(|n| n.id),
+            Some("acme".into())
+        );
+        assert_eq!(
+            table.node_of_row(1, Some(2), &linked).map(|n| n.id),
+            Some("bob".into())
+        );
+        assert_eq!(
+            table.node_of_row(3, None, &linked),
+            None,
+            "a row with no key"
+        );
+        // Going back to the table finds where a node stands.
+        let cy = NodeId {
+            type_name: "Person".into(),
+            id: "cy".into(),
+        };
+        assert_eq!(table.find_node(&cy, &linked), Some((4, 0)));
+        let missing = NodeId {
+            type_name: "Person".into(),
+            id: "zed".into(),
+        };
+        assert_eq!(table.find_node(&missing, &linked), None);
+    }
+
+    /// A column that returns whole nodes holds them by the compiler's type, and a link does not
+    /// override it: the same node reached by a linked key and by a whole-node column is one.
+    #[test]
+    fn a_whole_node_column_and_a_linked_key_are_one_node() {
+        let schema = SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg")).unwrap();
+        let mut whole = column("p", "Object", false);
+        whole.node_type = Some("Person".into());
+        let rows = serde_json::json!([{"p": {"@id": "ada", "name": "Ada"}, "key": "ada"}]);
+        let table = ResultTable::new(
+            vec!["p".into(), "key".into()],
+            rows,
+            Some(&[whole, column("key", "String", false)]),
+        );
+        let linked = BTreeMap::from([(1, "Person".to_owned())]);
+        let (nodes, links) = table.graph(&schema, &linked).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].label.as_deref(),
+            Some("Ada"),
+            "the whole node names it"
+        );
+        assert!(links.is_empty());
     }
 
     /// The compiler names a column as the server does (`gq_language::check`), so types are

@@ -4131,6 +4131,7 @@ impl Item for TypeCards {
                 at_commit: self.at_commit.clone(),
                 select: self.selected_row_id().map(str::to_owned),
                 preview: true,
+                ..Default::default()
             })),
             ViewKind::Canvas => Some(Box::new(ShowNodeOnCanvas {
                 type_name: self.type_name.clone(),
