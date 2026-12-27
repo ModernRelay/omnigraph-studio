@@ -56,6 +56,7 @@ python3 script/test_release_files.py   # a release's version-free copies and lat
 python3 script/test_measure_expand_all.py   # script/measure-expand-all runs with BSD tools, as on macOS
 python3 script/test_measure_cards.py   # script/measure-cards's parsers and the stress graph's load files
 python3 script/test_dev_servers.py   # the dev and stress servers check their Python modules before they write
+python3 script/test_catalog_declarations_proxy.py   # the fixture that declares node bindings in a stored-query catalog (spec 064)
 script/check-bench-features      # studio_bench builds without any crate's test-support
 ```
 

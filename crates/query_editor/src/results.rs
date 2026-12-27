@@ -151,6 +151,24 @@ impl ResultTable {
         Some((type_name, key, None))
     }
 
+    /// Whether `column` holds only text (or nothing yet) and no whole node: what a key can be.
+    /// Read over every cell, as the table's kinds are (spec 064): a declaration of the graph
+    /// that a column holds a node's key is checked against the values that came back.
+    pub fn holds_text(&self, column: usize) -> bool {
+        use studio_ui::projection::{Cells, Kind};
+        self.node_types.get(column).is_none_or(Option::is_none)
+            && matches!(Cells::kind(self, column), Kind::Unknown | Kind::Text)
+    }
+
+    /// Each column's name, with whether it [holds text](Self::holds_text): what the session
+    /// binds columns from.
+    pub fn text_columns(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| (column.as_str(), self.holds_text(at)))
+    }
+
     /// Whether any column holds nodes: returns whole nodes, or was linked to a node type.
     pub fn has_node_columns(&self, linked: &BTreeMap<usize, String>) -> bool {
         self.node_types.iter().any(Option::is_some) || !linked.is_empty()

@@ -6,6 +6,7 @@
 //! A field a later release added is optional, so an answer from a `v0.14.0` server, the oldest
 //! Studio supports, still decodes.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -173,7 +174,7 @@ pub struct QueriesCatalogOutput {
     pub queries: Vec<QueryCatalogEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct QueryCatalogEntry {
     /// The registry name, and the last segment of the invoke route.
     pub name: String,
@@ -190,6 +191,48 @@ pub struct QueryCatalogEntry {
     pub mutation: bool,
     #[serde(default)]
     pub params: Vec<ParamDescriptor>,
+    /// The graph's declaration of the node type whose key each parameter takes, by the
+    /// parameter's exact bare name (E68). A release that does not declare it sends nothing, which
+    /// is no declaration of any parameter.
+    #[serde(default, deserialize_with = "declared_nodes")]
+    pub param_nodes: BTreeMap<String, DeclaredNode>,
+    /// The graph's declaration of the node type whose key each returned column holds, by the
+    /// column's exact name, an alias included (E68).
+    #[serde(default, deserialize_with = "declared_nodes")]
+    pub row_nodes: BTreeMap<String, DeclaredNode>,
+}
+
+/// What the catalog declares for one parameter or column (E68): a node type, or a declaration
+/// Studio cannot read (a value that is not a non-empty string). An unreadable declaration is
+/// still a declaration: it is never taken for none, so the field is not linked by another
+/// source's word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclaredNode {
+    Type(String),
+    Unreadable,
+}
+
+/// Reads a `{name: type}` map tolerantly: a map that is not an object declares nothing, and a
+/// value that is not a non-empty string is [`DeclaredNode::Unreadable`] rather than an error that
+/// would lose the whole catalog.
+fn declared_nodes<'de, D>(deserializer: D) -> Result<BTreeMap<String, DeclaredNode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Object(map)) = value else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(map
+        .into_iter()
+        .map(|(name, declared)| {
+            let declared = match declared {
+                Value::String(type_name) if !type_name.is_empty() => DeclaredNode::Type(type_name),
+                _ => DeclaredNode::Unreadable,
+            };
+            (name, declared)
+        })
+        .collect())
 }
 
 impl QueryCatalogEntry {
@@ -1128,6 +1171,68 @@ mod title_tests {
         };
         assert_eq!(list.expects(), "a list, items separated by commas");
         assert!(!list.expects().contains("line"));
+    }
+}
+
+#[cfg(test)]
+mod declared_nodes_tests {
+    use super::{DeclaredNode, QueriesCatalogOutput};
+    use serde_json::json;
+
+    fn decode(value: serde_json::Value) -> QueriesCatalogOutput {
+        serde_json::from_value(value).expect("a catalog always decodes")
+    }
+
+    /// E68 is additive: a catalog of a release that does not declare it (every release the
+    /// contract documents, `v0.14.0` to `v0.18.1`) declares nothing, and a declaring one is read
+    /// by exact name, alias included.
+    #[test]
+    fn old_catalogs_declare_nothing_and_new_ones_declare_by_exact_name() {
+        let old = decode(json!({"queries": [
+            {"name": "outstanding", "params": [{"name": "slug", "kind": "string"}]}
+        ]}));
+        assert!(old.queries[0].param_nodes.is_empty() && old.queries[0].row_nodes.is_empty());
+
+        let new = decode(json!({"queries": [{
+            "name": "open_refs",
+            "params": [{"name": "slug", "kind": "string"}],
+            "param_nodes": {"slug": "Task"},
+            "row_nodes": {"ref": "Task", "t.owner": "Person"},
+        }]}));
+        let entry = &new.queries[0];
+        assert_eq!(entry.param_nodes["slug"], DeclaredNode::Type("Task".into()));
+        assert_eq!(entry.row_nodes["ref"], DeclaredNode::Type("Task".into()));
+        assert_eq!(
+            entry.row_nodes["t.owner"],
+            DeclaredNode::Type("Person".into())
+        );
+        assert!(!entry.param_nodes.contains_key("Slug"), "exact, not folded");
+    }
+
+    /// Decoding stays tolerant: a declaration that is not a type name is kept as one Studio
+    /// cannot read, and a map that is no object declares nothing; neither loses the catalog.
+    #[test]
+    fn a_declaration_that_is_not_a_type_name_never_loses_the_catalog() {
+        let catalog = decode(json!({"queries": [
+            {"name": "a", "param_nodes": {"x": 3, "y": "", "z": null, "w": ["Task"]},
+             "row_nodes": "Task"},
+            {"name": "b", "param_nodes": null, "row_nodes": [1]},
+            {"name": "c", "param_nodes": {"x": "Task"}},
+        ]}));
+        let a = &catalog.queries[0];
+        assert_eq!(a.param_nodes.len(), 4);
+        assert!(
+            a.param_nodes
+                .values()
+                .all(|d| *d == DeclaredNode::Unreadable)
+        );
+        assert!(a.row_nodes.is_empty());
+        let b = &catalog.queries[1];
+        assert!(b.param_nodes.is_empty() && b.row_nodes.is_empty());
+        assert_eq!(
+            catalog.queries[2].param_nodes["x"],
+            DeclaredNode::Type("Task".into())
+        );
     }
 }
 

@@ -80,6 +80,7 @@ Add tasks, contracts or data-model files only for large features.
 | 061 | [Views first, and one result in three modes](061-views-and-result-modes/plan.md) | built 2026-12-27 |
 | 062 | [A query's result is drawn as the Data grid is](062-grid-consistency/plan.md) | built 2026-12-27 |
 | 063 | [Arranging a view's answer: filters, order, groups, columns](063-view-arrangement/plan.md) | built 2026-12-27 |
+| 064 | [Node bindings a graph declares for its stored queries](064-graph-node-bindings/plan.md) | built 2026-12-27; waits on the server (E68) |
 
 Each plan's first line holds its full status. 012 is not scheduled: it records every Omnigraph change Studio would use, what Studio does
 without it, and which plan waits on it. Each feature plan's Deferred section names its IDs.

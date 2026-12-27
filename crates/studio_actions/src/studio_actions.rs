@@ -1121,6 +1121,9 @@ pub mod graph {
     pub struct StoredNode {
         /// The parameter the node's key fills.
         pub param: String,
+        /// The node's type, which the parameter must still be bound to when the tab opens
+        /// (spec 064): a menu held open across a catalog refresh opens nothing stale.
+        pub type_name: String,
         /// The node's key: its id, for a type keyed by one `String` property.
         pub key: String,
     }

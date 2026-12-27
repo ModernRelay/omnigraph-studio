@@ -147,6 +147,24 @@ pub(crate) fn open_stored(
         );
         return None;
     };
+    // A node's key fills a parameter only while the graph and the settings still bind that
+    // parameter to the node's type: a menu opened before the catalog was read again is checked
+    // again here, and a link that no longer holds opens nothing (spec 064).
+    if let Some(node) = &node
+        && !session
+            .read(cx)
+            .takes_key_of(&name, &node.param, &node.type_name, cx)
+    {
+        workspace.show_toast(
+            ToastKind::Info,
+            format!(
+                "{name} no longer takes a {} key in {}. Open the page's menu again.",
+                node.type_name, node.param
+            ),
+            cx,
+        );
+        return None;
+    }
     session.update(cx, |session, cx| session.want_stored_queries(cx));
     let entry = session
         .read(cx)
@@ -158,6 +176,7 @@ pub(crate) fn open_stored(
             instruction: None,
             mutation: false,
             params: Vec::new(),
+            ..QueryCatalogEntry::default()
         });
     let number = view::next_number();
     let key = match &view {

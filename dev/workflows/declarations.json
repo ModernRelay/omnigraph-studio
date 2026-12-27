@@ -1,0 +1,8 @@
+{
+  "outstanding_tasks": {"row_nodes": {"t.slug": "Task"}},
+  "tasks_with_priority_at_least": {"param_nodes": {"priority": "Task"}, "row_nodes": {"t.slug": "Task"}},
+  "tasks_owned_by": {"param_nodes": {"owner": "Person"}, "row_nodes": {"t.slug": "Task"}},
+  "task_details": {"param_nodes": {"slug": "Task"}, "row_nodes": {"t.slug": "Task"}},
+  "open_tasks_with_owners": {"row_nodes": {"t.slug": "Task", "owner": "Person"}},
+  "close_task": {"param_nodes": {"slug": "Task"}}
+}
