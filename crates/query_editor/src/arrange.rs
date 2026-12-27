@@ -15,7 +15,7 @@ use studio_settings::{Arrangement, SavedFilter, SavedSort};
 use studio_ui::ds::Tipped as _;
 use studio_ui::ds::menu::ContextMenu;
 use studio_ui::ds::{ModalHeader, action_button, cancel_button, modal, modal_body, modal_footer};
-use studio_ui::projection::{Op, column_order};
+use studio_ui::projection::{Kind, Op, column_order};
 use studio_workspace::ModalView;
 use ui::prelude::*;
 use ui::{IconPosition, PopoverMenu};
@@ -29,6 +29,9 @@ pub struct Answer {
     pub rows: usize,
     /// Whether it holds every row the question has: with no, rows are not arranged.
     pub whole: bool,
+    /// What each column holds, by column ([`Kind`]): the one rule the operators offered, and a
+    /// saved filter's check, follow.
+    pub kinds: Vec<Kind>,
 }
 
 /// What applying does: the tab takes the arrangement.
@@ -155,8 +158,30 @@ impl ArrangeModal {
         });
     }
 
+    /// What the answer's column `name` holds; `None` for a column it does not have.
+    fn kind_of(&self, name: &str) -> Option<Kind> {
+        let at = self
+            .answer
+            .columns
+            .iter()
+            .position(|column| column == name)?;
+        self.answer.kinds.get(at).copied()
+    }
+
+    /// The operator a filter on `name` starts with, and the one a filter keeps when its column
+    /// changes: "is" where the column can be tested so, else the first it can be.
+    fn default_op(&self, name: &str) -> Op {
+        let ops = Op::for_kind(self.kind_of(name).unwrap_or(Kind::Unknown));
+        ops.iter()
+            .copied()
+            .find(|op| *op == Op::Eq)
+            .or(ops.first().copied())
+            .unwrap_or(Op::IsEmpty)
+    }
+
     fn add_filter(&mut self, column: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.push_filter(column, Ok(Op::Eq), Value::Null, window, cx);
+        let op = self.default_op(&column);
+        self.push_filter(column, Ok(op), Value::Null, window, cx);
         if let Some(row) = self.filters.last() {
             window.focus(&row.value.focus_handle(cx), cx);
         }
@@ -349,32 +374,62 @@ impl ArrangeModal {
                             .and_then(|picked| names.get(picked))
                         {
                             this.filters[at].column = name.clone();
+                            // An operator the new column cannot be tested with gives way.
+                            let kind = this.kind_of(name).unwrap_or(Kind::Unknown);
+                            if this.filters[at]
+                                .op
+                                .as_ref()
+                                .is_ok_and(|op| !op.allows(kind))
+                            {
+                                this.filters[at].op = Ok(this.default_op(name));
+                            }
                         }
                         cx.notify();
                     },
                     cx,
                 );
-                let op_label = match &row.op {
-                    Ok(op) => op.label().to_owned(),
-                    Err(key) => format!("{key} (cannot be tested here)"),
+                // Only what this column can be tested with is offered; an operator a saved filter
+                // has that it cannot be (the column's type changed, or only a server can test it)
+                // is shown first, as it is, and says so, so nothing is dropped quietly.
+                let kind = self.kind_of(&row.column);
+                let offered: Vec<Op> = kind.map(Op::for_kind).unwrap_or_default();
+                let current = match &row.op {
+                    Ok(op) if offered.contains(op) => None,
+                    Ok(op) => Some(match kind {
+                        Some(kind) => format!("{} (cannot test {})", op.label(), kind.label()),
+                        None => format!("{} (column not in this answer)", op.label()),
+                    }),
+                    Err(key) => Some(format!("{key} (cannot be tested here)")),
                 };
-                let mut ops: Vec<(SharedString, bool)> = Op::ALL
+                let op_label = match (&current, &row.op) {
+                    (Some(label), _) => label.clone(),
+                    (None, Ok(op)) => op.label().to_owned(),
+                    (None, Err(key)) => key.clone(),
+                };
+                let mut ops: Vec<(SharedString, bool)> = offered
                     .iter()
                     .map(|op| (SharedString::from(op.label()), row.op.as_ref() == Ok(op)))
                     .collect();
-                if row.op.is_err() {
-                    ops.insert(0, (SharedString::from(op_label.clone()), true));
+                let had_kept = current.is_some();
+                if let Some(label) = current {
+                    ops.insert(0, (SharedString::from(label), true));
                 }
-                let had_kept = row.op.is_err();
                 let op_select = self.select(
                     format!("filter-op-{at}"),
                     op_label,
-                    Some("How the column is tested".into()),
+                    Some(
+                        "How the column is tested; only what it can be tested with is listed"
+                            .into(),
+                    ),
                     ops,
                     move |this, picked, _, cx| {
                         let picked = picked.checked_sub(usize::from(had_kept));
-                        if let Some(op) = picked.and_then(|p| Op::ALL.get(p)) {
-                            this.filters[at].op = Ok(*op);
+                        let kind = this.kind_of(&this.filters[at].column);
+                        if let Some(op) = picked
+                            .zip(kind)
+                            .and_then(|(p, kind)| Op::for_kind(kind).get(p).copied())
+                        {
+                            this.filters[at].op = Ok(op);
                         }
                         cx.notify();
                     },
@@ -421,9 +476,7 @@ impl ArrangeModal {
         );
         v_flex()
             .gap(px(studio_ui::ds::space::MD))
-            .child(studio_ui::ds::text::muted(
-                "Filters · every one must hold".to_string(),
-            ))
+            .child(studio_ui::ds::text::muted("Match all filters".to_string()))
             .children(rows)
             .child(add)
     }
@@ -577,15 +630,17 @@ impl ArrangeModal {
 
 impl Render for ArrangeModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scope = match self.answer.whole {
-            true => format!(
-                "Applies to the {} this answer holds. Nothing is asked of the server again.",
-                studio_ui::plural(self.answer.rows, "row", "rows")
-            ),
-            false => format!(
-                "This answer holds {} of its rows, so only the columns can be arranged: filters, \
-                 order and groups need every row.",
-                studio_ui::plural(self.answer.rows, "row", "rows")
+        let scope = match (self.answer.whole, self.answer.rows) {
+            (true, 1) => {
+                "Filter and organize this result without running the query again.".to_owned()
+            }
+            (true, n) => {
+                format!("Filter and organize these {n} results without running the query again.")
+            }
+            (false, n) => format!(
+                "This answer holds only {} so far, so only its columns can be arranged: filters, \
+                 order and groups need every result.",
+                studio_ui::plural(n, "result", "results")
             ),
         };
         let rows_arranged = self.answer.whole;

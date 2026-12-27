@@ -3866,6 +3866,8 @@ impl QueryEditor {
                     .zip(&table.columns)
                     .map(|(width, column)| self.column_widths.get(column).copied().unwrap_or(width))
                     .collect();
+                // Whether the server says another page follows, read before the output is taken apart.
+                let more_pages = output.has_more_pages();
                 let to_branch = matches!(sent, ReadAt::Branch(_));
                 // A statement's answer names no branch or snapshot of the tab's; a read's names
                 // where it read, else it read where it was sent.
@@ -3895,10 +3897,11 @@ impl QueryEditor {
                 let rerun = (to_branch && matches!(read_at, ReadAt::Branch(_)) && !prepared.write)
                     .then(|| prepared.clone());
                 // Arranged as the tab's view says, over the answer as it came (spec 063).
+                // A page token means a page, whether or not Studio can ask for the next one.
                 let whole = Whole::from_counts(
                     table.rows.len(),
                     output.row_count,
-                    next.is_some() || prepared.page > 1,
+                    more_pages || next.is_some() || prepared.page > 1,
                 );
                 let projection = Projection::of(&table, &self.arrangement_in_use(), whole);
                 let arranged =
@@ -4698,6 +4701,7 @@ impl QueryEditor {
             columns: rows.table.columns.clone(),
             rows: rows.table.rows.len(),
             whole: matches!(rows.whole, Whole::Yes),
+            kinds: rows.table.kinds.clone(),
         };
         let title = self.arranged_name(cx);
         let arrangement = self.arrangement.clone();
@@ -10558,6 +10562,73 @@ mod tests {
                     Some(op.key())
                 );
             }
+        }
+
+        /// Spec 063: a saved filter whose operator cannot test the column as it is (a type
+        /// changed under it) is said, never a silent zero, and the rows are all shown; a page
+        /// token makes the answer partial even when the counts agree; a valid view still filters.
+        #[gpui::test]
+        async fn an_untestable_saved_filter_and_a_page_token_are_said(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = pointed(cx, 5);
+            // "contains" on t.points, which holds numbers.
+            let broken = studio_settings::Arrangement {
+                filters: vec![filter("t.points", "contains", json!("1"))],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Broken", broken, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(rows_shown(editor).len(), 5, "not a silent zero");
+                let Output::Rows(rows) = &editor.output else {
+                    panic!()
+                };
+                assert!(matches!(
+                    rows.projection.issues.as_slice(),
+                    [studio_ui::projection::Issue::FilterKind { .. }]
+                ));
+                assert!(rows.projection.issues[0].words().contains("t.points"));
+                assert!(!editor.is_dirty(cx), "what was saved is kept as saved");
+                assert_eq!(rows.table.kinds[2], studio_ui::projection::Kind::Number);
+            });
+            // The same answer with a next page: partial though 5 of 5 rows came.
+            let paged = {
+                let mut answer: Value = serde_json::from_str(&points_answer(5)).unwrap();
+                answer["page"] = json!({"next_page_token": "p2"});
+                answer.to_string()
+            };
+            let (session, _) = served(
+                cx,
+                vec![
+                    schema_route(TASKS),
+                    ("/queries", catalog()),
+                    ("/queries/outstanding_tasks", paged),
+                ],
+            );
+            session.update(cx, |session, cx| session.want_stored_queries(cx));
+            cx.run_until_parked();
+            let open = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Open", open, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(rows_shown(editor).len(), 5, "a page is not filtered");
+                let Output::Rows(rows) = &editor.output else {
+                    panic!()
+                };
+                assert!(matches!(
+                    rows.projection.issues.as_slice(),
+                    [studio_ui::projection::Issue::Partial { .. }]
+                ));
+            });
         }
     }
 }

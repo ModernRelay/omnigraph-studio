@@ -102,8 +102,26 @@ impl Op {
         !matches!(self, Op::IsEmpty | Op::IsNotEmpty)
     }
 
-    fn is_order(self) -> bool {
-        matches!(self, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+    /// Whether this operator can test a column of `kind`: the one rule the dialog offers its
+    /// choices by, a saved filter is checked by and the review counts under. Emptiness reads any
+    /// column; nothing else reads a column that mixes kinds, whose answer would turn on which
+    /// cell was looked at first.
+    pub fn allows(self, kind: Kind) -> bool {
+        match self {
+            Op::IsEmpty | Op::IsNotEmpty => true,
+            Op::Eq | Op::Ne => kind != Kind::Mixed,
+            Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                matches!(kind, Kind::Number | Kind::Text | Kind::Unknown)
+            }
+            Op::Contains => matches!(kind, Kind::Text | Kind::Structured | Kind::Unknown),
+            Op::StartsWith => matches!(kind, Kind::Text | Kind::Unknown),
+            Op::In => matches!(kind, Kind::Number | Kind::Text | Kind::Unknown),
+        }
+    }
+
+    /// The operators a column of `kind` is offered, in menu order.
+    pub fn for_kind(kind: Kind) -> Vec<Op> {
+        Op::ALL.into_iter().filter(|op| op.allows(kind)).collect()
     }
 }
 
@@ -113,27 +131,65 @@ pub trait Cells {
     fn column_names(&self) -> &[String];
     /// The cell at `row`, `column`; a missing one reads as null.
     fn cell(&self, row: usize, column: usize) -> &Value;
+
+    /// What `column` holds ([`Kind`]), over every cell. An answer that keeps it worked out
+    /// answers from that; this reads the rows, stopping once the column is known to be mixed.
+    fn kind(&self, column: usize) -> Kind {
+        scan_kind(self, column)
+    }
 }
 
-/// What a column holds, from its first non-empty cell: filters and sorts read cells as that.
+/// What a column holds, over **every** non-empty cell (so no row's place decides it): what a
+/// filter may test it with ([`Op::allows`]) and how a sort reads it. One source of truth for the
+/// arrange dialog's choices, for validating a saved filter and for the review's counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// Nothing but empty cells, so far as the rows say.
+pub enum Kind {
+    /// Nothing but empty cells: tested as text, which truthfully matches nothing.
     Unknown,
     Number,
     Bool,
     Text,
     /// A list, an object or a whole node.
     Structured,
+    /// More than one of the above: no test but emptiness says anything clear about it.
+    Mixed,
 }
 
-fn kind_of(value: &Value) -> Kind {
-    match value {
-        Value::Null => Kind::Unknown,
-        Value::Number(_) => Kind::Number,
-        Value::Bool(_) => Kind::Bool,
-        Value::String(_) => Kind::Text,
-        Value::Array(_) | Value::Object(_) => Kind::Structured,
+impl Kind {
+    /// The kind of a cell, `None` for an empty one (null, empty text or an empty list), which
+    /// belongs to every kind of column.
+    pub fn of_cell(value: &Value) -> Option<Kind> {
+        if is_empty(value) {
+            return None;
+        }
+        Some(match value {
+            Value::Null => return None,
+            Value::Number(_) => Kind::Number,
+            Value::Bool(_) => Kind::Bool,
+            Value::String(_) => Kind::Text,
+            Value::Array(_) | Value::Object(_) => Kind::Structured,
+        })
+    }
+
+    /// The kind of a column that holds a cell of `self` and one of `other`.
+    pub fn merge(self, other: Kind) -> Kind {
+        match (self, other) {
+            (Kind::Unknown, kind) | (kind, Kind::Unknown) => kind,
+            (a, b) if a == b => a,
+            _ => Kind::Mixed,
+        }
+    }
+
+    /// What the column holds, in words.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Unknown => "no values",
+            Kind::Number => "numbers",
+            Kind::Bool => "true or false values",
+            Kind::Text => "text",
+            Kind::Structured => "lists or nodes",
+            Kind::Mixed => "more than one kind of value",
+        }
     }
 }
 
@@ -147,6 +203,13 @@ pub enum Issue {
     FilterOperator { column: String, op: String },
     /// A filter's value does not read as the column's kind of value.
     FilterValue { column: String, why: String },
+    /// The operator cannot test what the column holds ("contains" on numbers, anything but
+    /// emptiness on a column of mixed kinds).
+    FilterKind {
+        column: String,
+        op: &'static str,
+        kind: Kind,
+    },
     /// The sort is on a column this answer does not have.
     SortColumn(String),
     /// The grouping is on a column this answer does not have.
@@ -163,6 +226,7 @@ impl Issue {
             Issue::FilterColumn(_)
                 | Issue::FilterOperator { .. }
                 | Issue::FilterValue { .. }
+                | Issue::FilterKind { .. }
                 | Issue::Partial { .. }
         )
     }
@@ -182,6 +246,10 @@ impl Issue {
             Issue::FilterValue { column, why } => {
                 format!("Filters not applied: the filter on “{column}” cannot be tested: {why}.")
             }
+            Issue::FilterKind { column, op, kind } => format!(
+                "Filters not applied: “{op}” cannot test “{column}”, which holds {}.",
+                kind.label()
+            ),
             Issue::SortColumn(column) => {
                 format!("This answer has no column “{column}”, which the sort uses.")
             }
@@ -522,10 +590,14 @@ fn prepare(cells: &impl Cells, filter: &SavedFilter, column: Option<usize>) -> R
     if !op.takes_value() {
         return test(Check::Empty(op == Op::IsEmpty));
     }
-    let kind = (0..cells.row_count())
-        .map(|row| kind_of(cells.cell(row, column)))
-        .find(|kind| *kind != Kind::Unknown)
-        .unwrap_or(Kind::Unknown);
+    let kind = cells.kind(column);
+    if !op.allows(kind) {
+        return Err(Issue::FilterKind {
+            column: name,
+            op: op.label(),
+            kind,
+        });
+    }
     let words = |value: &Value| -> Vec<Value> {
         match value {
             Value::Array(items) => items.clone(),
@@ -565,11 +637,6 @@ fn prepare(cells: &impl Cells, filter: &SavedFilter, column: Option<usize>) -> R
             },
             _ => None,
         };
-        if op.is_order() || matches!(op, Op::Contains | Op::StartsWith | Op::In) {
-            return Err(bad(
-                "“is” and “is not” are the tests of a true or false value".to_owned(),
-            ));
-        }
         return match truth(&filter.value) {
             Some(truth) => test(Check::Bool(op, truth)),
             None => Err(bad("the value is not true or false".to_owned())),
@@ -580,9 +647,6 @@ fn prepare(cells: &impl Cells, filter: &SavedFilter, column: Option<usize>) -> R
         Value::Null => String::new(),
         other => crate::value_text(other),
     };
-    if kind == Kind::Structured && op.is_order() {
-        return Err(bad("a list or a node has no order".to_owned()));
-    }
     if op == Op::In {
         let texts: Vec<String> = words(&filter.value).iter().map(text).collect();
         return if texts.is_empty() {
@@ -670,16 +734,52 @@ pub fn is_empty(cell: &Value) -> bool {
     }
 }
 
+/// A JSON number as it is: an integer of any width JSON holds (`i64` or `u64`, held as `i128`),
+/// or a float.
+enum Exact {
+    Int(i128),
+    Float(f64),
+}
+
+fn exact(number: &Number) -> Exact {
+    if let Some(int) = number.as_i64() {
+        Exact::Int(int.into())
+    } else if let Some(int) = number.as_u64() {
+        Exact::Int(int.into())
+    } else {
+        Exact::Float(number.as_f64().unwrap_or(0.0))
+    }
+}
+
+/// `int` against `float`, by the value each stands for, never by rounding one to the other's
+/// type: so a comparison of integers past 2^53 and floats is exact and, with the others,
+/// transitive. (JSON holds no NaN or infinity.)
+fn int_against_float(int: i128, float: f64) -> Ordering {
+    // Past ±2^127 a float is beyond every integer held here.
+    if float >= 1.7e38 {
+        return Ordering::Less;
+    }
+    if float <= -1.7e38 {
+        return Ordering::Greater;
+    }
+    let whole = float.trunc();
+    // `whole` is an integer-valued float inside i128's range, so the cast is exact.
+    match int.cmp(&(whole as i128)) {
+        Ordering::Equal => 0.0_f64
+            .partial_cmp(&(float - whole))
+            .unwrap_or(Ordering::Equal),
+        order => order,
+    }
+}
+
+/// The order of two JSON numbers by value, exact across integers and floats of any width.
 fn compare_numbers(a: &Number, b: &Number) -> Ordering {
-    if let (Some(a), Some(b)) = (a.as_i64(), b.as_i64()) {
-        return a.cmp(&b);
+    match (exact(a), exact(b)) {
+        (Exact::Int(a), Exact::Int(b)) => a.cmp(&b),
+        (Exact::Float(a), Exact::Float(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+        (Exact::Int(a), Exact::Float(b)) => int_against_float(a, b),
+        (Exact::Float(a), Exact::Int(b)) => int_against_float(b, a).reverse(),
     }
-    if let (Some(a), Some(b)) = (a.as_u64(), b.as_u64()) {
-        return a.cmp(&b);
-    }
-    // An integer past i64 against a negative one, and any float: by value.
-    let (a, b) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
-    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
 }
 
 /// What a cell sorts by. Empty cells come last, then values of one kind by their order, kinds
@@ -761,6 +861,20 @@ fn group_rows(cells: &impl Cells, rows: &mut [usize], column: usize) -> Vec<(usi
         }
     }
     groups
+}
+
+/// What `column` holds, read from every cell, stopping once it is known to be mixed.
+pub fn scan_kind(cells: &(impl Cells + ?Sized), column: usize) -> Kind {
+    let mut kind = Kind::Unknown;
+    for row in 0..cells.row_count() {
+        if let Some(cell) = Kind::of_cell(cells.cell(row, column)) {
+            kind = kind.merge(cell);
+            if kind == Kind::Mixed {
+                break;
+            }
+        }
+    }
+    kind
 }
 
 /// An answer's rows as objects keyed by column name, as a read returns them.
@@ -1214,5 +1328,211 @@ mod tests {
             Whole::Yes,
         );
         assert_eq!(projection.rows, vec![1]);
+    }
+
+    fn one_column(values: Vec<Value>) -> Table {
+        Table {
+            columns: vec!["v".to_owned()],
+            rows: values.into_iter().map(|value| vec![value]).collect(),
+        }
+    }
+
+    /// An operator that cannot test a column is said, never a silent zero: "contains" and
+    /// "starts with" on numbers used to read a number and match nothing.
+    #[test]
+    fn an_operator_a_column_cannot_be_tested_with_is_said_not_zero() {
+        let table = tasks();
+        for (column, op, value) in [
+            ("points", Op::Contains, json!("1")),
+            ("points", Op::StartsWith, json!("1")),
+            ("done", Op::Contains, json!("t")),
+            ("done", Op::In, json!("true")),
+            ("done", Op::Lt, json!("true")),
+            ("tags", Op::StartsWith, json!("a")),
+            ("tags", Op::Lt, json!("a")),
+            ("tags", Op::In, json!("a")),
+        ] {
+            let projection = project(&table, &with(vec![filter(column, op, value)]));
+            assert_eq!(
+                projection.rows.len(),
+                5,
+                "{column} {op:?}: every row, none dropped"
+            );
+            assert!(!projection.filtered);
+            assert!(
+                matches!(projection.issues.as_slice(), [Issue::FilterKind { .. }]),
+                "{column} {op:?}: {:?}",
+                projection.issues
+            );
+            let words = projection.issues[0].words();
+            assert!(
+                words.contains(column) && words.contains("cannot test"),
+                "{words}"
+            );
+        }
+    }
+
+    /// The one rule: every operator a kind is offered prepares a filter (given a value that
+    /// fits), and every one it is not offered is refused as a kind, for every kind.
+    #[test]
+    fn the_operators_offered_are_exactly_the_ones_that_can_test() {
+        let samples = [
+            (Kind::Number, vec![json!(1), json!(2.5)]),
+            (Kind::Text, vec![json!("a"), json!("b")]),
+            (Kind::Bool, vec![json!(true), json!(false)]),
+            (Kind::Structured, vec![json!(["a"]), json!({"@id": "x"})]),
+            (Kind::Unknown, vec![Value::Null, json!("")]),
+            (Kind::Mixed, vec![json!(1), json!("a")]),
+        ];
+        for (kind, values) in samples {
+            let table = one_column(values);
+            assert_eq!(Cells::kind(&table, 0), kind, "{kind:?}");
+            for op in Op::ALL {
+                let value = match kind {
+                    Kind::Number => json!("1"),
+                    Kind::Bool => json!("true"),
+                    _ => json!("a"),
+                };
+                let projection = project(&table, &with(vec![filter("v", op, value)]));
+                let refused = projection
+                    .issues
+                    .iter()
+                    .any(|issue| matches!(issue, Issue::FilterKind { .. }));
+                assert_eq!(
+                    refused,
+                    !op.allows(kind),
+                    "{kind:?} {op:?}: offered {:?}",
+                    Op::for_kind(kind)
+                );
+                assert_eq!(Op::for_kind(kind).contains(&op), op.allows(kind));
+                if op.allows(kind) {
+                    assert!(
+                        projection.issues.is_empty(),
+                        "{kind:?} {op:?}: {:?}",
+                        projection.issues
+                    );
+                }
+            }
+        }
+    }
+
+    /// Which cell comes first never decides what a column is: a column of both numbers and text
+    /// is mixed in either order, accepts only emptiness tests, and says so.
+    #[test]
+    fn a_mixed_column_is_refused_the_same_in_either_order() {
+        for values in [
+            vec![json!(5), json!("five"), Value::Null],
+            vec![Value::Null, json!("five"), json!(5)],
+        ] {
+            let table = one_column(values);
+            assert_eq!(Cells::kind(&table, 0), Kind::Mixed);
+            for op in [Op::Eq, Op::Ne, Op::Contains, Op::Gt, Op::In] {
+                let projection = project(&table, &with(vec![filter("v", op, json!("5"))]));
+                assert_eq!(projection.rows.len(), 3);
+                assert!(projection.issues[0].words().contains("more than one kind"));
+            }
+            // Emptiness is clear whatever the column holds: null cells, and only they, are empty.
+            let empty = project(&table, &with(vec![filter("v", Op::IsEmpty, Value::Null)]));
+            assert!(empty.issues.is_empty() && empty.rows.len() == 1);
+            // A mixed column still sorts the same way every time: numbers, text, then empty.
+            let sorted = project(
+                &table,
+                &Arrangement {
+                    sort: Some(SavedSort {
+                        property: "v".into(),
+                        descending: false,
+                    }),
+                    ..Arrangement::default()
+                },
+            );
+            let order: Vec<_> = sorted
+                .rows
+                .iter()
+                .map(|row| table.rows[*row][0].clone())
+                .collect();
+            assert_eq!(order, vec![json!(5), json!("five"), Value::Null]);
+        }
+        // Empty cells belong to every kind: an empty string among numbers does not make a mix.
+        assert_eq!(
+            Cells::kind(&one_column(vec![json!(""), json!(3)]), 0),
+            Kind::Number
+        );
+    }
+
+    /// Integers of any width and floats compare by value, so the order is total and transitive
+    /// (rounding one to the other's type made 2^53 + 1 equal to 2^53 and broke transitivity).
+    #[test]
+    fn numbers_of_every_width_are_one_exact_total_order() {
+        let big = 9_007_199_254_740_993_i64; // 2^53 + 1, not a float
+        let numbers: Vec<Number> = vec![
+            json!(i64::MIN),
+            json!(-1.5),
+            json!(-0.0),
+            json!(0),
+            json!(0.5),
+            json!(1),
+            json!(9_007_199_254_740_992.0_f64),
+            json!(big),
+            json!(9_007_199_254_740_994.0_f64),
+            json!(i64::MAX),
+            json!(9.223_372_036_854_776e18_f64), // 2^63, above i64::MAX
+            json!(u64::MAX),
+            json!(1.8446744073709552e19_f64), // 2^64
+            json!(1e300),
+        ]
+        .into_iter()
+        .map(|value| match value {
+            Value::Number(number) => number,
+            _ => unreachable!(),
+        })
+        .collect();
+        for (a, x) in numbers.iter().enumerate() {
+            for (b, y) in numbers.iter().enumerate() {
+                let order = compare_numbers(x, y);
+                assert_eq!(order, compare_numbers(y, x).reverse(), "{x} vs {y}");
+                // The list is in increasing order, except -0.0 and 0, which are equal.
+                let expected = match (a, b) {
+                    (2, 3) | (3, 2) => Ordering::Equal,
+                    _ => a.cmp(&b),
+                };
+                assert_eq!(order, expected, "{x} vs {y}");
+                for z in &numbers {
+                    if order != Ordering::Greater && compare_numbers(y, z) != Ordering::Greater {
+                        assert_ne!(compare_numbers(x, z), Ordering::Greater, "{x} ≤ {y} ≤ {z}");
+                    }
+                }
+            }
+        }
+        // A filter and a sort read them alike: 2^53 + 1 is greater than the float 2^53.
+        let table = one_column(
+            [
+                json!(9_007_199_254_740_992.0_f64),
+                json!(big),
+                json!(i64::MAX),
+            ]
+            .to_vec(),
+        );
+        let above = project(
+            &table,
+            &with(vec![filter("v", Op::Gt, json!("9007199254740992"))]),
+        );
+        assert_eq!(above.rows, vec![1, 2]);
+        let equal = project(
+            &table,
+            &with(vec![filter("v", Op::Eq, json!("9007199254740992"))]),
+        );
+        assert_eq!(equal.rows, vec![0]);
+    }
+
+    /// Text "is" is exact (case matters); "contains" and "starts with" ignore case.
+    #[test]
+    fn text_is_is_case_sensitive_and_contains_ignores_case() {
+        let table = one_column(vec![json!("Open"), json!("open"), json!("OPENED")]);
+        let rows =
+            |op, value: &str| project(&table, &with(vec![filter("v", op, json!(value))])).rows;
+        assert_eq!(rows(Op::Eq, "open"), vec![1]);
+        assert_eq!(rows(Op::Ne, "open"), vec![0, 2]);
+        assert_eq!(rows(Op::Contains, "OPEN"), vec![0, 1, 2]);
+        assert_eq!(rows(Op::StartsWith, "oPeN"), vec![0, 1, 2]);
     }
 }

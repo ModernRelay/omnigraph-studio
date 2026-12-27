@@ -337,6 +337,16 @@ pub struct ReadOutput {
     pub ranking: Option<RankingOutput>,
 }
 
+impl ReadOutput {
+    /// Whether the server says another page follows: the rows held are then a page of the
+    /// answer, never the whole of it, whatever `row_count` says.
+    pub fn has_more_pages(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| page.next_page_token.is_some())
+    }
+}
+
 /// The ranking a read ordered its rows by (Omnigraph 0.15.0 and later).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RankingOutput {

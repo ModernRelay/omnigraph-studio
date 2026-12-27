@@ -38,21 +38,33 @@ answer and changes nothing in it, so:
   last in either direction; numbers compare as numbers (exactly, for integers), text ignoring case.
 - **filters** (`Op`: is, is not, contains, starts with, is one of, less than, at most, greater
   than, at least, is empty, is not empty; keys equal a table's `FilterOp::key`, checked by a test)
-  read a cell by the kind its column holds, so a typed "5" compares as a number. "Is not" keeps
-  empty cells. Every filter must hold.
+  read a cell by the kind its column holds, so a typed "5" compares as a number. Every filter must
+  hold. Text "is" and "is not" are exact (case matters); "contains" and "starts with" ignore case;
+  text order compares code points (so ISO dates order). "Is not" keeps empty cells.
+- **kinds are one source of truth.** A column's `Kind` (numbers, text, true or false, lists or
+  nodes, nothing yet, or mixed) is read over **every** non-empty cell, once, with the table (not
+  from the first row, and never while drawing). `Op::allows(kind)` is the one rule: the dialog
+  offers exactly `Op::for_kind(kind)`, a saved filter is validated by it, and the review counts
+  by it. Emptiness tests read any column; a column that mixes kinds accepts nothing else, and
+  says so, so the answer never turns on which row came first. An operator a column cannot be
+  tested with ("contains" on numbers) is an issue, never a silent zero.
+- **numbers** of every width compare exactly by value (integers to `u64`/`i64` as `i128`, a float
+  against an integer without rounding either), so sorting and comparing are one total order,
+  transitive for 2^53 + 1, `i64::MAX`, 2^63, `u64::MAX` and floats between them.
 - **grouping** gathers rows under a column's value (empty last); group heads say the value and the
   row count. They are not collapsible.
 - **review** counts with the same function (below), so a count and a tab cannot disagree.
 
 ### Honest limits (never silent)
 
-- **Partial answers.** Filters, order and groups need the whole answer. A page (a paged diff), a
-  cut answer or one where the server counted more rows than it sent is not filtered, sorted or
-  grouped, and says so ("This answer holds 5 of 12 rows, so rows cannot be filtered…"). Columns
+- **Partial answers.** Filters, order and groups need the whole answer. A page (a next-page token,
+  a paged diff), a cut answer or one where the server counted more rows than it sent is not
+  filtered, sorted or grouped, and says so ("This answer holds 5 of 12 rows, so rows cannot be filtered…"). Columns
   still apply: they show no row.
 - **Drift.** A filter whose column left the answer, whose operator only a server can test (full
   text, date presets, relationships, conditions) or whose value does not read as the column's kind
-  is never dropped quietly and never half-applied: **no** filter is applied while one cannot be,
+  is never dropped quietly and never half-applied (a type that changed under a saved filter
+  included): **no** filter is applied while one cannot be,
   every row is shown, and the bar names each reason ("Filters not applied: this answer has no
   column …"). A sort or grouping on a missing column is said and left off; the rest applies. What
   the view saved is kept as it is, until the person saves.
@@ -88,7 +100,8 @@ answer and changes nothing in it, so:
 A watched view's saved **filters** are applied to both answers (fork and head) with the same
 projection: "3 of 7 rows → 5 of 9 rows". A side that is not whole, too large, failed or whose filters
 cannot be tested says so (`filter not applied`, reason in the tooltip) and no delta is made from
-it. Sort, groups and columns do not change a count and are not part of it.
+it. An answer with a next-page token is not counted at all. Sort, groups and columns do not
+change a count and are not part of it.
 
 ## Decisions
 
@@ -118,5 +131,9 @@ it. Sort, groups and columns do not change a count and are not part of it.
   independent through Save and Revert; partial and drifted answers; the rows kept seed the tree and
   canvas, a hidden key still names nodes, zero matches clears; operator keys equal the table's),
   `review` (counts under saved filters, unknown when a filter cannot be tested, no delta from it).
+- 2026-12-27 (review follow-up): kinds over every cell and one operator rule for the dialog, saved
+  filters and review (`studio_ui::projection`: every kind × operator, mixed columns in either
+  order, exact numbers past 2^53 and across `u64`/floats, text case); a page token is partial in the
+  tab and uncounted in review; an untestable saved filter is said in the tab and unknown in review.
 - Offscreen snapshots against `omnigraph-server` 0.18.1 serving `dev/workflows` (synthetic): see
   the pull request's frames, `b7/customize/`.

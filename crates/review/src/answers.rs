@@ -147,6 +147,10 @@ pub fn classify_filtered(
     output: &graph_client::api::ReadOutput,
     filters: &[SavedFilter],
 ) -> Answer {
+    // A page of an answer is not counted: its rows are not the answer, whatever the count says.
+    if output.has_more_pages() {
+        return Answer::Cut;
+    }
     let whole = classify(output.row_count, &output.rows);
     let Answer::Rows(total) = whole else {
         return whole;
@@ -700,6 +704,54 @@ mod tests {
             }
             .words(),
             "2 of 1,500 rows"
+        );
+    }
+
+    /// A page of an answer is never counted, with or without filters; a saved filter whose
+    /// operator cannot test the column as it is now (its type changed) gives no count, with the
+    /// reason, where a valid filtered view still counts.
+    #[test]
+    fn a_page_is_not_counted_and_an_untestable_filter_gives_no_count() {
+        let rows = json!([
+            {"slug": "a", "status": "open"},
+            {"slug": "b", "status": "done"},
+        ]);
+        let mut paged = output(2, rows.clone());
+        paged.page = Some(serde_json::from_value(json!({"next_page_token": "p2"})).unwrap());
+        assert!(paged.has_more_pages());
+        assert_eq!(classify_filtered(&paged, &[]), Answer::Cut);
+        assert_eq!(classify_filtered(&paged, &[status_is("open")]), Answer::Cut);
+        // A last page (no token) is whole.
+        let mut last = output(2, rows.clone());
+        last.page = Some(serde_json::from_value(json!({})).unwrap());
+        assert_eq!(
+            classify_filtered(&last, &[status_is("open")]),
+            Answer::Filtered { shown: 1, total: 2 }
+        );
+        // "starts with" on a column that holds numbers is not a zero: it is unknown, and says why.
+        let numbers = output(
+            2,
+            json!([{"slug": "1", "status": 10}, {"slug": "2", "status": 20}]),
+        );
+        let starts = SavedFilter {
+            property: "status".into(),
+            op: "starts_with".into(),
+            value: json!("1"),
+        };
+        let answer = classify_filtered(&numbers, &[starts]);
+        assert!(
+            matches!(&answer, Answer::Unfiltered { total: 2, why } if why.contains("cannot test"))
+        );
+        assert_eq!(answer.rows(), None);
+        // The same column, tested as numbers, counts.
+        let at_least = SavedFilter {
+            property: "status".into(),
+            op: "ge".into(),
+            value: json!("15"),
+        };
+        assert_eq!(
+            classify_filtered(&numbers, &[at_least]),
+            Answer::Filtered { shown: 1, total: 2 }
         );
     }
 

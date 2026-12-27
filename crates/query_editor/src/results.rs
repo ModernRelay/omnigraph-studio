@@ -30,6 +30,9 @@ pub struct ResultTable {
     pub icons: Vec<Option<IconName>>,
     /// Whether each column's first value is a number: its cells are right-aligned.
     pub numeric: Vec<bool>,
+    /// What each column holds over every cell, worked out once with the table (off the main
+    /// thread) so the arrange dialog and a saved filter's check never scan rows to draw.
+    pub kinds: Vec<studio_ui::projection::Kind>,
     pub rows: Vec<Vec<Value>>,
 }
 
@@ -71,14 +74,19 @@ impl ResultTable {
             .map(|column| described(column).and_then(|c| c.node_type.clone()))
             .collect();
         let (icons, numeric) = Self::observe(&columns, &types, &node_types, &rows);
-        Self {
+        let mut table = Self {
             columns,
             types,
             node_types,
             icons,
             numeric,
+            kinds: Vec::new(),
             rows,
-        }
+        };
+        table.kinds = (0..table.columns.len())
+            .map(|column| studio_ui::projection::scan_kind(&table, column))
+            .collect();
+        table
     }
 
     /// Each column's header icon and whether it reads as numbers, in one pass that stops once
@@ -330,6 +338,13 @@ impl studio_ui::projection::Cells for ResultTable {
             .get(row)
             .and_then(|row| row.get(column))
             .unwrap_or(&NULL)
+    }
+
+    fn kind(&self, column: usize) -> studio_ui::projection::Kind {
+        self.kinds
+            .get(column)
+            .copied()
+            .unwrap_or_else(|| studio_ui::projection::scan_kind(self, column))
     }
 }
 
