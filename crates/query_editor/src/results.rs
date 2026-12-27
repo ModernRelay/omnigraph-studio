@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use studio_actions::NodeId;
 use studio_actions::graph::ResultNode;
 use studio_ui::short_commit_id;
+use ui::IconName;
 
 /// A result's distinct nodes and the pairs of them that share a row.
 pub type ResultGraph = (Vec<ResultNode>, Vec<(usize, usize)>);
@@ -69,6 +70,23 @@ impl ResultTable {
             types,
             node_types,
             rows,
+        }
+    }
+
+    /// The icon a column's header shows for what it holds, as the type table's headers show a
+    /// property's (`property_icon`): from the compiler's type when it knew the query, and
+    /// otherwise from what the column's first value is, which the answer itself says. A column
+    /// with no value, or one of whole nodes, lists or objects, has none: nothing is guessed.
+    pub fn column_icon(&self, column: usize) -> Option<IconName> {
+        let node = self.node_types.get(column).is_some_and(Option::is_some);
+        match self.types.get(column).and_then(Option::as_deref) {
+            Some(label) => kind_icon(label, node),
+            None => self
+                .rows
+                .iter()
+                .map(|row| &row[column])
+                .find(|value| !value.is_null())
+                .and_then(observed_icon),
         }
     }
 
@@ -251,6 +269,39 @@ pub fn type_label(column: &ResultColumn) -> String {
         format!("{}?", column.kind)
     } else {
         column.kind.clone()
+    }
+}
+
+/// The icon of a type as the compiler writes it (`Int?`, `[Date]`, `Vector(3)`), the one
+/// [`property_icon`](studio_workspace::property_icon) gives the same kind of property. `None`
+/// for a whole node (`node`), whose type is a node type's name.
+pub fn kind_icon(label: &str, node: bool) -> Option<IconName> {
+    if node {
+        return None;
+    }
+    let kind = label.trim_end_matches('?');
+    let kind = kind
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(kind);
+    Some(match kind {
+        "String" => IconName::CaseSensitive,
+        "Bool" => IconName::Check,
+        "Int" | "BigInt" | "Float" => IconName::Hash,
+        "Date" | "DateTime" => IconName::Clock,
+        "Blob" => IconName::File,
+        _ if kind.starts_with("Vector") => IconName::Sparkle,
+        _ => return None,
+    })
+}
+
+/// The icon for a value the answer holds, where its JSON kind says what the column is.
+fn observed_icon(value: &Value) -> Option<IconName> {
+    match value {
+        Value::Number(_) => Some(IconName::Hash),
+        Value::Bool(_) => Some(IconName::Check),
+        Value::String(_) => Some(IconName::CaseSensitive),
+        _ => None,
     }
 }
 
@@ -1024,6 +1075,90 @@ mod tests {
     use studio_ui::value_text;
 
     use super::*;
+
+    /// A result column's header shows the icon the type table shows for a property of the
+    /// same kind (spec 062): the two tables are one design, so the mapping may not drift.
+    #[test]
+    fn a_result_columns_icon_is_its_propertys_icon() {
+        use gq_language::{Property, ScalarKind};
+        for (label, kind) in [
+            ("String", ScalarKind::Text),
+            ("Bool?", ScalarKind::Bool),
+            ("Int", ScalarKind::Integer),
+            ("BigInt?", ScalarKind::Integer),
+            ("Float", ScalarKind::Float),
+            ("Date", ScalarKind::Date),
+            ("DateTime?", ScalarKind::DateTime),
+            ("Blob", ScalarKind::Blob),
+            ("Vector(3)", ScalarKind::Vector),
+        ] {
+            let property = Property {
+                name: "p".into(),
+                kind,
+                base_type: label.into(),
+                nullable: label.ends_with('?'),
+                list: false,
+                enum_values: None,
+                is_key: false,
+                full_text: false,
+            };
+            assert_eq!(
+                kind_icon(label, false),
+                Some(studio_workspace::property_icon(&property)),
+                "{label}"
+            );
+        }
+        // A list is shown by its items' kind, as a list property is; a whole node has none.
+        assert_eq!(kind_icon("[Date]", false), Some(IconName::Clock));
+        assert_eq!(kind_icon("Person", true), None);
+        assert_eq!(kind_icon("Object", false), None);
+    }
+
+    /// Without the compiler's type, the icon comes from the first value the answer holds:
+    /// a number, a truth value or text. A column of nulls, lists or objects shows none, and
+    /// nothing is read from a column's name.
+    #[test]
+    fn a_column_without_a_type_is_iconed_by_its_first_value() {
+        let table = ResultTable::new(
+            vec![
+                "priority".into(),
+                "done".into(),
+                "title".into(),
+                "empty".into(),
+                "tags".into(),
+            ],
+            json!([
+                {"priority": null, "done": true, "title": "a", "tags": ["x"]},
+                {"priority": 3, "done": false, "title": "b", "tags": ["y"]},
+            ]),
+            None,
+        );
+        let icons: Vec<_> = (0..5).map(|i| table.column_icon(i)).collect();
+        assert_eq!(
+            icons,
+            [
+                Some(IconName::Hash),
+                Some(IconName::Check),
+                Some(IconName::CaseSensitive),
+                None,
+                None
+            ]
+        );
+    }
+
+    /// The compiler's type wins over what the first value looks like.
+    #[test]
+    fn a_known_type_gives_the_icon_before_the_values_do() {
+        let int = ResultColumn {
+            name: "d".into(),
+            column: "d".into(),
+            kind: "Date".into(),
+            nullable: true,
+            node_type: None,
+        };
+        let table = ResultTable::new(vec!["d".into()], json!([{"d": "2026-01-02"}]), Some(&[int]));
+        assert_eq!(table.column_icon(0), Some(IconName::Clock));
+    }
 
     /// A column the compiler described, named `column` in the server's answer.
     fn column(column: &str, kind: &str, nullable: bool) -> ResultColumn {

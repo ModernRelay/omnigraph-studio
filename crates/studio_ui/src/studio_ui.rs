@@ -48,6 +48,8 @@ pub struct GridColumn {
     pub detail: Option<SharedString>,
     pub width: Pixels,
     pub align_right: bool,
+    /// The kind icon before the title, where the column's kind is known (`ds::header_cell`).
+    pub icon: Option<IconName>,
 }
 
 impl GridColumn {
@@ -58,7 +60,13 @@ impl GridColumn {
             detail: None,
             width: px(180.),
             align_right: false,
+            icon: None,
         }
+    }
+
+    pub fn icon(mut self, icon: Option<IconName>) -> Self {
+        self.icon = icon;
+        self
     }
 
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
@@ -80,8 +88,9 @@ impl GridColumn {
 pub const ROW_HEIGHT: f32 = ds::size::ROW;
 pub const HEADER_HEIGHT: f32 = ds::size::HEADER;
 
-/// The header row of a grid: one line per column, the name then its type, muted, with a
-/// hairline below (spec 002, "Visual language").
+/// The header row of a read-only grid, drawn as the type table draws its own: the header's
+/// fill under a hairline, each column's kind icon, name and type from the same
+/// [`ds::header_cell`], and a rule between columns (spec 062).
 pub fn grid_header(columns: &[GridColumn], leading: Pixels, cx: &App) -> Div {
     resizable_grid_header(columns, None, leading, Pixels::ZERO, |_, _| None, cx)
 }
@@ -91,7 +100,8 @@ pub fn grid_header(columns: &[GridColumn], leading: Pixels, cx: &App) -> Div {
 /// for column `index`'s end in its own cell, and for the column before's edge at the start of
 /// the next, where that column is drawn against it and its start is in view: the header is
 /// `scrolled` that far sideways, and a start at or left of the view's edge has the column
-/// before it out of view.
+/// before it out of view. The handle draws the rule after every column but the last
+/// ([`ColumnEdge::End`]), as in the type table.
 pub fn resizable_grid_header(
     columns: &[GridColumn],
     places: Option<&[GridPlace]>,
@@ -108,12 +118,20 @@ pub fn resizable_grid_header(
             &every
         }
     };
+    let last = columns.len().saturating_sub(1);
     h_flex()
         .h(px(HEADER_HEIGHT))
         .flex_none()
+        .bg(ds::header_fill(cx))
         .border_b_1()
         .border_color(ds::surface::rule(cx))
-        .child(div().w(leading).flex_none())
+        .child(
+            div()
+                .w(leading)
+                .h_full()
+                .flex_none()
+                .when(leading > Pixels::ZERO, |gutter| ds::cell_rule(gutter, cx)),
+        )
         .children(places.iter().enumerate().map(|(at, place)| {
             let index = match *place {
                 GridPlace::Column(index) => index,
@@ -127,35 +145,64 @@ pub fn resizable_grid_header(
                 at > 0 && places[at - 1] == GridPlace::Column(*before) && start > scrolled
             });
             let column = &columns[index];
-            h_flex()
+            ds::header_cell(column.icon, column.title.clone(), false)
                 .relative()
                 .w(column.width)
                 .flex_none()
-                .px(px(crate::ds::space::LG))
-                .gap(px(crate::ds::space::SM))
-                .overflow_hidden()
                 .when(column.align_right, |d| d.justify_end())
-                .child(crate::ds::text::muted(column.title.clone()).single_line())
                 .children(column.detail.clone().map(|detail| {
-                    crate::ds::text::meta(detail)
-                        .color(Color::Disabled)
-                        .single_line()
+                    div().min_w_0().flex_shrink(1000.).child(
+                        ds::text::meta(detail)
+                            .color(Color::Disabled)
+                            .single_line()
+                            .truncate(),
+                    )
                 }))
-                .children(handle(index, ColumnEdge::End { ruled: false }))
+                .children(handle(
+                    index,
+                    ColumnEdge::End {
+                        ruled: index < last,
+                    },
+                ))
                 .children(after.and_then(|before| handle(before, ColumnEdge::Start)))
                 .into_any_element()
         }))
 }
 
-/// One cell's container: fixed width, clipped, single line.
-pub fn grid_cell(width: Pixels, align_right: bool) -> Div {
-    h_flex()
+/// One cell of a read-only grid's row: [`ROW_HEIGHT`] high, its value [`ds::space::LG`] in,
+/// clipped to one line, as the type table's cells are ([`ds::data_cell`]), with the rule
+/// between columns on its right unless `last`. `relative` so a cursor ([`ds::cell_cursor`])
+/// can ring it.
+pub fn grid_cell(width: Pixels, align_right: bool, last: bool, cx: &App) -> Div {
+    let cell = ds::data_cell()
+        .relative()
         .w(width)
-        .h(px(ROW_HEIGHT))
         .flex_none()
-        .px(px(crate::ds::space::LG))
-        .overflow_hidden()
-        .when(align_right, |d| d.justify_end())
+        .when(align_right, |d| d.justify_end());
+    if last { cell } else { ds::cell_rule(cell, cx) }
+}
+
+/// One row of a read-only grid, as the type table's rows are: a dotted hairline below, the
+/// pointer's row on the hover fill, and the cursor's row, `cursor`, on the selection's.
+pub fn grid_line(cursor: bool, cx: &App) -> Div {
+    let hover = ds::surface::hover(cx);
+    ds::dotted(h_flex().h(px(ROW_HEIGHT)).border_b_1(), cx)
+        .hover(move |style| style.bg(hover))
+        .when(cursor, |row| row.bg(ds::surface::selected_document(cx)))
+}
+
+/// The leading cell of a read-only grid's row, `width` wide: the row's number, muted, set off
+/// by the same rule as a column. It stands where the type table's gutter does.
+pub fn grid_gutter(width: Pixels, number: impl Into<SharedString>, cx: &App) -> Div {
+    ds::cell_rule(
+        h_flex()
+            .w(width)
+            .h_full()
+            .flex_none()
+            .px(px(ds::space::MD))
+            .child(cell_text(number, cx).meta(cx).color(Color::Muted.color(cx))),
+        cx,
+    )
 }
 
 /// `text` without the one stop that ends it, for a sentence that goes on after it: a message

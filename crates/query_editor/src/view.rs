@@ -40,10 +40,10 @@ use studio_actions::table::RevertView;
 use studio_actions::workspace::Refresh;
 use studio_ui::ds::Tipped;
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
-use studio_ui::ds::{Dotted as _, space};
+use studio_ui::ds::space;
 use studio_ui::{
-    ColumnDrag, ColumnEdge, ColumnResize, GridColumn, GridPlace, ROW_HEIGHT, columns_in_view,
-    format_elapsed, format_value, grid_cell, grid_header, grid_places, is_numeric,
+    ColumnDrag, ColumnEdge, ColumnResize, GridColumn, GridPlace, columns_in_view, format_elapsed,
+    format_value, grid_cell, grid_gutter, grid_header, grid_line, grid_places, is_numeric,
     resizable_grid_header, short_commit_id, value_text,
 };
 use studio_workspace::{Inspected, InspectedNode, Item, ItemEvent, ItemStatus, KeyHint, SavedItem};
@@ -5457,6 +5457,7 @@ impl QueryEditor {
                     // they were.
                     .map(|c| {
                         GridColumn::new(c.column.clone(), c.column.clone())
+                            .icon(crate::results::kind_icon(&c.kind, c.node_type.is_some()))
                             .detail(type_label(c))
                             .width(px(crate::results::header_width(
                                 &c.column,
@@ -5504,7 +5505,8 @@ impl QueryEditor {
             .map(|(i, name)| {
                 let mut column = GridColumn::new(name.clone(), name.clone())
                     .width(px(rows.widths[i]))
-                    .align_right(rows.right_aligned[i]);
+                    .align_right(rows.right_aligned[i])
+                    .icon(table.column_icon(i));
                 let ty = table.types.get(i).cloned().flatten();
                 // A ranked read's score columns say so beside their type.
                 let score = rows
@@ -5717,40 +5719,19 @@ impl QueryEditor {
             return Vec::new();
         };
         let places = self.result_places(rows, window);
-        let (selected_bg, row_selected_bg) = (
-            studio_ui::ds::surface::selected_document(cx),
-            studio_ui::ds::surface::hover(cx),
-        );
-        let (muted, disabled, default) = (
-            Color::Muted.color(cx),
-            Color::Disabled.color(cx),
-            Color::Default.color(cx),
-        );
+        let (disabled, default) = (Color::Disabled.color(cx), Color::Default.color(cx));
         let selected = self.selected;
         let linked = self.linked_columns(&rows.table, cx);
         let accent = Color::Accent.color(cx);
+        let count = rows.table.columns.len();
         range
             .filter_map(|ix| {
                 let values = rows.table.rows.get(ix)?;
                 let shown = rows.shown.get(ix)?.get_or_init(|| cells_of(values));
                 let row_selected = selected.is_some_and(|(row, _)| row == ix);
                 Some(
-                    h_flex()
-                        .h(px(ROW_HEIGHT))
-                        .border_b_1()
-                        .dotted(cx)
-                        .when(row_selected, |d| d.bg(row_selected_bg))
-                        .child(
-                            h_flex()
-                                .w(px(ROW_NUMBER_WIDTH))
-                                .flex_none()
-                                .px(px(space::MD))
-                                .child(
-                                    studio_ui::cell_text((ix + 1).to_string(), cx)
-                                        .meta(cx)
-                                        .color(muted),
-                                ),
-                        )
+                    grid_line(row_selected, cx)
+                        .child(grid_gutter(px(ROW_NUMBER_WIDTH), (ix + 1).to_string(), cx))
                         .children(places.iter().map(|place| {
                             let column = match *place {
                                 GridPlace::Column(column) => column,
@@ -5771,9 +5752,9 @@ impl QueryEditor {
                                     default
                                 },
                             );
-                            grid_cell(px(rows.widths[column]), right)
-                                .when(cell_selected, |d| d.bg(selected_bg))
+                            grid_cell(px(rows.widths[column]), right, column + 1 == count, cx)
                                 .child(if right { text.align_end() } else { text })
+                                .when(cell_selected, |d| d.child(studio_ui::ds::cell_cursor(cx)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
