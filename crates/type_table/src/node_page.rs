@@ -400,6 +400,23 @@ impl NodePage {
                 StoredChoice::Note("Link one from its tab: Link nodes".into()),
             ];
         }
+        // Two parameters of one query linked to this type are two choices, each said by the
+        // parameter it fills.
+        let title = |query: &graph_store::stored_links::NodeQuery| {
+            let several = queries
+                .iter()
+                .filter(|other| other.entry.name == query.entry.name)
+                .count()
+                > 1;
+            match several {
+                true => format!(
+                    "{} · {}",
+                    query.entry.title(),
+                    graph_client::api::humanize(&query.param)
+                ),
+                false => query.entry.title(),
+            }
+        };
         let open = |query: &graph_store::stored_links::NodeQuery, at_commit: Option<String>| {
             OpenStoredQuery {
                 name: query.entry.name.clone(),
@@ -425,7 +442,7 @@ impl NodePage {
             }
             // Held at a commit, a question is asked of that commit.
             choices.push(StoredChoice::Open {
-                title: query.entry.title(),
+                title: title(query),
                 action: open(query, self.at_commit.clone()),
             });
         }
@@ -439,7 +456,7 @@ impl NodePage {
                 }));
                 any_writes = true;
             }
-            let title = query.entry.title();
+            let title = title(query);
             choices.push(if self.at_commit.is_some() {
                 StoredChoice::Unavailable { title }
             } else {
@@ -696,6 +713,7 @@ mod tests {
                     entry("close_account", true, &["slug"]),
                     entry("friends_of", false, &["person", "note"]),
                     entry("unlinked", false, &["slug"]),
+                    entry("between", false, &["from", "to"]),
                 ]));
             });
         });
@@ -711,6 +729,9 @@ mod tests {
             studio_settings::update(cx, |settings| {
                 settings.set_node_param(&graph, "friends_of", "person", Some("Person".into()));
                 settings.set_node_param(&graph, "close_account", "slug", Some("Person".into()));
+                // Two parameters of one query linked to the type are two choices.
+                settings.set_node_param(&graph, "between", "from", Some("Person".into()));
+                settings.set_node_param(&graph, "between", "to", Some("Person".into()));
                 // A type with no key cannot hold one: its link is ignored.
                 settings.set_node_param(&graph, "unlinked", "slug", Some("Note".into()));
             });
@@ -729,6 +750,8 @@ mod tests {
             [
                 "# Questions",
                 "Friends of",
+                "Between · From",
+                "Between · To",
                 "# Actions · change data, asking which branch first",
                 "Close account"
             ]
@@ -766,7 +789,7 @@ mod tests {
         };
         assert_eq!(action.at_commit.as_deref(), Some("c9"));
         assert_eq!(
-            shown[3],
+            shown[5],
             StoredChoice::Unavailable {
                 title: "Close account".into()
             }

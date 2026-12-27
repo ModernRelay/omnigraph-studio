@@ -287,7 +287,7 @@ impl ParamDescriptor {
             ParamKind::Float => "a number",
             ParamKind::Date => "a date, like 2026-12-31",
             ParamKind::DateTime => "a date and time, like 2026-12-31T09:00:00Z",
-            ParamKind::List => "a list, one value per line",
+            ParamKind::List => "a list, items separated by commas",
             ParamKind::Blob | ParamKind::Vector | ParamKind::Other => "a value",
         }
     }
@@ -1104,6 +1104,20 @@ mod title_tests {
         assert_eq!(humanize("close"), "Close");
         assert_eq!(humanize("tasks_by_owner2"), "Tasks by owner2");
         assert_eq!(humanize("__"), "");
+    }
+
+    /// A list parameter's field is one line the parser reads: items separated by commas.
+    #[test]
+    fn a_lists_hint_is_a_single_line() {
+        let list = super::ParamDescriptor {
+            name: "ids".into(),
+            kind: super::ParamKind::List,
+            item_kind: Some(super::ParamKind::String),
+            vector_dim: None,
+            nullable: false,
+        };
+        assert_eq!(list.expects(), "a list, items separated by commas");
+        assert!(!list.expects().contains("line"));
     }
 }
 

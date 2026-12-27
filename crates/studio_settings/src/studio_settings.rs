@@ -236,7 +236,7 @@ pub struct GraphOverrides {
     /// For a stored query, the node type each of its `String` parameters takes the key of, by
     /// parameter, where the person said so (spec 060): `{"close_task": {"slug": "Task"}}`. The
     /// query is then offered on that type's nodes, with the node's key filled in. The catalog
-    /// does not say which node a parameter names until Omnigraph adds it (E64).
+    /// does not say which node a parameter names until Omnigraph adds it (E68).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub node_params: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -1189,6 +1189,21 @@ impl StudioSettings {
             }
         }
         self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
+    /// The links of the stored read `query`'s columns, borrowed: what a frame reads (spec 060).
+    pub fn row_node_links(&self, graph: &str, query: &str) -> Option<&BTreeMap<String, String>> {
+        self.graphs.get(graph)?.row_nodes.get(query)
+    }
+
+    /// Every stored query's parameter links of a graph, borrowed: what a frame reads without
+    /// copying the map (spec 060).
+    pub fn node_param_links(
+        &self,
+        graph: &str,
+    ) -> Option<&BTreeMap<String, BTreeMap<String, String>>> {
+        let links = &self.graphs.get(graph)?.node_params;
+        (!links.is_empty()).then_some(links)
     }
 
     /// The node type each column of the stored read `query` holds the key of, by column

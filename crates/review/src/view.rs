@@ -770,7 +770,7 @@ impl ReviewView {
         let target_watch = session.update(cx, |session, cx| session.watch_head(&target, cx));
         let answers = {
             let session = session.clone();
-            cx.new(|_| crate::answers::ReviewAnswers::new(session))
+            cx.new(|cx| crate::answers::ReviewAnswers::new(session, cx))
         };
         // The answers draw themselves; the review draws them again when they change.
         let answers_subscription = cx.observe(&answers, |_, _, cx| cx.notify());

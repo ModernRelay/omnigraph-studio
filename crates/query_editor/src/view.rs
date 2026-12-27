@@ -147,6 +147,9 @@ struct Stored {
     /// `entry` is the graph's catalog's own, not the placeholder a tab opened before the catalog
     /// was read holds: only then is it known whether the query changes data and what it takes.
     known: bool,
+    /// The parameter a node's key was put in ([`QueryEditor::show_node`]), so the form says
+    /// which of several linked to the same type holds it.
+    from_node: Option<String>,
     /// The person asked for the answer when the tab opened ([`QueryEditor::show_when_ready`]):
     /// it comes once the catalog is known and every value the query needs is in.
     show_pending: bool,
@@ -1048,6 +1051,7 @@ impl QueryEditor {
             view,
             view_changed: false,
             known: false,
+            from_node: None,
             show_pending: false,
         };
         // A restored tab is made before anything asked for the catalog it reads its query from.
@@ -3077,6 +3081,7 @@ impl QueryEditor {
         self.pending_write = None;
         stored.pending.clear();
         stored.show_pending = false;
+        stored.from_node = Some(param.to_owned());
         for (name, input) in &self.params {
             let text = if name == param { key } else { "" };
             input.update(cx, |input, cx| input.set_text(text, window, cx));
@@ -4961,6 +4966,11 @@ impl QueryEditor {
                                     .map(|param| param.label())
                                     .unwrap_or_else(|| name.clone());
                                 let note = match node_links.get(name) {
+                                    Some(type_name)
+                                        if stored.from_node.as_deref() == Some(name.as_str()) =>
+                                    {
+                                        format!("{type_name} key · from the node")
+                                    }
                                     Some(type_name) => format!("{type_name} key"),
                                     None if *nullable => "optional".to_owned(),
                                     None => String::new(),
@@ -4991,11 +5001,40 @@ impl QueryEditor {
         )
     }
 
+    /// "With Slug t-103." for a stored query's values as they will be sent, each parameter by its
+    /// label; none for a query written in the editor or one with no values.
+    fn stored_values_words(&self, prepared: &Prepared) -> Option<String> {
+        let stored = self.stored.as_ref()?;
+        let values = prepared.params.as_ref()?.as_object()?;
+        let mut words: Vec<String> = stored
+            .entry
+            .params
+            .iter()
+            .filter_map(|param| {
+                let value = values.get(&param.name)?;
+                let mut text = value_text(value);
+                if text.chars().count() > 40 {
+                    text = text.chars().take(40).collect::<String>() + "…";
+                }
+                Some(format!("{} {text}", param.label()))
+            })
+            .collect();
+        (!words.is_empty()).then(|| {
+            words.truncate(6);
+            format!("With {}.", words.join(", "))
+        })
+    }
+
     fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use studio_ui::ds::{self, space};
         let pending = self.pending_write.as_ref()?;
         let (said, button) = confirm_words(&pending.prepared, &pending.branch);
-        let what = pending.destroys.clone().unwrap_or(said);
+        let mut what = pending.destroys.clone().unwrap_or(said);
+        // A stored write names the values it sends, so a person knows which parameter holds
+        // which (several can take the same type's key).
+        if let Some(values) = self.stored_values_words(&pending.prepared) {
+            what = format!("{what} {values}");
+        }
         // Two windows can both be on the same branch name: the bar names where this lands.
         let what = format!(
             "{} · {what}",
@@ -8966,6 +9005,16 @@ mod tests {
             editor.read_with(cx, |editor, _| {
                 let pending = editor.pending_write.as_ref().expect("it asks first");
                 assert_eq!(pending.branch, "main");
+                // The bar says which parameter holds which value.
+                assert_eq!(
+                    editor.stored_values_words(&pending.prepared).as_deref(),
+                    Some("With Slug t-1.")
+                );
+                assert_eq!(
+                    editor.stored.as_ref().and_then(|s| s.from_node.as_deref()),
+                    Some("slug"),
+                    "the form says which parameter the node filled"
+                );
             });
         }
 

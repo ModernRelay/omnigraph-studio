@@ -57,7 +57,7 @@ query code, and keeps the editor and `.gq` files exactly as they were.
   in (`QueryEditor::show_when_ready`); a read missing a value waits with the keyboard on its field;
   before the catalog is read nothing runs, and the run comes with the catalog.
 - Parameters are labelled in words, with a hint of what they take ("a whole number", "a date, like
-  2026-12-31"), "optional" where they may be left empty. Parse errors keep their existing wording.
+  2026-12-31", "a list, items separated by commas"), "optional" where they may be left empty. Parse errors keep their existing wording.
 - Save as view… is a visible button on a stored read's tab (it was ⌘⇧S only).
 
 ### 2. Linking keys to nodes
@@ -71,6 +71,12 @@ query code, and keeps the editor and `.gq` files exactly as they were.
   left the catalog, is ignored and kept.
 - A linked column's cells are links; ↵ (`studio_query::OpenRowNode`) or a double click opens that
   row's node page, held at the commit of a pinned tab.
+- A link is honoured only while it can be checked: with the schema or the catalog not read, no link
+  is offered or applied, and a link whose type left the schema, whose type cannot hold a key or
+  whose parameter is not a `String` is ignored (kept in the settings). Two parameters of one query
+  linked to the same type are two choices in the menu ("Between · From", "Between · To"); the
+  tab's form says "Task key · from the node" for the one the node filled, and a write's confirm
+  bar names the values it sends ("With Slug t-103.").
 - A node page's **Questions & actions** menu (⌥↵, `studio_node::ShowStoredQueries`) lists the
   stored queries with a parameter linked to the node's type: questions first, then actions. Choosing
   one opens its tab with `show_node`: the node's key in its parameter, every other input cleared, the
@@ -87,13 +93,28 @@ query code, and keeps the editor and `.gq` files exactly as they were.
   with the view's saved values, in two concurrent stored reads at those snapshots, and shows
   "Outstanding tasks · 5 rows → 4 rows · 1 fewer". A one-commit review says it compares the whole
   branch only. Unknown fork: said, not guessed.
+- **What it depends on, and when it asks again** (`review::answers`). The section's *basis* is
+  typed: the two commits and the watched views with their saved values (`Basis`), compared
+  as values, never as text made of them. It asks for the stored-query catalog whenever a watched
+  view exists (a catalog that failed is read again with each review read, once) and follows
+  three things, each by an event, never by polling: the review's commits (`compare`), the
+  catalog (`SessionEvent::StoredQueriesChanged`) and the settings (a view put in or out of
+  review, or its saved values changed, in any tab). Refreshing writes neither the catalog's nor
+  the settings' state, so it cannot loop on the events it answers. Each basis has an epoch: a
+  reply for an earlier one is dropped, and its reads are cancelled.
+- **A question not asked says why, and why is never guessed.** *Waiting*: the catalog is not read
+  yet (the question is asked when it arrives, even after the review was opened). *The stored
+  queries could not be read*: the catalog failed, which says nothing of the query. *No longer
+  served*: the catalog was read and does not list it. *Changes data*: not asked, ever.
 - A count is the answer's `row_count` when it equals the rows held and is at most 10,000. The
-  difference is shown only when both sides are such counts. An answer past 10,000 rows or too large
-  to read says "more than 10,000 rows"; a read that failed says "not read" (the error is in the
-  tooltip); a query that changes data, or that the graph no longer serves, is not asked and says
-  why. At most 8 saved questions are asked; the rest are counted. Nothing here holds a merge.
-- Limit: Studio cannot see a stored query's text, so a query with a `limit` of its own counts at most
-  that many rows, and its delta says so no more than its rows do.
+  difference is shown only when both sides are such counts, and equal counts say "same count":
+  other rows can have come and gone. An answer past 10,000 rows says "more than 10,000 rows"; one
+  past the bytes a read may be (`ReadError::TooLarge`) says "too large to read" and is never a
+  row count; a read that failed says "not read" (the error is in the tooltip); a cut answer says
+  "cut short". None makes a number. At most 8 saved questions are asked; the rest are counted.
+  Nothing here holds a merge.
+- Limit: Studio cannot see a stored query's text, so a query with a `limit` of its own counts at
+  most that many rows, and its delta says so no more than its rows do.
 
 ## Decisions
 
@@ -122,6 +143,13 @@ wait on E43. Sharing links and review marks between people waits on E42.
   replaces the tab, linked column opens its node), `type_table::node_page` (menu by linked type,
   held page), `review::answers` (both commits, same values, delta only from two whole counts,
   failure, too many, write, one-commit review, same commits not read twice).
+- Follow-up review: tests for a review opened without the catalog (waits, asks for it, answers when
+  it comes, reads it once), a catalog that failed (told apart from a removed query, recovers
+  with the next review read, does not re-read idle), settings that move (saved values re-asked,
+  unrelated settings and links not, unwatch clears), commits that move before replies land
+  (only the later answer shown), `ReadError::TooLarge` never a count, "same count", list hint,
+  queries offered only for links that hold (no schema, wrong type, non-`String`), and two
+  parameters of one type.
 - Offscreen snapshots (`crates/studio/examples/snapshot.rs`) of each step; see the pull request.
 
 ## Corrections
