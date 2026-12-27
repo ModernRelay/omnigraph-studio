@@ -477,7 +477,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body.to_string()))
                     .unwrap())
             }
@@ -649,7 +652,10 @@ mod tests {
             };
             let mut response = Response::builder().status(status);
             if contract {
-                response = response.header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT);
+                response = response.header(
+                    graph_client::CONTRACT_HEADER,
+                    graph_client::Contract::V0_14.header_value(),
+                );
             }
             Ok(response.body(AsyncBody::from(body.to_string())).unwrap())
         });

@@ -15,8 +15,9 @@ Studio is and how to install it: the [README](../README.md). Rules every change 
   Vulkan development packages listed in `.github/workflows/ci.yml`.
 - Or, with Nix on Linux or Apple silicon, `nix develop` for the same toolchain, CMake and system
   libraries, and `nix build` for `result/bin/omnigraph-studio` (`flake.nix`).
-- An Omnigraph server of `v0.14.0` or later (HTTP contract 0.14). Studio refuses a server
-  that speaks another contract, such as Omnigraph 0.13, and its query checks follow `v0.18.1`.
+- An Omnigraph server of `v0.14.0` or later (HTTP contract 0.14, or 1 for a build of
+  Omnigraph's main, spec 065). Studio refuses a server that speaks another contract, such as
+  Omnigraph 0.13, and its query checks follow `v0.18.1`.
 - For the sample graph, the `omnigraph` CLI of `v0.14.0` or later (`graph_store::compat`).
   Omnigraph's installer puts it in `~/.local/bin`:
 
@@ -134,9 +135,12 @@ the data flow and the state model.
 How Studio uses the Omnigraph API, in full (the README has the short form):
 
 - **HTTP only.** No access to graph storage and no engine crate except `omnigraph-compiler`,
-  which is linked for parsing and type checking. Every request sends `omnigraph-http-api: 0.14`,
-  a server that answers with another contract is refused, and a response without the header is
-  treated as having an unknown effect.
+  which is linked for parsing and type checking. A server speaks one contract (0.14, or 1 since
+  Omnigraph's #1796) and refuses a request that names another, so a client reads it from the
+  public `/healthz` before its first protected request and sends exactly that value on every
+  later one (`GraphClient::contract`). A server whose answer names none Studio speaks, by an
+  exact match, is sent nothing protected and is refused with which side is out of date; a
+  response that names another contract, or none, is treated as having an unknown effect.
 - **One commit per view.** A view records the `graph_commit_id` of its first read and passes it
   as `snapshot` on every later read. When the branch head moves, the view shows "Newer data ·
   Refresh" and keeps its data until refreshed.

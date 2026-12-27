@@ -2255,7 +2255,7 @@ mod tests {
                         if rows.get("refused").is_some() {
                             return Ok(Response::builder()
                                 .status(503)
-                                .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                                .header(graph_client::CONTRACT_HEADER, graph_client::Contract::V0_14.header_value())
                                 .body(AsyncBody::from(
                                     r#"{"error":"upstream timeout","code":"internal","disposition":{"effects":"none","action":"retry"}}"#,
                                 ))
@@ -2278,7 +2278,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body.to_string()))
                     .unwrap())
             }
@@ -3164,7 +3167,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3290,7 +3296,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -3837,7 +3846,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -4389,7 +4401,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -4611,7 +4626,10 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -4678,6 +4696,7 @@ mod tests {
                     .parse()
                     .unwrap();
                 connection.update(cx, |c, _| {
+                    c.speaks_for_tests();
                     if n < clean {
                         c.state = ConnectionState::Ready;
                         c.graphs = GraphListing::Listed(Vec::new());
@@ -4788,6 +4807,7 @@ mod tests {
             for c in ConnectionRegistry::global(cx).read(cx).connections.clone() {
                 if c.read(cx).server.cluster.is_some() {
                     c.update(cx, |c, _| {
+                        c.speaks_for_tests();
                         c.state = ConnectionState::Ready;
                         c.graphs = GraphListing::Failed("down".into());
                     });

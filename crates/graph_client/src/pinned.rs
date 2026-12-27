@@ -43,6 +43,17 @@ pub fn floor_document() -> serde_json::Value {
     document
 }
 
+/// The document of the Omnigraph commit that introduced contract 1 (`openapi/contract-1/`): the
+/// tip of omnigraph#1813 on `main`'s #1796, which no release carries yet. Not a pin: the
+/// workspace still links `omnigraph-compiler` at the release (spec 065).
+pub fn contract_1_document() -> serde_json::Value {
+    let text = std::fs::read_to_string(root().join("openapi/contract-1/omnigraph-0ed1c735.json"))
+        .expect("the contract 1 document");
+    let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(document["info"]["version"], "0.19.0");
+    document
+}
+
 #[test]
 fn the_document_is_the_pinned_releases_and_the_only_one() {
     let release = release();

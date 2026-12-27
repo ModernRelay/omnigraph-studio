@@ -7,7 +7,7 @@
 //! `script/check-compat-docs.py`, as are CI's range and the live test's rows, and by tests below
 //! and in `tests/live_compat.rs`. Nothing else types a release number as a claim.
 //!
-//! Every server Studio connects to speaks HTTP contract 0.14 (`graph_client::CONTRACT`), and a
+//! Every server Studio connects to speaks one HTTP contract ([`graph_client::Contract`]): `0.14`, which every release up to 0.18.1 speaks, or `1`, which no release speaks yet (spec 065). Within a contract a
 //! later release adds to it without changing the header: a field an answer may carry, a
 //! parameter a route accepts, a rule a write must meet; and may take it away again (a rule
 //! served in 0.17.0 and not in 0.17.1). Answers are decoded tolerantly whatever the server
@@ -39,6 +39,32 @@ pub const FLOOR: &str = "0.14.0";
 pub const TESTED: &[&str] = &[
     "0.14.0", "0.15.0", "0.16.0", "0.17.0", "0.17.1", "0.18.0", "0.18.1",
 ];
+
+/// A build of Omnigraph that no release carries yet and that speaks a contract no release does,
+/// which Studio has been run against (spec 065). It is not [`TESTED`]: CI runs releases, and this
+/// is a source tree's build, so what Studio claims of it is what the live test and the spec's
+/// validation log record, and no more. When a release carries the contract, it becomes a row of
+/// [`TESTED`] and leaves this table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unreleased {
+    /// The contract it answers in.
+    pub contract: graph_client::Contract,
+    /// What its `/healthz` calls its version.
+    pub version: &'static str,
+    /// The change that introduced the contract.
+    pub source: &'static str,
+    /// The commit whose OpenAPI document `graph_client/openapi/contract-1/` holds.
+    pub commit: &'static str,
+}
+
+/// Every [`Unreleased`] build Studio speaks to. `script/check-compat-docs.py` checks the live
+/// test's rows and the document against it.
+pub const UNRELEASED: &[Unreleased] = &[Unreleased {
+    contract: graph_client::Contract::V1,
+    version: "0.19.0",
+    source: "ModernRelay/omnigraph#1796 and #1813",
+    commit: "0ed1c735",
+}];
 
 /// A server feature Studio uses where the server serves it, and does without otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -205,10 +231,36 @@ impl Mismatch {
     }
 }
 
-/// `major.minor` as the contract header writes it.
-fn contract_number(text: &str) -> Option<(u64, u64)> {
-    let (major, minor) = text.trim().split_once('.')?;
-    Some((major.parse().ok()?, minor.parse().ok()?))
+/// A contract header value as a position among the contracts: the dotted `0.N` form that
+/// Omnigraph wrote until contract 1, and the decimal integer it writes since. Nothing else is a
+/// contract, so `1.0`, `01` and `v1` are none (the server refuses them too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Numbered {
+    /// `0.N`, the form up to `0.14` and the edge builds `0.15` and `0.16`.
+    Dotted(u64),
+    /// `N`, an exact decimal integer from 1 up.
+    Whole(u64),
+}
+
+fn numbered(text: &str) -> Option<Numbered> {
+    let exact = |digits: &str| {
+        let number: u64 = digits.parse().ok()?;
+        (number.to_string() == digits).then_some(number)
+    };
+    match text.split_once('.') {
+        Some(("0", minor)) => exact(minor).map(Numbered::Dotted),
+        Some(_) => None,
+        None => exact(text)
+            .filter(|number| *number >= 1)
+            .map(Numbered::Whole),
+    }
+}
+
+/// The contracts Studio speaks, as a sentence part: `0.14 and 1`.
+fn spoken() -> String {
+    graph_client::Contract::ALL
+        .map(|contract| contract.header_value())
+        .join(" and ")
 }
 
 /// The newest release in [`TESTED`].
@@ -217,14 +269,22 @@ pub fn newest_tested() -> &'static str {
 }
 
 /// What a server that answers contract `served` (the `omnigraph-http-api` header; `None` when it
-/// sent none) is to Studio, which speaks `graph_client::CONTRACT`.
+/// sent none) is to Studio, which speaks every [`graph_client::Contract`].
+///
+/// A value Studio speaks is not a mismatch and has no row here; this says which side is out of
+/// date for the rest, by position: older than the oldest Studio speaks, or between two (an edge
+/// build's `0.15`, which no release served), is the server's to upgrade; newer than the newest is
+/// Studio's.
 pub fn contract_mismatch(served: Option<&str>) -> Mismatch {
-    let ours = graph_client::CONTRACT;
-    let theirs = served.and_then(contract_number);
-    let side = match (theirs, contract_number(ours)) {
-        (Some(theirs), Some(ours)) if theirs < ours => Side::ServerOlder,
-        (Some(theirs), Some(ours)) if theirs > ours => Side::ServerNewer,
-        _ => Side::Unknown,
+    let ours = spoken();
+    let newest = graph_client::Contract::ALL
+        .last()
+        .expect("one contract at least");
+    let newest_ours = numbered(newest.header_value());
+    let side = match served.and_then(numbered) {
+        Some(theirs) if Some(theirs) > newest_ours => Side::ServerNewer,
+        Some(_) => Side::ServerOlder,
+        None => Side::Unknown,
     };
     let served = served.unwrap_or("none");
     let (headline, remedy) = match side {
@@ -619,18 +679,59 @@ mod tests {
     /// Which side is out of date comes from the numbers; each text names both versions and says
     /// what to do.
     #[test]
+    fn an_unreleased_build_is_no_release_and_names_the_contract_no_release_speaks() {
+        for build in UNRELEASED {
+            assert!(!TESTED.contains(&build.version), "{}", build.version);
+            assert!(
+                graph_client::Contract::ALL.contains(&build.contract),
+                "{}",
+                build.version
+            );
+            // A release serves contract 0.14, so a build speaking another is not one of them.
+            assert_ne!(build.contract, graph_client::Contract::V0_14);
+            // Taken for newer than any release tested: Studio works from the contract and the
+            // table, and says it is untested.
+            assert_eq!(
+                ServerFeatures::of(Some(build.version)).standing(),
+                Standing::NewerThanTested
+            );
+        }
+    }
+
+    #[test]
     fn a_contract_mismatch_says_which_side_is_out_of_date() {
         let older = contract_mismatch(Some("0.13"));
         assert_eq!(older.side, Side::ServerOlder);
         assert!(older.headline.contains("0.13") && older.headline.contains("0.14"));
         assert!(older.remedy.contains("upgrade it to Omnigraph 0.14.0"));
-        let newer = contract_mismatch(Some("0.15"));
-        assert_eq!(newer.side, Side::ServerNewer);
-        assert!(newer.headline.contains("0.15") && newer.headline.contains(newest_tested()));
-        assert!(newer.remedy.starts_with("Update Studio"));
-        assert_eq!(contract_mismatch(Some("1.0")).side, Side::ServerNewer);
+        // The edge builds' 0.15 and 0.16 were served by no release, and are before contract 1.
+        let edge = contract_mismatch(Some("0.15"));
+        assert_eq!(edge.side, Side::ServerOlder);
         assert_eq!(contract_mismatch(Some("0.9")).side, Side::ServerOlder);
-        for odd in [None, Some(""), Some("abc"), Some("0")] {
+        let newer = contract_mismatch(Some("2"));
+        assert_eq!(newer.side, Side::ServerNewer);
+        assert!(newer.headline.contains("contract 2") && newer.headline.contains(newest_tested()));
+        assert!(newer.headline.contains("0.14 and 1"), "{}", newer.headline);
+        assert!(newer.remedy.starts_with("Update Studio"));
+        assert_eq!(contract_mismatch(Some("17")).side, Side::ServerNewer);
+        // A contract is exact: no other spelling of one is read as a number.
+        for alias in [
+            "1.0", "01", "v1", " 1", "1,1", "0.014", "0.14.0", "+1", "2.0",
+        ] {
+            assert_eq!(
+                contract_mismatch(Some(alias)).side,
+                Side::Unknown,
+                "{alias:?}"
+            );
+        }
+        for odd in [
+            None,
+            Some(""),
+            Some("abc"),
+            Some("0"),
+            Some("-1"),
+            Some("0."),
+        ] {
             assert_eq!(contract_mismatch(odd).side, Side::Unknown, "{odd:?}");
         }
     }

@@ -23,7 +23,7 @@ use crate::api::{
     QueriesCatalogOutput, QueryRequest, ReadOutput, SchemaOutput, SnapshotOutput,
 };
 use crate::{
-    Answered, ApiError, CONTRACT, CONTRACT_HEADER, IF_GRAPH_COMMIT_HEADER, WriteOutcome,
+    Answered, ApiError, CONTRACT_HEADER, Contract, IF_GRAPH_COMMIT_HEADER, WriteOutcome,
     speaks_contract,
 };
 
@@ -381,7 +381,9 @@ impl std::fmt::Display for ReadError {
             } => write!(
                 f,
                 "The server speaks contract {served}; Studio speaks {}",
-                CONTRACT
+                Contract::ALL
+                    .map(|contract| contract.header_value())
+                    .join(" and ")
             ),
             ReadError::ContractMismatch { served: None } => {
                 write!(f, "The server did not say which contract it speaks")
@@ -411,8 +413,13 @@ pub struct ServerHealth {
 }
 
 impl ServerHealth {
+    /// The contract the server named, when it is one Studio speaks ([`Contract::parse`]).
+    pub fn contract(&self) -> Option<Contract> {
+        self.contract.as_deref().and_then(Contract::parse)
+    }
+
     pub fn contract_supported(&self) -> bool {
-        speaks_contract(self.contract.as_deref())
+        self.contract().is_some()
     }
 }
 
@@ -421,7 +428,10 @@ struct RawResponse {
     /// last word ([`GraphClient::fetch_reading`]).
     carried: Option<Arc<str>>,
     status: StatusCode,
+    /// The contract header the response carried.
     contract: Option<String>,
+    /// The contract the request sent; `None` for a public request, which sends none.
+    sent: Option<Contract>,
     /// `Retry-After` in seconds; the HTTP-date form is not used by Omnigraph.
     retry_after: Option<Duration>,
     headers: HeaderMap,
@@ -577,8 +587,14 @@ pub enum NoAnswer {
     Unsendable(String),
     /// Never reached the server, as it refused the connection: a request is written only on a
     /// connection made (an earlier attempt a client retries is one the server did not process),
-    /// so nothing it asked for was done.
+    /// so nothing it asked for was done. Also a request not made because the server's contract
+    /// could not be read first ([`GraphClient::contract`]): only its public `/healthz` was asked.
     Unreached(String),
+    /// Never sent, as the server answers in a contract Studio does not speak (or in none): a
+    /// protected request names the server's own contract exactly, and a server refuses any other
+    /// before it runs anything, so Studio sends none it cannot name. Nothing it asked for was
+    /// done.
+    Unspoken { served: Option<String> },
     /// It was sent, or may have been, and its answer was lost: a write may have landed.
     Lost(String),
 }
@@ -590,6 +606,7 @@ impl From<NoAnswer> for String {
             | NoAnswer::Unsendable(reason)
             | NoAnswer::Unreached(reason)
             | NoAnswer::Lost(reason) => reason,
+            NoAnswer::Unspoken { served } => ReadError::ContractMismatch { served }.to_string(),
         }
     }
 }
@@ -687,6 +704,14 @@ pub struct GraphClient {
     /// server takes a request with the token held ([`Self::refusal_asked`]). Shared by every
     /// clone.
     refusal_asked: Arc<std::sync::Mutex<Option<u64>>>,
+    /// The contract this client's server speaks, once `/healthz` named one Studio speaks
+    /// ([`Self::contract`]). Shared by every clone, so the whole connection sends one value; it
+    /// belongs to the server, so a client of another server (another origin, another token's
+    /// proxy) holds its own. `None` until read, and again after an answer that is not one
+    /// Studio speaks.
+    contract: Arc<std::sync::RwLock<Option<Contract>>>,
+    /// Held while the contract is read, so concurrent requests ask `/healthz` once.
+    negotiating: Arc<smol::lock::Mutex<()>>,
 }
 
 impl std::fmt::Debug for GraphClient {
@@ -729,6 +754,8 @@ impl GraphClient {
             credential_changes: Arc::default(),
             refusals: Arc::default(),
             refusal_asked: Arc::default(),
+            contract: Arc::default(),
+            negotiating: Arc::default(),
         })
     }
 
@@ -764,9 +791,10 @@ impl GraphClient {
         carried: &Option<Arc<str>>,
         status: StatusCode,
         contract: Option<&str>,
+        sent: Option<Contract>,
     ) {
         if (status.is_success() || status == StatusCode::FORBIDDEN)
-            && speaks_contract(contract)
+            && sent.is_some_and(|sent| speaks_contract(contract, sent))
             && self.graph_of(url).is_some()
             && *carried == self.token()
         {
@@ -814,11 +842,17 @@ impl GraphClient {
     /// Counts a response's 403 to a request on a graph (`graphs/{id}/…` under the root) when
     /// the server sent it (it carries the contract Studio speaks), against the graph its path
     /// names.
-    fn note_refusal(&self, url: &Url, status: StatusCode, headers: &HeaderMap) {
-        let contract = headers
-            .get(CONTRACT_HEADER)
-            .and_then(|value| value.to_str().ok());
-        if status != StatusCode::FORBIDDEN || !speaks_contract(contract) {
+    fn note_refusal(
+        &self,
+        url: &Url,
+        status: StatusCode,
+        headers: &HeaderMap,
+        sent: Option<Contract>,
+    ) {
+        let contract = contract_header(headers);
+        if status != StatusCode::FORBIDDEN
+            || !sent.is_some_and(|sent| speaks_contract(contract.as_deref(), sent))
+        {
             return;
         }
         let Some(graph) = self.graph_of(url) else {
@@ -832,8 +866,9 @@ impl GraphClient {
             .or_default() += 1;
     }
 
-    /// A request to the server as every one is made: with the contract this build speaks and,
-    /// as `carry` says, this client's token, following no redirect, and the token it carries.
+    /// A request to the server as every one is made: a protected one with `contract`, the
+    /// server's own, a public one with none, and, as `carry` says, this client's token,
+    /// following no redirect, and the token it carries.
     /// No route answers with a redirect to follow; a Blob's external reference answers 302 with
     /// a URI Studio shows and never fetches.
     fn request(
@@ -841,12 +876,16 @@ impl GraphClient {
         method: Method,
         url: &Url,
         carry: Carry,
+        contract: Option<Contract>,
     ) -> (http_client::Builder, Option<Arc<str>>) {
         let builder = Request::builder()
             .method(method)
             .uri(url.as_str())
-            .header(CONTRACT_HEADER, CONTRACT)
             .follow_redirects(RedirectPolicy::NoFollow);
+        let builder = match contract {
+            Some(contract) => builder.header(CONTRACT_HEADER, contract.header_value()),
+            None => builder,
+        };
         let carried = match carry {
             Carry::Token => self.token(),
             Carry::Nothing => None,
@@ -870,14 +909,86 @@ impl GraphClient {
         if let Some(why) = self.retired.get() {
             return Err(NoAnswer::Retired(why.clone()));
         }
+        let sent = request.headers().clone();
         let response = self
             .http
             .current()
             .send(request)
             .await
             .map_err(|error| unanswered_by_transport(&error))?;
-        self.note_refusal(url, response.status(), response.headers());
+        let sent = request_contract(&sent);
+        self.note_refusal(url, response.status(), response.headers(), sent);
         Ok(response)
+    }
+
+    /// A client whose server's contract is already read, as a test's fake server's is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn speaking(self, contract: Contract) -> Self {
+        self.note_contract_for_tests(contract);
+        self
+    }
+
+    /// [`Self::speaking`] for a client already held.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn note_contract_for_tests(&self, contract: Contract) {
+        self.note_contract(Some(contract.header_value()));
+    }
+
+    /// The contract this client's server speaks, as `/healthz` last named it and Studio speaks
+    /// it; `None` before the first protected request or health check, and after an answer that
+    /// names none Studio speaks.
+    pub fn contract(&self) -> Option<Contract> {
+        *self
+            .contract
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Takes what a response's contract header says of the server: a contract Studio speaks is
+    /// held, anything else (none, another number, an alternate spelling) is forgotten.
+    fn note_contract(&self, served: Option<&str>) {
+        *self
+            .contract
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = served.and_then(Contract::parse);
+    }
+
+    fn forget_contract(&self) {
+        self.note_contract(None);
+    }
+
+    /// The contract a protected request is sent under. Held once `/healthz` named one; else
+    /// asked of it (a public `GET`, no token, no body, nothing a server acts on), once for
+    /// every request waiting. A server whose answer names no contract Studio speaks gets no
+    /// protected request at all, as it would refuse it before running anything, and the
+    /// refusal would say less than this does.
+    async fn negotiated(&self) -> Result<Contract, NoAnswer> {
+        // A retired client sends nothing, not even the question.
+        if let Some(why) = self.retired.get() {
+            return Err(NoAnswer::Retired(why.clone()));
+        }
+        if let Some(contract) = self.contract() {
+            return Ok(contract);
+        }
+        let _asking = self.negotiating.lock().await;
+        if let Some(contract) = self.contract() {
+            return Ok(contract);
+        }
+        let raw = self
+            .send_public(self.url(&["healthz"], &[]))
+            .await
+            .map_err(NoAnswer::Unreached)?;
+        self.note_contract(raw.contract.as_deref());
+        match (self.contract(), raw.contract) {
+            (Some(contract), _) => Ok(contract),
+            // An error without the header came from something between Studio and the server (a
+            // gateway), which says nothing of the contract ([`check_contract`]).
+            (None, None) if !raw.status.is_success() => Err(NoAnswer::Unreached(format!(
+                "something between Studio and the server answered {}",
+                raw.status
+            ))),
+            (None, served) => Err(NoAnswer::Unspoken { served }),
+        }
     }
 
     /// The server's transport as one client, for requests to the server's address that are not
@@ -903,7 +1014,9 @@ impl GraphClient {
             .0
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = http;
-        // What was read, or failed, through the old transport is read again through this one.
+        // What was read, or failed, through the old transport is read again through this one,
+        // and the server behind it may speak another contract.
+        self.forget_contract();
         self.credential_changes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1213,7 +1326,8 @@ impl GraphClient {
     /// so none is shown to whatever is between Studio and the server at every check, and none
     /// is waited for ([`Self::fresh_token`]).
     async fn send_public(&self, url: Url) -> Result<RawResponse, String> {
-        self.send_now(
+        self.send_under(
+            None,
             Method::GET,
             url,
             None,
@@ -1241,8 +1355,31 @@ impl GraphClient {
         limit: BodyLimit,
         carry: Carry,
     ) -> Result<RawResponse, NoAnswer> {
+        // A protected request names the server's contract, read before it from the public
+        // `/healthz`; one the server would refuse for it is not sent.
+        let sent = match carry {
+            Carry::Token => Some(self.negotiated().await?),
+            Carry::Nothing => None,
+        };
+        self.send_under(sent, method, url, body, headers, timeout, limit, carry)
+            .await
+    }
+
+    /// [`Self::send_now`] under `sent`, the contract it names (none for a public request).
+    #[expect(clippy::too_many_arguments)]
+    async fn send_under(
+        &self,
+        sent: Option<Contract>,
+        method: Method,
+        url: Url,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        limit: BodyLimit,
+        carry: Carry,
+    ) -> Result<RawResponse, NoAnswer> {
         let head = method == Method::HEAD;
-        let (builder, carried) = self.request(method, &url, carry);
+        let (builder, carried) = self.request(method, &url, carry, sent);
         let mut builder = builder.timeout(timeout);
         // A body is JSON unless the caller names its type: a Blob put's is raw bytes.
         if body.is_some()
@@ -1260,11 +1397,7 @@ impl GraphClient {
             .map_err(|error| NoAnswer::Unsendable(error.to_string()))?;
         let response = self.dispatch(&url, request).await?;
         let status = response.status();
-        let contract = response
-            .headers()
-            .get(CONTRACT_HEADER)
-            .and_then(|value: &HeaderValue| value.to_str().ok())
-            .map(str::to_owned);
+        let contract = contract_header(response.headers());
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -1286,11 +1419,20 @@ impl GraphClient {
         let bytes = read_body(response.into_body(), skip, keep, length)
             .await
             .map_err(|error| NoAnswer::Lost(describe_transport(&error.into())))?;
-        self.note_answer(&url, &carried, status, contract.as_deref());
+        self.note_answer(&url, &carried, status, contract.as_deref(), sent);
+        // A server that now answers in another contract (upgraded, or another behind the
+        // address) is asked again before the next request.
+        if let Some(sent) = sent
+            && !speaks_contract(contract.as_deref(), sent)
+            && contract.is_some()
+        {
+            self.forget_contract();
+        }
         Ok(RawResponse {
             carried,
             status,
             contract,
+            sent,
             retry_after,
             headers,
             body: bytes,
@@ -1368,7 +1510,7 @@ impl GraphClient {
                     Carry::Token,
                 )
                 .await
-                .map_err(|no| ReadError::Transport(no.into()))?
+                .map_err(read_failure)?
             };
             // A read changes nothing, so a rate-limited one waits as asked and goes again.
             if raw.status == StatusCode::TOO_MANY_REQUESTS && retries < READ_RETRIES {
@@ -1684,6 +1826,7 @@ impl GraphClient {
     pub async fn health(&self) -> Result<ServerHealth, ReadError> {
         let url = self.url(&["healthz"], &[]);
         let raw = self.send_public(url).await.map_err(ReadError::Transport)?;
+        self.note_contract(raw.contract.as_deref());
         if !raw.status.is_success() {
             return Err(refusal(&raw));
         }
@@ -2089,7 +2232,14 @@ fn json<T: Serialize>(value: &T) -> Vec<u8> {
 /// not reach the server. An answer naming another contract is a server Studio cannot read.
 fn check_contract(raw: &RawResponse) -> Result<(), ReadError> {
     match raw.contract.as_deref() {
-        served if speaks_contract(served) => Ok(()),
+        served
+            if raw.sent.map_or_else(
+                || served.and_then(Contract::parse).is_some(),
+                |sent| speaks_contract(served, sent),
+            ) =>
+        {
+            Ok(())
+        }
         None if !raw.status.is_success() => Err(ReadError::Transport(format!(
             "something between Studio and the server answered {}",
             raw.status
@@ -2163,9 +2313,10 @@ fn summary(raw: &RawResponse) -> ApiErrorSummary {
 pub fn judge_write<'a>(
     status: StatusCode,
     contract: Option<&str>,
+    sent: Contract,
     body: &'a [u8],
 ) -> Answered<&'a [u8]> {
-    let contract_ok = speaks_contract(contract);
+    let contract_ok = speaks_contract(contract, sent);
     if status.is_success() {
         if !contract_ok {
             return Answered::Unknown {
@@ -2228,7 +2379,12 @@ struct Stated {
 /// [`judge_write`], with a committed write's body read as `T`; one that cannot be read is
 /// unknown.
 fn classify_write<T: DeserializeOwned>(raw: RawResponse) -> WriteOutcome<T> {
-    match judge_write(raw.status, raw.contract.as_deref(), &raw.body) {
+    let Some(sent) = raw.sent else {
+        return WriteOutcome::Unknown {
+            reason: "the write was sent under no contract".into(),
+        };
+    };
+    match judge_write(raw.status, raw.contract.as_deref(), sent, &raw.body) {
         Answered::Committed(body) => match serde_json::from_slice(body) {
             Ok(value) => WriteOutcome::Committed(value),
             Err(error) => WriteOutcome::Unknown {
@@ -2289,7 +2445,46 @@ fn unanswered<T>(no: NoAnswer) -> WriteOutcome<T> {
             WriteOutcome::NotSent { reason }
         }
         NoAnswer::Lost(reason) => WriteOutcome::Unknown { reason },
+        unspoken @ NoAnswer::Unspoken { .. } => WriteOutcome::NotSent {
+            reason: unspoken.into(),
+        },
     }
+}
+
+/// A read with no answer, as its error.
+fn read_failure(no: NoAnswer) -> ReadError {
+    match no {
+        NoAnswer::Unspoken { served } => ReadError::ContractMismatch { served },
+        other => ReadError::Transport(other.into()),
+    }
+}
+
+/// The contract header a response carries, as the one value it must be: `None` when there is
+/// none, and, when there are several or one that is not plain text, text that names no
+/// contract, so that none of them is taken for the first, or for what it looks like. The server
+/// writes exactly one.
+fn contract_header(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(CONTRACT_HEADER).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return Some(
+            headers
+                .get_all(CONTRACT_HEADER)
+                .iter()
+                .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    Some(String::from_utf8_lossy(first.as_bytes()).into_owned())
+}
+
+/// The contract a request's headers sent, when it is one Studio speaks.
+fn request_contract(headers: &HeaderMap) -> Option<Contract> {
+    headers
+        .get(CONTRACT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(Contract::parse)
 }
 
 /// The least of an error answer's body a read keeps, whatever it asked for of the value.
@@ -2453,7 +2648,9 @@ mod tests {
     }
 
     fn client(http: Arc<dyn HttpClient>) -> GraphClient {
-        GraphClient::new("http://127.0.0.1:8787", Some("t".into()), http).unwrap()
+        GraphClient::new("http://127.0.0.1:8787", Some("t".into()), http)
+            .unwrap()
+            .speaking(Contract::V0_14)
     }
 
     /// A loopback address is this machine's, by its host; a name that only begins like one is
@@ -2512,7 +2709,7 @@ mod tests {
                     if path.ends_with("/older/schema") {
                         builder = builder.header(CONTRACT_HEADER, "0.13");
                     } else if !path.ends_with("/plain/schema") {
-                        builder = builder.header(CONTRACT_HEADER, CONTRACT);
+                        builder = builder.header(CONTRACT_HEADER, Contract::V0_14.header_value());
                     }
                     Ok(builder
                         .body(AsyncBody::from(r#"{"error":"denied"}"#))
@@ -2520,7 +2717,8 @@ mod tests {
                 }
             }),
         )
-        .unwrap();
+        .unwrap()
+        .speaking(Contract::V0_14);
         block_on(held.graphs()).ok();
         block_on(held.discover_graphs()).ok();
         block_on(held.schema("plain")).ok();
@@ -2580,7 +2778,8 @@ mod tests {
             let body = error(effects);
             match judge_write(
                 StatusCode::from_u16(status).unwrap(),
-                Some(crate::CONTRACT),
+                Some(crate::Contract::V0_14.header_value()),
+                Contract::V0_14,
                 body.as_bytes(),
             ) {
                 Answered::Committed(_) => "committed",
@@ -2615,7 +2814,8 @@ mod tests {
         let unread = r#"{"error":"no","code":"conflict","disposition":{"action":"fix","effects":"none"},"merge_conflicts":[{"entity_kind":"hyperedge","type_name":"T","kind":"later","message":"m"}]}"#;
         match judge_write(
             StatusCode::CONFLICT,
-            Some(crate::CONTRACT),
+            Some(crate::Contract::V0_14.header_value()),
+            Contract::V0_14,
             unread.as_bytes(),
         ) {
             Answered::Refused(refusal) => assert_eq!(refusal.body.error, "no"),
@@ -2624,7 +2824,12 @@ mod tests {
         // Without the contract header the server did not answer, whatever the body says.
         let body = error(Some("none"));
         assert!(matches!(
-            judge_write(StatusCode::INTERNAL_SERVER_ERROR, None, body.as_bytes()),
+            judge_write(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                Contract::V0_14,
+                body.as_bytes()
+            ),
             Answered::Unknown { .. }
         ));
     }
@@ -2633,26 +2838,65 @@ mod tests {
     /// call is made once, a conditional write both ways, against a server that records what it
     /// was sent, and each request's path is matched to the contract's paths, a `{…}` standing for
     /// one segment.
-    /// Every request carries the token but the public routes', which take none.
+    /// Every request carries the token but the public routes', which take none, and the contract
+    /// the server speaks but the public routes', which name none. Under every contract Studio
+    /// speaks, against that contract's document: each query parameter is one the operation
+    /// declares and each body field one its request names, since a server of contract 1 refuses
+    /// a request with a stray one before it runs.
     #[test]
     fn every_route_the_client_calls_is_in_the_contract() {
-        let sent: Arc<std::sync::Mutex<Vec<(String, String, bool)>>> = Arc::default();
+        for (contract, document) in [
+            (
+                Contract::V0_14,
+                serde_json::from_str::<Value>(&crate::pinned::document()).unwrap(),
+            ),
+            (Contract::V1, crate::pinned::contract_1_document()),
+        ] {
+            every_route_is_in(contract, &document);
+        }
+    }
+
+    /// What one request was: method, path, query names, body, whether it carried a token and
+    /// the contract header it sent.
+    type Seen = (String, String, Vec<String>, Vec<u8>, bool, Option<String>);
+
+    fn every_route_is_in(contract: Contract, document: &Value) {
+        let sent: Arc<std::sync::Mutex<Vec<Seen>>> = Arc::default();
         let log = sent.clone();
         let http = FakeHttpClient::create(move |request| {
-            log.lock().unwrap().push((
-                request.method().as_str().to_ascii_lowercase(),
-                request.uri().path().to_owned(),
-                request.headers().contains_key("authorization"),
-            ));
+            let log = log.clone();
             async move {
+                let method = request.method().as_str().to_ascii_lowercase();
+                let path = request.uri().path().to_owned();
+                let names = request
+                    .uri()
+                    .query()
+                    .map(|query| {
+                        query
+                            .split('&')
+                            .map(|pair| pair.split('=').next().unwrap_or_default().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let carried = request.headers().contains_key("authorization");
+                let named = request
+                    .headers()
+                    .get(CONTRACT_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let mut body = Vec::new();
+                request.into_body().read_to_end(&mut body).await.unwrap();
+                log.lock()
+                    .unwrap()
+                    .push((method, path, names, body, carried, named));
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, contract.header_value())
                     .body(AsyncBody::from("{}"))
                     .unwrap())
             }
         });
-        let at = client(http);
+        let at = client(http).speaking(contract);
         let graph = "knowledge";
         let cell = BlobCell {
             edge: false,
@@ -2729,8 +2973,8 @@ mod tests {
             let _ = at.blob_clear(graph, "main", &cell, None).await;
         });
 
-        let contract: Value = serde_json::from_str(&crate::pinned::document()).unwrap();
-        let paths = contract["paths"].as_object().expect("paths");
+        let paths = document["paths"].as_object().expect("paths");
+        let schemas = &document["components"]["schemas"];
         let same_route = |template: &str, path: &str| {
             let (template, path) = (template.split('/'), path.split('/'));
             template.clone().count() == path.clone().count()
@@ -2738,20 +2982,283 @@ mod tests {
                     .zip(path)
                     .all(|(part, segment)| part.starts_with('{') || part == segment)
         };
+        // A `$ref` resolved in the document's own parameters and schemas.
+        let resolve = |node: &Value| -> Value {
+            match node["$ref"].as_str() {
+                Some(reference) => document
+                    .pointer(reference.trim_start_matches('#'))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                None => node.clone(),
+            }
+        };
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 28, "one request per call: {sent:?}");
-        for (method, path, carried) in sent.iter() {
+        // Not vacuous: the parameters and fields that were compared.
+        let (mut compared_parameters, mut compared_fields) = (0, 0);
+        for (method, path, names, body, carried, named) in sent.iter() {
             let public = path.ends_with("/healthz");
             assert_eq!(*carried, !public, "{method} {path} and the token");
+            // A protected request names the server's contract; a public one names none.
+            assert_eq!(
+                named.as_deref(),
+                (!public).then_some(contract.header_value()),
+                "{method} {path} and the contract"
+            );
+            let operation = paths
+                .iter()
+                .find(|(template, operations)| {
+                    same_route(template, path) && operations.get(method).is_some()
+                })
+                .map(|(_, operations)| &operations[method])
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} {path} is not a route of the contract",
+                        method.to_uppercase()
+                    )
+                });
+            let declared: Vec<String> = operation["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(&resolve)
+                .filter(|parameter| parameter["in"] == "query")
+                .filter_map(|parameter| parameter["name"].as_str().map(str::to_owned))
+                .collect();
+            for name in names {
+                compared_parameters += 1;
+                assert!(
+                    declared.contains(name),
+                    "{} {path}?{name}: the contract declares {declared:?}",
+                    method.to_uppercase()
+                );
+            }
+            let request = &operation["requestBody"]["content"]["application/json"]["schema"];
+            if let (false, Ok(Value::Object(fields)), Some(name)) = (
+                body.is_empty(),
+                serde_json::from_slice::<Value>(body),
+                request["$ref"]
+                    .as_str()
+                    .and_then(|reference| reference.rsplit('/').next()),
+            ) {
+                let properties = schemas[name]["properties"].as_object().expect("properties");
+                for field in fields.keys() {
+                    compared_fields += 1;
+                    assert!(
+                        properties.contains_key(field),
+                        "{} {path}: {name} has no field {field}",
+                        method.to_uppercase()
+                    );
+                }
+            }
+        }
+        assert!(
+            compared_parameters > 15 && compared_fields > 10,
+            "{compared_parameters} {compared_fields}"
+        );
+    }
+
+    /// A server, as far as the contract goes: it answers every request with the contract header
+    /// values currently set (none, one, or several), and records each request's path, the
+    /// contract it sent and whether it carried a token.
+    #[allow(clippy::type_complexity)]
+    fn speaking_server(
+        served: &[&'static str],
+    ) -> (
+        Arc<dyn HttpClient>,
+        Arc<std::sync::Mutex<Vec<&'static str>>>,
+        Arc<std::sync::Mutex<Vec<(String, Option<String>, bool)>>>,
+    ) {
+        let served = Arc::new(std::sync::Mutex::new(served.to_vec()));
+        let seen: Arc<std::sync::Mutex<Vec<(String, Option<String>, bool)>>> = Arc::default();
+        let (answering, log) = (served.clone(), seen.clone());
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_owned();
+            log.lock().unwrap().push((
+                format!("{} {path}", request.method()),
+                request
+                    .headers()
+                    .get(CONTRACT_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+                request.headers().contains_key("authorization"),
+            ));
+            let served = answering.lock().unwrap().clone();
+            async move {
+                let mut builder = Response::builder().status(200);
+                for value in served {
+                    builder = builder.header(CONTRACT_HEADER, value);
+                }
+                let body = if path.ends_with("/healthz") {
+                    r#"{"status":"ok","version":"0.19.0","internal_schema_version":20}"#
+                } else if path.ends_with("/graphs") {
+                    r#"{"graphs":[]}"#
+                } else {
+                    CHANGE
+                };
+                Ok(builder.body(AsyncBody::from(body)).unwrap())
+            }
+        });
+        (http, served, seen)
+    }
+
+    /// A client holds no contract of its own: it asks the server's public `/healthz` before its
+    /// first protected request, once, and sends the contract the server named, to the letter,
+    /// whichever of the contracts Studio speaks that is. Nothing public carries a token or a
+    /// contract.
+    #[test]
+    fn a_client_names_the_contract_its_server_speaks() {
+        for contract in Contract::ALL {
+            let (http, _, seen) = speaking_server(&[contract.header_value()]);
+            let at = GraphClient::new("http://127.0.0.1:8787", Some("t".into()), http).unwrap();
+            assert_eq!(at.contract(), None, "before any request");
+            block_on(at.graphs()).unwrap();
+            block_on(at.graphs()).unwrap();
+            assert_eq!(at.contract(), Some(contract));
+            let value = Some(contract.header_value().to_owned());
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [
+                    ("GET /healthz".to_owned(), None, false),
+                    ("GET /graphs".to_owned(), value.clone(), true),
+                    ("GET /graphs".to_owned(), value.clone(), true),
+                ],
+                "{contract}: asked once, then sent"
+            );
+            // A write is sent under it as well, and judged by it.
+            let outcome = block_on(at.mutate("g", &ChangeRequest::default(), None));
+            assert!(matches!(outcome, WriteOutcome::Committed(_)), "{outcome:?}");
+            assert_eq!(seen.lock().unwrap().last().unwrap().1, value);
+        }
+    }
+
+    /// A server whose contract is none Studio speaks, or is said in no way Studio takes for one
+    /// (none, another number, an alternate spelling of one, a repeated value, a list), is sent
+    /// nothing protected: no token, no body, no write. Only the public `/healthz` is asked, and
+    /// the read says which contract it got; the write says nothing was sent.
+    #[test]
+    fn a_server_in_no_contract_studio_speaks_is_sent_nothing_protected() {
+        let cases: &[&[&'static str]] = &[
+            &[],
+            &["0.13"],
+            &["0.15"],
+            &["0.16"],
+            &["2"],
+            &["1.0"],
+            &["01"],
+            &["v1"],
+            &["0.14.0"],
+            &["0.014"],
+            &[""],
+            &["1, 1"],
+            &["1", "1"],
+            &["0.14", "1"],
+            &["1", "0.14"],
+        ];
+        for served in cases {
+            let (http, _, seen) = speaking_server(served);
+            let at = GraphClient::new("http://127.0.0.1:8787", Some("t".into()), http).unwrap();
+            let want = match served {
+                [] => None,
+                [one] => Some((*one).to_owned()),
+                several => Some(several.join(", ")),
+            };
+            match block_on(at.schema("g")) {
+                Err(ReadError::ContractMismatch { served: got }) => {
+                    assert_eq!(got, want, "{served:?}")
+                }
+                other => panic!("{served:?}: {other:?}"),
+            }
+            assert!(matches!(
+                block_on(at.mutate("g", &ChangeRequest::default(), None)),
+                WriteOutcome::NotSent { .. }
+            ));
+            assert!(block_on(at.discover_graphs()).is_err());
+            assert_eq!(at.contract(), None, "{served:?}");
+            let seen = seen.lock().unwrap();
             assert!(
-                paths
-                    .iter()
-                    .any(|(template, operations)| same_route(template, path)
-                        && operations.get(method).is_some()),
-                "{} {path} is not a route of the contract",
-                method.to_uppercase()
+                seen.iter()
+                    .all(|(request, sent, token)| request == "GET /healthz"
+                        && sent.is_none()
+                        && !token),
+                "{served:?}: {seen:?}"
             );
         }
+    }
+
+    /// A server that answers a protected request in another contract than it was sent under (it
+    /// was upgraded, or another is behind the address) is not read: the read fails with what it
+    /// said, the contract held is forgotten, and the next request asks `/healthz` again and is
+    /// sent under the new one. A write that meets it is never sent again by the client: its
+    /// outcome is unknown, settled by reading history.
+    #[test]
+    fn a_server_that_changes_contract_is_asked_again_and_a_write_is_not_resent() {
+        let (http, served, seen) = speaking_server(&["0.14"]);
+        let at = GraphClient::new("http://127.0.0.1:8787", Some("t".into()), http).unwrap();
+        block_on(at.graphs()).unwrap();
+        assert_eq!(at.contract(), Some(Contract::V0_14));
+        *served.lock().unwrap() = vec!["1"];
+        match block_on(at.graphs()) {
+            Err(ReadError::ContractMismatch { served: Some(got) }) => assert_eq!(got, "1"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(at.contract(), None, "forgotten");
+        block_on(at.graphs()).unwrap();
+        assert_eq!(at.contract(), Some(Contract::V1));
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap().1.as_deref(),
+            Some("1"),
+            "sent under the new contract"
+        );
+
+        *served.lock().unwrap() = vec!["0.14"];
+        let before = seen.lock().unwrap().len();
+        let outcome = block_on(at.mutate("g", &ChangeRequest::default(), None));
+        assert!(
+            matches!(outcome, WriteOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        let sent = seen.lock().unwrap();
+        let writes = sent[before..]
+            .iter()
+            .filter(|(request, ..)| request == "POST /graphs/g/mutate")
+            .count();
+        assert_eq!(writes, 1, "a write is sent once: {sent:?}");
+    }
+
+    /// Requests waiting together on a server not yet heard from ask `/healthz` once.
+    #[test]
+    fn concurrent_requests_ask_the_contract_once() {
+        let (http, _, seen) = speaking_server(&["1"]);
+        let at = GraphClient::new("http://127.0.0.1:8787", Some("t".into()), http).unwrap();
+        block_on(async {
+            let (a, b, c) = futures::join!(at.graphs(), at.discover_graphs(), at.schema("g"));
+            a.unwrap();
+            b.ok();
+            c.ok();
+        });
+        let asked = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(request, ..)| request == "GET /healthz")
+            .count();
+        assert_eq!(asked, 1);
+    }
+
+    /// The contract strings are exact: only the two values parse, and the header value is the
+    /// one the engine writes.
+    #[test]
+    fn a_contract_is_matched_exactly() {
+        assert_eq!(Contract::parse("0.14"), Some(Contract::V0_14));
+        assert_eq!(Contract::parse("1"), Some(Contract::V1));
+        for other in [
+            "", " 1", "1 ", "01", "1.0", "v1", "2", "0", "0.15", "0.14.0", "0.140", "0.13", "1,1",
+            "١",
+        ] {
+            assert_eq!(Contract::parse(other), None, "{other:?}");
+        }
+        assert_eq!(Contract::ALL.map(|c| c.to_string()), ["0.14", "1"]);
     }
 
     /// A read of changes, which the server works out whole whatever the page, waits as long as a
@@ -2773,7 +3280,7 @@ mod tests {
             async move {
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from("{}"))
                     .unwrap())
             }
@@ -2853,7 +3360,7 @@ mod tests {
                 log.lock().unwrap().push(token);
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from("{}"))
                     .unwrap())
             }
@@ -2889,7 +3396,7 @@ mod tests {
                 log.lock().unwrap().push(token);
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from("{}"))
                     .unwrap())
             }
@@ -3094,7 +3601,7 @@ mod tests {
                 let status = if token == "Bearer t" { 401 } else { 200 };
                 Ok(Response::builder()
                     .status(status)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from(
                         r#"{"schema_source": "node A {\n  slug: String @key\n}\n"}"#,
                     ))
@@ -3124,7 +3631,7 @@ mod tests {
         let http = FakeHttpClient::create(|_| async {
             Ok(Response::builder()
                 .status(200)
-                .header(CONTRACT_HEADER, CONTRACT)
+                .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                 .body(AsyncBody::from("{}"))
                 .unwrap())
         });
@@ -3209,7 +3716,7 @@ mod tests {
                 }
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from("{}"))
                     .unwrap())
             }
@@ -3307,7 +3814,7 @@ mod tests {
                 Ok(Response::builder()
                     .status(429)
                     .header("retry-after", "30")
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from("{}"))
                     .unwrap())
             }
@@ -3345,7 +3852,7 @@ mod tests {
                 async move {
                     Ok(Response::builder()
                         .status(200)
-                        .header(CONTRACT_HEADER, CONTRACT)
+                        .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                         .body(AsyncBody::from("{}"))
                         .unwrap())
                 }
@@ -3367,10 +3874,14 @@ mod tests {
         let changes = held.credential_changes();
         held.set_http(answering("new", seen.clone()));
         assert_eq!(other.credential_changes(), changes + 1);
+        // Another transport may reach another server: its contract is read again, once.
         block_on(other.schema("g")).ok();
         block_on(held.schema("g")).ok();
         assert!(to_service());
-        assert_eq!(*seen.lock().unwrap(), ["old", "old", "new", "new", "new"]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["old", "old", "new", "new", "new", "new"]
+        );
 
         held.retire("the target is gone".into());
         assert_eq!(other.credential_changes(), changes + 2);
@@ -3387,8 +3898,8 @@ mod tests {
         assert!(to_service(), "the transport still sends");
         assert_eq!(
             seen.lock().unwrap().len(),
-            6,
-            "the retired client sent nothing"
+            7,
+            "the retired client sent nothing but the sign-in's request"
         );
     }
 
@@ -3403,7 +3914,7 @@ mod tests {
             client(FakeHttpClient::create(move |_| async move {
                 let mut response = Response::builder().status(status);
                 if contract {
-                    response = response.header(CONTRACT_HEADER, CONTRACT);
+                    response = response.header(CONTRACT_HEADER, Contract::V0_14.header_value());
                 }
                 Ok(response.body(AsyncBody::from(r#"{"graphs":[]}"#)).unwrap())
             }))
@@ -3435,7 +3946,7 @@ mod tests {
             async move {
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from("{}"))
                     .unwrap())
             }
@@ -3457,7 +3968,7 @@ mod tests {
             async move {
                 Ok(Response::builder()
                     .status(401)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .header("www-authenticate", r#"Bearer error="invalid_token""#)
                     .body(AsyncBody::from(
                         r#"{"error":"unauthorized","code":"unauthorized","disposition":{"execution":"not_started","effects":"none","action":"fix"}}"#,
@@ -3489,7 +4000,7 @@ mod tests {
             FakeHttpClient::create(move |_| async move {
                 Ok(Response::builder()
                     .status(status)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .header("www-authenticate", challenge)
                     .body(AsyncBody::from(
                         r#"{"error":"server words","code":"unauthorized","disposition":{"execution":"not_started","effects":"none","action":"fix"}}"#,
@@ -3503,7 +4014,8 @@ mod tests {
                 token.map(str::to_owned),
                 answering(status, challenge),
             )
-            .unwrap();
+            .unwrap()
+            .speaking(Contract::V0_14);
             let read = match block_on(client.schema("g")) {
                 Err(ReadError::Refused(summary)) => summary.unauthorized,
                 other => panic!("{other:?}"),
@@ -3599,7 +4111,9 @@ mod tests {
         let http: Arc<dyn HttpClient> =
             Arc::new(reqwest_client::ReqwestClient::user_agent("studio-test").unwrap());
         let write = |base: &str| {
-            let client = GraphClient::new(base, Some("t".into()), http.clone()).unwrap();
+            let client = GraphClient::new(base, Some("t".into()), http.clone())
+                .unwrap()
+                .speaking(Contract::V0_14);
             block_on(client.mutate("g", &ChangeRequest::default(), None))
         };
         // `.invalid` never resolves (RFC 6761).
@@ -3682,7 +4196,7 @@ mod tests {
                 };
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from(answer))
                     .unwrap())
             }
@@ -3740,11 +4254,13 @@ mod tests {
 
     #[test]
     fn a_committed_write_needs_the_contract_header() {
-        let outcome = block_on(client(respond(200, Some(CONTRACT), CHANGE)).mutate(
-            "g",
-            &ChangeRequest::default(),
-            None,
-        ));
+        let outcome = block_on(
+            client(respond(200, Some(Contract::V0_14.header_value()), CHANGE)).mutate(
+                "g",
+                &ChangeRequest::default(),
+                None,
+            ),
+        );
         assert!(matches!(outcome, WriteOutcome::Committed(_)));
 
         let outcome = block_on(client(respond(200, None, CHANGE)).mutate(
@@ -3762,7 +4278,7 @@ mod tests {
         let outcome = block_on(
             client(respond(
                 200,
-                Some(CONTRACT),
+                Some(Contract::V0_14.header_value()),
                 r#"{"uri":"s3://graphs/g","name":"feature","actor_id":"act-dev"}"#,
             ))
             .delete_branch("g", "feature"),
@@ -3774,8 +4290,10 @@ mod tests {
         assert_eq!(receipt.uri, "s3://graphs/g");
         assert_eq!(receipt.actor_id.as_deref(), Some("act-dev"));
 
-        let outcome =
-            block_on(client(respond(200, Some(CONTRACT), "{}")).delete_branch("g", "feature"));
+        let outcome = block_on(
+            client(respond(200, Some(Contract::V0_14.header_value()), "{}"))
+                .delete_branch("g", "feature"),
+        );
         assert!(
             matches!(outcome, WriteOutcome::Unknown { .. }),
             "{outcome:?}"
@@ -3785,11 +4303,13 @@ mod tests {
     #[test]
     fn a_refusal_carries_the_servers_reason() {
         let body = r#"{"error":"graph commit moved","code":"precondition_failed","disposition":{"action":"refresh","effects":"none"},"precondition_failure":{"expected":"a","actual":"b"}}"#;
-        let outcome = block_on(client(respond(412, Some(CONTRACT), body)).mutate(
-            "g",
-            &ChangeRequest::default(),
-            Some("a"),
-        ));
+        let outcome = block_on(
+            client(respond(412, Some(Contract::V0_14.header_value()), body)).mutate(
+                "g",
+                &ChangeRequest::default(),
+                Some("a"),
+            ),
+        );
         match outcome {
             WriteOutcome::Refused(error) => {
                 assert_eq!(error.status, 412);
@@ -3819,7 +4339,7 @@ mod tests {
     fn a_refused_commit_comparison_names_its_reason() {
         use crate::api::{ChangeDiffRefusalOutput, ChangeDiffRefusalReason};
         let refused = |body: &'static str| {
-            let client = client(respond(409, Some(CONTRACT), body));
+            let client = client(respond(409, Some(Contract::V0_14.header_value()), body));
             match block_on(client.commit_changes("g", "c0", None, 10)) {
                 Err(ReadError::Refused(summary)) => (
                     summary.message,
@@ -3870,7 +4390,8 @@ mod tests {
     fn a_merge_preview_reads_the_outcome_or_the_conflicts() {
         let merges = r#"{"source":"feature","target":"main","outcome":"fast_forward","commit":null,"dry_run":true}"#;
         let preview = block_on(
-            client(respond(200, Some(CONTRACT), merges)).merge_preview("g", "feature", "main"),
+            client(respond(200, Some(Contract::V0_14.header_value()), merges))
+                .merge_preview("g", "feature", "main"),
         );
         assert!(matches!(
             preview,
@@ -3880,7 +4401,12 @@ mod tests {
         ));
         let conflicts = r#"{"error":"merge conflicts","code":"conflict","merge_conflicts":[{"entity_kind":"node","type_name":"Person","kind":"divergent_update","message":"changed on both","entity_id":"p1"}]}"#;
         let preview = block_on(
-            client(respond(409, Some(CONTRACT), conflicts)).merge_preview("g", "feature", "main"),
+            client(respond(
+                409,
+                Some(Contract::V0_14.header_value()),
+                conflicts,
+            ))
+            .merge_preview("g", "feature", "main"),
         );
         match preview {
             Ok(MergePreview::Conflicts(conflicts)) => {
@@ -3889,8 +4415,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let refused = block_on(
-            client(respond(403, Some(CONTRACT), r#"{"error":"denied"}"#))
-                .merge_preview("g", "feature", "main"),
+            client(respond(
+                403,
+                Some(Contract::V0_14.header_value()),
+                r#"{"error":"denied"}"#,
+            ))
+            .merge_preview("g", "feature", "main"),
         );
         assert!(matches!(refused, Err(ReadError::Refused(summary)) if summary.status == 403));
     }
@@ -3898,11 +4428,12 @@ mod tests {
     #[test]
     fn a_server_error_on_a_write_is_unknown() {
         let outcome = block_on(
-            client(respond(500, Some(CONTRACT), r#"{"error":"boom"}"#)).mutate(
-                "g",
-                &ChangeRequest::default(),
-                None,
-            ),
+            client(respond(
+                500,
+                Some(Contract::V0_14.header_value()),
+                r#"{"error":"boom"}"#,
+            ))
+            .mutate("g", &ChangeRequest::default(), None),
         );
         assert!(matches!(outcome, WriteOutcome::Unknown { .. }));
     }
@@ -3919,7 +4450,14 @@ mod tests {
         };
         let read = |code: &str| {
             let json_body: &'static str = Box::leak(body(code).into_boxed_str());
-            match block_on(client(respond(409, Some(CONTRACT), json_body)).branches("g")) {
+            match block_on(
+                client(respond(
+                    409,
+                    Some(Contract::V0_14.header_value()),
+                    json_body,
+                ))
+                .branches("g"),
+            ) {
                 Err(ReadError::Refused(summary)) => summary,
                 other => panic!("{other:?}"),
             }
@@ -3931,7 +4469,11 @@ mod tests {
 
         let write = |code: &str| {
             let json_body: &'static str = Box::leak(body(code).into_boxed_str());
-            let client = client(respond(409, Some(CONTRACT), json_body));
+            let client = client(respond(
+                409,
+                Some(Contract::V0_14.header_value()),
+                json_body,
+            ));
             match block_on(client.mutate("g", &ChangeRequest::default(), None)) {
                 WriteOutcome::Refused(error) => error,
                 other => panic!("{other:?}"),
@@ -3955,7 +4497,7 @@ mod tests {
             async move {
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from(
                         r#"{"graph_id":"g","actor_id":"act-ada","graph_wide":["read"],"branch":"main","target_branch":"fix","actions":["read","change","branch_create","later"]}"#,
                     ))
@@ -4002,7 +4544,10 @@ mod tests {
                 BlobAt::Branch("main"),
             ))
         };
-        assert_eq!(head(Some(CONTRACT)).unwrap(), BlobMeta::Null);
+        assert_eq!(
+            head(Some(Contract::V0_14.header_value())).unwrap(),
+            BlobMeta::Null
+        );
         assert!(matches!(head(None), Err(ReadError::Transport(_))));
         let redirect = FakeHttpClient::create(|_| async {
             Ok(Response::builder()
@@ -4026,7 +4571,12 @@ mod tests {
             Err(ReadError::ContractMismatch { served: Some(_) })
         ));
         let result = block_on(
-            client(respond(200, Some(CONTRACT), r#"{"branches":["main"]}"#)).branches("g"),
+            client(respond(
+                200,
+                Some(Contract::V0_14.header_value()),
+                r#"{"branches":["main"]}"#,
+            ))
+            .branches("g"),
         );
         assert_eq!(result.unwrap().branches, vec!["main"]);
     }
@@ -4115,7 +4665,8 @@ mod tests {
             }
         }
         let denied = r#"{"error":"denied","code":"forbidden"}"#;
-        for (read, ended) in every_read(respond(403, Some(CONTRACT), denied)) {
+        for (read, ended) in every_read(respond(403, Some(Contract::V0_14.header_value()), denied))
+        {
             assert!(
                 matches!(&ended, Err(ReadError::Refused(refusal))
                     if refusal.status == 403 && refusal.message == "denied"),
@@ -4132,7 +4683,14 @@ mod tests {
 
         // The server's own 404 on a commit is its refusal.
         let not_found = r#"{"error":"commit not found","code":"not_found"}"#;
-        let commit = block_on(client(respond(404, Some(CONTRACT), not_found)).commit("g", "c9"));
+        let commit = block_on(
+            client(respond(
+                404,
+                Some(Contract::V0_14.header_value()),
+                not_found,
+            ))
+            .commit("g", "c9"),
+        );
         assert!(
             matches!(&commit, Err(ReadError::Refused(refusal))
                 if refusal.status == 404 && refusal.code == Some(crate::api::ErrorCode::NotFound)),
@@ -4157,7 +4715,8 @@ mod tests {
         let http = FakeHttpClient::create(move |_request| {
             let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move {
-                let builder = Response::builder().header(CONTRACT_HEADER, CONTRACT);
+                let builder =
+                    Response::builder().header(CONTRACT_HEADER, Contract::V0_14.header_value());
                 let response = if n < limited {
                     builder
                         .status(429)
@@ -4202,7 +4761,7 @@ mod tests {
                 now.fetch_sub(1, Ordering::SeqCst);
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from(r#"{"branches":["main"]}"#))
                     .unwrap())
             }
@@ -4242,7 +4801,7 @@ mod tests {
                 }
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from(r#"{"branches":["main"]}"#))
                     .unwrap())
             }
@@ -4294,7 +4853,7 @@ mod tests {
 
     #[test]
     fn paths_and_queries_are_encoded() {
-        let client = client(respond(200, Some(CONTRACT), "{}"));
+        let client = client(respond(200, Some(Contract::V0_14.header_value()), "{}"));
         let url = client.url(
             &["graphs", "g", "branches", "feature/x y"],
             &[("branch", "a&b")],
@@ -4390,7 +4949,8 @@ mod tests {
                 log.lock()
                     .unwrap()
                     .push(format!("{} {range} {:?}", request.method(), follows));
-                let ok = || Response::builder().header(CONTRACT_HEADER, CONTRACT);
+                let ok =
+                    || Response::builder().header(CONTRACT_HEADER, Contract::V0_14.header_value());
                 let response = if url.contains("id=bytes") {
                     if request.method() == Method::HEAD {
                         ok().status(200)
@@ -4523,7 +5083,7 @@ mod tests {
             async move {
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from_reader(Endless(counted)))
                     .unwrap())
             }
@@ -4552,7 +5112,7 @@ mod tests {
             async move {
                 Ok(Response::builder()
                     .status(200)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(body)
                     .unwrap())
             }
@@ -4687,7 +5247,7 @@ mod tests {
                     .push((method, query, types, if_match, bytes));
                 Ok(Response::builder()
                     .status(status)
-                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value())
                     .body(AsyncBody::from(body))
                     .unwrap())
             }
@@ -4789,7 +5349,7 @@ mod tests {
         assert!(matches!(
             put(respond(
                 413,
-                Some(CONTRACT),
+                Some(Contract::V0_14.header_value()),
                 r#"{"error":"Blob put exceeds 1048576 bytes","code":"payload_too_large","disposition":{"action":"fix","effects":"none"}}"#
             )),
             WriteOutcome::Refused(error) if error.status == 413
@@ -4933,7 +5493,7 @@ mod tests {
             let http = FakeHttpClient::create(move |_request| async move {
                 let mut builder = Response::builder()
                     .status(status)
-                    .header(CONTRACT_HEADER, CONTRACT);
+                    .header(CONTRACT_HEADER, Contract::V0_14.header_value());
                 if let Some(challenge) = challenge {
                     builder = builder.header("www-authenticate", challenge);
                 }

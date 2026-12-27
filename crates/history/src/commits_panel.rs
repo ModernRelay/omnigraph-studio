@@ -453,6 +453,7 @@ mod tests {
             merged_parent_commit_id: None,
             actor_id: Some("ada".into()),
             kind: CommitKind::Published,
+            published: None,
         }
     }
 

@@ -14,7 +14,7 @@ other: what two features share moves down a layer.
 | 0 | `studio_actions` | Every action type, with doc comments that become palette descriptions, and the action registry (spec 055): each action's entry, declared beside it (what it changes, whether the palette lists it, whether it has a key, when it is available), the rows for Zed's actions by owner, and the one way to run an action by name | `gpui`, `inventory`, serde, `schemars` |
 | 1 | `studio_settings`, `studio_theme` | Typed layered settings; graph tokens over Zed's themes, set up through Zed's `theme_settings`, the themes Studio bundles, and Studio's icons in place of Zed's | `gpui`, `settings`, `theme`, `theme_settings`, `assets`, serde |
 | 1 | `address` | Where an address sends a request: the one rule for "this machine" (`localhost`, `127.0.0.0/8`, `[::1]`, `0.0.0.0`, `[::]`), and the addresses Studio sends anything to (HTTPS, or HTTP to this machine, with no credential or fragment). **No `gpui`** | `url` |
-| 2 | `graph_client` | Every request to an Omnigraph server: contract header, DTOs for contract 0.14 (Omnigraph `v0.18.1`'s document), write outcomes, change-feed paging. **No `gpui`** | Zed `http_client` (Apache-2.0), serde |
+| 2 | `graph_client` | Every request to an Omnigraph server: contract header, DTOs for contract 0.14 (Omnigraph `v0.18.1`'s document) and contract 1 (read from the server's `/healthz` before a protected request, spec 065), write outcomes, change-feed paging. **No `gpui`** | Zed `http_client` (Apache-2.0), serde |
 | 2 | `control_client` | Every request to a managed control plane (spec 021): the organization's clusters, a cluster's detail and status, and a cluster's data token, with a control-plane token and never a graph token. DTOs checked against the control plane's pinned OpenAPI document. **No `gpui`** | Zed `http_client`, serde |
 | 2 | `oauth_client` | Studio as an OAuth public client (spec 016): a server's sign-in details, its sign-in service's metadata, PKCE, the loopback callback, the token endpoint. **No `gpui`** | Zed `http_client`, `smol`, `sha2` |
 | 2 | `model` | Model calls through OpenRouter (spec 019): a task's input and schema in, a typed answer out; the only crate that calls OpenRouter. Holds no key and reads no setting. **No `gpui`** | Zed `http_client`, `smol`, `schemars` |
@@ -159,7 +159,10 @@ holds it, and sends the insert bound to the commit that read was answered at (sp
   `graph_client`'s contract tests check every DTO's fields and every enum's variants against its
   schemas, and `every_route_the_client_calls_is_in_the_contract` makes
   each of the client's calls once and checks that its method and path are one of the
-  document's routes.
+  document's routes. `crates/graph_client/openapi/contract-1/omnigraph-0ed1c735.json` is the
+  document of the Omnigraph commit that introduced contract 1 (unreleased, so no pin: spec 065);
+  the same tests run against it too, and also check each query parameter and body field of
+  every call against its operation, since a contract-1 server refuses a stray one.
 - `script/snapshot-set` draws the main views offscreen (`crates/studio/examples/snapshot.rs`) for a
   comparison by eye between two builds; the compatibility workflow uploads them from Linux
   (lavapipe). Nothing compares pixels automatically yet, and nothing runs it on macOS.

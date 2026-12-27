@@ -199,7 +199,10 @@ pub fn followed_session_named(
             if path.ends_with("/healthz") {
                 return Ok(Response::builder()
                     .status(200)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(
                         r#"{"status":"ok","version":"0.14.0","internal_schema_version":16}"#,
                     ))
@@ -215,7 +218,7 @@ pub fn followed_session_named(
             if let Some(status) = served.schema_status.filter(|_| path.ends_with("/schema")) {
                 return Ok(Response::builder()
                     .status(status)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(graph_client::CONTRACT_HEADER, graph_client::Contract::V0_14.header_value())
                     .body(AsyncBody::from(
                         r#"{"error":"graph not found","code":"not_found","disposition":{"effects":"none","action":"fix"}}"#,
                     ))
@@ -224,7 +227,10 @@ pub fn followed_session_named(
             if path.ends_with("/schema") && served.schema_fails {
                 return Ok(Response::builder()
                     .status(500)
-                    .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                    .header(
+                        graph_client::CONTRACT_HEADER,
+                        graph_client::Contract::V0_14.header_value(),
+                    )
                     .body(AsyncBody::from(
                         r#"{"error":"the schema could not be read"}"#,
                     ))
@@ -241,7 +247,10 @@ pub fn followed_session_named(
                 {
                     return Ok(Response::builder()
                         .status(400)
-                        .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                        .header(
+                            graph_client::CONTRACT_HEADER,
+                            graph_client::Contract::V0_14.header_value(),
+                        )
                         .body(AsyncBody::from(
                             r#"{"error":"unknown node type","code":"bad_request"}"#,
                         ))
@@ -268,7 +277,10 @@ pub fn followed_session_named(
             };
             Ok(Response::builder()
                 .status(200)
-                .header(graph_client::CONTRACT_HEADER, graph_client::CONTRACT)
+                .header(
+                    graph_client::CONTRACT_HEADER,
+                    graph_client::Contract::V0_14.header_value(),
+                )
                 .body(AsyncBody::from(body.to_string()))
                 .unwrap())
         }

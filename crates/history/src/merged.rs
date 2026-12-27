@@ -306,6 +306,7 @@ mod tests {
             merged_parent_commit_id: merged.map(Into::into),
             actor_id: None,
             kind: graph_client::api::CommitKind::Published,
+            published: None,
         }
     }
 
