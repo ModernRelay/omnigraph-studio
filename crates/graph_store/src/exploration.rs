@@ -1751,6 +1751,9 @@ pub struct Exploration {
     deeper_owed: Option<Task<()>>,
     /// How many neighbours of each relationship an expansion asked to be drawn.
     expansion_limits: HashMap<GroupKey, usize>,
+    /// Where a query's result was read, `(held at, read at)`, when this is a result's walk
+    /// ([`Self::for_result`]): the walk it asks again for is stale once these move.
+    result_context: Option<(Option<String>, Option<String>)>,
     _subscription: Subscription,
 }
 
@@ -1877,14 +1880,17 @@ impl Exploration {
             .get(&key)
             .and_then(WeakEntity::upgrade);
         if let Some(existing) = existing {
-            existing.update(cx, |exploration, cx| exploration.show_set(set, cx));
+            existing.update(cx, |exploration, cx| {
+                exploration.show_result(set, at_commit, snapshot, cx)
+            });
             return existing;
         }
-        let exploration = Self::for_set(session, set, at_commit, cx);
+        let exploration = Self::for_set(session, set, at_commit.clone(), cx);
         exploration.update(cx, |exploration, _| {
             if exploration.held.is_none() {
-                exploration.pin = snapshot;
+                exploration.pin = snapshot.clone();
             }
+            exploration.result_context = Some((at_commit, snapshot));
         });
         let registry = cx.default_global::<ExplorationRegistry>();
         registry.results.retain(|_, weak| weak.upgrade().is_some());
@@ -1897,7 +1903,42 @@ impl Exploration {
     /// a row that is gone is let go. A result read again shows its new rows this way, in the
     /// tab the person already has.
     pub fn show_set(&mut self, set: SetRoots, cx: &mut Context<Self>) {
-        if self.state.set.as_ref() == Some(&set) {
+        self.take_set(set, false, cx);
+    }
+
+    /// A result read again (spec 061): its rows, as [`Self::show_set`], and where they were
+    /// read. Read at another commit (the branch moved, other inputs on another head, a held
+    /// tab), what was read below the rows before is the old commit's, so it is let go and read
+    /// again at the new one, with what is open and selected kept for the rows that stay: a
+    /// neighbour is never one the earlier commit had. The same commit keeps what was read, since
+    /// the graph at one commit does not change.
+    pub fn show_result(
+        &mut self,
+        set: SetRoots,
+        at_commit: Option<String>,
+        snapshot: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let context = (at_commit.clone(), snapshot.clone());
+        let moved = self
+            .result_context
+            .as_ref()
+            .is_some_and(|before| *before != context);
+        self.result_context = Some(context);
+        if moved {
+            self.held = at_commit;
+            self.reset_reads(cx);
+            if self.held.is_none() {
+                self.pin = snapshot;
+            }
+            self.state.set = Some(set.clone());
+            self.state.clear_loaded();
+        }
+        self.take_set(set, moved, cx);
+    }
+
+    fn take_set(&mut self, set: SetRoots, force: bool, cx: &mut Context<Self>) {
+        if !force && self.state.set.as_ref() == Some(&set) {
             return;
         }
         self.state.set = Some(set);
@@ -2018,6 +2059,7 @@ impl Exploration {
             deeper: None,
             deeper_owed: None,
             expansion_limits: HashMap::new(),
+            result_context: None,
             _subscription: subscription,
         }
     }
@@ -5424,6 +5466,84 @@ mod tests {
         });
         ask("stored-query:people", listed(&["ada", "cy"]), cx);
         tree.read_with(cx, |walk, _| assert_eq!(walk.selection(), Some(&ada)));
+    }
+
+    /// A result read again at another commit shows no neighbour of the earlier one (spec 061):
+    /// what was read below its rows is let go and read again where the new rows were read, with
+    /// what is open and selected kept for the rows that stay; read again at the same commit it
+    /// keeps what it read, which cannot have changed. Held at a commit instead of the head
+    /// moves it too.
+    #[gpui::test]
+    async fn a_result_read_again_at_another_commit_forgets_its_neighbours(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::test_server::followed_session;
+        let (session, _served) = followed_session(SCHEMA, |_| json!([]), cx);
+        cx.run_until_parked();
+        let ask = |commit: Option<&str>, held: Option<&str>, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                Exploration::for_result(
+                    &session,
+                    "stored-query:people",
+                    listed(&["ada", "bob"]),
+                    held.map(str::to_owned),
+                    commit.map(str::to_owned),
+                    cx,
+                )
+            })
+        };
+        let walk = ask(Some("c1"), None, cx);
+        let ada = ExplorePath::root().child_node(&person("ada"));
+        let held_state = |walk: &Entity<Exploration>, cx: &mut gpui::TestAppContext| {
+            walk.read_with(cx, |walk, _| {
+                (
+                    walk.state().counts.len() + walk.state().neighbours.len(),
+                    walk.state().is_expanded(&ada),
+                    walk.pin().map(str::to_owned),
+                )
+            })
+        };
+        walk.update(cx, |walk, cx| {
+            walk.expand(&ada, cx);
+            // What was read below ada at c1.
+            let key = GroupKey::new(
+                person("ada"),
+                RelationshipGroup {
+                    edge: "Knows".into(),
+                    direction: gq_language::Direction::Outgoing,
+                    other_type: "Person".into(),
+                },
+            );
+            walk.state.counts.insert(key, Loadable::Loaded(3));
+        });
+        assert!(held_state(&walk, cx).0 >= 1);
+        // The same commit, other rows: what was read stays.
+        ask(Some("c1"), None, cx);
+        let (read, open, pin) = held_state(&walk, cx);
+        assert!(read >= 1 && open && pin.as_deref() == Some("c1"));
+        // Another commit: the count of c1 is gone, ada stays open, and reads go to c2.
+        ask(Some("c2"), None, cx);
+        cx.run_until_parked();
+        let (_, open, pin) = held_state(&walk, cx);
+        assert!(open, "what is open stays open");
+        assert_eq!(
+            pin.as_deref(),
+            Some("c2"),
+            "read where the new rows were read"
+        );
+        walk.read_with(cx, |walk, _| {
+            assert!(
+                !walk
+                    .state()
+                    .counts
+                    .values()
+                    .any(|count| *count == Loadable::Loaded(3)),
+                "no neighbour of the earlier commit"
+            );
+        });
+        // Held at a commit is another context too.
+        ask(None, Some("c9"), cx);
+        walk.read_with(cx, |walk, _| assert_eq!(walk.held_at(), Some("c9")));
     }
 
     /// A set's rows sit at the top of the tree, each its own path, with "Show more" while pages

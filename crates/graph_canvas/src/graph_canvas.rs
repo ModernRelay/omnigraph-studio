@@ -695,11 +695,14 @@ impl Item for GraphCanvas {
 
     fn tab_title(&self, cx: &App) -> SharedString {
         if let Some((_, results)) = &self.results {
+            // A result's mode is said in its tab (spec 061).
+            let name = match results.from {
+                Some(_) => format!("{} · Canvas", results.title),
+                None => results.title.clone(),
+            };
             return match &results.at_commit {
-                Some(commit) => {
-                    format!("{} @ {}", results.title, studio_ui::short_commit_id(commit)).into()
-                }
-                None => results.title.clone().into(),
+                Some(commit) => format!("{name} @ {}", studio_ui::short_commit_id(commit)).into(),
+                None => name.into(),
             };
         }
         let Some((root, at_commit)) = &self.walk else {
@@ -1098,11 +1101,13 @@ impl GraphCanvas {
     /// still there stays open; the camera and the nodes dragged into place stay.
     fn show_result(&mut self, action: &ShowResultsOnCanvas, cx: &mut Context<Self>) {
         let data = Self::results_data(action);
-        let roots = data.roots();
+        let (roots, at_commit, snapshot) =
+            (data.roots(), data.at_commit.clone(), data.snapshot.clone());
         let seq = self.results.as_ref().map_or(0, |(seq, _)| *seq);
         self.results = Some((seq, Arc::new(data)));
-        self.exploration
-            .update(cx, |exploration, cx| exploration.show_set(roots, cx));
+        self.exploration.update(cx, |exploration, cx| {
+            exploration.show_result(roots, at_commit, snapshot, cx)
+        });
         self.select_result_node(action.select.as_ref(), cx);
         self.owe_layout(cx);
     }
@@ -4386,7 +4391,7 @@ mod tests {
         };
         let result =
             |ids: &[&str], links: Vec<(usize, usize)>, select: Option<&str>| ShowResultsOnCanvas {
-                title: "people · result".into(),
+                title: "people".into(),
                 nodes: ids.iter().map(|id| person(id)).collect(),
                 links,
                 snapshot: Some("c1".into()),
@@ -4423,6 +4428,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(roots, ["p1", "p2", "p3"]);
+            assert_eq!(Item::tab_title(canvas, cx).as_ref(), "people · Canvas");
             assert_eq!(canvas.scene.edges.len(), 1, "p1 and p2 share a row");
             assert_eq!(canvas.positions.len(), 3, "each laid out");
             assert_eq!(
@@ -4457,6 +4463,31 @@ mod tests {
             assert_eq!(tree.nodes.as_ref().map(Vec::len), Some(3));
             assert_eq!(tree.links, [(0, 1)]);
             assert_eq!(tree.snapshot.as_deref(), Some("c1"));
+        });
+        // Opening a node keeps the row's joining line: what the query related stays drawn
+        // beside what opened, and nothing else is joined.
+        canvas.update(cx, |canvas, cx| {
+            let p3 = ExplorePath::root().child_node(&NodeRef::new("Person", "p3"));
+            canvas
+                .exploration
+                .update(cx, |walk, cx| walk.expand(&p3, cx));
+            canvas.lay_out_owed(cx);
+        });
+        cx.run_until_parked();
+        canvas.read_with(cx, |canvas, _| {
+            let at = |id: &str| canvas.index_of(&SceneId::Node(NodeRef::new("Person", id)));
+            let (p1, p2, p3) = (at("p1").unwrap(), at("p2").unwrap(), at("p3").unwrap());
+            let joined =
+                |a: usize, b: usize| {
+                    canvas.scene.edges.iter().any(|edge| {
+                        (edge.from, edge.to) == (a, b) || (edge.from, edge.to) == (b, a)
+                    })
+                };
+            assert!(joined(p1, p2), "the row's pair is still joined");
+            assert!(
+                !joined(p1, p3) && !joined(p2, p3),
+                "nothing else is invented"
+            );
         });
         // Read again: p1 leaves, p4 comes, the table was left on p4.
         canvas.update(cx, |canvas, cx| {

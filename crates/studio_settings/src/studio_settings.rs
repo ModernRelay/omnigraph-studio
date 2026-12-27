@@ -233,6 +233,12 @@ pub struct GraphOverrides {
     /// The catalog does not say which node a column names until Omnigraph adds it (E43).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub row_nodes: BTreeMap<String, BTreeMap<String, String>>,
+    /// For a stored read, the result column whose text names the nodes a linked key column holds,
+    /// by key column, where the person chose one (spec 061): `{"outstanding_tasks": {"t.slug":
+    /// "t.title"}}` shows "Fix the export timeout" for `t-103` in a tree and on a canvas. Never
+    /// guessed from a column's name; a column the result no longer has is ignored.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub row_labels: BTreeMap<String, BTreeMap<String, String>>,
     /// For a stored query, the node type each of its `String` parameters takes the key of, by
     /// parameter, where the person said so (spec 060): `{"close_task": {"slug": "Task"}}`. The
     /// query is then offered on that type's nodes, with the node's key filled in. The catalog
@@ -1196,6 +1202,26 @@ impl StudioSettings {
         self.graphs.get(graph)?.row_nodes.get(query)
     }
 
+    /// The display column chosen for each linked key column of the stored read `query`, by key
+    /// column (spec 061), borrowed.
+    pub fn row_label_links(&self, graph: &str, query: &str) -> Option<&BTreeMap<String, String>> {
+        self.graphs.get(graph)?.row_labels.get(query)
+    }
+
+    /// Says the text of `display` names the nodes `key_column` holds the key of, or nothing with
+    /// `None`.
+    pub fn set_row_label(
+        &mut self,
+        graph: &str,
+        query: &str,
+        key_column: &str,
+        display: Option<String>,
+    ) {
+        let overrides = self.graphs.entry(graph.to_owned()).or_default();
+        set_link(&mut overrides.row_labels, query, key_column, display);
+        self.graphs.retain(|_, overrides| !overrides.is_empty());
+    }
+
     /// Every stored query's parameter links of a graph, borrowed: what a frame reads without
     /// copying the map (spec 060).
     pub fn node_param_links(
@@ -1226,6 +1252,10 @@ impl StudioSettings {
         type_name: Option<String>,
     ) {
         let overrides = self.graphs.entry(graph.to_owned()).or_default();
+        // A key column taken back names no nodes, so nothing shows them by another column.
+        if type_name.is_none() {
+            set_link(&mut overrides.row_labels, query, column, None);
+        }
         set_link(&mut overrides.row_nodes, query, column, type_name);
         self.graphs.retain(|_, overrides| !overrides.is_empty());
     }
@@ -2467,6 +2497,32 @@ mod tests {
             settings.node_params("local/tasks")["close_task"]["slug"],
             "Task"
         );
+        // A display column for a linked key (spec 061): kept per graph and query, and taking
+        // the key's link back takes it too.
+        settings.set_row_label(
+            "local/tasks",
+            "outstanding",
+            "t.slug",
+            Some("t.title".into()),
+        );
+        assert_eq!(
+            settings
+                .row_label_links("local/tasks", "outstanding")
+                .unwrap()["t.slug"],
+            "t.title"
+        );
+        assert!(
+            settings
+                .row_label_links("local/other", "outstanding")
+                .is_none()
+        );
+        settings.set_row_node("local/tasks", "outstanding", "t.slug", None);
+        assert!(
+            settings
+                .row_label_links("local/tasks", "outstanding")
+                .is_none()
+        );
+        settings.set_row_node("local/tasks", "outstanding", "t.slug", Some("Task".into()));
         let text = serde_json::to_string(&settings).unwrap();
         assert_eq!(read_clean(&text), settings);
         settings.set_row_node("local/tasks", "outstanding", "t.slug", None);

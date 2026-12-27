@@ -111,6 +111,16 @@ impl GraphSession {
         links
     }
 
+    /// The column chosen to name the nodes of each key column of the stored read `query`, by key
+    /// column, as the person chose it (spec 061). Whether the result still has the column is for
+    /// the result to say.
+    pub fn row_label_choices(&self, query: &str, cx: &App) -> BTreeMap<String, String> {
+        cx.try_global::<StudioSettings>()
+            .and_then(|settings| settings.row_label_links(&self.overrides_key(), query))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// The node type each parameter of the stored query `query` takes the key of, by parameter,
     /// where the person linked it, the catalog lists a `String` parameter of that name and the
     /// schema has the type. Nothing while the catalog or the schema is not known: a link that

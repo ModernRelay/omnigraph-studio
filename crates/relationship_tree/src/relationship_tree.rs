@@ -324,6 +324,9 @@ impl Item for RelationshipTree {
         let state = self.exploration.read(cx).state();
         let name = match &self.subject {
             Subject::Node(root) => rows::node_text(state, root),
+            // A result's mode is said in its tab, which the query tab and the other mode share
+            // the question's name with (spec 061).
+            Subject::Set(set) if set.from.is_some() => format!("{} · Tree", set.title),
             Subject::Set(set) => set.title.clone(),
         };
         match &self.at_commit {
@@ -1037,12 +1040,18 @@ impl RelationshipTree {
             .zip(set.select_type.clone())
             .map(|(id, type_name)| NodeRef::new(type_name, id));
         self.exploration.update(cx, |exploration, cx| {
-            exploration.show_set(set_roots(&set), cx);
+            exploration.show_result(
+                set_roots(&set),
+                set.at_commit.clone(),
+                set.snapshot.clone(),
+                cx,
+            );
             if let Some(node) = &select {
                 let path = graph_store::ExplorePath::root().child_node(node);
                 exploration.select(Some(path), cx);
             }
         });
+        self.at_commit = set.at_commit.clone();
         self.subject = Subject::Set(set);
         self.owe_rebuild(cx);
     }
@@ -2441,7 +2450,7 @@ mod tests {
             label: Some(id.to_uppercase()),
         };
         let result = |ids: &[&str], select: Option<&str>| ShowSetInTree {
-            title: "People · result".into(),
+            title: "People".into(),
             nodes: Some(ids.iter().map(|id| node(id)).collect()),
             snapshot: Some("c1".into()),
             select: select.map(str::to_owned),
@@ -2472,6 +2481,8 @@ mod tests {
         cx.run_until_parked();
         tree.update(cx, |tree, cx| tree.rebuild(cx));
         tree.read_with(cx, |tree, cx| {
+            // Named as the question, with the mode, so its tabs are told apart.
+            assert_eq!(Item::tab_title(tree, cx).as_ref(), "People · Tree");
             let key = Item::dedupe_key(tree, cx).expect("a key").to_string();
             assert!(
                 key.starts_with("tree-result:") && key.ends_with(":stored-query:people"),

@@ -42,11 +42,16 @@ This plan makes Views the way into both kinds of thing, and a result one thing i
   says "No views yet" and how to make one. Query views and type views are one list, in the order
   they were made; a row's icon says what it is made from (a type's table, a stored question).
 - **+** is always enabled and is `studio_graph::NewView` (palette, no default key). It opens a
-  searchable list of the graph's node types and its stored reads (never a write). It shows at most
-  seven rows and says how many more there are, so a hundred questions are a search, not a list.
-  Questions come first; a title that begins with the text before one that holds it; every word
-  typed must be found in the title, the technical name or the description. ↑ ↓ ↵ and a click
-  choose.
+  searchable list of **every** node type and stored read the graph offers (never a write), in a
+  window of eight rows that scrolls, with ↑ ↓ Home End and ↵ walking all of it and keeping the selected row
+  in view. Nothing typed: Questions and Types each under a heading with its count, and chips
+  (All, Questions, Types; Tab goes round them) that filter by source. Text typed: one list ranked
+  by the title, an exact title or technical name first (so a type is never buried under questions
+  that hold its name), then a title that begins with it, a word of it, one that holds it, then
+  the description; every word must be found in the title, the technical name or the description.
+  Two questions that humanize to one title show their technical names. Types are listed
+  once the schema is read, and the stored questions say as they are: being read, or failed, with
+  why and "Try again".
 - Choosing makes the view, named as the type or the question is ("Outstanding tasks", then
   "… 2"), and opens it to be looked at: a read that is ready shows its answer. It is renamed,
   duplicated and deleted in the sidebar as any view is. The table toolbar's "Save view…" is
@@ -74,6 +79,13 @@ are the one result:
   open and selected in one is open and selected in the other. The result's nodes are its roots
   (`SetRoots::Listed`), and the exploration reads what opens under them at the commit the rows were
   read at while the tab follows its branch (`snapshot`), or at the commit it holds.
+- **Names.** A linked key is shown by its key unless the person chose a *display column* in the
+  Link nodes menu ("Show nodes as": any other text column of the result, or "Key only"), per
+  graph, query and key column (`row_labels`, kept with the link and cleared with it). The name is
+  that column's text in the row the node was first named in, from rows the result already holds:
+  no further question is asked, nothing is guessed from a column's name, and a choice whose column
+  the result no longer has shows the key (the choice is kept). A whole node keeps its type's own
+  label.
 - **Which nodes.** Only what the question says is a node: a column that returns whole nodes
   (the compiler's type), and a column the person linked to a node type with 060's *Link nodes*
   (including a column an alias names). Nothing is read from a column's name or a value's look.
@@ -99,8 +111,20 @@ are the one result:
   rows takes what was open under it with it, one that stays keeps it, and the selection stays
   only if its row does.
 - **Staleness.** A mode's tab shows the answer it was asked for; the query tab's own "Newer
-  data · Refresh" is the one signal. Switching to the mode again after a rerun updates it.
-  Schema changes rebuild the walk as they do for every tree and canvas.
+  data · Refresh" is the one signal. Switching to the mode again after a rerun updates it:
+  its rows, and what was read under them. A rerun at **another commit** (the branch moved, other
+  inputs on a newer head, a held tab) lets go of every neighbour, count and label read at the
+  earlier commit and reads again at the new one, keeping what is open and selected for the rows
+  that stay (`Exploration::show_result`); the same commit keeps what was read, which cannot have
+  changed. Schema changes rebuild the walk as they do for every tree and canvas.
+- **Co-occurrence.** The nodes of one row are joined by a plain line on the canvas, whatever else
+  is open; no other edge is drawn between matches, and no edge is invented by an expansion.
+- **Tabs.** The query tab, its tree and its canvas are named by the question or view and the
+  mode: "Outstanding tasks", "Outstanding tasks · Tree", "Outstanding tasks · Canvas". A stored
+  query's toolbar does not repeat the name its tab says: it shows the strip, what it is
+  ("question") and the controls. Under 1,200 px of window the text buttons (Link nodes, branch
+  review, snapshot, Run) are their icons, with tooltips, so the strip and every action stay in
+  reach.
 
 ### 3. The view remembers how it is shown
 
@@ -140,6 +164,7 @@ are the one result:
 
 ## Validation log
 
+- 2026-12-27 (review fixes): `new_view` (a hundred questions, the last type reached by the keys and by its source; an exact title first; duplicate titles), `query_editor` (the chosen display column from the rows already held, a missing column and a taken-back link show the key, no extra read), `graph_store` (a result read again at another commit forgets the earlier commit's neighbours), `graph_canvas` (the row's joining line survives an expansion and nothing else is joined; tab names), `studio_settings` (the choice is kept and goes with its link).
 - 2026-12-27: `cargo test` for `graph_store` (one result is one walk for its tree and canvas;
   reading again keeps what stays; matches), `query_editor` (linked key columns name nodes, aliases
   too, duplicates once, empty keys none; a stored read's modes follow its links, carry the

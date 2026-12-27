@@ -104,6 +104,7 @@ impl ResultTable {
         &self,
         schema: &SchemaModel,
         linked: &BTreeMap<usize, String>,
+        shown_by: &BTreeMap<usize, usize>,
     ) -> Option<ResultGraph> {
         if !self.has_node_columns(linked) {
             return None;
@@ -120,15 +121,22 @@ impl ResultTable {
                 };
                 let key = (type_name.to_owned(), id.to_owned());
                 let at = *index.entry(key).or_insert_with(|| {
-                    let label = whole
+                    // A whole node names itself by its type's label property. A key the person
+                    // linked is named by the display column they chose for it, from this row,
+                    // which the result already holds: nothing is read, and nothing is guessed
+                    // from a column's name.
+                    let by_type = whole
                         .zip(
                             schema
                                 .node(type_name)
                                 .and_then(|node| node.label_property()),
                         )
-                        .and_then(|(value, label)| value.get(label))
+                        .and_then(|(value, label)| value.get(label));
+                    let by_column = || shown_by.get(&column).and_then(|shown| row.get(*shown));
+                    let label = by_type
+                        .or_else(by_column)
                         .and_then(Value::as_str)
-                        .filter(|label| *label != id)
+                        .filter(|label| !label.is_empty() && *label != id)
                         .map(str::to_owned);
                     nodes.push(ResultNode {
                         type_name: type_name.to_owned(),
@@ -1041,13 +1049,19 @@ mod tests {
             {"p": {"@id": "p1", "name": "Ada"}, "c": {"@id": "c1", "name": "Acme"}}
         ]);
         let table = ResultTable::new(vec!["p".into(), "c".into()], rows, Some(&[person, company]));
-        let (nodes, links) = table.graph(&schema, &BTreeMap::new()).unwrap();
+        let (nodes, links) = table
+            .graph(&schema, &BTreeMap::new(), &BTreeMap::new())
+            .unwrap();
         let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, ["p1", "c1", "p2"]);
         assert_eq!(nodes[0].label.as_deref(), Some("Ada"));
         assert_eq!(links, [(0, 1), (2, 1)]);
         let plain = ResultTable::new(vec!["n".into()], serde_json::json!([{"n": 1}]), None);
-        assert!(plain.graph(&schema, &BTreeMap::new()).is_none());
+        assert!(
+            plain
+                .graph(&schema, &BTreeMap::new(), &BTreeMap::new())
+                .is_none()
+        );
     }
 
     /// The nodes of a stored read are named by the columns the person linked, never by what a
@@ -1074,10 +1088,14 @@ mod tests {
             ]),
         );
         // Nothing linked: no column holds a node, whatever it is called.
-        assert!(table.graph(&schema, &BTreeMap::new()).is_none());
+        assert!(
+            table
+                .graph(&schema, &BTreeMap::new(), &BTreeMap::new())
+                .is_none()
+        );
         assert!(!table.has_node_columns(&BTreeMap::new()));
         let linked = BTreeMap::from([(0, "Person".to_owned()), (1, "Company".to_owned())]);
-        let (nodes, links) = table.graph(&schema, &linked).unwrap();
+        let (nodes, links) = table.graph(&schema, &linked, &BTreeMap::new()).unwrap();
         let named: Vec<(&str, &str)> = nodes
             .iter()
             .map(|n| (n.type_name.as_str(), n.id.as_str()))
@@ -1121,6 +1139,65 @@ mod tests {
         assert_eq!(table.find_node(&missing, &linked), None);
     }
 
+    /// A linked key is named by the display column the person chose for it, from the rows the
+    /// result already holds (spec 061): the first non-empty text of the node's first row; the
+    /// key itself when there is none, or the text is the key. A whole node keeps its own name,
+    /// which a display column does not replace. Nothing is read, and no column is chosen by its
+    /// name.
+    #[test]
+    fn a_chosen_column_names_a_linked_key_and_the_key_is_the_fallback() {
+        let schema = SchemaModel::parse(include_str!("../../../dev/cluster/knowledge.pg")).unwrap();
+        let mut whole = column("w", "Object", false);
+        whole.node_type = Some("Person".into());
+        let rows = serde_json::json!([
+            {"k": "t-1", "title": "Fix the timeout", "w": {"@id": "ada", "name": "Ada"}},
+            {"k": "t-2", "title": "", "w": {"@id": "ada", "name": "Ada"}},
+            {"k": "t-3", "title": "t-3", "w": {"@id": "bob", "name": "Bob"}},
+            {"k": "t-1", "title": "A later name", "w": {"@id": "ada", "name": "Ada"}},
+            {"k": "t-4", "w": {"@id": "cy", "name": "Cy"}}
+        ]);
+        let table = ResultTable::new(
+            vec!["k".into(), "title".into(), "w".into()],
+            rows,
+            Some(&[
+                column("k", "String", false),
+                column("title", "String", true),
+                whole,
+            ]),
+        );
+        let linked = BTreeMap::from([(0, "Company".to_owned())]);
+        // Chosen: column 1 names the nodes of column 0 (a Company here is only a type name).
+        let (nodes, _) = table
+            .graph(&schema, &linked, &BTreeMap::from([(0, 1)]))
+            .unwrap();
+        let label = |id: &str| nodes.iter().find(|n| n.id == id).unwrap().label.clone();
+        assert_eq!(
+            label("t-1").as_deref(),
+            Some("Fix the timeout"),
+            "the first row names it"
+        );
+        assert_eq!(
+            label("t-2"),
+            None,
+            "an empty text is no name: the key shows"
+        );
+        assert_eq!(label("t-3"), None, "a text that is the key adds nothing");
+        assert_eq!(label("t-4"), None, "a missing cell is none");
+        assert_eq!(
+            label("ada").as_deref(),
+            Some("Ada"),
+            "a whole node's own name stays"
+        );
+        // Not chosen: every linked key shows as itself.
+        let (plain, _) = table.graph(&schema, &linked, &BTreeMap::new()).unwrap();
+        assert!(
+            plain
+                .iter()
+                .filter(|n| n.type_name == "Company")
+                .all(|n| n.label.is_none())
+        );
+    }
+
     /// A column that returns whole nodes holds them by the compiler's type, and a link does not
     /// override it: the same node reached by a linked key and by a whole-node column is one.
     #[test]
@@ -1135,7 +1212,7 @@ mod tests {
             Some(&[whole, column("key", "String", false)]),
         );
         let linked = BTreeMap::from([(1, "Person".to_owned())]);
-        let (nodes, links) = table.graph(&schema, &linked).unwrap();
+        let (nodes, links) = table.graph(&schema, &linked, &BTreeMap::new()).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(
             nodes[0].label.as_deref(),

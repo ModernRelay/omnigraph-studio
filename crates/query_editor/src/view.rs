@@ -190,7 +190,15 @@ enum Output {
 }
 
 /// A result's graph with the links it was made under.
-type GraphCache = (BTreeMap<usize, String>, Option<Arc<ResultGraph>>);
+type GraphCache = (GraphKey, Option<Arc<ResultGraph>>);
+
+/// What a result's graph was made under: the key columns linked to node types, and the column
+/// chosen to name the nodes of each.
+#[derive(Default, PartialEq)]
+struct GraphKey {
+    linked: BTreeMap<usize, String>,
+    shown_by: BTreeMap<usize, usize>,
+}
 
 struct RowsOutput {
     label: String,
@@ -299,7 +307,7 @@ impl BuiltRows {
             })
             .collect();
         let graph = schema
-            .and_then(|schema| table.graph(&schema, &BTreeMap::new()))
+            .and_then(|schema| table.graph(&schema, &BTreeMap::new(), &BTreeMap::new()))
             .map(Arc::new);
         let shown = table.rows.iter().map(|_| Default::default()).collect();
         Self {
@@ -677,6 +685,8 @@ pub struct QueryEditor {
     /// holds nodes, and stays a table if it does not. A preview, a restored tab and a link
     /// never set it.
     present: Option<(studio_settings::ViewShape, gpui::AnyWindowHandle)>,
+    /// The window is narrow: set as the tab is drawn, and read by the toolbar it draws.
+    compact: std::cell::Cell<bool>,
     /// Result columns dragged to a width, by name: they keep it in later results and come back
     /// with the tab.
     column_widths: BTreeMap<String, f32>,
@@ -743,6 +753,9 @@ impl Render for Part {
         (self.draw)(window, cx)
     }
 }
+
+/// A window narrower than this (in pixels) shows the toolbar's text buttons as icons.
+const COMPACT_BELOW: f32 = 1200.;
 
 /// The most nodes a result hands to its tree and its canvas (spec 061): the rest stay in its
 /// table, and the mode's tooltip says how many were left out.
@@ -1192,6 +1205,7 @@ impl QueryEditor {
             inspected: None,
             row_note: None,
             present: None,
+            compact: Default::default(),
             column_widths: BTreeMap::new(),
             resizing: None,
             filled_example: false,
@@ -1382,6 +1396,7 @@ impl QueryEditor {
         let editor = cx.entity().downgrade();
         let label = match &pinned {
             Some(commit) => format!("Read only · {}", short_commit_id(commit)),
+            None if self.compact.get() => String::new(),
             None => format!("Head of {branch}"),
         };
         PopoverMenu::new("snapshot-picker")
@@ -1393,7 +1408,9 @@ impl QueryEditor {
                     } else {
                         IconName::GitBranch
                     }))
-                    .end_icon(Icon::new(IconName::ChevronDown))
+                    .when(!self.compact.get(), |button| {
+                        button.end_icon(Icon::new(IconName::ChevronDown))
+                    })
                     .tip(studio_ui::ds::tooltip(match &pinned {
                         Some(commit) => {
                             format!("Reads run at commit {commit}; writes are refused")
@@ -1422,19 +1439,24 @@ impl QueryEditor {
             .anchor(gpui::Anchor::TopRight)
             .with_handle(self.link_menu.clone())
             .trigger(
-                studio_ui::ds::button("link-nodes-button", "Link nodes")
-                    .style(ButtonStyle::Subtle)
-                    .start_icon(Icon::new(IconName::ArrowUpRight))
-                    .end_icon(Icon::new(IconName::ChevronDown))
-                    .tip_fn(move |_window, cx| {
-                        studio_ui::ds::tooltip_for_action_in_view(
-                            "Say which nodes a result column or a parameter holds the key of, \
+                studio_ui::ds::button(
+                    "link-nodes-button",
+                    if self.compact.get() { "" } else { "Link nodes" },
+                )
+                .style(ButtonStyle::Subtle)
+                .start_icon(Icon::new(IconName::ArrowUpRight))
+                .when(!self.compact.get(), |button| {
+                    button.end_icon(Icon::new(IconName::ChevronDown))
+                })
+                .tip_fn(move |_window, cx| {
+                    studio_ui::ds::tooltip_for_action_in_view(
+                        "Say which nodes a result column or a parameter holds the key of, \
                              so rows open their node and nodes offer this query",
-                            &LinkNodes,
-                            &focus,
-                            cx,
-                        )
-                    }),
+                        &LinkNodes,
+                        &focus,
+                        cx,
+                    )
+                }),
             )
             .menu(move |window, cx| {
                 let editor = editor.clone();
@@ -1510,8 +1532,41 @@ impl QueryEditor {
                     .disabled(true),
                 );
             }
+            // The text columns that could name the nodes of a linked one (spec 061), and what
+            // each linked column is shown as now.
+            let text_columns: Vec<String> = match &self.output {
+                Output::Rows(rows) => rows
+                    .table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| {
+                        rows.table.node_types[*at].is_none()
+                            && rows
+                                .table
+                                .rows
+                                .iter()
+                                .filter_map(|row| row.get(*at))
+                                .filter(|value| !value.is_null())
+                                .all(Value::is_string)
+                    })
+                    .map(|(_, column)| column.clone())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let labels = session.row_label_choices(&query, cx);
             for (column, candidates) in columns {
                 let linked = links.get(&column).cloned();
+                let names = linked.is_some().then(|| {
+                    (
+                        text_columns
+                            .iter()
+                            .filter(|other| **other != column)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        labels.get(&column).cloned(),
+                    )
+                });
                 let label = match &linked {
                     Some(type_name) => format!("{column} · {type_name}"),
                     None => column.clone(),
@@ -1529,6 +1584,7 @@ impl QueryEditor {
                             name: column.clone(),
                             kind: LinkKind::Column,
                         },
+                        names.clone(),
                     )
                 });
             }
@@ -1567,6 +1623,7 @@ impl QueryEditor {
                             name: name.clone(),
                             kind: LinkKind::Param,
                         },
+                        None,
                     )
                 });
             }
@@ -1626,10 +1683,10 @@ impl QueryEditor {
                     controls.child(
                         studio_ui::ds::button(
                             "review-view",
-                            if on {
-                                "In branch review"
-                            } else {
-                                "Add to branch review"
+                            match (self.compact.get(), on) {
+                                (true, _) => "",
+                                (false, true) => "In branch review",
+                                (false, false) => "Add to branch review",
                             },
                         )
                         .style(if on {
@@ -3794,7 +3851,7 @@ impl QueryEditor {
                     .then(|| prepared.clone());
                 Output::Rows(Box::new(RowsOutput {
                     label: prepared.label,
-                    graph: std::cell::RefCell::new((BTreeMap::new(), graph)),
+                    graph: std::cell::RefCell::new((GraphKey::default(), graph)),
                     table,
                     widths,
                     right_aligned,
@@ -4260,12 +4317,17 @@ impl QueryEditor {
             return None;
         };
         let linked = self.linked_columns(&rows.table, cx);
+        let shown_by = self.shown_columns(&rows.table, &linked, cx);
+        let key = GraphKey { linked, shown_by };
         let mut cache = rows.graph.borrow_mut();
-        if cache.0 != linked
+        if cache.0 != key
             && let Some(schema) = self.session.read(cx).schema_model()
         {
-            cache.1 = rows.table.graph(&schema, &linked).map(Arc::new);
-            cache.0 = linked;
+            cache.1 = rows
+                .table
+                .graph(&schema, &key.linked, &key.shown_by)
+                .map(Arc::new);
+            cache.0 = key;
         }
         cache.1.clone()
     }
@@ -4373,7 +4435,7 @@ impl QueryEditor {
                 .unwrap_or_else(|| stored.entry.title()),
             None => rows.label.clone(),
         };
-        let title = format!("{name} · result");
+        let title = name;
         let at_commit = rows.held_at().map(str::to_owned);
         let (_, snapshot) = self.rows_read_at(rows, cx);
         let selected = self.selected_node(cx);
@@ -4400,6 +4462,36 @@ impl QueryEditor {
             })),
             _ => None,
         }
+    }
+
+    /// The column that names the nodes of each linked key column, by column index (spec 061):
+    /// where the person chose one, and the result still has it, as a text column of its own. A
+    /// choice the result no longer holds is ignored and kept, as a link whose type left is.
+    fn shown_columns(
+        &self,
+        table: &ResultTable,
+        linked: &BTreeMap<usize, String>,
+        cx: &App,
+    ) -> BTreeMap<usize, usize> {
+        let Some(stored) = self.stored.as_ref().filter(|stored| !stored.entry.mutation) else {
+            return BTreeMap::new();
+        };
+        let graph = self.session.read(cx).overrides_key();
+        let Some(chosen) = cx
+            .try_global::<studio_settings::StudioSettings>()
+            .and_then(|settings| settings.row_label_links(&graph, &stored.entry.name))
+        else {
+            return BTreeMap::new();
+        };
+        let column_of = |name: &str| table.columns.iter().position(|column| column == name);
+        chosen
+            .iter()
+            .filter_map(|(key, display)| {
+                let (key, display) = (column_of(key)?, column_of(display)?);
+                (key != display && linked.contains_key(&key) && table.node_types[display].is_none())
+                    .then_some((key, display))
+            })
+            .collect()
     }
 
     /// Opens the page of the node the selected row names: through the selected cell when its
@@ -4690,9 +4782,11 @@ impl QueryEditor {
         let focus = self.main_focus(cx);
         let (icon, title, kind): (IconName, Option<String>, Option<&str>) = match &self.stored {
             // Said in words; the technical name is in the tip (spec 060).
+            // The tab names it, so the toolbar does not say it again: it says what it is, and
+            // gives the name its room.
             Some(stored) => (
                 IconName::Server,
-                Some(stored.entry.title()),
+                None,
                 Some(if stored.entry.mutation {
                     "action · changes data"
                 } else {
@@ -4725,17 +4819,23 @@ impl QueryEditor {
         };
         studio_ui::ds::toolbar(cx)
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
-            .children(title.map(|title| {
-                h_flex()
-                    .id("query-title")
-                    .min_w_0()
-                    .gap(px(space::INLINE))
-                    .items_center()
-                    .tip(studio_ui::ds::tooltip(tip))
-                    .child(studio_ui::ds::icon::lead(icon))
-                    .child(studio_ui::ds::text::title(title).single_line().truncate())
-                    .children(kind.map(studio_ui::ds::text::muted))
-            }))
+            // What the tab is, in a word; with no room for it, the strip and the buttons keep
+            // theirs, and the tab's title and the tooltips say the rest.
+            .when(!self.compact.get(), |toolbar| {
+                toolbar.child(
+                    h_flex()
+                        .id("query-title")
+                        .min_w_0()
+                        .gap(px(space::INLINE))
+                        .items_center()
+                        .tip(studio_ui::ds::tooltip(tip))
+                        .child(studio_ui::ds::icon::lead(icon))
+                        .children(title.map(|title| {
+                            studio_ui::ds::text::title(title).single_line().truncate()
+                        }))
+                        .children(kind.map(studio_ui::ds::text::muted)),
+                )
+            })
             .children(
                 self.file_error
                     .clone()
@@ -4786,7 +4886,7 @@ impl QueryEditor {
                 )
             })
             .child(
-                studio_ui::ds::button("run", "Run")
+                studio_ui::ds::button("run", if self.compact.get() { "" } else { "Run" })
                     .style(ButtonStyle::Filled)
                     .start_icon(Icon::new(IconName::PlayFilled))
                     .key_binding(KeyBinding::for_action_in(&Run, &focus, cx))
@@ -6078,7 +6178,10 @@ impl QueryEditor {
 }
 
 impl Render for QueryEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A narrow window shows the toolbar's buttons as their icons, each with its tooltip.
+        self.compact
+            .set(window.viewport_size().width < px(COMPACT_BELOW));
         // Recolours the language when the theme has changed since it last coloured it.
         if self.parsed {
             crate::syntax::language(crate::syntax::Syntax::Gq, cx);
@@ -6217,6 +6320,21 @@ impl Link {
     }
 }
 
+impl Link {
+    /// Keeps the column chosen to name the nodes a linked key column holds, or none.
+    fn set_label(&self, display: Option<String>, cx: &mut App) {
+        studio_settings::update(cx, |settings| {
+            settings.set_row_label(&self.graph, &self.query, &self.name, display)
+        });
+        self.editor
+            .update(cx, |editor, cx| {
+                editor.redraw_results(cx);
+                cx.notify();
+            })
+            .ok();
+    }
+}
+
 /// A submenu's entries: each node type that can hold the key, the linked one checked, and a way
 /// to take the link back.
 fn type_choices(
@@ -6224,6 +6342,7 @@ fn type_choices(
     candidates: &[String],
     linked: Option<String>,
     link: Link,
+    names: Option<(Vec<String>, Option<String>)>,
 ) -> ContextMenu {
     for type_name in candidates {
         let (pick, link) = (type_name.clone(), link.clone());
@@ -6234,6 +6353,25 @@ fn type_choices(
             None,
             move |_, cx| link.set(Some(pick.clone()), cx),
         );
+    }
+    // Which column names the nodes in a tree and on a canvas: any other text column of the
+    // result, or the key alone. Optional, and the person's: no column is chosen by its name.
+    if let Some((columns, shown)) = names.filter(|(columns, _)| !columns.is_empty()) {
+        menu = menu.separator().header("Show nodes as");
+        menu = menu.toggleable_entry("Key only", shown.is_none(), IconPosition::Start, None, {
+            let link = link.clone();
+            move |_, cx| link.set_label(None, cx)
+        });
+        for column in columns {
+            let (pick, link) = (column.clone(), link.clone());
+            menu = menu.toggleable_entry(
+                column.clone(),
+                shown.as_deref() == Some(column.as_str()),
+                IconPosition::Start,
+                None,
+                move |_, cx| link.set_label(Some(pick.clone()), cx),
+            );
+        }
     }
     if linked.is_some() {
         menu = menu
@@ -8995,8 +9133,11 @@ mod tests {
                 "query_name": name,
                 "target": {"branch": "main", "snapshot": null},
                 "row_count": slugs.len(),
-                "columns": ["t.slug"],
-                "rows": slugs.iter().map(|slug| json!({"t.slug": slug})).collect::<Vec<_>>(),
+                "columns": ["t.slug", "t.title"],
+                "rows": slugs
+                    .iter()
+                    .map(|slug| json!({"t.slug": slug, "t.title": format!("Title of {slug}")}))
+                    .collect::<Vec<_>>(),
                 "graph_commit_id": "c1",
             })
             .to_string()
@@ -9292,6 +9433,95 @@ mod tests {
                 *opened.lock().unwrap(),
                 [("Task".to_owned(), "t-2".to_owned(), None)]
             );
+        }
+
+        /// Spec 061: a linked key is shown by the display column the person chose for it, from the
+        /// rows already returned, and by its key otherwise: nothing chosen, a column the result
+        /// no longer has, a column taken for another, and a key whose link was taken back all
+        /// show the key. The choice is kept per graph and query, and cleared with the link.
+        #[gpui::test]
+        async fn a_linked_key_is_shown_by_the_column_chosen_for_it(cx: &mut TestAppContext) {
+            use studio_actions::ViewKind;
+            use studio_actions::graph::ShowSetInTree;
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = workflow(cx);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(1, session, entry, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            let labels = |editor: &QueryEditor, cx: &App| -> Vec<Option<String>> {
+                let tree = Item::view_action(editor, ViewKind::Tree, cx).expect("a tree");
+                let tree = tree.as_any().downcast_ref::<ShowSetInTree>().unwrap();
+                tree.nodes
+                    .iter()
+                    .flatten()
+                    .map(|n| n.label.clone())
+                    .collect()
+            };
+            let set = |label: Option<&str>, key: &str, cx: &mut gpui::VisualTestContext| {
+                let (graph, label, key) = (graph.clone(), label.map(str::to_owned), key.to_owned());
+                cx.update(|_, cx| {
+                    studio_settings::update(cx, move |settings| {
+                        settings.set_row_label(&graph, "outstanding_tasks", &key, label)
+                    })
+                })
+            };
+            let link = |type_name: Option<&str>, cx: &mut gpui::VisualTestContext| {
+                let (graph, type_name) = (graph.clone(), type_name.map(str::to_owned));
+                cx.update(|_, cx| {
+                    studio_settings::update(cx, |settings| {
+                        settings.set_row_node(&graph, "outstanding_tasks", "t.slug", type_name)
+                    })
+                })
+            };
+            link(Some("Task"), cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    labels(editor, cx),
+                    [None, None],
+                    "no column chosen: the key"
+                );
+            });
+            set(Some("t.title"), "t.slug", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    labels(editor, cx),
+                    [Some("Title of t-1".into()), Some("Title of t-2".into())],
+                    "from the rows already returned"
+                );
+            });
+            // A column the result does not have, or the key itself: the key, and nothing lost.
+            set(Some("t.gone"), "t.slug", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(labels(editor, cx), [None, None])
+            });
+            set(Some("t.slug"), "t.slug", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(labels(editor, cx), [None, None])
+            });
+            // The choice is kept while the link stands; with the link gone it goes too.
+            set(Some("t.title"), "t.slug", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(labels(editor, cx)[0].as_deref(), Some("Title of t-1"))
+            });
+            link(None, cx);
+            cx.update(|_, cx| {
+                assert!(
+                    studio_settings::StudioSettings::get(cx)
+                        .row_label_links(&graph, "outstanding_tasks")
+                        .is_none()
+                );
+            });
+            // No request was made for a name: one run, one read.
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1);
         }
 
         /// Spec 061: a stored read's answer is one result in three modes. Until a column is

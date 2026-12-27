@@ -36,6 +36,17 @@ query task_details($slug: String)
     return { $t.slug, $t.title, $t.status, $p.name as owner }
 }
 
+query open_tasks_with_owners()
+  @description("Open tasks beside the person who owns each")
+{
+    match {
+        $t: Task  $t.status = "open"
+        $t ownedBy $p
+    }
+    return { $t.slug, $t.title, $p.slug as owner }
+    order { $t.slug }
+}
+
 query close_task($slug: String)
   @description("Mark one task done")
 {
