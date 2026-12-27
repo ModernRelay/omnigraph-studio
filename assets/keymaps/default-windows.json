@@ -416,6 +416,8 @@
       "f6": "studio_query::ToggleResultsFocus",
       "ctrl-alt-l": "studio_query::LinkNodes",
       "ctrl-alt-e": "studio_query::ToggleReviewView",
+      "ctrl-alt-a": "studio_query::ArrangeRows",
+      "ctrl-alt-shift-a": "studio_query::ResetArrangement",
       "ctrl-alt-n": "studio_query::NextPage"
     }
   },

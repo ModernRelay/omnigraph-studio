@@ -15,6 +15,7 @@ mod grid_places;
 pub mod motion;
 pub mod node_names;
 mod overlay_slot;
+pub mod projection;
 mod resize;
 pub mod rows;
 mod tags;

@@ -1576,6 +1576,12 @@ pub mod query {
             /// Put the saved view of this stored read in or out of branch review, which shows
             /// how its answer changes between the commits reviewed.
             ToggleReviewView: person(Views),
+            /// Choose which rows, in what order and grouped how, and which columns a stored
+            /// question's answer shows, without asking the server again.
+            ArrangeRows: person(Window),
+            /// Show every row and every column of a stored question's answer, as the question
+            /// returns them; a saved view keeps its arrangement until it is saved again.
+            ResetArrangement: person(Window),
         ]
     );
 }

@@ -32,15 +32,16 @@ use graph_store::{GraphSession, SessionEvent};
 use serde_json::{Map, Value};
 use studio_actions::NodeId;
 use studio_actions::query::{
-    ApplyFix, CopyCell, CopyRow, Explain, LinkNodes, NextPage, NextProblem, OpenRowNode,
-    PreviousProblem, Run, Save, SaveAs, SelectNextColumn, SelectPreviousColumn, ToggleResultsFocus,
-    ToggleReviewView,
+    ApplyFix, ArrangeRows, CopyCell, CopyRow, Explain, LinkNodes, NextPage, NextProblem,
+    OpenRowNode, PreviousProblem, ResetArrangement, Run, Save, SaveAs, SelectNextColumn,
+    SelectPreviousColumn, ToggleResultsFocus, ToggleReviewView,
 };
 use studio_actions::table::RevertView;
 use studio_actions::workspace::Refresh;
 use studio_ui::ds::Tipped;
 use studio_ui::ds::menu::{ContextMenu, ContextMenuEntry};
 use studio_ui::ds::space;
+use studio_ui::projection::{Line, Projection, Whole};
 use studio_ui::{
     ColumnDrag, ColumnEdge, ColumnResize, GridColumn, GridPlace, columns_in_view, format_elapsed,
     format_value, grid_cell, grid_gutter, grid_header, grid_line, grid_places,
@@ -198,6 +199,8 @@ type GraphCache = (GraphKey, Option<Arc<ResultGraph>>);
 struct GraphKey {
     linked: BTreeMap<usize, String>,
     shown_by: BTreeMap<usize, usize>,
+    /// Which arrangement of the rows the graph is of: 0 for every row in the order read.
+    arranged: u64,
 }
 
 struct RowsOutput {
@@ -210,6 +213,16 @@ struct RowsOutput {
     graph: std::cell::RefCell<GraphCache>,
     widths: Vec<f32>,
     right_aligned: Vec<bool>,
+    /// Which rows and columns are shown, in what order (spec 063): the answer arranged as the
+    /// tab's view says, worked out once when the rows or the arrangement change, never in a
+    /// frame. The table itself is never changed.
+    projection: Projection,
+    /// Whether the answer holds every row its question has. Filters, order and groups apply
+    /// only to a whole one.
+    whole: Whole,
+    /// 0 while every row is shown in the order read; otherwise a number made for each
+    /// projection, so the graph of the rows shown is made again for it.
+    arranged: u64,
     /// What each row's cells show, made the first time the row is drawn rather than every
     /// frame it is.
     shown: Vec<std::cell::OnceCell<Box<[SharedString]>>>,
@@ -573,6 +586,13 @@ pub fn next_number() -> usize {
     NEXT_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+static NEXT_ARRANGEMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number for one arrangement of an answer's rows, to tell the graph made of it from others.
+fn next_arrangement() -> u64 {
+    NEXT_ARRANGEMENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct QueryEditor {
     number: usize,
     session: Entity<GraphSession>,
@@ -664,6 +684,9 @@ pub struct QueryEditor {
     pending_write: Option<PendingWrite>,
     /// The toolbar's "Link nodes" menu (spec 060).
     link_menu: PopoverMenuHandle<ContextMenu>,
+    /// How this stored question's answer is arranged now (spec 063): the working copy of the
+    /// view's own, changed from the Arrange dialog, saved with Save, and kept by nothing else.
+    arrangement: studio_settings::Arrangement,
     writing: bool,
     selected: Option<(usize, usize)>,
     /// What the selected cell shows in the inspector, as the workspace was last told of it
@@ -1049,6 +1072,11 @@ impl QueryEditor {
         // A restored tab is made before anything asked for the catalog it reads its query from.
         session.update(cx, |session, cx| session.want_stored_queries(cx));
         let mut this = Self::build(number, session, Some(stored), None, window, cx);
+        // A view's tab opens arranged as the view says; the stored question's own tab, as it
+        // came.
+        if let Some(saved) = this.saved_self(cx) {
+            this.arrangement = saved.arrangement();
+        }
         this.sync_stored_params(window, cx);
         // Opened before the catalog was read, or after the query left it.
         this.catalog_changed(window, cx);
@@ -1192,6 +1220,7 @@ impl QueryEditor {
             plan_hovered: None,
             pending_write: None,
             link_menu: PopoverMenuHandle::default(),
+            arrangement: Default::default(),
             writing: false,
             selected: None,
             inspected: None,
@@ -2751,8 +2780,10 @@ impl QueryEditor {
 
     /// Whether this view's tab shows other values than the view as saved.
     fn view_changed(&self, cx: &App) -> bool {
-        self.saved_self(cx)
-            .is_some_and(|saved| saved.query != self.view_query(cx))
+        self.saved_self(cx).is_some_and(|saved| {
+            saved.query != self.view_query(cx)
+                || !saved.arrangement().same_as(&self.arrangement_in_use())
+        })
     }
 
     /// Redraws the tab when whether it differs from its view changed since it last said so.
@@ -2809,14 +2840,18 @@ impl QueryEditor {
         let (Some(saved), Some(query)) = (self.saved_self(cx), self.view_query(cx)) else {
             return;
         };
-        if saved.query.as_ref() == Some(&query) {
+        let arrangement = self.arrangement_in_use();
+        if saved.query.as_ref() == Some(&query) && saved.arrangement().same_as(&arrangement) {
             return;
         }
         let graph = self.session.read(cx).overrides_key();
+        // Only this view takes it: the stored question, and every other view of it, stay as
+        // they are (spec 063).
         let shown = studio_settings::SavedView {
             query: Some(query),
             ..saved.clone()
-        };
+        }
+        .arranged(arrangement);
         let id = saved.key();
         studio_settings::update(cx, move |settings| {
             settings.update_view(&graph, &id, &shown);
@@ -2829,7 +2864,10 @@ impl QueryEditor {
         let Some(saved) = self.saved_self(cx).filter(|_| self.view_changed(cx)) else {
             return;
         };
+        let arrangement = saved.arrangement();
         let values = saved.query.map(|query| query.params).unwrap_or_default();
+        self.arrangement = arrangement;
+        self.reproject(cx);
         // A parameter the view keeps no value for is emptied.
         for (name, input) in &self.params {
             if !values.contains_key(name) {
@@ -2863,11 +2901,19 @@ impl QueryEditor {
         let Some(query) = self.view_query(cx) else {
             return;
         };
+        let arrangement = self.arrangement_in_use();
         let graph = self.session.read(cx).overrides_key();
         let become_view = self.becoming_view(cx);
         workspace.update(cx, |workspace, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {
-                crate::name_view::NameViewModal::new(graph, query, become_view, window, cx)
+                crate::name_view::NameViewModal::new(
+                    graph,
+                    query,
+                    arrangement,
+                    become_view,
+                    window,
+                    cx,
+                )
             });
         });
     }
@@ -2900,7 +2946,14 @@ impl QueryEditor {
         let become_view = self.becoming_view(cx);
         workspace.update(cx, |workspace, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {
-                crate::name_view::NameViewModal::new(graph, query, become_view, window, cx)
+                crate::name_view::NameViewModal::new(
+                    graph,
+                    query,
+                    studio_settings::Arrangement::default(),
+                    become_view,
+                    window,
+                    cx,
+                )
             });
         });
     }
@@ -3841,12 +3894,28 @@ impl QueryEditor {
                 // a statement names its own branches, and a commit never moves.
                 let rerun = (to_branch && matches!(read_at, ReadAt::Branch(_)) && !prepared.write)
                     .then(|| prepared.clone());
+                // Arranged as the tab's view says, over the answer as it came (spec 063).
+                let whole = Whole::from_counts(
+                    table.rows.len(),
+                    output.row_count,
+                    next.is_some() || prepared.page > 1,
+                );
+                let projection = Projection::of(&table, &self.arrangement_in_use(), whole);
+                let arranged =
+                    if projection.narrowed() || projection.sorted || projection.grouped.is_some() {
+                        next_arrangement()
+                    } else {
+                        0
+                    };
                 Output::Rows(Box::new(RowsOutput {
                     label: prepared.label,
                     graph: std::cell::RefCell::new((GraphKey::default(), graph)),
                     table,
                     widths,
                     right_aligned,
+                    projection,
+                    whole,
+                    arranged,
                     shown,
                     row_count: output.row_count,
                     elapsed,
@@ -4194,21 +4263,25 @@ impl QueryEditor {
         let Output::Rows(output) = &self.output else {
             return;
         };
-        let (count, width) = (output.table.rows.len(), output.table.columns.len());
-        if count == 0 || width == 0 {
-            return;
-        }
+        // Steps go among the rows and columns shown, in the order shown (spec 063); the cell
+        // selected stays the answer's own row and column.
+        let projection = &output.projection;
         let first = self.selected.is_none();
         let (row, column) = match self.selected {
-            None => (0, 0),
+            None => (
+                projection.step_row(None, 1),
+                projection.step_column(None, 1),
+            ),
             Some((row, column)) => (
-                (row as isize + rows).clamp(0, count as isize - 1) as usize,
-                (column as isize + columns).clamp(0, width as isize - 1) as usize,
+                projection.step_row(Some(row), rows),
+                projection.step_column(Some(column), columns),
             ),
         };
+        let (Some(row), Some(column)) = (row, column) else {
+            return;
+        };
         self.selected = Some((row, column));
-        self.results_scroll
-            .scroll_to_item(row, ScrollStrategy::Nearest);
+        self.scroll_row_into_view(row);
         self.scroll_column_into_view(column);
         if first {
             // The status bar offers copying once a cell is selected.
@@ -4224,7 +4297,11 @@ impl QueryEditor {
         let Output::Rows(rows) = &self.output else {
             return;
         };
-        let left = px(ROW_NUMBER_WIDTH + rows.widths[..column].iter().sum::<f32>());
+        let Some(place) = rows.projection.column_place(column) else {
+            return;
+        };
+        let before = &rows.projection.columns[..place];
+        let left = px(ROW_NUMBER_WIDTH + before.iter().map(|at| rows.widths[*at]).sum::<f32>());
         let right = left + px(rows.widths[column]);
         let handle = &self.results_hscroll;
         let view = handle.bounds().size.width;
@@ -4234,7 +4311,7 @@ impl QueryEditor {
         let offset = handle.offset();
         let shown = -offset.x;
         // The first column brings the row numbers back with it.
-        let left = if column == 0 { px(0.) } else { left };
+        let left = if place == 0 { px(0.) } else { left };
         if left < shown {
             handle.set_offset(gpui::point(-left, offset.y));
         } else if right > shown + view {
@@ -4310,14 +4387,21 @@ impl QueryEditor {
         };
         let linked = self.linked_columns(&rows.table, cx);
         let shown_by = self.shown_columns(&rows.table, &linked, cx);
-        let key = GraphKey { linked, shown_by };
+        let key = GraphKey {
+            linked,
+            shown_by,
+            arranged: rows.arranged,
+        };
         let mut cache = rows.graph.borrow_mut();
         if cache.0 != key
             && let Some(schema) = self.session.read(cx).schema_model()
         {
+            // The rows a view shows, in the order it shows them, seed its tree and canvas; a
+            // hidden column still names its node (spec 063).
+            let only = (key.arranged != 0).then_some(rows.projection.rows.as_slice());
             cache.1 = rows
                 .table
-                .graph(&schema, &key.linked, &key.shown_by)
+                .graph_of(only, &schema, &key.linked, &key.shown_by)
                 .map(Arc::new);
             cache.0 = key;
         }
@@ -4342,12 +4426,18 @@ impl QueryEditor {
             return;
         };
         let linked = self.linked_columns(&rows.table, cx);
-        let Some((row, column)) = rows.table.find_node(node, &linked) else {
+        // Where the person can see it: a row filtered out or a hidden column holds no node here.
+        let projection = &rows.projection;
+        let Some((row, column)) = rows.table.find_node_in(
+            node,
+            &linked,
+            |row| projection.shows_row(row),
+            |column| projection.shows_column(column),
+        ) else {
             return;
         };
         self.select_cell(row, column, window, cx);
-        self.results_scroll
-            .scroll_to_item(row, ScrollStrategy::Nearest);
+        self.scroll_row_into_view(row);
         self.scroll_column_into_view(column);
     }
 
@@ -4523,6 +4613,132 @@ impl QueryEditor {
                 window,
                 cx,
             ),
+        }
+    }
+
+    /// Scrolls the grid so the answer's row `row` is in view, on the line it is drawn on.
+    fn scroll_row_into_view(&self, row: usize) {
+        let Output::Rows(rows) = &self.output else {
+            return;
+        };
+        if let Some(line) = rows.projection.line_of_row(row) {
+            self.results_scroll
+                .scroll_to_item(line, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// The arrangement this tab shows its answer under: a stored read's, and nothing for any
+    /// other tab, whose answer is shown as it came (spec 063).
+    fn arrangement_in_use(&self) -> studio_settings::Arrangement {
+        match &self.stored {
+            Some(stored) if !stored.entry.mutation => self.arrangement.clone(),
+            _ => studio_settings::Arrangement::default(),
+        }
+    }
+
+    /// Arranges the answer held as the tab's arrangement says, again. The table is untouched; a
+    /// selection the new arrangement does not show is let go, and the tree and canvas made of
+    /// the rows shown are made again when next asked for (`result_graph`).
+    fn reproject(&mut self, cx: &mut Context<Self>) {
+        let arrangement = self.arrangement_in_use();
+        let Output::Rows(rows) = &mut self.output else {
+            return;
+        };
+        rows.projection = Projection::of(&rows.table, &arrangement, rows.whole);
+        let projection = &rows.projection;
+        rows.arranged =
+            if projection.narrowed() || projection.sorted || projection.grouped.is_some() {
+                next_arrangement()
+            } else {
+                0
+            };
+        if let Some((row, column)) = self.selected
+            && !(projection.shows_row(row) && projection.shows_column(column))
+        {
+            self.selected = None;
+        }
+        self.results_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.emit(ItemEvent::UpdateTab);
+        self.redraw_results(cx);
+        cx.notify();
+    }
+
+    /// Takes `arrangement` as the tab's, which marks a view's tab changed when it differs from
+    /// the view as saved (spec 063).
+    fn set_arrangement(
+        &mut self,
+        arrangement: studio_settings::Arrangement,
+        cx: &mut Context<Self>,
+    ) {
+        if self.arrangement.same_as(&arrangement) && self.arrangement == arrangement {
+            return;
+        }
+        self.arrangement = arrangement;
+        self.reproject(cx);
+        self.note_view_changed(cx);
+    }
+
+    /// Opens the dialog that arranges the answer: its filters, order, groups and columns.
+    fn arrange_rows(&mut self, _: &ArrangeRows, window: &mut Window, cx: &mut Context<Self>) {
+        let Output::Rows(rows) = &self.output else {
+            return self.say(
+                studio_workspace::ToastKind::Info,
+                "Run the question first: rows are arranged once it has answered.".into(),
+                window,
+                cx,
+            );
+        };
+        if !self.can_arrange() {
+            return;
+        }
+        let Some(workspace) = studio_workspace::workspace_for(window) else {
+            return;
+        };
+        let answer = crate::arrange::Answer {
+            columns: rows.table.columns.clone(),
+            rows: rows.table.rows.len(),
+            whole: matches!(rows.whole, Whole::Yes),
+        };
+        let title = self.arranged_name(cx);
+        let arrangement = self.arrangement.clone();
+        let tab = cx.entity().downgrade();
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                crate::arrange::ArrangeModal::new(
+                    title,
+                    answer,
+                    &arrangement,
+                    move |arrangement, cx| {
+                        tab.update(cx, |tab, cx| tab.set_arrangement(arrangement, cx))
+                            .ok();
+                    },
+                    window,
+                    cx,
+                )
+            });
+        });
+    }
+
+    /// Shows every row and column as the question returns them. A saved view keeps what it
+    /// saved until Save: the tab is changed, and Revert brings it back.
+    fn reset_arrangement(&mut self, _: &ResetArrangement, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_arrangement(studio_settings::Arrangement::default(), cx);
+    }
+
+    /// Whether this tab's answer can be arranged: a stored question's, which has rows.
+    fn can_arrange(&self) -> bool {
+        matches!(&self.stored, Some(stored) if !stored.entry.mutation)
+            && matches!(self.output, Output::Rows(_))
+    }
+
+    /// The name the arrangement dialog and bar use: the view's, else the question's.
+    fn arranged_name(&self, cx: &App) -> String {
+        match &self.stored {
+            Some(stored) => self
+                .saved_self(cx)
+                .map(|view| view.name)
+                .unwrap_or_else(|| stored.entry.title()),
+            None => String::new(),
         }
     }
 
@@ -4771,6 +4987,11 @@ impl QueryEditor {
     /// under the cursor, or the stored query), the commit it reads and its actions on the
     /// trailing side, Run last.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Save, Save as new view and Revert take the room the labels would: a view with changes
+        // draws the toolbar's other buttons as their icons, so Run stays in reach (spec 063).
+        if self.view_changed(cx) {
+            self.compact.set(true);
+        }
         let focus = self.main_focus(cx);
         let (icon, title, kind): (IconName, Option<String>, Option<&str>) = match &self.stored {
             // Said in words; the technical name is in the tip (spec 060).
@@ -4813,6 +5034,7 @@ impl QueryEditor {
             .children(studio_workspace::view_strip(Item::views(self, cx), cx))
             // What the tab is, in a word; with no room for it, the strip and the buttons keep
             // theirs, and the tab's title and the tooltips say the rest.
+            // A view's Save, Save as and Revert need the room (spec 063).
             .when(!self.compact.get(), |toolbar| {
                 toolbar.child(
                     h_flex()
@@ -5490,11 +5712,13 @@ impl QueryEditor {
     ) -> AnyElement {
         let places = self.result_places(rows, window);
         let table = &rows.table;
+        let projection = &rows.projection;
         let linked = self.linked_columns(table, cx);
-        let columns: Vec<GridColumn> = table
+        // The columns shown, in the order shown; every index below is the answer's own.
+        let columns: Vec<GridColumn> = projection
             .columns
             .iter()
-            .enumerate()
+            .map(|&i| (i, &table.columns[i]))
             .map(|(i, name)| {
                 let mut column = GridColumn::new(name.clone(), name.clone())
                     .width(px(rows.widths[i]))
@@ -5530,7 +5754,12 @@ impl QueryEditor {
                 column
             })
             .collect();
-        let total: f32 = ROW_NUMBER_WIDTH + rows.widths.iter().sum::<f32>();
+        let total: f32 = ROW_NUMBER_WIDTH
+            + projection
+                .columns
+                .iter()
+                .map(|at| rows.widths[*at])
+                .sum::<f32>();
         let header = || {
             resizable_grid_header(
                 &columns,
@@ -5538,7 +5767,7 @@ impl QueryEditor {
                 px(ROW_NUMBER_WIDTH),
                 // With no rows the header is not in the sideways scroller: it starts at 0. With
                 // rows, as far as the columns drawn are picked from ([`Self::result_places`]).
-                if table.rows.is_empty() {
+                if projection.lines.is_empty() {
                     Pixels::ZERO
                 } else {
                     studio_ui::scrolled_within(
@@ -5550,7 +5779,10 @@ impl QueryEditor {
                             .unwrap_or(window.viewport_size().width),
                     )
                 },
-                |index, edge| Some(self.render_resize_handle(index, edge, rows.widths[index], cx)),
+                |index, edge| {
+                    let at = projection.columns[index];
+                    Some(self.render_resize_handle(at, edge, rows.widths[at], cx))
+                },
                 cx,
             )
         };
@@ -5560,6 +5792,31 @@ impl QueryEditor {
                 .min_h_0()
                 .child(header())
                 .child(studio_ui::ds::empty_state(IconName::Hash, "No rows"))
+                .into_any_element()
+        } else if projection.columns.is_empty() {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    studio_ui::ds::empty_state(IconName::EyeOff, "Every column is hidden")
+                        .child(self.reset_button(cx)),
+                )
+                .into_any_element()
+        } else if projection.lines.is_empty() {
+            // Zero matches is an answer, with its way back (constitution VII).
+            let kept = format!(
+                "The filters keep none of the {} this answer holds.",
+                studio_ui::plural(projection.total, "row", "rows")
+            );
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(header())
+                .child(
+                    studio_ui::ds::empty_state(IconName::Filter, "No rows match")
+                        .child(studio_ui::ds::text::meta(kept))
+                        .child(self.reset_button(cx)),
+                )
                 .into_any_element()
         } else {
             div()
@@ -5572,7 +5829,7 @@ impl QueryEditor {
                     v_flex().h_full().w(px(total)).child(header()).child(
                         uniform_list(
                             "query-results",
-                            table.rows.len(),
+                            projection.lines.len(),
                             cx.processor(|this, range, window, cx| {
                                 this.render_grid_rows(range, window, cx)
                             }),
@@ -5623,8 +5880,191 @@ impl QueryEditor {
             )
             .flex_1()
             .min_h_0()
+            .children(self.render_arrange_bar(rows, cx))
             .child(body)
             .into_any_element()
+    }
+
+    /// Clears the arrangement: every row and column, as the question returns them.
+    fn reset_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.results_focus.clone();
+        studio_ui::ds::button("arrange-clear", "Show every row and column")
+            .start_icon(Icon::new(IconName::RotateCcw))
+            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+            .tip_fn(move |_window, cx| {
+                studio_ui::ds::tooltip_for_action_in_view(
+                    "Take the arrangement off the answer; a saved view keeps its own until you save",
+                    &ResetArrangement,
+                    &focus,
+                    cx,
+                )
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.reset_arrangement(&ResetArrangement, window, cx)
+            }))
+    }
+
+    /// The bar over a stored question's rows (spec 063): how many rows of how many are shown and
+    /// why, what is not applied and why, Arrange and Reset. It stands whenever the answer has
+    /// rows, so the way into the arrangement does not depend on one already being made.
+    fn render_arrange_bar(&self, rows: &RowsOutput, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use studio_ui::ds;
+        if !self.can_arrange() {
+            return None;
+        }
+        let projection = &rows.projection;
+        let arrangement = self.arrangement_in_use();
+        let names = &rows.table.columns;
+        let plain = arrangement.is_plain();
+        // What it says: the rows, then the arrangement, each in a few words.
+        let scope = if projection.narrowed() {
+            format!(
+                "{} of {}",
+                studio_ui::group_digits(projection.shown()),
+                studio_ui::plural(projection.total, "row", "rows")
+            )
+        } else {
+            studio_ui::plural(projection.total, "row", "rows")
+        };
+        let mut facts: Vec<String> = Vec::new();
+        if projection.filtered {
+            facts.push(studio_ui::plural(
+                arrangement.filters.len(),
+                "filter",
+                "filters",
+            ));
+        }
+        if let (true, Some(sort)) = (projection.sorted, &arrangement.sort) {
+            facts.push(format!(
+                "by {} {}",
+                sort.property,
+                if sort.descending { "↓" } else { "↑" }
+            ));
+        }
+        if let Some(column) = projection.grouped {
+            facts.push(format!("grouped by {}", names[column]));
+        }
+        if projection.columns.len() != names.len() {
+            facts.push(format!(
+                "{} of {} columns",
+                projection.columns.len(),
+                names.len()
+            ));
+        } else if !arrangement.order.is_empty()
+            && projection.columns != (0..names.len()).collect::<Vec<_>>()
+        {
+            facts.push("columns reordered".to_owned());
+        }
+        let issues: Vec<String> = projection
+            .issues
+            .iter()
+            .map(|issue| issue.words())
+            .collect();
+        // Narrow windows draw the bar's buttons as icons; a view with changes only narrows the
+        // toolbar above, not this bar.
+        let compact = self.compact.get() && !self.view_changed(cx);
+        let focus = self.results_focus.clone();
+        let arrange_focus = focus.clone();
+        let saved_as_view = self.saved_self(cx).is_some();
+        let unsaved = !plain
+            && self
+                .stored
+                .as_ref()
+                .is_some_and(|stored| stored.view.is_none());
+        Some(
+            h_flex()
+                .id("arrange-bar")
+                .flex_none()
+                .flex_wrap()
+                .min_h(px(ds::size::ROW))
+                .px(px(space::EDGE))
+                .py(px(space::XS))
+                .gap_x(px(space::MD))
+                .gap_y(px(space::XS))
+                .items_center()
+                .border_b_1()
+                .border_color(ds::surface::rule(cx))
+                .child(ds::text::body(scope).single_line())
+                .children(
+                    (!facts.is_empty()).then(|| ds::text::meta(facts.join(" · ")).single_line()),
+                )
+                .children((!issues.is_empty()).then(|| {
+                    let more = if issues.len() > 1 {
+                        format!(" (+{} more)", issues.len() - 1)
+                    } else {
+                        String::new()
+                    };
+                    h_flex()
+                        .id("arrange-issues")
+                        .gap(px(space::XS))
+                        .items_center()
+                        .min_w_0()
+                        .tip(ds::tooltip(issues.join(" ")))
+                        .child(ds::icon::meta(IconName::Warning).color(Color::Warning))
+                        .child(
+                            ds::text::meta(format!("{}{more}", issues[0]))
+                                .color(Color::Warning)
+                                .truncate(),
+                        )
+                }))
+                .children(unsaved.then(|| {
+                    ds::text::meta("Not saved: Save as view… keeps it".to_owned()).single_line()
+                }))
+                .child(div().flex_1())
+                .when(!plain, |bar| {
+                    bar.child(
+                        ds::button("arrange-reset", if compact { "" } else { "Reset" })
+                            .style(ButtonStyle::Subtle)
+                            .start_icon(Icon::new(IconName::RotateCcw))
+                            .tip_fn({
+                                let focus = focus.clone();
+                                move |_window, cx| {
+                                    ds::tooltip_for_action_in_view(
+                                        if saved_as_view {
+                                            "Show every row and column; the view keeps what it saved until you save"
+                                        } else {
+                                            "Show every row and column, as the question returns them"
+                                        },
+                                        &ResetArrangement,
+                                        &focus,
+                                        cx,
+                                    )
+                                }
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reset_arrangement(&ResetArrangement, window, cx)
+                            })),
+                    )
+                })
+                .child(
+                    ds::button("arrange", if compact { "" } else { "Arrange" })
+                        .style(if plain {
+                            ButtonStyle::Subtle
+                        } else {
+                            ButtonStyle::Tinted(ui::TintColor::Accent)
+                        })
+                        .start_icon(Icon::new(IconName::Filter))
+                        .when(!compact, |button| {
+                            button.key_binding(KeyBinding::for_action_in(
+                                &ArrangeRows,
+                                &arrange_focus,
+                                cx,
+                            ))
+                        })
+                        .tip_fn(move |_window, cx| {
+                            ds::tooltip_for_action_in_view(
+                                "Filter, sort, group and choose columns, over the rows already read",
+                                &ArrangeRows,
+                                &arrange_focus,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.arrange_rows(&ArrangeRows, window, cx)
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The right edge of result column `index`'s header: drag to make the column wider or
@@ -5694,7 +6134,13 @@ impl QueryEditor {
     /// The result columns this frame draws: those in the sideways view, one either side, and
     /// the selected cell's (`studio_ui::grid_places`).
     fn result_places(&self, rows: &RowsOutput, window: &Window) -> Vec<GridPlace> {
-        let widths: Vec<Pixels> = rows.widths.iter().map(|&width| px(width)).collect();
+        // Only the columns shown have a place; a place's index is its place among them.
+        let widths: Vec<Pixels> = rows
+            .projection
+            .columns
+            .iter()
+            .map(|&at| px(rows.widths[at]))
+            .collect();
         // The row numbers scroll with the columns. The view is never wider than the window,
         // whose width is this frame's.
         let width = window.viewport_size().width;
@@ -5702,7 +6148,11 @@ impl QueryEditor {
         let scrolled = studio_ui::scrolled_within(-self.results_hscroll.offset().x, content, width);
         let start = scrolled - px(ROW_NUMBER_WIDTH);
         let mut drawn = columns_in_view(&widths, start..start + width);
-        if let Some(drawn) = self.selected.and_then(|(_, column)| drawn.get_mut(column)) {
+        if let Some(drawn) = self
+            .selected
+            .and_then(|(_, column)| rows.projection.column_place(column))
+            .and_then(|place| drawn.get_mut(place))
+        {
             *drawn = true;
         }
         grid_places(&drawn, &widths)
@@ -5722,22 +6172,76 @@ impl QueryEditor {
         let selected = self.selected;
         let linked = self.linked_columns(&rows.table, cx);
         let accent = Color::Accent.color(cx);
-        let count = rows.table.columns.len();
+        let projection = &rows.projection;
+        let count = projection.columns.len();
         range
-            .filter_map(|ix| {
+            .filter_map(|line_at| {
+                let (ix, ordinal) = match projection.lines.get(line_at)? {
+                    // The head of a group: its value, from the first row that holds it, and
+                    // how many rows it gathers (spec 063).
+                    Line::Group { first, count } => {
+                        let value = projection
+                            .grouped
+                            .and_then(|column| rows.table.rows.get(*first)?.get(column))?;
+                        let missing = studio_ui::projection::is_empty(value);
+                        let label = if missing {
+                            "No value".to_owned()
+                        } else {
+                            format_value(value)
+                        };
+                        return Some(
+                            grid_line(false, cx)
+                                .id(("arrange-group", line_at))
+                                .w_full()
+                                .child(grid_gutter(px(ROW_NUMBER_WIDTH), "", cx))
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap(px(space::SM))
+                                        .px(px(space::LG))
+                                        .items_center()
+                                        .child(
+                                            studio_ui::ds::text::body(label)
+                                                .weight(studio_ui::ds::text::weight::HEADING)
+                                                .color(if missing {
+                                                    Color::Muted
+                                                } else {
+                                                    Color::Default
+                                                })
+                                                .when(missing, |label| label.italic())
+                                                .single_line()
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            studio_ui::ds::text::meta(studio_ui::plural(
+                                                *count, "row", "rows",
+                                            ))
+                                            .single_line(),
+                                        ),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    Line::Row { row, ordinal } => (*row, *ordinal),
+                };
                 let values = rows.table.rows.get(ix)?;
                 let shown = rows.shown.get(ix)?.get_or_init(|| cells_of(values));
                 let row_selected = selected.is_some_and(|(row, _)| row == ix);
                 Some(
                     grid_line(row_selected, cx)
-                        .child(grid_gutter(px(ROW_NUMBER_WIDTH), (ix + 1).to_string(), cx))
+                        .child(grid_gutter(
+                            px(ROW_NUMBER_WIDTH),
+                            (ordinal + 1).to_string(),
+                            cx,
+                        ))
                         .children(places.iter().map(|place| {
-                            let column = match *place {
-                                GridPlace::Column(column) => column,
+                            let place = match *place {
+                                GridPlace::Column(place) => place,
                                 GridPlace::Gap(width) => {
                                     return div().w(width).flex_none().into_any_element();
                                 }
                             };
+                            let column = projection.columns[place];
                             let cell_selected = selected == Some((ix, column));
                             let right = rows.right_aligned[column];
                             let is_link =
@@ -5751,7 +6255,7 @@ impl QueryEditor {
                                     default
                                 },
                             );
-                            grid_cell(px(rows.widths[column]), right, column + 1 == count, cx)
+                            grid_cell(px(rows.widths[column]), right, place + 1 == count, cx)
                                 .child(if right { text.align_end() } else { text })
                                 .when(cell_selected, |d| d.child(studio_ui::ds::cell_cursor(cx)))
                                 .on_mouse_down(
@@ -6208,6 +6712,8 @@ impl Render for QueryEditor {
             .on_action(cx.listener(Self::run))
             .on_action(cx.listener(Self::link_nodes))
             .on_action(cx.listener(Self::toggle_review_view))
+            .on_action(cx.listener(Self::arrange_rows))
+            .on_action(cx.listener(Self::reset_arrangement))
             .on_action(cx.listener(Self::explain))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_as))
@@ -9635,6 +10141,423 @@ mod tests {
             editor.read_with(cx, |editor, cx| {
                 assert_eq!(modes(editor, cx)[1], (ViewKind::Tree, false, true));
             });
+        }
+
+        /// Five tasks with a number, as a stored read answers them: the rows of the arrangement
+        /// tests. `row_count` is the server's count, which the held rows may fall short of.
+        fn points_answer(counted: usize) -> String {
+            let rows = [
+                ("t-1", "Ship", 5, "open"),
+                ("t-2", "Fix", 13, "done"),
+                ("t-3", "Plan", 2, "open"),
+                ("t-4", "Test", 5, "open"),
+                ("t-5", "Doc", 8, "blocked"),
+            ];
+            json!({
+                "query_name": "outstanding_tasks",
+                "target": {"branch": "main", "snapshot": null},
+                "row_count": counted,
+                "columns": ["t.slug", "t.title", "t.points", "t.status"],
+                "rows": rows.iter().map(|(slug, title, points, status)| {
+                    json!({"t.slug": slug, "t.title": title, "t.points": points, "t.status": status})
+                }).collect::<Vec<_>>(),
+                "graph_commit_id": "c1",
+            })
+            .to_string()
+        }
+
+        fn filter(property: &str, op: &str, value: Value) -> studio_settings::SavedFilter {
+            studio_settings::SavedFilter {
+                property: property.into(),
+                op: op.into(),
+                value,
+            }
+        }
+
+        /// A graph that answers `outstanding_tasks` with [`points_answer`], and the requests asked.
+        fn pointed(
+            cx: &mut TestAppContext,
+            counted: usize,
+        ) -> (Entity<GraphSession>, Arc<std::sync::Mutex<Vec<String>>>) {
+            let (session, asked) = served(
+                cx,
+                vec![
+                    schema_route(TASKS),
+                    ("/queries", catalog()),
+                    ("/queries/outstanding_tasks", points_answer(counted)),
+                ],
+            );
+            session.update(cx, |session, cx| session.want_stored_queries(cx));
+            cx.run_until_parked();
+            (session, asked)
+        }
+
+        /// Saves a view of `outstanding_tasks` arranged as `arrangement`, and opens its tab.
+        fn open_arranged<'a>(
+            session: &Entity<GraphSession>,
+            name: &str,
+            arrangement: studio_settings::Arrangement,
+            cx: &'a mut TestAppContext,
+        ) -> (String, Entity<QueryEditor>, &'a mut gpui::VisualTestContext) {
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let query = studio_settings::ViewQuery {
+                stored: "outstanding_tasks".into(),
+                ..Default::default()
+            };
+            let id = cx.update(|cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(&graph, name, query, arrangement);
+                });
+                id.expect("saved")
+            });
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (session, view) = (session.clone(), id.clone());
+            let (editor, cx) = cx.add_window_view(move |window, cx| {
+                QueryEditor::new_stored(1, session, entry, Some(view), window, cx)
+            });
+            (id, editor, cx)
+        }
+
+        fn rows_shown(editor: &QueryEditor) -> Vec<String> {
+            let Output::Rows(rows) = &editor.output else {
+                panic!("no rows")
+            };
+            rows.projection
+                .rows
+                .iter()
+                .map(|row| value_text(&rows.table.rows[*row][0]))
+                .collect()
+        }
+
+        fn columns_shown(editor: &QueryEditor) -> Vec<String> {
+            let Output::Rows(rows) = &editor.output else {
+                panic!("no rows")
+            };
+            rows.projection
+                .columns
+                .iter()
+                .map(|column| rows.table.columns[*column].clone())
+                .collect()
+        }
+
+        /// Spec 063: a saved view arranges the answer it already holds. The rows kept, their
+        /// order and the columns shown follow the view; the answer itself, the number of reads,
+        /// the selected cell's identity, copying and a hidden column's cells do not change.
+        #[gpui::test]
+        async fn a_view_arranges_the_answer_it_holds_and_changes_nothing_in_it(
+            cx: &mut TestAppContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, 5);
+            let arrangement = studio_settings::Arrangement {
+                filters: vec![filter("t.points", "ge", json!("5"))],
+                sort: Some(studio_settings::SavedSort {
+                    property: "t.points".into(),
+                    descending: true,
+                }),
+                hidden: vec!["t.title".into()],
+                order: vec!["t.points".into()],
+                ..Default::default()
+            };
+            let (id, editor, cx) = open_arranged(&session, "Big", arrangement, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(rows_shown(editor), ["t-2", "t-5", "t-1", "t-4"]);
+                assert_eq!(
+                    columns_shown(editor),
+                    ["t.points", "t.slug", "t.status"],
+                    "ordered, one hidden"
+                );
+                assert!(!editor.is_dirty(cx), "it shows the view as saved");
+                // The answer is as it was read: every row, every column, in the order read.
+                let Output::Rows(rows) = &editor.output else {
+                    panic!()
+                };
+                assert_eq!(rows.table.rows.len(), 5);
+                assert_eq!(rows.table.columns.len(), 4);
+                assert_eq!(rows.table.rows[0][0], json!("t-1"));
+
+                // Arrow keys walk the rows shown, in the order shown, and the selection is the
+                // answer's own row: copying a hidden column's row still holds it.
+                editor.move_selection(1, 0, cx);
+                assert_eq!(
+                    editor.selected,
+                    Some((1, 2)),
+                    "t-2, the first shown, at points"
+                );
+                editor.move_selection(1, 0, cx);
+                assert_eq!(editor.selected, Some((4, 2)), "then t-5");
+                editor.move_selection(0, 1, cx);
+                assert_eq!(editor.selected, Some((4, 0)));
+                editor.copy_row(&CopyRow, window, cx);
+                let copied = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .unwrap();
+                assert!(copied.contains("\"t.title\": \"Doc\""), "{copied}");
+                editor.move_selection(0, -1, cx);
+                editor.move_selection(0, -1, cx);
+                assert_eq!(editor.selected.map(|(_, column)| column), Some(2));
+            });
+            assert_eq!(
+                invoked(&asked, "outstanding_tasks"),
+                1,
+                "nothing was read again"
+            );
+            let _ = id;
+        }
+
+        /// Spec 063: two views of one shared question are independent. Changing one, saving it
+        /// and reverting it never touches the other or the question's own tab, and no write is
+        /// made to the shared question.
+        #[gpui::test]
+        async fn views_of_one_question_are_arranged_independently(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, asked) = pointed(cx, 5);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            let open = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                ..Default::default()
+            };
+            let (first, editor, cx) = open_arranged(&session, "Open", open.clone(), cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            // A second view of the same question, arranged another way, saved from the same list.
+            let second = cx.update(|_, cx| {
+                let mut id = None;
+                studio_settings::update(cx, |settings| {
+                    id = settings.save_arranged_view(
+                        &graph,
+                        "Blocked",
+                        studio_settings::ViewQuery {
+                            stored: "outstanding_tasks".into(),
+                            ..Default::default()
+                        },
+                        studio_settings::Arrangement {
+                            filters: vec![filter("t.status", "eq", json!("blocked"))],
+                            ..Default::default()
+                        },
+                    );
+                });
+                id.unwrap()
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(rows_shown(editor), ["t-1", "t-3", "t-4"]);
+                // A change marks only this tab, and says so until it is saved or reverted.
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        filters: vec![filter("t.status", "eq", json!("done"))],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert_eq!(rows_shown(editor), ["t-2"]);
+                assert!(editor.is_dirty(cx));
+                editor.revert_view(window, cx);
+                assert_eq!(rows_shown(editor), ["t-1", "t-3", "t-4"]);
+                assert!(!editor.is_dirty(cx));
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        sort: Some(studio_settings::SavedSort {
+                            property: "t.points".into(),
+                            descending: false,
+                        }),
+                        ..open.clone()
+                    },
+                    cx,
+                );
+                assert!(editor.is_dirty(cx));
+                editor.save_now(window, cx);
+                assert!(!editor.is_dirty(cx));
+                assert_eq!(rows_shown(editor), ["t-3", "t-1", "t-4"]);
+            });
+            cx.update(|_, cx| {
+                let settings = studio_settings::StudioSettings::get(cx);
+                let saved = settings.view(&graph, &first).unwrap();
+                assert_eq!(
+                    saved.sort.as_ref().map(|s| s.property.as_str()),
+                    Some("t.points")
+                );
+                let other = settings.view(&graph, &second).unwrap();
+                assert_eq!(other.sort, None, "the other view is untouched");
+                assert_eq!(other.filters[0].value, json!("blocked"));
+            });
+            assert_eq!(invoked(&asked, "outstanding_tasks"), 1, "never read again");
+            // The question's own tab shows the answer as it came, whatever the views hold.
+            let entry = session.read_with(cx, |s, _| s.stored_query("outstanding_tasks").unwrap());
+            let (plain, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::new_stored(2, session, entry, None, window, cx)
+            });
+            plain.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            plain.read_with(cx, |editor, _| {
+                assert_eq!(rows_shown(editor).len(), 5);
+                assert!(editor.arrangement.is_plain());
+            });
+        }
+
+        /// Spec 063: an answer that is a page or was cut is never filtered, sorted or grouped,
+        /// and says why; a filter that cannot be tested (a column the question no longer
+        /// returns) is never dropped quietly and never half-applied.
+        #[gpui::test]
+        async fn a_partial_answer_and_a_drifted_filter_are_said_not_applied(
+            cx: &mut TestAppContext,
+        ) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let arrangement = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                hidden: vec!["t.title".into()],
+                ..Default::default()
+            };
+            // The server counted 12 rows; five arrived.
+            let (session, _) = pointed(cx, 12);
+            let (_, editor, cx) = open_arranged(&session, "Open", arrangement.clone(), cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(rows_shown(editor).len(), 5, "every row held, none filtered");
+                assert_eq!(columns_shown(editor).len(), 3, "columns still apply");
+                let Output::Rows(rows) = &editor.output else {
+                    panic!()
+                };
+                assert_eq!(
+                    rows.projection.issues,
+                    vec![studio_ui::projection::Issue::Partial {
+                        held: 5,
+                        of: Some(12)
+                    }]
+                );
+            });
+            // A whole answer, with a filter on a column the question lost.
+            let (session, _) = pointed(cx, 5);
+            let drifted = studio_settings::Arrangement {
+                filters: vec![
+                    filter("t.status", "eq", json!("open")),
+                    filter("t.owner", "eq", json!("ada")),
+                ],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Owned", drifted, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(rows_shown(editor).len(), 5, "no filter is half applied");
+                let Output::Rows(rows) = &editor.output else {
+                    panic!()
+                };
+                assert!(rows.projection.issues[0].words().contains("t.owner"));
+                // What was saved stays as saved.
+                assert_eq!(editor.arrangement.filters.len(), 2);
+                assert!(!editor.is_dirty(cx));
+            });
+        }
+
+        /// Spec 063: zero matches is an answer with a way back; a filter's rows seed the tree and
+        /// canvas, a hidden key column still names its nodes, and choosing a node the filter
+        /// removed leaves the selection alone.
+        #[gpui::test]
+        async fn the_rows_a_view_keeps_seed_its_modes_and_zero_matches_can_be_cleared(
+            cx: &mut TestAppContext,
+        ) {
+            use studio_actions::ViewKind;
+            use studio_actions::graph::ShowSetInTree;
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = pointed(cx, 5);
+            let graph = session.read_with(cx, |s, _| s.overrides_key());
+            cx.update(|cx| {
+                studio_settings::update(cx, |settings| {
+                    settings.set_row_node(
+                        &graph,
+                        "outstanding_tasks",
+                        "t.slug",
+                        Some("Task".into()),
+                    )
+                })
+            });
+            let arrangement = studio_settings::Arrangement {
+                filters: vec![filter("t.status", "eq", json!("open"))],
+                sort: Some(studio_settings::SavedSort {
+                    property: "t.points".into(),
+                    descending: false,
+                }),
+                hidden: vec!["t.slug".into()],
+                ..Default::default()
+            };
+            let (_, editor, cx) = open_arranged(&session, "Open", arrangement, cx);
+            editor.update_in(cx, |editor, window, cx| editor.run(&Run, window, cx));
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                // The key column is hidden; its nodes are still the rows' nodes: t-3, t-1, t-4.
+                assert!(!columns_shown(editor).contains(&"t.slug".to_owned()));
+                let graph = editor.result_graph(cx).expect("nodes");
+                let ids: Vec<_> = graph.0.iter().map(|node| node.id.as_str()).collect();
+                assert_eq!(
+                    ids,
+                    ["t-3", "t-1", "t-4"],
+                    "the filtered rows, in the order shown"
+                );
+                let action = editor.result_view_action(ViewKind::Tree, cx).expect("tree");
+                let tree = action.as_any().downcast_ref::<ShowSetInTree>().unwrap();
+                assert_eq!(tree.nodes.as_ref().map(Vec::len), Some(3));
+                // A node a filter removed is not found in the table: the selection stays.
+                let gone = NodeId {
+                    type_name: "Task".into(),
+                    id: "t-2".into(),
+                };
+                let before = editor.selected;
+                Item::select_result_node(editor, &gone, window, cx);
+                assert_eq!(editor.selected, before);
+
+                // A filter that keeps nothing: zero rows, the way back is Reset.
+                editor.set_arrangement(
+                    studio_settings::Arrangement {
+                        filters: vec![filter("t.status", "eq", json!("nothing"))],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                let Output::Rows(rows) = &editor.output else {
+                    panic!()
+                };
+                assert_eq!(rows.projection.shown(), 0);
+                assert_eq!(rows.projection.total, 5);
+                assert!(editor.selected.is_none());
+                assert_eq!(editor.result_graph(cx).map(|g| g.0.len()), Some(0));
+                editor.reset_arrangement(&ResetArrangement, window, cx);
+                assert_eq!(rows_shown(editor).len(), 5);
+                assert_eq!(editor.result_graph(cx).map(|g| g.0.len()), Some(5));
+            });
+        }
+
+        /// The operators a view's filter can test have the keys a table's saved filter uses, so a
+        /// filter is one shape wherever it is kept.
+        #[test]
+        fn a_projections_operators_are_the_filters_operators() {
+            for op in studio_ui::projection::Op::ALL {
+                assert_eq!(
+                    gq_language::FilterOp::from_key(op.key()).map(|op| op.key()),
+                    Some(op.key())
+                );
+            }
         }
     }
 }

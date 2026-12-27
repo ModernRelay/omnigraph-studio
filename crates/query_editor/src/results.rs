@@ -157,14 +157,31 @@ impl ResultTable {
         linked: &BTreeMap<usize, String>,
         shown_by: &BTreeMap<usize, usize>,
     ) -> Option<ResultGraph> {
+        self.graph_of(None, schema, linked, shown_by)
+    }
+
+    /// [`Self::graph`] of the rows `only` names, in that order (spec 063: the rows a view's
+    /// filters keep seed its tree and canvas), whatever columns are hidden: a hidden key still
+    /// names its node.
+    pub fn graph_of(
+        &self,
+        only: Option<&[usize]>,
+        schema: &SchemaModel,
+        linked: &BTreeMap<usize, String>,
+        shown_by: &BTreeMap<usize, usize>,
+    ) -> Option<ResultGraph> {
         if !self.has_node_columns(linked) {
             return None;
         }
+        let rows: Box<dyn Iterator<Item = &Vec<Value>>> = match only {
+            Some(only) => Box::new(only.iter().filter_map(|row| self.rows.get(*row))),
+            None => Box::new(self.rows.iter()),
+        };
         let mut nodes: Vec<ResultNode> = Vec::new();
         let mut index: HashMap<(String, String), usize> = HashMap::new();
         let mut links: Vec<(usize, usize)> = Vec::new();
         let mut linked_pairs: HashSet<(usize, usize)> = HashSet::new();
-        for row in &self.rows {
+        for row in rows {
             let mut previous: Option<usize> = None;
             for (column, value) in row.iter().enumerate() {
                 let Some((type_name, id, whole)) = self.node_at(value, column, linked) else {
@@ -229,17 +246,39 @@ impl ResultTable {
     }
 
     /// Where a node first stands in the rows: its row, and the column that holds it.
+    #[cfg(test)]
     pub fn find_node(
         &self,
         node: &NodeId,
         linked: &BTreeMap<usize, String>,
     ) -> Option<(usize, usize)> {
-        self.rows.iter().enumerate().find_map(|(row, values)| {
-            values.iter().enumerate().find_map(|(column, value)| {
-                let (type_name, id, _) = self.node_at(value, column, linked)?;
-                (type_name == node.type_name && id == node.id).then_some((row, column))
+        self.find_node_in(node, linked, |_| true, |_| true)
+    }
+
+    /// [`Self::find_node`] among the rows `row_shown` and the columns `column_shown` accept
+    /// (spec 063): a node held only by a row filtered out, or a column hidden, is not where the
+    /// person can see it.
+    pub fn find_node_in(
+        &self,
+        node: &NodeId,
+        linked: &BTreeMap<usize, String>,
+        row_shown: impl Fn(usize) -> bool,
+        column_shown: impl Fn(usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| row_shown(*row))
+            .find_map(|(row, values)| {
+                values
+                    .iter()
+                    .enumerate()
+                    .filter(|(column, _)| column_shown(*column))
+                    .find_map(|(column, value)| {
+                        let (type_name, id, _) = self.node_at(value, column, linked)?;
+                        (type_name == node.type_name && id == node.id).then_some((row, column))
+                    })
             })
-        })
     }
 
     /// One row as a JSON object, for copying.
@@ -273,6 +312,24 @@ impl ResultTable {
             .unwrap_or(0) as f32
             * CHAR;
         (header.max(values) + PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
+    }
+}
+
+impl studio_ui::projection::Cells for ResultTable {
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn column_names(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn cell(&self, row: usize, column: usize) -> &Value {
+        static NULL: Value = Value::Null;
+        self.rows
+            .get(row)
+            .and_then(|row| row.get(column))
+            .unwrap_or(&NULL)
     }
 }
 

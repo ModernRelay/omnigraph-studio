@@ -21,7 +21,9 @@ use gpui::{Context, Entity, IntoElement, Render, Subscription, Task, Window};
 use graph_client::ReadError;
 use graph_store::{GraphSession, Loadable, SessionEvent};
 use serde_json::{Map, Value};
+use studio_settings::{Arrangement, SavedFilter};
 use studio_ui::ds::{self, Tipped as _, space};
+use studio_ui::projection::{Objects, Projection, Whole};
 use ui::prelude::*;
 
 /// Questions a review asks at most; the rest are named and left unasked, so a graph with many
@@ -43,6 +45,18 @@ pub enum Answer {
     TooLarge,
     /// The rows held are not the number the server counted: the answer was cut.
     Cut,
+    /// The rows the view's saved filters keep of the `total` the answer holds, counted here from
+    /// the whole answer (spec 063).
+    Filtered {
+        shown: i64,
+        total: i64,
+    },
+    /// The answer is whole but the view's saved filters cannot be applied to it (a column left
+    /// the answer, a value no longer fits): no count is made up, and the reason is kept.
+    Unfiltered {
+        total: i64,
+        why: String,
+    },
     /// Why the read did not answer.
     Failed(String),
 }
@@ -52,6 +66,7 @@ impl Answer {
     fn rows(&self) -> Option<i64> {
         match self {
             Answer::Rows(rows) => Some(*rows),
+            Answer::Filtered { shown, .. } => Some(*shown),
             _ => None,
         }
     }
@@ -62,6 +77,12 @@ impl Answer {
             Answer::Reading => "reading…".to_owned(),
             Answer::Rows(1) => "1 row".to_owned(),
             Answer::Rows(rows) => format!("{} rows", studio_ui::group_digits(*rows as usize)),
+            Answer::Filtered { shown, total } => format!(
+                "{} of {} rows",
+                studio_ui::group_digits(*shown as usize),
+                studio_ui::group_digits(*total as usize)
+            ),
+            Answer::Unfiltered { .. } => "filter not applied".to_owned(),
             Answer::TooMany => format!(
                 "more than {} rows",
                 studio_ui::group_digits(MAX_ROWS as usize)
@@ -118,6 +139,47 @@ pub fn classify(row_count: i64, rows: &Value) -> Answer {
     }
 }
 
+/// Reads an answer's rows as a view's saved `filters` keep them (spec 063): the same
+/// [`studio_ui::projection::Projection`] the view's tab draws, over the whole answer, so a count
+/// here is the number of rows that tab shows. With no filters it is [`classify`]. An answer that
+/// is not whole is not filtered, and a filter that cannot be tested gives no count.
+pub fn classify_filtered(
+    output: &graph_client::api::ReadOutput,
+    filters: &[SavedFilter],
+) -> Answer {
+    let whole = classify(output.row_count, &output.rows);
+    let Answer::Rows(total) = whole else {
+        return whole;
+    };
+    if filters.is_empty() {
+        return whole;
+    }
+    let rows = output
+        .rows
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let cells = Objects {
+        columns: &output.columns,
+        rows,
+    };
+    let arrangement = Arrangement {
+        filters: filters.to_vec(),
+        ..Arrangement::default()
+    };
+    let projection = Projection::of(&cells, &arrangement, Whole::Yes);
+    match projection.issues.first() {
+        Some(issue) => Answer::Unfiltered {
+            total,
+            why: issue.words(),
+        },
+        None => Answer::Filtered {
+            shown: projection.shown() as i64,
+            total,
+        },
+    }
+}
+
 /// An answer that did not come: too large for one answer, or why not, in words.
 pub fn failure(error: &ReadError) -> Answer {
     match error {
@@ -142,6 +204,8 @@ pub struct Watched {
     pub query: String,
     /// The values the view saved, which both commits are asked with.
     pub params: Map<String, Value>,
+    /// The filters the view saved, which both answers are counted under (spec 063).
+    pub filters: Vec<SavedFilter>,
 }
 
 /// What the answers are for: the commits and the questions with their values. Equal bases are
@@ -288,6 +352,7 @@ impl ReviewAnswers {
                     name: view.name.clone(),
                     query: query.stored.clone(),
                     params: query.params.clone(),
+                    filters: view.filters.clone(),
                 })
             })
             .collect()
@@ -374,6 +439,7 @@ impl ReviewAnswers {
             // The same saved values on both commits; only the commit differs.
             let params = &self.questions[at].watched.params;
             let params = (!params.is_empty()).then(|| Value::Object(params.clone()));
+            let filters = self.questions[at].watched.filters.clone();
             for (side, commit) in [
                 (Side::Before, range.fork.clone()),
                 (Side::After, range.head.clone()),
@@ -381,10 +447,11 @@ impl ReviewAnswers {
                 let task = self.session.update(cx, |session, cx| {
                     session.invoke_stored_read(&query, params.clone(), Some(commit), cx)
                 });
+                let filters = filters.clone();
                 let epoch = self.epoch;
                 self.reads.push(cx.spawn(async move |this, cx| {
                     let answer = match task.await {
-                        Ok(output) => classify(output.row_count, &output.rows),
+                        Ok(output) => classify_filtered(&output, &filters),
                         Err(error) => failure(&error),
                     };
                     this.update(cx, |this, cx| {
@@ -454,7 +521,9 @@ impl Render for ReviewAnswers {
                 why.extend(
                     [&question.before, &question.after].into_iter().filter_map(
                         |answer| match answer {
-                            Answer::Failed(why) => Some(why.clone()),
+                            Answer::Failed(why) | Answer::Unfiltered { why, .. } => {
+                                Some(why.clone())
+                            }
                             _ => None,
                         },
                     ),
@@ -553,6 +622,85 @@ mod tests {
             "equal counts are not 'no change': other rows can have come and gone"
         );
         assert_eq!(Change::Unknown.words(), None);
+    }
+
+    fn output(row_count: i64, rows: Value) -> graph_client::api::ReadOutput {
+        serde_json::from_value(json!({
+            "query_name": "q",
+            "target": {},
+            "row_count": row_count,
+            "columns": ["slug", "status"],
+            "rows": rows,
+        }))
+        .unwrap()
+    }
+
+    fn status_is(value: &str) -> SavedFilter {
+        SavedFilter {
+            property: "status".into(),
+            op: "eq".into(),
+            value: json!(value),
+        }
+    }
+
+    /// A watched view's filters count the rows its tab shows, on both sides: from the whole
+    /// answer only, never made up when a filter cannot be tested (spec 063).
+    #[test]
+    fn a_count_is_of_the_rows_the_views_filters_keep() {
+        let rows = json!([
+            {"slug": "a", "status": "open"},
+            {"slug": "b", "status": "done"},
+            {"slug": "c", "status": "open"},
+        ]);
+        let whole = output(3, rows.clone());
+        assert_eq!(classify_filtered(&whole, &[]), Answer::Rows(3));
+        assert_eq!(
+            classify_filtered(&whole, &[status_is("open")]),
+            Answer::Filtered { shown: 2, total: 3 }
+        );
+        assert_eq!(
+            classify_filtered(&whole, &[status_is("none")]),
+            Answer::Filtered { shown: 0, total: 3 },
+            "zero matches is a count"
+        );
+        // A column that left the answer: the filter cannot be tested, so there is no count.
+        let drifted = SavedFilter {
+            property: "owner".into(),
+            op: "eq".into(),
+            value: json!("x"),
+        };
+        let unknown = classify_filtered(&whole, &[drifted]);
+        assert!(matches!(&unknown, Answer::Unfiltered { total: 3, why } if why.contains("owner")));
+        assert_eq!(unknown.rows(), None);
+        assert_eq!(
+            Change::of(&unknown, &Answer::Filtered { shown: 1, total: 3 }),
+            Change::Unknown
+        );
+        // An answer that is cut is not filtered.
+        assert_eq!(
+            classify_filtered(&output(9, rows), &[status_is("open")]),
+            Answer::Cut
+        );
+        assert_eq!(
+            classify_filtered(&output(MAX_ROWS + 1, json!([])), &[status_is("open")]),
+            Answer::TooMany
+        );
+        // Both sides filtered alike say how the kept rows changed.
+        assert_eq!(
+            Change::of(
+                &Answer::Filtered { shown: 2, total: 5 },
+                &Answer::Filtered { shown: 4, total: 9 }
+            ),
+            Change::Delta(2)
+        );
+        assert_eq!(
+            Answer::Filtered {
+                shown: 2,
+                total: 1_500
+            }
+            .words(),
+            "2 of 1,500 rows"
+        );
     }
 
     /// An answer past the bytes one may be is not a count of rows: it is labelled as too large

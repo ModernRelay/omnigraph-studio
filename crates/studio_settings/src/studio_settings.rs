@@ -419,6 +419,46 @@ pub struct SavedView {
     pub in_review: bool,
 }
 
+/// How a view arranges the rows and columns of an answer it already holds (spec 063): the
+/// fields of a [`SavedView`] that say which rows, in what order, grouped how, and which columns.
+/// One value, so the tab's working copy, the saved view and a review's watch all compare and
+/// copy the same five fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Arrangement {
+    pub filters: Vec<SavedFilter>,
+    pub sort: Option<SavedSort>,
+    pub group_by: Option<String>,
+    pub hidden: Vec<String>,
+    pub order: Vec<String>,
+}
+
+impl Arrangement {
+    /// Whether it changes nothing: every row, in the order read, every column.
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether it narrows, orders or groups rows (what needs the whole answer), not only which
+    /// columns show.
+    pub fn touches_rows(&self) -> bool {
+        !self.filters.is_empty() || self.sort.is_some() || self.group_by.is_some()
+    }
+
+    /// The same arrangement, whatever order its hidden keys were listed in.
+    pub fn same_as(&self, other: &Arrangement) -> bool {
+        let sorted = |a: &Arrangement| {
+            let mut hidden = a.hidden.clone();
+            hidden.sort();
+            hidden
+        };
+        self.filters == other.filters
+            && self.sort == other.sort
+            && self.group_by == other.group_by
+            && self.order == other.order
+            && sorted(self) == sorted(other)
+    }
+}
+
 /// The query a view runs (spec 024): a stored query the server serves by name, or one query of
 /// a `.gq` file, with the values of its parameters. The parameters are the view's filters.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -482,6 +522,29 @@ impl SavedView {
             format!("{}/{}", self.type_name, self.name)
         } else {
             self.id.clone()
+        }
+    }
+
+    /// How the view arranges an answer's rows and columns.
+    pub fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            filters: self.filters.clone(),
+            sort: self.sort.clone(),
+            group_by: self.group_by.clone(),
+            hidden: self.hidden.clone(),
+            order: self.order.clone(),
+        }
+    }
+
+    /// The view with `arrangement` in place of its own.
+    pub fn arranged(self, arrangement: Arrangement) -> SavedView {
+        SavedView {
+            filters: arrangement.filters,
+            sort: arrangement.sort,
+            group_by: arrangement.group_by,
+            hidden: arrangement.hidden,
+            order: arrangement.order,
+            ..self
         }
     }
 
@@ -1022,6 +1085,17 @@ impl StudioSettings {
     /// Saves a new view of a stored query for a graph, named `name`, opening as a table.
     /// Returns its id, or `None` when the name is blank or another view of the graph has it.
     pub fn save_query_view(&mut self, graph: &str, name: &str, query: ViewQuery) -> Option<String> {
+        self.save_arranged_view(graph, name, query, Arrangement::default())
+    }
+
+    /// As [`Self::save_query_view`], arranging the answer as `arrangement` does (spec 063).
+    pub fn save_arranged_view(
+        &mut self,
+        graph: &str,
+        name: &str,
+        query: ViewQuery,
+        arrangement: Arrangement,
+    ) -> Option<String> {
         let name = name.trim();
         if name.is_empty() || self.view_name_taken(graph, name, None) {
             return None;
@@ -1031,7 +1105,8 @@ impl StudioSettings {
             name: name.to_owned(),
             query: Some(query),
             ..SavedView::default()
-        };
+        }
+        .arranged(arrangement);
         let id = view.id.clone();
         self.graphs
             .entry(graph.to_owned())
