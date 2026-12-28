@@ -584,59 +584,66 @@ fn open_saved_view(
         workspace.show_toast(ToastKind::Error, "That view was deleted.", cx);
         return None;
     };
-    // A view of a file's query opens in the file's tab (spec 024), and one that holds its own
-    // query in a scratch tab (spec 065); each runs only when the person asked for the answer.
-    if let Some(query) = view.query.as_ref().filter(|query| query.is_file()) {
-        window.dispatch_action(
-            Box::new(studio_actions::graph::OpenQueryFile {
-                path: Some(query.file.clone()),
-                view: Some(view.key()),
-                preview: action.preview,
-                run: action.run,
-            }),
-            cx,
-        );
-        return None;
-    }
-    if view.query.as_ref().is_some_and(|query| query.is_inline()) {
-        window.dispatch_action(
-            Box::new(studio_actions::graph::OpenScratchView {
-                id: view.key(),
-                preview: action.preview,
-                run: action.run,
-            }),
-            cx,
-        );
-        return None;
-    }
-    // A view of a stored query opens in the query editor's tab for it (spec 024).
+    // A view of a query opens in the tab its source says (spec 024, 065), and runs only when the
+    // person asked for the answer. A view whose settings name no one source opens nothing.
     if let Some(query) = &view.query {
-        let gone = session
-            .read(cx)
-            .stored_queries
-            .loaded()
-            .is_some_and(|queries| !queries.iter().any(|q| q.name == query.stored));
-        if gone {
-            workspace.show_toast(
-                ToastKind::Error,
-                format!(
-                    "“{}” runs the stored query {}, which this graph no longer serves.",
-                    view.name, query.stored
-                ),
-                cx,
-            );
-        } else {
-            window.dispatch_action(
-                Box::new(studio_actions::graph::OpenStoredQuery {
-                    name: query.stored.clone(),
+        use studio_settings::ViewSource;
+        match &query.source {
+            ViewSource::File(path) => window.dispatch_action(
+                Box::new(studio_actions::graph::OpenQueryFile {
+                    path: Some(path.clone()),
                     view: Some(view.key()),
                     preview: action.preview,
                     run: action.run,
-                    node: None,
-                    at_commit: None,
                 }),
                 cx,
-            );
+            ),
+            ViewSource::Inline(_) => window.dispatch_action(
+                Box::new(studio_actions::graph::OpenScratchView {
+                    id: view.key(),
+                    preview: action.preview,
+                    run: action.run,
+                }),
+                cx,
+            ),
+            ViewSource::Stored(name) => {
+                let gone = session
+                    .read(cx)
+                    .stored_queries
+                    .loaded()
+                    .is_some_and(|queries| !queries.iter().any(|q| &q.name == name));
+                if gone {
+                    workspace.show_toast(
+                        ToastKind::Error,
+                        format!(
+                            "“{}” runs the stored query {name}, which this graph no longer serves.",
+                            view.name
+                        ),
+                        cx,
+                    );
+                } else {
+                    window.dispatch_action(
+                        Box::new(studio_actions::graph::OpenStoredQuery {
+                            name: name.clone(),
+                            view: Some(view.key()),
+                            preview: action.preview,
+                            run: action.run,
+                            node: None,
+                            at_commit: None,
+                        }),
+                        cx,
+                    );
+                }
+            }
+            ViewSource::Unusable(fault) => workspace.show_toast(
+                ToastKind::Error,
+                format!(
+                    "“{}” was not opened: {}.",
+                    view.name,
+                    fault.why(&query.name)
+                ),
+                cx,
+            ),
         }
         return None;
     }

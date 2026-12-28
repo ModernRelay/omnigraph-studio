@@ -11,6 +11,7 @@ use gpui::{
     Window, list,
 };
 use gq_language::SchemaModel;
+use graph_client::api::QueryCatalogEntry;
 use graph_store::{GraphSession, Loadable, SessionEvent};
 use studio_actions::Thing;
 use studio_actions::graph::{NewView, OpenMap, OpenSavedView, OpenType};
@@ -37,10 +38,48 @@ struct ViewEntry {
     query: Option<String>,
     /// The graph's catalog, read, no longer has that stored query.
     gone: bool,
-    /// It runs a query of a `.gq` file, which opens in the file's own tab.
-    file: bool,
-    /// It holds the query it runs itself, written in a scratch tab (spec 065).
-    inline: bool,
+    /// What the view is made from.
+    origin: Origin,
+}
+
+/// What a saved view is made from (spec 065), as its row shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A node or edge type's table.
+    Type,
+    /// A stored query.
+    Stored,
+    /// A query of a `.gq` file, which opens in the file's own tab.
+    File,
+    /// A query the view holds itself, written in a scratch tab.
+    Inline,
+    /// Settings that name no one source for it: it opens nothing.
+    Unusable,
+}
+
+impl ViewEntry {
+    /// The row of `view`, with the graph's stored queries as the catalog lists them once read.
+    fn of(view: &studio_settings::SavedView, catalog: Option<&[QueryCatalogEntry]>) -> Self {
+        use studio_settings::ViewSource;
+        let (origin, gone) = match view.query.as_ref().map(|query| &query.source) {
+            None => (Origin::Type, false),
+            Some(ViewSource::Stored(name)) => (
+                Origin::Stored,
+                // Only a stored query can have left the catalog.
+                catalog.is_some_and(|queries| !queries.iter().any(|q| &q.name == name)),
+            ),
+            Some(ViewSource::File(_)) => (Origin::File, false),
+            Some(ViewSource::Inline(_)) => (Origin::Inline, false),
+            Some(ViewSource::Unusable(_)) => (Origin::Unusable, false),
+        };
+        ViewEntry {
+            id: view.key(),
+            name: view.name.clone(),
+            query: view.query.as_ref().map(|query| query.label()),
+            gone,
+            origin,
+        }
+    }
 }
 
 /// One row of the sidebar's list.
@@ -364,27 +403,7 @@ impl Render for TypesList {
         let views: Vec<ViewEntry> = StudioSettings::get(cx)
             .graph_views(&s.overrides_key())
             .iter()
-            .map(|view| {
-                let query = view.query.as_ref().map(|query| query.label());
-                ViewEntry {
-                    id: view.key(),
-                    name: view.name.clone(),
-                    file: view.query.as_ref().is_some_and(|query| query.is_file()),
-                    inline: view.query.as_ref().is_some_and(|query| query.is_inline()),
-                    // Only a stored query can have left the catalog: a file's or a scratch
-                    // query is not in it.
-                    gone: view
-                        .query
-                        .as_ref()
-                        .filter(|query| query.is_stored())
-                        .is_some_and(|query| {
-                            catalog.is_some_and(|queries| {
-                                !queries.iter().any(|q| q.name == query.stored)
-                            })
-                        }),
-                    query,
-                }
-            })
+            .map(|view| ViewEntry::of(view, catalog.map(|queries| queries.as_slice())))
             .collect();
         let made_for = (schema.source.clone(), views);
         if self.rows_for.as_ref() != Some(&made_for) {
@@ -564,39 +583,46 @@ impl TypesList {
             preview: true,
             run: false,
         };
-        let (icon, tip) = match (&view.query, view.gone) {
-            (Some(query), _) if view.inline => (
+        let query = view.query.clone().unwrap_or_default();
+        let (icon, tip) = match (view.origin, view.gone) {
+            (Origin::Inline, _) => (
                 IconName::FileCode,
                 format!(
                     "A saved view of the scratch query {query}: right-click to rename, duplicate \
                      or delete it"
                 ),
             ),
-            (Some(query), _) if view.file => (
+            (Origin::File, _) => (
                 IconName::FileCode,
                 format!(
                     "A saved view of the file query {query}: right-click to rename, duplicate \
                      or delete it"
                 ),
             ),
-            (Some(query), true) => (
+            (Origin::Unusable, _) => (
+                IconName::Warning,
+                "This view's settings name no one query to run, so it opens nothing: fix its \
+                 query in the settings file, or delete it"
+                    .to_owned(),
+            ),
+            (Origin::Stored, true) => (
                 IconName::Warning,
                 format!("Stored query {query} is gone: this graph no longer serves it"),
             ),
-            (Some(query), false) => (
+            (Origin::Stored, false) => (
                 IconName::Server,
                 format!(
                     "A saved view of the stored query {query}: right-click to rename, duplicate \
                      or delete it"
                 ),
             ),
-            (None, _) => (
+            (Origin::Type, _) => (
                 IconName::Table,
                 "A saved view: right-click to rename, duplicate or delete it".to_owned(),
             ),
         };
-        let gone = view.gone;
-        let is_query = view.query.is_some();
+        let gone = view.gone || view.origin == Origin::Unusable;
+        let is_query = view.origin != Origin::Type;
         let row = {
             let (name, open) = (name.to_owned(), open.clone());
             move |_: &mut Window, _: &mut App| {
@@ -698,47 +724,44 @@ impl TypesList {
 mod tests {
     use super::*;
 
-    /// A view that holds its own query, or runs a file's, is never "gone" for a catalog that
-    /// does not list it: only a stored query can leave one (spec 065).
+    /// Only a stored query can be gone from the catalog; a file's, a scratch and an unusable view
+    /// are never "gone" for a catalog that does not list them (spec 065).
     #[test]
     fn only_a_stored_query_can_be_gone_from_the_catalog() {
-        let entry = |view: studio_settings::SavedView, listed: &[&str]| {
-            let query = view.query.as_ref().map(|query| query.label());
-            ViewEntry {
-                id: view.key(),
-                name: view.name.clone(),
-                file: view.query.as_ref().is_some_and(|query| query.is_file()),
-                inline: view.query.as_ref().is_some_and(|query| query.is_inline()),
-                gone: view
-                    .query
-                    .as_ref()
-                    .filter(|query| query.is_stored())
-                    .is_some_and(|query| !listed.contains(&query.stored.as_str())),
-                query,
-            }
-        };
-        let with = |query: studio_settings::ViewQuery| studio_settings::SavedView {
+        use studio_settings::{SavedView, ViewQuery};
+        let with = |query: Option<ViewQuery>| SavedView {
             name: "V".into(),
-            query: Some(query),
+            query,
             ..Default::default()
         };
-        let scratch = entry(
-            with(studio_settings::ViewQuery {
-                text: "query q() { match { $p: Person } return { $p.name } }".into(),
-                name: "q".into(),
-                ..Default::default()
-            }),
-            &[],
-        );
-        assert!(scratch.inline && !scratch.file && !scratch.gone);
-        let stored = entry(
-            with(studio_settings::ViewQuery {
-                stored: "gone_q".into(),
-                ..Default::default()
-            }),
-            &["other"],
-        );
-        assert!(stored.gone && !stored.inline);
+        let entry = |query: Option<ViewQuery>, listed: &[&str]| {
+            let catalog: Vec<QueryCatalogEntry> = listed
+                .iter()
+                .map(|name| QueryCatalogEntry {
+                    name: (*name).into(),
+                    tool_name: None,
+                    description: None,
+                    instruction: None,
+                    mutation: false,
+                    params: Vec::new(),
+                })
+                .collect();
+            ViewEntry::of(&with(query), Some(&catalog))
+        };
+        let scratch = entry(Some(ViewQuery::inline("query q() { }", "q")), &[]);
+        assert_eq!((scratch.origin, scratch.gone), (Origin::Inline, false));
+        let file = entry(Some(ViewQuery::file("/q/a.gq", "q")), &[]);
+        assert_eq!((file.origin, file.gone), (Origin::File, false));
+        let stored = entry(Some(ViewQuery::stored("gone_q")), &["other"]);
+        assert_eq!((stored.origin, stored.gone), (Origin::Stored, true));
+        let kept = entry(Some(ViewQuery::stored("other")), &["other"]);
+        assert!(!kept.gone);
+        let both: ViewQuery = serde_json::from_value(
+            serde_json::json!({"stored": "a", "file": "/q.gq", "name": "n"}),
+        )
+        .unwrap();
+        assert_eq!(entry(Some(both), &["a"]).origin, Origin::Unusable);
+        assert_eq!(entry(None, &[]).origin, Origin::Type);
     }
 
     /// A graph's saved views list first, under their own label, which is always there: with none
@@ -752,8 +775,7 @@ mod tests {
             name: "Founders".into(),
             query: None,
             gone: false,
-            file: false,
-            inline: false,
+            origin: Origin::Type,
         }];
         assert_eq!(
             rows_of(&schema, &views),

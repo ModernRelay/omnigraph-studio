@@ -423,8 +423,8 @@ fn rebase_views(settings: &mut studio_settings::StudioSettings, from: &Path, to:
         .flat_map(|graph| &mut graph.views)
         .filter_map(|view| view.query.as_mut());
     for query in queries {
-        if let Some(moved) = rebased(&query.file, from, to) {
-            query.file = moved;
+        if let Some(moved) = query.file_path().and_then(|file| rebased(file, from, to)) {
+            query.set_file_path(moved);
         }
     }
 }
@@ -490,12 +490,14 @@ pub(crate) fn repair_view_files(places: &Places) -> usize {
     };
     let root = places.queries_root();
     // Each view's graph, the path it names and where that file is now.
-    let mut found: Vec<(&String, &String, String)> = Vec::new();
+    let mut found: Vec<(&String, &str, String)> = Vec::new();
     for (key, graph) in &reading.settings.graphs {
         let folder = places.queries_dir(key);
         for query in graph.views.iter().filter_map(|view| view.query.as_ref()) {
-            if let Some(now) = left_behind(&query.file, &root, &folder) {
-                found.push((key, &query.file, now));
+            if let Some(file) = query.file_path()
+                && let Some(now) = left_behind(file, &root, &folder)
+            {
+                found.push((key, file, now));
             }
         }
     }
@@ -509,8 +511,8 @@ pub(crate) fn repair_view_files(places: &Places) -> usize {
                 .into_iter()
                 .flatten()
                 .filter_map(|view| view.query.as_mut());
-            for query in queries.filter(|query| query.file == **named) {
-                query.file = now.clone();
+            for query in queries.filter(|query| query.file_path() == Some(*named)) {
+                query.set_file_path(now.clone());
             }
         }
     });
@@ -947,7 +949,11 @@ mod tests {
             let views = self.views(key);
             let view = views.iter().find(|view| view.id == id);
             let query = view.and_then(|view| view.query.as_ref());
-            query.expect("a view of a query").file.clone()
+            query
+                .expect("a view of a query")
+                .file_path()
+                .expect("a file")
+                .to_owned()
         }
 
         /// Writes the settings: `graphs` as given, under a comment and a setting of the
@@ -1519,7 +1525,7 @@ targets:
         // Each view is what it was but for that path.
         let mut expected = before;
         for view in &mut expected[..2] {
-            view.query.as_mut().unwrap().file = text_of(&moved);
+            view.query.as_mut().unwrap().set_file_path(text_of(&moved));
         }
         assert_eq!(earlier.views(NEW_LOCAL), expected);
         assert!(earlier.views(LOCAL).is_empty());
@@ -1645,9 +1651,9 @@ targets:
         for (key, graph) in earlier.settings_graphs() {
             for query in graph.views.iter().filter_map(|view| view.query.as_ref()) {
                 assert!(
-                    Path::new(&query.file).is_file(),
+                    Path::new(query.file_path().unwrap()).is_file(),
                     "{key} names {}",
-                    query.file
+                    query.file_path().unwrap()
                 );
             }
         }
@@ -1718,7 +1724,7 @@ targets:
         assert_eq!(repair_view_files(&earlier.places), 2);
         let mut expected = before;
         for view in &mut expected[..2] {
-            view.query.as_mut().unwrap().file = text_of(&now);
+            view.query.as_mut().unwrap().set_file_path(text_of(&now));
         }
         assert_eq!(earlier.views(NEW_LOCAL), expected);
         assert!(now.is_file());
@@ -1773,7 +1779,11 @@ targets:
 
         assert_eq!(repair_view_files(places), 1);
         let mut expected = before;
-        expected[5].query.as_mut().unwrap().file = text_of(&here);
+        expected[5]
+            .query
+            .as_mut()
+            .unwrap()
+            .set_file_path(text_of(&here));
         assert_eq!(earlier.views(NEW_CRM), expected);
     }
 
@@ -1956,8 +1966,7 @@ targets:
             {
                 let ran = ran.clone();
                 move |asked| {
-                    let name = asked["name"].as_str().unwrap_or_default();
-                    ran.lock().unwrap().push(name.to_owned());
+                    ran.lock().unwrap().push(asked.clone());
                     serde_json::json!([{"p.slug": "a", "p.name": "Ada"}])
                 }
             },
@@ -1967,11 +1976,7 @@ targets:
         let graph = session.read_with(cx, |session, _| session.overrides_key());
         let read = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n";
         let save = |name: &str, text: &str, cx: &mut gpui::TestAppContext| -> String {
-            let query = studio_settings::ViewQuery {
-                text: text.into(),
-                name: "all".into(),
-                ..Default::default()
-            };
+            let query = studio_settings::ViewQuery::inline(text, "all");
             let arrangement = studio_settings::Arrangement {
                 hidden: vec!["p.slug".into()],
                 ..Default::default()
@@ -2024,6 +2029,17 @@ targets:
         open(&good, false, true, cx);
         let (tabs, _) = tabs_and_toasts(window, cx);
         assert_eq!(tabs.len(), 1, "the same tab: {tabs:?}");
+        let reads = ran.lock().unwrap().clone();
+        // Exactly one read, of the saved query as saved, on the branch shown: the click before
+        // it read nothing, and the double click did not read twice.
+        assert_eq!(
+            reads,
+            vec![serde_json::json!({
+                "query": read.trim_end(),
+                "name": "all",
+                "branch": "main",
+            })]
+        );
         let saved: studio_workspace::SavedItem = window
             .update(cx, |workspace, _, cx| {
                 workspace.items()[0].serialize(cx).expect("kept")
@@ -2057,6 +2073,30 @@ targets:
         assert!(tabs.is_empty(), "{tabs:?}");
         assert!(
             toasts.iter().any(|toast| toast.contains("not one read")),
+            "{toasts:?}"
+        );
+        assert!(ran.lock().unwrap().is_empty());
+
+        // Settings that name two sources for one view open nothing and read nothing: no source
+        // is chosen by which field comes first.
+        let both: studio_settings::ViewQuery = serde_json::from_value(serde_json::json!({
+            "text": read, "file": "/somewhere/all.gq", "name": "all",
+        }))
+        .unwrap();
+        let ambiguous = cx.update(|cx| {
+            let mut id = None;
+            studio_settings::update(cx, |settings| {
+                id = settings.save_query_view(&graph, "Both", both.clone())
+            });
+            id.expect("saved")
+        });
+        open(&ambiguous, false, true, cx);
+        let (tabs, toasts) = tabs_and_toasts(window, cx);
+        assert!(tabs.is_empty(), "{tabs:?}");
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.contains("more than one source")),
             "{toasts:?}"
         );
         assert!(ran.lock().unwrap().is_empty());

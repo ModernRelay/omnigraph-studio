@@ -394,10 +394,7 @@ impl NewViewModal {
                 id
             }
             Choice::Question { name: stored, .. } => {
-                let query = ViewQuery {
-                    stored,
-                    ..ViewQuery::default()
-                };
+                let query = ViewQuery::stored(stored);
                 let mut id = None;
                 let graph = graph.clone();
                 studio_settings::update(cx, |settings| {

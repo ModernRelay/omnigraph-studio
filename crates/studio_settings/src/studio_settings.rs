@@ -459,71 +459,215 @@ impl Arrangement {
     }
 }
 
-/// The query a view runs (spec 024): a stored query the server serves by name, or one query of
-/// a `.gq` file, with the values of its parameters. The parameters are the view's filters.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
+/// Where a view's rows come from (spec 024, 065): exactly one of a stored query, a query of a
+/// `.gq` file, or a query the view holds itself. Settings are the person's text, so a record that
+/// names none of them or several is read as [`ViewSource::Unusable`], kept as written and never
+/// run, rather than guessed at by which field comes first.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewSource {
+    /// A stored query the server serves by name.
+    Stored(String),
+    /// A query of a `.gq` file, by the file's path, named by [`ViewQuery::name`].
+    File(String),
+    /// A query the view holds itself, as written in a scratch tab (spec 065): the one
+    /// declaration with only what it needs ahead of it, exactly as the answer the view was made
+    /// from ran, named by [`ViewQuery::name`]. It is read before it runs.
+    Inline(String),
+    /// What the settings hold names no source, or more than one, or a query without its name.
+    Unusable(Unusable),
+}
+
+/// The fields of a view's query as the settings hold them, for a record that names no one source.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Unusable {
+    stored: String,
+    file: String,
+    text: String,
+}
+
+impl Unusable {
+    /// Why the view cannot run, in words.
+    pub fn why(&self, name: &str) -> &'static str {
+        let named = [&self.stored, &self.file, &self.text]
+            .iter()
+            .filter(|field| !field.is_empty())
+            .count();
+        match named {
+            0 => "it names no query to run",
+            1 if name.is_empty() => "it does not name the query in its file or text",
+            _ => "it names more than one source for its query",
+        }
+    }
+}
+
+/// The query a view runs (spec 024): its [`ViewSource`], the query's name where the source holds
+/// several, and the values of its parameters. The parameters are the view's filters.
+///
+/// Settings keep it flat, as they always have: `stored`, or `file` and `name`, or `text` and
+/// `name`, and `params`; see [`ViewQueryWire`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "ViewQueryWire", into = "ViewQueryWire")]
+#[schemars(with = "ViewQueryWire")]
 pub struct ViewQuery {
-    /// The stored query's name in the graph's catalog; empty in a view of a file's query.
+    pub source: ViewSource,
+    /// The name of the query in a file or in held text; empty for a stored query.
+    pub name: String,
+    /// The parameters' values, as the parameter bar holds them.
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A view's query as the settings file writes it: the one shape every release read and wrote.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ViewQueryWire {
+    /// The stored query's name in the graph's catalog.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stored: String,
-    /// The `.gq` file whose query the view runs, by its path; empty in a view of a stored query.
+    /// The `.gq` file whose query the view runs, by its path.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub file: String,
     /// The name of the query in `file`, or in `text`, the view runs.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// A query the view holds itself, as written in a scratch tab (spec 065): the one query's
-    /// declaration, with only what it needs ahead of it, exactly as the answer the view was made
-    /// from ran. Empty in a view of a stored query or of a file's. It names the query `name`, and
-    /// is read before it runs: a source that does not parse as that one read runs nothing.
+    /// A query the view holds itself (spec 065).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
-    /// The parameters' values, as the parameter bar holds them.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub params: serde_json::Map<String, serde_json::Value>,
 }
 
+impl From<ViewQueryWire> for ViewQuery {
+    fn from(wire: ViewQueryWire) -> Self {
+        let ViewQueryWire {
+            stored,
+            file,
+            name,
+            text,
+            params,
+        } = wire;
+        let named = [&stored, &file, &text]
+            .iter()
+            .filter(|field| !field.is_empty())
+            .count();
+        let source = match (named, name.is_empty()) {
+            (1, _) if !stored.is_empty() => ViewSource::Stored(stored),
+            (1, false) if !file.is_empty() => ViewSource::File(file),
+            (1, false) => ViewSource::Inline(text),
+            _ => ViewSource::Unusable(Unusable { stored, file, text }),
+        };
+        ViewQuery {
+            source,
+            name,
+            params,
+        }
+    }
+}
+
+impl From<ViewQuery> for ViewQueryWire {
+    fn from(query: ViewQuery) -> Self {
+        let mut wire = ViewQueryWire {
+            name: query.name,
+            params: query.params,
+            ..Default::default()
+        };
+        match query.source {
+            ViewSource::Stored(stored) => wire.stored = stored,
+            ViewSource::File(file) => wire.file = file,
+            ViewSource::Inline(text) => wire.text = text,
+            ViewSource::Unusable(Unusable { stored, file, text }) => {
+                (wire.stored, wire.file, wire.text) = (stored, file, text)
+            }
+        }
+        wire
+    }
+}
+
 impl ViewQuery {
-    /// What the view runs, as a row's tooltip says it: the stored query's name, or the file's
-    /// query as `people in people.gq`.
+    fn of(source: ViewSource, name: String) -> Self {
+        ViewQuery {
+            source,
+            name,
+            params: serde_json::Map::new(),
+        }
+    }
+
+    /// A view of the stored query `stored`.
+    pub fn stored(stored: impl Into<String>) -> Self {
+        Self::of(ViewSource::Stored(stored.into()), String::new())
+    }
+
+    /// A view of the query `name` of the file at `path`.
+    pub fn file(path: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::of(ViewSource::File(path.into()), name.into())
+    }
+
+    /// A view that holds the query `name` as `text`.
+    pub fn inline(text: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::of(ViewSource::Inline(text.into()), name.into())
+    }
+
+    /// With these parameter values.
+    pub fn with_params(mut self, params: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// The stored query's name, when the source is one.
+    pub fn stored_name(&self) -> Option<&str> {
+        match &self.source {
+            ViewSource::Stored(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The file's path, when the source is a file's query.
+    pub fn file_path(&self) -> Option<&str> {
+        match &self.source {
+            ViewSource::File(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Moves a file's query to `path`; any other source is left as it is.
+    pub fn set_file_path(&mut self, path: String) {
+        if let ViewSource::File(file) = &mut self.source {
+            *file = path;
+        }
+    }
+
+    /// What the view runs, as a row's tooltip says it: the stored query's name, the file's
+    /// query as `people in people.gq`, or the scratch query's name.
     pub fn label(&self) -> String {
-        if self.is_inline() {
-            return format!("{} (scratch query)", self.name);
+        match &self.source {
+            ViewSource::Stored(stored) => stored.clone(),
+            ViewSource::File(path) => {
+                let file = std::path::Path::new(path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                format!("{} in {file}", self.name)
+            }
+            ViewSource::Inline(_) => format!("{} (scratch query)", self.name),
+            ViewSource::Unusable(_) => "a query it cannot run".to_owned(),
         }
-        if self.file.is_empty() {
-            return self.stored.clone();
+    }
+
+    /// Why the view cannot run, when the settings name no one source for it.
+    pub fn fault(&self) -> Option<&'static str> {
+        match &self.source {
+            ViewSource::Unusable(fault) => Some(fault.why(&self.name)),
+            _ => None,
         }
-        let file = std::path::Path::new(&self.file)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.file.clone());
-        format!("{} in {file}", self.name)
-    }
-
-    /// The view runs a query of a `.gq` file, not a stored one.
-    pub fn is_file(&self) -> bool {
-        !self.file.is_empty()
-    }
-
-    /// The view runs a query it holds itself ([`ViewQuery::text`]), with no file and no catalog.
-    pub fn is_inline(&self) -> bool {
-        self.file.is_empty() && !self.text.is_empty()
-    }
-
-    /// The view runs a stored query the server serves by name.
-    pub fn is_stored(&self) -> bool {
-        !self.is_file() && !self.is_inline()
     }
 
     /// Whether `other` runs the same query with the same values: a query's text is the same
     /// whatever whitespace trails it, which a declaration read from an editor does not have.
     pub fn same_as(&self, other: &ViewQuery) -> bool {
-        self.stored == other.stored
-            && self.file == other.file
-            && self.name == other.name
-            && self.params == other.params
-            && self.text.trim_end() == other.text.trim_end()
+        let same_source = match (&self.source, &other.source) {
+            (ViewSource::Inline(a), ViewSource::Inline(b)) => a.trim_end() == b.trim_end(),
+            (a, b) => a == b,
+        };
+        same_source && self.name == other.name && self.params == other.params
     }
 }
 
@@ -2257,11 +2401,7 @@ mod tests {
         );
         let mut params = serde_json::Map::new();
         params.insert("city".into(), serde_json::json!("Berlin"));
-        let query = ViewQuery {
-            stored: "people_in".into(),
-            params,
-            ..Default::default()
-        };
+        let query = ViewQuery::stored("people_in").with_params(params);
         assert_eq!(
             settings.save_query_view("dev/k", "Founders", query.clone()),
             None,
@@ -2637,19 +2777,13 @@ mod tests {
             .save_query_view(
                 "local/tasks",
                 "Outstanding",
-                ViewQuery {
-                    stored: "outstanding".into(),
-                    ..ViewQuery::default()
-                },
+                ViewQuery::stored("outstanding"),
             )
             .expect("a view");
         assert!(!settings.view("local/tasks", &id).unwrap().in_review);
         assert!(settings.set_view_in_review("local/tasks", &id, true));
         let shown = SavedView {
-            query: Some(ViewQuery {
-                stored: "outstanding".into(),
-                ..ViewQuery::default()
-            }),
+            query: Some(ViewQuery::stored("outstanding")),
             ..SavedView::default()
         };
         assert!(settings.update_view("local/tasks", &id, &shown));
@@ -2657,30 +2791,89 @@ mod tests {
         assert!(!settings.set_view_in_review("local/tasks", "nope", true));
     }
 
-    /// A view of a scratch read holds its own query (spec 065): the source, with its name, which
-    /// serialises as it is, is neither a stored query nor a file's, and keeps the arrangement of
-    /// its answer and the mode it was shown in.
+    /// A view's query is exactly one source (spec 065), written flat as it always was: existing
+    /// settings read as they did, a scratch view holds its text, and a record that names none or
+    /// several is kept as written, said unusable, and never guessed at by which field comes first.
+    #[test]
+    fn a_views_query_is_exactly_one_source_in_the_flat_shape() {
+        let text = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n";
+        let read = |json: serde_json::Value| -> ViewQuery { serde_json::from_value(json).unwrap() };
+        // The shapes every release wrote.
+        let stored = read(serde_json::json!({"stored": "outstanding", "params": {"n": 1}}));
+        assert_eq!(stored.stored_name(), Some("outstanding"));
+        assert_eq!(stored.params["n"], 1);
+        let file = read(serde_json::json!({"file": "/q/people.gq", "name": "all"}));
+        assert_eq!(file.file_path(), Some("/q/people.gq"));
+        assert_eq!(file.label(), "all in people.gq");
+        let held = read(serde_json::json!({"text": text, "name": "all"}));
+        assert_eq!(held.source, ViewSource::Inline(text.into()));
+        assert_eq!(held.label(), "all (scratch query)");
+        for query in [&stored, &file, &held] {
+            assert!(query.fault().is_none());
+            // Written as it was read, with no field of another source.
+            let json = serde_json::to_value(query).unwrap();
+            assert_eq!(read(json.clone()), *query);
+            assert_eq!(json.as_object().unwrap().len(), 2);
+        }
+        assert_eq!(
+            serde_json::to_value(&held).unwrap(),
+            serde_json::json!({"text": text, "name": "all"})
+        );
+        // Mixed, empty and half-named records fail closed, and are kept as written.
+        let faults = [
+            (serde_json::json!({}), "names no query"),
+            (serde_json::json!({"name": "all"}), "names no query"),
+            (
+                serde_json::json!({"stored": "a", "file": "/q.gq", "name": "all"}),
+                "more than one",
+            ),
+            (
+                serde_json::json!({"file": "/q.gq", "text": text, "name": "all"}),
+                "more than one",
+            ),
+            (
+                serde_json::json!({"stored": "a", "text": text}),
+                "more than one",
+            ),
+            (serde_json::json!({"file": "/q.gq"}), "does not name"),
+            (serde_json::json!({"text": text}), "does not name"),
+        ];
+        for (json, why) in faults {
+            let query = read(json.clone());
+            assert!(matches!(query.source, ViewSource::Unusable(_)), "{json}");
+            assert!(
+                query.fault().unwrap().contains(why),
+                "{json}: {:?}",
+                query.fault()
+            );
+            assert_eq!(
+                serde_json::to_value(&query).unwrap(),
+                json,
+                "kept as written"
+            );
+            assert!(query.stored_name().is_none() && query.file_path().is_none());
+        }
+        // A view with an unusable query does not cost the rest of the settings.
+        let settings = StudioSettings::read(
+            r#"{"theme": "x", "graphs": {"g": {"views": [
+                {"name": "Both", "query": {"stored": "a", "file": "/q.gq", "name": "n"}},
+                {"name": "Fine", "query": {"stored": "b"}}]}}}"#,
+        )
+        .unwrap();
+        let views = settings.settings.graph_views("g");
+        assert_eq!(views.len(), 2);
+        assert!(views[0].query.as_ref().unwrap().fault().is_some());
+        assert_eq!(views[1].query.as_ref().unwrap().stored_name(), Some("b"));
+        let again = serde_json::to_value(&settings.settings).unwrap();
+        assert_eq!(again["graphs"]["g"]["views"][0]["query"]["file"], "/q.gq");
+    }
+
+    /// A view of a scratch read keeps the arrangement of its answer and the mode it was shown in,
+    /// and a copy is its own view with the same source.
     #[test]
     fn a_view_can_hold_the_query_it_runs() {
         let text = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n";
-        let query = ViewQuery {
-            text: text.into(),
-            name: "all".into(),
-            ..ViewQuery::default()
-        };
-        assert!(query.is_inline() && !query.is_file() && !query.is_stored());
-        assert_eq!(query.label(), "all (scratch query)");
-        let stored = ViewQuery {
-            stored: "outstanding".into(),
-            ..ViewQuery::default()
-        };
-        assert!(stored.is_stored() && !stored.is_inline());
-        let file = ViewQuery {
-            file: "/q/people.gq".into(),
-            name: "all".into(),
-            ..ViewQuery::default()
-        };
-        assert!(file.is_file() && !file.is_inline() && !file.is_stored());
+        let query = ViewQuery::inline(text, "all");
         let mut settings = StudioSettings::default();
         let arrangement = Arrangement {
             hidden: vec!["p.slug".into()],
@@ -2698,15 +2891,11 @@ mod tests {
         let saved = settings.view("local/people", &id).unwrap();
         assert_eq!(saved.query.as_ref(), Some(&query));
         assert_eq!(saved.arrangement(), arrangement);
-        // Written as the person's settings and read back, with no field of another source.
         let json = serde_json::to_value(saved).unwrap();
         assert_eq!(json["query"]["text"], serde_json::json!(text));
-        assert!(json["query"].get("file").is_none() && json["query"].get("stored").is_none());
         assert_eq!(json["shape"], "tree");
-        assert_eq!(json["hidden"], serde_json::json!(["p.slug"]));
         let text = serde_json::to_string(&settings).unwrap();
         assert_eq!(read_clean(&text), settings);
-        // A copy of it is its own view with the same source and arrangement.
         let copy = settings
             .duplicate_view("local/people", &id)
             .expect("a copy");

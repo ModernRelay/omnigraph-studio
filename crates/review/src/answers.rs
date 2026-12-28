@@ -348,13 +348,13 @@ impl ReviewAnswers {
             .iter()
             .filter(|view| view.in_review)
             .filter_map(|view| {
-                let query = view
-                    .query
-                    .as_ref()
-                    .filter(|query| !query.stored.is_empty())?;
+                // Only a stored question is asked of two commits; a file's or a scratch query has
+                // no catalog name to ask by (spec 065).
+                let query = view.query.as_ref()?;
+                let stored = query.stored_name()?;
                 Some(Watched {
                     name: view.name.clone(),
-                    query: query.stored.clone(),
+                    query: stored.to_owned(),
                     params: query.params.clone(),
                     filters: view.filters.clone(),
                 })
@@ -892,11 +892,7 @@ mod tests {
                     .save_query_view(
                         graph,
                         name,
-                        studio_settings::ViewQuery {
-                            stored: stored.into(),
-                            params,
-                            ..Default::default()
-                        },
+                        studio_settings::ViewQuery::stored(stored).with_params(params),
                     )
                     .unwrap();
                 settings.set_view_in_review(graph, &id, true);
@@ -954,10 +950,7 @@ mod tests {
                     .save_query_view(
                         &graph,
                         "Not in review",
-                        studio_settings::ViewQuery {
-                            stored: "outstanding".into(),
-                            ..Default::default()
-                        },
+                        studio_settings::ViewQuery::stored("outstanding"),
                     )
                     .unwrap();
             });

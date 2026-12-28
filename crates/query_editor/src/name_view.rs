@@ -104,10 +104,10 @@ impl Render for NameViewModal {
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
             .child(
                 ModalHeader::new(format!("Save a view of {}", self.query.label()))
-                    .description(SharedString::from(if self.query.is_inline() {
+                    .description(SharedString::from(if matches!(self.query.source, studio_settings::ViewSource::Inline(_)) {
                         "Kept for this graph in your settings: this query's text, the values it \
                          is asked with, and how its answer is arranged. It needs no file."
-                    } else if self.query.is_file() {
+                    } else if matches!(self.query.source, studio_settings::ViewSource::File(_)) {
                         "Kept for this graph in your settings: the file's query, the values it \
                          is asked with, and how its answer is arranged."
                     } else {

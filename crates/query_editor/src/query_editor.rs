@@ -198,6 +198,33 @@ pub(crate) fn open_stored(
     Some(editor)
 }
 
+/// The saved view `id` of the graph `session` shows, with its query when it is a view of one.
+fn saved_view(
+    session: &Entity<graph_store::GraphSession>,
+    id: &str,
+    cx: &App,
+) -> Option<studio_settings::SavedView> {
+    let graph = session.read(cx).overrides_key();
+    cx.try_global::<studio_settings::StudioSettings>()?
+        .view(&graph, id)
+        .cloned()
+}
+
+/// The saved view `id` as a view of the query `name` of the file at `path`: what a file's tab may
+/// show. A view of another file, another source or settings that name no one source is not, so a
+/// tab never takes another file's view (spec 065).
+fn view_of_file(
+    session: &Entity<graph_store::GraphSession>,
+    id: &str,
+    path: &std::path::Path,
+    cx: &App,
+) -> Option<(String, studio_settings::ViewQuery)> {
+    let view = saved_view(session, id, cx)?;
+    let key = view.key();
+    let query = view.query?;
+    (query.file_path().map(std::path::Path::new) == Some(path)).then(|| (key, query))
+}
+
 /// Opens the saved view `id`, which holds the query it runs itself (spec 065), in a scratch tab
 /// named by the view, or shows the one open. The query is read before the tab is made: it must be
 /// the one read the view names and nothing else, so a view edited by hand into a statement, a
@@ -219,8 +246,18 @@ fn open_scratch_view(
         workspace.show_toast(ToastKind::Error, "That view was deleted.", cx);
         return None;
     };
-    let query = view.query.clone().filter(|query| query.is_inline())?;
-    if let Err(why) = gq_language::single_read(&query.text, &query.name) {
+    let Some(query) = view.query.clone() else {
+        return None;
+    };
+    let studio_settings::ViewSource::Inline(text) = query.source.clone() else {
+        workspace.show_toast(
+            ToastKind::Error,
+            format!("“{}” does not hold a query of its own.", view.name),
+            cx,
+        );
+        return None;
+    };
+    if let Err(why) = gq_language::single_read(&text, &query.name) {
         workspace.show_toast(
             ToastKind::Error,
             format!(
@@ -240,14 +277,16 @@ fn open_scratch_view(
         cx,
         |window, cx| {
             made = true;
-            QueryEditor::with_text(number, session, &query.text, window, cx)
+            QueryEditor::with_text(number, session, &text, window, cx)
         },
     )?;
     // A tab already open keeps what it shows, saved or not; one only looked at (a preview, with
     // no answer) takes the answer when it is asked for.
     editor.update(cx, |editor, cx| {
         if made {
-            editor.show_view(view.key(), query.name, query.params, run, window, cx)
+            editor
+                .show_view(view.key(), query.name, query.params, run, window, cx)
+                .ok();
         } else if run {
             editor.show_answer_of_view(window, cx)
         }
@@ -325,11 +364,7 @@ pub fn init(cx: &mut App) {
             });
             // The view it showed comes back with it, not run until asked (spec 024).
             let view = data.get("view").and_then(Value::as_str).and_then(|id| {
-                let graph = workspace.session()?.read(cx).overrides_key();
-                let view = cx
-                    .try_global::<studio_settings::StudioSettings>()?
-                    .view(&graph, id)?;
-                Some((id.to_owned(), view.query.clone()?))
+                view_of_file(workspace.session()?, id, std::path::Path::new(path), cx)
             });
             if let Some(editor) =
                 open_file(workspace, PathBuf::from(path), draft, false, window, cx)
@@ -340,7 +375,9 @@ pub fn init(cx: &mut App) {
                         editor.pin_to(commit, cx);
                     }
                     if let Some((id, query)) = view {
-                        editor.show_view(id, query.name, query.params, false, window, cx);
+                        editor
+                            .show_view(id, query.name, query.params, false, window, cx)
+                            .ok();
                     }
                 });
             }
@@ -351,11 +388,9 @@ pub fn init(cx: &mut App) {
         // A scratch tab that was a saved view comes back as it, with its text as it was left:
         // not run until asked (spec 065). A view deleted since leaves a plain scratch tab.
         let view = data.get("view").and_then(Value::as_str).and_then(|id| {
-            let graph = session.read(cx).overrides_key();
-            let view = cx
-                .try_global::<studio_settings::StudioSettings>()?
-                .view(&graph, id)?;
-            Some((id.to_owned(), view.query.clone().filter(|q| q.is_inline())?))
+            let query = saved_view(&session, id, cx)?.query?;
+            matches!(query.source, studio_settings::ViewSource::Inline(_))
+                .then(|| (id.to_owned(), query))
         });
         let key = match &view {
             Some((id, _)) => view::view_key(id, at_commit.as_deref()),
@@ -372,7 +407,9 @@ pub fn init(cx: &mut App) {
         });
         if let (Some(editor), Some((id, query))) = (editor, view) {
             editor.update(cx, |editor, cx| {
-                editor.show_view(id, query.name, query.params, false, window, cx)
+                editor
+                    .show_view(id, query.name, query.params, false, window, cx)
+                    .ok()
             });
         }
     });
@@ -440,25 +477,33 @@ pub fn init(cx: &mut App) {
                         window,
                         cx,
                     );
-                    // A view of one of its queries (spec 024): shown and run with its values.
-                    if let (Some(editor), Some(id)) = (editor, &action.view) {
-                        let view = workspace.session().and_then(|session| {
-                            let graph = session.read(cx).overrides_key();
-                            cx.try_global::<studio_settings::StudioSettings>()?
-                                .view(&graph, id)
-                                .cloned()
-                        });
-                        if let Some(query) = view.and_then(|view| view.query) {
-                            editor.update(cx, |editor, cx| {
-                                editor.show_view(
-                                    id.clone(),
-                                    query.name,
-                                    query.params,
-                                    action.run,
-                                    window,
-                                    cx,
-                                )
-                            });
+                    // A view of one of its queries (spec 024): shown and run with its values,
+                    // when it is a view of this file.
+                    if let (Some(editor), Some(id)) = (editor, &action.view)
+                        && let Some(session) = workspace.session().cloned()
+                    {
+                        match view_of_file(&session, id, std::path::Path::new(path), cx) {
+                            Some((id, query)) => {
+                                let shown = editor.update(cx, |editor, cx| {
+                                    editor.show_view(
+                                        id,
+                                        query.name,
+                                        query.params,
+                                        action.run,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                if let Err(why) = shown {
+                                    workspace.show_toast(ToastKind::Info, why, cx);
+                                }
+                            }
+                            None => workspace.show_toast(
+                                ToastKind::Error,
+                                "That view is not a view of this file's query, so the file is \
+                                 shown as it is.",
+                                cx,
+                            ),
                         }
                     }
                 }

@@ -2734,7 +2734,7 @@ impl QueryEditor {
     fn view_query(&self, cx: &App) -> Option<studio_settings::ViewQuery> {
         let Some(stored) = self.stored.as_ref() else {
             let view = self.file_view.as_ref()?;
-            return Some(self.file_query(&view.name, cx));
+            return self.file_query(&view.name, cx);
         };
         let mut params = stored.pending.clone();
         for param in &stored.entry.params {
@@ -2752,11 +2752,7 @@ impl QueryEditor {
                 }
             }
         }
-        Some(studio_settings::ViewQuery {
-            stored: stored.entry.name.clone(),
-            params,
-            ..Default::default()
-        })
+        Some(studio_settings::ViewQuery::stored(stored.entry.name.clone()).with_params(params))
     }
 
     /// The saved view this tab is, by id: a stored query's view, or a file's.
@@ -2772,7 +2768,7 @@ impl QueryEditor {
     /// them, the way [`Self::view_query`] keeps a stored query's: the file's query when the tab
     /// edits a file, and else the one declaration written here, with what it needs ahead of it
     /// and nothing else of the editor's text (spec 065).
-    fn file_query(&self, name: &str, cx: &App) -> studio_settings::ViewQuery {
+    fn file_params(&self, name: &str, cx: &App) -> Map<String, Value> {
         let mut params = self.view_values.clone();
         let declared = self
             .analysis
@@ -2797,20 +2793,20 @@ impl QueryEditor {
                 }
             }
         }
-        studio_settings::ViewQuery {
-            file: self
-                .path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            text: match self.path {
-                Some(_) => String::new(),
-                None => self.declaration_text(name, cx).unwrap_or_default(),
-            },
-            name: name.to_owned(),
-            params,
-            ..Default::default()
-        }
+        params
+    }
+
+    /// The query `name` of this tab as a view keeps it: by the file when the tab edits one, else
+    /// the declaration itself. `None` when the editor has no such declaration.
+    fn file_query(&self, name: &str, cx: &App) -> Option<studio_settings::ViewQuery> {
+        let params = self.file_params(name, cx);
+        let query = match &self.path {
+            Some(path) => {
+                studio_settings::ViewQuery::file(path.to_string_lossy().into_owned(), name)
+            }
+            None => studio_settings::ViewQuery::inline(self.declaration_text(name, cx)?, name),
+        };
+        Some(query.with_params(params))
     }
 
     /// The text that runs the query `name` of the editor on its own: its declaration and the
@@ -2822,8 +2818,13 @@ impl QueryEditor {
         Some(outline.runnable_text(&source, declaration))
     }
 
-    /// Shows the saved view `id` of the file's query `name`, with `values` in its parameters;
-    /// with `run`, runs it once the file is read and checked (spec 024).
+    /// Shows the saved view `id` of the query `name` this tab holds, with `values` in its
+    /// parameters; with `run`, runs it once the file is read and checked (spec 024, 065).
+    ///
+    /// A tab shows one view at a time. The view it already shows is left as it is, with what the
+    /// person changed in it. Another view takes the tab only when the one shown has no unsaved
+    /// changes, and then none of its answer, values or arrangement stays: the tab is the new
+    /// view's alone. Otherwise nothing changes and the error says why.
     pub fn show_view(
         &mut self,
         id: String,
@@ -2832,14 +2833,43 @@ impl QueryEditor {
         run: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        // Arranged as the view says, over the answer when it comes (spec 065).
-        if let Some(saved) = cx
-            .try_global::<studio_settings::StudioSettings>()
-            .and_then(|settings| settings.view(&self.session.read(cx).overrides_key(), &id))
-        {
-            self.arrangement = saved.arrangement();
+    ) -> Result<(), String> {
+        if let Some(current) = &self.file_view {
+            if current.id == id {
+                if run {
+                    self.show_answer_of_view(window, cx);
+                }
+                return Ok(());
+            }
+            if self.view_changed(cx) {
+                let shown = self
+                    .saved_self(cx)
+                    .map(|view| view.name)
+                    .unwrap_or_else(|| current.name.clone());
+                return Err(format!(
+                    "“{shown}” has changes that are not saved. Save or revert them before \
+                     showing another view in this tab."
+                ));
+            }
+            // Nothing of the view left behind belongs to the next one.
+            self.run_task = None;
+            self.pending_write = None;
+            self.selected = None;
+            self.replace_output(Output::Empty, cx);
+            for input in self.params.values() {
+                input.update(cx, |input, cx| input.set_text("", window, cx));
+            }
+            self.view_values.clear();
         }
+        // Arranged as the view says, over the answer when it comes (spec 065).
+        let graph = self.session.read(cx).overrides_key();
+        self.arrangement = cx
+            .try_global::<studio_settings::StudioSettings>()
+            .and_then(|settings| settings.view(&graph, &id))
+            .map(|saved| saved.arrangement())
+            .unwrap_or_default();
+        self.arrange_ui.draft = None;
+        self.arranged_for = None;
         self.file_view = Some(FileView {
             id,
             name,
@@ -2852,6 +2882,7 @@ impl QueryEditor {
         }
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
+        Ok(())
     }
 
     /// The person asked for the answer of the view this tab shows, which was opened only to look:
@@ -3065,13 +3096,14 @@ impl QueryEditor {
             return;
         };
         let arrangement = saved.arrangement();
-        let (values, text) = saved
-            .query
-            .map(|query| (query.params, query.text))
-            .unwrap_or_default();
+        let query = saved.query;
+        let values = query.as_ref().map(|q| q.params.clone()).unwrap_or_default();
         // A scratch view holds its query: it comes back as saved too.
-        if self.path.is_none() && !text.is_empty() {
-            self.set_text(&text, window, cx);
+        if self.path.is_none()
+            && let Some(studio_settings::ViewSource::Inline(text)) =
+                query.as_ref().map(|query| &query.source)
+        {
+            self.set_text(text, window, cx);
         }
         self.arrangement = arrangement;
         self.reproject(cx);
@@ -3166,7 +3198,7 @@ impl QueryEditor {
                 };
                 let name = declaration.name.clone();
                 let text = outline.runnable_text(&source, declaration);
-                (name.clone(), text, self.file_query(&name, cx).params)
+                (name.clone(), text, self.file_params(&name, cx))
             }
         };
         if let Some(why) = self.not_a_read(&name, cx) {
@@ -3180,19 +3212,12 @@ impl QueryEditor {
                             .into(),
                     );
                 }
-                Ok(studio_settings::ViewQuery {
-                    file: path.to_string_lossy().into_owned(),
-                    name,
-                    params,
-                    ..Default::default()
-                })
+                Ok(
+                    studio_settings::ViewQuery::file(path.to_string_lossy().into_owned(), name)
+                        .with_params(params),
+                )
             }
-            None => Ok(studio_settings::ViewQuery {
-                text,
-                name,
-                params,
-                ..Default::default()
-            }),
+            None => Ok(studio_settings::ViewQuery::inline(text, name).with_params(params)),
         }
     }
 
@@ -4743,9 +4768,12 @@ impl QueryEditor {
         let linked = self.linked_columns(&rows.table, cx);
         let modes = [ViewKind::Tree, ViewKind::Canvas];
         let why = match &graph {
-            _ if !rows.table.has_node_columns(&linked) => Some(
-                "This result holds no nodes: return whole nodes, or link a key column with Link nodes",
-            ),
+            // Link nodes is a stored question's: another read can only return whole nodes.
+            _ if !rows.table.has_node_columns(&linked) => Some(if self.stored.is_some() {
+                "This result holds no nodes: return whole nodes, or link a key column with Link nodes"
+            } else {
+                "This result holds no nodes: return whole nodes, as in `return { $p }`"
+            }),
             Some(graph) if graph.0.is_empty() => Some("No row of this result holds a node"),
             None => Some("The nodes of this result can be shown once the schema is read"),
             Some(_) => None,
@@ -8981,11 +9009,7 @@ mod tests {
             let graph = session.read_with(cx, |session, _| session.overrides_key());
             let mut params = Map::new();
             params.insert("title".into(), json!("Founder"));
-            let query = studio_settings::ViewQuery {
-                stored: "people_titled".into(),
-                params,
-                ..Default::default()
-            };
+            let query = studio_settings::ViewQuery::stored("people_titled").with_params(params);
             let id = cx.update(|cx| {
                 let mut id = None;
                 studio_settings::update(cx, |settings| {
@@ -9062,12 +9086,9 @@ mod tests {
             let graph = session.read_with(cx, |session, _| session.overrides_key());
             let mut params = Map::new();
             params.insert("name".into(), json!("Ada"));
-            let query = studio_settings::ViewQuery {
-                file: path.to_string_lossy().into_owned(),
-                name: "named".into(),
-                params: params.clone(),
-                ..Default::default()
-            };
+            let query =
+                studio_settings::ViewQuery::file(path.to_string_lossy().into_owned(), "named")
+                    .with_params(params.clone());
             assert_eq!(query.label(), "named in people.gq");
             let id = cx.update(|cx| {
                 let mut id = None;
@@ -10278,10 +10299,7 @@ mod tests {
             cx: &'a mut TestAppContext,
         ) -> (String, Entity<QueryEditor>, &'a mut gpui::VisualTestContext) {
             let graph = session.read_with(cx, |session, _| session.overrides_key());
-            let query = studio_settings::ViewQuery {
-                stored: "outstanding_tasks".into(),
-                ..Default::default()
-            };
+            let query = studio_settings::ViewQuery::stored("outstanding_tasks");
             let id = cx.update(|cx| {
                 let mut id = None;
                 studio_settings::update(cx, |settings| {
@@ -10417,10 +10435,7 @@ mod tests {
                     id = settings.save_arranged_view(
                         &graph,
                         "Blocked",
-                        studio_settings::ViewQuery {
-                            stored: "outstanding_tasks".into(),
-                            ..Default::default()
-                        },
+                        studio_settings::ViewQuery::stored("outstanding_tasks"),
                         studio_settings::Arrangement {
                             filters: vec![filter("t.status", "eq", json!("blocked"))],
                             ..Default::default()
@@ -11266,14 +11281,12 @@ mod tests {
                     editor.session.read(cx).overrides_key(),
                 )
             });
-            assert!(query.is_inline() && !query.is_file() && !query.is_stored());
             assert_eq!(query.name, "all");
-            assert!(query.text.contains("query all"), "{}", query.text);
-            assert!(
-                !query.text.contains("other"),
-                "nothing the editor holds besides"
-            );
-            assert!(query.file.is_empty());
+            let studio_settings::ViewSource::Inline(held) = &query.source else {
+                panic!("a scratch read is held by the view: {:?}", query.source)
+            };
+            assert!(held.contains("query all"), "{held}");
+            assert!(!held.contains("other"), "nothing the editor holds besides");
             let id = cx.update(|_, cx| {
                 let (mut id, arrangement) = (None, editor.read(cx).arrangement.clone());
                 studio_settings::update(cx, |settings| {
@@ -11368,9 +11381,11 @@ mod tests {
             editor.update(cx, |editor, cx| {
                 editor.set_file(path.clone(), Some(NAMES.to_owned()), cx);
                 let kept = editor.source_to_keep(cx).expect("a saved file's query");
-                assert!(kept.is_file() && !kept.is_inline());
-                assert_eq!(kept.file, path.to_string_lossy());
-                assert!(kept.text.is_empty(), "the file holds the text");
+                assert_eq!(
+                    kept.source,
+                    studio_settings::ViewSource::File(path.to_string_lossy().into_owned()),
+                    "the file holds the text"
+                );
                 editor.unsaved = true;
                 let why = editor
                     .source_to_keep(cx)
@@ -11394,11 +11409,7 @@ mod tests {
             cx.run_until_parked();
             let graph = session.read_with(cx, |s, _| s.overrides_key());
             let save = |cx: &mut TestAppContext, name: &str, text: &str| {
-                let query = studio_settings::ViewQuery {
-                    text: text.into(),
-                    name: "all".into(),
-                    ..Default::default()
-                };
+                let query = studio_settings::ViewQuery::inline(text, "all");
                 let arrangement = studio_settings::Arrangement {
                     hidden: vec!["p.slug".into()],
                     ..Default::default()
@@ -11491,7 +11502,7 @@ mod tests {
             };
             let json = serde_json::to_value(&saved).unwrap();
             assert!(json.get("file").is_none() && json.get("stored").is_none());
-            assert_eq!(json["text"], json!(saved.text));
+            assert!(json["text"].as_str().unwrap().contains("query all"));
             let back: studio_settings::ViewQuery = serde_json::from_value(json).unwrap();
             assert_eq!(back, saved);
             editor.update(cx, |editor, cx| {
@@ -11500,6 +11511,173 @@ mod tests {
                 assert_eq!(data["view"], json!(id));
                 assert!(data["path"].is_null(), "no file");
                 assert_eq!(data["text"], json!(NAMES), "the draft as it was left");
+            });
+        }
+
+        /// Two saved views of one file share its tab, never what the person did in them (spec
+        /// 065): the one shown keeps its unsaved changes and refuses the other, a clean one gives
+        /// the tab over with none of its answer, values or arrangement left, showing the same
+        /// view again changes nothing, and a view of another file is not shown here at all.
+        #[gpui::test]
+        async fn two_views_of_one_file_do_not_share_arrangements_or_edits(cx: &mut TestAppContext) {
+            init(cx);
+            cx.update(|cx| {
+                studio_settings::init_test(cx);
+                studio_settings::keep_changes_in_memory(cx);
+            });
+            let (session, _) = served(cx, vec![schema_route(PEOPLE)]);
+            cx.run_until_parked();
+            let dir = scratch("two-views");
+            let path = dir.join("people.gq");
+            let other = dir.join("other.gq");
+            let text = "query all() { match { $p: Person } return { $p.slug, $p.name } }\n\
+                        query named($name: String) { match { $p: Person { name: $name } } \
+                        return { $p.slug, $p.name } }\n";
+            std::fs::write(&path, text).unwrap();
+            let graph = session.read_with(cx, |session, _| session.overrides_key());
+            let file = path.to_string_lossy().into_owned();
+            let mut ada = Map::new();
+            ada.insert("name".into(), json!("Ada"));
+            let arranged_a = studio_settings::Arrangement {
+                hidden: vec!["p.slug".into()],
+                ..Default::default()
+            };
+            let arranged_b = studio_settings::Arrangement {
+                sort: Some(studio_settings::SavedSort {
+                    property: "p.name".into(),
+                    descending: true,
+                }),
+                ..Default::default()
+            };
+            let (a, b, elsewhere) = cx.update(|cx| {
+                let mut ids = Vec::new();
+                studio_settings::update(cx, |settings| {
+                    for (name, query, arrangement) in [
+                        (
+                            "A",
+                            studio_settings::ViewQuery::file(file.clone(), "all"),
+                            arranged_a.clone(),
+                        ),
+                        (
+                            "B",
+                            studio_settings::ViewQuery::file(file.clone(), "named")
+                                .with_params(ada.clone()),
+                            arranged_b.clone(),
+                        ),
+                        (
+                            "C",
+                            studio_settings::ViewQuery::file(
+                                other.to_string_lossy().into_owned(),
+                                "all",
+                            ),
+                            Default::default(),
+                        ),
+                    ] {
+                        ids.push(
+                            settings
+                                .save_arranged_view(&graph, name, query, arrangement)
+                                .expect("saved"),
+                        );
+                    }
+                });
+                let c = ids.pop().unwrap();
+                let b = ids.pop().unwrap();
+                (ids.pop().unwrap(), b, c)
+            });
+            // Only a view of this very file is one a file's tab may show.
+            cx.update(|cx| {
+                assert!(crate::view_of_file(&session, &a, &path, cx).is_some());
+                assert!(crate::view_of_file(&session, &elsewhere, &path, cx).is_none());
+                assert!(crate::view_of_file(&session, "nope", &path, cx).is_none());
+            });
+            let tab_path = path.clone();
+            let (editor, cx) = cx.add_window_view({
+                let session = session.clone();
+                move |window, cx| QueryEditor::reading(1, session, tab_path, None, window, cx)
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor
+                    .show_view(a.clone(), "all".into(), Map::new(), false, window, cx)
+                    .unwrap();
+                assert!(editor.file_read(Some(text.into()), window, cx));
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(editor.arrangement, arranged_a);
+                // A's answer is shown, and arranged further, unsaved.
+                editor.cursor = 0;
+                let prepared = editor.prepare(false, cx).unwrap();
+                editor.show_read(
+                    prepared,
+                    ReadAt::Branch("main".into()),
+                    Answer::of(Ok(names_answer()), None, None, false),
+                    Duration::ZERO,
+                );
+                let mut more = arranged_a.clone();
+                more.order = vec!["p.name".into(), "p.slug".into()];
+                editor.set_arrangement(more.clone(), cx);
+                assert!(editor.view_changed(cx));
+                // B is refused while A has changes: nothing of A moves.
+                let why = editor
+                    .show_view(b.clone(), "named".into(), ada.clone(), false, window, cx)
+                    .expect_err("A has unsaved changes");
+                assert!(why.contains("not saved"), "{why}");
+                assert_eq!(editor.view_id(), Some(a.as_str()));
+                assert_eq!(editor.arrangement, more);
+                assert!(matches!(editor.output, Output::Rows(_)), "A's answer stays");
+                // Showing A again leaves its changes as they are.
+                editor
+                    .show_view(a.clone(), "all".into(), Map::new(), false, window, cx)
+                    .unwrap();
+                assert_eq!(editor.arrangement, more);
+                // Reverted, the tab can become B's, with nothing of A's.
+                editor.revert_view(window, cx);
+                assert!(!editor.view_changed(cx));
+                editor
+                    .show_view(b.clone(), "named".into(), ada.clone(), false, window, cx)
+                    .unwrap();
+                assert_eq!(editor.view_id(), Some(b.as_str()));
+                assert_eq!(editor.arrangement, arranged_b);
+                assert!(matches!(editor.output, Output::Empty), "A's answer is gone");
+                assert!(editor.selected.is_none());
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.update_in(cx, |editor, window, cx| {
+                assert_eq!(editor.params["name"].read(cx).text(cx), "Ada");
+                assert!(!editor.view_changed(cx), "B is shown as saved");
+                // And back to A: B's value does not stay in A's tab.
+                editor
+                    .show_view(a.clone(), "all".into(), Map::new(), false, window, cx)
+                    .unwrap();
+                assert_eq!(editor.arrangement, arranged_a);
+                assert_eq!(editor.params["name"].read(cx).text(cx), "");
+            });
+            cx.executor().advance_clock(CHECK_DELAY * 2);
+            cx.run_until_parked();
+            editor.update(cx, |editor, cx| {
+                assert!(!editor.view_changed(cx), "A is shown as saved");
+                // Neither view was written by being shown.
+                let graph = editor.session.read(cx).overrides_key();
+                let settings = studio_settings::StudioSettings::get(cx);
+                assert_eq!(settings.view(&graph, &a).unwrap().arrangement(), arranged_a);
+                assert_eq!(settings.view(&graph, &b).unwrap().arrangement(), arranged_b);
+                let saved = settings.view(&graph, &b).unwrap().query.clone().unwrap();
+                assert_eq!(saved.params["name"], json!("Ada"));
+            });
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Another read's modes never hint at Link nodes, which only a stored question has.
+        #[gpui::test]
+        async fn a_scratch_reads_mode_hint_does_not_offer_link_nodes(cx: &mut TestAppContext) {
+            let (editor, cx) = scratch_with_answer(cx);
+            editor.read_with(cx, |editor, cx| {
+                let links = Item::views(editor, cx);
+                let hint = links[1].disabled.clone().expect("no nodes here");
+                assert!(hint.contains("return whole nodes"), "{hint}");
+                assert!(!hint.contains("Link nodes"), "{hint}");
             });
         }
     }

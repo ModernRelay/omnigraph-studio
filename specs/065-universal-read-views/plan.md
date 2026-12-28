@@ -40,11 +40,36 @@ the source by exactly one of:
 | a query of a `.gq` file | `file`, `name` | the file's tab, showing the view | the file's key |
 | a query written in a scratch tab | `text`, `name` | a scratch tab, no file | `view:<id>` |
 
-`ViewQuery::is_stored`, `is_file` and `is_inline` say which; `same_as` compares two ignoring trailing
-whitespace. No source kind has a branch of its own in presenting rows: `QueryEditor` applies the same
+`ViewQuery` holds one typed `ViewSource` (`Stored(name)`, `File(path)`, `Inline(text)`) beside the
+query's `name` and `params`; every consumer matches on it, so no code decides a source by which
+string is empty or which flag is checked first. Settings keep the flat shape every release wrote
+(`stored`, or `file` and `name`, or `text` and `name`; `ViewQueryWire`), so existing views read as
+they were and write back as they were.
+
+**Fail closed.** A record that names no source, more than one (`stored` with `file`, `file` with
+`text`, …) or a file or text without its query's `name` reads as `ViewSource::Unusable`. It keeps the
+fields as written (saving settings loses nothing, and the rest of the settings is unaffected), and
+it never runs: opening it reads nothing and says why (`ViewQuery::fault`), the sidebar marks it, and
+review and the file and scratch tabs skip it. Before this, a `file` beat `text` beat `stored` silently.
+
+One dispatch: `type_table::open_saved_view` matches the source to open the stored question's tab, the
+file's tab or a scratch tab; the sidebar row (`types_list::ViewEntry::of`), the review's watch
+(`ViewQuery::stored_name`), the file move (`file_path`, `set_file_path`) and the tab restore ask the
+same accessors.
+
+No source kind has a branch of its own in presenting rows: `QueryEditor` applies the same
 arrangement (`studio_ui::projection`), controls (`ds::arrange`), strip and shape to any tab whose
-output is rows. What stayed stored-only is only what is *about* the catalog: Link nodes (a
-stored question's key columns), and the place in branch review (review asks the catalog).
+output is rows. What stayed stored-only is only what is *about* the catalog: Link nodes (a stored
+question's key columns, so another read's "no nodes" hint says only to return whole nodes), and the
+place in branch review.
+
+### A file's tab shows one view at a time
+
+Views of one file share its tab. A tab only takes a view of **its** file (`view_of_file` checks the
+path, on open and on restore). Showing the view already shown changes nothing (the person's unsaved
+changes stay). Showing another view needs the one shown to be unchanged, and then nothing of it stays:
+its answer, selection, values and arrangement are cleared and the next view's are loaded; with unsaved
+changes it refuses and says to save or revert first.
 
 ### What a view of a scratch read holds
 
@@ -120,6 +145,13 @@ stored question's.
 
 ## Validation log
 
+- 2026-12-28 (review follow-up): `studio_settings` (flat shapes read and written as before; mixed,
+  empty and half-named records are unusable and written back unchanged without costing other
+  settings), `type_table` (origins; only a stored query is gone), `studio` window test (one read,
+  of the saved text, on the branch shown, after a click and a double click; restore reads none;
+  a write or two-source view opens nothing), `query_editor` (two views of one file: refusal with
+  unsaved changes, a clean switch leaves no answer, values or arrangement, a view of another file is
+  not shown; modes hint without Link nodes).
 - 2026-12-28: `cargo test` for `gq_language` (`single_read`: reads, comments, two queries, writes,
   statements, explain, missing name), `studio_settings` (a view holding its text, serialisation, copy keeps source,
   arrangement and mode), `query_editor` (a scratch answer arranges; another query starts plain; a scratch read is
